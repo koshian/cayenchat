@@ -123,7 +123,11 @@ jobs:
       # Each platform compiles its own `cfg` code, so lint it on every one.
       # `--all-features` also builds the llama.cpp engine (CMake and a C++
       # compiler are on the runners), which is the build check of each platform.
+      # The pinned llama.cpp requires GGML_NATIVE on MSVC ARM; target-cpu=native
+      # lets its build script enable that option on the native ARM runner.
       - name: Clippy
+        env:
+          RUSTFLAGS: ${{ matrix.os == 'windows-11-arm' && '-C target-cpu=native' || '' }}
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       # The default member is only the UI crate; test every crate so storage,

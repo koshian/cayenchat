@@ -136,7 +136,10 @@ dangled when the thread's apartment went away. On Windows the app therefore
 holds the process-wide COM MTA with `CoIncrementMTAUsage`
 (`crates/ui/src/process_mta.rs`: at startup, before the settings theme read,
 before the autostart WinRT call), and WinRT calls must not initialize and
-uninitialize COM per thread. CI does
+uninitialize COM per thread. The all-features Clippy step sets
+`-C target-cpu=native` on the Windows ARM64 runner: the pinned llama.cpp
+requires `GGML_NATIVE=ON` with MSVC ARM, and its build script enables that when
+Rust's target CPU is `native`. This applies only to that CI step. CI does
 not exercise GUI interaction, IME, drag and drop or clipboard images.
 
 The "FreeBSD x86_64 (build only)" job runs `cargo check --workspace
