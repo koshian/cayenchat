@@ -8,6 +8,7 @@ use gpui::{
     Context, Focusable as _, KeyBinding, Render, ScrollDelta, ScrollEvent, TestAppContext,
     VisualTestContext, actions, point, size,
 };
+use std::time::{Duration, Instant};
 
 actions!(settings_test, [Dismiss]);
 
@@ -491,4 +492,100 @@ fn selecting_a_group_from_another_page_scrolls_to_it(cx: &mut TestAppContext) {
     select(1, Some(2), cx);
     let target = cx.debug_bounds("setting-1-2-1").unwrap();
     assert!(target.top() >= px(0.) && target.bottom() <= px(700.));
+}
+
+/// Gives the second page a tall untitled group and four tall titled groups.
+fn tall_groups(host: &Entity<SettingsHost>, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        host.update(cx, |host, cx| {
+            host.pages[1].groups =
+                std::iter::once(SettingGroup::new().item(item_with_height("unrelated", 900.)))
+                    .chain((1..=4).map(|g| {
+                        SettingGroup::new()
+                            .title(format!("Group {g}"))
+                            .item(item_with_height("theme", 900.))
+                    }))
+                    .collect();
+            cx.notify();
+        });
+    });
+    draw(cx);
+}
+
+/// Picks a group of the shown page like a sidebar click, easing when `smooth`.
+fn pick_group(
+    host: &Entity<SettingsHost>,
+    group_ix: usize,
+    smooth: bool,
+    cx: &mut VisualTestContext,
+) {
+    cx.update(|_, cx| {
+        let state = host.read(cx).state.clone().unwrap();
+        state.update(cx, |state, cx| {
+            state.selected_index = SelectIndex {
+                page_ix: 1,
+                group_ix: Some(group_ix),
+            };
+            state.deferred_scroll_group_ix = Some(group_ix);
+            state.smooth_scroll = smooth;
+            cx.notify();
+        });
+    });
+    draw(cx);
+}
+
+/// Draws frames until `ms` have passed since `start`.
+fn frames_until(start: Instant, ms: u64, cx: &mut VisualTestContext) {
+    while start.elapsed() < Duration::from_millis(ms) {
+        std::thread::sleep(Duration::from_millis(8));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+}
+
+#[gpui::test]
+fn easing_to_an_unmeasured_group_lands_without_a_late_jump(cx: &mut TestAppContext) {
+    let (host, cx) = setup(cx);
+    tall_groups(&host, cx);
+    // Group 1 is at the top; groups 3 and 4 have not been laid out.
+    pick_group(&host, 1, false, cx);
+    assert!(cx.debug_bounds("setting-1-4-0").is_none());
+
+    let start = Instant::now();
+    pick_group(&host, 4, true, cx);
+    let mut checked = 0;
+    // Near the end of the 240 ms the list must already be at the target.
+    while start.elapsed() < Duration::from_millis(228) {
+        std::thread::sleep(Duration::from_millis(8));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let elapsed = start.elapsed();
+        if elapsed >= Duration::from_millis(190) && elapsed < Duration::from_millis(228) {
+            let bounds = cx.debug_bounds("setting-1-4-0").expect("target on screen");
+            assert!(bounds.top() < px(250.), "{:?} at {elapsed:?}", bounds.top());
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+    frames_until(start, 400, cx);
+    let end = cx.debug_bounds("setting-1-4-0").unwrap();
+    assert!(end.top() < px(250.));
+}
+
+#[gpui::test]
+fn one_wheel_turn_during_easing_leaves_the_sidebar_following(cx: &mut TestAppContext) {
+    let (host, cx) = setup(cx);
+    tall_groups(&host, cx);
+    assert_eq!(selection(&host, cx), (1, None));
+
+    let start = Instant::now();
+    pick_group(&host, 1, true, cx);
+    frames_until(start, 75, cx);
+    // One turn of the wheel to the end of the list.
+    cx.simulate_event(ScrollEvent {
+        position: point(px(600.), px(400.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+        ..Default::default()
+    });
+    draw(cx);
+    frames_until(start, 500, cx);
+    assert_eq!(selection(&host, cx), (1, Some(4)));
 }

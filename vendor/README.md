@@ -32,6 +32,9 @@ the difference from upstream. Keep local fixes warning-free all the same.
 Run the copies' own tests with `cargo test -p zed-xim` and
 `cargo test -p irc-proto` (CI does both on Linux).
 
+The `gpui-component` settings tests run with `scripts/test-gpui-component.sh`
+(a scratch copy; the crate is not a workspace member).
+
 The `irc` copy is not a workspace member (its examples and dev-dependencies
 are not vendored), so `cargo test -p irc` does not run here. To run its unit
 tests, copy `vendor/irc` and `vendor/irc-proto` into a scratch directory, drop

@@ -11,7 +11,8 @@ use gpui::{
 use rust_i18n::t;
 
 use crate::{
-    ActiveTheme, Icon, IconName, Sizable, StyledExt, animation::ease_out_cubic,
+    ActiveTheme, Icon, IconName, Sizable, StyledExt,
+    animation::ease_out_cubic,
     button::{Button, ButtonVariants},
     h_flex,
     label::Label,
@@ -177,7 +178,9 @@ impl SettingPage {
             SharedString::from(format!("list-state:{}", ix)),
             cx,
             |_, _| PageState {
-                list: ListState::new(groups_count, ListAlignment::Top, px(100.)),
+                // A page has a handful of groups. Measuring them all lets a move
+                // to a group below the viewport know its distance (#1154).
+                list: ListState::new(groups_count, ListAlignment::Top, px(100.)).measure_all(),
                 query: query.clone(),
                 groups: group_indices.to_vec(),
                 scroll_top: ListOffset::default(),
@@ -206,6 +209,8 @@ impl SettingPage {
             state.update(cx, |state, _| state.deferred_scroll_group_ix = None);
         }
         let mut animating = false;
+        // A manual scroll ended the move in this frame.
+        let mut interrupted = false;
         if changed {
             page_state.update(cx, |state, _| state.scroll_anim = None);
         }
@@ -224,7 +229,9 @@ impl SettingPage {
                 && !changed
                 && state.read(cx).smooth_scroll
                 && !cx.reduce_motion();
-            let anim = smooth.then(|| ScrollAnim::new(&list_state, target)).flatten();
+            let anim = smooth
+                .then(|| ScrollAnim::new(&list_state, target))
+                .flatten();
             animating = anim.is_some();
             if animating {
                 window.request_animation_frame();
@@ -239,6 +246,7 @@ impl SettingPage {
             let ours = list_state.logical_scroll_top() == anim.last;
             let anim = ours.then(|| anim.step(&list_state)).flatten();
             animating = ours;
+            interrupted = !ours;
             if anim.is_some() {
                 window.request_animation_frame();
             }
@@ -248,8 +256,9 @@ impl SettingPage {
         // Follow the scroll position in the sidebar, like a table of contents.
         let scroll_top = list_state.logical_scroll_top();
         let programmatic = changed || scroll_group_ix.is_some() || animating;
+        // The frame before an interruption was ours, but this scroll is not.
         let scrolled = !programmatic
-            && !page_state.read(cx).scrolled_programmatically
+            && (interrupted || !page_state.read(cx).scrolled_programmatically)
             && page_state.read(cx).scroll_top != scroll_top;
         page_state.update(cx, |state, _| {
             state.scroll_top = scroll_top;
@@ -370,43 +379,52 @@ const SCROLL_ANIM_DURATION: Duration = Duration::from_millis(240);
 #[derive(Clone, Copy)]
 struct ScrollAnim {
     start: Instant,
-    /// Pixel offsets from the top of the list.
-    from: Pixels,
-    to: Pixels,
     target: ListOffset,
+    /// Eased share of the way already covered, 0 to 1.
+    done: f32,
     /// Where the previous frame left the list; anything else moved it.
     last: ListOffset,
 }
 
 impl ScrollAnim {
-    /// Starts a move to `target`, or `None` when it is too short to show.
-    fn new(list: &ListState, target: ListOffset) -> Option<Self> {
+    /// Pixels from the list's current position to `target`. Items not laid out
+    /// yet only have an estimated height, so this is measured again each frame.
+    fn distance_to(list: &ListState, target: ListOffset) -> Pixels {
         let top = |list: &ListState| -list.scroll_px_offset_for_scrollbar().y;
-        let last = list.logical_scroll_top();
+        let here = list.logical_scroll_top();
         let from = top(list);
         // The list has no way to ask where an item lies but to go there.
         list.scroll_to(target);
         let to = top(list).min(list.max_offset_for_scrollbar().y);
-        list.scroll_to(last);
-        ((to - from).abs() >= px(1.)).then_some(Self {
+        list.scroll_to(here);
+        to - from
+    }
+
+    /// Starts a move to `target`, or `None` when it is too short to show.
+    fn new(list: &ListState, target: ListOffset) -> Option<Self> {
+        (Self::distance_to(list, target).abs() >= px(1.)).then(|| Self {
             start: Instant::now(),
-            from,
-            to,
             target,
-            last,
+            done: 0.,
+            last: list.logical_scroll_top(),
         })
     }
 
     /// Moves the list for this frame. `None` once it has landed on the target.
+    ///
+    /// Each frame covers the eased share of the distance that is left, measured
+    /// anew, so a target past unmeasured items is still reached by the end
+    /// without a jump.
     fn step(mut self, list: &ListState) -> Option<Self> {
         let t = self.start.elapsed().as_secs_f32() / SCROLL_ANIM_DURATION.as_secs_f32();
         if t >= 1. {
             list.scroll_to(self.target);
             return None;
         }
-        let now = -list.scroll_px_offset_for_scrollbar().y;
-        let want = self.from + (self.to - self.from) * ease_out_cubic(t);
-        list.scroll_by(want - now);
+        let eased = ease_out_cubic(t);
+        let share = (eased - self.done) / (1. - self.done);
+        list.scroll_by(Self::distance_to(list, self.target) * share);
+        self.done = eased;
         self.last = list.logical_scroll_top();
         Some(self)
     }

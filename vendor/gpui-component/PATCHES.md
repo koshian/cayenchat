@@ -18,3 +18,11 @@ list to the group in 240 ms (`ease_out_cubic`), driven by
   runs the sidebar keeps the clicked group.
 
 Switch back when a `gpui-component` release eases this scroll itself.
+
+A page's `ListState` measures all its groups (`measure_all`), so the distance
+to a group below the viewport is known when the move starts; each frame still
+measures what is left again. The sidebar follows the page in the frame where a
+manual scroll ended the move.
+
+Run the settings tests, including the two for this move, with
+`scripts/test-gpui-component.sh`.
