@@ -2,6 +2,7 @@
 //! The settings window and the form it edits.
 
 use crate::channel_settings_dialog::CHAR_REF_CHOICES;
+use crate::localization::Key;
 use crate::os_text::WindowOsText;
 use crate::{
     ChatWindow, Connect, Disconnect, FocusNextField, FocusPreviousField, OpenSettings, Reconnect,
@@ -148,51 +149,51 @@ impl SettingsForm {
         };
         let form = Self {
             custom_host: field(
-                &i18n.text("server_host_placeholder"),
+                &i18n.text(Key::ServerHostPlaceholder),
                 &profile.host,
                 false,
                 cx,
             ),
             port: field("6667", &profile.port.to_string(), false, cx),
-            nickname: field(&i18n.text("nickname"), &profile.nickname, false, cx),
+            nickname: field(&i18n.text(Key::Nickname), &profile.nickname, false, cx),
             username: field(
-                &i18n.text("username_placeholder"),
+                &i18n.text(Key::UsernamePlaceholder),
                 &profile.username,
                 false,
                 cx,
             ),
             realname: field(
-                &i18n.text("realname_placeholder"),
+                &i18n.text(Key::RealnamePlaceholder),
                 &profile.realname,
                 false,
                 cx,
             ),
             quit_message: field(
-                &i18n.text("quit_message_placeholder"),
+                &i18n.text(Key::QuitMessagePlaceholder),
                 &profile.quit_message,
                 false,
                 cx,
             ),
             sleep_quit_message: field(
-                &i18n.text("sleep_quit_message_placeholder"),
+                &i18n.text(Key::SleepQuitMessagePlaceholder),
                 &profile.sleep_quit_message,
                 false,
                 cx,
             ),
             part_message: field(
-                &i18n.text("part_message_placeholder"),
+                &i18n.text(Key::PartMessagePlaceholder),
                 &profile.part_message,
                 false,
                 cx,
             ),
             alt_nicks: field(
-                &i18n.text("alt_nicks_placeholder"),
+                &i18n.text(Key::AltNicksPlaceholder),
                 &profile.alt_nicks,
                 false,
                 cx,
             ),
             display_name: field(
-                &i18n.text("display_name_placeholder"),
+                &i18n.text(Key::DisplayNamePlaceholder),
                 &profile.display_name,
                 false,
                 cx,
@@ -200,25 +201,25 @@ impl SettingsForm {
             channels: field("#first,#second", &profile.channels, false, cx),
             server_password: field(
                 &i18n.text(if saved_server_password {
-                    "credential_new_placeholder"
+                    Key::CredentialNewPlaceholder
                 } else {
-                    "server_password_placeholder"
+                    Key::ServerPasswordPlaceholder
                 }),
                 "",
                 true,
                 cx,
             ),
             sasl_username: field(
-                &i18n.text("sasl_account_placeholder"),
+                &i18n.text(Key::SaslAccountPlaceholder),
                 &profile.sasl_username,
                 false,
                 cx,
             ),
             sasl_password: field(
                 &i18n.text(if saved_sasl_password {
-                    "credential_new_placeholder"
+                    Key::CredentialNewPlaceholder
                 } else {
-                    "sasl_password"
+                    Key::SaslPassword
                 }),
                 "",
                 true,
@@ -335,13 +336,13 @@ impl SettingsForm {
             link_color: field("#0645AD", &values.appearance.link_color, false, cx),
             dark_link_color: field("#78AAFF", &values.appearance.dark.link_color, false, cx),
             link_background: field(
-                &i18n.text("link_background_auto"),
+                &i18n.text(Key::LinkBackgroundAuto),
                 &values.appearance.link_background,
                 false,
                 cx,
             ),
             dark_link_background: field(
-                &i18n.text("link_background_auto"),
+                &i18n.text(Key::LinkBackgroundAuto),
                 &values.appearance.dark.link_background,
                 false,
                 cx,
@@ -371,48 +372,48 @@ impl SettingsForm {
                 cx,
             ),
             channel_log_font: field(
-                &i18n.text("font_system_placeholder"),
+                &i18n.text(Key::FontSystemPlaceholder),
                 &values.appearance.fonts(false).channel_log_font,
                 false,
                 cx,
             ),
             combined_log_font: field(
-                &i18n.text("font_system_placeholder"),
+                &i18n.text(Key::FontSystemPlaceholder),
                 &values.appearance.fonts(false).combined_log_font,
                 false,
                 cx,
             ),
             member_list_font: field(
-                &i18n.text("font_system_placeholder"),
+                &i18n.text(Key::FontSystemPlaceholder),
                 &values.appearance.fonts(false).member_list_font,
                 false,
                 cx,
             ),
             channel_tree_font: field(
-                &i18n.text("font_system_placeholder"),
+                &i18n.text(Key::FontSystemPlaceholder),
                 &values.appearance.fonts(false).channel_tree_font,
                 false,
                 cx,
             ),
             input_font: field(
-                &i18n.text("font_system_placeholder"),
+                &i18n.text(Key::FontSystemPlaceholder),
                 &values.appearance.fonts(false).input_font,
                 false,
                 cx,
             ),
             time_font: field(
-                &i18n.text("font_monospace_placeholder"),
+                &i18n.text(Key::FontMonospacePlaceholder),
                 &values.appearance.fonts(false).time_font,
                 false,
                 cx,
             ),
             font_sizes: font_size_texts(values.appearance.fonts(false))
-                .map(|text| field(&i18n.text("font_size_placeholder"), &text, false, cx)),
+                .map(|text| field(&i18n.text(Key::FontSizePlaceholder), &text, false, cx)),
             font_side_dark: false,
             item_fields: Self::item_fields(&values, i18n, cx),
             avatar_url: {
                 let input = field(
-                    &i18n.text("ircv3_avatar_url_placeholder"),
+                    &i18n.text(Key::Ircv3AvatarUrlPlaceholder),
                     &profile.avatar_url,
                     false,
                     cx,
@@ -590,13 +591,13 @@ impl SettingsForm {
         // An empty host is left to `commit_server_text`, which knows whether
         // the server is a draft.
         if !host.is_empty() && !ConnectionConfig::host_is_valid(&host) {
-            return Err(i18n_error(settings.language, "host_invalid"));
+            return Err(i18n_error(settings.language, Key::HostInvalid));
         }
         // Without a server the host and port fields are hidden and unused.
         let port = match self.port.read(cx).text().trim().parse() {
             Ok(port) if port != 0 => port,
             _ if settings.servers.is_empty() => 6667,
-            _ => return Err(i18n_error(settings.language, "port_invalid")),
+            _ => return Err(i18n_error(settings.language, Key::PortInvalid)),
         };
         if let Some(profile) = settings.selected_profile_mut() {
             profile.host = host;
@@ -634,7 +635,7 @@ impl SettingsForm {
                 .selected_profile()
                 .is_some_and(|profile| profile.host.is_empty())
         {
-            return Err(i18n_error(settings.language, "server_required"));
+            return Err(i18n_error(settings.language, Key::ServerRequired));
         }
         self.values.servers = settings.servers;
         Ok(())
@@ -819,13 +820,18 @@ impl SettingsForm {
             (
                 &self.server_password,
                 saved_server,
-                "server_password_placeholder",
+                Key::ServerPasswordPlaceholder,
                 draft_server,
             ),
-            (&self.sasl_password, saved_sasl, "sasl_password", draft_sasl),
+            (
+                &self.sasl_password,
+                saved_sasl,
+                Key::SaslPassword,
+                draft_sasl,
+            ),
         ] {
             let placeholder = i18n.text(if saved {
-                "credential_new_placeholder"
+                Key::CredentialNewPlaceholder
             } else {
                 key
             });
@@ -877,7 +883,7 @@ impl SettingsForm {
             match font_size_text_value(&text) {
                 Some(size) => Ok(size),
                 None if text.is_empty() || !strict => Ok(standard),
-                None => Err(i18n_error(self.values.language, "font_size_invalid")),
+                None => Err(i18n_error(self.values.language, Key::FontSizeInvalid)),
             }
         };
         Ok(FontSet {
@@ -1168,9 +1174,9 @@ impl SettingsForm {
         self.set_remember(which, false);
         *self.changing_mut(which) = false;
         let placeholder = i18n.text(match (which, saved) {
-            (_, true) => "credential_new_placeholder",
-            (Credential::Server, false) => "server_password_placeholder",
-            (Credential::Sasl, false) => "sasl_password",
+            (_, true) => Key::CredentialNewPlaceholder,
+            (Credential::Server, false) => Key::ServerPasswordPlaceholder,
+            (Credential::Sasl, false) => Key::SaslPassword,
         });
         self.credential_field(which).update(cx, |field, cx| {
             field.set_text("", cx);
@@ -1443,48 +1449,48 @@ impl SettingsWindow {
     ) {
         self.settings.values.language = language;
         self.i18n = Localizer::new(language);
-        window.os_set_title(&self.i18n.text("settings_title"));
+        window.os_set_title(&self.i18n.text(Key::SettingsTitle));
         for (field, key) in [
-            (&self.settings.custom_host, "server_host_placeholder"),
-            (&self.settings.nickname, "nickname"),
-            (&self.settings.username, "username_placeholder"),
-            (&self.settings.realname, "realname_placeholder"),
-            (&self.settings.quit_message, "quit_message_placeholder"),
+            (&self.settings.custom_host, Key::ServerHostPlaceholder),
+            (&self.settings.nickname, Key::Nickname),
+            (&self.settings.username, Key::UsernamePlaceholder),
+            (&self.settings.realname, Key::RealnamePlaceholder),
+            (&self.settings.quit_message, Key::QuitMessagePlaceholder),
             (
                 &self.settings.sleep_quit_message,
-                "sleep_quit_message_placeholder",
+                Key::SleepQuitMessagePlaceholder,
             ),
-            (&self.settings.part_message, "part_message_placeholder"),
-            (&self.settings.alt_nicks, "alt_nicks_placeholder"),
-            (&self.settings.display_name, "display_name_placeholder"),
+            (&self.settings.part_message, Key::PartMessagePlaceholder),
+            (&self.settings.alt_nicks, Key::AltNicksPlaceholder),
+            (&self.settings.display_name, Key::DisplayNamePlaceholder),
             (
                 &self.settings.server_password,
                 if self.settings.saved_server_password {
-                    "credential_new_placeholder"
+                    Key::CredentialNewPlaceholder
                 } else {
-                    "server_password_placeholder"
+                    Key::ServerPasswordPlaceholder
                 },
             ),
-            (&self.settings.sasl_username, "sasl_account_placeholder"),
+            (&self.settings.sasl_username, Key::SaslAccountPlaceholder),
             (
                 &self.settings.sasl_password,
                 if self.settings.saved_sasl_password {
-                    "credential_new_placeholder"
+                    Key::CredentialNewPlaceholder
                 } else {
-                    "sasl_password"
+                    Key::SaslPassword
                 },
             ),
-            (&self.settings.channel_log_font, "font_system_placeholder"),
-            (&self.settings.combined_log_font, "font_system_placeholder"),
-            (&self.settings.member_list_font, "font_system_placeholder"),
-            (&self.settings.channel_tree_font, "font_system_placeholder"),
-            (&self.settings.input_font, "font_system_placeholder"),
-            (&self.settings.time_font, "font_monospace_placeholder"),
+            (&self.settings.channel_log_font, Key::FontSystemPlaceholder),
+            (&self.settings.combined_log_font, Key::FontSystemPlaceholder),
+            (&self.settings.member_list_font, Key::FontSystemPlaceholder),
+            (&self.settings.channel_tree_font, Key::FontSystemPlaceholder),
+            (&self.settings.input_font, Key::FontSystemPlaceholder),
+            (&self.settings.time_font, Key::FontMonospacePlaceholder),
         ] {
             let placeholder = self.i18n.text(key);
             field.update(cx, |field, cx| field.set_placeholder(&placeholder, cx));
         }
-        let placeholder = self.i18n.text("font_size_placeholder");
+        let placeholder = self.i18n.text(Key::FontSizePlaceholder);
         self.translate_item_fields(cx);
         for field in &self.settings.font_sizes {
             field.update(cx, |field, cx| field.set_placeholder(&placeholder, cx));
@@ -1502,11 +1508,11 @@ impl SettingsWindow {
         // The title given at window creation reaches X11 only as Latin-1 `WM_NAME`;
         // setting it again also writes the UTF-8 `_NET_WM_NAME` (issue #143).
         let i18n = Localizer::new(values.language);
-        window.os_set_title(&i18n.text("settings_title"));
+        window.os_set_title(&i18n.text(Key::SettingsTitle));
         settings_theme::refresh(cx);
         let settings = SettingsForm::new(values, &i18n, cx);
         let upload_token = cx.new(|cx| {
-            TextInput::new_settings_field(&i18n.text("image_token_placeholder"), "", true, cx)
+            TextInput::new_settings_field(&i18n.text(Key::ImageTokenPlaceholder), "", true, cx)
         });
         let mut subscriptions = vec![cx.observe_self(|this, cx| this.schedule_autosave(cx))];
         let field_subscriptions = Self::observe_fields(&settings, window, cx);
@@ -1849,7 +1855,7 @@ impl SettingsWindow {
         }
         if loaded.language != self.settings.values.language {
             self.i18n = Localizer::new(loaded.language);
-            window.os_set_title(&self.i18n.text("settings_title"));
+            window.os_set_title(&self.i18n.text(Key::SettingsTitle));
         }
         self.settings = SettingsForm::new(loaded.clone(), &self.i18n, cx);
         self._field_subscriptions = Self::observe_fields(&self.settings, window, cx);
@@ -1879,7 +1885,7 @@ impl SettingsWindow {
         settings.servers.retain(|server| !server.host.is_empty());
         let previous_logging = diagnostics::configuration();
         diagnostics::configure(&settings.experimental)
-            .map_err(|error| self.i18n.format("debug_log_error", &[("error", &error)]))?;
+            .map_err(|error| self.i18n.debug_log_error(&error))?;
         // The notes the chat window corrected without writing ride along.
         let _ = self
             .owner
@@ -1940,9 +1946,9 @@ impl SettingsWindow {
             return;
         }
         let window = self.window;
-        let title = self.i18n.text("host_change_title");
-        let confirm = self.i18n.text("host_change_confirm");
-        let cancel = self.i18n.text("cancel");
+        let title = self.i18n.text(Key::HostChangeTitle);
+        let confirm = self.i18n.text(Key::HostChangeConfirm);
+        let cancel = self.i18n.text(Key::Cancel);
         // A change whose notes do not tell yet (first channel key scan
         // pending) is asked about when the store holds one of its entries.
         let probe: Vec<Vec<SecretKey>> = changes
@@ -1951,10 +1957,7 @@ impl SettingsWindow {
             .map(|change| change.keys.clone())
             .collect();
         let detail_of = |i18n: &Localizer, change: &HostChange| {
-            i18n.format(
-                "host_change_detail",
-                &[("old", &change.old), ("new", &change.new)],
-            )
+            i18n.host_change_detail(&change.old, &change.new)
         };
         let asked = changes
             .iter()
@@ -2088,11 +2091,10 @@ impl SettingsWindow {
         }
         self.autosave_error = None;
         self.feedback = Some(match failure {
-            Some((_, error)) => self.i18n.format(
-                "host_change_failed",
-                &[("error", &secrets::error_text(&self.i18n, &error))],
-            ),
-            None => self.i18n.text("host_change_cancelled"),
+            Some((_, error)) => self
+                .i18n
+                .host_change_failed(&secrets::error_text(&self.i18n, &error)),
+            None => self.i18n.text(Key::HostChangeCancelled),
         });
         cx.notify();
     }
@@ -2114,10 +2116,10 @@ impl SettingsWindow {
             let _ = this.update(cx, |this, cx| match failed {
                 Some(failed) => {
                     if let Some((_, error)) = failed.first() {
-                        this.autosave_error = Some(this.i18n.format(
-                            "credential_delete_failed",
-                            &[("error", &secrets::error_text(&this.i18n, error))],
-                        ));
+                        this.autosave_error = Some(
+                            this.i18n
+                                .credential_delete_failed(&secrets::error_text(&this.i18n, error)),
+                        );
                         cx.notify();
                     }
                     this.forget_pending
@@ -2337,7 +2339,7 @@ impl SettingsWindow {
                 .selected_profile()
                 .is_some_and(|profile| profile.host.is_empty())
             {
-                return Err(self.i18n.text("server_required"));
+                return Err(self.i18n.text(Key::ServerRequired));
             }
         } else {
             // Registered servers as committed, with the removals and
@@ -2348,7 +2350,7 @@ impl SettingsWindow {
                 .servers
                 .retain(|server| self.saved.profile(&server.id).is_some());
             if settings.servers.iter().any(|server| server.host.is_empty()) {
-                return Err(self.i18n.text("server_required"));
+                return Err(self.i18n.text(Key::ServerRequired));
             }
             if settings.profile(&settings.selected_server).is_none() {
                 let kept = &self.saved.selected_server;
@@ -2368,7 +2370,7 @@ impl SettingsWindow {
                 AfterHostChange::Autosave
             };
             self.start_host_change(host_changes, then, cx);
-            return Err(self.i18n.text("host_change_title"));
+            return Err(self.i18n.text(Key::HostChangeTitle));
         }
         if settings == self.saved && !(explicit && self.servers_unsaved(cx)) {
             // Nothing to write: registering the same URL again still asks
@@ -2614,11 +2616,11 @@ impl SettingsWindow {
             self.leave_prompt_open = true;
             let answer = window.os_prompt(
                 PromptLevel::Warning,
-                &self.i18n.text("discard_server_title"),
-                Some(&self.i18n.text("discard_server_detail")),
+                &self.i18n.text(Key::DiscardServerTitle),
+                Some(&self.i18n.text(Key::DiscardServerDetail)),
                 &[
-                    PromptButton::ok(self.i18n.text("discard_server_confirm")),
-                    PromptButton::cancel(self.i18n.text("discard_server_keep")),
+                    PromptButton::ok(self.i18n.text(Key::DiscardServerConfirm)),
+                    PromptButton::cancel(self.i18n.text(Key::DiscardServerKeep)),
                 ],
                 cx,
             );
@@ -2761,7 +2763,7 @@ impl SettingsWindow {
             .text()
             .to_owned();
         if text.is_empty() {
-            self.feedback = Some(self.i18n.text("credential_enter"));
+            self.feedback = Some(self.i18n.text(Key::CredentialEnter));
             cx.notify();
             return;
         }
@@ -2774,7 +2776,7 @@ impl SettingsWindow {
             .filter(|profile| self.saved.profile(&profile.id).is_some())
             .cloned()
         else {
-            self.feedback = Some(self.i18n.text("credential_server_unsaved"));
+            self.feedback = Some(self.i18n.text(Key::CredentialServerUnsaved));
             cx.notify();
             return;
         };
@@ -2814,14 +2816,15 @@ impl SettingsWindow {
     ) -> futures_channel::oneshot::Receiver<usize> {
         window.os_prompt(
             PromptLevel::Warning,
-            &self.i18n.text("password_warning_title"),
-            Some(&self.i18n.format(
-                "password_warning_detail",
-                &[("path", &secrets::local_path_text())],
-            )),
+            &self.i18n.text(Key::PasswordWarningTitle),
+            Some(
+                &self
+                    .i18n
+                    .password_warning_detail(&secrets::local_path_text()),
+            ),
             &[
-                PromptButton::ok(self.i18n.text("save_passwords")),
-                PromptButton::cancel(self.i18n.text("cancel")),
+                PromptButton::ok(self.i18n.text(Key::SavePasswords)),
+                PromptButton::cancel(self.i18n.text(Key::Cancel)),
             ],
             cx,
         )
@@ -2934,10 +2937,8 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let failed = |this: &Self, error: cayenchat_storage::CredentialError| {
-            this.i18n.format(
-                "credential_save_failed",
-                &[("error", &secrets::error_text(&this.i18n, &error))],
-            )
+            this.i18n
+                .credential_save_failed(&secrets::error_text(&this.i18n, &error))
         };
         let written = written.ok_or_else(|| failed(self, secrets::stopped()))?;
         for (which, result) in written {
@@ -2986,9 +2987,9 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         let (done, failed) = if saved {
-            ("credential_saved_done", "credential_save_failed")
+            (Key::CredentialSavedDone, Key::CredentialSaveFailed)
         } else {
-            ("credential_deleted_done", "credential_delete_failed")
+            (Key::CredentialDeletedDone, Key::CredentialDeleteFailed)
         };
         match result {
             Ok(()) => {
@@ -3080,7 +3081,7 @@ impl SettingsWindow {
             .filter(|profile| self.saved.profile(&profile.id).is_some())
             .cloned();
         if profile.is_none() {
-            self.feedback = Some(self.i18n.text("sasl_key_server_unsaved"));
+            self.feedback = Some(self.i18n.text(Key::SaslKeyServerUnsaved));
             cx.notify();
         }
         profile
@@ -3089,15 +3090,15 @@ impl SettingsWindow {
     /// The text for a key that could not be made or read.
     fn key_error_text(&self, error: KeyError) -> String {
         self.i18n.text(match error {
-            KeyError::Random => "sasl_key_error_random",
-            KeyError::NotPem => "sasl_key_error_not_pem",
-            KeyError::Encrypted => "sasl_key_error_encrypted",
-            KeyError::OpenSsh => "sasl_key_error_openssh",
-            KeyError::Rsa => "sasl_key_error_rsa",
-            KeyError::PublicOnly => "sasl_key_error_public_only",
-            KeyError::UnsupportedBlock => "sasl_key_error_unsupported",
-            KeyError::NotP256 => "sasl_key_error_not_p256",
-            KeyError::Stored => "sasl_key_error_stored",
+            KeyError::Random => Key::SaslKeyErrorRandom,
+            KeyError::NotPem => Key::SaslKeyErrorNotPem,
+            KeyError::Encrypted => Key::SaslKeyErrorEncrypted,
+            KeyError::OpenSsh => Key::SaslKeyErrorOpenssh,
+            KeyError::Rsa => Key::SaslKeyErrorRsa,
+            KeyError::PublicOnly => Key::SaslKeyErrorPublicOnly,
+            KeyError::UnsupportedBlock => Key::SaslKeyErrorUnsupported,
+            KeyError::NotP256 => Key::SaslKeyErrorNotP256,
+            KeyError::Stored => Key::SaslKeyErrorStored,
         })
     }
 
@@ -3130,7 +3131,7 @@ impl SettingsWindow {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(self.i18n.text("sasl_key_import_prompt").into()),
+            prompt: Some(self.i18n.text(Key::SaslKeyImportPrompt).into()),
             filter: None,
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -3164,10 +3165,7 @@ impl SettingsWindow {
                 cx.notify();
             }
             Err(KeyFileError::Io(error)) => {
-                self.feedback = Some(
-                    self.i18n
-                        .format("sasl_key_file_failed", &[("error", &error)]),
-                );
+                self.feedback = Some(self.i18n.sasl_key_file_failed(&error));
                 cx.notify();
             }
         }
@@ -3186,27 +3184,25 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         let Some(profile) = self.saved.profile(target).cloned() else {
-            self.feedback = Some(self.i18n.text("sasl_key_server_unsaved"));
+            self.feedback = Some(self.i18n.text(Key::SaslKeyServerUnsaved));
             cx.notify();
             return;
         };
         let answer = if profile.sasl_key_saved {
             self.confirm(
                 window,
-                "sasl_key_replace_title",
-                self.i18n.text("sasl_key_replace_detail"),
-                "sasl_key_replace_confirm",
+                Key::SaslKeyReplaceTitle,
+                self.i18n.text(Key::SaslKeyReplaceDetail),
+                Key::SaslKeyReplaceConfirm,
                 cx,
             )
         } else if secrets::store(cx).kind() != CredentialBackendKind::System {
             self.confirm(
                 window,
-                "sasl_key_plaintext_title",
-                self.i18n.format(
-                    "sasl_key_plaintext_detail",
-                    &[("path", &secrets::local_path_text())],
-                ),
-                "save_passwords",
+                Key::SaslKeyPlaintextTitle,
+                self.i18n
+                    .sasl_key_plaintext_detail(&secrets::local_path_text()),
+                Key::SavePasswords,
                 cx,
             )
         } else {
@@ -3224,9 +3220,9 @@ impl SettingsWindow {
     fn confirm(
         &self,
         window: &mut Window,
-        title: &str,
+        title: Key,
         detail: String,
-        confirm: &str,
+        confirm: Key,
         cx: &mut Context<Self>,
     ) -> futures_channel::oneshot::Receiver<usize> {
         window.os_prompt(
@@ -3235,7 +3231,7 @@ impl SettingsWindow {
             Some(&detail),
             &[
                 PromptButton::ok(self.i18n.text(confirm)),
-                PromptButton::cancel(self.i18n.text("cancel")),
+                PromptButton::cancel(self.i18n.text(Key::Cancel)),
             ],
             cx,
         )
@@ -3276,9 +3272,9 @@ impl SettingsWindow {
         };
         let answer = self.confirm(
             window,
-            "sasl_key_delete_title",
-            self.i18n.text("sasl_key_delete_detail"),
-            "sasl_key_delete_confirm",
+            Key::SaslKeyDeleteTitle,
+            self.i18n.text(Key::SaslKeyDeleteDetail),
+            Key::SaslKeyDeleteConfirm,
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -3337,17 +3333,17 @@ impl SettingsWindow {
                     .update(cx, |owner, _, _| owner.follow_key_note(profile, saved));
                 self.schedule_autosave(cx);
                 self.feedback = Some(self.i18n.text(if saved {
-                    "sasl_key_saved_done"
+                    Key::SaslKeySavedDone
                 } else {
-                    "sasl_key_deleted_done"
+                    Key::SaslKeyDeletedDone
                 }));
             }
             Err(error) => {
                 self.feedback = Some(self.i18n.format(
                     if saved {
-                        "sasl_key_save_failed"
+                        Key::SaslKeySaveFailed
                     } else {
-                        "sasl_key_delete_failed"
+                        Key::SaslKeyDeleteFailed
                     },
                     &[("error", &secrets::error_text(&self.i18n, &error))],
                 ));
@@ -3370,11 +3366,10 @@ impl SettingsWindow {
                 let public = match stored {
                     Ok(Some(secret)) => cayenchat_irc_core::sasl_public_key(secret.expose())
                         .map_err(|error| this.key_error_text(error)),
-                    Ok(None) => Err(this.i18n.text("sasl_key_missing")),
-                    Err(error) => Err(this.i18n.format(
-                        "sasl_key_read_failed",
-                        &[("error", &secrets::error_text(&this.i18n, &error))],
-                    )),
+                    Ok(None) => Err(this.i18n.text(Key::SaslKeyMissing)),
+                    Err(error) => Err(this
+                        .i18n
+                        .sasl_key_read_failed(&secrets::error_text(&this.i18n, &error))),
                 };
                 // Only for the server it was asked for.
                 if this.settings.values.selected_server == profile.id {
@@ -3395,7 +3390,7 @@ impl SettingsWindow {
     fn copy_public_key(&mut self, cx: &mut Context<Self>) {
         if let Some(public) = self.settings.sasl_public_key.clone() {
             cx.write_to_clipboard(ClipboardItem::new_string(public));
-            self.feedback = Some(self.i18n.text("sasl_key_copied"));
+            self.feedback = Some(self.i18n.text(Key::SaslKeyCopied));
             cx.notify();
         }
     }
@@ -3413,11 +3408,11 @@ impl SettingsWindow {
         let id = profile.id.clone();
         let answer = window.os_prompt(
             PromptLevel::Warning,
-            &self.i18n.text("plaintext_pass_title"),
-            Some(&self.i18n.text("plaintext_pass_detail")),
+            &self.i18n.text(Key::PlaintextPassTitle),
+            Some(&self.i18n.text(Key::PlaintextPassDetail)),
             &[
-                PromptButton::ok(self.i18n.text("plaintext_pass_confirm")),
-                PromptButton::cancel(self.i18n.text("cancel")),
+                PromptButton::ok(self.i18n.text(Key::PlaintextPassConfirm)),
+                PromptButton::cancel(self.i18n.text(Key::Cancel)),
             ],
             cx,
         );
@@ -3441,7 +3436,7 @@ impl SettingsWindow {
             return;
         };
         if profile.use_tls && profile.sasl_enabled {
-            self.feedback = Some(self.i18n.text("disable_sasl_first"));
+            self.feedback = Some(self.i18n.text(Key::DisableSaslFirst));
             cx.notify();
             return;
         }
@@ -3536,7 +3531,7 @@ impl SettingsWindow {
                 .filter(|entry| entry.enabled)
                 .map(|entry| entry.name)
                 .collect();
-        join_summary(&names, self.i18n.text("auto_join_none"))
+        join_summary(&names, self.i18n.text(Key::AutoJoinNone))
     }
 
     fn render_auto_join_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -3565,7 +3560,7 @@ impl SettingsWindow {
                     .child(div().flex_1().min_w_0().child(row.name.clone()))
                     .child(
                         settings_theme::button(("auto-join-settings", index), false, cx)
-                            .child(self.i18n.text("channel_settings_button"))
+                            .child(self.i18n.text(Key::ChannelSettingsButton))
                             .when(
                                 !cayenchat_storage::valid_charset_channel(row.name.read(cx).text()),
                                 |d| d.opacity(0.4),
@@ -3576,7 +3571,7 @@ impl SettingsWindow {
                     )
                     .child(
                         settings_theme::button(("auto-join-up", index), false, cx)
-                            .child(self.i18n.text("auto_join_move_up"))
+                            .child(self.i18n.text(Key::AutoJoinMoveUp))
                             .when(index == 0, |d| d.opacity(0.4))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if index > 0 {
@@ -3586,7 +3581,7 @@ impl SettingsWindow {
                     )
                     .child(
                         settings_theme::button(("auto-join-down", index), false, cx)
-                            .child(self.i18n.text("auto_join_move_down"))
+                            .child(self.i18n.text(Key::AutoJoinMoveDown))
                             .when(index == last, |d| d.opacity(0.4))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.edit_auto_join(
@@ -3601,7 +3596,7 @@ impl SettingsWindow {
                     )
                     .child(
                         settings_theme::button(("auto-join-delete", index), false, cx)
-                            .child(self.i18n.text("auto_join_delete"))
+                            .child(self.i18n.text(Key::AutoJoinDelete))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.edit_auto_join(
                                     |rows| {
@@ -3640,12 +3635,12 @@ impl SettingsWindow {
             .child(
                 div()
                     .font_weight(FontWeight::BOLD)
-                    .child(self.i18n.text("auto_join_title")),
+                    .child(self.i18n.text(Key::AutoJoinTitle)),
             )
             .child(
                 div()
                     .text_color(theme.text_secondary)
-                    .child(self.i18n.text("auto_join_hint")),
+                    .child(self.i18n.text(Key::AutoJoinHint)),
             )
             .child(
                 div()
@@ -3663,14 +3658,14 @@ impl SettingsWindow {
                     .justify_between()
                     .child(
                         settings_theme::button("auto-join-add", false, cx)
-                            .child(self.i18n.text("auto_join_add"))
+                            .child(self.i18n.text(Key::AutoJoinAdd))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.add_auto_join_row(window, cx)
                             })),
                     )
                     .child(
                         settings_theme::button("auto-join-done", true, cx)
-                            .child(self.i18n.text("auto_join_done"))
+                            .child(self.i18n.text(Key::AutoJoinDone))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.close_auto_join(window, cx)),
                             ),
@@ -3997,7 +3992,7 @@ impl SettingsWindow {
         let profile_id = profile.id.clone();
         // A server still being added is not known to the chat window.
         if self.saved.profile(&profile_id).is_none() {
-            self.feedback = Some(self.i18n.text("channel_settings_server_unsaved"));
+            self.feedback = Some(self.i18n.text(Key::ChannelSettingsServerUnsaved));
             cx.notify();
             return;
         }
@@ -4079,13 +4074,11 @@ impl SettingsWindow {
         };
         let answer = window.os_prompt(
             PromptLevel::Warning,
-            &self
-                .i18n
-                .format("remove_server_title", &[("host", &profile.host)]),
-            Some(&self.i18n.text("remove_server_detail")),
+            &self.i18n.remove_server_title(&profile.host),
+            Some(&self.i18n.text(Key::RemoveServerDetail)),
             &[
-                PromptButton::ok(self.i18n.text("remove_server_confirm")),
-                PromptButton::cancel(self.i18n.text("cancel")),
+                PromptButton::ok(self.i18n.text(Key::RemoveServerConfirm)),
+                PromptButton::cancel(self.i18n.text(Key::Cancel)),
             ],
             cx,
         );
@@ -4233,7 +4226,7 @@ impl SettingsWindow {
                 continue;
             };
             let (apply, remove) = (color.clone(), color.clone());
-            let hint: SharedString = self.i18n.text("palette_remove_hint").into();
+            let hint: SharedString = self.i18n.text(Key::PaletteRemoveHint).into();
             palette = palette.child(
                 div()
                     .id(("palette-color", index))
@@ -4263,7 +4256,7 @@ impl SettingsWindow {
             div().flex().flex_col().gap_2().child(palette).child(
                 settings_theme::button("palette-save", false, cx)
                     .when(!can_save, |button| button.opacity(0.5).cursor_default())
-                    .child(self.i18n.text("palette_save"))
+                    .child(self.i18n.text(Key::PaletteSave))
                     .when(can_save, |button| {
                         button.on_click(cx.listener(move |this, _, _, cx| {
                             let color = this
@@ -4281,38 +4274,38 @@ impl SettingsWindow {
     }
 
     /// The categories in list order; the last, Experimental, stands apart.
-    pub(crate) fn settings_tabs() -> Vec<(SettingsTab, &'static str, &'static str)> {
+    pub(crate) fn settings_tabs() -> Vec<(SettingsTab, &'static str, Key)> {
         let mut tabs = vec![
-            (SettingsTab::Connection, "connection-tab", "connection"),
+            (SettingsTab::Connection, "connection-tab", Key::Connection),
             (
                 SettingsTab::Application,
                 "application-tab",
-                "application_tab",
+                Key::ApplicationTab,
             ),
-            (SettingsTab::Appearance, "appearance-tab", "appearance"),
-            (SettingsTab::Keyboard, "keyboard-tab", "keyboard"),
+            (SettingsTab::Appearance, "appearance-tab", Key::Appearance),
+            (SettingsTab::Keyboard, "keyboard-tab", Key::Keyboard),
         ];
         tabs.extend([
             (
                 SettingsTab::Notifications,
                 "notifications-tab",
-                "notifications_tab",
+                Key::NotificationsTab,
             ),
-            (SettingsTab::Ircv3, "ircv3-tab", "ircv3_tab"),
+            (SettingsTab::Ircv3, "ircv3-tab", Key::Ircv3Tab),
             (
                 SettingsTab::ImageUpload,
                 "image-upload-tab",
-                "image_upload_tab",
+                Key::ImageUploadTab,
             ),
             (
                 SettingsTab::Credentials,
                 "credentials-tab",
-                "credentials_tab",
+                Key::CredentialsTab,
             ),
             (
                 SettingsTab::Experimental,
                 "experimental-tab",
-                "experimental_tab",
+                Key::ExperimentalTab,
             ),
         ]);
         tabs
@@ -4416,9 +4409,7 @@ impl SettingsWindow {
                 if this.autostart_generation == generation {
                     this.autostart = Some(status);
                 }
-                this.feedback = result
-                    .err()
-                    .map(|error| this.i18n.format("autostart_error", &[("error", &error)]));
+                this.feedback = result.err().map(|error| this.i18n.autostart_error(&error));
                 cx.notify();
             });
         })
@@ -4475,7 +4466,7 @@ impl SettingsWindow {
                         .border_b_1()
                         .border_color(theme.border)
                         .text_color(theme.warning)
-                        .child(self.i18n.text("credential_store_waiting")),
+                        .child(self.i18n.text(Key::CredentialStoreWaiting)),
                 )
             })
             .child(
@@ -4521,7 +4512,7 @@ impl Render for SettingsWindow {
         for image in self.icon_retired.drain(..) {
             let _ = window.drop_image(image);
         }
-        let title = self.i18n.text("settings_title");
+        let title = self.i18n.text(Key::SettingsTitle);
         let content = self.render_settings(window, cx).into_any_element();
         decorations::window_frame(window, cx, title, content)
     }
@@ -5053,6 +5044,7 @@ mod server_settings_tests {
 mod escape_tests {
     use super::{KeyError, KeyFileError, SecretKey, SettingsWindow, read_key_file};
     use crate::channel_settings_dialog::channel_encodings_allowed;
+    use crate::localization::Key;
     use cayenchat_model::names::CaseMapping;
     use cayenchat_storage::TextEncoding;
     use gpui::TestAppContext;
@@ -5173,12 +5165,12 @@ mod escape_tests {
                     .map(|(_, label)| label.clone())
             })
         };
-        let before = form.read_with(cx, |form, _| form.i18n.text("system_default"));
+        let before = form.read_with(cx, |form, _| form.i18n.text(Key::SystemDefault));
         assert_eq!(label(cx), Some(before.clone()));
         let after = cx.update(|window, cx| {
             form.update(cx, |form, cx| {
                 form.select_language(cayenchat_storage::Language::English, window, cx);
-                form.i18n.text("system_default")
+                form.i18n.text(Key::SystemDefault)
             })
         });
         assert_ne!(before, after);
@@ -5818,6 +5810,7 @@ mod escape_tests {
 #[cfg(test)]
 mod host_change_tests {
     use super::{Settings, SettingsWindow};
+    use crate::localization::Key;
     use cayenchat_storage::{Secret, SecretKey};
     use gpui::TestAppContext;
 
@@ -5881,7 +5874,7 @@ mod host_change_tests {
         // Cancelling changes neither the host nor the passwords.
         edit_host(&form, cx, "irc.new.example");
         assert!(cx.has_pending_prompt());
-        let cancel = form.read_with(cx, |form, _| form.i18n.text("cancel"));
+        let cancel = form.read_with(cx, |form, _| form.i18n.text(Key::Cancel));
         cx.simulate_prompt_answer(&cancel);
         cx.run_until_parked();
         assert_eq!(saved_host(&form, cx), "irc.old.example");
@@ -5899,7 +5892,7 @@ mod host_change_tests {
 
         // Confirming deletes them, keeps the SASL key and notes it all.
         edit_host(&form, cx, "irc.new.example");
-        let confirm = form.read_with(cx, |form, _| form.i18n.text("host_change_confirm"));
+        let confirm = form.read_with(cx, |form, _| form.i18n.text(Key::HostChangeConfirm));
         cx.simulate_prompt_answer(&confirm);
         cx.run_until_parked();
         assert_eq!(saved_host(&form, cx), "irc.new.example");
@@ -5944,7 +5937,7 @@ mod host_change_tests {
         });
 
         edit_host(&form, cx, "irc.new.example");
-        let confirm = form.read_with(cx, |form, _| form.i18n.text("host_change_confirm"));
+        let confirm = form.read_with(cx, |form, _| form.i18n.text(Key::HostChangeConfirm));
         cx.simulate_prompt_answer(&confirm);
         cx.run_until_parked();
         assert_eq!(saved_host(&form, cx), "irc.old.example");
@@ -6008,7 +6001,7 @@ mod host_change_tests {
         form.update(cx, |form, cx| form.save_servers(cx));
         cx.run_until_parked();
         assert!(cx.has_pending_prompt());
-        let cancel = form.read_with(cx, |form, _| form.i18n.text("cancel"));
+        let cancel = form.read_with(cx, |form, _| form.i18n.text(Key::Cancel));
         cx.simulate_prompt_answer(&cancel);
         cx.run_until_parked();
         assert_eq!(saved_host(&form, cx), "irc.old.example");
@@ -6028,7 +6021,7 @@ mod host_change_tests {
         type_host(&form, cx, "127.0.0.1");
         form.update(cx, |form, cx| form.save_servers(cx));
         cx.run_until_parked();
-        let confirm = form.read_with(cx, |form, _| form.i18n.text("host_change_confirm"));
+        let confirm = form.read_with(cx, |form, _| form.i18n.text(Key::HostChangeConfirm));
         cx.simulate_prompt_answer(&confirm);
         cx.run_until_parked();
         for key in [
@@ -6054,14 +6047,14 @@ mod host_change_tests {
 
         edit_host(&form, cx, "irc.new.example");
         assert!(cx.has_pending_prompt());
-        let cancel = form.read_with(cx, |form, _| form.i18n.text("cancel"));
+        let cancel = form.read_with(cx, |form, _| form.i18n.text(Key::Cancel));
         cx.simulate_prompt_answer(&cancel);
         cx.run_until_parked();
         assert_eq!(saved_host(&form, cx), "irc.old.example");
         assert!(store.contains(&SecretKey::channel_key(&id, "#a")).unwrap());
 
         edit_host(&form, cx, "irc.new.example");
-        let confirm = form.read_with(cx, |form, _| form.i18n.text("host_change_confirm"));
+        let confirm = form.read_with(cx, |form, _| form.i18n.text(Key::HostChangeConfirm));
         cx.simulate_prompt_answer(&confirm);
         cx.run_until_parked();
         assert_eq!(saved_host(&form, cx), "irc.new.example");
@@ -6084,14 +6077,14 @@ mod host_change_tests {
 
         edit_host(&form, cx, "irc.new.example");
         assert!(cx.has_pending_prompt());
-        let cancel = form.read_with(cx, |form, _| form.i18n.text("cancel"));
+        let cancel = form.read_with(cx, |form, _| form.i18n.text(Key::Cancel));
         cx.simulate_prompt_answer(&cancel);
         cx.run_until_parked();
         assert_eq!(saved_host(&form, cx), "irc.old.example");
         assert!(store.contains(&key).unwrap());
 
         edit_host(&form, cx, "irc.new.example");
-        let confirm = form.read_with(cx, |form, _| form.i18n.text("host_change_confirm"));
+        let confirm = form.read_with(cx, |form, _| form.i18n.text(Key::HostChangeConfirm));
         cx.simulate_prompt_answer(&confirm);
         cx.run_until_parked();
         assert_eq!(saved_host(&form, cx), "irc.new.example");

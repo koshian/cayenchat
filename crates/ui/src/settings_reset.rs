@@ -3,6 +3,7 @@
 //! one reset that covers exactly the settings it shows; it is disabled while
 //! they all have their default values.
 
+use crate::localization::Key;
 use cayenchat_storage::{Appearance, Ircv3Preferences, Settings};
 use gpui::{prelude::*, *};
 
@@ -264,11 +265,11 @@ impl SettingsWindow {
     ) {
         let answer = window.os_prompt(
             PromptLevel::Warning,
-            &self.i18n.text("reset_confirm_title"),
-            Some(&self.i18n.text("reset_confirm_detail")),
+            &self.i18n.text(Key::ResetConfirmTitle),
+            Some(&self.i18n.text(Key::ResetConfirmDetail)),
             &[
-                PromptButton::ok(self.i18n.text("reset_to_defaults")),
-                PromptButton::cancel(self.i18n.text("cancel")),
+                PromptButton::ok(self.i18n.text(Key::ResetToDefaults)),
+                PromptButton::cancel(self.i18n.text(Key::Cancel)),
             ],
             cx,
         );
@@ -288,7 +289,7 @@ impl SettingsWindow {
         let default = self.tab_is_default(tab, cx);
         let button = settings_theme::button("reset-defaults", false, cx)
             .debug_selector(|| "reset-defaults".into())
-            .child(self.i18n.text("reset_to_defaults"));
+            .child(self.i18n.text(Key::ResetToDefaults));
         div().flex().justify_start().mt_2().child(if default {
             button
                 .cursor_default()
@@ -309,6 +310,7 @@ impl SettingsWindow {
 
 #[cfg(test)]
 mod tests {
+    use crate::localization::Key;
     use cayenchat_storage::{Appearance, Notifications, ThemeMode};
 
     use super::{SettingsTab, SettingsWindow};
@@ -575,13 +577,13 @@ mod tests {
         // The reset waits for an answer; cancelling leaves everything.
         click(cx);
         assert!(cx.has_pending_prompt());
-        let cancel = form.read_with(cx, |form, _| form.i18n.text("cancel"));
+        let cancel = form.read_with(cx, |form, _| form.i18n.text(Key::Cancel));
         cx.simulate_prompt_answer(&cancel);
         cx.run_until_parked();
         assert!(!mentions(&form, cx) && marked(&form, cx));
 
         click(cx);
-        let confirm = form.read_with(cx, |form, _| form.i18n.text("reset_to_defaults"));
+        let confirm = form.read_with(cx, |form, _| form.i18n.text(Key::ResetToDefaults));
         cx.simulate_prompt_answer(&confirm);
         cx.run_until_parked();
         assert!(mentions(&form, cx) && !marked(&form, cx));

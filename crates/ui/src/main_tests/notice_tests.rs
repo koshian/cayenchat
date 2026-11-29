@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::ChatWindow;
+use crate::localization::Key;
 use cayenchat_irc_core::Event;
 use cayenchat_model::NetworkId;
 use gpui::{Focusable as _, TestAppContext};
@@ -24,7 +25,7 @@ fn a_failed_send_opens_one_dialog_and_keeps_the_draft(cx: &mut TestAppContext) {
     let (_, detail) = cx
         .pending_prompt()
         .expect("the failure is shown in a dialog");
-    let reason = chat.read_with(cx, |chat, _| chat.i18n.text("not_connected"));
+    let reason = chat.read_with(cx, |chat, _| chat.i18n.text(Key::NotConnected));
     assert!(detail.contains(&reason), "{detail}");
 
     // The same failure again while the dialog is open adds nothing.

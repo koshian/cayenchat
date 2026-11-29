@@ -3,6 +3,7 @@
 //! has now. A key is changed by pressing the new combination (#114); a change
 //! can be undone for one action or for all of them.
 
+use crate::localization::Key;
 use gpui::App;
 use gpui_component::setting::{SettingGroup, SettingItem, SettingPage};
 
@@ -21,7 +22,7 @@ use gpui::{prelude::*, *};
 pub(crate) struct ShortcutRecording {
     action: &'static str,
     /// Why the last key pressed was refused, as a text key.
-    notice: Option<&'static str>,
+    notice: Option<Key>,
     /// Ends the recording when dropped.
     _subscription: Subscription,
 }
@@ -29,7 +30,10 @@ pub(crate) struct ShortcutRecording {
 impl SettingsWindow {
     /// The text of an action's name.
     fn shortcut_name(&self, id: &str) -> String {
-        self.i18n.text(&format!("shortcut_{id}"))
+        shortcuts::ACTIONS
+            .iter()
+            .find(|action| action.id == id)
+            .map_or_else(|| id.to_owned(), |action| self.i18n.text(action.name))
     }
 
     /// Warnings for the keys `action` has now: keys shared with another action
@@ -44,11 +48,11 @@ impl SettingsWindow {
             }
             for owner in &conflict.owners {
                 match owner {
-                    Owner::Action(other) if *other != action.id => warnings.push(self.i18n.format(
-                        "shortcut_conflict_action",
-                        &[("other", &self.shortcut_name(other))],
-                    )),
-                    Owner::Fixed => warnings.push(self.i18n.text("shortcut_conflict_fixed")),
+                    Owner::Action(other) if *other != action.id => warnings.push(
+                        self.i18n
+                            .shortcut_conflict_action(&self.shortcut_name(other)),
+                    ),
+                    Owner::Fixed => warnings.push(self.i18n.text(Key::ShortcutConflictFixed)),
                     Owner::Action(_) => {}
                 }
             }
@@ -58,8 +62,8 @@ impl SettingsWindow {
                 continue;
             };
             match shortcuts::caution(&keystroke) {
-                Some(Caution::VoiceOver) => warnings.push(self.i18n.text("shortcut_voiceover")),
-                Some(Caution::AltGr) => warnings.push(self.i18n.text("shortcut_altgr")),
+                Some(Caution::VoiceOver) => warnings.push(self.i18n.text(Key::ShortcutVoiceover)),
+                Some(Caution::AltGr) => warnings.push(self.i18n.text(Key::ShortcutAltgr)),
                 None => {}
             }
         }
@@ -132,8 +136,8 @@ impl SettingsWindow {
             Recorded::Rejected(reason) => {
                 if let Some(recording) = &mut self.shortcut_recording {
                     recording.notice = Some(match reason {
-                        Rejection::NeedsModifier => "shortcut_needs_modifier",
-                        Rejection::TypesText => "shortcut_types_text",
+                        Rejection::NeedsModifier => Key::ShortcutNeedsModifier,
+                        Rejection::TypesText => Key::ShortcutTypesText,
                     });
                 }
             }
@@ -184,9 +188,9 @@ impl SettingsWindow {
                                     Some(key) => self.i18n.text(key),
                                     // A new key replaces every key the action has now.
                                     None if shortcuts::keys(action, overrides).len() > 1 => {
-                                        self.i18n.text("shortcut_press_replaces")
+                                        self.i18n.text(Key::ShortcutPressReplaces)
                                     }
-                                    None => self.i18n.text("shortcut_press"),
+                                    None => self.i18n.text(Key::ShortcutPress),
                                 })
                         }
                         None => div().child(keys),
@@ -209,7 +213,7 @@ impl SettingsWindow {
             .child(
                 settings_theme::button(("shortcut-change", index), recording.is_some(), cx)
                     .debug_selector(move || format!("shortcut-change-{id}"))
-                    .child(self.i18n.text("shortcut_change"))
+                    .child(self.i18n.text(Key::ShortcutChange))
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.toggle_shortcut_recording(id, cx)),
                     ),
@@ -218,7 +222,7 @@ impl SettingsWindow {
                 slot.child(
                     settings_theme::button(("shortcut-reset", index), false, cx)
                         .debug_selector(move || format!("shortcut-reset-{id}"))
-                        .child(self.i18n.text("shortcut_reset"))
+                        .child(self.i18n.text(Key::ShortcutReset))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.settings.values.keybindings.remove(id);
                             if this
@@ -243,8 +247,8 @@ impl SettingsWindow {
             .map(|(index, action)| {
                 field_item(
                     this,
-                    self.shortcut_name(action.id),
-                    self.i18n.text(&format!("shortcut_{}_hint", action.id)),
+                    self.i18n.text(action.name),
+                    self.i18n.text(action.hint),
                     move |this, _, cx| this.shortcut_control(index, action, cx).into_any_element(),
                 )
             })
@@ -267,18 +271,18 @@ impl SettingsWindow {
             sending.push(element_item(this, |this, _, cx| {
                 div()
                     .text_color(settings_theme::palette(cx).warning)
-                    .child(this.i18n.text("notice_key_clash"))
+                    .child(this.i18n.text(Key::NoticeKeyClash))
                     .into_any_element()
             }));
         }
-        let mut groups = vec![group(i18n.text("group_keys_send"), None, sending)];
+        let mut groups = vec![group(i18n.text(Key::GroupKeysSend), None, sending)];
         let editing = self.kit_table(settings_items::KEYBOARD_MODIFIERS, this);
         if !editing.is_empty() {
-            groups.push(group(i18n.text("group_keys_editing"), None, editing));
+            groups.push(group(i18n.text(Key::GroupKeysEditing), None, editing));
         }
         groups.push(group(
-            i18n.text("group_keys_shortcuts"),
-            Some(i18n.text("shortcut_list_hint")),
+            i18n.text(Key::GroupKeysShortcuts),
+            Some(i18n.text(Key::ShortcutListHint)),
             self.shortcut_items(this),
         ));
         groups.push(SettingGroup::new().item(footer_item(this, SettingsTab::Keyboard)));
@@ -288,6 +292,7 @@ impl SettingsWindow {
 
 #[cfg(test)]
 mod tests {
+    use crate::localization::Key;
     use gpui::{Entity, Keystroke};
 
     use super::{Recorded, SettingsWindow, shortcuts};
@@ -299,11 +304,8 @@ mod tests {
         for language in [Language::Japanese, Language::English] {
             let i18n = crate::localization::Localizer::new(language);
             for action in shortcuts::ACTIONS {
-                for key in [
-                    format!("shortcut_{}", action.id),
-                    format!("shortcut_{}_hint", action.id),
-                ] {
-                    assert_ne!(i18n.text(&key), key, "{language:?} lacks {key}");
+                for key in [action.name, action.hint] {
+                    assert_ne!(i18n.text(key), key.as_str(), "{language:?} lacks {key}");
                 }
             }
         }
@@ -373,7 +375,7 @@ mod tests {
                 form.request_reset(SettingsTab::Keyboard, window, cx)
             })
         });
-        let confirm = form.read_with(cx, |form, _| form.i18n.text("reset_to_defaults"));
+        let confirm = form.read_with(cx, |form, _| form.i18n.text(Key::ResetToDefaults));
         cx.simulate_prompt_answer(&confirm);
         cx.run_until_parked();
         assert!(overrides(&form, cx).is_empty());

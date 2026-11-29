@@ -7,6 +7,7 @@
 //! result preview, the buttons and the upload: the selected square is
 //! uploaded, shrunk, and then sent to the server.
 
+use crate::localization::Key;
 use std::sync::Arc;
 
 use cayenchat_media::{
@@ -73,11 +74,11 @@ fn square(region: Region) -> Crop {
 }
 
 /// The localization key explaining why an image cannot be edited.
-pub(crate) fn open_error_key(error: &LoadError) -> &'static str {
+pub(crate) fn open_error_key(error: &LoadError) -> Key {
     match error {
-        LoadError::Unsupported => "ircv3_avatar_edit_unsupported",
-        LoadError::TooLarge => "ircv3_avatar_edit_too_large",
-        _ => "ircv3_avatar_edit_unreadable",
+        LoadError::Unsupported => Key::Ircv3AvatarEditUnsupported,
+        LoadError::TooLarge => Key::Ircv3AvatarEditTooLarge,
+        _ => Key::Ircv3AvatarEditUnreadable,
     }
 }
 
@@ -148,7 +149,7 @@ impl SettingsWindow {
                             div().flex().flex_col().gap_1().child(result).child(
                                 div()
                                     .text_color(theme.text_secondary)
-                                    .child(self.i18n.text("ircv3_avatar_edit_result")),
+                                    .child(self.i18n.text(Key::Ircv3AvatarEditResult)),
                             ),
                         ),
                 )
@@ -157,12 +158,7 @@ impl SettingsWindow {
                         .child(
                             settings_theme::button("avatar-editor-upload", true, cx)
                                 .debug_selector(|| "avatar-editor-upload".into())
-                                .child(
-                                    self.i18n.format(
-                                        "ircv3_avatar_edit_upload",
-                                        &[("provider", provider)],
-                                    ),
-                                )
+                                .child(self.i18n.ircv3_avatar_edit_upload(provider))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.upload_edited_avatar(registers, cx)
                                 })),
@@ -170,7 +166,7 @@ impl SettingsWindow {
                         .child(
                             settings_theme::button("avatar-editor-reset", false, cx)
                                 .debug_selector(|| "avatar-editor-reset".into())
-                                .child(self.i18n.text("ircv3_avatar_edit_reset"))
+                                .child(self.i18n.text(Key::Ircv3AvatarEditReset))
                                 .when(whole, |b| b.opacity(0.5))
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     crop_editor.update(cx, |editor, cx| {
@@ -181,7 +177,7 @@ impl SettingsWindow {
                         )
                         .child(
                             settings_theme::button("avatar-editor-cancel", false, cx)
-                                .child(self.i18n.text("cancel"))
+                                .child(self.i18n.text(Key::Cancel))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.avatar_editor = None;
                                     cx.notify();

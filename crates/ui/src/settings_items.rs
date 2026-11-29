@@ -13,6 +13,7 @@
 //! snapshot is taken; the autosave, "Restore Defaults" and the localised
 //! placeholders all go through the same table.
 
+use crate::localization::Key;
 use cayenchat_app::notifications;
 use cayenchat_storage::{
     ChannelNumberModifier, DEFAULT_LINE_HEIGHT_PERCENT, LinuxDisplay, MAX_BACKGROUND_BLUR_RADIUS,
@@ -66,7 +67,7 @@ pub(crate) enum Control {
     /// text into the settings and says why it cannot (nothing is changed on
     /// an error).
     Text {
-        placeholder_key: &'static str,
+        placeholder_key: Key,
         show: fn(&Settings) -> String,
         store: fn(&mut Settings, &str) -> Result<(), String>,
     },
@@ -85,7 +86,7 @@ pub(crate) enum Control {
         suffix: &'static str,
         get: fn(&Settings) -> u32,
         set: fn(&mut Settings, u32),
-        reset: Option<(&'static str, u32)>,
+        reset: Option<(Key, u32)>,
     },
     /// Explanatory text under the row above.
     Note,
@@ -94,7 +95,7 @@ pub(crate) enum Control {
 /// One choice of a [`Control::Choice`]: its label and how it is read from
 /// and written to [`Settings`].
 pub(crate) struct ChoiceOption {
-    pub label_key: &'static str,
+    pub label_key: Key,
     pub is_selected: fn(&Settings) -> bool,
     pub select: fn(&mut Settings),
 }
@@ -102,7 +103,7 @@ pub(crate) struct ChoiceOption {
 /// `option!("label_key", field.path = Value)` declares a [`ChoiceOption`]
 /// that is selected while the field equals the value.
 macro_rules! option {
-    ($key:literal, $($field:ident).+ = $value:expr) => {
+    ($key:expr, $($field:ident).+ = $value:expr) => {
         ChoiceOption {
             label_key: $key,
             is_selected: |s| s.$($field).+ == $value,
@@ -116,18 +117,18 @@ pub(crate) struct Item {
     /// Stable id of the row; also keys the text field of a `Text` control.
     pub id: &'static str,
     /// Localization key of the label (the note's text for `Note`).
-    pub label_key: &'static str,
+    pub label_key: Key,
     pub control: Control,
     /// Whether the platform shows it.
     pub visible: bool,
     /// When set, the row is usable only while this holds.
     pub enabled_when: Option<fn(&Settings) -> bool>,
     /// Localization key of the gray line under the label of a row (#622).
-    pub hint_key: Option<&'static str>,
+    pub hint_key: Option<Key>,
 }
 
 impl Item {
-    const fn new(id: &'static str, label_key: &'static str, control: Control) -> Self {
+    const fn new(id: &'static str, label_key: Key, control: Control) -> Self {
         Self {
             id,
             label_key,
@@ -139,22 +140,18 @@ impl Item {
     }
 
     /// Adds the gray description line under the row's label.
-    const fn hint(mut self, key: &'static str) -> Self {
+    const fn hint(mut self, key: Key) -> Self {
         self.hint_key = Some(key);
         self
     }
 
-    const fn select(
-        id: &'static str,
-        label_key: &'static str,
-        options: &'static [ChoiceOption],
-    ) -> Self {
+    const fn select(id: &'static str, label_key: Key, options: &'static [ChoiceOption]) -> Self {
         Self::new(id, label_key, Control::Select(options))
     }
 
     const fn toggle(
         id: &'static str,
-        label_key: &'static str,
+        label_key: Key,
         get: fn(&Settings) -> bool,
         set: fn(&mut Settings, bool),
     ) -> Self {
@@ -163,8 +160,8 @@ impl Item {
 
     const fn text(
         id: &'static str,
-        label_key: &'static str,
-        placeholder_key: &'static str,
+        label_key: Key,
+        placeholder_key: Key,
         show: fn(&Settings) -> String,
         store: fn(&mut Settings, &str) -> Result<(), String>,
     ) -> Self {
@@ -179,17 +176,13 @@ impl Item {
         )
     }
 
-    const fn choice(
-        id: &'static str,
-        label_key: &'static str,
-        options: &'static [ChoiceOption],
-    ) -> Self {
+    const fn choice(id: &'static str, label_key: Key, options: &'static [ChoiceOption]) -> Self {
         Self::new(id, label_key, Control::Choice(options))
     }
 
     const fn slider(
         id: &'static str,
-        label_key: &'static str,
+        label_key: Key,
         range: (u32, u32),
         suffix: &'static str,
         get: fn(&Settings) -> u32,
@@ -210,14 +203,14 @@ impl Item {
     }
 
     /// Adds a button to a slider that writes `value` (labelled `label_key`).
-    const fn with_reset(mut self, label_key: &'static str, value: u32) -> Self {
+    const fn with_reset(mut self, label_key: Key, value: u32) -> Self {
         if let Control::Slider { reset, .. } = &mut self.control {
             *reset = Some((label_key, value));
         }
         self
     }
 
-    const fn note(id: &'static str, text_key: &'static str) -> Self {
+    const fn note(id: &'static str, text_key: Key) -> Self {
         Self::new(id, text_key, Control::Note)
     }
 
@@ -246,42 +239,42 @@ fn notifications_on(settings: &Settings) -> bool {
 pub(crate) const NOTIFICATIONS_DESKTOP: &[Item] = &[
     Item::toggle(
         "notifications-enabled",
-        "notifications_enabled",
+        Key::NotificationsEnabled,
         |s| s.notifications.enabled,
         |s, on| s.notifications.enabled = on,
     )
-    .hint("notifications_enabled_hint"),
+    .hint(Key::NotificationsEnabledHint),
     Item::toggle(
         "notify-mentions",
-        "notify_mentions",
+        Key::NotifyMentions,
         |s| s.notifications.mentions,
         |s, on| s.notifications.mentions = on,
     )
-    .hint("notify_mentions_hint")
+    .hint(Key::NotifyMentionsHint)
     .enabled_when(notifications_on),
     Item::toggle(
         "notify-private-messages",
-        "notify_private_messages",
+        Key::NotifyPrivateMessages,
         |s| s.notifications.private_messages,
         |s, on| s.notifications.private_messages = on,
     )
-    .hint("notify_private_messages_hint")
+    .hint(Key::NotifyPrivateMessagesHint)
     .enabled_when(notifications_on),
     Item::toggle(
         "notify-keywords",
-        "notify_keywords",
+        Key::NotifyKeywords,
         |s| s.notifications.keyword_alerts,
         |s, on| s.notifications.keyword_alerts = on,
     )
-    .hint("notify_keywords_hint")
+    .hint(Key::NotifyKeywordsHint)
     .enabled_when(notifications_on),
     Item::toggle(
         "notify-sound",
-        "notify_sound",
+        Key::NotifySound,
         |s| s.notifications.sound,
         |s, on| s.notifications.sound = on,
     )
-    .hint("notify_sound_hint")
+    .hint(Key::NotifySoundHint)
     .enabled_when(notifications_on)
     .only_if(cfg!(target_os = "windows")),
 ];
@@ -290,26 +283,26 @@ pub(crate) const NOTIFICATIONS_DESKTOP: &[Item] = &[
 pub(crate) const NOTIFICATIONS_KEYWORDS: &[Item] = &[
     Item::text(
         "keywords",
-        "keywords",
-        "keywords_placeholder",
+        Key::Keywords,
+        Key::KeywordsPlaceholder,
         |s| s.notifications.keywords.join(", "),
         |s, text| {
             s.notifications.keywords = notifications::parse_keywords(text);
             Ok(())
         },
     )
-    .hint("keywords_hint"),
+    .hint(Key::KeywordsHint),
     Item::text(
         "exclude-keywords",
-        "exclude_keywords",
-        "exclude_keywords_placeholder",
+        Key::ExcludeKeywords,
+        Key::ExcludeKeywordsPlaceholder,
         |s| s.notifications.exclude_keywords.join(", "),
         |s, text| {
             s.notifications.exclude_keywords = notifications::parse_keywords(text);
             Ok(())
         },
     )
-    .hint("exclude_keywords_hint"),
+    .hint(Key::ExcludeKeywordsHint),
 ];
 
 /// The Window group of the Application tab: where and how the windows
@@ -318,40 +311,40 @@ pub(crate) const NOTIFICATIONS_KEYWORDS: &[Item] = &[
 pub(crate) const APPLICATION_WINDOW: &[Item] = &[
     Item::toggle(
         "always-on-top",
-        "always_on_top",
+        Key::AlwaysOnTop,
         |s| s.always_on_top,
         |s, on| s.always_on_top = on,
     )
-    .hint("always_on_top_hint")
+    .hint(Key::AlwaysOnTopHint)
     .only_if(cfg!(target_os = "windows")),
     Item::toggle(
         "restore-window-layout",
-        "restore_window_layout",
+        Key::RestoreWindowLayout,
         |s| s.restore_window_layout,
         |s, on| s.restore_window_layout = on,
     )
-    .hint("restore_window_layout_hint"),
+    .hint(Key::RestoreWindowLayoutHint),
     // macOS has its own menu bar that is always shown.
     Item::toggle(
         "menu-bar-auto-hide",
-        "menu_bar_auto_hide",
+        Key::MenuBarAutoHide,
         |s| s.menu_bar_auto_hide,
         |s, on| s.menu_bar_auto_hide = on,
     )
-    .hint("menu_bar_auto_hide_hint")
+    .hint(Key::MenuBarAutoHideHint)
     .only_if(!cfg!(target_os = "macos")),
     Item::choice(
         "linux_display",
-        "linux_display",
+        Key::LinuxDisplay,
         &[
             option!(
-                "linux_display_wayland",
+                Key::LinuxDisplayWayland,
                 linux_display = LinuxDisplay::Wayland
             ),
-            option!("linux_display_x11", linux_display = LinuxDisplay::X11),
+            option!(Key::LinuxDisplayX11, linux_display = LinuxDisplay::X11),
         ],
     )
-    .hint("linux_display_hint")
+    .hint(Key::LinuxDisplayHint)
     .only_if(cfg!(unix_desktop)),
 ];
 
@@ -360,47 +353,47 @@ pub(crate) const APPLICATION_WINDOW: &[Item] = &[
 pub(crate) const APPLICATION_BEHAVIOR: &[Item] = &[
     Item::toggle(
         "confirm-quit",
-        "confirm_quit",
+        Key::ConfirmQuit,
         |s| s.confirm_quit,
         |s, on| s.confirm_quit = on,
     )
-    .hint("confirm_quit_hint"),
+    .hint(Key::ConfirmQuitHint),
     Item::toggle(
         "confirm-multiline-paste",
-        "confirm_multiline_paste",
+        Key::ConfirmMultilinePaste,
         |s| s.confirm_multiline_paste,
         |s, on| s.confirm_multiline_paste = on,
     )
-    .hint("confirm_multiline_paste_hint"),
+    .hint(Key::ConfirmMultilinePasteHint),
     Item::toggle(
         "confirm-server-dblclick-disconnect",
-        "confirm_server_dblclick_disconnect",
+        Key::ConfirmServerDblclickDisconnect,
         |s| s.confirm_server_dblclick_disconnect,
         |s, on| s.confirm_server_dblclick_disconnect = on,
     )
-    .hint("confirm_server_dblclick_disconnect_hint"),
+    .hint(Key::ConfirmServerDblclickDisconnectHint),
     Item::toggle(
         "confirm-channel-dblclick-part",
-        "confirm_channel_dblclick_part",
+        Key::ConfirmChannelDblclickPart,
         |s| s.confirm_channel_dblclick_part,
         |s, on| s.confirm_channel_dblclick_part = on,
     )
-    .hint("confirm_channel_dblclick_part_hint"),
+    .hint(Key::ConfirmChannelDblclickPartHint),
     Item::select(
         "unread_log_position",
-        "unread_log_position",
+        Key::UnreadLogPosition,
         &[
             option!(
-                "unread_log_position_previous",
+                Key::UnreadLogPositionPrevious,
                 unread_log_position = UnreadLogPosition::Previous
             ),
             option!(
-                "unread_log_position_latest",
+                Key::UnreadLogPositionLatest,
                 unread_log_position = UnreadLogPosition::Latest
             ),
         ],
     )
-    .hint("unread_log_position_hint"),
+    .hint(Key::UnreadLogPositionHint),
 ];
 
 /// The conversation log switches of the Application tab. The folder and its
@@ -408,18 +401,18 @@ pub(crate) const APPLICATION_BEHAVIOR: &[Item] = &[
 pub(crate) const APPLICATION_LOG: &[Item] = &[
     Item::toggle(
         "conversation-log-channels",
-        "conversation_log_channels",
+        Key::ConversationLogChannels,
         |s| s.conversation_log.channels,
         |s, on| s.conversation_log.channels = on,
     )
-    .hint("conversation_log_channels_hint"),
+    .hint(Key::ConversationLogChannelsHint),
     Item::toggle(
         "conversation-log-private",
-        "conversation_log_private",
+        Key::ConversationLogPrivate,
         |s| s.conversation_log.private,
         |s, on| s.conversation_log.private = on,
     )
-    .hint("conversation_log_private_hint"),
+    .hint(Key::ConversationLogPrivateHint),
 ];
 
 /// The send and notice key rows of the Keyboard tab. The clash warning
@@ -427,24 +420,24 @@ pub(crate) const APPLICATION_LOG: &[Item] = &[
 pub(crate) const KEYBOARD_SEND: &[Item] = &[
     Item::choice(
         "send_key",
-        "send_key",
+        Key::SendKey,
         &[
-            option!("send_key_enter", send_key = SendKey::Enter),
-            option!("send_key_ctrl_enter", send_key = SendKey::CtrlEnter),
-            option!("send_key_double_enter", send_key = SendKey::DoubleEnter),
+            option!(Key::SendKeyEnter, send_key = SendKey::Enter),
+            option!(Key::SendKeyCtrlEnter, send_key = SendKey::CtrlEnter),
+            option!(Key::SendKeyDoubleEnter, send_key = SendKey::DoubleEnter),
         ],
     ),
-    Item::note("send-key-hint", "send_key_hint"),
+    Item::note("send-key-hint", Key::SendKeyHint),
     Item::choice(
         "notice_key",
-        "notice_key",
+        Key::NoticeKey,
         &[
-            option!("notice_key_off", notice_key = NoticeKey::Off),
-            option!("notice_key_ctrl_enter", notice_key = NoticeKey::CtrlEnter),
-            option!("notice_key_alt_enter", notice_key = NoticeKey::AltEnter),
+            option!(Key::NoticeKeyOff, notice_key = NoticeKey::Off),
+            option!(Key::NoticeKeyCtrlEnter, notice_key = NoticeKey::CtrlEnter),
+            option!(Key::NoticeKeyAltEnter, notice_key = NoticeKey::AltEnter),
         ],
     ),
-    Item::note("notice-key-hint", "notice_key_hint"),
+    Item::note("notice-key-hint", Key::NoticeKeyHint),
 ];
 
 /// The channel number modifier (not macOS) and text key theme (Linux and
@@ -453,18 +446,18 @@ pub(crate) const KEYBOARD_SEND: &[Item] = &[
 pub(crate) const KEYBOARD_MODIFIERS: &[Item] = &[
     Item::choice(
         "channel_number_modifier",
-        "channel_number_modifier",
+        Key::ChannelNumberModifier,
         &[
             option!(
-                "channel_number_modifier_ctrl",
+                Key::ChannelNumberModifierCtrl,
                 channel_number_modifier = ChannelNumberModifier::Ctrl
             ),
             option!(
-                "channel_number_modifier_alt",
+                Key::ChannelNumberModifierAlt,
                 channel_number_modifier = ChannelNumberModifier::Alt
             ),
             option!(
-                "channel_number_modifier_super",
+                Key::ChannelNumberModifierSuper,
                 channel_number_modifier = ChannelNumberModifier::Super
             ),
         ],
@@ -472,23 +465,23 @@ pub(crate) const KEYBOARD_MODIFIERS: &[Item] = &[
     .only_if(!cfg!(target_os = "macos")),
     Item::note(
         "channel-number-modifier-hint",
-        "channel_number_modifier_hint",
+        Key::ChannelNumberModifierHint,
     )
     .only_if(!cfg!(target_os = "macos")),
     Item::choice(
         "text_key_theme",
-        "text_key_theme",
+        Key::TextKeyTheme,
         &[
-            option!("text_key_theme_auto", text_key_theme = TextKeyTheme::Auto),
+            option!(Key::TextKeyThemeAuto, text_key_theme = TextKeyTheme::Auto),
             option!(
-                "text_key_theme_standard",
+                Key::TextKeyThemeStandard,
                 text_key_theme = TextKeyTheme::Standard
             ),
-            option!("text_key_theme_emacs", text_key_theme = TextKeyTheme::Emacs),
+            option!(Key::TextKeyThemeEmacs, text_key_theme = TextKeyTheme::Emacs),
         ],
     )
     .only_if(cfg!(unix_desktop)),
-    Item::note("text-key-theme-hint", "text_key_theme_hint").only_if(cfg!(unix_desktop)),
+    Item::note("text-key-theme-hint", Key::TextKeyThemeHint).only_if(cfg!(unix_desktop)),
 ];
 
 /// The Text and links group of the Application tab: how links and text in
@@ -496,40 +489,40 @@ pub(crate) const KEYBOARD_MODIFIERS: &[Item] = &[
 pub(crate) const APPLICATION_TEXT: &[Item] = &[
     Item::toggle(
         "image-previews",
-        "image_previews",
+        Key::ImagePreviews,
         |s| s.appearance.image_previews,
         |s, on| s.appearance.image_previews = on,
     )
-    .hint("image_previews_hint"),
+    .hint(Key::ImagePreviewsHint),
     Item::toggle(
         "compact-urls",
-        "compact_urls",
+        Key::CompactUrls,
         |s| s.appearance.compact_urls,
         |s, on| s.appearance.compact_urls = on,
     )
-    .hint("compact_urls_hint"),
+    .hint(Key::CompactUrlsHint),
     Item::toggle(
         "decode-char-refs",
-        "decode_char_refs",
+        Key::DecodeCharRefs,
         |s| s.appearance.decode_char_refs,
         |s, on| s.appearance.decode_char_refs = on,
     )
-    .hint("decode_char_refs_hint"),
+    .hint(Key::DecodeCharRefsHint),
     // The Connection tab shows this switch too; both edit the same value.
     Item::toggle(
         "reiwa-mode",
-        "reiwa_mode",
+        Key::ReiwaMode,
         |s| s.appearance.reiwa_mode,
         |s, on| s.appearance.reiwa_mode = on,
     )
-    .hint("reiwa_mode_hint"),
+    .hint(Key::ReiwaModeHint),
     Item::toggle(
         "shorten-amazon-urls",
-        "shorten_amazon_urls",
+        Key::ShortenAmazonUrls,
         |s| s.shorten_amazon_urls,
         |s, on| s.shorten_amazon_urls = on,
     )
-    .hint("shorten_amazon_urls_hint"),
+    .hint(Key::ShortenAmazonUrlsHint),
 ];
 
 /// The automatic phrase row of the Experimental tab. The debug log rows
@@ -537,39 +530,39 @@ pub(crate) const APPLICATION_TEXT: &[Item] = &[
 pub(crate) const EXPERIMENTAL: &[Item] = &[
     Item::toggle(
         "auto-phrase-toggle",
-        "auto_phrase",
+        Key::AutoPhrase,
         |s| s.experimental.auto_phrase,
         |s, on| s.experimental.auto_phrase = on,
     ),
-    Item::note("auto-phrase-hint", "auto_phrase_hint"),
+    Item::note("auto-phrase-hint", Key::AutoPhraseHint),
 ];
 
 /// The theme mode row at the top of the Appearance tab. The color, opacity,
 /// font and wallpaper rows are their own widgets.
 pub(crate) const APPEARANCE_THEME: &[Item] = &[Item::select(
     "theme",
-    "theme",
+    Key::Theme,
     &[
-        option!("theme_system", theme = ThemeMode::System),
-        option!("theme_light", theme = ThemeMode::Light),
-        option!("theme_dark", theme = ThemeMode::Dark),
+        option!(Key::ThemeSystem, theme = ThemeMode::System),
+        option!(Key::ThemeLight, theme = ThemeMode::Light),
+        option!(Key::ThemeDark, theme = ThemeMode::Dark),
     ],
 )
-.hint("theme_hint_select")];
+.hint(Key::ThemeHintSelect)];
 
 /// The alternate rows switch of the Appearance tab, drawn after the colors.
 pub(crate) const APPEARANCE_ROWS: &[Item] = &[Item::toggle(
     "alternate-rows",
-    "alternate_rows",
+    Key::AlternateRows,
     |s| s.appearance.alternate_rows,
     |s, on| s.appearance.alternate_rows = on,
 )
-.hint("alternate_rows_hint")];
+.hint(Key::AlternateRowsHint)];
 
 /// A pane background opacity slider of the Appearance tab (a percentage from
 /// the pane minimum to 100), drawn after the pane's colors.
 macro_rules! opacity_table {
-    ($name:ident, $id:literal, $key:literal, $hint:literal, $min:expr, $field:ident) => {
+    ($name:ident, $id:literal, $key:expr, $hint:expr, $min:expr, $field:ident) => {
         pub(crate) const $name: &[Item] = &[Item::slider(
             $id,
             $key,
@@ -585,32 +578,32 @@ macro_rules! opacity_table {
 opacity_table!(
     OPACITY_MEMBER_LIST,
     "member-list-opacity",
-    "member_list_opacity",
-    "member_list_opacity_hint",
+    Key::MemberListOpacity,
+    Key::MemberListOpacityHint,
     MIN_PANE_OPACITY,
     member_list_opacity
 );
 opacity_table!(
     OPACITY_CHANNEL_TREE,
     "channel-tree-opacity",
-    "channel_tree_opacity",
-    "channel_tree_opacity_hint",
+    Key::ChannelTreeOpacity,
+    Key::ChannelTreeOpacityHint,
     MIN_PANE_OPACITY,
     channel_tree_opacity
 );
 opacity_table!(
     OPACITY_CHANNEL_LOG,
     "channel-log-opacity",
-    "channel_log_opacity",
-    "channel_log_opacity_hint",
+    Key::ChannelLogOpacity,
+    Key::ChannelLogOpacityHint,
     MIN_PANE_OPACITY,
     channel_log_opacity
 );
 opacity_table!(
     OPACITY_COMBINED_LOG,
     "combined-log-opacity",
-    "combined_log_opacity",
-    "combined_log_opacity_hint",
+    Key::CombinedLogOpacity,
+    Key::CombinedLogOpacityHint,
     MIN_PANE_OPACITY,
     combined_log_opacity
 );
@@ -618,8 +611,8 @@ opacity_table!(
 opacity_table!(
     OPACITY_URL_TOOLTIP,
     "url-tooltip-opacity",
-    "url_tooltip_opacity",
-    "url_tooltip_opacity_hint",
+    Key::UrlTooltipOpacity,
+    Key::UrlTooltipOpacityHint,
     MIN_URL_TOOLTIP_OPACITY,
     url_tooltip_opacity
 );
@@ -628,7 +621,7 @@ opacity_table!(
 /// the platform lets the app choose it.
 pub(crate) const BLUR_RADIUS: &[Item] = &[Item::slider(
     "background-blur-radius",
-    "background_blur_radius",
+    Key::BackgroundBlurRadius,
     (
         MIN_BACKGROUND_BLUR_RADIUS as u32,
         MAX_BACKGROUND_BLUR_RADIUS as u32,
@@ -637,13 +630,13 @@ pub(crate) const BLUR_RADIUS: &[Item] = &[Item::slider(
     |s| u32::from(s.appearance.background_blur_radius),
     |s, v| s.appearance.background_blur_radius = v as u8,
 )
-.hint("background_blur_radius_hint")];
+.hint(Key::BackgroundBlurRadiusHint)];
 
 /// The line height of the channel log and of the combined log (#953), each
 /// with a button back to the default.
 pub(crate) const LINE_HEIGHT_CHANNEL_LOG: &[Item] = &[Item::slider(
     "channel-log-line-height",
-    "channel_log_line_height",
+    Key::ChannelLogLineHeight,
     (
         MIN_LINE_HEIGHT_PERCENT as u32,
         MAX_LINE_HEIGHT_PERCENT as u32,
@@ -652,12 +645,12 @@ pub(crate) const LINE_HEIGHT_CHANNEL_LOG: &[Item] = &[Item::slider(
     |s| u32::from(s.appearance.channel_log_line_height),
     |s, v| s.appearance.channel_log_line_height = v as u16,
 )
-.with_reset("line_height_reset", DEFAULT_LINE_HEIGHT_PERCENT as u32)
-.hint("channel_log_line_height_hint")];
+.with_reset(Key::LineHeightReset, DEFAULT_LINE_HEIGHT_PERCENT as u32)
+.hint(Key::ChannelLogLineHeightHint)];
 
 pub(crate) const LINE_HEIGHT_COMBINED_LOG: &[Item] = &[Item::slider(
     "combined-log-line-height",
-    "combined_log_line_height",
+    Key::CombinedLogLineHeight,
     (
         MIN_LINE_HEIGHT_PERCENT as u32,
         MAX_LINE_HEIGHT_PERCENT as u32,
@@ -666,8 +659,8 @@ pub(crate) const LINE_HEIGHT_COMBINED_LOG: &[Item] = &[Item::slider(
     |s| u32::from(s.appearance.combined_log_line_height),
     |s, v| s.appearance.combined_log_line_height = v as u16,
 )
-.with_reset("line_height_reset", DEFAULT_LINE_HEIGHT_PERCENT as u32)
-.hint("combined_log_line_height_hint")];
+.with_reset(Key::LineHeightReset, DEFAULT_LINE_HEIGHT_PERCENT as u32)
+.hint(Key::CombinedLogLineHeightHint)];
 
 /// Every table; the shared code visits the text fields and sliders of all of
 /// them.
@@ -719,7 +712,7 @@ impl SettingsForm {
                     return None;
                 };
                 let text = show(values);
-                let placeholder = i18n.text(placeholder_key);
+                let placeholder = i18n.text(*placeholder_key);
                 Some((
                     item.id,
                     cx.new(|cx| TextInput::new_settings_field(&placeholder, &text, false, cx)),
@@ -778,7 +771,7 @@ impl SettingsWindow {
                 Some(field),
             ) = (&item.control, self.settings.item_field(item.id))
             {
-                let placeholder = self.i18n.text(placeholder_key);
+                let placeholder = self.i18n.text(*placeholder_key);
                 field.update(cx, |field, cx| field.set_placeholder(&placeholder, cx));
             }
         }
@@ -988,6 +981,7 @@ mod tests {
         Control, KEYBOARD_SEND, NOTIFICATIONS_DESKTOP, NOTIFICATIONS_KEYWORDS, Settings, TABLES,
         kit_items,
     };
+    use crate::localization::Key;
     use gpui_component::setting::SettingItem;
     use std::rc::Rc;
 
@@ -1043,7 +1037,7 @@ mod tests {
             ] {
                 for item in table {
                     let key = item.hint_key.expect("a row without a description");
-                    assert_ne!(i18n.text(key), key, "{key} is not translated");
+                    assert_ne!(i18n.text(key), key.as_str(), "{key} is not translated");
                 }
             }
         }
@@ -1056,12 +1050,12 @@ mod tests {
         for language in [Language::Japanese, Language::English] {
             let i18n = Localizer::new(language);
             for key in [
-                "group_exp_display",
-                "group_exp_debug_log",
-                "debug_logging_hint",
-                "debug_log_file_hint",
+                Key::GroupExpDisplay,
+                Key::GroupExpDebugLog,
+                Key::DebugLoggingHint,
+                Key::DebugLogFileHint,
             ] {
-                assert_ne!(i18n.text(key), key, "{key} is not translated");
+                assert_ne!(i18n.text(key), key.as_str(), "{key} is not translated");
             }
         }
     }

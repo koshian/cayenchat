@@ -7,6 +7,7 @@
 //! the global is missing: on macOS the Keychain asks for the login password
 //! the moment a test binary reads the user's "CayenChat" item.
 
+use crate::localization::Key;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -417,10 +418,8 @@ fn memory_store(kind: CredentialBackendKind) -> CredentialStore {
 pub fn error_text(i18n: &Localizer, error: &CredentialError) -> String {
     let detail = error.to_string();
     match error {
-        CredentialError::Unavailable(_) => {
-            i18n.format("credential_error_unavailable", &[("error", &detail)])
-        }
-        _ => i18n.format("credential_error", &[("error", &detail)]),
+        CredentialError::Unavailable(_) => i18n.credential_error_unavailable(&detail),
+        _ => i18n.credential_error(&detail),
     }
 }
 
@@ -432,13 +431,13 @@ pub fn local_path_text() -> String {
 }
 
 /// Localization key describing this platform's secure store.
-pub fn system_store_key() -> &'static str {
+pub fn system_store_key() -> Key {
     if cfg!(target_os = "macos") {
-        "credential_system_macos"
+        Key::CredentialSystemMacos
     } else if cfg!(target_os = "windows") {
-        "credential_system_windows"
+        Key::CredentialSystemWindows
     } else {
-        "credential_system_linux"
+        Key::CredentialSystemLinux
     }
 }
 /// A test store that counts the reads and deletions of passwords, which is

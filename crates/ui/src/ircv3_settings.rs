@@ -7,6 +7,7 @@
 //! enabling it by default, changes only its row or storage default and never
 //! the protocol code.
 
+use crate::localization::Key;
 use std::{path::PathBuf, sync::Arc};
 
 use cayenchat_app::{
@@ -45,63 +46,63 @@ const MAX_SHOWN_DESCRIPTION: usize = 200;
 
 /// One opt-in preference as the settings window shows it.
 pub(crate) struct Ircv3Feature {
-    pub label_key: &'static str,
-    pub hint_key: &'static str,
+    pub label_key: Key,
+    pub hint_key: Key,
     pub get: fn(&Ircv3Preferences) -> bool,
     pub toggle: fn(&mut Ircv3Preferences),
     /// A warning shown under the row while it is on but cannot work yet,
     /// such as a missing prerequisite. Prerequisites are never switched on
     /// implicitly.
-    pub warning: fn(&Ircv3Preferences) -> Option<&'static str>,
+    pub warning: fn(&Ircv3Preferences) -> Option<Key>,
 }
 
 /// Features shown on the IRCv3 tab, in display order.
 pub(crate) const IRCV3_FEATURES: [Ircv3Feature; 7] = [
     Ircv3Feature {
-        label_key: "ircv3_server_time",
-        hint_key: "ircv3_server_time_hint",
+        label_key: Key::Ircv3ServerTime,
+        hint_key: Key::Ircv3ServerTimeHint,
         get: |preferences| preferences.server_time,
         toggle: |preferences| preferences.server_time = !preferences.server_time,
         warning: |_| None,
     },
     Ircv3Feature {
-        label_key: "ircv3_message_tags",
-        hint_key: "ircv3_message_tags_hint",
+        label_key: Key::Ircv3MessageTags,
+        hint_key: Key::Ircv3MessageTagsHint,
         get: |preferences| preferences.message_tags,
         toggle: |preferences| preferences.message_tags = !preferences.message_tags,
         warning: |_| None,
     },
     Ircv3Feature {
-        label_key: "ircv3_batch",
-        hint_key: "ircv3_batch_hint",
+        label_key: Key::Ircv3Batch,
+        hint_key: Key::Ircv3BatchHint,
         get: |preferences| preferences.batch,
         toggle: |preferences| preferences.batch = !preferences.batch,
         warning: |_| None,
     },
     Ircv3Feature {
-        label_key: "ircv3_chathistory",
-        hint_key: "ircv3_chathistory_hint",
+        label_key: Key::Ircv3Chathistory,
+        hint_key: Key::Ircv3ChathistoryHint,
         get: |preferences| preferences.chathistory,
         toggle: |preferences| preferences.chathistory = !preferences.chathistory,
         warning: |_| None,
     },
     Ircv3Feature {
-        label_key: "ircv3_confirmed_sending",
-        hint_key: "ircv3_confirmed_sending_hint",
+        label_key: Key::Ircv3ConfirmedSending,
+        hint_key: Key::Ircv3ConfirmedSendingHint,
         get: |preferences| preferences.confirmed_sending,
         toggle: |preferences| preferences.confirmed_sending = !preferences.confirmed_sending,
         warning: |_| None,
     },
     Ircv3Feature {
-        label_key: "ircv3_accounts",
-        hint_key: "ircv3_accounts_hint",
+        label_key: Key::Ircv3Accounts,
+        hint_key: Key::Ircv3AccountsHint,
         get: |preferences| preferences.accounts,
         toggle: |preferences| preferences.accounts = !preferences.accounts,
         warning: |_| None,
     },
     Ircv3Feature {
-        label_key: "ircv3_peer_avatars",
-        hint_key: "ircv3_peer_avatars_hint",
+        label_key: Key::Ircv3PeerAvatars,
+        hint_key: Key::Ircv3PeerAvatarsHint,
         get: |preferences| preferences.peer_avatars,
         toggle: |preferences| preferences.peer_avatars = !preferences.peer_avatars,
         warning: |_| None,
@@ -139,18 +140,18 @@ impl SettingsWindow {
         }
         let profile = self.settings.values.selected_profile().cloned();
         let mut groups = vec![group(
-            self.i18n.text("group_ircv3_server"),
-            Some(self.i18n.text("ircv3_intro")),
+            self.i18n.text(Key::GroupIrcv3Server),
+            Some(self.i18n.text(Key::Ircv3Intro)),
             self.ircv3_server_items(profile.as_ref(), this),
         )];
         if let Some(profile) = &profile {
             groups.push(group(
-                self.i18n.text("group_ircv3_features"),
+                self.i18n.text(Key::GroupIrcv3Features),
                 None,
                 self.ircv3_feature_items(profile, this),
             ));
             groups.push(group(
-                self.i18n.text("group_ircv3_avatar"),
+                self.i18n.text(Key::GroupIrcv3Avatar),
                 None,
                 self.own_avatar_items(profile, this, cx),
             ));
@@ -166,7 +167,7 @@ impl SettingsWindow {
         this: &WeakEntity<Self>,
     ) -> Vec<SettingItem> {
         let Some(profile) = profile else {
-            return vec![self.note_item(this, "ircv3_no_server", false)];
+            return vec![self.note_item(this, Key::Ircv3NoServer, false)];
         };
         let i18n = &self.i18n;
         // A server being added is left only by Save or Cancel, so it is the
@@ -194,7 +195,7 @@ impl SettingsWindow {
         let target = this.clone();
         vec![
             SettingItem::new(
-                i18n.text("ircv3_server"),
+                i18n.text(Key::Ircv3Server),
                 SettingField::scrollable_dropdown(
                     options,
                     move |_| current.clone(),
@@ -204,8 +205,11 @@ impl SettingsWindow {
                     },
                 ),
             )
-            .english(&[&i18n.text("ircv3_server"), &i18n.text("ircv3_server_desc")])
-            .description(i18n.text("ircv3_server_desc")),
+            .english(&[
+                &i18n.text(Key::Ircv3Server),
+                &i18n.text(Key::Ircv3ServerDesc),
+            ])
+            .description(i18n.text(Key::Ircv3ServerDesc)),
         ]
     }
 
@@ -247,11 +251,11 @@ impl SettingsWindow {
             let encoding = [("encoding", profile.encoding.label())];
             items.push(self.note_text_item(
                 this,
-                i18n.format("ircv3_legacy_encoding", &encoding),
+                i18n.format(Key::Ircv3LegacyEncoding, &encoding),
                 true,
             ));
         }
-        items.push(self.note_item(this, "ircv3_next_connection", false));
+        items.push(self.note_item(this, Key::Ircv3NextConnection, false));
         items
     }
 
@@ -290,8 +294,8 @@ impl SettingsWindow {
         let input = self.settings.avatar_url.clone();
         let mut items = vec![field_item(
             this,
-            i18n.text("ircv3_avatar_url"),
-            i18n.text("ircv3_avatar_url_desc"),
+            i18n.text(Key::Ircv3AvatarUrl),
+            i18n.text(Key::Ircv3AvatarUrlDesc),
             move |_, _, cx| {
                 avatar_drop_target(
                     div().w(px(TEXT_FIELD_WIDTH)).child(input.clone()),
@@ -303,11 +307,11 @@ impl SettingsWindow {
         if shows_avatar_image_row(provider.is_some(), self.avatar_upload.uploading().is_some()) {
             items.push(field_item(
                 this,
-                i18n.text("ircv3_avatar_image"),
-                i18n.text("ircv3_avatar_image_desc"),
+                i18n.text(Key::Ircv3AvatarImage),
+                i18n.text(Key::Ircv3AvatarImageDesc),
                 |this, _, cx| {
                     let uploading = this.avatar_upload.uploading().map(str::to_owned);
-                    let button = |id: &'static str, key: &str| {
+                    let button = |id: &'static str, key: Key| {
                         settings_theme::button(id, false, cx).child(this.i18n.text(key))
                     };
                     let row = div()
@@ -317,7 +321,7 @@ impl SettingsWindow {
                         .gap_2()
                         .when(uploading.is_none(), |row| {
                             row.child(
-                                button("ircv3-avatar-choose", "ircv3_avatar_choose").on_click(
+                                button("ircv3-avatar-choose", Key::Ircv3AvatarChoose).on_click(
                                     cx.listener(|this, _, window, cx| {
                                         this.choose_avatar_image(window, cx)
                                     }),
@@ -325,15 +329,10 @@ impl SettingsWindow {
                             )
                         })
                         .when_some(uploading, |row, provider| {
-                            row.child(
-                                this.i18n
-                                    .format("ircv3_avatar_uploading", &[("provider", &provider)]),
-                            )
-                            .child(
-                                button("ircv3-avatar-upload-cancel", "cancel").on_click(
+                            row.child(this.i18n.ircv3_avatar_uploading(&provider))
+                                .child(button("ircv3-avatar-upload-cancel", Key::Cancel).on_click(
                                     cx.listener(|this, _, _, cx| this.cancel_avatar_upload(cx)),
-                                ),
-                            )
+                                ))
                         });
                     avatar_drop_target(row, true, cx)
                 },
@@ -342,13 +341,13 @@ impl SettingsWindow {
         if can_send || can_remove {
             items.push(field_item(
                 this,
-                i18n.text("ircv3_avatar_server"),
-                i18n.text("ircv3_avatar_server_desc"),
+                i18n.text(Key::Ircv3AvatarServer),
+                i18n.text(Key::Ircv3AvatarServerDesc),
                 move |this, _, cx| {
                     let warning = settings_theme::palette(cx).warning;
                     // Sending exposes the URL to the whole network.
-                    let exposure: SharedString = this.i18n.text("ircv3_avatar_exposure").into();
-                    let button = |id: &'static str, key: &str, primary: bool| {
+                    let exposure: SharedString = this.i18n.text(Key::Ircv3AvatarExposure).into();
+                    let button = |id: &'static str, key: Key, primary: bool| {
                         settings_theme::button(id, primary, cx).child(this.i18n.text(key))
                     };
                     div()
@@ -358,7 +357,7 @@ impl SettingsWindow {
                         .gap_2()
                         .when(can_send, |row| {
                             row.child(
-                                button("ircv3-avatar-publish", "ircv3_avatar_publish", true)
+                                button("ircv3-avatar-publish", Key::Ircv3AvatarPublish, true)
                                     .tooltip(move |_, cx| {
                                         let text = exposure.clone();
                                         cx.new(|_| TextTooltip(text)).into()
@@ -371,7 +370,7 @@ impl SettingsWindow {
                         // Removal is in the warning color and asks first.
                         .when(can_remove, |row| {
                             row.child(
-                                button("ircv3-avatar-remove", "ircv3_avatar_remove", false)
+                                button("ircv3-avatar-remove", Key::Ircv3AvatarRemove, false)
                                     .text_color(warning)
                                     .border_color(warning)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -385,7 +384,7 @@ impl SettingsWindow {
         }
         // Only what needs attention: a request in progress or a failure.
         if status.unsupported {
-            items.push(self.note_item(this, "ircv3_avatar_unsupported", false));
+            items.push(self.note_item(this, Key::Ircv3AvatarUnsupported, false));
         }
         if let Some((text, failed)) = status
             .outcome
@@ -402,7 +401,7 @@ impl SettingsWindow {
             items.push(self.note_text_item(this, feedback_line(feedback), true));
         }
         if self.avatar_opening {
-            items.push(self.note_item(this, "ircv3_avatar_edit_loading", false));
+            items.push(self.note_item(this, Key::Ircv3AvatarEditLoading, false));
         }
         if let (Some(name), true) = (provider, self.avatar_editor.is_some()) {
             items.push(element_item(this, move |this, _, cx| {
@@ -432,10 +431,10 @@ impl SettingsWindow {
         if can_share || stoppable {
             items.push(field_item(
                 this,
-                self.i18n.text("ircv3_avatar_peers"),
-                self.i18n.text("ircv3_avatar_peers_desc"),
+                self.i18n.text(Key::Ircv3AvatarPeers),
+                self.i18n.text(Key::Ircv3AvatarPeersDesc),
                 move |this, _, cx| {
-                    let warning: SharedString = this.i18n.text("ircv3_peer_share_exposure").into();
+                    let warning: SharedString = this.i18n.text(Key::Ircv3PeerShareExposure).into();
                     div()
                         .flex()
                         .flex_wrap()
@@ -444,7 +443,7 @@ impl SettingsWindow {
                         .when(can_share, |row| {
                             row.child(
                                 settings_theme::button("ircv3-peer-share", false, cx)
-                                    .child(this.i18n.text("ircv3_peer_share"))
+                                    .child(this.i18n.text(Key::Ircv3PeerShare))
                                     .tooltip(move |_, cx| {
                                         let text = warning.clone();
                                         cx.new(|_| TextTooltip(text)).into()
@@ -457,7 +456,7 @@ impl SettingsWindow {
                         .when(stoppable, |row| {
                             row.child(
                                 settings_theme::button("ircv3-peer-stop", false, cx)
-                                    .child(this.i18n.text("ircv3_peer_stop"))
+                                    .child(this.i18n.text(Key::Ircv3PeerStop))
                                     .on_click(cx.listener(|this, _, _, cx| this.stop_sharing(cx))),
                             )
                         })
@@ -466,17 +465,14 @@ impl SettingsWindow {
             ));
         }
         if stoppable {
-            items.push(
-                self.note_text_item(
-                    this,
-                    self.i18n
-                        .format("ircv3_peer_sharing", &[("url", shared.as_str())]),
-                    false,
-                ),
-            );
+            items.push(self.note_text_item(
+                this,
+                self.i18n.ircv3_peer_sharing(shared.as_str()),
+                false,
+            ));
         }
         if peer_reconnect_needed(status, profile) {
-            items.push(self.note_item(this, "ircv3_peer_reconnect", false));
+            items.push(self.note_item(this, Key::Ircv3PeerReconnect, false));
         }
         items
     }
@@ -502,13 +498,13 @@ impl SettingsWindow {
                             .gap_2()
                             .child(
                                 settings_theme::button("ircv3-save-button", false, cx)
-                                    .child(this.i18n.text("save"))
+                                    .child(this.i18n.text(Key::Save))
                                     .on_click(cx.listener(|this, _, _, cx| this.save_servers(cx))),
                             )
                             .child(
                                 div()
                                     .text_color(theme.text_secondary)
-                                    .child(this.i18n.text("unsaved_server_changes")),
+                                    .child(this.i18n.text(Key::UnsavedServerChanges)),
                             ),
                     )
                 })
@@ -561,11 +557,11 @@ impl SettingsWindow {
     fn confirm_avatar_removal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let answer = window.os_prompt(
             PromptLevel::Warning,
-            &self.i18n.text("ircv3_avatar_remove_title"),
-            Some(&self.i18n.text("ircv3_avatar_remove_detail")),
+            &self.i18n.text(Key::Ircv3AvatarRemoveTitle),
+            Some(&self.i18n.text(Key::Ircv3AvatarRemoveDetail)),
             &[
-                PromptButton::ok(self.i18n.text("ircv3_avatar_remove_confirm")),
-                PromptButton::cancel(self.i18n.text("cancel")),
+                PromptButton::ok(self.i18n.text(Key::Ircv3AvatarRemoveConfirm)),
+                PromptButton::cancel(self.i18n.text(Key::Cancel)),
             ],
             cx,
         );
@@ -604,10 +600,7 @@ impl SettingsWindow {
         self.avatar_feedback = match result {
             Ok(Ok(())) => None,
             Ok(Err(key)) => Some(self.i18n.text(key)),
-            Err(error) => Some(
-                self.i18n
-                    .format("chat_closed", &[("error", &error.to_string())]),
-            ),
+            Err(error) => Some(self.i18n.chat_closed(&error.to_string())),
         };
         cx.notify();
     }
@@ -721,7 +714,7 @@ impl SettingsWindow {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(self.i18n.text("ircv3_avatar_choose_prompt").into()),
+            prompt: Some(self.i18n.text(Key::Ircv3AvatarChoosePrompt).into()),
             filter: Some(crate::image_upload::image_file_filter(&self.i18n)),
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -753,7 +746,7 @@ impl SettingsWindow {
             return;
         }
         if self.avatar_upload.uploading().is_some() {
-            self.avatar_feedback = Some(self.i18n.text("upload_busy"));
+            self.avatar_feedback = Some(self.i18n.text(Key::UploadBusy));
             cx.notify();
             return;
         }
@@ -791,7 +784,7 @@ impl SettingsWindow {
             Ok((UploaderReadiness::Ready { .. }, Some(_))) => {
                 self.open_avatar_editor(profile, attachment.bytes.clone(), attachment.source, cx);
             }
-            Ok(_) => self.warn_avatar_upload("ircv3_avatar_upload_needs_setup", None, cx),
+            Ok(_) => self.warn_avatar_upload(Key::Ircv3AvatarUploadNeedsSetup, None, cx),
 
             Err(error) => self.avatar_feedback = Some(error),
         }
@@ -884,9 +877,9 @@ impl SettingsWindow {
                 None => self.avatar_upload.decline(),
             },
             Offer::Configure | Offer::Reconnect { .. } => {
-                self.warn_avatar_upload("ircv3_avatar_upload_needs_setup", None, cx)
+                self.warn_avatar_upload(Key::Ircv3AvatarUploadNeedsSetup, None, cx)
             }
-            Offer::Busy => self.avatar_feedback = Some(self.i18n.text("upload_busy")),
+            Offer::Busy => self.avatar_feedback = Some(self.i18n.text(Key::UploadBusy)),
         }
     }
 
@@ -947,14 +940,11 @@ impl SettingsWindow {
                         });
                         self.avatar_feedback = match sent {
                             Ok(Ok(())) => None,
-                            Ok(Err("ircv3_avatar_unavailable")) => {
-                                Some(self.i18n.text("ircv3_avatar_uploaded_not_sent"))
+                            Ok(Err(Key::Ircv3AvatarUnavailable)) => {
+                                Some(self.i18n.text(Key::Ircv3AvatarUploadedNotSent))
                             }
                             Ok(Err(key)) => Some(self.i18n.text(key)),
-                            Err(error) => Some(
-                                self.i18n
-                                    .format("chat_closed", &[("error", &error.to_string())]),
-                            ),
+                            Err(error) => Some(self.i18n.chat_closed(&error.to_string())),
                         };
                     }
                     Err(key) => self.avatar_feedback = Some(self.i18n.text(key)),
@@ -964,7 +954,7 @@ impl SettingsWindow {
                 provider,
                 failure: UploadFailure::Authentication,
             } => {
-                self.warn_avatar_upload("ircv3_avatar_upload_rejected", Some(&provider), cx);
+                self.warn_avatar_upload(Key::Ircv3AvatarUploadRejected, Some(&provider), cx);
             }
             Completion::Failed { provider, failure } => {
                 let text = upload_failure_text(&provider, failure, &self.i18n);
@@ -978,7 +968,7 @@ impl SettingsWindow {
 
     /// Missing or rejected upload account (`key`): shown in the section, in a
     /// dialog so it is not overlooked, and with the way to the Image Upload tab.
-    fn warn_avatar_upload(&mut self, key: &str, provider: Option<&str>, cx: &mut Context<Self>) {
+    fn warn_avatar_upload(&mut self, key: Key, provider: Option<&str>, cx: &mut Context<Self>) {
         self.avatar_setup_link = true;
         let text = match provider {
             Some(provider) => self.i18n.format(key, &[("provider", provider)]),
@@ -991,8 +981,8 @@ impl SettingsWindow {
     /// The warning dialog of a failed avatar upload.
     fn open_avatar_warning(&self, detail: String, cx: &mut Context<Self>) {
         let handle = self.window;
-        let title = self.i18n.text("ircv3_avatar_upload_failed_title");
-        let close = self.i18n.text("upload_failed_close");
+        let title = self.i18n.text(Key::Ircv3AvatarUploadFailedTitle);
+        let close = self.i18n.text(Key::UploadFailedClose);
         cx.spawn(async move |_, cx| {
             let _ = cx.update_window(handle, |_, window, cx| {
                 drop(window.os_prompt(
@@ -1010,7 +1000,7 @@ impl SettingsWindow {
     pub(crate) fn cancel_avatar_upload(&mut self, cx: &mut Context<Self>) {
         if self.avatar_upload.cancel_upload() {
             self.avatar_upload_registers = None;
-            self.avatar_feedback = Some(self.i18n.text("ircv3_avatar_upload_cancelled"));
+            self.avatar_feedback = Some(self.i18n.text(Key::Ircv3AvatarUploadCancelled));
         }
         cx.notify();
     }
@@ -1040,16 +1030,16 @@ pub(crate) fn place_uploaded_avatar(
     values: &mut Settings,
     profile_id: &str,
     url: &str,
-) -> Result<bool, &'static str> {
+) -> Result<bool, Key> {
     if publishable_avatar_url(url).is_err() || url.len() > MAX_PUBLISHED_AVATAR_BYTES {
-        return Err("ircv3_avatar_upload_bad_url");
+        return Err(Key::Ircv3AvatarUploadBadUrl);
     }
     let shown = values.selected_server == profile_id;
     let profile = values
         .servers
         .iter_mut()
         .find(|profile| profile.id == profile_id)
-        .ok_or("ircv3_avatar_upload_server_gone")?;
+        .ok_or(Key::Ircv3AvatarUploadServerGone)?;
     profile.avatar_url = url.to_owned();
     stop_sharing_if_avatar_differs(profile, url);
     Ok(shown)
@@ -1126,17 +1116,17 @@ impl ChatWindow {
         &mut self,
         profile_id: &str,
         url: Option<String>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Key> {
         let network = self
             .network_of_profile(profile_id)
-            .ok_or("ircv3_avatar_unavailable")?;
+            .ok_or(Key::Ircv3AvatarUnavailable)?;
         let registered = self.state.status(network) == Some(&ConnectionStatus::Registered);
         let session = self
             .sessions
             .get_mut(&network)
-            .ok_or("ircv3_avatar_unavailable")?;
+            .ok_or(Key::Ircv3AvatarUnavailable)?;
         let Some(connection) = session.irc.as_ref().filter(|_| registered) else {
-            return Err("ircv3_avatar_unavailable");
+            return Err(Key::Ircv3AvatarUnavailable);
         };
         let action = if url.is_some() {
             Action::Publish
@@ -1147,8 +1137,8 @@ impl ChatWindow {
             .own_avatar
             .begin(action)
             .map_err(|blocked| match blocked {
-                Blocked::NotReady => "ircv3_avatar_unavailable",
-                Blocked::Busy => "ircv3_avatar_busy",
+                Blocked::NotReady => Key::Ircv3AvatarUnavailable,
+                Blocked::Busy => Key::Ircv3AvatarBusy,
             })?;
         if let Err(error) = connection.set_own_avatar(request, url.as_deref()) {
             session.own_avatar.failed(request, Failure::NotSent(error));
@@ -1159,42 +1149,42 @@ impl ChatWindow {
 
 /// Why `text` cannot be published, as a localization key (which may use
 /// `{max}`), or `None`.
-pub(crate) fn avatar_url_problem(text: &str, utf8: bool) -> Option<&'static str> {
+pub(crate) fn avatar_url_problem(text: &str, utf8: bool) -> Option<Key> {
     if text.is_empty() {
-        return Some("ircv3_avatar_empty");
+        return Some(Key::Ircv3AvatarEmpty);
     }
     if let Err(problem) = publishable_avatar_url(text) {
         return Some(match problem {
-            PublishProblem::Invalid => "ircv3_avatar_invalid",
-            PublishProblem::Credentials => "ircv3_avatar_credentials",
-            PublishProblem::Blocked => "ircv3_avatar_blocked",
+            PublishProblem::Invalid => Key::Ircv3AvatarInvalid,
+            PublishProblem::Credentials => Key::Ircv3AvatarCredentials,
+            PublishProblem::Blocked => Key::Ircv3AvatarBlocked,
         });
     }
     if text.len() > MAX_PUBLISHED_AVATAR_BYTES {
-        return Some("ircv3_avatar_too_long");
+        return Some(Key::Ircv3AvatarTooLong);
     }
     if !utf8 && !text.is_ascii() {
-        return Some("ircv3_avatar_ascii_only");
+        return Some(Key::Ircv3AvatarAsciiOnly);
     }
     publishable_avatar(text, utf8)
         .is_err()
-        .then_some("ircv3_avatar_invalid")
+        .then_some(Key::Ircv3AvatarInvalid)
 }
 
 /// Why `text` cannot be shared with other clients, as a localization key
 /// (which may use `{max}`), or `None`: the rules for publishing, and no
 /// `{size}`, which other clients would request literally.
-pub(crate) fn peer_avatar_url_problem(text: &str, utf8: bool) -> Option<&'static str> {
+pub(crate) fn peer_avatar_url_problem(text: &str, utf8: bool) -> Option<Key> {
     avatar_url_problem(text, utf8)
         .or_else(|| {
             text.contains(cayenchat_media::policy::AVATAR_SIZE_PLACEHOLDER)
-                .then_some("ircv3_peer_size_placeholder")
+                .then_some(Key::Ircv3PeerSizePlaceholder)
         })
         // The connection refuses anything else, so it is never saved.
         .or_else(|| {
             cayenchat_irc_core::shareable_avatar(text, utf8)
                 .is_err()
-                .then_some("ircv3_avatar_invalid")
+                .then_some(Key::Ircv3AvatarInvalid)
         })
 }
 
@@ -1208,10 +1198,7 @@ pub(crate) fn peer_reconnect_needed(status: &OwnAvatarStatus, profile: &ServerPr
 
 /// Makes `draft` the URL `profile` shares with other clients. `Err` is a
 /// localization key.
-pub(crate) fn share_draft_with_peers(
-    profile: &mut ServerProfile,
-    draft: &str,
-) -> Result<(), &'static str> {
+pub(crate) fn share_draft_with_peers(profile: &mut ServerProfile, draft: &str) -> Result<(), Key> {
     let utf8 = profile.encoding == TextEncoding::Utf8;
     if let Some(key) = peer_avatar_url_problem(draft, utf8) {
         return Err(key);
@@ -1247,36 +1234,27 @@ pub(crate) fn outcome_text(
     outcome: &Outcome,
 ) -> (String, bool) {
     match outcome {
-        Outcome::Waiting(Action::Publish) => (i18n.text("ircv3_avatar_waiting_publish"), false),
-        Outcome::Waiting(Action::Remove) => (i18n.text("ircv3_avatar_waiting_remove"), false),
-        Outcome::Published(url) => (
-            i18n.format("ircv3_avatar_published", &[("url", url)]),
-            false,
-        ),
-        Outcome::Removed => (i18n.text("ircv3_avatar_removed"), false),
+        Outcome::Waiting(Action::Publish) => (i18n.text(Key::Ircv3AvatarWaitingPublish), false),
+        Outcome::Waiting(Action::Remove) => (i18n.text(Key::Ircv3AvatarWaitingRemove), false),
+        Outcome::Published(url) => (i18n.ircv3_avatar_published(url), false),
+        Outcome::Removed => (i18n.text(Key::Ircv3AvatarRemoved), false),
         Outcome::Failed(_, failure) => {
             let text = match failure {
-                Failure::Unavailable => i18n.text("ircv3_avatar_unavailable"),
-                Failure::Busy => i18n.text("ircv3_avatar_busy"),
-                Failure::Rejected { code, description } => i18n.format(
-                    "ircv3_avatar_rejected",
-                    &[("code", code), ("description", description)],
-                ),
+                Failure::Unavailable => i18n.text(Key::Ircv3AvatarUnavailable),
+                Failure::Busy => i18n.text(Key::Ircv3AvatarBusy),
+                Failure::Rejected { code, description } => {
+                    i18n.ircv3_avatar_rejected(code, description)
+                }
                 Failure::RateLimited {
                     retry_after: Some(seconds),
-                } => i18n.format(
-                    "ircv3_avatar_rate_limited",
-                    &[("seconds", &seconds.to_string())],
-                ),
+                } => i18n.ircv3_avatar_rate_limited(&seconds.to_string()),
                 Failure::RateLimited { retry_after: None } => {
-                    i18n.text("ircv3_avatar_rate_limited_later")
+                    i18n.text(Key::Ircv3AvatarRateLimitedLater)
                 }
-                Failure::NoReply => i18n.text("ircv3_avatar_no_reply"),
-                Failure::CapabilityLost => i18n.text("ircv3_avatar_capability_lost"),
-                Failure::ConnectionLost => i18n.text("ircv3_avatar_connection_lost"),
-                Failure::NotSent(error) => {
-                    i18n.format("ircv3_avatar_not_sent", &[("error", error)])
-                }
+                Failure::NoReply => i18n.text(Key::Ircv3AvatarNoReply),
+                Failure::CapabilityLost => i18n.text(Key::Ircv3AvatarCapabilityLost),
+                Failure::ConnectionLost => i18n.text(Key::Ircv3AvatarConnectionLost),
+                Failure::NotSent(error) => i18n.ircv3_avatar_not_sent(error),
             };
             (feedback_line(&text), true)
         }
@@ -1291,7 +1269,7 @@ pub(crate) fn server_label(
     let label = if !profile.display_name.is_empty() {
         profile.display_name.clone()
     } else if profile.host.is_empty() {
-        i18n.text("new_server")
+        i18n.text(Key::NewServer)
     } else {
         format!("{}:{}", profile.host, profile.port)
     };
@@ -1300,6 +1278,7 @@ pub(crate) fn server_label(
 
 #[cfg(test)]
 mod tests {
+    use crate::localization::Key;
     #[test]
     fn image_row_stays_while_uploading_without_a_host() {
         assert!(super::shows_avatar_image_row(true, false));
@@ -1381,7 +1360,7 @@ mod tests {
         let id = settings.add_server("irc.example.org").id.clone();
         let peer = IRCV3_FEATURES
             .iter()
-            .find(|feature| feature.label_key == "ircv3_peer_avatars")
+            .find(|feature| feature.label_key == Key::Ircv3PeerAvatars)
             .unwrap();
         let profile = settings.servers.iter_mut().find(|p| p.id == id).unwrap();
         // Off by default; a draft alone shares nothing.
@@ -1421,17 +1400,17 @@ mod tests {
         share_draft_with_peers(profile, "https://example.com/me.png").unwrap();
         // Unacceptable drafts are refused and keep the shared URL.
         for (draft, key) in [
-            ("", "ircv3_avatar_empty"),
-            ("avatar.png", "ircv3_avatar_invalid"),
+            ("", Key::Ircv3AvatarEmpty),
+            ("avatar.png", Key::Ircv3AvatarInvalid),
             (
                 "https://example.com/{size}.png",
-                "ircv3_peer_size_placeholder",
+                Key::Ircv3PeerSizePlaceholder,
             ),
             (
                 "https://me:pw@example.com/a.png",
-                "ircv3_avatar_credentials",
+                Key::Ircv3AvatarCredentials,
             ),
-            ("http://192.168.1.2/a.png", "ircv3_avatar_blocked"),
+            ("http://192.168.1.2/a.png", Key::Ircv3AvatarBlocked),
         ] {
             assert_eq!(share_draft_with_peers(profile, draft), Err(key), "{draft}");
         }
@@ -1522,7 +1501,7 @@ mod tests {
         // Removed meanwhile, or a URL we would refuse to publish.
         assert_eq!(
             place_uploaded_avatar(&mut settings, "gone", url),
-            Err("ircv3_avatar_upload_server_gone")
+            Err(Key::Ircv3AvatarUploadServerGone)
         );
         for bad in [
             "http://localhost/a.png".to_owned(),
@@ -1531,7 +1510,7 @@ mod tests {
         ] {
             assert_eq!(
                 place_uploaded_avatar(&mut settings, &first, &bad),
-                Err("ircv3_avatar_upload_bad_url"),
+                Err(Key::Ircv3AvatarUploadBadUrl),
                 "{bad}"
             );
         }
@@ -1546,35 +1525,35 @@ mod tests {
             include_str!("../../../locales/ja.json"),
         ];
         for key in [
-            "ircv3_avatar_choose",
-            "ircv3_avatar_choose_prompt",
-            "ircv3_avatar_edit_loading",
-            "ircv3_avatar_edit_result",
-            "ircv3_avatar_edit_reset",
-            "ircv3_avatar_edit_upload",
-            "ircv3_avatar_edit_unsupported",
-            "ircv3_avatar_edit_too_large",
-            "ircv3_avatar_edit_unreadable",
-            "ircv3_avatar_uploading",
-            "ircv3_avatar_uploaded_not_sent",
-            "ircv3_avatar_upload_bad_url",
-            "ircv3_avatar_upload_server_gone",
-            "ircv3_avatar_upload_needs_setup",
-            "ircv3_avatar_upload_rejected",
-            "ircv3_avatar_upload_failed_title",
-            "ircv3_avatar_upload_cancelled",
-            "upload_busy",
-            "ircv3_avatar_exposure",
-            "ircv3_avatar_unsupported",
-            "ircv3_avatar_remove_title",
-            "ircv3_avatar_remove_detail",
-            "ircv3_avatar_remove_confirm",
-            "ircv3_peer_share",
-            "ircv3_peer_share_exposure",
-            "ircv3_peer_stop",
-            "ircv3_peer_sharing",
-            "ircv3_peer_reconnect",
-            "ircv3_peer_size_placeholder",
+            Key::Ircv3AvatarChoose,
+            Key::Ircv3AvatarChoosePrompt,
+            Key::Ircv3AvatarEditLoading,
+            Key::Ircv3AvatarEditResult,
+            Key::Ircv3AvatarEditReset,
+            Key::Ircv3AvatarEditUpload,
+            Key::Ircv3AvatarEditUnsupported,
+            Key::Ircv3AvatarEditTooLarge,
+            Key::Ircv3AvatarEditUnreadable,
+            Key::Ircv3AvatarUploading,
+            Key::Ircv3AvatarUploadedNotSent,
+            Key::Ircv3AvatarUploadBadUrl,
+            Key::Ircv3AvatarUploadServerGone,
+            Key::Ircv3AvatarUploadNeedsSetup,
+            Key::Ircv3AvatarUploadRejected,
+            Key::Ircv3AvatarUploadFailedTitle,
+            Key::Ircv3AvatarUploadCancelled,
+            Key::UploadBusy,
+            Key::Ircv3AvatarExposure,
+            Key::Ircv3AvatarUnsupported,
+            Key::Ircv3AvatarRemoveTitle,
+            Key::Ircv3AvatarRemoveDetail,
+            Key::Ircv3AvatarRemoveConfirm,
+            Key::Ircv3PeerShare,
+            Key::Ircv3PeerShareExposure,
+            Key::Ircv3PeerStop,
+            Key::Ircv3PeerSharing,
+            Key::Ircv3PeerReconnect,
+            Key::Ircv3PeerSizePlaceholder,
         ] {
             for catalog in catalogs {
                 assert!(catalog.contains(&format!("\"{key}\"")), "{key}");
@@ -1590,19 +1569,19 @@ mod tests {
             None
         );
         for (url, key) in [
-            ("", "ircv3_avatar_empty"),
-            ("example.com/me.png", "ircv3_avatar_invalid"),
-            ("https://example.com/a\r\nQUIT", "ircv3_avatar_invalid"),
+            ("", Key::Ircv3AvatarEmpty),
+            ("example.com/me.png", Key::Ircv3AvatarInvalid),
+            ("https://example.com/a\r\nQUIT", Key::Ircv3AvatarInvalid),
             (
                 "https://me:pw@example.com/a.png",
-                "ircv3_avatar_credentials",
+                Key::Ircv3AvatarCredentials,
             ),
             (
                 "https://example.com/a.png?access_token=x",
-                "ircv3_avatar_credentials",
+                Key::Ircv3AvatarCredentials,
             ),
-            ("https://10.0.0.1/a.png", "ircv3_avatar_blocked"),
-            ("https://例え.jp/a.png", "ircv3_avatar_ascii_only"),
+            ("https://10.0.0.1/a.png", Key::Ircv3AvatarBlocked),
+            ("https://例え.jp/a.png", Key::Ircv3AvatarAsciiOnly),
         ] {
             let utf8 = !url.contains("例え");
             assert_eq!(avatar_url_problem(url, utf8), Some(key), "{url}");
@@ -1610,19 +1589,19 @@ mod tests {
         let long = format!("https://example.com/{}", "a".repeat(400));
         assert_eq!(
             avatar_url_problem(&long, true),
-            Some("ircv3_avatar_too_long")
+            Some(Key::Ircv3AvatarTooLong)
         );
         let catalogs = [
             include_str!("../../../locales/en.json"),
             include_str!("../../../locales/ja.json"),
         ];
         for key in [
-            "ircv3_avatar_empty",
-            "ircv3_avatar_invalid",
-            "ircv3_avatar_credentials",
-            "ircv3_avatar_blocked",
-            "ircv3_avatar_too_long",
-            "ircv3_avatar_ascii_only",
+            Key::Ircv3AvatarEmpty,
+            Key::Ircv3AvatarInvalid,
+            Key::Ircv3AvatarCredentials,
+            Key::Ircv3AvatarBlocked,
+            Key::Ircv3AvatarTooLong,
+            Key::Ircv3AvatarAsciiOnly,
         ] {
             for catalog in catalogs {
                 assert!(catalog.contains(&format!("\"{key}\"")), "{key}");
@@ -1635,30 +1614,30 @@ mod tests {
     #[test]
     fn every_row_of_the_page_has_a_one_sentence_description_in_both_languages() {
         use crate::localization::Localizer;
-        let mut rows: Vec<(&str, &str)> = IRCV3_FEATURES
+        let mut rows: Vec<(Key, Key)> = IRCV3_FEATURES
             .iter()
             .map(|feature| (feature.label_key, feature.hint_key))
             .collect();
         rows.extend([
-            ("ircv3_server", "ircv3_server_desc"),
-            ("ircv3_avatar_url", "ircv3_avatar_url_desc"),
-            ("ircv3_avatar_image", "ircv3_avatar_image_desc"),
-            ("ircv3_avatar_server", "ircv3_avatar_server_desc"),
-            ("ircv3_avatar_peers", "ircv3_avatar_peers_desc"),
+            (Key::Ircv3Server, Key::Ircv3ServerDesc),
+            (Key::Ircv3AvatarUrl, Key::Ircv3AvatarUrlDesc),
+            (Key::Ircv3AvatarImage, Key::Ircv3AvatarImageDesc),
+            (Key::Ircv3AvatarServer, Key::Ircv3AvatarServerDesc),
+            (Key::Ircv3AvatarPeers, Key::Ircv3AvatarPeersDesc),
         ]);
         for language in [Language::Japanese, Language::English] {
             let i18n = Localizer::new(language);
             for key in [
-                "group_ircv3_server",
-                "group_ircv3_features",
-                "group_ircv3_avatar",
+                Key::GroupIrcv3Server,
+                Key::GroupIrcv3Features,
+                Key::GroupIrcv3Avatar,
             ] {
-                assert_ne!(i18n.text(key), key, "{key}");
+                assert_ne!(i18n.text(key), key.as_str(), "{key}");
             }
             for (name, description) in &rows {
-                assert_ne!(i18n.text(name), *name, "{name}");
-                let text = i18n.text(description);
-                assert_ne!(text, *description, "{description}");
+                assert_ne!(i18n.text(*name), name.as_str(), "{name}");
+                let text = i18n.text(*description);
+                assert_ne!(text, description.as_str(), "{description}");
                 // One sentence: the only full stop (a dot followed by a space
                 // or the end, so "znc.in" does not count) is the last character.
                 let chars: Vec<char> = text.chars().collect();
@@ -1713,6 +1692,7 @@ mod tests {
 
 #[cfg(test)]
 mod own_avatar_tests {
+    use crate::localization::Key;
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
@@ -1939,7 +1919,7 @@ mod own_avatar_tests {
             let mut next = chat.saved.clone();
             let peer = super::IRCV3_FEATURES
                 .iter()
-                .find(|feature| feature.label_key == "ircv3_peer_avatars")
+                .find(|feature| feature.label_key == Key::Ircv3PeerAvatars)
                 .unwrap();
             super::toggle_feature(&mut next.servers[0], peer.toggle);
             chat.apply_servers(next, cx);
@@ -2009,7 +1989,7 @@ mod own_avatar_tests {
         chat.update(cx, |chat, _| {
             assert_eq!(
                 chat.request_own_avatar(&id, Some(URL.into())),
-                Err("ircv3_avatar_unavailable")
+                Err(Key::Ircv3AvatarUnavailable)
             );
         });
 
@@ -2045,7 +2025,7 @@ mod own_avatar_tests {
             // Repeated clicks do not queue more.
             assert_eq!(
                 chat.request_own_avatar(&id, Some(URL.into())),
-                Err("ircv3_avatar_busy")
+                Err(Key::Ircv3AvatarBusy)
             );
         });
         let waiting = status(&chat, cx);

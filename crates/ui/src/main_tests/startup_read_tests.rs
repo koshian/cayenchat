@@ -3,6 +3,7 @@
 //! and for a server that does not connect at startup, only when the user
 //! connects it (#648).
 use super::ChatWindow;
+use crate::localization::Key;
 use cayenchat_app::ConnectionStatus;
 use cayenchat_model::NetworkId;
 use cayenchat_storage::{Secret, Settings};
@@ -99,7 +100,7 @@ fn a_startup_server_is_read_after_the_window_is_drawn(cx: &mut TestAppContext) {
 
     chat.update_in(cx, |chat, window, cx| {
         chat.connect_at_startup(window, cx);
-        let connecting = chat.i18n.text("event_connecting");
+        let connecting = chat.i18n.text(Key::EventConnecting);
         assert!(log_has(chat, &connecting), "the log says it is starting");
     });
     chat.read_with(cx, |chat, _| {

@@ -10,6 +10,10 @@ use std::{
 const ENGLISH: &str = include_str!("../../../locales/en.json");
 const JAPANESE: &str = include_str!("../../../locales/ja.json");
 
+// `Key`, the enum of the catalog keys, and one `Localizer` method for each text
+// with placeholders, generated from `locales/*.json` by `build.rs`.
+include!(concat!(env!("OUT_DIR"), "/locale_keys.rs"));
+
 #[derive(Clone)]
 pub struct Localizer {
     strings: Arc<HashMap<String, String>>,
@@ -42,16 +46,33 @@ impl Localizer {
         }
     }
 
-    pub fn text(&self, key: &str) -> String {
+    pub fn text(&self, key: Key) -> String {
+        let name = key.as_str();
         self.strings
-            .get(key)
-            .or_else(|| self.bundled.get(key))
-            .or_else(|| self.fallback.get(key))
+            .get(name)
+            .or_else(|| self.bundled.get(name))
+            .or_else(|| self.fallback.get(name))
             .cloned()
-            .unwrap_or_else(|| key.to_owned())
+            .unwrap_or_else(|| name.to_owned())
     }
 
-    pub fn format(&self, key: &str, values: &[(&str, &str)]) -> String {
+    /// Fills the placeholders of a text. A text with placeholders is filled
+    /// through its own generated method, whose arguments the compiler checks;
+    /// this is for a key chosen at run time, whose caller gives the values of
+    /// every text it may pick (a text takes the ones it names and ignores the
+    /// rest, so a value a text does not name is no error).
+    pub fn format(&self, key: Key, values: &[(&str, &str)]) -> String {
+        debug_assert!(
+            key.placeholders()
+                .iter()
+                .all(|name| values.iter().any(|(given, _)| given == name)),
+            "{key:?} takes {:?}",
+            key.placeholders()
+        );
+        self.fill(key, values)
+    }
+
+    fn fill(&self, key: Key, values: &[(&str, &str)]) -> String {
         fill(&self.text(key), values)
     }
 
@@ -62,16 +83,16 @@ impl Localizer {
         use cayenchat_irc_core as irc;
         use cayenchat_upload as upload;
         let key = match reason.as_str() {
-            irc::REASON_LOST => "reason_lost",
-            irc::REASON_CERTIFICATE => "reason_certificate",
-            irc::REASON_TIMEOUT => "reason_timeout",
-            irc::REASON_GENERIC => "reason_generic",
-            irc::REASON_QUEUE_FULL => "reason_queue_full",
-            upload::NETWORK_TIMEOUT => "upload_net_timeout",
-            upload::NETWORK_HOST_NOT_FOUND => "upload_net_host_not_found",
-            upload::NETWORK_CONNECTION_FAILED => "upload_net_connection_failed",
-            upload::NETWORK_REPLY_TOO_LARGE => "upload_net_reply_too_large",
-            upload::NETWORK_OTHER => "upload_net_other",
+            irc::REASON_LOST => Key::ReasonLost,
+            irc::REASON_CERTIFICATE => Key::ReasonCertificate,
+            irc::REASON_TIMEOUT => Key::ReasonTimeout,
+            irc::REASON_GENERIC => Key::ReasonGeneric,
+            irc::REASON_QUEUE_FULL => Key::ReasonQueueFull,
+            upload::NETWORK_TIMEOUT => Key::UploadNetTimeout,
+            upload::NETWORK_HOST_NOT_FOUND => Key::UploadNetHostNotFound,
+            upload::NETWORK_CONNECTION_FAILED => Key::UploadNetConnectionFailed,
+            upload::NETWORK_REPLY_TOO_LARGE => Key::UploadNetReplyTooLarge,
+            upload::NETWORK_OTHER => Key::UploadNetOther,
             _ => return reason,
         };
         self.text(key)
@@ -79,7 +100,7 @@ impl Localizer {
 
     /// Fills `{nickname}` for display: the nickname comes from a server, so
     /// bidirectional controls are neutralized. Callers keep the raw value.
-    pub fn format_nickname(&self, key: &str, nickname: &str) -> String {
+    pub fn format_nickname(&self, key: Key, nickname: &str) -> String {
         self.format(
             key,
             &[(
@@ -91,9 +112,9 @@ impl Localizer {
 
     pub fn preference_label(&self, preference: Language) -> String {
         self.text(match preference {
-            Language::System => "language_system",
-            Language::Japanese => "language_japanese",
-            Language::English => "language_english",
+            Language::System => Key::LanguageSystem,
+            Language::Japanese => Key::LanguageJapanese,
+            Language::English => Key::LanguageEnglish,
         })
     }
 }
@@ -194,10 +215,10 @@ mod tests {
     fn english_of_gives_the_english_text_of_a_japanese_one() {
         let japanese = Localizer::new(Language::Japanese);
         let english = Localizer::new(Language::English);
-        let shown = japanese.text("ircv3_avatar_url");
-        assert_eq!(english_of(&shown), [english.text("ircv3_avatar_url")]);
+        let shown = japanese.text(Key::Ircv3AvatarUrl);
+        assert_eq!(english_of(&shown), [english.text(Key::Ircv3AvatarUrl)]);
         // English text and an unknown text have nothing to add.
-        assert!(english_of(&english.text("ircv3_avatar_url")).is_empty());
+        assert!(english_of(&english.text(Key::Ircv3AvatarUrl)).is_empty());
         assert!(english_of("no such text").is_empty());
     }
 

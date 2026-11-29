@@ -14,6 +14,7 @@
 //! accessor to it, so a late answer finds its way back like the wallpaper
 //! slots' do.
 
+use crate::localization::Key;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -100,14 +101,14 @@ impl CropState {
         cx: &mut Context<V>,
     ) {
         self.close();
-        self.status = Some((i18n.text("ircv3_avatar_edit_loading"), false));
+        self.status = Some((i18n.text(Key::Ircv3AvatarEditLoading), false));
         let read = read_in_background(paths, keep, source, cx);
         let i18n = i18n.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
             let outcome: Result<AvatarSource, String> = match read.await {
                 Err(error) => Err(error.text(&i18n)),
                 // Not the upload's wording: a wallpaper is not uploaded.
-                Ok(Err(AttachmentError::NotAnImage)) => Err(i18n.text("wallpaper_not_image")),
+                Ok(Err(AttachmentError::NotAnImage)) => Err(i18n.text(Key::WallpaperNotImage)),
                 Ok(attachment) => match acceptable_attachment(attachment, None, &i18n) {
                     Err(error) => Err(error),
                     Ok(attachment) => {
@@ -161,7 +162,7 @@ impl CropState {
         };
         let i18n = i18n.clone();
         let directory = self.directory.clone();
-        self.status = Some((i18n.text("channel_look_crop_saving"), false));
+        self.status = Some((i18n.text(Key::ChannelLookCropSaving), false));
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -174,7 +175,7 @@ impl CropState {
                         };
                         let png = source
                             .encode_region(region, OUTPUT_SIDE)
-                            .map_err(|_| i18n.text("ircv3_avatar_edit_unreadable"))?;
+                            .map_err(|_| i18n.text(Key::Ircv3AvatarEditUnreadable))?;
                         keep(&directory, &png)
                     }
                 })
@@ -186,8 +187,7 @@ impl CropState {
                         let path = path.to_string_lossy().into_owned();
                         if path.len() > cayenchat_storage::MAX_WALLPAPER_PATH_BYTES {
                             // The file is kept, but the settings cannot name it.
-                            let text =
-                                i18n.format("channel_look_crop_path_long", &[("path", &path)]);
+                            let text = i18n.channel_look_crop_path_long(&path);
                             get(this).status = Some((text, true));
                         } else {
                             get(this).close();
@@ -195,7 +195,7 @@ impl CropState {
                         }
                     }
                     Err(error) => {
-                        let text = i18n.format("channel_look_crop_failed", &[("error", &error)]);
+                        let text = i18n.channel_look_crop_failed(&error);
                         get(this).status = Some((text, true));
                     }
                 }
@@ -234,14 +234,14 @@ impl CropState {
                 settings_theme::button("channel-look-crop-use", true, cx)
                     .track_focus(focus[0])
                     .focus(move |style| style.border_color(ring))
-                    .child(i18n.text("channel_look_crop_use"))
+                    .child(i18n.text(Key::ChannelLookCropUse))
                     .on_click(cx.listener(move |this, _, _, cx| use_range(this, cx))),
             )
             .child(
                 settings_theme::button("channel-look-crop-whole", false, cx)
                     .track_focus(focus[1])
                     .focus(move |style| style.border_color(ring))
-                    .child(i18n.text("ircv3_avatar_edit_reset"))
+                    .child(i18n.text(Key::Ircv3AvatarEditReset))
                     .when(whole, |b| b.opacity(0.5))
                     .on_click({
                         let editor = editor.clone();
@@ -257,7 +257,7 @@ impl CropState {
                 settings_theme::button("channel-look-crop-cancel", false, cx)
                     .track_focus(focus[2])
                     .focus(move |style| style.border_color(ring))
-                    .child(i18n.text("cancel"))
+                    .child(i18n.text(Key::Cancel))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         get(this).close();
                         cx.notify();
@@ -275,7 +275,7 @@ impl CropState {
                     div()
                         .text_sm()
                         .text_color(palette.text_secondary)
-                        .child(i18n.text("channel_look_crop_hint")),
+                        .child(i18n.text(Key::ChannelLookCropHint)),
                 )
                 .child(editor)
                 .children(status)

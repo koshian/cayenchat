@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Settings tabs for credential storage and IRC image upload accounts.
 
+use crate::localization::Key;
 use cayenchat_storage::{CredentialBackendKind, Secret, SecretKey, Settings, credentials};
 use gpui::{prelude::*, *};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
@@ -145,14 +146,15 @@ impl SettingsWindow {
         // Plaintext storage is never chosen without an explicit confirmation.
         let answer = window.os_prompt(
             PromptLevel::Warning,
-            &self.i18n.text("credential_switch_title"),
-            Some(&self.i18n.format(
-                "credential_switch_detail",
-                &[("path", &secrets::local_path_text())],
-            )),
+            &self.i18n.text(Key::CredentialSwitchTitle),
+            Some(
+                &self
+                    .i18n
+                    .credential_switch_detail(&secrets::local_path_text()),
+            ),
             &[
-                PromptButton::ok(self.i18n.text("credential_switch_confirm")),
-                PromptButton::cancel(self.i18n.text("cancel")),
+                PromptButton::ok(self.i18n.text(Key::CredentialSwitchConfirm)),
+                PromptButton::cancel(self.i18n.text(Key::Cancel)),
             ],
             cx,
         );
@@ -250,15 +252,12 @@ impl SettingsWindow {
         self.feedback = Some(if left_behind > 0 {
             // Distinct from a normal completion: the switch is done, but
             // secrets may remain (in plaintext, for the local file).
-            self.i18n.format(
-                "credential_switched_originals_left",
-                &[("count", &left_behind.to_string())],
-            )
-        } else if source_unavailable {
-            self.i18n.text("credential_switched_source_unavailable")
-        } else {
             self.i18n
-                .format("credential_switched", &[("count", &count.to_string())])
+                .credential_switched_originals_left(&left_behind.to_string())
+        } else if source_unavailable {
+            self.i18n.text(Key::CredentialSwitchedSourceUnavailable)
+        } else {
+            self.i18n.credential_switched(&count.to_string())
         });
         cx.notify();
         self.refresh_upload_account(cx);
@@ -271,17 +270,17 @@ impl SettingsWindow {
         let options = vec![
             (
                 SharedString::from("system"),
-                SharedString::from(i18n.text("credential_system")),
+                SharedString::from(i18n.text(Key::CredentialSystem)),
             ),
             (
                 SharedString::from("local"),
-                SharedString::from(i18n.text("credential_local")),
+                SharedString::from(i18n.text(Key::CredentialLocal)),
             ),
         ];
         let target = this.clone();
         let window = self.window;
         let location = SettingItem::new(
-            i18n.text("credential_location"),
+            i18n.text(Key::CredentialLocation),
             SettingField::dropdown(
                 options,
                 |cx| match secrets::store(cx).kind() {
@@ -308,25 +307,24 @@ impl SettingsWindow {
             ),
         )
         .english(&[
-            &i18n.text("credential_location"),
-            &i18n.text("credential_location_hint"),
+            &i18n.text(Key::CredentialLocation),
+            &i18n.text(Key::CredentialLocationHint),
         ])
-        .description(i18n.text("credential_location_hint"));
+        .description(i18n.text(Key::CredentialLocationHint));
         let notes = element_item(this, |this, _, cx| {
             let theme = settings_theme::palette(cx);
             let status = match &this.system_store {
                 None => (
                     theme.text_secondary,
-                    this.i18n.text("credential_system_checking"),
+                    this.i18n.text(Key::CredentialSystemChecking),
                 ),
                 Some(Ok(())) => (
                     theme.text_secondary,
-                    this.i18n.text("credential_system_available"),
+                    this.i18n.text(Key::CredentialSystemAvailable),
                 ),
                 Some(Err(error)) => (
                     theme.warning,
-                    this.i18n
-                        .format("credential_system_unavailable", &[("error", error)]),
+                    this.i18n.credential_system_unavailable(error),
                 ),
             };
             div()
@@ -339,18 +337,20 @@ impl SettingsWindow {
                         .child(this.i18n.text(secrets::system_store_key())),
                 )
                 .child(div().text_color(status.0).child(status.1))
-                .child(div().text_color(theme.warning).child(this.i18n.format(
-                    "credential_local_detail",
-                    &[("path", &secrets::local_path_text())],
-                )))
+                .child(
+                    div().text_color(theme.warning).child(
+                        this.i18n
+                            .credential_local_detail(&secrets::local_path_text()),
+                    ),
+                )
                 .when_some(this.status_message(), |d, feedback| {
                     d.child(div().text_color(theme.warning).child(feedback))
                 })
                 .into_any_element()
         });
         SettingPage::new(title).group(group(
-            i18n.text("group_credentials_storage"),
-            Some(i18n.text("credentials_intro")),
+            i18n.text(Key::GroupCredentialsStorage),
+            Some(i18n.text(Key::CredentialsIntro)),
             vec![location, notes],
         ))
     }
@@ -417,7 +417,7 @@ impl SettingsWindow {
         };
         let token = self.upload_token.read(cx).text().trim().to_owned();
         if token.is_empty() {
-            self.feedback = Some(self.i18n.text("image_token_required"));
+            self.feedback = Some(self.i18n.text(Key::ImageTokenRequired));
             cx.notify();
             return;
         }
@@ -435,7 +435,7 @@ impl SettingsWindow {
                         let noted = this.note_upload_token(&provider, true);
                         this.refresh_upload_account(cx);
                         this.feedback = Some(match noted {
-                            Ok(()) => this.i18n.text("image_account_saved"),
+                            Ok(()) => this.i18n.text(Key::ImageAccountSaved),
                             Err(error) => error,
                         });
                     }
@@ -463,7 +463,7 @@ impl SettingsWindow {
                         let noted = this.note_upload_token(&provider, false);
                         this.refresh_upload_account(cx);
                         this.feedback = Some(match noted {
-                            Ok(()) => this.i18n.text("image_account_disconnected"),
+                            Ok(()) => this.i18n.text(Key::ImageAccountDisconnected),
                             Err(error) => error,
                         });
                     }
@@ -489,7 +489,7 @@ impl SettingsWindow {
         let none = SharedString::default();
         let mut options = vec![(
             none.clone(),
-            SharedString::from(i18n.text("image_provider_none")),
+            SharedString::from(i18n.text(Key::ImageProviderNone)),
         )];
         options.extend(cayenchat_upload::providers().iter().map(|provider| {
             (
@@ -500,7 +500,7 @@ impl SettingsWindow {
         let reader = this.clone();
         let writer = this.clone();
         let provider = SettingItem::new(
-            i18n.text("image_provider"),
+            i18n.text(Key::ImageProvider),
             SettingField::dropdown(
                 options,
                 move |cx| {
@@ -523,10 +523,10 @@ impl SettingsWindow {
             ),
         )
         .english(&[
-            &i18n.text("image_provider"),
-            &i18n.text("image_provider_hint"),
+            &i18n.text(Key::ImageProvider),
+            &i18n.text(Key::ImageProviderHint),
         ])
-        .description(i18n.text("image_provider_hint"));
+        .description(i18n.text(Key::ImageProviderHint));
         let mut items = Vec::new();
         items.extend(self.avatar_return_item(this));
         items.push(provider);
@@ -540,8 +540,8 @@ impl SettingsWindow {
         {
             items.push(field_item(
                 this,
-                i18n.text("image_account"),
-                i18n.text("image_account_hint"),
+                i18n.text(Key::ImageAccount),
+                i18n.text(Key::ImageAccountHint),
                 |this, _, cx| this.render_upload_account(cx).into_any_element(),
             ));
             if self.upload_token_open {
@@ -554,11 +554,11 @@ impl SettingsWindow {
             title,
             [
                 group(
-                    i18n.text("group_image_hosting"),
+                    i18n.text(Key::GroupImageHosting),
                     Some(format!(
                         "{} {}",
-                        i18n.text("image_upload_intro"),
-                        i18n.text("image_upload_privacy")
+                        i18n.text(Key::ImageUploadIntro),
+                        i18n.text(Key::ImageUploadPrivacy)
                     )),
                     items,
                 ),
@@ -589,17 +589,17 @@ impl SettingsWindow {
             .items_center()
             .gap_2()
             .child(self.i18n.text(if connected {
-                "image_account_connected"
+                Key::ImageAccountConnected
             } else {
-                "image_account_not_connected"
+                Key::ImageAccountNotConnected
             }))
             .child(
                 button(
                     "upload-account-connect",
                     self.i18n.text(if connected {
-                        "image_account_reconnect"
+                        Key::ImageAccountReconnect
                     } else {
-                        "image_account_connect"
+                        Key::ImageAccountConnect
                     }),
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -613,7 +613,7 @@ impl SettingsWindow {
                 d.child(
                     button(
                         "upload-account-disconnect",
-                        self.i18n.text("image_account_disconnect"),
+                        self.i18n.text(Key::ImageAccountDisconnect),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.disconnect_upload_account(cx))),
                 )
@@ -635,7 +635,7 @@ impl SettingsWindow {
             .child(
                 div()
                     .text_color(theme.text_secondary)
-                    .child(self.i18n.text(&format!("image_setup_{}", info.id))),
+                    .child(image_setup_text(&self.i18n, info.id)),
             )
             .child(
                 div()
@@ -644,26 +644,26 @@ impl SettingsWindow {
                     .cursor_pointer()
                     .child(format!(
                         "{} ({setup_url})",
-                        self.i18n.text("image_open_setup_page")
+                        self.i18n.text(Key::ImageOpenSetupPage)
                     ))
                     .on_click(move |_, _, cx| cx.open_url(setup_url)),
             )
             .child(crate::settings_field(
-                &self.i18n.text("image_token_label"),
+                &self.i18n.text(Key::ImageTokenLabel),
                 self.upload_token.clone(),
             ))
             .child(
                 crate::button_order::row(div().ml(settings_theme::LABEL_INDENT).flex().gap_2())
                     .child(
                         settings_theme::button("upload-token-save", true, cx)
-                            .child(self.i18n.text("image_token_save"))
+                            .child(self.i18n.text(Key::ImageTokenSave))
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.connect_upload_account(cx)),
                             ),
                     )
                     .child(
                         settings_theme::button("upload-token-cancel", false, cx)
-                            .child(self.i18n.text("cancel"))
+                            .child(self.i18n.text(Key::Cancel))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.upload_token_open = false;
                                 this.upload_token
@@ -672,6 +672,15 @@ impl SettingsWindow {
                             })),
                     ),
             )
+    }
+}
+
+/// The setup instructions of an upload provider, by its id. A provider added
+/// to `cayenchat_upload` needs its text added here and to the catalogs.
+fn image_setup_text(i18n: &crate::localization::Localizer, id: &str) -> String {
+    match id {
+        "imgbb" => i18n.text(Key::ImageSetupImgbb),
+        _ => String::new(),
     }
 }
 
