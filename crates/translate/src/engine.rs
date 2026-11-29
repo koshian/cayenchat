@@ -8,6 +8,7 @@
 
 use std::num::NonZeroU32;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use llama_cpp_2::LogOptions;
 use llama_cpp_2::context::params::LlamaContextParams;
@@ -26,26 +27,40 @@ fn engine_error(error: impl std::fmt::Display) -> Error {
     Error::Engine(error.to_string())
 }
 
+/// llama.cpp's backend is process-wide: `LlamaBackend::init` fails while
+/// another one lives, and a worker dropped by `Translator::drop` may still be
+/// running when the next `Translator` starts. So the backend is initialised
+/// once and kept for the life of the process (a static is never dropped);
+/// each worker only owns its model, which is what the idle release frees.
+fn backend() -> Result<&'static LlamaBackend, Error> {
+    static BACKEND: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
+    BACKEND
+        .get_or_init(|| {
+            // llama.cpp prints a lot to stderr; the app has its own diagnostics.
+            llama_cpp_2::send_logs_to_tracing(LogOptions::default().with_logs_enabled(false));
+            LlamaBackend::init().map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|message| Error::Engine(message.clone()))
+}
+
 struct Engine {
-    // Field order is drop order: the model goes before the backend.
     model: LlamaModel,
-    backend: LlamaBackend,
+    backend: &'static LlamaBackend,
     specials: [LlamaToken; Special::ALL.len()],
     threads: i32,
 }
 
 /// Loads the model at `path`. Called on the worker thread.
 pub(crate) fn load(path: &Path) -> Result<Box<dyn Backend>, Error> {
-    // llama.cpp prints a lot to stderr; the app has its own diagnostics.
-    llama_cpp_2::send_logs_to_tracing(LogOptions::default().with_logs_enabled(false));
-    let backend = LlamaBackend::init().map_err(engine_error)?;
+    let backend = backend()?;
     // CPU only: no devices at all, so no GPU is touched even where the build
     // has a GPU backend (Metal on Apple silicon).
     let params = LlamaModelParams::default()
         .with_devices(&[])
         .map_err(engine_error)?
         .with_n_gpu_layers(0);
-    let model = LlamaModel::load_from_file(&backend, path, &params).map_err(engine_error)?;
+    let model = LlamaModel::load_from_file(backend, path, &params).map_err(engine_error)?;
     let vocab = model.vocab();
     let mut specials = [LlamaToken(0); Special::ALL.len()];
     for special in Special::ALL {
@@ -102,7 +117,7 @@ impl Backend for Engine {
             .with_n_threads_batch(self.threads);
         let mut context = self
             .model
-            .new_context(&self.backend, params)
+            .new_context(self.backend, params)
             .map_err(engine_error)?;
         let mut batch = LlamaBatch::new(n_ctx, 1);
         let last = tokens.len() - 1;
