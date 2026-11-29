@@ -243,7 +243,7 @@ pub fn replace_settings(settings: &Settings) -> Result<Option<PathBuf>, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CredentialBackendKind, SETTINGS_VERSION, load_from};
+    use crate::{CredentialBackendKind, SETTINGS_VERSION, TranslationTarget, load_from};
 
     fn directory(name: &str) -> PathBuf {
         let directory = std::env::temp_dir().join(format!(
@@ -438,6 +438,8 @@ mod tests {
             debug_logging: true,
             stderr_file: Some(PathBuf::from("/other/debug.log")),
             auto_phrase: true,
+            translation: true,
+            translation_target: TranslationTarget::English,
         };
         other.conversation_log.directory = Some(PathBuf::from("C:\\logs"));
         other.conversation_log.channels = true;
@@ -449,6 +451,13 @@ mod tests {
         let settings = import.into_settings(Some(&current));
         assert_eq!(settings.credential_backend, current.credential_backend);
         assert!(settings.experimental.auto_phrase);
+        // The model lives on this machine: an import neither turns translation
+        // on nor changes its target.
+        assert!(!settings.experimental.translation);
+        assert_eq!(
+            settings.experimental.translation_target,
+            current.experimental.translation_target
+        );
         assert_eq!(
             settings.experimental.stderr_file,
             current.experimental.stderr_file

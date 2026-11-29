@@ -2229,6 +2229,23 @@ pub struct Experimental {
     /// Wrap Japanese chat text at BudouX phrase boundaries where it fits
     /// (display only; the text itself is never changed). Off by default.
     pub auto_phrase: bool,
+    /// Translate a received message on request with a local model (#1162).
+    /// Off by default; turning it on asks to accept the model's license and
+    /// download it. Belongs to this machine (the model is here), so a
+    /// settings import leaves it alone.
+    pub translation: bool,
+    /// The language a received message is translated into.
+    pub translation_target: TranslationTarget,
+}
+
+/// A language messages can be translated into. The translation crate's own
+/// `Language` has the same members; this one is what the settings file holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslationTarget {
+    #[default]
+    Japanese,
+    English,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2537,6 +2554,20 @@ pub fn wallpaper_directory() -> Result<PathBuf, String> {
     {
         let directory = dirs::data_dir().ok_or("Could not find the user data directory.")?;
         Ok(directory.join("CayenChat").join("wallpapers"))
+    }
+}
+
+/// Where the translation model is kept (#1162): `<data directory>/CayenChat/models`,
+/// or `models` in a test build's directory. Not created here.
+pub fn translation_model_directory() -> Result<PathBuf, String> {
+    #[cfg(feature = "test-build")]
+    {
+        Ok(test_build_directory()?.join("models"))
+    }
+    #[cfg(not(feature = "test-build"))]
+    {
+        let directory = dirs::data_dir().ok_or("Could not find the user data directory.")?;
+        Ok(directory.join("CayenChat").join("models"))
     }
 }
 
@@ -3796,6 +3827,8 @@ mod tests {
             debug_logging: true,
             stderr_file: Some(directory.path().join("日本語 debug.log")),
             auto_phrase: true,
+            translation: true,
+            translation_target: TranslationTarget::English,
         };
         save_to(&path, &settings).unwrap();
         assert_eq!(
