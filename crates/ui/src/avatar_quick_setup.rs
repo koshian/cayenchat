@@ -7,6 +7,7 @@
 //! instead of adding a setting of its own. Expanding the section is only a
 //! view state: nothing is saved or sent until "Register / Update" is pressed.
 
+use crate::localization::Key;
 use cayenchat_app::own_avatar::Confirmed;
 use cayenchat_irc_core::MAX_PUBLISHED_AVATAR_BYTES;
 use cayenchat_storage::{ServerProfile, TextEncoding};
@@ -27,10 +28,7 @@ use crate::{
 /// the icon itself, showing icons on this server, and the CTCP AVATAR
 /// sharing. `Err` is a localization key (which may use `{max}`) and leaves
 /// `profile` as it was. Metadata is sent separately, on the connection.
-pub(crate) fn register_in_profile(
-    profile: &mut ServerProfile,
-    url: &str,
-) -> Result<(), &'static str> {
+pub(crate) fn register_in_profile(profile: &mut ServerProfile, url: &str) -> Result<(), Key> {
     let utf8 = profile.encoding == TextEncoding::Utf8;
     if let Some(key) = peer_avatar_url_problem(url, utf8) {
         return Err(key);
@@ -44,24 +42,20 @@ pub(crate) fn register_in_profile(
 
 /// The localization key of the CTCP AVATAR line, from what the connection
 /// answers now (not only from what was saved): `None` when not shared.
-fn ctcp_state_key(
-    status: &OwnAvatarStatus,
-    profile: &ServerProfile,
-    saved: bool,
-) -> Option<&'static str> {
+fn ctcp_state_key(status: &OwnAvatarStatus, profile: &ServerProfile, saved: bool) -> Option<Key> {
     let shared = crate::shared_peer_avatar(profile)?;
     Some(if !saved {
-        "avatar_quick_ctcp_unsaved"
+        Key::AvatarQuickCtcpUnsaved
     } else if peer_reconnect_needed(status, profile) {
-        "avatar_quick_ctcp_reconnect"
+        Key::AvatarQuickCtcpReconnect
     } else if status.connected && status.peer.answering.as_deref() != Some(&shared) {
         // The connection could not take the new URL (for example its
         // queue was full) and still answers with the old one.
-        "avatar_quick_ctcp_stale"
+        Key::AvatarQuickCtcpStale
     } else if status.connected {
-        "avatar_quick_ctcp_active"
+        Key::AvatarQuickCtcpActive
     } else {
-        "avatar_quick_ctcp_ready"
+        Key::AvatarQuickCtcpReady
     })
 }
 
@@ -99,7 +93,7 @@ impl SettingsWindow {
             .iter_mut()
             .find(|profile| profile.id == profile_id)
         else {
-            self.avatar_feedback = Some(self.i18n.text("ircv3_avatar_upload_server_gone"));
+            self.avatar_feedback = Some(self.i18n.text(Key::Ircv3AvatarUploadServerGone));
             cx.notify();
             return;
         };
@@ -123,12 +117,9 @@ impl SettingsWindow {
         self.avatar_feedback = match sent {
             Ok(Ok(())) => None,
             // Not connected or without Metadata: the status lines say so.
-            Ok(Err("ircv3_avatar_unavailable")) => None,
+            Ok(Err(Key::Ircv3AvatarUnavailable)) => None,
             Ok(Err(key)) => Some(self.i18n.text(key)),
-            Err(error) => Some(
-                self.i18n
-                    .format("chat_closed", &[("error", &error.to_string())]),
-            ),
+            Err(error) => Some(self.i18n.chat_closed(&error.to_string())),
         };
         cx.notify();
     }
@@ -136,13 +127,13 @@ impl SettingsWindow {
     /// One line for the collapsed section: whether an icon is registered.
     fn quick_avatar_summary(&self, profile: &ServerProfile) -> String {
         if profile.avatar_url.is_empty() {
-            self.i18n.text("avatar_quick_summary_none")
+            self.i18n.text(Key::AvatarQuickSummaryNone)
         } else {
             self.i18n.format(
                 if profile.user_avatars {
-                    "avatar_quick_summary_shown"
+                    Key::AvatarQuickSummaryShown
                 } else {
-                    "avatar_quick_summary_hidden"
+                    Key::AvatarQuickSummaryHidden
                 },
                 &[("url", &profile.avatar_url)],
             )
@@ -164,20 +155,16 @@ impl SettingsWindow {
             matches!(&status.confirmed, Confirmed::Set(url) if *url == profile.avatar_url);
         let metadata = if let Some(outcome) = status.outcome.as_ref().filter(|_| !published) {
             let (text, failed) = outcome_text(&self.i18n, outcome);
-            Some((
-                self.i18n
-                    .format("avatar_quick_metadata", &[("state", &text)]),
-                failed,
-            ))
+            Some((self.i18n.avatar_quick_metadata(&text), failed))
         } else {
             let key = if published {
-                "avatar_quick_metadata_published"
+                Key::AvatarQuickMetadataPublished
             } else if !status.connected {
-                "avatar_quick_metadata_offline"
+                Key::AvatarQuickMetadataOffline
             } else if status.unsupported {
-                "avatar_quick_metadata_unsupported"
+                Key::AvatarQuickMetadataUnsupported
             } else {
-                "avatar_quick_metadata_unsent"
+                Key::AvatarQuickMetadataUnsent
             };
             Some((self.i18n.text(key), false))
         };
@@ -188,7 +175,7 @@ impl SettingsWindow {
                 && saved.peer_avatar_url == profile.peer_avatar_url
         });
         if let Some(key) = ctcp_state_key(status, profile, applied) {
-            lines.push((self.i18n.text(key), key == "avatar_quick_ctcp_stale"));
+            lines.push((self.i18n.text(key), key == Key::AvatarQuickCtcpStale));
         }
         lines
     }
@@ -311,7 +298,7 @@ impl SettingsWindow {
                 .border_b_1()
                 .border_color(gpui::transparent_black())
                 .focus(move |s| s.border_color(text))
-                .child(settings_theme::label_column().child(self.i18n.text("avatar_quick_toggle")))
+                .child(settings_theme::label_column().child(self.i18n.text(Key::AvatarQuickToggle)))
                 .child(
                     div()
                         .flex()
@@ -326,9 +313,9 @@ impl SettingsWindow {
                         )
                         .child(div().text_color(theme.text_secondary).child(self.i18n.text(
                             if registered {
-                                "avatar_quick_state_set"
+                                Key::AvatarQuickStateSet
                             } else {
-                                "avatar_quick_state_unset"
+                                Key::AvatarQuickStateUnset
                             },
                         ))),
                 )
@@ -373,7 +360,7 @@ impl SettingsWindow {
             .as_deref()
             .and_then(cayenchat_upload::provider)
             .map(|provider| provider.name);
-        let button = |id: &'static str, key: &str, primary: bool| {
+        let button = |id: &'static str, key: Key, primary: bool| {
             settings_theme::button(id, primary, cx).child(self.i18n.text(key))
         };
         let buttons = div()
@@ -385,26 +372,23 @@ impl SettingsWindow {
             // setup is explained when an image is chosen.
             .when(uploading.is_none(), |row| {
                 row.child(
-                    button("avatar-quick-choose", "ircv3_avatar_choose", false).on_click(
+                    button("avatar-quick-choose", Key::Ircv3AvatarChoose, false).on_click(
                         cx.listener(|this, _, window, cx| this.choose_avatar_image(window, cx)),
                     ),
                 )
             })
             .when_some(uploading, |row, provider| {
-                row.child(
-                    self.i18n
-                        .format("ircv3_avatar_uploading", &[("provider", &provider)]),
-                )
-                .child(
-                    button("avatar-quick-upload-cancel", "cancel", false)
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel_avatar_upload(cx))),
-                )
+                row.child(self.i18n.ircv3_avatar_uploading(&provider))
+                    .child(
+                        button("avatar-quick-upload-cancel", Key::Cancel, false)
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_avatar_upload(cx))),
+                    )
             })
             .when(!draft.is_empty(), |row| {
                 let id = profile.id.clone();
                 let url = draft.clone();
                 row.child(
-                    button("avatar-quick-register", "avatar_quick_register", true).on_click(
+                    button("avatar-quick-register", Key::AvatarQuickRegister, true).on_click(
                         cx.listener(move |this, _, _, cx| this.register_avatar(&id, &url, cx)),
                     ),
                 )
@@ -412,7 +396,7 @@ impl SettingsWindow {
             .when(self.avatar_setup_link, |row| {
                 let id = profile.id.clone();
                 row.child(
-                    button("avatar-quick-setup", "avatar_quick_open_upload", false).on_click(
+                    button("avatar-quick-setup", Key::AvatarQuickOpenUpload, false).on_click(
                         cx.listener(move |this, _, _, cx| {
                             this.avatar_return = Some(id.clone());
                             this.show_tab(SettingsTab::ImageUpload, cx);
@@ -438,18 +422,18 @@ impl SettingsWindow {
                             div().flex().items_center().gap_3().child(icon).child(
                                 div()
                                     .text_color(theme.text_secondary)
-                                    .child(self.i18n.text("avatar_quick_drop_hint")),
+                                    .child(self.i18n.text(Key::AvatarQuickDropHint)),
                             ),
                         )
                         .child(
                             div()
                                 .text_color(theme.warning)
-                                .child(self.i18n.text("avatar_quick_notice")),
+                                .child(self.i18n.text(Key::AvatarQuickNotice)),
                         )
                         .child(
                             div()
                                 .text_color(theme.text_secondary)
-                                .child(self.i18n.text("avatar_quick_local_note")),
+                                .child(self.i18n.text(Key::AvatarQuickLocalNote)),
                         )
                         .child(
                             div()
@@ -459,7 +443,7 @@ impl SettingsWindow {
                                 .child(
                                     div()
                                         .text_color(theme.text_secondary)
-                                        .child(self.i18n.text("ircv3_avatar_url")),
+                                        .child(self.i18n.text(Key::Ircv3AvatarUrl)),
                                 )
                                 .child(self.settings.avatar_url.clone()),
                         )
@@ -481,7 +465,7 @@ impl SettingsWindow {
                             d.child(
                                 div()
                                     .text_color(theme.text_secondary)
-                                    .child(self.i18n.text("ircv3_avatar_edit_loading")),
+                                    .child(self.i18n.text(Key::Ircv3AvatarEditLoading)),
                             )
                         }),
                 )
@@ -503,7 +487,7 @@ impl SettingsWindow {
                 .gap_2()
                 .child(
                     settings_theme::button("avatar-return", false, cx)
-                        .child(self.i18n.text("avatar_quick_return"))
+                        .child(self.i18n.text(Key::AvatarQuickReturn))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.settings.values.selected_server != id {
                                 this.select_server(id.clone(), cx);
@@ -526,6 +510,7 @@ impl SettingsWindow {
 mod tests {
     use super::{ctcp_state_key, icon_content, register_in_profile};
     use crate::ircv3_settings::OwnAvatarStatus;
+    use crate::localization::Key;
     use crate::session::PeerAvatarConnection;
     use crate::{SettingsTab, SettingsWindow};
     use cayenchat_storage::{ServerProfile, Settings, TextEncoding};
@@ -584,19 +569,19 @@ mod tests {
         let p = profile.clone();
         let key = |status: &OwnAvatarStatus| ctcp_state_key(status, &p, true);
         // Updated normally.
-        assert_eq!(key(&connected(Some(URL))), Some("avatar_quick_ctcp_active"));
+        assert_eq!(key(&connected(Some(URL))), Some(Key::AvatarQuickCtcpActive));
         // The update failed: the connection still answers with the old URL.
         let old = Some("https://img.example/old.png");
-        assert_eq!(key(&connected(old)), Some("avatar_quick_ctcp_stale"));
-        assert_eq!(key(&connected(None)), Some("avatar_quick_ctcp_stale"));
+        assert_eq!(key(&connected(old)), Some(Key::AvatarQuickCtcpStale));
+        assert_eq!(key(&connected(None)), Some(Key::AvatarQuickCtcpStale));
         // Not connected, not saved, not shared.
         assert_eq!(
             key(&OwnAvatarStatus::default()),
-            Some("avatar_quick_ctcp_ready")
+            Some(Key::AvatarQuickCtcpReady)
         );
         assert_eq!(
             ctcp_state_key(&connected(Some(URL)), &profile, false),
-            Some("avatar_quick_ctcp_unsaved")
+            Some(Key::AvatarQuickCtcpUnsaved)
         );
         profile.ircv3.peer_avatars = false;
         assert_eq!(ctcp_state_key(&connected(None), &profile, true), None);

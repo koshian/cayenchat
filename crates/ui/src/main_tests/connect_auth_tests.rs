@@ -2,6 +2,7 @@
 //! Connections that need a password the store does not hold: the dialog, what
 //! is saved, and what a session keeps (#635).
 use super::{ChatWindow, Worker};
+use crate::localization::Key;
 use cayenchat_irc_core::{ConnectionConfig, Event, PASSWORD_REFUSED, SaslCredentials};
 use cayenchat_model::NetworkId;
 use cayenchat_storage::{CredentialStore, Secret};
@@ -453,7 +454,7 @@ fn a_464_asks_for_the_server_password_and_does_not_retry(cx: &mut TestAppContext
         assert!(prompt.server.is_some());
         assert!(!prompt.rejected, "none had been sent");
         assert!(prompt.sasl.is_some(), "the SASL password is missing too");
-        assert_eq!(prompt.title_key(), "credential_prompt_server");
+        assert_eq!(prompt.title_key(), Key::CredentialPromptServer);
         assert!(chat.notices.all().is_empty(), "the dialog is the notice");
         let log = chat.state.server_messages(NET);
         assert!(log.iter().any(|m| m.text.contains("464")), "still logged");
@@ -477,7 +478,7 @@ fn a_464_after_sending_a_password_says_it_seems_wrong(cx: &mut TestAppContext) {
         assert!(chat.credential_prompts[0].rejected);
         assert_eq!(
             chat.credential_prompts[0].title_key(),
-            "credential_prompt_rejected"
+            Key::CredentialPromptRejected
         );
         assert!(chat.credential_prompts[0].server.is_some());
         assert!(chat.notices.all().is_empty());
@@ -545,7 +546,10 @@ fn a_refused_sasl_key_raises_an_error_and_no_password_dialog(cx: &mut TestAppCon
         let notices = chat.notices.all();
         assert!(!notices.is_empty());
         let text = format!("{notices:?}");
-        assert!(text.contains(&chat.i18n.text("sasl_key_refused")), "{text}");
+        assert!(
+            text.contains(&chat.i18n.text(Key::SaslKeyRefused)),
+            "{text}"
+        );
     });
 }
 
@@ -709,7 +713,7 @@ fn a_sasl_failure_asks_for_the_account_and_password_and_sends_the_server_passwor
         let prompt = first_prompt(chat);
         assert!(prompt.server.is_none(), "the server password is carried");
         assert!(prompt.sasl.is_some());
-        assert_eq!(prompt.title_key(), "credential_prompt_sasl_rejected");
+        assert_eq!(prompt.title_key(), Key::CredentialPromptSaslRejected);
         let account = prompt.account.as_ref().unwrap().read(cx).text();
         assert_eq!(account, "acct", "the configured account is filled in");
         // An empty account is refused.

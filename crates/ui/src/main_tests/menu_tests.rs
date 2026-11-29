@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{About, OpenSettings, Quit, app_menus, menu_access_keys};
-use crate::localization::Localizer;
+use crate::localization::{Key, Localizer};
 use cayenchat_storage::Language;
 use gpui::{Action, MenuItem};
 
@@ -55,14 +55,14 @@ fn about_is_in_the_app_menu_on_macos_and_the_help_menu_elsewhere() {
             .collect();
         assert_eq!(holders.len(), 1);
         let holder = &menus[holders[0]];
-        let label = i18n.text("menu_about");
+        let label = i18n.text(Key::MenuAbout);
         assert!(holder.items.iter().any(|item| matches!(
             item, MenuItem::Action { name, .. } if *name == label
         )));
         if cfg!(target_os = "macos") {
             assert_eq!(holders[0], 0);
         } else {
-            assert_eq!(holder.name.as_ref(), i18n.text("menu_help"));
+            assert_eq!(holder.name.as_ref(), i18n.text(Key::MenuHelp));
             assert_eq!(holders[0], menus.len() - 1);
             // Every bar menu has an access key, in order.
             assert_eq!(menu_access_keys(&i18n).keys.len(), menus.len());

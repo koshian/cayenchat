@@ -2,6 +2,7 @@
 // Adapted from gpui 0.2.2 examples/input.rs, Copyright Zed Industries.
 // Licensed under Apache-2.0; see THIRD_PARTY_NOTICES.md and licenses/GPUI-APACHE-2.0.txt.
 // Changes: compact styling, scoped shortcuts, focus, single-line input and IME fixes.
+use crate::localization::Key;
 use std::ops::Range;
 
 use gpui::{
@@ -79,15 +80,15 @@ pub struct MenuLabels {
 impl MenuLabels {
     pub fn new(i18n: &crate::localization::Localizer) -> Self {
         Self {
-            undo: i18n.text("menu_undo"),
-            redo: i18n.text("menu_redo"),
-            cut: i18n.text("menu_cut"),
-            copy: i18n.text("menu_copy"),
-            paste: i18n.text("menu_paste"),
-            delete: i18n.text("input_menu_delete"),
-            select_all: i18n.text("menu_select_all"),
-            upload: i18n.text("toolbar_upload"),
-            clear: i18n.text("input_menu_clear"),
+            undo: i18n.text(Key::MenuUndo),
+            redo: i18n.text(Key::MenuRedo),
+            cut: i18n.text(Key::MenuCut),
+            copy: i18n.text(Key::MenuCopy),
+            paste: i18n.text(Key::MenuPaste),
+            delete: i18n.text(Key::InputMenuDelete),
+            select_all: i18n.text(Key::MenuSelectAll),
+            upload: i18n.text(Key::ToolbarUpload),
+            clear: i18n.text(Key::InputMenuClear),
         }
     }
 }

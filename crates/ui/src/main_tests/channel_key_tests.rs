@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{ChatWindow, Worker};
 use crate::channel_keys::KeyJoin;
+use crate::localization::Key;
 use cayenchat_irc_core::{ChannelActivityKind, ConnectionConfig, Event};
 use cayenchat_model::NetworkId;
 use cayenchat_storage::credentials::CredentialBackend as _;
@@ -743,9 +744,9 @@ fn written(
     }
 }
 
-fn store_refused() -> Result<(), (&'static str, cayenchat_storage::CredentialError)> {
+fn store_refused() -> Result<(), (Key, cayenchat_storage::CredentialError)> {
     Err((
-        "channel_key_forget_failed",
+        Key::ChannelKeyForgetFailed,
         cayenchat_storage::CredentialError::Io("refused".into()),
     ))
 }

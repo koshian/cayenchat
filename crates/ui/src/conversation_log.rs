@@ -5,6 +5,7 @@
 //! Only what is sent and received now is logged. Replayed history, the
 //! server log, failed sends and CTCP other than ACTION never are.
 
+use crate::localization::Key;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -156,10 +157,8 @@ impl ChatWindow {
             return;
         };
         let line = match notice {
-            Notice::Failed(error) => self
-                .i18n
-                .format("conversation_log_failed", &[("error", &error)]),
-            Notice::Locked => self.i18n.text("conversation_log_locked"),
+            Notice::Failed(error) => self.i18n.conversation_log_failed(&error),
+            Notice::Locked => self.i18n.text(Key::ConversationLogLocked),
         };
         let networks: Vec<_> = self.sessions.keys().copied().collect();
         for network in networks {
@@ -493,7 +492,7 @@ impl SettingsWindow {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(self.i18n.text("conversation_log_choose_prompt").into()),
+            prompt: Some(self.i18n.text(Key::ConversationLogChoosePrompt).into()),
             filter: None,
         });
         cx.spawn(async move |this, cx| {
@@ -527,10 +526,7 @@ impl SettingsWindow {
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => cx.reveal_path(&directory),
                 Err(error) => {
-                    this.feedback = Some(
-                        this.i18n
-                            .format("conversation_log_failed", &[("error", &error.to_string())]),
-                    );
+                    this.feedback = Some(this.i18n.conversation_log_failed(&error.to_string()));
                     cx.notify();
                 }
             });
@@ -545,7 +541,7 @@ impl SettingsWindow {
             .conversation_log
             .resolved_directory()
             .map(|directory| directory.display().to_string())
-            .unwrap_or_else(|| self.i18n.text("conversation_log_no_directory"))
+            .unwrap_or_else(|| self.i18n.text(Key::ConversationLogNoDirectory))
     }
 
     /// The Open folder and Change… buttons of the conversation log row.
@@ -557,13 +553,13 @@ impl SettingsWindow {
             .child(
                 settings_theme::button("open-conversation-log", false, cx)
                     .debug_selector(|| "open-conversation-log".into())
-                    .child(self.i18n.text("conversation_log_open"))
+                    .child(self.i18n.text(Key::ConversationLogOpen))
                     .on_click(cx.listener(|this, _, _, cx| this.open_log_directory(cx))),
             )
             .child(
                 settings_theme::button("choose-conversation-log", false, cx)
                     .debug_selector(|| "choose-conversation-log".into())
-                    .child(self.i18n.text("conversation_log_choose"))
+                    .child(self.i18n.text(Key::ConversationLogChoose))
                     .on_click(cx.listener(|this, _, _, cx| this.choose_log_directory(cx))),
             )
     }
@@ -579,17 +575,14 @@ impl SettingsWindow {
         self.log_status_shown = status.clone();
         status.and_then(|status| {
             if let Some(error) = status.failure {
+                Some(self.i18n.conversation_log_failed(&error))
+            } else if status.locked {
+                Some(self.i18n.text(Key::ConversationLogLocked))
+            } else if status.dropped > 0 {
                 Some(
                     self.i18n
-                        .format("conversation_log_failed", &[("error", &error)]),
+                        .conversation_log_dropped(&status.dropped.to_string()),
                 )
-            } else if status.locked {
-                Some(self.i18n.text("conversation_log_locked"))
-            } else if status.dropped > 0 {
-                Some(self.i18n.format(
-                    "conversation_log_dropped",
-                    &[("count", &status.dropped.to_string())],
-                ))
             } else {
                 None
             }

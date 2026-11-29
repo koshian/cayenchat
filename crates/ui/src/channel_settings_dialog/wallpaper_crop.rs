@@ -3,6 +3,7 @@
 //! and a drop on the window end in the shared range editor
 //! (`crate::wallpaper_crop`); "Use" sets the wallpaper to the kept file.
 
+use crate::localization::Key;
 use std::{path::PathBuf, sync::Arc};
 
 use cayenchat_model::attachment::AttachmentSource;
@@ -22,9 +23,9 @@ impl ChannelSettingsView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(self.i18n.text("channel_look_wallpaper").into()),
+            prompt: Some(self.i18n.text(Key::ChannelLookWallpaper).into()),
             filter: Some(PathPromptFilter {
-                name: self.i18n.text("upload_image_files").into(),
+                name: self.i18n.text(Key::UploadImageFiles).into(),
                 extensions: WALLPAPER_EXTENSIONS
                     .iter()
                     .map(|extension| SharedString::from(*extension))

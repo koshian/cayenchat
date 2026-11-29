@@ -8,6 +8,7 @@
 //! so selecting another row while it is open changes nothing. "Don't ask
 //! again" is saved only when disconnecting is confirmed.
 
+use crate::localization::Key;
 use cayenchat_app::ConnectionStatus;
 use cayenchat_model::{NetworkId, display::neutralize_bidi};
 use gpui::{prelude::*, *};
@@ -163,14 +164,13 @@ impl ChatWindow {
         }
         let theme = theme::current(cx);
         let prompt = self.disconnect_prompt.as_ref()?;
-        let title = self.i18n.format(
-            "disconnect_dialog_title",
-            &[("server", &neutralize_bidi(&prompt.server))],
-        );
+        let title = self
+            .i18n
+            .disconnect_dialog_title(&neutralize_bidi(&prompt.server));
         let box_width = dialog::box_width(BOX_WIDTH, window);
         let confirm = dialog::confirm_button(
             "disconnect-dialog-confirm",
-            self.i18n.text("disconnect_dialog_confirm"),
+            self.i18n.text(Key::DisconnectDialogConfirm),
             &prompt.confirm,
             &theme,
             |this, window, cx| this.confirm_disconnect_prompt(window, cx),
@@ -178,7 +178,7 @@ impl ChatWindow {
         );
         let cancel = dialog::cancel_button(
             "disconnect-dialog-cancel",
-            self.i18n.text("cancel"),
+            self.i18n.text(Key::Cancel),
             &prompt.cancel,
             &theme,
             |this, window, cx| this.close_disconnect_prompt(window, cx),
@@ -186,7 +186,7 @@ impl ChatWindow {
         );
         let dont_ask = dialog::check_row(
             "disconnect-dialog-dont-ask",
-            self.i18n.text("dont_ask_again"),
+            self.i18n.text(Key::DontAskAgain),
             prompt.dont_ask,
             &prompt.dont_ask_box,
             &theme,

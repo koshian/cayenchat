@@ -15,6 +15,7 @@
 //! connection used one or the server refused registration with 464, never
 //! unconditionally.
 
+use crate::localization::Key;
 use cayenchat_app::ConnectionStatus;
 use cayenchat_irc_core::ConnectionConfig;
 use cayenchat_model::NetworkId;
@@ -275,15 +276,15 @@ impl CredentialPrompt {
     /// The line saying what is wanted: a refused password or SASL login, the
     /// server password (alone or beside the SASL one), or passwords in
     /// general.
-    pub(crate) fn title_key(&self) -> &'static str {
+    pub(crate) fn title_key(&self) -> Key {
         if self.sasl_failed {
-            "credential_prompt_sasl_rejected"
+            Key::CredentialPromptSaslRejected
         } else if self.rejected {
-            "credential_prompt_rejected"
+            Key::CredentialPromptRejected
         } else if self.server.is_some() {
-            "credential_prompt_server"
+            Key::CredentialPromptServer
         } else {
-            "credential_prompt_title"
+            Key::CredentialPromptTitle
         }
     }
 
@@ -309,7 +310,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if missing.key {
-            return Err(self.i18n.text("sasl_key_required"));
+            return Err(self.i18n.text(Key::SaslKeyRequired));
         }
         if missing.any() {
             self.open_credential_prompt(network, config, Resume::Fresh, missing, None, cx);
@@ -348,7 +349,7 @@ impl ChatWindow {
             .as_ref()
             .is_some_and(|profile| !matches_profile(profile, &config))
         {
-            let text = self.i18n.text("reconnect_settings_changed");
+            let text = self.i18n.text(Key::ReconnectSettingsChanged);
             self.state.append_server_message(network, text.clone());
             self.raise_error(Some(network), text, crate::notices::Origin::Background, cx);
             return;
@@ -517,7 +518,7 @@ impl ChatWindow {
         let missing = fill(&mut config, server.as_ref(), sasl.as_ref(), server_needed);
         if missing.key {
             // No key to sign with: say so instead of connecting.
-            let text = self.i18n.text("sasl_key_required");
+            let text = self.i18n.text(Key::SaslKeyRequired);
             self.state.append_server_message(network, text.clone());
             self.raise_error(Some(network), text, crate::notices::Origin::Background, cx);
             return;
@@ -575,10 +576,10 @@ impl ChatWindow {
         };
         let server = missing
             .server
-            .then(|| field(&self.i18n.text("server_password"), cx));
+            .then(|| field(&self.i18n.text(Key::ServerPassword), cx));
         let sasl = missing
             .sasl
-            .then(|| field(&self.i18n.text("sasl_password"), cx));
+            .then(|| field(&self.i18n.text(Key::SaslPassword), cx));
         // The account is shown with its configured name, to be corrected
         // with the password (it is no secret).
         let account = missing.sasl.then(|| {
@@ -589,7 +590,7 @@ impl ChatWindow {
                 .unwrap_or_default();
             cx.new(|cx| {
                 TextInput::new_field(
-                    &self.i18n.text("sasl_account_placeholder"),
+                    &self.i18n.text(Key::SaslAccountPlaceholder),
                     &name,
                     false,
                     cx,
@@ -610,7 +611,7 @@ impl ChatWindow {
             submitting: false,
         });
         self.state
-            .append_server_message(network, self.i18n.text("event_password_wanted"));
+            .append_server_message(network, self.i18n.text(Key::EventPasswordWanted));
         self.server_menu = None;
         self.member_menu = None;
         self.channel_menu = None;
@@ -692,7 +693,7 @@ impl ChatWindow {
             || account.as_ref().is_some_and(String::is_empty)
         {
             self.credential_prompts[index].error =
-                Some(self.i18n.text("credential_prompt_required"));
+                Some(self.i18n.text(Key::CredentialPromptRequired));
             self.credential_prompts[index].focus_pending = true;
             cx.notify();
             return;
@@ -706,7 +707,7 @@ impl ChatWindow {
             .get(&network)
             .and_then(|session| self.saved.profile(&session.profile_id))
         else {
-            self.credential_prompts[index].error = Some(self.i18n.text("not_connected"));
+            self.credential_prompts[index].error = Some(self.i18n.text(Key::NotConnected));
             cx.notify();
             return;
         };
@@ -754,7 +755,7 @@ impl ChatWindow {
             && config.sasl.as_ref().is_some_and(|c| c.password.is_empty())
         {
             self.credential_prompts[index].error =
-                Some(self.i18n.text("reconnect_settings_changed"));
+                Some(self.i18n.text(Key::ReconnectSettingsChanged));
             cx.notify();
             return;
         }
@@ -915,10 +916,9 @@ impl ChatWindow {
         self.note_stored_passwords(profile_id, saved.0, saved.1);
         self.write_pending_notes();
         if let Err(error) = first {
-            let text = self.i18n.format(
-                "credential_save_failed",
-                &[("error", &secrets::error_text(&self.i18n, &error))],
-            );
+            let text = self
+                .i18n
+                .credential_save_failed(&secrets::error_text(&self.i18n, &error));
             self.state.append_server_message(network, text.clone());
             self.raise_error(Some(network), text, crate::notices::Origin::User, cx);
         }
@@ -939,7 +939,7 @@ impl ChatWindow {
                 session.retry_pending = false;
                 session.retry_token += 1;
             }
-            let cancelled = self.i18n.text("event_password_cancelled");
+            let cancelled = self.i18n.text(Key::EventPasswordCancelled);
             // A start shown as connecting (D068, Launch) ends here.
             let waiting = self
                 .sessions
@@ -1019,12 +1019,12 @@ impl ChatWindow {
                 (
                     0usize,
                     prompt.server.as_ref(),
-                    self.i18n.text("server_password"),
+                    self.i18n.text(Key::ServerPassword),
                 ),
                 (
                     1usize,
                     prompt.sasl.as_ref(),
-                    self.i18n.text("sasl_password"),
+                    self.i18n.text(Key::SaslPassword),
                 ),
             ] {
                 let Some(field) = field else { continue };
@@ -1032,7 +1032,7 @@ impl ChatWindow {
                     && let Some(account) = &prompt.account
                 {
                     fields = fields
-                        .child(div().child(self.i18n.text("credential_prompt_account")))
+                        .child(div().child(self.i18n.text(Key::CredentialPromptAccount)))
                         .child(account.clone());
                 }
                 let remember = field.remember;
@@ -1047,7 +1047,7 @@ impl ChatWindow {
                             .gap_2()
                             .cursor_pointer()
                             .child(settings_theme::checkbox(remember, true, cx))
-                            .child(self.i18n.text("credential_prompt_save"))
+                            .child(self.i18n.text(Key::CredentialPromptSave))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(prompt) = this
                                     .credential_prompts
@@ -1093,7 +1093,7 @@ impl ChatWindow {
                                         .py_1()
                                         .bg(theme.selected)
                                         .cursor_pointer()
-                                        .child(self.i18n.text("credential_prompt_submit"))
+                                        .child(self.i18n.text(Key::CredentialPromptSubmit))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.submit_credential_prompt(network, window, cx)
                                         })),
@@ -1106,7 +1106,7 @@ impl ChatWindow {
                                         .border_1()
                                         .border_color(border)
                                         .cursor_pointer()
-                                        .child(self.i18n.text("cancel"))
+                                        .child(self.i18n.text(Key::Cancel))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.cancel_credential_prompt(network, window, cx)
                                         })),

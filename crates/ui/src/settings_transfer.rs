@@ -7,6 +7,7 @@
 //! confirmed with its consequences. The storage crate does the work
 //! (`cayenchat_storage::transfer`); this module is the dialog around it.
 
+use crate::localization::Key;
 use std::path::{Path, PathBuf};
 
 use cayenchat_model::display;
@@ -142,7 +143,7 @@ impl ChatWindow {
 
     fn transfer_failed(
         &mut self,
-        title: &str,
+        title: Key,
         error: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -150,7 +151,7 @@ impl ChatWindow {
         self.show_transfer(
             Step::Result {
                 title: self.i18n.text(title),
-                lines: vec![error.to_owned(), self.i18n.text("transfer_unchanged")],
+                lines: vec![error.to_owned(), self.i18n.text(Key::TransferUnchanged)],
             },
             window,
             cx,
@@ -200,13 +201,13 @@ impl ChatWindow {
                 Ok(Ok(None)) => this.transfer_dialog.reading = false,
                 Ok(Err(error)) => {
                     this.transfer_dialog.reading = false;
-                    this.transfer_failed("transfer_import_title", &error.to_string(), window, cx)
+                    this.transfer_failed(Key::TransferImportTitle, &error.to_string(), window, cx)
                 }
                 Err(_) => {
                     this.transfer_dialog.reading = false;
                     this.transfer_failed(
-                        "transfer_import_title",
-                        &this.i18n.text("transfer_picker_failed"),
+                        Key::TransferImportTitle,
+                        &this.i18n.text(Key::TransferPickerFailed),
                         window,
                         cx,
                     )
@@ -239,7 +240,9 @@ impl ChatWindow {
                         window,
                         cx,
                     ),
-                    Err(error) => this.transfer_failed("transfer_import_title", &error, window, cx),
+                    Err(error) => {
+                        this.transfer_failed(Key::TransferImportTitle, &error, window, cx)
+                    }
                 }
             });
         })
@@ -262,14 +265,14 @@ impl ChatWindow {
                     Ok(Ok(Some(path))) => this.write_export(&path, window, cx),
                     Ok(Ok(None)) => this.close_transfer(window, cx),
                     Ok(Err(error)) => this.transfer_failed(
-                        "transfer_export_title",
+                        Key::TransferExportTitle,
                         &error.to_string(),
                         window,
                         cx,
                     ),
                     Err(_) => this.transfer_failed(
-                        "transfer_export_title",
-                        &this.i18n.text("transfer_picker_failed"),
+                        Key::TransferExportTitle,
+                        &this.i18n.text(Key::TransferPickerFailed),
                         window,
                         cx,
                     ),
@@ -300,19 +303,16 @@ impl ChatWindow {
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(path) => this.show_transfer(
                     Step::Result {
-                        title: this.i18n.text("transfer_export_title"),
+                        title: this.i18n.text(Key::TransferExportTitle),
                         lines: vec![
-                            this.i18n.format(
-                                "transfer_export_done",
-                                &[("path", &path.display().to_string())],
-                            ),
-                            this.i18n.text("transfer_export_caution"),
+                            this.i18n.transfer_export_done(&path.display().to_string()),
+                            this.i18n.text(Key::TransferExportCaution),
                         ],
                     },
                     window,
                     cx,
                 ),
-                Err(error) => this.transfer_failed("transfer_export_title", &error, window, cx),
+                Err(error) => this.transfer_failed(Key::TransferExportTitle, &error, window, cx),
             });
         })
         .detach();
@@ -345,25 +345,24 @@ impl ChatWindow {
                 Ok((settings, backup)) => {
                     let previous = this.saved.clone();
                     this.apply_settings_change(&previous, settings, true, window, cx);
-                    let mut lines = vec![this.i18n.text("transfer_import_done")];
+                    let mut lines = vec![this.i18n.text(Key::TransferImportDone)];
                     lines.push(match backup {
-                        Some(backup) => this.i18n.format(
-                            "transfer_import_backup",
-                            &[("path", &backup.display().to_string())],
-                        ),
-                        None => this.i18n.text("transfer_import_no_backup"),
+                        Some(backup) => this
+                            .i18n
+                            .transfer_import_backup(&backup.display().to_string()),
+                        None => this.i18n.text(Key::TransferImportNoBackup),
                     });
-                    lines.push(this.i18n.text("transfer_import_credentials_after"));
+                    lines.push(this.i18n.text(Key::TransferImportCredentialsAfter));
                     this.show_transfer(
                         Step::Result {
-                            title: this.i18n.text("transfer_import_title"),
+                            title: this.i18n.text(Key::TransferImportTitle),
                             lines,
                         },
                         window,
                         cx,
                     );
                 }
-                Err(error) => this.transfer_failed("transfer_import_title", &error, window, cx),
+                Err(error) => this.transfer_failed(Key::TransferImportTitle, &error, window, cx),
             });
         })
         .detach();
@@ -410,24 +409,18 @@ impl ChatWindow {
                 let port = s.port.to_string();
                 let name = shown(&s.display_name);
                 let endpoint = if name.is_empty() {
-                    self.i18n.format(
-                        "transfer_import_server",
-                        &[("host", &host), ("port", &port)],
-                    )
+                    self.i18n.transfer_import_server(&host, &port)
                 } else {
-                    self.i18n.format(
-                        "transfer_import_server_named",
-                        &[("name", &name), ("host", &host), ("port", &port)],
-                    )
+                    self.i18n.transfer_import_server_named(&name, &host, &port)
                 };
                 let mut warnings = Vec::new();
                 if !s.use_tls {
-                    warnings.push(self.i18n.text("transfer_import_warn_plain"));
+                    warnings.push(self.i18n.text(Key::TransferImportWarnPlain));
                 } else if !s.verify_tls_certificates {
-                    warnings.push(self.i18n.text("transfer_import_warn_unverified"));
+                    warnings.push(self.i18n.text(Key::TransferImportWarnUnverified));
                 }
                 if s.allow_plaintext_pass {
-                    warnings.push(self.i18n.text("transfer_import_warn_plain_pass"));
+                    warnings.push(self.i18n.text(Key::TransferImportWarnPlainPass));
                 }
                 ServerRow { endpoint, warnings }
             })
@@ -435,9 +428,7 @@ impl ChatWindow {
         let hidden = servers.len() - rows.len();
         if hidden > 0 {
             rows.push(ServerRow {
-                endpoint: self
-                    .i18n
-                    .format("transfer_import_more", &[("count", &hidden.to_string())]),
+                endpoint: self.i18n.transfer_import_more(&hidden.to_string()),
                 warnings: Vec::new(),
             });
         }
@@ -454,26 +445,20 @@ impl ChatWindow {
             .filter(|server| server.connect_on_startup)
             .count();
         let mut lines = vec![
-            self.i18n.format(
-                "transfer_import_summary",
-                &[
-                    ("path", &pending.path.display().to_string()),
-                    ("servers", &settings.servers.len().to_string()),
-                ],
+            self.i18n.transfer_import_summary(
+                &pending.path.display().to_string(),
+                &settings.servers.len().to_string(),
             ),
-            self.i18n.text("transfer_import_replaces"),
-            self.i18n.text("transfer_import_credentials"),
+            self.i18n.text(Key::TransferImportReplaces),
+            self.i18n.text(Key::TransferImportCredentials),
         ];
         if startup > 0 {
-            lines.push(self.i18n.format(
-                "transfer_import_startup",
-                &[("count", &startup.to_string())],
-            ));
+            lines.push(self.i18n.transfer_import_startup(&startup.to_string()));
         }
         if import.dropped_local_paths {
-            lines.push(self.i18n.text("transfer_import_paths"));
+            lines.push(self.i18n.text(Key::TransferImportPaths));
         }
-        lines.push(self.i18n.text("transfer_import_platform"));
+        lines.push(self.i18n.text(Key::TransferImportPlatform));
         lines
     }
 
@@ -489,24 +474,24 @@ impl ChatWindow {
         let mut servers = Vec::new();
         let (title, lines, confirm_label) = match step {
             Step::ExportNotice => (
-                self.i18n.text("transfer_export_title"),
+                self.i18n.text(Key::TransferExportTitle),
                 vec![
-                    self.i18n.text("transfer_export_detail"),
-                    self.i18n.text("transfer_export_caution"),
+                    self.i18n.text(Key::TransferExportDetail),
+                    self.i18n.text(Key::TransferExportCaution),
                 ],
-                Some(self.i18n.text("transfer_export_choose")),
+                Some(self.i18n.text(Key::TransferExportChoose)),
             ),
             Step::ImportConfirm(pending) => {
                 servers = self.import_servers(pending);
                 (
-                    self.i18n.text("transfer_import_title"),
+                    self.i18n.text(Key::TransferImportTitle),
                     self.import_lines(pending),
-                    Some(self.i18n.text("transfer_import_confirm")),
+                    Some(self.i18n.text(Key::TransferImportConfirm)),
                 )
             }
             Step::Working => (
                 String::new(),
-                vec![self.i18n.text("transfer_working")],
+                vec![self.i18n.text(Key::TransferWorking)],
                 None,
             ),
             Step::Result { title, lines } => (
@@ -552,9 +537,9 @@ impl ChatWindow {
         let cancel = dialog::cancel_button(
             "transfer-dialog-cancel",
             self.i18n.text(if confirm_label.is_some() {
-                "cancel"
+                Key::Cancel
             } else {
-                "transfer_close"
+                Key::TransferClose
             }),
             &self.transfer_dialog.cancel,
             &theme,

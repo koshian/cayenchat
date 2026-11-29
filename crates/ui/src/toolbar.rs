@@ -7,6 +7,7 @@
 //! changes; drawing only reads it. The bar is a cached view of its own, so
 //! typing and new messages do not lay it out again.
 
+use crate::localization::Key;
 use std::borrow::Cow;
 
 use gpui::{prelude::*, *};
@@ -77,7 +78,7 @@ struct Button {
     id: &'static str,
     icon: &'static str,
     /// Locale key of the action's name.
-    label: &'static str,
+    label: Key,
     keys: Keys,
     enabled: bool,
     /// For a button that switches something on and off: whether it is on.
@@ -111,7 +112,7 @@ impl State {
                 button(
                     "connect",
                     "unplug",
-                    "disconnect",
+                    Key::Disconnect,
                     Keys::None,
                     true,
                     Click::Disconnect,
@@ -120,7 +121,7 @@ impl State {
                 button(
                     "connect",
                     "plug-zap",
-                    "connect",
+                    Key::Connect,
                     Keys::None,
                     self.can_connect,
                     Click::Connect,
@@ -129,7 +130,7 @@ impl State {
             Some(button(
                 "reconnect",
                 "refresh-cw",
-                "reconnect",
+                Key::Reconnect,
                 Keys::None,
                 self.can_reconnect,
                 Click::Reconnect,
@@ -139,7 +140,7 @@ impl State {
                 button(
                     "join-part",
                     "log-out",
-                    "toolbar_part",
+                    Key::ToolbarPart,
                     Keys::None,
                     self.can_join_or_part,
                     Click::JoinOrPart,
@@ -148,7 +149,7 @@ impl State {
                 button(
                     "join-part",
                     "log-in",
-                    "toolbar_join",
+                    Key::ToolbarJoin,
                     Keys::None,
                     self.can_join_or_part,
                     Click::JoinOrPart,
@@ -158,7 +159,7 @@ impl State {
             Some(button(
                 "topic",
                 "message-square-text",
-                "toolbar_topic",
+                Key::ToolbarTopic,
                 Keys::None,
                 self.can_topic,
                 Click::Topic,
@@ -166,7 +167,7 @@ impl State {
             Some(button(
                 "mode",
                 "sliders-horizontal",
-                "toolbar_mode",
+                Key::ToolbarMode,
                 Keys::None,
                 self.can_mode,
                 Click::Mode,
@@ -174,7 +175,7 @@ impl State {
             Some(button(
                 "nick",
                 "user-pen",
-                "toolbar_nick",
+                Key::ToolbarNick,
                 Keys::None,
                 self.can_nick,
                 Click::Nick,
@@ -183,7 +184,7 @@ impl State {
             Some(button(
                 "next-unread",
                 "chevrons-down",
-                "shortcut_next_unread_channel",
+                Key::ShortcutNextUnreadChannel,
                 Keys::Action("next_unread_channel"),
                 self.can_next_unread,
                 Click::NextUnread,
@@ -192,7 +193,7 @@ impl State {
             Some(button(
                 "whois",
                 "user-search",
-                "toolbar_whois",
+                Key::ToolbarWhois,
                 Keys::None,
                 self.can_whois,
                 Click::Whois,
@@ -200,7 +201,7 @@ impl State {
             Some(button(
                 "upload",
                 "image-up",
-                "toolbar_upload",
+                Key::ToolbarUpload,
                 Keys::None,
                 self.can_upload,
                 Click::Upload,
@@ -208,7 +209,7 @@ impl State {
             Some(button(
                 "search",
                 "search",
-                "toolbar_search",
+                Key::ToolbarSearch,
                 Keys::Fixed(if cfg!(target_os = "macos") {
                     "cmd-f"
                 } else {
@@ -225,7 +226,7 @@ impl State {
                 ..button(
                     "always-on-top",
                     "bring-to-front",
-                    "toolbar_always_on_top",
+                    Key::ToolbarAlwaysOnTop,
                     Keys::None,
                     true,
                     Click::AlwaysOnTop,
@@ -235,7 +236,7 @@ impl State {
         buttons.push(Some(button(
             "settings",
             "settings",
-            "menu_settings",
+            Key::MenuSettings,
             Keys::Fixed(if cfg!(target_os = "macos") {
                 "cmd-,"
             } else {
@@ -452,7 +453,7 @@ impl Toolbar {
                     .read_with(cx, |chat, _| {
                         let state = toggled.map(|on| {
                             chat.i18n
-                                .text(if on { "toolbar_on" } else { "toolbar_off" })
+                                .text(if on { Key::ToolbarOn } else { Key::ToolbarOff })
                         });
                         (chat.i18n.text(label), state)
                     })
@@ -637,6 +638,7 @@ mod tests {
     use super::{
         Button, Click, Icons, Keys, State, key_recorder, shortcuts, shown_keys, tooltip_text,
     };
+    use crate::localization::Key;
     use gpui::{AssetSource, Task};
 
     #[test]
@@ -709,7 +711,7 @@ mod tests {
             can_connect: true,
             ..State::default()
         });
-        assert_eq!((idle.icon, idle.label), ("plug-zap", "connect"));
+        assert_eq!((idle.icon, idle.label), ("plug-zap", Key::Connect));
         assert!(idle.enabled && matches!(idle.click, Click::Connect));
         // While connecting or connected the same place disconnects.
         let busy = first(State {
@@ -717,7 +719,7 @@ mod tests {
             can_connect: true,
             ..State::default()
         });
-        assert_eq!((busy.icon, busy.label), ("unplug", "disconnect"));
+        assert_eq!((busy.icon, busy.label), ("unplug", Key::Disconnect));
         assert!(busy.enabled && matches!(busy.click, Click::Disconnect));
         // No server to act on: connect is there but cannot be pressed.
         assert!(!first(State::default()).enabled);
@@ -758,8 +760,8 @@ mod tests {
             .find(|button| button.id == "join-part")
             .map(|button| (button.icon, button.label))
         };
-        assert_eq!(channel(false), Some(("log-in", "toolbar_join")));
-        assert_eq!(channel(true), Some(("log-out", "toolbar_part")));
+        assert_eq!(channel(false), Some(("log-in", Key::ToolbarJoin)));
+        assert_eq!(channel(true), Some(("log-out", Key::ToolbarPart)));
     }
 
     #[test]

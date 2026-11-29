@@ -1059,6 +1059,19 @@ locale through `sys-locale`; Japanese uses `ja`, and all other or unavailable
 languages use English. UI catalogs live in `locales/`; the executable reads
 packaged JSON files at runtime and uses embedded copies when the files are
 missing. Check that macOS, Windows, and Debian packages include both JSON files.
+Texts are named in code by `Key`, an enum that `crates/ui/build.rs` generates
+from `locales/en.json` (#263): `i18n.text(Key::SettingsTitle)`. A text with
+placeholders has a generated `Localizer` method with one argument per
+placeholder, in order of first appearance in the English text:
+`i18n.event_nick_changed(nickname)`. A mistyped key or placeholder, a key
+missing from one catalog or present in only one, and a placeholder that differs
+between the catalogs all fail the build. `Localizer::format(Key, &[...])` is
+only for a key chosen at run time; it asserts in debug builds that the values
+cover the text's placeholders. A text that shows `{size}` as it is (not a
+placeholder) is listed in `LITERAL_BRACES` in `build.rs`. A key built from
+another (`{key}_desc`) is passed beside it instead. The catalogs on disk that
+the executable prefers are not checked at build time; a placeholder missing
+there stays as written.
 For UI verification, switch each language in the 起動と動作 (Startup & Behavior)
 settings, reopen settings, and inspect the chat window and native menus without
 reconnecting.

@@ -8,6 +8,7 @@
 //! (`channel_look::Wallpaper`); an image ends in the same path as the file
 //! field and a drop on the window (`offer_wallpaper`).
 
+use crate::localization::Key;
 use gpui::{prelude::*, *};
 
 use super::ChannelSettingsView;
@@ -74,12 +75,12 @@ impl ChannelSettingsView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(self.i18n.text("channel_look_preview_sample"))
+                    .child(self.i18n.text(Key::ChannelLookPreviewSample))
                     .when(resolved.wallpaper.is_none(), |d| {
                         d.child(
                             div()
                                 .text_color(theme.text_muted)
-                                .child(self.i18n.text("wallpaper_none")),
+                                .child(self.i18n.text(Key::WallpaperNone)),
                         )
                     })
                     .child(
@@ -87,7 +88,7 @@ impl ChannelSettingsView {
                             .track_focus(&self.controls.choose)
                             .focus(move |style| style.border_color(ring))
                             .text_size(px(11.))
-                            .child(self.i18n.text("wallpaper_choose"))
+                            .child(self.i18n.text(Key::WallpaperChoose))
                             .on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.browse_wallpaper(window, cx)

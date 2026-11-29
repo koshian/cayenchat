@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::{ChatWindow, localization::Localizer, os_text::WindowOsText};
+use crate::{
+    ChatWindow,
+    localization::{Key, Localizer},
+    os_text::WindowOsText,
+};
 use cayenchat_irc_core::WhoisInfo;
 use cayenchat_model::{NetworkId, display, names::CaseMapping};
 use gpui::{prelude::*, *};
@@ -123,7 +127,10 @@ impl WhoisWindow {
             self.info = info;
             self.status = None;
         } else {
-            self.status = Some(self.i18n.format_nickname("whois_not_found", &info.nickname));
+            self.status = Some(
+                self.i18n
+                    .format_nickname(Key::WhoisNotFound, &info.nickname),
+            );
         }
         cx.notify();
     }
@@ -169,9 +176,9 @@ impl WhoisWindow {
             .update(cx, |chat, _, cx| {
                 chat.request_peer_avatar(network, &nickname, cx)
             })
-            .unwrap_or_else(|_| Err(self.i18n.text("not_connected")));
+            .unwrap_or_else(|_| Err(self.i18n.text(Key::NotConnected)));
         self.status = Some(match result {
-            Ok(()) => self.i18n.text("whois_avatar_asked"),
+            Ok(()) => self.i18n.text(Key::WhoisAvatarAsked),
             Err(error) => error,
         });
         cx.notify();
@@ -188,9 +195,9 @@ impl WhoisWindow {
         let result = self
             .owner
             .update(cx, |chat, _, cx| chat.request_whois(network, &nickname, cx))
-            .unwrap_or_else(|_| Err(self.i18n.text("not_connected")));
+            .unwrap_or_else(|_| Err(self.i18n.text(Key::NotConnected)));
         self.status = Some(match result {
-            Ok(()) => self.i18n.text("whois_updating"),
+            Ok(()) => self.i18n.text(Key::WhoisUpdating),
             Err(error) => error,
         });
         cx.notify();
@@ -210,12 +217,12 @@ impl WhoisWindow {
         let result = self
             .owner
             .update(cx, |chat, _, cx| chat.join_channel(network, &channel, cx))
-            .unwrap_or_else(|_| Err(self.i18n.text("not_connected")));
+            .unwrap_or_else(|_| Err(self.i18n.text(Key::NotConnected)));
         self.status = result.err();
         cx.notify();
     }
 
-    fn row(&self, key: &str, value: impl IntoElement) -> Div {
+    fn row(&self, key: Key, value: impl IntoElement) -> Div {
         div()
             .flex()
             .gap_3()
@@ -231,7 +238,7 @@ impl WhoisWindow {
 
     /// Values come from the server and the user themselves (real name, away
     /// text), so bidirectional controls are neutralized before drawing.
-    fn text_row(&self, key: &str, value: Option<String>) -> Option<Div> {
+    fn text_row(&self, key: Key, value: Option<String>) -> Option<Div> {
         value
             .filter(|value| !value.is_empty())
             .map(|value| self.row(key, display::neutralize_bidi_owned(value)))
@@ -246,10 +253,10 @@ impl WhoisWindow {
             div()
                 .flex_shrink_0()
                 .text_color(theme.text_secondary)
-                .child(self.i18n.text("whois_joined"))
+                .child(self.i18n.text(Key::WhoisJoined))
                 .into_any_element()
         } else {
-            button("whois-join", self.i18n.text("whois_join"), false, theme)
+            button("whois-join", self.i18n.text(Key::WhoisJoin), false, theme)
                 .on_click(cx.listener(move |this, _, _, cx| this.join(channel.clone(), cx)))
                 .into_any_element()
         };
@@ -326,7 +333,7 @@ impl WhoisWindow {
                                 div()
                                     .flex_shrink_0()
                                     .text_color(theme.text_secondary)
-                                    .child(self.i18n.text("whois_joined")),
+                                    .child(self.i18n.text(Key::WhoisJoined)),
                             )
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -434,7 +441,7 @@ impl WhoisWindow {
             .border_color(theme.border);
         let askable = info.avatar_mark && self.can_request_avatar;
         let avatar_row = self.row(
-            "whois_avatar",
+            Key::WhoisAvatar,
             div()
                 .flex()
                 .items_center()
@@ -456,7 +463,7 @@ impl WhoisWindow {
                 .child(if askable {
                     button(
                         "whois-avatar-fetch",
-                        self.i18n.text("whois_avatar_fetch"),
+                        self.i18n.text(Key::WhoisAvatarFetch),
                         false,
                         theme,
                     )
@@ -470,30 +477,30 @@ impl WhoisWindow {
                         .border_1()
                         .border_color(theme.border)
                         .text_color(theme.text_muted)
-                        .child(self.i18n.text("whois_avatar_fetch"))
+                        .child(self.i18n.text(Key::WhoisAvatarFetch))
                         .into_any_element()
                 }),
         );
         details = details
             .child(avatar_row)
-            .children(self.text_row("whois_nickname", Some(info.nickname.clone())))
-            .children(self.text_row("whois_user_host", user_host))
-            .children(self.text_row("whois_real_name", info.realname.clone()))
-            .children(self.text_row("whois_account", info.account.clone()));
+            .children(self.text_row(Key::WhoisNickname, Some(info.nickname.clone())))
+            .children(self.text_row(Key::WhoisUserHost, user_host))
+            .children(self.text_row(Key::WhoisRealName, info.realname.clone()))
+            .children(self.text_row(Key::WhoisAccount, info.account.clone()));
         if !info.channels.is_empty() {
-            details = details.child(self.row("whois_channels", self.channel_selector(cx)));
+            details = details.child(self.row(Key::WhoisChannels, self.channel_selector(cx)));
         }
         details = details
-            .children(self.text_row("whois_server", info.server.clone()))
-            .children(self.text_row("whois_server_info", info.server_info.clone()))
-            .children(self.text_row("whois_operator", info.operator.clone()))
-            .children(self.text_row("whois_away", info.away.clone()))
-            .children(self.text_row("whois_idle", info.idle_seconds.map(idle_text)))
-            .children(self.text_row("whois_signon", info.signon.and_then(signon_text)));
+            .children(self.text_row(Key::WhoisServer, info.server.clone()))
+            .children(self.text_row(Key::WhoisServerInfo, info.server_info.clone()))
+            .children(self.text_row(Key::WhoisOperator, info.operator.clone()))
+            .children(self.text_row(Key::WhoisAway, info.away.clone()))
+            .children(self.text_row(Key::WhoisIdle, info.idle_seconds.map(idle_text)))
+            .children(self.text_row(Key::WhoisSignon, info.signon.and_then(signon_text)));
         if !info.extra.is_empty() {
             details = details.child(
                 self.row(
-                    "whois_other",
+                    Key::WhoisOther,
                     div().flex().flex_col().children(
                         info.extra
                             .iter()
@@ -559,18 +566,23 @@ impl WhoisWindow {
                     .child(
                         button(
                             "whois-private-message",
-                            self.i18n.text("member_private_message"),
+                            self.i18n.text(Key::MemberPrivateMessage),
                             false,
                             theme,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.private_message(cx))),
                     )
                     .child(
-                        button("whois-update", self.i18n.text("whois_update"), false, theme)
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                        button(
+                            "whois-update",
+                            self.i18n.text(Key::WhoisUpdate),
+                            false,
+                            theme,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     )
                     .child(
-                        button("whois-close", self.i18n.text("whois_close"), true, theme)
+                        button("whois-close", self.i18n.text(Key::WhoisClose), true, theme)
                             .on_click(|_, window, _| window.remove_window()),
                     ),
             )
