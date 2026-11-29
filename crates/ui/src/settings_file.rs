@@ -1329,7 +1329,8 @@ mod tests {
         });
         assert!(cx.has_pending_prompt());
         // "Keep editing".
-        cx.simulate_prompt_answer("編集を続ける");
+        let keep = form.read_with(cx, |form, _| form.i18n.text("discard_server_keep"));
+        cx.simulate_prompt_answer(&keep);
         cx.run_until_parked();
         form.update(cx, |form, cx| {
             assert!(form.new_server().is_some());
@@ -1348,7 +1349,8 @@ mod tests {
         form.update_in(cx, |form, window, cx| {
             assert!(!form.draft_allows_leaving(window, cx));
         });
-        cx.simulate_prompt_answer("破棄して閉じる");
+        let discard = form.read_with(cx, |form, _| form.i18n.text("discard_server_confirm"));
+        cx.simulate_prompt_answer(&discard);
         cx.run_until_parked();
         form.update(cx, |form, _| {
             assert!(form.new_server().is_none());
