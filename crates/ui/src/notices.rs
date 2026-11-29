@@ -15,6 +15,7 @@
 //!   closed, so a repeated refusal cannot reopen the dialog forever.
 //!   What the user triggers is always shown again.
 
+use crate::localization::Key;
 use std::{
     collections::{HashMap, VecDeque},
     time::{Duration, Instant},
@@ -197,7 +198,7 @@ impl ChatWindow {
             Some(server) if !server.is_empty() => format!("{server}\n{detail}"),
             _ => detail,
         };
-        let title = self.i18n.text("notice_title");
+        let title = self.i18n.text(Key::NoticeTitle);
         self.post_notice(Notice { title, detail }, origin, cx);
     }
 
@@ -229,7 +230,7 @@ impl ChatWindow {
             PromptLevel::Warning,
             &notice.title,
             Some(&notice.detail),
-            &[PromptButton::cancel(self.i18n.text("upload_failed_close"))],
+            &[PromptButton::cancel(self.i18n.text(Key::UploadFailedClose))],
             window,
             cx,
         ));
@@ -312,15 +313,10 @@ impl ChatWindow {
             Some(command) => format!("{code} {}", command_text(&command)),
             None => code.to_string(),
         };
-        let detail = self.i18n.format(
-            "server_rejected_detail",
-            &[
-                ("server", &self.prompt_server_label(network)),
-                ("reply", &reply),
-                ("reason", &reason),
-            ],
-        );
-        let title = self.i18n.text("server_rejected_title");
+        let detail =
+            self.i18n
+                .server_rejected_detail(&self.prompt_server_label(network), &reply, &reason);
+        let title = self.i18n.text(Key::ServerRejectedTitle);
         self.post_notice(Notice { title, detail }, Origin::User, cx);
     }
 }

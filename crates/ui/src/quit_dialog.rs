@@ -8,6 +8,7 @@
 //! so Enter, Space and Escape cancel on every OS. Quitting needs a click, or
 //! Tab to the confirm button and Enter.
 
+use crate::localization::Key;
 use std::time::Duration;
 
 use gpui::{prelude::*, *};
@@ -211,7 +212,7 @@ impl ChatWindow {
             button_order::row(div().flex().gap_2())
                 .child(dialog::confirm_button(
                     "quit-wait-force",
-                    self.i18n.text("quit_wait_force"),
+                    self.i18n.text(Key::QuitWaitForce),
                     &self.quit_dialog.confirm,
                     &theme,
                     |this, _, cx| this.quit_without_secrets(cx),
@@ -219,7 +220,7 @@ impl ChatWindow {
                 ))
                 .child(dialog::cancel_button(
                     "quit-wait-cancel",
-                    self.i18n.text("cancel"),
+                    self.i18n.text(Key::Cancel),
                     &self.quit_dialog.cancel,
                     &theme,
                     |this, window, cx| this.cancel_secrets_wait(window, cx),
@@ -229,7 +230,7 @@ impl ChatWindow {
             button_order::row(div().flex().gap_2())
                 .child(dialog::confirm_button(
                     "quit-wait-force",
-                    self.i18n.text("quit_wait_force"),
+                    self.i18n.text(Key::QuitWaitForce),
                     &self.quit_dialog.confirm,
                     &theme,
                     |this, _, cx| this.quit_without_secrets(cx),
@@ -237,7 +238,7 @@ impl ChatWindow {
                 ))
                 .child(dialog::cancel_button(
                     "quit-wait-keep",
-                    self.i18n.text("quit_wait_keep"),
+                    self.i18n.text(Key::QuitWaitKeep),
                     &self.quit_dialog.cancel,
                     &theme,
                     |this, window, cx| this.keep_waiting_for_secrets(window, cx),
@@ -246,7 +247,7 @@ impl ChatWindow {
         } else {
             button_order::row(div().flex().gap_2()).child(dialog::cancel_button(
                 "quit-wait-cancel",
-                self.i18n.text("cancel"),
+                self.i18n.text(Key::Cancel),
                 &self.quit_dialog.cancel,
                 &theme,
                 |this, window, cx| this.cancel_secrets_wait(window, cx),
@@ -283,9 +284,9 @@ impl ChatWindow {
                         div()
                             .font_weight(FontWeight::BOLD)
                             .child(self.i18n.text(if trouble {
-                                "quit_wait_failed_title"
+                                Key::QuitWaitFailedTitle
                             } else {
-                                "quit_wait_title"
+                                Key::QuitWaitTitle
                             })),
                     )
                     // The width is given: a box sized by its content measures
@@ -296,11 +297,11 @@ impl ChatWindow {
                             .debug_selector(|| "quit-wait-detail".into())
                             .w(box_width - QUIT_BOX_CHROME)
                             .child(self.i18n.text(if trouble {
-                                "quit_wait_failed"
+                                Key::QuitWaitFailed
                             } else if slow {
-                                "quit_wait_slow"
+                                Key::QuitWaitSlow
                             } else {
-                                "quit_wait_detail"
+                                Key::QuitWaitDetail
                             })),
                     )
                     .child(buttons),
@@ -354,9 +355,9 @@ impl ChatWindow {
         let theme = theme::current(cx);
         let connected = self.sessions.values().any(|session| session.irc.is_some());
         let detail = self.i18n.text(if connected {
-            "quit_detail_connected"
+            Key::QuitDetailConnected
         } else {
-            "quit_detail"
+            Key::QuitDetail
         });
         // A box sized by its content measures wrapped text at the one-line
         // width, so the wrapped lines overflow it. When the detail does not
@@ -379,7 +380,7 @@ impl ChatWindow {
         let wraps = detail_width > box_width - QUIT_BOX_CHROME;
         let confirm = dialog::confirm_button(
             "quit-dialog-confirm",
-            self.i18n.text("quit_confirm"),
+            self.i18n.text(Key::QuitConfirm),
             &self.quit_dialog.confirm,
             &theme,
             |this, window, cx| this.answer_quit_dialog(true, window, cx),
@@ -387,7 +388,7 @@ impl ChatWindow {
         );
         let cancel = dialog::cancel_button(
             "quit-dialog-cancel",
-            self.i18n.text("cancel"),
+            self.i18n.text(Key::Cancel),
             &self.quit_dialog.cancel,
             &theme,
             |this, window, cx| this.answer_quit_dialog(false, window, cx),
@@ -422,7 +423,7 @@ impl ChatWindow {
                         .child(
                             div()
                                 .font_weight(FontWeight::BOLD)
-                                .child(self.i18n.text("quit_title")),
+                                .child(self.i18n.text(Key::QuitTitle)),
                         )
                         .child(
                             div()

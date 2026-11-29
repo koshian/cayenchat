@@ -11,7 +11,8 @@
 //! string IDs in [`providers`] and never sees provider-specific types. To add
 //! a provider, add a module using the `http` helpers, list its [`ProviderInfo`]
 //! in [`providers`], construct it in [`connect`], and add its setup text
-//! (`image_setup_<id>`) to the locale catalogs.
+//! (`image_setup_<id>`) to the locale catalogs and to `image_setup_text` in
+//! the UI.
 
 use std::{fmt, sync::Arc};
 

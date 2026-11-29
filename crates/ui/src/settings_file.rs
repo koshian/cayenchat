@@ -263,6 +263,7 @@ impl Drop for TestFile {
 
 #[cfg(test)]
 mod tests {
+    use crate::localization::Key;
     use std::sync::Arc;
 
     use cayenchat_storage::credentials::MemoryBackend;
@@ -1329,7 +1330,7 @@ mod tests {
         });
         assert!(cx.has_pending_prompt());
         // "Keep editing".
-        let keep = form.read_with(cx, |form, _| form.i18n.text("discard_server_keep"));
+        let keep = form.read_with(cx, |form, _| form.i18n.text(Key::DiscardServerKeep));
         cx.simulate_prompt_answer(&keep);
         cx.run_until_parked();
         form.update(cx, |form, cx| {
@@ -1349,7 +1350,7 @@ mod tests {
         form.update_in(cx, |form, window, cx| {
             assert!(!form.draft_allows_leaving(window, cx));
         });
-        let discard = form.read_with(cx, |form, _| form.i18n.text("discard_server_confirm"));
+        let discard = form.read_with(cx, |form, _| form.i18n.text(Key::DiscardServerConfirm));
         cx.simulate_prompt_answer(&discard);
         cx.run_until_parked();
         form.update(cx, |form, _| {
@@ -2031,9 +2032,7 @@ mod tests {
 
         form.update(cx, |form, cx| {
             form.credential_backend_moved(CredentialBackendKind::System, to.clone(), Ok(moved), cx);
-            let expected = form
-                .i18n
-                .format("credential_switched_originals_left", &[("count", "1")]);
+            let expected = form.i18n.credential_switched_originals_left("1");
             assert_eq!(form.status_message(), Some(expected));
         });
         assert_eq!(to.get(&key).unwrap().unwrap().expose(), "v");

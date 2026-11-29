@@ -9,6 +9,7 @@
 //! field leaves with that default, and a typed reason is used for this one
 //! PART only.
 
+use crate::localization::Key;
 use std::time::{Duration, Instant};
 
 use cayenchat_model::{ConversationId, NetworkId, display::neutralize_bidi};
@@ -123,7 +124,7 @@ impl ChatWindow {
             .map(|config| config.part_message.trim())
             .filter(|message| !message.is_empty());
         let placeholder = configured.map_or_else(
-            || self.i18n.text("part_message_placeholder"),
+            || self.i18n.text(Key::PartMessagePlaceholder),
             |message| neutralize_bidi(message).into_owned(),
         );
         let input = cx.new(|cx| TextInput::new_field(&placeholder, "", false, cx));
@@ -258,18 +259,16 @@ impl ChatWindow {
         }
         let theme = theme::current(cx);
         let prompt = self.part_prompt.as_ref()?;
-        let title = self.i18n.format(
-            "part_dialog_title",
-            &[("channel", &neutralize_bidi(&prompt.channel))],
-        );
-        let server = self.i18n.format(
-            "part_dialog_server",
-            &[("server", &neutralize_bidi(&prompt.server))],
-        );
+        let title = self
+            .i18n
+            .part_dialog_title(&neutralize_bidi(&prompt.channel));
+        let server = self
+            .i18n
+            .part_dialog_server(&neutralize_bidi(&prompt.server));
         let box_width = dialog::box_width(BOX_WIDTH, window);
         let confirm = dialog::confirm_button(
             "part-dialog-confirm",
-            self.i18n.text("part_dialog_confirm"),
+            self.i18n.text(Key::PartDialogConfirm),
             &prompt.confirm,
             &theme,
             |this, window, cx| this.confirm_part_prompt(window, cx),
@@ -277,7 +276,7 @@ impl ChatWindow {
         );
         let cancel = dialog::cancel_button(
             "part-dialog-cancel",
-            self.i18n.text("cancel"),
+            self.i18n.text(Key::Cancel),
             &prompt.cancel,
             &theme,
             |this, window, cx| this.close_part_prompt(window, cx),
@@ -285,7 +284,7 @@ impl ChatWindow {
         );
         let dont_ask = dialog::check_row(
             "part-dialog-dont-ask",
-            self.i18n.text("dont_ask_again"),
+            self.i18n.text(Key::DontAskAgain),
             prompt.dont_ask,
             &prompt.dont_ask_box,
             &theme,
@@ -314,7 +313,7 @@ impl ChatWindow {
                         .w(box_width)
                         .child(div().font_weight(FontWeight::BOLD).child(title))
                         .child(div().child(server))
-                        .child(div().child(self.i18n.text("part_dialog_reason")))
+                        .child(div().child(self.i18n.text(Key::PartDialogReason)))
                         .child(prompt.input.clone())
                         .child(dont_ask)
                         .when_some(prompt.error.clone(), |d, error| {

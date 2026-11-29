@@ -7,6 +7,7 @@
 //! was edited since; imported themes are listed to apply or delete, and the
 //! current light or dark appearance can be exported.
 
+use crate::localization::Key;
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -35,11 +36,11 @@ use crate::{
 
 /// The four areas in the order of the chat window's panes: the label key of
 /// each.
-const AREAS: [(WallpaperRegion, &str); 4] = [
-    (WallpaperRegion::ChannelLog, "channel_log"),
-    (WallpaperRegion::CombinedLog, "combined_log"),
-    (WallpaperRegion::MemberList, "member_list"),
-    (WallpaperRegion::ChannelTree, "channel_tree"),
+const AREAS: [(WallpaperRegion, Key); 4] = [
+    (WallpaperRegion::ChannelLog, Key::ChannelLog),
+    (WallpaperRegion::CombinedLog, Key::CombinedLog),
+    (WallpaperRegion::MemberList, Key::MemberList),
+    (WallpaperRegion::ChannelTree, Key::ChannelTree),
 ];
 
 /// What the wallpaper section edits and how the last image went.
@@ -89,11 +90,11 @@ impl WallpaperUi {
 
 /// The ways a picture can fit an area, with their label keys (the same as
 /// the channel settings').
-const FIT_CHOICES: [(WallpaperFit, &str); 4] = [
-    (WallpaperFit::Stretch, "channel_look_fit_stretch"),
-    (WallpaperFit::Cover, "channel_look_fit_cover"),
-    (WallpaperFit::Contain, "channel_look_fit_contain"),
-    (WallpaperFit::Center, "channel_look_fit_center"),
+const FIT_CHOICES: [(WallpaperFit, Key); 4] = [
+    (WallpaperFit::Stretch, Key::ChannelLookFitStretch),
+    (WallpaperFit::Cover, Key::ChannelLookFitCover),
+    (WallpaperFit::Contain, Key::ChannelLookFitContain),
+    (WallpaperFit::Center, Key::ChannelLookFitCenter),
 ];
 
 /// Keeps `bytes` (already checked) as a file named by its content in
@@ -178,13 +179,13 @@ fn check_image(bytes: &[u8]) -> Result<&'static str, String> {
 }
 
 /// The localization key explaining why an image cannot be a wallpaper.
-fn wallpaper_refusal_key(error: &cayenchat_media::LoadError) -> &'static str {
+fn wallpaper_refusal_key(error: &cayenchat_media::LoadError) -> Key {
     match error {
         cayenchat_media::LoadError::NotImage | cayenchat_media::LoadError::Unsupported => {
-            "wallpaper_not_supported"
+            Key::WallpaperNotSupported
         }
-        cayenchat_media::LoadError::TooLarge => "wallpaper_too_large",
-        _ => "wallpaper_damaged",
+        cayenchat_media::LoadError::TooLarge => Key::WallpaperTooLarge,
+        _ => Key::WallpaperDamaged,
     }
 }
 
@@ -223,9 +224,9 @@ fn export_file_name(name: &str) -> String {
 impl SettingsWindow {
     fn theme_kind_label(&self, dark: bool) -> String {
         self.i18n.text(if dark {
-            "theme_kind_dark"
+            Key::ThemeKindDark
         } else {
-            "theme_kind_light"
+            Key::ThemeKindLight
         })
     }
 
@@ -235,7 +236,7 @@ impl SettingsWindow {
     }
 
     fn theme_error(&mut self, error: &str, cx: &mut Context<Self>) {
-        let message = self.i18n.format("theme_error", &[("error", error)]);
+        let message = self.i18n.theme_error(error);
         self.theme_message(message, cx);
     }
 
@@ -276,13 +277,9 @@ impl SettingsWindow {
         match outcome {
             Ok(()) => {
                 self.adopt_appearance(appearance, cx);
-                let message = self.i18n.format(
-                    "theme_applied",
-                    &[
-                        ("name", theme_file::builtin_name(dark)),
-                        ("kind", &self.theme_kind_label(dark)),
-                    ],
-                );
+                let message = self
+                    .i18n
+                    .theme_applied(theme_file::builtin_name(dark), &self.theme_kind_label(dark));
                 self.theme_message(message, cx);
             }
             Err(error) => self.theme_error(&error, cx),
@@ -325,12 +322,9 @@ impl SettingsWindow {
                         match result {
                             Ok((entry, library)) => {
                                 this.themes.library = library;
-                                let message = this.i18n.format(
-                                    "theme_imported",
-                                    &[
-                                        ("name", &entry.name),
-                                        ("kind", &this.theme_kind_label(entry.mode.is_dark())),
-                                    ],
+                                let message = this.i18n.theme_imported(
+                                    &entry.name,
+                                    &this.theme_kind_label(entry.mode.is_dark()),
                                 );
                                 this.theme_message(message, cx);
                             }
@@ -380,12 +374,9 @@ impl SettingsWindow {
                         })
                         .detach();
                         this.adopt_appearance(appearance, cx);
-                        let message = this.i18n.format(
-                            "theme_applied",
-                            &[
-                                ("name", &theme.name),
-                                ("kind", &this.theme_kind_label(theme.mode.is_dark())),
-                            ],
+                        let message = this.i18n.theme_applied(
+                            &theme.name,
+                            &this.theme_kind_label(theme.mode.is_dark()),
                         );
                         this.theme_message(message, cx);
                     }
@@ -404,7 +395,7 @@ impl SettingsWindow {
         match theme_file::library_remove(&directory, id) {
             Ok(()) => {
                 self.themes.library = theme_file::library_list(&directory);
-                let message = self.i18n.text("theme_deleted");
+                let message = self.i18n.text(Key::ThemeDeleted);
                 self.theme_message(message, cx);
             }
             Err(error) => self.theme_error(&error, cx),
@@ -415,7 +406,7 @@ impl SettingsWindow {
     /// light or dark side. The theme name starts as the origin's.
     pub(crate) fn theme_begin_export(&mut self, dark: bool, cx: &mut Context<Self>) {
         let (name, _) = self.shown_appearance(cx).theme_status(dark);
-        let placeholder = self.i18n.text("theme_export_name");
+        let placeholder = self.i18n.text(Key::ThemeExportName);
         let field = cx.new(|cx| TextInput::new_settings_field(&placeholder, &name, false, cx));
         self.themes.export = Some(ExportPrompt { dark, name: field });
         self.themes.message = None;
@@ -439,7 +430,7 @@ impl SettingsWindow {
         let dark = prompt.dark;
         let name = theme_file::clean_theme_name(prompt.name.read(cx).text());
         if name.is_empty() {
-            let message = self.i18n.text("theme_name_empty");
+            let message = self.i18n.text(Key::ThemeNameEmpty);
             self.theme_message(message, cx);
             return;
         }
@@ -482,10 +473,7 @@ impl SettingsWindow {
                         match result {
                             Ok(()) => {
                                 this.themes.export = None;
-                                let message = this.i18n.format(
-                                    "theme_exported",
-                                    &[("path", &path.display().to_string())],
-                                );
+                                let message = this.i18n.theme_exported(&path.display().to_string());
                                 this.theme_message(message, cx);
                             }
                             Err(error) => this.theme_error(&error, cx),
@@ -513,9 +501,9 @@ impl SettingsWindow {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(self.i18n.text("wallpaper_choose").into()),
+            prompt: Some(self.i18n.text(Key::WallpaperChoose).into()),
             filter: Some(PathPromptFilter {
-                name: self.i18n.text("upload_image_files").into(),
+                name: self.i18n.text(Key::UploadImageFiles).into(),
                 extensions: wallpaper::FILE_EXTENSIONS
                     .iter()
                     .map(|extension| SharedString::from(*extension))
@@ -648,7 +636,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         self.themes.wallpaper.select(dark, region);
-        self.themes.wallpaper.status = Some((self.i18n.text("wallpaper_loading"), false));
+        self.themes.wallpaper.status = Some((self.i18n.text(Key::WallpaperLoading), false));
         let read = read_in_background(paths, keep, source, cx);
         let i18n = self.i18n.clone();
         let directory = crate::settings_file::wallpaper_directory();
@@ -656,7 +644,7 @@ impl SettingsWindow {
             let outcome: Result<String, String> = match read.await {
                 Err(error) => Err(error.text(&i18n)),
                 // Not the upload's wording: a wallpaper is not uploaded.
-                Ok(Err(AttachmentError::NotAnImage)) => Err(i18n.text("wallpaper_not_image")),
+                Ok(Err(AttachmentError::NotAnImage)) => Err(i18n.text(Key::WallpaperNotImage)),
                 Ok(attachment) => match acceptable_attachment(attachment, None, &i18n) {
                     Err(error) => Err(error),
                     Ok(attachment) => {
@@ -683,11 +671,8 @@ impl SettingsWindow {
                             .path = Some(path);
                         None
                     }
-                    Ok(_) => Some((this.i18n.text("channel_look_wallpaper_long"), true)),
-                    Err(error) => Some((
-                        this.i18n.format("wallpaper_failed", &[("error", &error)]),
-                        true,
-                    )),
+                    Ok(_) => Some((this.i18n.text(Key::ChannelLookWallpaperLong), true)),
+                    Err(error) => Some((this.i18n.wallpaper_failed(&error), true)),
                 };
                 cx.notify();
             });
@@ -794,9 +779,9 @@ impl SettingsWindow {
         for dark in [false, true] {
             let (name, modified) = appearance.theme_status(dark);
             // The source theme is the row's description; "modified" is part of it.
-            let mut source = self.i18n.format("theme_source", &[("name", &name)]);
+            let mut source = self.i18n.theme_source(&name);
             if modified {
-                source = format!("{source} {}", self.i18n.text("theme_modified"));
+                source = format!("{source} {}", self.i18n.text(Key::ThemeModified));
             }
             items.push(field_item(
                 this,
@@ -813,14 +798,14 @@ impl SettingsWindow {
                         .debug_selector(move || format!("theme-source-{id}"))
                         .child(
                             settings_theme::button(("theme-default", usize::from(dark)), false, cx)
-                                .child(this.i18n.text("theme_use_default"))
+                                .child(this.i18n.text(Key::ThemeUseDefault))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.theme_use_default(dark, cx)
                                 })),
                         )
                         .child(
                             settings_theme::button(("theme-export", usize::from(dark)), false, cx)
-                                .child(this.i18n.text("theme_export"))
+                                .child(this.i18n.text(Key::ThemeExport))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.theme_begin_export(dark, cx)
                                 })),
@@ -832,14 +817,14 @@ impl SettingsWindow {
         if let Some(prompt) = &self.themes.export {
             let title = format!(
                 "{} ({})",
-                self.i18n.text("theme_export_name"),
+                self.i18n.text(Key::ThemeExportName),
                 self.theme_kind_label(prompt.dark)
             );
             let name = prompt.name.clone();
             items.push(field_item(
                 this,
                 title,
-                self.i18n.text("theme_export_hint"),
+                self.i18n.text(Key::ThemeExportHint),
                 move |this, _, cx| {
                     div()
                         .flex()
@@ -850,14 +835,14 @@ impl SettingsWindow {
                         .child(div().w(px(200.)).child(name.clone()))
                         .child(
                             settings_theme::button("theme-export-save", true, cx)
-                                .child(this.i18n.text("theme_export_save"))
+                                .child(this.i18n.text(Key::ThemeExportSave))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.theme_choose_export_path(cx)),
                                 ),
                         )
                         .child(
                             settings_theme::button("theme-export-cancel", false, cx)
-                                .child(this.i18n.text("cancel"))
+                                .child(this.i18n.text(Key::Cancel))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.theme_cancel_export(cx)),
                                 ),
@@ -868,15 +853,15 @@ impl SettingsWindow {
         }
         items.push(field_item(
             this,
-            self.i18n.text("theme_library_heading"),
+            self.i18n.text(Key::ThemeLibraryHeading),
             self.i18n.text(if self.themes.library.is_empty() {
-                "theme_library_empty"
+                Key::ThemeLibraryEmpty
             } else {
-                "theme_import_hint"
+                Key::ThemeImportHint
             }),
             |this, _, cx| {
                 settings_theme::button("theme-import", false, cx)
-                    .child(this.i18n.text("theme_import"))
+                    .child(this.i18n.text(Key::ThemeImport))
                     .on_click(cx.listener(|this, _, _, cx| this.theme_import(cx)))
                     .into_any_element()
             },
@@ -892,7 +877,7 @@ impl SettingsWindow {
             items.push(field_item(
                 this,
                 title,
-                self.i18n.text("theme_entry_hint"),
+                self.i18n.text(Key::ThemeEntryHint),
                 move |this, _, cx| {
                     let (apply_id, delete_id) = (apply_id.clone(), delete_id.clone());
                     div()
@@ -903,14 +888,14 @@ impl SettingsWindow {
                         .gap_2()
                         .child(
                             settings_theme::button(("theme-apply", index), false, cx)
-                                .child(this.i18n.text("theme_apply"))
+                                .child(this.i18n.text(Key::ThemeApply))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.theme_apply(apply_id.clone(), cx)
                                 })),
                         )
                         .child(
                             settings_theme::button(("theme-delete", index), false, cx)
-                                .child(this.i18n.text("theme_delete"))
+                                .child(this.i18n.text(Key::ThemeDelete))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.theme_delete(&delete_id, cx)
                                 })),
@@ -936,7 +921,7 @@ impl SettingsWindow {
         let dark = self.wallpaper_side(&appearance, cx);
         let mut items = vec![
             SettingItem::new(
-                self.i18n.text("wallpaper_shared"),
+                self.i18n.text(Key::WallpaperShared),
                 SettingField::switch(move |_| split, {
                     let this = this.clone();
                     move |_, cx| {
@@ -945,10 +930,10 @@ impl SettingsWindow {
                 }),
             )
             .english(&[
-                &self.i18n.text("wallpaper_shared"),
-                &self.i18n.text("wallpaper_shared_hint"),
+                &self.i18n.text(Key::WallpaperShared),
+                &self.i18n.text(Key::WallpaperSharedHint),
             ])
-            .description(self.i18n.text("wallpaper_shared_hint")),
+            .description(self.i18n.text(Key::WallpaperSharedHint)),
         ];
         if split {
             let labels = [false, true]
@@ -962,7 +947,7 @@ impl SettingsWindow {
             let this = this.clone();
             items.push(
                 SettingItem::new(
-                    self.i18n.text("wallpaper_editing"),
+                    self.i18n.text(Key::WallpaperEditing),
                     SettingField::dropdown(
                         labels,
                         move |_| u8::from(dark).to_string().into(),
@@ -976,10 +961,10 @@ impl SettingsWindow {
                     ),
                 )
                 .english(&[
-                    &self.i18n.text("wallpaper_editing"),
-                    &self.i18n.text("wallpaper_editing_hint"),
+                    &self.i18n.text(Key::WallpaperEditing),
+                    &self.i18n.text(Key::WallpaperEditingHint),
                 ])
-                .description(self.i18n.text("wallpaper_editing_hint")),
+                .description(self.i18n.text(Key::WallpaperEditingHint)),
             );
         }
         items.push(element_item(this, |this, window, cx| {
@@ -1038,7 +1023,7 @@ impl SettingsWindow {
             )
         });
         let area =
-            |region: WallpaperRegion, key: &str, layer: Option<Div>, cx: &mut Context<Self>| {
+            |region: WallpaperRegion, key: Key, layer: Option<Div>, cx: &mut Context<Self>| {
                 let pane = pane_of(region);
                 let has_layer = layer.is_some();
                 let wallpaper = appearance.wallpapers(dark).get(region);
@@ -1095,7 +1080,7 @@ impl SettingsWindow {
                                 d.child(
                                     div()
                                         .text_color(theme.text_muted)
-                                        .child(self.i18n.text("wallpaper_none")),
+                                        .child(self.i18n.text(Key::WallpaperNone)),
                                 )
                             })
                             .child(
@@ -1106,7 +1091,7 @@ impl SettingsWindow {
                                     .child(
                                         settings_theme::button(("wallpaper-choose", id), false, cx)
                                             .text_size(px(11.))
-                                            .child(self.i18n.text("wallpaper_choose"))
+                                            .child(self.i18n.text(Key::WallpaperChoose))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let dark = this.themes.wallpaper.dark;
                                                 this.themes.wallpaper.select(dark, region);
@@ -1118,7 +1103,7 @@ impl SettingsWindow {
                                         settings_theme::button(("wallpaper-detail", id), false, cx)
                                             .debug_selector(|| format!("wallpaper-detail-{id}"))
                                             .text_size(px(11.))
-                                            .child(self.i18n.text("wallpaper_detail"))
+                                            .child(self.i18n.text(Key::WallpaperDetail))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let dark = this.themes.wallpaper.dark;
                                                 this.themes.wallpaper.select(dark, region);
@@ -1170,9 +1155,9 @@ impl SettingsWindow {
         let area_name = AREAS
             .iter()
             .find(|(region, _)| *region == selected)
-            .map_or("", |(_, key)| *key);
+            .map_or_else(String::new, |(_, key)| self.i18n.text(*key));
         let shown = wallpaper.path.as_deref().map_or_else(
-            || self.i18n.text("wallpaper_none"),
+            || self.i18n.text(Key::WallpaperNone),
             |path| {
                 Path::new(path)
                     .file_name()
@@ -1190,15 +1175,10 @@ impl SettingsWindow {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(format!(
-                "{}{}: {}",
-                self.i18n.text(area_name),
-                side_suffix,
-                shown
-            ))
+            .child(format!("{}{}: {}", area_name, side_suffix, shown))
             .child(
                 settings_theme::button("wallpaper-change", false, cx)
-                    .child(self.i18n.text("wallpaper_change"))
+                    .child(self.i18n.text(Key::WallpaperChange))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let dark = this.themes.wallpaper.dark;
                         let region = this.themes.wallpaper.region;
@@ -1208,7 +1188,7 @@ impl SettingsWindow {
             .when(wallpaper.path.is_some(), |d| {
                 d.child(
                     settings_theme::button("wallpaper-clear", false, cx)
-                        .child(self.i18n.text("wallpaper_clear"))
+                        .child(self.i18n.text(Key::WallpaperClear))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let WallpaperUi { dark, region, .. } = this.themes.wallpaper;
                             this.wallpaper_clear(dark, region, cx)
@@ -1243,8 +1223,7 @@ impl SettingsWindow {
                 .flex_col()
                 .gap_1()
                 .child(row(
-                    self.i18n
-                        .format("wallpaper_strength", &[("value", &strength.to_string())]),
+                    self.i18n.wallpaper_strength(&strength.to_string()),
                     crate::slider::slider(
                         "wallpaper-strength",
                         u32::from(strength),
@@ -1260,10 +1239,8 @@ impl SettingsWindow {
                     ),
                 ))
                 .child(row(
-                    self.i18n.format(
-                        "wallpaper_blur",
-                        &[("value", &format!("{}.{}", blur / 10, blur % 10))],
-                    ),
+                    self.i18n
+                        .wallpaper_blur(&format!("{}.{}", blur / 10, blur % 10)),
                     crate::slider::slider(
                         "wallpaper-blur",
                         u32::from(blur),
@@ -1279,10 +1256,7 @@ impl SettingsWindow {
                     ),
                 ))
                 .child(row(
-                    self.i18n.format(
-                        "wallpaper_brightness",
-                        &[("value", &format!("{brightness:+}"))],
-                    ),
+                    self.i18n.wallpaper_brightness(&format!("{brightness:+}")),
                     crate::slider::slider(
                         "wallpaper-brightness",
                         (brightness + max_brightness) as u32,
@@ -1299,10 +1273,7 @@ impl SettingsWindow {
                     ),
                 ))
                 .child(row(
-                    self.i18n.format(
-                        "wallpaper_saturation",
-                        &[("value", &saturation.to_string())],
-                    ),
+                    self.i18n.wallpaper_saturation(&saturation.to_string()),
                     crate::slider::slider(
                         "wallpaper-saturation",
                         u32::from(saturation),
@@ -1352,10 +1323,10 @@ impl SettingsWindow {
                         .flex_wrap()
                         .items_center()
                         .gap_2()
-                        .child(format!("{}{}", self.i18n.text(area_name), side_suffix))
+                        .child(format!("{area_name}{side_suffix}"))
                         .child(
                             settings_theme::button("wallpaper-detail-close", false, cx)
-                                .child(self.i18n.text("wallpaper_detail_close"))
+                                .child(self.i18n.text(Key::WallpaperDetailClose))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.themes.wallpaper.detail = false;
                                     this.themes.wallpaper.crop.close();
@@ -1372,7 +1343,7 @@ impl SettingsWindow {
                     [crop_use, crop_whole, crop_cancel],
                     cx,
                 ))
-                .child(div().child(self.i18n.text("channel_look_fit")))
+                .child(div().child(self.i18n.text(Key::ChannelLookFit)))
                 .child(fits)
         });
         div()

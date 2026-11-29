@@ -4,6 +4,7 @@
 //! language, which also retitles the window, the login startup, which the
 //! system answers, and the buttons) are built here.
 
+use crate::localization::Key;
 use cayenchat_storage::Language;
 use gpui::{prelude::*, *};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
@@ -28,11 +29,11 @@ impl SettingsWindow {
     ) -> SettingPage {
         let log_status = self.log_status_text(cx);
         let directory = self.log_directory_text();
-        let log_hint = self.i18n.text("conversation_log_hint");
+        let log_hint = self.i18n.text(Key::ConversationLogHint);
         let mut log = self.kit_table(settings_items::APPLICATION_LOG, this);
         log.push(field_item(
             this,
-            self.i18n.text("conversation_log_directory"),
+            self.i18n.text(Key::ConversationLogDirectory),
             directory,
             |this, _, cx| this.log_directory_buttons(cx).into_any_element(),
         ));
@@ -50,33 +51,33 @@ impl SettingsWindow {
             title,
             [
                 group(
-                    i18n.text("group_app_startup"),
-                    Some(i18n.text("application_intro")),
+                    i18n.text(Key::GroupAppStartup),
+                    Some(i18n.text(Key::ApplicationIntro)),
                     vec![self.language_item(this), self.autostart_item(this)],
                 ),
                 group(
-                    i18n.text("group_app_window"),
+                    i18n.text(Key::GroupAppWindow),
                     None,
                     self.kit_table(settings_items::APPLICATION_WINDOW, this),
                 ),
                 group(
-                    i18n.text("group_app_behavior"),
+                    i18n.text(Key::GroupAppBehavior),
                     None,
                     self.kit_table(settings_items::APPLICATION_BEHAVIOR, this),
                 ),
                 group(
-                    i18n.text("group_app_text"),
+                    i18n.text(Key::GroupAppText),
                     None,
                     self.kit_table(settings_items::APPLICATION_TEXT, this),
                 ),
-                group(i18n.text("conversation_log"), Some(log_hint), log),
+                group(i18n.text(Key::ConversationLog), Some(log_hint), log),
                 group(
-                    i18n.text("transfer_item"),
+                    i18n.text(Key::TransferItem),
                     None,
                     vec![field_item(
                         this,
-                        i18n.text("transfer_heading"),
-                        i18n.text("transfer_hint"),
+                        i18n.text(Key::TransferHeading),
+                        i18n.text(Key::TransferHint),
                         |this, _, cx| this.settings_transfer_buttons(cx).into_any_element(),
                     )],
                 ),
@@ -110,7 +111,7 @@ impl SettingsWindow {
             .to_string();
         let this = this.clone();
         SettingItem::new(
-            self.i18n.text("language"),
+            self.i18n.text(Key::Language),
             SettingField::dropdown(
                 labels,
                 move |_| selected.clone().into(),
@@ -136,10 +137,10 @@ impl SettingsWindow {
             ),
         )
         .english(&[
-            &self.i18n.text("language"),
-            &self.i18n.text("language_hint"),
+            &self.i18n.text(Key::Language),
+            &self.i18n.text(Key::LanguageHint),
         ])
-        .description(self.i18n.text("language_hint"))
+        .description(self.i18n.text(Key::LanguageHint))
     }
 
     /// The login startup switch. The system answers it, so the switch shows
@@ -156,28 +157,25 @@ impl SettingsWindow {
         let note = match &self.autostart {
             Some(Ok(autostart::AutostartStatus::DisabledByUser)) => {
                 Some(if autostart::reenable_in_system_settings() {
-                    "autostart_disabled_in_system"
+                    Key::AutostartDisabledInSystem
                 } else {
-                    "autostart_disabled_by_user"
+                    Key::AutostartDisabledByUser
                 })
             }
-            Some(Ok(autostart::AutostartStatus::Unavailable)) => Some("autostart_unavailable"),
+            Some(Ok(autostart::AutostartStatus::Unavailable)) => Some(Key::AutostartUnavailable),
             _ => None,
         };
-        let mut description = self.i18n.text("autostart_hint");
+        let mut description = self.i18n.text(Key::AutostartHint);
         if let Some(note) = note {
             description = format!("{description} {}", self.i18n.text(note));
         }
         if let Some(Err(error)) = &self.autostart {
-            description = format!(
-                "{description} {}",
-                self.i18n.format("autostart_error", &[("error", error)])
-            );
+            description = format!("{description} {}", self.i18n.autostart_error(error));
         }
         let checked = status.is_some_and(autostart::AutostartStatus::is_on);
         let this = this.clone();
         SettingItem::new(
-            self.i18n.text("autostart"),
+            self.i18n.text(Key::Autostart),
             SettingField::switch(
                 move |_| checked,
                 move |_, cx| {
@@ -186,8 +184,8 @@ impl SettingsWindow {
             ),
         )
         .english(&[
-            &self.i18n.text("autostart"),
-            &self.i18n.text("autostart_hint"),
+            &self.i18n.text(Key::Autostart),
+            &self.i18n.text(Key::AutostartHint),
         ])
         .description(description)
         .disabled(!usable)
@@ -202,7 +200,7 @@ impl SettingsWindow {
             .gap_2()
             .child(
                 settings_theme::button("export-settings", false, cx)
-                    .child(self.i18n.text("menu_export_settings"))
+                    .child(self.i18n.text(Key::MenuExportSettings))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let _ = this.owner.update(cx, |owner, window, cx| {
                             owner.export_settings(&ExportSettings, window, cx)
@@ -211,7 +209,7 @@ impl SettingsWindow {
             )
             .child(
                 settings_theme::button("import-settings", false, cx)
-                    .child(self.i18n.text("menu_import_settings"))
+                    .child(self.i18n.text(Key::MenuImportSettings))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let _ = this.owner.update(cx, |owner, window, cx| {
                             owner.import_settings(&ImportSettings, window, cx)

@@ -7,6 +7,7 @@
 //! (`ircv3_settings`). Nothing here sends an IRC message or publishes an
 //! avatar.
 
+use crate::localization::Key;
 use std::{future::Future, path::PathBuf, sync::Arc};
 
 use cayenchat_app::Selection;
@@ -83,7 +84,7 @@ pub(crate) type ConfiguredUploader = (UploaderReadiness, Option<Arc<dyn External
 /// check refuses the other files.
 pub(crate) fn image_file_filter(i18n: &Localizer) -> PathPromptFilter {
     PathPromptFilter {
-        name: i18n.text("upload_image_files").into(),
+        name: i18n.text(Key::UploadImageFiles).into(),
         extensions: ImageFormat::FILE_EXTENSIONS
             .iter()
             .map(|extension| SharedString::from(*extension))
@@ -118,9 +119,9 @@ pub(crate) enum FileReadError {
 impl FileReadError {
     pub(crate) fn text(&self, i18n: &Localizer) -> String {
         match self {
-            Self::NoFile => i18n.format("upload_read_failed", &[("error", "no file was received")]),
-            Self::TooMany => i18n.text("upload_one_file"),
-            Self::Io(error) => i18n.format("upload_read_failed", &[("error", error)]),
+            Self::NoFile => i18n.upload_read_failed("no file was received"),
+            Self::TooMany => i18n.text(Key::UploadOneFile),
+            Self::Io(error) => i18n.upload_read_failed(error),
         }
     }
 }
@@ -173,16 +174,14 @@ pub(crate) fn acceptable_attachment(
     i18n: &Localizer,
 ) -> Result<Attachment, String> {
     let attachment = attachment.map_err(|error| match error {
-        AttachmentError::NotAnImage => i18n.text("upload_not_image"),
-        AttachmentError::TooLarge { limit } => {
-            i18n.format("upload_failed_too_large", &[("limit", &format_size(limit))])
-        }
+        AttachmentError::NotAnImage => i18n.text(Key::UploadNotImage),
+        AttachmentError::TooLarge { limit } => i18n.upload_failed_too_large(&format_size(limit)),
     })?;
     if let Some(uploader) = uploader
         && attachment.bytes.len() > uploader.provider().max_bytes
     {
         let limit = format_size(uploader.provider().max_bytes);
-        return Err(i18n.format("upload_failed_too_large", &[("limit", &limit)]));
+        return Err(i18n.upload_failed_too_large(&limit));
     }
     Ok(attachment)
 }
@@ -211,13 +210,13 @@ pub(crate) fn upload_failure_text(
     failure: UploadFailure,
     i18n: &Localizer,
 ) -> String {
-    let (key, error) = match failure {
-        UploadFailure::Network(error) => ("upload_failed_network", error),
-        UploadFailure::Rejected(error) => ("upload_failed_rejected", error),
-        UploadFailure::Authentication => ("upload_reconnect_title", String::new()),
-    };
-    let error = i18n.reason(error);
-    i18n.format(key, &[("provider", provider), ("error", &error)])
+    match failure {
+        UploadFailure::Network(error) => i18n.upload_failed_network(provider, &i18n.reason(error)),
+        UploadFailure::Rejected(error) => {
+            i18n.upload_failed_rejected(provider, &i18n.reason(error))
+        }
+        UploadFailure::Authentication => i18n.upload_reconnect_title(provider),
+    }
 }
 
 impl ChatWindow {
@@ -267,7 +266,7 @@ impl ChatWindow {
                 Ok(attachment) => this.accept_attachment(attachment, target, window, cx),
                 Err(error) => {
                     let detail = error.text(&this.i18n);
-                    this.show_upload_notice("upload_problem_title", &detail, window, cx);
+                    this.show_upload_notice(Key::UploadProblemTitle, &detail, window, cx);
                 }
             });
         }));
@@ -283,7 +282,7 @@ impl ChatWindow {
         let attachment = match acceptable_attachment(attachment, None, &self.i18n) {
             Ok(attachment) => attachment,
             Err(error) => {
-                self.show_upload_notice("upload_problem_title", &error, window, cx);
+                self.show_upload_notice(Key::UploadProblemTitle, &error, window, cx);
                 return;
             }
         };
@@ -314,7 +313,7 @@ impl ChatWindow {
         let (attachment, readiness, uploader) = match checked {
             Ok(checked) => checked,
             Err(error) => {
-                self.show_upload_notice("upload_problem_title", &error, window, cx);
+                self.show_upload_notice(Key::UploadProblemTitle, &error, window, cx);
                 return;
             }
         };
@@ -326,16 +325,11 @@ impl ChatWindow {
             } => {
                 let answer = self.chat_prompt(
                     PromptLevel::Info,
-                    &self
-                        .i18n
-                        .format("upload_confirm_title", &[("provider", &provider)]),
-                    Some(&self.i18n.format(
-                        "upload_confirm_detail",
-                        &[("provider", &provider), ("name", &name), ("size", &size)],
-                    )),
+                    &self.i18n.upload_confirm_title(&provider),
+                    Some(&self.i18n.upload_confirm_detail(&name, &size, &provider)),
                     &[
-                        PromptButton::ok(self.i18n.text("upload_confirm")),
-                        PromptButton::cancel(self.i18n.text("cancel")),
+                        PromptButton::ok(self.i18n.text(Key::UploadConfirm)),
+                        PromptButton::cancel(self.i18n.text(Key::Cancel)),
                     ],
                     window,
                     cx,
@@ -356,8 +350,8 @@ impl ChatWindow {
             Offer::Configure => self.prompt_configure_upload(window, cx),
             Offer::Reconnect { provider } => self.prompt_reconnect_upload(&provider, window, cx),
             Offer::Busy => {
-                let detail = self.i18n.text("upload_busy");
-                self.show_upload_notice("upload_problem_title", &detail, window, cx);
+                let detail = self.i18n.text(Key::UploadBusy);
+                self.show_upload_notice(Key::UploadProblemTitle, &detail, window, cx);
             }
         }
     }
@@ -385,7 +379,7 @@ impl ChatWindow {
     ) {
         match configured {
             Err(error) => {
-                self.show_upload_notice("upload_problem_title", &error, window, cx);
+                self.show_upload_notice(Key::UploadProblemTitle, &error, window, cx);
                 return;
             }
             Ok((UploaderReadiness::NotConfigured, _)) => {
@@ -415,9 +409,9 @@ impl ChatWindow {
 
     fn prompt_configure_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prompt_upload_setup(
-            self.i18n.text("upload_not_configured_title"),
-            self.i18n.text("upload_not_configured_detail"),
-            self.i18n.text("upload_configure"),
+            self.i18n.text(Key::UploadNotConfiguredTitle),
+            self.i18n.text(Key::UploadNotConfiguredDetail),
+            self.i18n.text(Key::UploadConfigure),
             window,
             cx,
         );
@@ -430,11 +424,9 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.prompt_upload_setup(
-            self.i18n
-                .format("upload_reconnect_title", &[("provider", provider)]),
-            self.i18n
-                .format("upload_reconnect_detail", &[("provider", provider)]),
-            self.i18n.text("upload_reconnect"),
+            self.i18n.upload_reconnect_title(provider),
+            self.i18n.upload_reconnect_detail(provider),
+            self.i18n.text(Key::UploadReconnect),
             window,
             cx,
         );
@@ -455,7 +447,7 @@ impl ChatWindow {
             Some(&detail),
             &[
                 PromptButton::ok(action),
-                PromptButton::cancel(self.i18n.text("cancel")),
+                PromptButton::cancel(self.i18n.text(Key::Cancel)),
             ],
             window,
             cx,
@@ -511,18 +503,16 @@ impl ChatWindow {
             } => {
                 // An expired or revoked credential: offer to reconnect.
                 self.prompt_upload_setup(
-                    self.i18n
-                        .format("upload_reconnect_title", &[("provider", &provider)]),
-                    self.i18n
-                        .format("upload_reconnect_detail", &[("provider", &provider)]),
-                    self.i18n.text("upload_reconnect"),
+                    self.i18n.upload_reconnect_title(&provider),
+                    self.i18n.upload_reconnect_detail(&provider),
+                    self.i18n.text(Key::UploadReconnect),
                     window,
                     cx,
                 );
             }
             Completion::Failed { provider, failure } => {
                 let detail = upload_failure_text(&provider, failure, &self.i18n);
-                self.show_upload_notice("upload_failed_title", &detail, window, cx);
+                self.show_upload_notice(Key::UploadFailedTitle, &detail, window, cx);
             }
             Completion::Ignored => {}
         }
@@ -533,10 +523,8 @@ impl ChatWindow {
         if let Some(provider) = self.attachments.uploading().map(str::to_owned)
             && self.attachments.cancel_upload()
         {
-            let detail = self
-                .i18n
-                .format("upload_cancelled", &[("provider", &provider)]);
-            self.show_upload_notice("upload_cancelled_title", &detail, window, cx);
+            let detail = self.i18n.upload_cancelled(&provider);
+            self.show_upload_notice(Key::UploadCancelledTitle, &detail, window, cx);
         }
     }
 
@@ -545,7 +533,7 @@ impl ChatWindow {
     /// It queues behind any other dialog of the window.
     fn show_upload_notice(
         &mut self,
-        title: &str,
+        title: Key,
         detail: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -561,10 +549,9 @@ impl ChatWindow {
 
     /// Progress text while an upload runs.
     pub(crate) fn upload_status(&self) -> Option<String> {
-        self.attachments.uploading().map(|provider| {
-            self.i18n
-                .format("upload_uploading", &[("provider", provider)])
-        })
+        self.attachments
+            .uploading()
+            .map(|provider| self.i18n.upload_uploading(provider))
     }
 }
 

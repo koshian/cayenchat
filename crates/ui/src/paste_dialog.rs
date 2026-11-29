@@ -12,6 +12,7 @@
 //! sends and Escape cancels; Enter in the editor is a line break and Ctrl+Enter
 //! sends.
 
+use crate::localization::Key;
 use cayenchat_model::{ConversationId, NetworkId, display::neutralize_bidi};
 use gpui::{prelude::*, *};
 
@@ -308,13 +309,9 @@ impl ChatWindow {
         }
         // The editor can add lines after the dialog opened.
         if lines.len() > MAX_LINES {
-            let error = self.i18n.format(
-                "paste_dialog_too_many",
-                &[
-                    ("max", &MAX_LINES.to_string()),
-                    ("count", &lines.len().to_string()),
-                ],
-            );
+            let error = self
+                .i18n
+                .paste_dialog_too_many(&MAX_LINES.to_string(), &lines.len().to_string());
             if let Some(prompt) = self.paste_prompt.as_mut() {
                 prompt.error = Some(error);
             }
@@ -328,7 +325,7 @@ impl ChatWindow {
         let (name, private) = (conversation.name.clone(), conversation.is_private());
         let result = self.registered_connection(network).and_then(|connection| {
             if !self.state.is_active_channel(id) {
-                Err(self.i18n.text("wait_join"))
+                Err(self.i18n.text(Key::WaitJoin))
             } else {
                 connection.send_lines(&name, &lines, notice, private)
             }
@@ -380,14 +377,13 @@ impl ChatWindow {
         }
         let theme = theme::current(cx);
         let prompt = self.paste_prompt.as_ref()?;
-        let title = self.i18n.format(
-            "paste_dialog_title",
-            &[("target", &neutralize_bidi(&prompt.target))],
-        );
+        let title = self
+            .i18n
+            .paste_dialog_title(&neutralize_bidi(&prompt.target));
         let box_width = dialog::box_width(BOX_WIDTH, window);
         let confirm = dialog::confirm_button(
             "paste-dialog-confirm",
-            self.i18n.text("paste_dialog_send"),
+            self.i18n.text(Key::PasteDialogSend),
             &prompt.confirm,
             &theme,
             |this, window, cx| this.confirm_paste_prompt(window, cx),
@@ -395,16 +391,16 @@ impl ChatWindow {
         );
         let cancel = dialog::cancel_button(
             "paste-dialog-cancel",
-            self.i18n.text("cancel"),
+            self.i18n.text(Key::Cancel),
             &prompt.cancel,
             &theme,
             |this, window, cx| this.close_paste_prompt(window, cx),
             cx,
         );
         let quote_label = if self.paste_removes_quote(cx) {
-            "paste_dialog_remove_quote"
+            Key::PasteDialogRemoveQuote
         } else {
-            "paste_dialog_add_quote"
+            Key::PasteDialogAddQuote
         };
         let quote_button = dialog::cancel_button(
             "paste-dialog-quote",
@@ -416,7 +412,7 @@ impl ChatWindow {
         );
         let empty = dialog::cancel_button(
             "paste-dialog-remove-empty",
-            self.i18n.text("paste_dialog_remove_empty"),
+            self.i18n.text(Key::PasteDialogRemoveEmpty),
             &prompt.empty,
             &theme,
             |this, _, cx| this.remove_empty_paste_lines(cx),
@@ -435,7 +431,7 @@ impl ChatWindow {
             .focus(move |s| s.border_color(text_color))
             .cursor_pointer()
             .child(settings_theme::checkbox(prompt.notice, true, cx))
-            .child(self.i18n.text("paste_dialog_notice"))
+            .child(self.i18n.text(Key::PasteDialogNotice))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                     this.toggle_paste_notice(cx);
@@ -464,7 +460,7 @@ impl ChatWindow {
                         .debug_selector(|| "paste-dialog-box".into())
                         .w(box_width)
                         .child(div().font_weight(FontWeight::BOLD).child(title))
-                        .child(div().child(self.i18n.text("paste_dialog_hint")))
+                        .child(div().child(self.i18n.text(Key::PasteDialogHint)))
                         .child(prompt.body.clone())
                         .child(
                             div()
@@ -472,7 +468,7 @@ impl ChatWindow {
                                 .flex_wrap()
                                 .items_center()
                                 .gap_2()
-                                .child(self.i18n.text("paste_dialog_quote"))
+                                .child(self.i18n.text(Key::PasteDialogQuote))
                                 .child(div().w(px(64.)).child(prompt.quote.clone()))
                                 .child(quote_button)
                                 .child(empty),

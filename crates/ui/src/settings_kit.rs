@@ -14,6 +14,7 @@
 //! through a weak handle and does what the previous control did: change the
 //! form, which the existing autosave then validates and stores.
 
+use crate::localization::Key;
 use std::rc::Rc;
 
 use cayenchat_storage::{MAX_FONT_SIZE, MIN_FONT_SIZE};
@@ -172,9 +173,9 @@ impl SettingsWindow {
             self.fonts = fonts.into_iter().map(SharedString::from).collect();
         }
         let default_label = self.i18n.text(if target == FontTarget::Time {
-            "default_monospace"
+            Key::DefaultMonospace
         } else {
-            "system_default"
+            Key::SystemDefault
         });
         let choices = font_choices(default_label.clone(), &held, &self.fonts);
         if let Some((select, label)) = self.font_selects[target as usize].clone() {
@@ -305,20 +306,20 @@ impl SettingsWindow {
     fn notifications_page(&self, title: String, this: &WeakEntity<Self>, cx: &App) -> SettingPage {
         let i18n = &self.i18n;
         let platform_hint = if cfg!(target_os = "macos") {
-            "notifications_hint_macos"
+            Key::NotificationsHintMacos
         } else {
-            "notifications_hint"
+            Key::NotificationsHint
         };
         page(
             title,
             [
                 group(
-                    i18n.text("group_notify_desktop"),
+                    i18n.text(Key::GroupNotifyDesktop),
                     Some(i18n.text(platform_hint)),
                     self.kit_table(settings_items::NOTIFICATIONS_DESKTOP, this),
                 ),
                 group(
-                    i18n.text("group_notify_keywords"),
+                    i18n.text(Key::GroupNotifyKeywords),
                     None,
                     self.kit_table(settings_items::NOTIFICATIONS_KEYWORDS, this),
                 ),
@@ -384,8 +385,8 @@ impl SettingsWindow {
     fn color_items(
         &self,
         this: &WeakEntity<Self>,
-        label_key: &str,
-        hint_key: &str,
+        label_key: Key,
+        hint_key: Key,
         light: &Entity<TextInput>,
         dark: &Entity<TextInput>,
     ) -> Vec<SettingItem> {
@@ -419,8 +420,8 @@ impl SettingsWindow {
     /// the cells of `color_input`.
     fn color_heading_item(&self) -> SettingItem {
         let (light, dark) = (
-            self.i18n.text("colors_light"),
-            self.i18n.text("colors_dark"),
+            self.i18n.text(Key::ColorsLight),
+            self.i18n.text(Key::ColorsDark),
         );
         SettingItem::render(move |options, _, _| {
             let cell = |text: &String| {
@@ -447,12 +448,12 @@ impl SettingsWindow {
         cx: &App,
     ) -> Vec<SettingItem> {
         let (name_key, hint_key) = match target {
-            FontTarget::ChannelLog => ("channel_log", "font_hint_channel_log"),
-            FontTarget::CombinedLog => ("combined_log", "font_hint_combined_log"),
-            FontTarget::MemberList => ("member_list", "font_hint_member_list"),
-            FontTarget::ChannelTree => ("channel_tree", "font_hint_channel_tree"),
-            FontTarget::Input => ("draft_input", "font_hint_input"),
-            FontTarget::Time => ("timestamp_monospace", "font_hint_time"),
+            FontTarget::ChannelLog => (Key::ChannelLog, Key::FontHintChannelLog),
+            FontTarget::CombinedLog => (Key::CombinedLog, Key::FontHintCombinedLog),
+            FontTarget::MemberList => (Key::MemberList, Key::FontHintMemberList),
+            FontTarget::ChannelTree => (Key::ChannelTree, Key::FontHintChannelTree),
+            FontTarget::Input => (Key::DraftInput, Key::FontHintInput),
+            FontTarget::Time => (Key::TimestampMonospace, Key::FontHintTime),
         };
         let name = self.i18n.text(name_key);
         let size = f64::from(self.settings.font_size(target, cx));
@@ -460,7 +461,7 @@ impl SettingsWindow {
         vec![
             field_item(
                 this,
-                self.i18n.format("font_family_label", &[("name", &name)]),
+                self.i18n.font_family_label(&name),
                 self.i18n.text(hint_key),
                 move |this, window, cx| {
                     let select = this.font_select(target, window, cx);
@@ -471,7 +472,7 @@ impl SettingsWindow {
                 },
             ),
             SettingItem::new(
-                self.i18n.format("font_size_label", &[("name", &name)]),
+                self.i18n.font_size_label(&name),
                 SettingField::number_input(
                     NumberFieldOptions {
                         min: f64::from(MIN_FONT_SIZE),
@@ -487,7 +488,7 @@ impl SettingsWindow {
                     },
                 ),
             )
-            .description(self.i18n.text("font_size_hint")),
+            .description(self.i18n.text(Key::FontSizeHint)),
         ]
     }
 
@@ -504,38 +505,38 @@ impl SettingsWindow {
         // member list, channel tree (same as the fonts and wallpapers).
         for (label, hint, light, dark) in [
             (
-                "channel_log",
-                "channel_log_hint",
+                Key::ChannelLog,
+                Key::ChannelLogHint,
                 &s.channel_log_background,
                 &s.dark_channel_log_background,
             ),
             (
-                "channel_log_alternate",
-                "channel_log_alternate_hint",
+                Key::ChannelLogAlternate,
+                Key::ChannelLogAlternateHint,
                 &s.channel_log_alternate,
                 &s.dark_channel_log_alternate,
             ),
             (
-                "combined_log",
-                "combined_log_hint",
+                Key::CombinedLog,
+                Key::CombinedLogHint,
                 &s.combined_log_background,
                 &s.dark_combined_log_background,
             ),
             (
-                "combined_log_alternate",
-                "combined_log_alternate_hint",
+                Key::CombinedLogAlternate,
+                Key::CombinedLogAlternateHint,
                 &s.combined_log_alternate,
                 &s.dark_combined_log_alternate,
             ),
             (
-                "member_list_background",
-                "member_list_background_hint",
+                Key::MemberListBackground,
+                Key::MemberListBackgroundHint,
                 &s.member_list_background,
                 &s.dark_member_list_background,
             ),
             (
-                "channel_tree_background",
-                "channel_tree_background_hint",
+                Key::ChannelTreeBackground,
+                Key::ChannelTreeBackgroundHint,
                 &s.channel_tree_background,
                 &s.dark_channel_tree_background,
             ),
@@ -545,32 +546,32 @@ impl SettingsWindow {
         let mut text_colors = vec![self.color_heading_item()];
         for (label, hint, light, dark) in [
             (
-                "channel_event_color",
-                "channel_event_color_hint",
+                Key::ChannelEventColor,
+                Key::ChannelEventColorHint,
                 &s.channel_event_color,
                 &s.dark_channel_event_color,
             ),
             (
-                "notice_color",
-                "notice_color_hint",
+                Key::NoticeColor,
+                Key::NoticeColorHint,
                 &s.notice_color,
                 &s.dark_notice_color,
             ),
             (
-                "highlight_color",
-                "highlight_color_hint",
+                Key::HighlightColor,
+                Key::HighlightColorHint,
                 &s.highlight_color,
                 &s.dark_highlight_color,
             ),
             (
-                "link_color",
-                "link_color_hint",
+                Key::LinkColor,
+                Key::LinkColorHint,
                 &s.link_color,
                 &s.dark_link_color,
             ),
             (
-                "link_background",
-                "link_background_hint",
+                Key::LinkBackground,
+                Key::LinkBackgroundHint,
                 &s.link_background,
                 &s.dark_link_background,
             ),
@@ -580,20 +581,20 @@ impl SettingsWindow {
         let mut popup_colors = vec![self.color_heading_item()];
         for (label, hint, light, dark) in [
             (
-                "url_tooltip_color",
-                "url_tooltip_color_hint",
+                Key::UrlTooltipColor,
+                Key::UrlTooltipColorHint,
                 &s.url_tooltip_color,
                 &s.dark_url_tooltip_color,
             ),
             (
-                "url_tooltip_link_color",
-                "url_tooltip_link_color_hint",
+                Key::UrlTooltipLinkColor,
+                Key::UrlTooltipLinkColorHint,
                 &s.url_tooltip_link_color,
                 &s.dark_url_tooltip_link_color,
             ),
             (
-                "url_tooltip_text_color",
-                "url_tooltip_text_color_hint",
+                Key::UrlTooltipTextColor,
+                Key::UrlTooltipTextColorHint,
                 &s.url_tooltip_text_color,
                 &s.dark_url_tooltip_text_color,
             ),
@@ -643,29 +644,29 @@ impl SettingsWindow {
             title,
             [
                 group(
-                    i18n.text("theme_heading"),
-                    Some(i18n.text("theme_hint")),
+                    i18n.text(Key::ThemeHeading),
+                    Some(i18n.text(Key::ThemeHint)),
                     theme_rows,
                 ),
                 group(
-                    i18n.text("group_pane_colors"),
-                    Some(i18n.text("colors_note")),
+                    i18n.text(Key::GroupPaneColors),
+                    Some(i18n.text(Key::ColorsNote)),
                     pane_colors,
                 ),
-                group(i18n.text("group_text_colors"), None, text_colors),
-                group(i18n.text("group_popup_colors"), None, popup_colors),
-                group(i18n.text("group_transparency"), None, transparency),
+                group(i18n.text(Key::GroupTextColors), None, text_colors),
+                group(i18n.text(Key::GroupPopupColors), None, popup_colors),
+                group(i18n.text(Key::GroupTransparency), None, transparency),
                 group(
-                    i18n.text("group_fonts"),
-                    Some(i18n.text("fonts_note")),
+                    i18n.text(Key::GroupFonts),
+                    Some(i18n.text(Key::FontsNote)),
                     fonts,
                 ),
                 group(
-                    i18n.text("wallpaper_heading"),
-                    Some(i18n.text("wallpaper_hint")),
+                    i18n.text(Key::WallpaperHeading),
+                    Some(i18n.text(Key::WallpaperHint)),
                     self.wallpaper_items(this, cx),
                 ),
-                group(i18n.text("group_display"), None, display),
+                group(i18n.text(Key::GroupDisplay), None, display),
                 SettingGroup::new().item(footer),
             ],
             cx,
@@ -679,16 +680,16 @@ impl SettingsWindow {
     fn background_blur_item(&self, this: &WeakEntity<Self>) -> SettingItem {
         let supported = self.blur_supported;
         let hint = if supported && self.blur_radius_supported {
-            "background_blur_hint_adjustable"
+            Key::BackgroundBlurHintAdjustable
         } else if supported {
-            "background_blur_hint"
+            Key::BackgroundBlurHint
         } else {
-            "background_blur_unsupported"
+            Key::BackgroundBlurUnsupported
         };
         let on = self.settings.values.appearance.background_blur;
         let this = this.clone();
         SettingItem::new(
-            self.i18n.text("background_blur"),
+            self.i18n.text(Key::BackgroundBlur),
             SettingField::switch(
                 move |_| on,
                 move |value, cx| {
@@ -699,7 +700,7 @@ impl SettingsWindow {
                 },
             ),
         )
-        .english(&[&self.i18n.text("background_blur"), &self.i18n.text(hint)])
+        .english(&[&self.i18n.text(Key::BackgroundBlur), &self.i18n.text(hint)])
         .description(self.i18n.text(hint))
         .disabled(!supported)
     }
@@ -709,7 +710,7 @@ impl SettingsWindow {
         let on = self.settings.values.appearance.split_fonts;
         let this = this.clone();
         SettingItem::new(
-            self.i18n.text("split_fonts"),
+            self.i18n.text(Key::SplitFonts),
             SettingField::switch(
                 move |_| on,
                 move |value, cx| {
@@ -721,10 +722,10 @@ impl SettingsWindow {
             ),
         )
         .english(&[
-            &self.i18n.text("split_fonts"),
-            &self.i18n.text("split_fonts_hint"),
+            &self.i18n.text(Key::SplitFonts),
+            &self.i18n.text(Key::SplitFontsHint),
         ])
-        .description(self.i18n.text("split_fonts_hint"))
+        .description(self.i18n.text(Key::SplitFontsHint))
     }
 
     /// While the fonts are split: the theme whose fonts the rows below show.
@@ -735,16 +736,16 @@ impl SettingsWindow {
                 (
                     SharedString::from(u8::from(side).to_string()),
                     SharedString::from(self.i18n.text(if side {
-                        "theme_kind_dark"
+                        Key::ThemeKindDark
                     } else {
-                        "theme_kind_light"
+                        Key::ThemeKindLight
                     })),
                 )
             })
             .to_vec();
         let this = this.clone();
         SettingItem::new(
-            self.i18n.text("wallpaper_editing"),
+            self.i18n.text(Key::WallpaperEditing),
             SettingField::dropdown(
                 labels,
                 move |_| u8::from(dark).to_string().into(),
@@ -757,9 +758,9 @@ impl SettingsWindow {
             ),
         )
         .english(&[
-            &self.i18n.text("wallpaper_editing"),
-            &self.i18n.text("font_editing_hint"),
+            &self.i18n.text(Key::WallpaperEditing),
+            &self.i18n.text(Key::FontEditingHint),
         ])
-        .description(self.i18n.text("font_editing_hint"))
+        .description(self.i18n.text(Key::FontEditingHint))
     }
 }

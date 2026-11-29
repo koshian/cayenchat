@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::{localization::Localizer, os_text::WindowOsText};
+use crate::{
+    localization::{Key, Localizer},
+    os_text::WindowOsText,
+};
 use gpui::{prelude::*, *};
 
 const REPOSITORY_URL: &str = "https://github.com/koshian/cayenchat";
@@ -37,11 +40,11 @@ impl BuildInfo {
 }
 
 impl BuildKind {
-    fn locale_key(self) -> &'static str {
+    fn locale_key(self) -> Key {
         match self {
-            Self::Release => "about_build_release",
-            Self::Debug => "about_build_debug",
-            Self::Test => "about_build_test",
+            Self::Release => Key::AboutBuildRelease,
+            Self::Debug => Key::AboutBuildDebug,
+            Self::Test => Key::AboutBuildTest,
         }
     }
 }
@@ -49,12 +52,18 @@ impl BuildKind {
 /// The labelled rows of the window, in order; the commit row is left out when
 /// the build has none instead of showing a made-up value.
 pub fn rows(info: &BuildInfo, i18n: &Localizer) -> Vec<(String, String)> {
-    let mut rows = vec![(i18n.text("about_version"), info.version.to_owned())];
+    let mut rows = vec![(i18n.text(Key::AboutVersion), info.version.to_owned())];
     if let Some(commit) = info.commit {
-        rows.push((i18n.text("about_commit"), commit.to_owned()));
+        rows.push((i18n.text(Key::AboutCommit), commit.to_owned()));
     }
-    rows.push((i18n.text("about_build"), i18n.text(info.kind.locale_key())));
-    rows.push((i18n.text("about_license"), i18n.text("about_license_value")));
+    rows.push((
+        i18n.text(Key::AboutBuild),
+        i18n.text(info.kind.locale_key()),
+    ));
+    rows.push((
+        i18n.text(Key::AboutLicense),
+        i18n.text(Key::AboutLicenseValue),
+    ));
     rows
 }
 
@@ -89,7 +98,7 @@ pub fn open(i18n: &Localizer, cx: &mut App) {
     }
     let i18n = i18n.clone();
     let bounds = Bounds::centered(None, frame_size(size(px(420.), px(360.))), cx);
-    let title = i18n.text("about_title");
+    let title = i18n.text(Key::AboutTitle);
     let opened = cx.open_window(
         WindowOptions {
             app_id: Some(crate::APP_ID.into()),
@@ -127,7 +136,7 @@ pub fn set_localizer(i18n: &Localizer, cx: &mut App) {
         return;
     };
     let _ = handle.update(cx, |view, window, cx| {
-        window.os_set_title(&i18n.text("about_title"));
+        window.os_set_title(&i18n.text(Key::AboutTitle));
         view.i18n = i18n.clone();
         cx.notify();
     });
@@ -213,7 +222,7 @@ impl Render for AboutWindow {
                         div()
                             .text_sm()
                             .text_color(theme.text_secondary)
-                            .child(self.i18n.text("about_copyright")),
+                            .child(self.i18n.text(Key::AboutCopyright)),
                     )
                     .child(
                         div()
@@ -235,11 +244,11 @@ impl Render for AboutWindow {
                         .bg(theme.surface)
                         .cursor_pointer()
                         .hover(|d| d.bg(theme.hover_strong))
-                        .child(self.i18n.text("about_close"))
+                        .child(self.i18n.text(Key::AboutClose))
                         .on_click(|_, window, _| window.remove_window()),
                 ),
             );
-        crate::decorations::window_frame(window, cx, self.i18n.text("about_title"), content)
+        crate::decorations::window_frame(window, cx, self.i18n.text(Key::AboutTitle), content)
     }
 }
 
@@ -248,7 +257,7 @@ mod tests {
     // Named imports: `super::*` would bring in `gpui::test`, which shadows
     // the `#[test]` attribute.
     use super::{BuildInfo, BuildKind, rows};
-    use crate::localization::Localizer;
+    use crate::localization::{Key, Localizer};
     use cayenchat_storage::Language;
 
     fn info(commit: Option<&'static str>, kind: BuildKind) -> BuildInfo {
@@ -264,12 +273,12 @@ mod tests {
         for language in [Language::English, Language::Japanese] {
             let i18n = Localizer::new(language);
             let rows = rows(&info(Some("abc123def456"), BuildKind::Release), &i18n);
-            assert_eq!(rows[0], (i18n.text("about_version"), "1.2.3".to_owned()));
+            assert_eq!(rows[0], (i18n.text(Key::AboutVersion), "1.2.3".to_owned()));
             assert_eq!(
                 rows[1],
-                (i18n.text("about_commit"), "abc123def456".to_owned())
+                (i18n.text(Key::AboutCommit), "abc123def456".to_owned())
             );
-            assert_eq!(rows[2].1, i18n.text("about_build_release"));
+            assert_eq!(rows[2].1, i18n.text(Key::AboutBuildRelease));
             assert!(rows.iter().all(|(label, value)| {
                 !label.starts_with("about_") && !value.starts_with("about_")
             }));
@@ -282,9 +291,9 @@ mod tests {
         let rows = rows(&info(None, BuildKind::Debug), &i18n);
         assert!(
             rows.iter()
-                .all(|(label, _)| *label != i18n.text("about_commit"))
+                .all(|(label, _)| *label != i18n.text(Key::AboutCommit))
         );
-        assert_eq!(rows[1].1, i18n.text("about_build_debug"));
+        assert_eq!(rows[1].1, i18n.text(Key::AboutBuildDebug));
     }
 
     #[test]

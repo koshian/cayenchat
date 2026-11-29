@@ -12,6 +12,7 @@
 mod wallpaper_crop;
 mod wallpaper_preview;
 
+use crate::localization::Key;
 use std::time::Duration;
 
 use crate::wallpaper_crop::CropState;
@@ -77,10 +78,10 @@ impl Choices {
 
 /// The choices of a numeric character reference mode, with the label key of
 /// each. The channel dialog puts its "follow the server" choice before them.
-pub(crate) const CHAR_REF_CHOICES: [(CharRefMode, &str); 3] = [
-    (CharRefMode::Auto, "char_refs_auto"),
-    (CharRefMode::Iso2022Jp, "char_refs_iso2022jp"),
-    (CharRefMode::Off, "char_refs_off"),
+pub(crate) const CHAR_REF_CHOICES: [(CharRefMode, Key); 3] = [
+    (CharRefMode::Auto, Key::CharRefsAuto),
+    (CharRefMode::Iso2022Jp, Key::CharRefsIso2022jp),
+    (CharRefMode::Off, Key::CharRefsOff),
 ];
 
 /// Whether a UTF8ONLY server accepts these encodings.
@@ -107,7 +108,7 @@ pub(crate) fn apply_charsets(
     i18n: &Localizer,
 ) -> Result<(), String> {
     if !channel_encodings_allowed(utf8_only, choices.decode, choices.encode) {
-        return Err(i18n.text("charset_utf8only"));
+        return Err(i18n.text(Key::CharsetUtf8only));
     }
     profile.set_channel_charset(
         channel,
@@ -282,24 +283,24 @@ pub(crate) enum WallpaperChoice {
 }
 
 impl WallpaperChoice {
-    const ALL: [(Self, &'static str); 3] = [
-        (Self::Inherit, "channel_look_wallpaper_inherit"),
-        (Self::Off, "channel_look_wallpaper_off"),
-        (Self::Own, "channel_look_wallpaper_own"),
+    const ALL: [(Self, Key); 3] = [
+        (Self::Inherit, Key::ChannelLookWallpaperInherit),
+        (Self::Off, Key::ChannelLookWallpaperOff),
+        (Self::Own, Key::ChannelLookWallpaperOwn),
     ];
 }
 
 /// The wallpaper fits, with their label keys.
-const FIT_CHOICES: [(WallpaperFit, &str); 4] = [
-    (WallpaperFit::Stretch, "channel_look_fit_stretch"),
-    (WallpaperFit::Cover, "channel_look_fit_cover"),
-    (WallpaperFit::Contain, "channel_look_fit_contain"),
-    (WallpaperFit::Center, "channel_look_fit_center"),
+const FIT_CHOICES: [(WallpaperFit, Key); 4] = [
+    (WallpaperFit::Stretch, Key::ChannelLookFitStretch),
+    (WallpaperFit::Cover, Key::ChannelLookFitCover),
+    (WallpaperFit::Contain, Key::ChannelLookFitContain),
+    (WallpaperFit::Center, Key::ChannelLookFitCenter),
 ];
 
 impl LookFields {
     fn new(look: Option<&ChannelLook>, i18n: &Localizer, cx: &mut App) -> Self {
-        let unset = i18n.text("channel_look_unset");
+        let unset = i18n.text(Key::ChannelLookUnset);
         let field = |value: String, cx: &mut App| {
             cx.new(|cx| TextInput::new_settings_field(&unset, &value, false, cx))
         };
@@ -373,14 +374,14 @@ impl LookFields {
     /// standard one.
     fn read(&self, i18n: &Localizer, cx: &App) -> Result<ChannelLook, String> {
         let text = |field: &Entity<TextInput>| field.read(cx).text().trim().to_owned();
-        let color = |field: &Entity<TextInput>, key: &str| -> Result<Option<String>, String> {
+        let color = |field: &Entity<TextInput>, key: Key| -> Result<Option<String>, String> {
             let value = text(field);
             if value.is_empty() {
                 Ok(None)
             } else if color_value(&value).is_some() {
                 Ok(Some(value.to_ascii_uppercase()))
             } else {
-                Err(i18n.format("channel_look_color_invalid", &[("label", &i18n.text(key))]))
+                Err(i18n.channel_look_color_invalid(&i18n.text(key)))
             }
         };
         let size = text(&self.font_size);
@@ -391,12 +392,9 @@ impl LookFields {
                 .ok()
                 .filter(|size| (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(size))
                 .ok_or_else(|| {
-                    i18n.format(
-                        "channel_look_size_invalid",
-                        &[
-                            ("min", &MIN_FONT_SIZE.to_string()),
-                            ("max", &MAX_FONT_SIZE.to_string()),
-                        ],
+                    i18n.channel_look_size_invalid(
+                        &MIN_FONT_SIZE.to_string(),
+                        &MAX_FONT_SIZE.to_string(),
                     )
                 })?
         };
@@ -413,19 +411,19 @@ impl LookFields {
             String::new()
         };
         if wallpaper.len() > MAX_WALLPAPER_PATH_BYTES {
-            return Err(i18n.text("channel_look_wallpaper_long"));
+            return Err(i18n.text(Key::ChannelLookWallpaperLong));
         }
         if choice == WallpaperChoice::Own && wallpaper.is_empty() {
-            return Err(i18n.text("channel_look_wallpaper_empty"));
+            return Err(i18n.text(Key::ChannelLookWallpaperEmpty));
         }
         if !wallpaper.is_empty() && !std::path::Path::new(&wallpaper).is_file() {
-            return Err(i18n.text("channel_look_wallpaper_missing"));
+            return Err(i18n.text(Key::ChannelLookWallpaperMissing));
         }
         Ok(ChannelLook {
             font_size,
-            background: color(&self.background, "channel_look_background")?,
-            alternate: color(&self.alternate, "channel_look_alternate")?,
-            text: color(&self.text, "channel_look_text")?,
+            background: color(&self.background, Key::ChannelLookBackground)?,
+            alternate: color(&self.alternate, Key::ChannelLookAlternate)?,
+            text: color(&self.text, Key::ChannelLookText)?,
             wallpaper: (!wallpaper.is_empty()).then_some(wallpaper),
             wallpaper_blur: self.blur_own.then_some(self.blur),
             wallpaper_brightness_light: self.brightness[0],
@@ -1056,7 +1054,7 @@ impl ChannelSettingsView {
             EncodingSide::Decode => ("channel-decode", &self.controls.decode),
             EncodingSide::Encode => ("channel-encode", &self.controls.encode),
         };
-        let inherit = self.i18n.text("channel_settings_inherit");
+        let inherit = self.i18n.text(Key::ChannelSettingsInherit);
         let current = self.encoding(side);
         let open = self.open_list == Some(side);
         let mut selector = Self::field(label, palette).child(
@@ -1131,15 +1129,13 @@ impl Render for ChannelSettingsView {
         let ring = settings_theme::current(cx).map_or(palette.text, |native| {
             settings_theme::color(native.defaults.focus_ring_color)
         });
-        let heading = self.i18n.format(
-            "channel_settings_heading",
-            &[("channel", &display::neutralize_bidi(&self.channel))],
-        );
+        let heading = self
+            .i18n
+            .channel_settings_heading(&display::neutralize_bidi(&self.channel));
         let title = heading.clone();
-        let server = self.i18n.format(
-            "channel_settings_server",
-            &[("server", &display::neutralize_bidi(&self.server))],
-        );
+        let server = self
+            .i18n
+            .channel_settings_server(&display::neutralize_bidi(&self.server));
 
         let auto_join = div()
             .id("channel-settings-auto-join")
@@ -1155,11 +1151,11 @@ impl Render for ChannelSettingsView {
             .focus(move |style| style.border_color(ring))
             .cursor_pointer()
             .child(settings_theme::checkbox(self.choices.enabled, true, cx))
-            .child(self.i18n.text("channel_settings_auto_join"))
+            .child(self.i18n.text(Key::ChannelSettingsAutoJoin))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_enabled(cx)));
 
         let mut modes = div().flex().flex_wrap().gap_1();
-        let inherit = (None, "channel_settings_inherit");
+        let inherit = (None, Key::ChannelSettingsInherit);
         let choices =
             std::iter::once(inherit).chain(CHAR_REF_CHOICES.map(|(mode, key)| (Some(mode), key)));
         for (index, (mode, key)) in choices.enumerate() {
@@ -1172,17 +1168,17 @@ impl Render for ChannelSettingsView {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_char_refs(mode, cx))),
             );
         }
-        let char_refs = Self::field(self.i18n.text("channel_settings_char_refs"), &palette)
+        let char_refs = Self::field(self.i18n.text(Key::ChannelSettingsCharRefs), &palette)
             .child(modes)
             .child(
                 div()
                     .text_sm()
                     .text_color(palette.text_secondary)
-                    .child(self.i18n.text("iso2022jp_char_refs_hint")),
+                    .child(self.i18n.text(Key::Iso2022jpCharRefsHint)),
             );
 
         let preview = self.render_wallpaper_preview(window, cx);
-        let row = |key: &str, input: &Entity<TextInput>| {
+        let row = |key: Key, input: &Entity<TextInput>| {
             settings_field(&self.i18n.text(key), input.clone())
         };
         let mut wallpaper_choices = div().flex().flex_wrap().gap_1();
@@ -1214,7 +1210,7 @@ impl Render for ChannelSettingsView {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_fit(fit, cx))),
             );
         }
-        let fit = Self::field(self.i18n.text("channel_look_fit"), &palette).child(fits);
+        let fit = Self::field(self.i18n.text(Key::ChannelLookFit), &palette).child(fits);
         let colors = SliderColors {
             track: palette.border,
             fill: ring,
@@ -1225,10 +1221,8 @@ impl Render for ChannelSettingsView {
         let (shown_brightness, shown_saturation) = self.shown_tone(cx);
         let max_brightness = i32::from(MAX_WALLPAPER_BRIGHTNESS);
         let blur = Self::field(
-            self.i18n.format(
-                "wallpaper_blur",
-                &[("value", &format!("{}.{}", shown_blur / 10, shown_blur % 10))],
-            ),
+            self.i18n
+                .wallpaper_blur(&format!("{}.{}", shown_blur / 10, shown_blur % 10)),
             &palette,
         )
         .child(slider::slider(
@@ -1242,10 +1236,8 @@ impl Render for ChannelSettingsView {
             |this, value, _, cx| this.set_blur_value(value, cx),
         ));
         let brightness = Self::field(
-            self.i18n.format(
-                "wallpaper_brightness",
-                &[("value", &format!("{shown_brightness:+}"))],
-            ),
+            self.i18n
+                .wallpaper_brightness(&format!("{shown_brightness:+}")),
             &palette,
         )
         .child(slider::slider(
@@ -1261,10 +1253,8 @@ impl Render for ChannelSettingsView {
             },
         ));
         let saturation = Self::field(
-            self.i18n.format(
-                "wallpaper_saturation",
-                &[("value", &shown_saturation.to_string())],
-            ),
+            self.i18n
+                .wallpaper_saturation(&shown_saturation.to_string()),
             &palette,
         )
         .child(slider::slider(
@@ -1281,8 +1271,7 @@ impl Render for ChannelSettingsView {
         // the rest of the background color's opacity.
         let strength = 100 - shown_opacity.min(100);
         let opacity = Self::field(
-            self.i18n
-                .format("wallpaper_strength", &[("value", &strength.to_string())]),
+            self.i18n.wallpaper_strength(&strength.to_string()),
             &palette,
         )
         .child(slider::slider(
@@ -1305,22 +1294,22 @@ impl Render for ChannelSettingsView {
                 div()
                     .text_color(palette.text)
                     .font_weight(FontWeight::MEDIUM)
-                    .child(self.i18n.text("channel_look_heading")),
+                    .child(self.i18n.text(Key::ChannelLookHeading)),
             )
             .child(
                 div()
                     .text_sm()
                     .text_color(palette.text_secondary)
-                    .child(self.i18n.text("channel_look_hint")),
+                    .child(self.i18n.text(Key::ChannelLookHint)),
             )
-            .child(row("channel_look_font_size", &self.look.font_size))
-            .child(row("channel_look_background", &self.look.background))
-            .child(row("channel_look_alternate", &self.look.alternate))
-            .child(row("channel_look_text", &self.look.text))
+            .child(row(Key::ChannelLookFontSize, &self.look.font_size))
+            .child(row(Key::ChannelLookBackground, &self.look.background))
+            .child(row(Key::ChannelLookAlternate, &self.look.alternate))
+            .child(row(Key::ChannelLookText, &self.look.text))
             .child(
                 div()
                     .text_color(palette.text)
-                    .child(self.i18n.text("channel_look_wallpaper_choice")),
+                    .child(self.i18n.text(Key::ChannelLookWallpaperChoice)),
             )
             .child(wallpaper_choices)
             .child(preview)
@@ -1347,19 +1336,19 @@ impl Render for ChannelSettingsView {
                 div()
                     .text_sm()
                     .text_color(palette.text_secondary)
-                    .child(self.i18n.text("channel_settings_hint")),
+                    .child(self.i18n.text(Key::ChannelSettingsHint)),
             )
             .child(auto_join)
             .child(self.selector(
                 EncodingSide::Decode,
-                self.i18n.text("channel_settings_decode"),
+                self.i18n.text(Key::ChannelSettingsDecode),
                 ring,
                 &palette,
                 cx,
             ))
             .child(self.selector(
                 EncodingSide::Encode,
-                self.i18n.text("channel_settings_encode"),
+                self.i18n.text(Key::ChannelSettingsEncode),
                 ring,
                 &palette,
                 cx,
@@ -1394,14 +1383,14 @@ impl Render for ChannelSettingsView {
                 settings_theme::button("channel-settings-reset", false, cx)
                     .track_focus(&self.controls.reset)
                     .focus(move |style| style.border_color(ring))
-                    .child(self.i18n.text("channel_settings_reset"))
+                    .child(self.i18n.text(Key::ChannelSettingsReset))
                     .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
             )
             .child(
                 div()
                     .text_sm()
                     .text_color(palette.text_secondary)
-                    .child(self.i18n.text("channel_settings_autosave")),
+                    .child(self.i18n.text(Key::ChannelSettingsAutosave)),
             );
 
         let header = div()
@@ -1527,10 +1516,9 @@ impl ChatWindow {
             &profile.display_name
         })
         .into_owned();
-        let title = self.i18n.format(
-            "channel_settings_heading",
-            &[("channel", &display::neutralize_bidi(channel))],
-        );
+        let title = self
+            .i18n
+            .channel_settings_heading(&display::neutralize_bidi(channel));
         settings_theme::refresh(cx);
         let owner = window.window_handle().downcast::<ChatWindow>().unwrap();
         let (profile_owned, channel_owned) = (profile_id.to_owned(), channel.to_owned());
@@ -1599,9 +1587,7 @@ impl ChatWindow {
                 });
             }
             Err(error) => {
-                let message = self
-                    .i18n
-                    .format("settings_open_failed", &[("error", &error.to_string())]);
+                let message = self.i18n.settings_open_failed(&error.to_string());
                 self.report(Some(message), cx);
             }
         }
@@ -1659,7 +1645,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if self.transfer_dialog_busy() {
-            return Err(self.i18n.text("channel_settings_busy"));
+            return Err(self.i18n.text(Key::ChannelSettingsBusy));
         }
         let mut settings = match settings_file::load()? {
             Some(settings) if settings.profile(profile_id).is_some() => settings,

@@ -12,6 +12,7 @@
 //! character with Shift cleared (Cmd+Shift+[ is `cmd-{`), so matching and
 //! saving by what arrives is what keeps a saved key working.
 
+use crate::localization::Key;
 use std::{collections::BTreeMap, rc::Rc};
 
 use cayenchat_app::Command;
@@ -57,6 +58,9 @@ pub enum Target {
 
 pub struct ShortcutAction {
     pub id: &'static str,
+    /// The texts of its name and of its one-sentence description.
+    pub name: Key,
+    pub hint: Key,
     pub target: Target,
     /// The keys it has until the user chooses another; all of them go.
     pub defaults: &'static [&'static str],
@@ -64,11 +68,15 @@ pub struct ShortcutAction {
 
 const fn action(
     id: &'static str,
+    name: Key,
+    hint: Key,
     command: Command,
     defaults: &'static [&'static str],
 ) -> ShortcutAction {
     ShortcutAction {
         id,
+        name,
+        hint,
         target: Target::Command(command),
         defaults,
     }
@@ -94,63 +102,87 @@ macro_rules! per_platform {
 pub const ACTIONS: &[ShortcutAction] = &[
     action(
         "previous_channel",
+        Key::ShortcutPreviousChannel,
+        Key::ShortcutPreviousChannelHint,
         Command::PreviousChannel,
         per_platform!(&["cmd-[", "ctrl-up"], &["alt-up"]),
     ),
     action(
         "next_channel",
+        Key::ShortcutNextChannel,
+        Key::ShortcutNextChannelHint,
         Command::NextChannel,
         per_platform!(&["cmd-]", "ctrl-down"], &["alt-down"]),
     ),
     action(
         "previous_active_channel",
+        Key::ShortcutPreviousActiveChannel,
+        Key::ShortcutPreviousActiveChannelHint,
         Command::PreviousActiveChannel,
         per_platform!(&["cmd-up", "cmd-alt-up"], &["ctrl-pageup"]),
     ),
     action(
         "next_active_channel",
+        Key::ShortcutNextActiveChannel,
+        Key::ShortcutNextActiveChannelHint,
         Command::NextActiveChannel,
         per_platform!(&["cmd-down", "cmd-alt-down"], &["ctrl-pagedown"]),
     ),
     // `cmd-{` and `cmd-}`: how macOS reports Cmd+Shift+[ and Cmd+Shift+].
     action(
         "previous_server",
+        Key::ShortcutPreviousServer,
+        Key::ShortcutPreviousServerHint,
         Command::PreviousServer,
         per_platform!(&["cmd-{", "ctrl-left"], &["alt-pageup"]),
     ),
     action(
         "next_server",
+        Key::ShortcutNextServer,
+        Key::ShortcutNextServerHint,
         Command::NextServer,
         per_platform!(&["cmd-}", "ctrl-right"], &["alt-pagedown"]),
     ),
     action(
         "previous_active_server",
+        Key::ShortcutPreviousActiveServer,
+        Key::ShortcutPreviousActiveServerHint,
         Command::PreviousActiveServer,
         per_platform!(&["cmd-alt-left"], &["ctrl-alt-pageup"]),
     ),
     action(
         "next_active_server",
+        Key::ShortcutNextActiveServer,
+        Key::ShortcutNextActiveServerHint,
         Command::NextActiveServer,
         per_platform!(&["cmd-alt-right"], &["ctrl-alt-pagedown"]),
     ),
     action(
         "previous_unread_channel",
+        Key::ShortcutPreviousUnreadChannel,
+        Key::ShortcutPreviousUnreadChannelHint,
         Command::PreviousUnreadChannel,
         per_platform!(&["ctrl-shift-tab", "alt-shift-space"], &["ctrl-shift-tab"]),
     ),
     action(
         "next_unread_channel",
+        Key::ShortcutNextUnreadChannel,
+        Key::ShortcutNextUnreadChannelHint,
         Command::NextUnreadChannel,
         per_platform!(&["ctrl-tab", "alt-space"], &["ctrl-tab"]),
     ),
     // M for mention; unused by the text input and the menu access keys.
     action(
         "next_notified_message",
+        Key::ShortcutNextNotifiedMessage,
+        Key::ShortcutNextNotifiedMessageHint,
         Command::NextNotifiedMessage,
         per_platform!(&["cmd-shift-m"], &["ctrl-shift-m"]),
     ),
     action(
         "previous_selected_channel",
+        Key::ShortcutPreviousSelectedChannel,
+        Key::ShortcutPreviousSelectedChannelHint,
         Command::PreviousSelectedChannel,
         per_platform!(&["alt-tab"], &["alt-left"]),
     ),
@@ -159,6 +191,8 @@ pub const ACTIONS: &[ShortcutAction] = &[
     // so J for "jump" there.
     ShortcutAction {
         id: "scroll_to_latest",
+        name: Key::ShortcutScrollToLatest,
+        hint: Key::ShortcutScrollToLatestHint,
         target: Target::ScrollToLatest,
         defaults: per_platform!(&["cmd-j"], &["ctrl-end"]),
     },
@@ -166,16 +200,22 @@ pub const ACTIONS: &[ShortcutAction] = &[
     // the draft; Cmd+Ctrl+arrows are free on macOS.
     ShortcutAction {
         id: "toggle_selected_heading",
+        name: Key::ShortcutToggleSelectedHeading,
+        hint: Key::ShortcutToggleSelectedHeadingHint,
         target: Target::ToggleSelectedHeading,
         defaults: per_platform!(&["cmd-alt-enter"], &["ctrl-shift-enter"]),
     },
     ShortcutAction {
         id: "collapse_all_headings",
+        name: Key::ShortcutCollapseAllHeadings,
+        hint: Key::ShortcutCollapseAllHeadingsHint,
         target: Target::CollapseAllHeadings,
         defaults: per_platform!(&["cmd-ctrl-up"], &["alt-home"]),
     },
     ShortcutAction {
         id: "expand_all_headings",
+        name: Key::ShortcutExpandAllHeadings,
+        hint: Key::ShortcutExpandAllHeadingsHint,
         target: Target::ExpandAllHeadings,
         defaults: per_platform!(&["cmd-ctrl-down"], &["alt-end"]),
     },

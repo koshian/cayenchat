@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{ChatWindow, LogPosition, LogSelection, Selection, Worker};
+use crate::localization::Key;
 use cayenchat_model::NetworkId;
 use cayenchat_storage::Settings;
 use gpui::EntityInputHandler as _;
@@ -258,7 +259,7 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
             chat.notices
                 .all()
                 .iter()
-                .any(|n| n.detail.contains(&chat.i18n.text("not_connected")))
+                .any(|n| n.detail.contains(&chat.i18n.text(Key::NotConnected)))
         );
     });
 }
@@ -1238,7 +1239,10 @@ fn server_prompts_open_where_the_menu_was_and_need_a_connection(cx: &mut TestApp
             chat.submit_member_prompt(window, cx);
             // Not connected: kept open with the reason.
             assert!(chat.member_prompt.is_some());
-            assert_eq!(chat.prompt_feedback, Some(chat.i18n.text("not_connected")));
+            assert_eq!(
+                chat.prompt_feedback,
+                Some(chat.i18n.text(Key::NotConnected))
+            );
         });
     }
 }
