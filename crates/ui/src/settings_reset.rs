@@ -618,8 +618,8 @@ mod tests {
             form
         });
         cx.run_until_parked();
-        crate::support::scroll_settings_to(cx, "back-button");
-        assert!(cx.debug_bounds("back-button").is_some());
+        crate::support::scroll_settings_to(cx, "connection-footer");
+        assert!(cx.debug_bounds("connection-footer").is_some());
         assert!(cx.debug_bounds("connection-button").is_none());
         assert!(!form.read_with(cx, |form, _| form.connected_shown));
 
