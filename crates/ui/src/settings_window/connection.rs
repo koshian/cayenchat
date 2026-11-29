@@ -4,7 +4,7 @@
 //! and the avatars. Each row has a name and a one-sentence description; the
 //! switches and dropdowns are the Kit's. What the Kit has no part for (the
 //! password and key controls, the auto-join summary, the
-//! avatar section and the Back/Save buttons) sits in a Kit row
+//! avatar section and the Cancel/Save buttons) sits in a Kit row
 //! through `SettingField::render` / `SettingItem::render`. Saving,
 //! validation and the secrets stay with the form, as before.
 
@@ -663,7 +663,8 @@ impl SettingsWindow {
         ]
     }
 
-    /// The status message and the Back and Save buttons.
+    /// The status message and note, and Cancel and Save for a server being
+    /// added (a registered server has no buttons here).
     fn connection_footer(
         &self,
         adding: bool,
@@ -686,22 +687,14 @@ impl SettingsWindow {
                             .child(this.i18n.text("ircv3_next_connection")),
                     )
                 })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            settings_theme::button("back-button", false, cx)
-                                .debug_selector(|| "back-button".into())
-                                .child(this.i18n.text("back"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.close_settings(window, cx);
-                                })),
-                        )
-                        .child(div().flex_1())
-                        .when(adding, |d| {
-                            d.child(
+                .when(adding, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
                                 settings_theme::button("cancel-server-button", false, cx)
                                     .debug_selector(|| "cancel-server-button".into())
                                     .child(this.i18n.text("cancel"))
@@ -717,9 +710,10 @@ impl SettingsWindow {
                                     .debug_selector(|| "save-button".into())
                                     .child(this.i18n.text("save"))
                                     .on_click(cx.listener(|this, _, _, cx| this.save_servers(cx))),
-                            )
-                        }),
-                )
+                            ),
+                    )
+                })
+                .debug_selector(|| "connection-footer".into())
                 .into_any_element()
         })
     }
@@ -961,14 +955,14 @@ mod tests {
         form.update_in(cx, |form, window, cx| window.focus(&form.nav_focus, cx));
         cx.run_until_parked();
         assert!(
-            cx.debug_bounds("back-button").is_none(),
+            cx.debug_bounds("connection-footer").is_none(),
             "the last group is already painted"
         );
         let mut reached = false;
         for _ in 0..80 {
             cx.simulate_keystrokes("tab");
             settle(cx);
-            if cx.debug_bounds("back-button").is_some() {
+            if cx.debug_bounds("connection-footer").is_some() {
                 reached = true;
                 break;
             }
@@ -980,7 +974,7 @@ mod tests {
         for _ in 0..120 {
             cx.simulate_keystrokes("shift-tab");
             settle(cx);
-            if cx.debug_bounds("back-button").is_none() {
+            if cx.debug_bounds("connection-footer").is_none() {
                 back = true;
                 break;
             }

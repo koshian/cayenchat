@@ -4201,7 +4201,7 @@ the start of the session.
   (`store_waits`: password, SASL key and upload token writes and deletions, the marked
   passwords of a new server's Save or Connect, and a move to another store).
   While it is above zero the window refuses to leave (`save_before_leaving`,
-  the one exit of the title bar, Escape, Back and quit) and refuses to show
+  the one exit of the title bar, Escape and quit) and refuses to show
   another server or remove one (`switch_server`, which also serves the main
   window's "Server settings"), and a second Save, Connect or move is ignored.
   Only this window waits: the main window's menus and tabs and other windows
@@ -4524,8 +4524,8 @@ Connection tab (#135, #178).
 
 The settings window edits how a server is reached; whether to connect now is
 done in the chat window (toolbar, Connection menu, server context menu, double
-click). A registered server's Connection tab therefore has Back only; a server
-being added has Back and Save (the explicit save of #634 stays; there is no
+click). A registered server's Connection tab therefore has no footer buttons; a server
+being added has Save and Cancel (the explicit save of #634 stays; there is no
 "save and connect"). Registered servers are still saved as they are edited, and
 editing never connects or disconnects. The shortcuts for Connect, Disconnect
 and Reconnect keep working while the settings window has focus. The note that
@@ -4546,12 +4546,12 @@ lists (Connection, IRCv3) offer only the draft, so the only ways out are Save
 and Cancel (and closing, below). This replaces "choosing another registered
 server keeps the draft", which would have needed a way back to a hidden draft.
 
-The footer of a server being added has Back, Cancel and Save. Cancel drops the
+The footer of a server being added has Cancel and Save (Back was removed in #1160: it only closed the window, as the title bar and Escape do). Cancel drops the
 draft and its typed passwords and shows the registered server selected before
-it (else the first, else the empty state). A registered server has no Cancel or
-Save; it is still saved as it is edited.
+it (else the first, else the empty state). A registered server has no Cancel,
+Save or Back; it is still saved as it is edited.
 
-Closing the window (title bar, Escape, Back) asks "discard and close / keep
+Closing the window (title bar, Escape) asks "discard and close / keep
 editing" only when the draft differs from how it started (blank or filled from a
 preset; a typed value or password counts), from any page. An untouched draft is
 dropped without asking. A quit does not ask and drops the draft as before.
