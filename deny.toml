@@ -24,12 +24,15 @@ unmaintained = "workspace"
 multiple-versions = "warn"
 wildcards = "allow"
 
-# Every dependency comes from crates.io. The vendored crates are path
+# Every dependency comes from crates.io, except the one git source below. The vendored crates are path
 # dependencies (`[patch.crates-io]`, vendor/README.md) and pass; a git
 # dependency or another registry fails until it is added here on purpose.
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# The one git dependency: llama-cpp-rs, pinned by commit, for the optional
+# translation engine (#1162, D098). Every other git source stays refused.
+allow-git = ["https://github.com/utilityai/llama-cpp-rs"]
 
 # Licenses of every dependency (D042). The core crates are MPL-2.0 and must
 # stay usable by front ends under other licenses, so no GPL-only or LGPL-only
