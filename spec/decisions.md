@@ -1606,10 +1606,10 @@ D021 that stored typed passwords with Save of the server.
 - **Launch (#648).** Nothing reads the credential store before the chat
   window is drawn: creating the window only lists the servers marked
   `connect_on_startup`. A server not marked is read when the user connects it
-  (tree, Connect, settings). A marked one gets a "Connecting…" line in its
+  (tree, Connect). A marked one gets a "Connecting…" line in its
   server log first, its status shows "connecting" (status line, and "…" in
   the tree), and only after the first frame has been drawn the same path as
-  the Connect button reads the server and SASL passwords and the channel keys. A read that
+  the connect path reads the server and SASL passwords and the channel keys. A read that
   fails is treated like an empty store: the dialog asks, and the saved
   passwords and their notes are left alone. Cancelling the dialog ends the
   "connecting" status (the server shows as disconnected); a configuration that is unusable raises the
@@ -4516,3 +4516,20 @@ Experimental tab; Appearance (shared with #622) and Connection/Credentials
 `Settings` (sidebar and search) only, so the screen keeps `render_items` until
 #622 and #623 move rendering to the Kit; `TextInput` (IME, direct input) stays
 the field.
+
+## D096 — The settings window has no Connect or Disconnect button (#1156)
+
+**Status:** Accepted. Supersedes the single Connect/Disconnect button of the
+Connection tab (#135, #178).
+
+The settings window edits how a server is reached; whether to connect now is
+done in the chat window (toolbar, Connection menu, server context menu, double
+click). A registered server's Connection tab therefore has Back only; a server
+being added has Back and Save (the explicit save of #634 stays; there is no
+"save and connect"). Registered servers are still saved as they are edited, and
+editing never connects or disconnects. The shortcuts for Connect, Disconnect
+and Reconnect keep working while the settings window has focus. The note that
+IRCv3 changes apply from the next connection stays while the server is
+connected. Typed passwords that are not saved are no longer carried into a
+connection from the settings window: the Save button of a password field
+stores it, and connecting reads the store.

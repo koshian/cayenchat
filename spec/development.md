@@ -855,7 +855,7 @@ choose Custom, set its host and port, and leave TLS off; do not enter credential
    verify a raised WHOIS window shows the merged details, Update re-sends WHOIS,
    and an unrequested WHOIS reply only reaches the server log.
 5. Disconnect the peer; verify the status becomes disconnected and an unsent draft
-   is retained. Reconnect manually from the settings screen.
+   is retained. Reconnect manually from the toolbar or the Connection menu.
 6. With a local ISO-2022-JP fixture, join `#がが` and exchange Japanese text.
    Verify its encoded comma bytes on JOIN/PRIVMSG and decoded channel
    routing. An unrepresentable emoji must show an error while retaining the draft.

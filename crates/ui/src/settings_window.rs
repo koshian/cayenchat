@@ -660,55 +660,6 @@ impl SettingsForm {
         ]
     }
 
-    /// Typed passwords win; otherwise the saved ones are used.
-    pub(crate) fn connection_config(
-        &self,
-        settings: &mut Settings,
-        stored: impl crate::StoredSource,
-        i18n: &Localizer,
-        cx: &App,
-    ) -> Result<(ConnectionConfig, crate::connect_auth::Missing), String> {
-        // A saved password shown as such is used as saved: what the hidden
-        // field holds counts only while it is being changed.
-        let typed = |field: &Entity<TextInput>, which: Credential| {
-            let (saved, changing) = self.credential_state(which);
-            let text = field.read(cx).text();
-            (!text.is_empty() && (!saved || changing)).then(|| Secret::new(text))
-        };
-        let profile = settings
-            .selected_profile()
-            .ok_or_else(|| i18n.text("server_required"))?;
-        let stored = stored.stored(profile);
-        let (saved_server, saved_sasl) = stored
-            .secrets
-            .map_err(|error| secrets::error_text(i18n, &error))?;
-        let sasl_found = profile.sasl_enabled.then(|| saved_sasl.is_some());
-        let found = (saved_server.is_some(), sasl_found);
-        let mut config = crate::connection_config_without_secrets(profile, settings.language)?;
-        let missing = crate::connect_auth::fill(
-            &mut config,
-            typed(&self.server_password, Credential::Server)
-                .or(saved_server)
-                .as_ref(),
-            // A key is never typed; what the password field holds is not it.
-            typed(&self.sasl_password, Credential::Sasl)
-                .filter(|_| !profile.sasl_mechanism.uses_key())
-                .or(saved_sasl)
-                .as_ref(),
-            false,
-        );
-        crate::connect_auth::while_incomplete(&mut config, |config| {
-            crate::channel_keys::use_keys(config, stored.keys.keys);
-            config.validate()
-        })?;
-        // What the read found corrects the note of stored passwords; the
-        // settings are written along with Connect.
-        if let Some(profile) = settings.selected_profile_mut() {
-            crate::connect_auth::note_found(profile, Some(found.0), found.1);
-        }
-        Ok((config, missing))
-    }
-
     /// Every text field, so edits to any of them can trigger an autosave.
     fn text_fields(&self) -> Vec<&Entity<TextInput>> {
         [
@@ -1141,8 +1092,6 @@ enum AfterHostChange {
     Autosave,
     /// Save the servers as shown (the Save button).
     Save,
-    /// Connect with the new host.
-    Connect,
 }
 
 /// Which of a server's two passwords.
@@ -1355,8 +1304,6 @@ pub(crate) struct SettingsWindow {
     /// A host change waits for its confirmation or for the deletion of the
     /// passwords that belong to the old host (#973).
     host_change_open: bool,
-    /// Connect was pressed and the store thread is still reading.
-    connecting: bool,
     /// Credential writes, deletions and moves of the store thread that this
     /// window waits for (passwords, SASL keys, a switch of the store). While
     /// any is pending the window neither closes nor shows another server:
@@ -1642,7 +1589,6 @@ impl SettingsWindow {
             autosave_error: None,
             forget_pending: Vec::new(),
             host_change_open: false,
-            connecting: false,
             store_waits: 0,
             field_error: None,
             avatar_feedback: None,
@@ -2072,10 +2018,10 @@ impl SettingsWindow {
                     })),
                     None => None,
                 };
-            let _ = cx.update_window(window, |_, window, cx| {
+            let _ = cx.update_window(window, |_, _, cx| {
                 this.update(cx, |this, cx| {
                     this.store_done(cx);
-                    this.host_change_done(&changes, confirmed, failed, then, window, cx);
+                    this.host_change_done(&changes, confirmed, failed, then, cx);
                 })
             });
         })
@@ -2089,7 +2035,6 @@ impl SettingsWindow {
         confirmed: bool,
         failed: Option<Vec<(SecretKey, cayenchat_storage::CredentialError)>>,
         then: AfterHostChange,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.host_change_open = false;
@@ -2121,8 +2066,6 @@ impl SettingsWindow {
                 AfterHostChange::Autosave => {
                     self.autosave_committed(cx);
                 }
-                // The passwords are gone, so this finds no change left.
-                AfterHostChange::Connect => self.connect_from_settings(window, cx),
             }
             return;
         }
@@ -2178,157 +2121,6 @@ impl SettingsWindow {
             });
         })
         .detach();
-    }
-
-    pub(crate) fn connect_from_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        // A second click waits for the first: the store thread is reading.
-        if std::mem::replace(&mut self.connecting, true) {
-            return;
-        }
-        self.follow_saved_server_order(cx);
-        // The passwords marked on a draft are written first, then what is
-        // saved for the server is read, both on the store thread; the
-        // connection starts when they are in.
-        let marked = self.marked_passwords(cx);
-        let clicked = self.settings.values.selected_server.clone();
-        self.write_marked_passwords(marked, cx, move |this, written, cx| {
-            // Another server shown meanwhile: the click is dropped.
-            if this.settings.values.selected_server != clicked {
-                this.connecting = false;
-                cx.notify();
-                return;
-            }
-            let mut host_changes = Vec::new();
-            let read = written.and_then(|()| {
-                let mut settings = this.settings.snapshot(cx)?;
-                this.drop_other_drafts(&mut settings);
-                host_changes = this.host_changes(&settings);
-                let profile = settings
-                    .selected_profile()
-                    .cloned()
-                    .ok_or_else(|| this.i18n.text("server_required"))?;
-                Ok(profile)
-            });
-            let profile = match read {
-                Ok(profile) => profile,
-                Err(error) => {
-                    this.connecting = false;
-                    this.feedback = Some(error);
-                    cx.notify();
-                    return;
-                }
-            };
-            if !host_changes.is_empty() {
-                // The old host's passwords are deleted before anything is
-                // read for the connection; it goes on afterwards (#973).
-                this.connecting = false;
-                this.start_host_change(host_changes, AfterHostChange::Connect, cx);
-                return;
-            }
-            this.read_for_connect(profile, cx);
-        });
-    }
-
-    /// Reads on the store thread what is saved for `profile`, then goes on
-    /// with Connect.
-    fn read_for_connect(&mut self, profile: ServerProfile, cx: &mut Context<Self>) {
-        let reading = crate::read_stored_connections(cx, vec![profile.clone()]);
-        let handle = self.window;
-        cx.spawn(async move |this, cx| {
-            let stored = reading.await.pop();
-            let _ = cx.update_window(handle, |_, window, cx| {
-                this.update(cx, |this, cx| {
-                    this.connect_with_stored(&profile.id, stored, window, cx)
-                })
-            });
-        })
-        .detach();
-    }
-
-    /// The rest of `connect_from_settings` once what is saved for the server
-    /// has been read. The form is taken again: edits made meanwhile count,
-    /// but another server shown now means the click is dropped.
-    fn connect_with_stored(
-        &mut self,
-        profile: &str,
-        stored: Option<crate::StoredConnection>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.connecting = false;
-        if self.settings.values.selected_server != profile {
-            return;
-        }
-        // The profile was edited while the read was queued (another
-        // authentication mechanism, say): what was read does not fit it, so
-        // it is read again instead of being applied.
-        if let Some(stored) = &stored {
-            let current = self.settings.snapshot(cx).ok().and_then(|mut settings| {
-                self.drop_other_drafts(&mut settings);
-                settings.selected_profile().cloned()
-            });
-            if let Some(current) = current
-                && !stored.fits(&current)
-            {
-                self.connecting = true;
-                self.read_for_connect(current, cx);
-                return;
-            }
-        }
-        let result = (|| {
-            let stored =
-                stored.ok_or_else(|| secrets::error_text(&self.i18n, &secrets::stopped()))?;
-            let mut settings = self.settings.snapshot(cx)?;
-            self.drop_other_drafts(&mut settings);
-            // The host was edited while the read was queued: what was read
-            // belongs to the old one. Connect again to be asked.
-            if !self.host_changes(&settings).is_empty() {
-                return Err(self.i18n.text("host_change_title"));
-            }
-            let (config, missing) =
-                self.settings
-                    .connection_config(&mut settings, stored, &self.i18n, cx)?;
-            self.autosave = None;
-            // `saved` follows only once the file is written, so a failed
-            // Connect leaves the draft unsaved.
-            let previous = self.saved.clone();
-            let settings = self.commit_settings(&previous, settings, cx)?;
-            self.saved = settings.clone();
-            self.settings.values = settings.clone();
-            Ok::<_, String>((config, missing, settings, previous))
-        })();
-        self.feedback = match result {
-            Ok((config, missing, settings, previous)) => {
-                // Connecting may have taken over a pending autosave, so what
-                // it saved, such as always-on-top, is applied here whether or
-                // not the connection succeeds.
-                self.apply_to_chat_window(&previous, settings.clone(), false, cx);
-                let (appearance, mode, language) = (
-                    settings.appearance.clone(),
-                    settings.theme,
-                    settings.language,
-                );
-                let profile = settings.selected_server.clone();
-                match self.owner.update(cx, |owner, chat_window, cx| {
-                    owner.apply_appearance(appearance, mode, cx);
-                    owner.apply_language(language, chat_window, cx);
-                    owner.apply_servers(settings, cx);
-                    owner.connect_profile(&profile, config, missing, chat_window, cx)
-                }) {
-                    Ok(Ok(())) => {
-                        window.remove_window();
-                        return;
-                    }
-                    Ok(Err(error)) => Some(error),
-                    Err(error) => Some(
-                        self.i18n
-                            .format("chat_closed", &[("error", &error.to_string())]),
-                    ),
-                }
-            }
-            Err(error) => Some(error),
-        };
-        cx.notify();
     }
 
     /// The latest action's feedback, or why edits are not being saved.
@@ -6071,9 +5863,7 @@ mod host_change_tests {
     }
 
     #[gpui::test]
-    fn connecting_with_a_changed_host_asks_first_and_cancelling_does_not_connect(
-        cx: &mut TestAppContext,
-    ) {
+    fn saving_a_changed_host_asks_first_and_cancelling_does_not_save(cx: &mut TestAppContext) {
         let (mut settings, id) = saved_secrets(cx);
         let profile = settings.selected_profile_mut().unwrap();
         profile.nickname = "nick".into();
@@ -6082,11 +5872,9 @@ mod host_change_tests {
         let (form, cx, _app) = super::escape_tests::open(cx, settings);
         let store = fill_store(cx, &id);
 
-        // No autosave in between: Connect itself must ask.
+        // No autosave in between: Save itself must ask.
         type_host(&form, cx, "127.0.0.1");
-        form.update_in(cx, |form, window, cx| {
-            form.connect_from_settings(window, cx)
-        });
+        form.update(cx, |form, cx| form.save_servers(cx));
         cx.run_until_parked();
         assert!(cx.has_pending_prompt());
         let cancel = form.read_with(cx, |form, _| form.i18n.text("cancel"));
@@ -6105,11 +5893,9 @@ mod host_change_tests {
         assert!(store.contains(&SecretKey::server_password(&id)).unwrap());
         assert!(store.contains(&SecretKey::channel_key(&id, "#a")).unwrap());
 
-        // Confirming deletes them before the connection is made.
+        // Confirming deletes them before the new host is saved.
         type_host(&form, cx, "127.0.0.1");
-        form.update_in(cx, |form, window, cx| {
-            form.connect_from_settings(window, cx)
-        });
+        form.update(cx, |form, cx| form.save_servers(cx));
         cx.run_until_parked();
         let confirm = form.read_with(cx, |form, _| form.i18n.text("host_change_confirm"));
         cx.simulate_prompt_answer(&confirm);
