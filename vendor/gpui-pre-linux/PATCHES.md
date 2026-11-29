@@ -75,7 +75,10 @@ test client.
 `DataOffer::read_async` returns the text item with the first offered image
 appended, instead of returning at the text, so an input that takes images can
 prefer it. The image read shares the 5 second deadline and 32 MiB budget of
-the text. `ClipboardItem::text()` still gives the text. Check on Wayland:
+the text. If an offered image cannot be read, the whole result is unavailable;
+the accompanying text is not returned on its own. Tests exercise the combined
+read result and a pipe read that exceeds the shared byte budget.
+`ClipboardItem::text()` still gives the text. Check on Wayland:
 copying an image together with text pastes the image into the send box and
 the text elsewhere. The synchronous `read_text`/`read_image` (X11 path and
 primary selection) are unchanged.
