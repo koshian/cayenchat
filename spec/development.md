@@ -140,10 +140,10 @@ uninitialize COM per thread. CI does
 not exercise GUI interaction, IME, drag and drop or clipboard images.
 
 The "FreeBSD x86_64 (build only)" job runs `cargo check --workspace
---all-targets --locked` in a FreeBSD VM (`vmactions/freebsd-vm`) whenever the
+--all-targets --all-features --locked` in a FreeBSD VM (`vmactions/freebsd-vm`) whenever the
 Linux job runs, since FreeBSD builds the same platform code. A cross `cargo
 check` does not work (the C dependencies such as aws-lc need a FreeBSD
-toolchain). It runs no tests and builds no package, and nobody has started the
+toolchain). `--all-features` includes the translation engine (D098), so llama.cpp is compiled there (CMake is installed in the VM); that is the only FreeBSD check of it. It runs no tests and builds no package, and nobody has started the
 app on a real FreeBSD, so do not claim more than that it builds.
 
 The "Dependency advisories" job runs `cargo deny check advisories` against

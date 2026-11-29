@@ -4619,3 +4619,22 @@ translation engine.
 - **Second pull request.** "Translate and send" (a key and a dialog) builds on
   `cayenchat_translate::Request`, which already names source and target and on
   `CancelToken`.
+- **Windows: long paths.** The pinned checkout's llama.cpp submodule has files
+  whose path under `%USERPROFILE%\.cargo\git\checkouts` is over 260
+  characters. Cargo fetches it for every build that has the git dependency in
+  `Cargo.lock`, translation feature or not, so each Windows CI and package job
+  runs `git config --global core.longpaths true` first (`ci.yml`,
+  `package.yml`). Without it the dependency fetch stops with `path too long`.
+  A developer on Windows needs the same setting (or long paths enabled in
+  Windows).
+- **One backend per process.** llama.cpp's backend can be initialised only
+  once at a time. It is made once on first use and kept for the life of the
+  process (`engine.rs`); a `Translator` owns only its model. A `Translator`
+  dropped and made again (the switch off and on) therefore never meets a
+  backend the earlier worker still holds. The old worker may still be
+  finishing its request, so two models can briefly be in memory together.
+- **Download stalls.** `ureq` has no timeout per read, so the body is read on
+  a helper thread and the downloading thread polls the cancel token every
+  200 ms. No data for 30 seconds ends the download with an error (a later call
+  resumes it). A helper thread stuck in a read ends with its connection, at
+  the latest at the 3 hour body timeout.

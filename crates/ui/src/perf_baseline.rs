@@ -261,7 +261,7 @@ fn run(
     nick_links: bool,
 ) {
     run_with(
-        cx, servers, images, avatars, short_urls, nick_links, false, false, false,
+        cx, servers, images, avatars, short_urls, nick_links, false, false, false, false,
     )
 }
 
@@ -270,14 +270,14 @@ fn run(
 #[gpui::test]
 #[ignore = "performance baseline; run with --release -- --ignored --nocapture"]
 fn perf_baseline_unread_latest(cx: &mut TestAppContext) {
-    run_with(cx, 1, false, false, false, false, false, true, false);
+    run_with(cx, 1, false, false, false, false, false, true, false, false);
 }
 
 /// Four servers (40 conversations) with the same setting.
 #[gpui::test]
 #[ignore = "performance baseline; run with --release -- --ignored --nocapture"]
 fn perf_baseline_4_servers_unread_latest(cx: &mut TestAppContext) {
-    run_with(cx, 4, false, false, false, false, false, true, false);
+    run_with(cx, 4, false, false, false, false, false, true, false, false);
 }
 
 /// The default run with the Experimental Auto Phrase option on (the lines
@@ -285,14 +285,24 @@ fn perf_baseline_4_servers_unread_latest(cx: &mut TestAppContext) {
 #[gpui::test]
 #[ignore = "performance baseline; run with --release -- --ignored --nocapture"]
 fn perf_baseline_auto_phrase(cx: &mut TestAppContext) {
-    run_with(cx, 1, false, false, false, false, true, false, false);
+    run_with(cx, 1, false, false, false, false, true, false, false, false);
 }
 
 /// The default run with Reiwa mode on (#603): compare with `perf_baseline`.
 #[gpui::test]
 #[ignore = "performance baseline; run with --release -- --ignored --nocapture"]
 fn perf_baseline_reiwa(cx: &mut TestAppContext) {
-    run_with(cx, 1, false, false, false, false, false, false, true);
+    run_with(cx, 1, false, false, false, false, false, false, true, false);
+}
+
+/// The default run with the experimental translation on and the model file
+/// there (#1162): every message row carries the hover group and the button,
+/// hidden until hovered. Compare with
+/// `perf_baseline`. The engine is not loaded: nothing is translated.
+#[gpui::test]
+#[ignore = "performance baseline; run with --release -- --ignored --nocapture"]
+fn perf_baseline_translation(cx: &mut TestAppContext) {
+    run_with(cx, 1, false, false, false, false, false, false, false, true);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -306,6 +316,7 @@ fn run_with(
     auto_phrase: bool,
     unread_latest: bool,
     reiwa: bool,
+    translation: bool,
 ) {
     let networks: Vec<NetworkId> = (1..=servers as u32).map(NetworkId).collect();
     cx.update(|cx| {
@@ -325,6 +336,7 @@ fn run_with(
     settings.appearance.compact_urls = short_urls;
     settings.experimental.auto_phrase = auto_phrase;
     settings.appearance.reiwa_mode = reiwa;
+    settings.experimental.translation = translation;
     if unread_latest {
         settings.unread_log_position = cayenchat_storage::UnreadLogPosition::Latest;
     }
@@ -335,6 +347,9 @@ fn run_with(
         chat.avatars.use_fetcher(fetcher.clone());
         chat
     });
+    if translation {
+        chat.update(cx, |chat, _| chat.translation.force_ready());
+    }
 
     // Registered session with rosters and saturated logs and diagnostics.
     let mut setup = vec![Event::Registered {
