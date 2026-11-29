@@ -2518,6 +2518,17 @@ The app's saved theme mode remains authoritative. OS reads happen outside
 rendering; non-macOS readers run in the background, with the existing palette
 available during loading or after errors.
 
+## Eased scroll between settings groups (#1154)
+
+Clicking a group under the settings page that is already shown eases the list
+to the group in 240 ms (ease-out) instead of jumping. A page switch, a search
+change and the OS reduced-motion setting (`App::reduce_motion`) still jump. A
+new click restarts the move; a wheel or scrollbar scroll ends it and the
+sidebar follows the page again. The Kit does not offer this yet, so
+`vendor/gpui-component` carries the patch (`vendor/gpui-component/PATCHES.md`);
+switch back when a release has it. No setting, value, search or key behaviour
+changes.
+
 ## Declared settings items (#262)
 
 `ui::settings_items` declares a settings tab as a table of `Item`s: a switch,
