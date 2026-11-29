@@ -24,6 +24,7 @@ use gpui::{prelude::*, *};
 
 use crate::ChatWindow;
 use crate::theme::Theme;
+use crate::tooltip::TextTooltip;
 
 /// The group of a message row: its button shows while the row is hovered.
 pub(crate) const ROW_GROUP: &str = "message-row";
@@ -133,6 +134,13 @@ impl Translations {
     /// Whether the button and the menu item are offered.
     pub(crate) fn ready(&self) -> bool {
         self.enabled && self.ready
+    }
+
+    /// The switch on and the model there, as a headless test cannot set up.
+    #[cfg(test)]
+    pub(crate) fn force_ready(&mut self) {
+        self.enabled = true;
+        self.ready = true;
     }
 
     pub(crate) fn target(&self) -> Language {
@@ -498,18 +506,25 @@ impl ChatWindow {
                     .top_0()
                     .right_0()
                     .whitespace_nowrap()
-                    .py(px(2.))
+                    .p(px(3.))
                     .invisible()
                     .group_hover(ROW_GROUP, |style| style.visible())
-                    .px_1()
-                    .text_xs()
-                    .text_color(theme.text_secondary)
                     .border_1()
                     .border_color(theme.separator)
                     .rounded_sm()
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.hover_strong))
-                    .child(self.i18n.text("translate_button"))
+                    // Lucide `languages` (assets/icons/ui/README.md).
+                    .child(
+                        svg()
+                            .path("icons/ui/languages.svg")
+                            .size(px(14.))
+                            .text_color(theme.text_secondary),
+                    )
+                    .tooltip({
+                        let label: SharedString = self.i18n.text("translate_button").into();
+                        move |_, cx| cx.new(|_| TextTooltip(label.clone())).into()
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.press_translation(id, sequence, cx);
                         cx.stop_propagation();

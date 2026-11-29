@@ -35,6 +35,7 @@ and record that here.
 | `ellipsis.svg` | `ellipsis` | 1.56.0 | Channel pane: a server that is connecting |
 | `unlink.svg` | `unlink` | 1.56.0 | Channel pane: a disconnected server |
 | `chevron-right.svg` | `chevron-right` | 1.56.0 | Channel pane: a collapsed server or group; member menu: opens the CTCP submenu (`chevron-down` marks an expanded one) |
+| `languages.svg` | `languages` | 1.56.0 | Log: the translate button shown on the hovered message row (experimental translation, #1162) |
 | `bell-dot.svg` | `bell-dot` | 1.56.0 | Channel pane: a group, server or channel with a keyword notification |
 
 The files are unchanged from upstream (`stroke="currentColor"`); the toolbar
