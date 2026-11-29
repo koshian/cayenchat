@@ -76,6 +76,14 @@ jobs:
         with:
           persist-credentials: false
 
+      # The llama.cpp submodule of the git dependency (D098) has paths longer
+      # than Windows' 260 characters under the Cargo home; without this the
+      # dependency fetch fails with "path too long" on every build.
+      - name: Allow long paths in git (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.longpaths true
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
@@ -180,6 +188,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # See the same step in build-and-test.
+      - name: Allow long paths in git
+        shell: pwsh
+        run: git config --global core.longpaths true
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -347,4 +360,4 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           run: |
             . "$HOME/.cargo/env"
-            cargo check --workspace --all-targets --locked
+            cargo check --workspace --all-targets --all-features --locked
