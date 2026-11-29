@@ -977,8 +977,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_failed_connect_save_leaves_the_draft_unsaved(cx: &mut TestAppContext) {
-        // Valid identity, so Connect gets as far as saving.
+    fn a_failed_save_leaves_the_draft_unsaved(cx: &mut TestAppContext) {
         let mut settings = settings_with_channels("#a");
         let profile = settings.selected_profile_mut().unwrap();
         profile.nickname = "nick".into();
@@ -991,9 +990,7 @@ mod tests {
                 .update(cx, |field, cx| field.set_text("#draft", cx));
         });
         super::fail_saves(true);
-        form.update_in(cx, |form, window, cx| {
-            form.connect_from_settings(window, cx)
-        });
+        form.update(cx, |form, cx| form.save_servers(cx));
         cx.run_until_parked();
         form.update(cx, |form, cx| {
             assert!(
@@ -1046,17 +1043,6 @@ mod tests {
             assert!(form.save_before_leaving(cx));
         });
         assert!(!store.contains(&key).unwrap());
-        // Connect would still use it, for that connection alone.
-        form.update(cx, |form, cx| {
-            let mut settings = form.settings.snapshot(cx).unwrap();
-            let (config, missing) = form
-                .settings
-                .connection_config(&mut settings, &store, &form.i18n, cx)
-                .unwrap();
-            assert_eq!(config.server_password.as_deref(), Some("typed"));
-            assert!(!missing.any());
-        });
-
         // The Save button writes it, and the note reaches the file.
         form.update_in(cx, |form, window, cx| {
             form.save_credential(Credential::Server, window, cx)
@@ -1528,16 +1514,6 @@ mod tests {
                 assert_eq!(field.read(cx).text(), "");
             }
             assert_eq!(form.settings.values.selected_server, a_id);
-            let mut settings = form.settings.snapshot(cx).unwrap();
-            let (config, _) = form
-                .settings
-                .connection_config(&mut settings, &store, &form.i18n, cx)
-                .unwrap();
-            assert_eq!(config.server_password.as_deref(), Some("old"));
-            assert_eq!(
-                config.sasl.as_ref().map(|sasl| sasl.password.as_str()),
-                Some("old-sasl")
-            );
         });
         drop(file);
     }
@@ -1686,7 +1662,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_settings_window_reads_a_password_only_when_it_is_noted_as_saved(
+    fn the_settings_window_touches_a_password_only_when_it_is_noted_as_saved(
         cx: &mut TestAppContext,
     ) {
         let mut settings = connectable("#a");
@@ -1709,37 +1685,16 @@ mod tests {
         store.set(&sasl_key, &Secret::new("stored-sasl")).unwrap();
         let (form, cx) = open(&settings, cx);
         form.update_in(cx, |form, _, cx| {
-            // Saving, connecting and removing a server touch nothing that is
-            // not noted as saved.
+            // Saving and removing a server touch nothing that is not noted
+            // as saved.
             form.settings.values.appearance.alternate_rows ^= true;
             assert!(form.save_before_leaving(cx));
-            let mut snapshot = form.settings.snapshot(cx).unwrap();
-            let (config, missing) = form
-                .settings
-                .connection_config(&mut snapshot, &store, &form.i18n, cx)
-                .unwrap();
-            assert!(config.server_password.is_none() && missing.sasl);
             form.select_server(b_id.clone(), cx);
             form.settings.values.remove_selected_server();
             form.show_selected_server(cx);
             assert!(form.save_before_leaving(cx));
         });
         assert_eq!(watch.touches(), 0);
-
-        // Noted: read and used, and deleted with the server.
-        form.update_in(cx, |form, _, cx| {
-            let profile = form.settings.values.profile_mut(&a_id).unwrap();
-            profile.set_server_password_saved(true);
-            profile.set_sasl_password_saved(true);
-            form.settings.show_selected(&form.i18n, cx);
-            let mut snapshot = form.settings.snapshot(cx).unwrap();
-            let (config, _) = form
-                .settings
-                .connection_config(&mut snapshot, &store, &form.i18n, cx)
-                .unwrap();
-            assert_eq!(config.server_password.as_deref(), Some("stored"));
-        });
-        assert_eq!(watch.touches(), 2);
         drop(file);
     }
 

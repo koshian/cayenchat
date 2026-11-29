@@ -4,7 +4,7 @@
 //! and the avatars. Each row has a name and a one-sentence description; the
 //! switches and dropdowns are the Kit's. What the Kit has no part for (the
 //! password and key controls, the auto-join summary, the
-//! avatar section and the Back/Save/Connect buttons) sits in a Kit row
+//! avatar section and the Back/Save buttons) sits in a Kit row
 //! through `SettingField::render` / `SettingItem::render`. Saving,
 //! validation and the secrets stay with the form, as before.
 
@@ -663,14 +663,13 @@ impl SettingsWindow {
         ]
     }
 
-    /// The status message and the Back, Save and Connect buttons.
+    /// The status message and the Back and Save buttons.
     fn connection_footer(
         &self,
         adding: bool,
         connected: bool,
         this: &WeakEntity<Self>,
     ) -> SettingItem {
-        let no_server = self.settings.values.selected_profile().is_none();
         element_item(this, move |this, _, cx| {
             let theme = settings_theme::palette(cx);
             div()
@@ -707,37 +706,6 @@ impl SettingsWindow {
                                     .debug_selector(|| "save-button".into())
                                     .child(this.i18n.text("save"))
                                     .on_click(cx.listener(|this, _, _, cx| this.save_servers(cx))),
-                            )
-                        })
-                        .when(!no_server && !adding, |d| {
-                            // One button in one place: Disconnect while the
-                            // server being edited is connected, being
-                            // connected or waiting to retry, Connect
-                            // otherwise.
-                            d.child(
-                                settings_theme::button("connection-button", !connected, cx)
-                                    .debug_selector(|| "connection-button".into())
-                                    .child(this.i18n.text(if connected {
-                                        "disconnect"
-                                    } else {
-                                        "connect"
-                                    }))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if !connected {
-                                            this.connect_from_settings(window, cx);
-                                            return;
-                                        }
-                                        // Disconnects the server being edited.
-                                        let profile = this.settings.values.selected_server.clone();
-                                        let _ = this.owner.update(cx, |owner, _, cx| {
-                                            if let Some(network) =
-                                                owner.network_of_profile(&profile)
-                                            {
-                                                owner.disconnect(network, cx);
-                                            }
-                                        });
-                                        cx.notify();
-                                    })),
                             )
                         }),
                 )
@@ -982,14 +950,14 @@ mod tests {
         form.update_in(cx, |form, window, cx| window.focus(&form.nav_focus, cx));
         cx.run_until_parked();
         assert!(
-            cx.debug_bounds("connection-button").is_none(),
+            cx.debug_bounds("back-button").is_none(),
             "the last group is already painted"
         );
         let mut reached = false;
         for _ in 0..80 {
             cx.simulate_keystrokes("tab");
             settle(cx);
-            if cx.debug_bounds("connection-button").is_some() {
+            if cx.debug_bounds("back-button").is_some() {
                 reached = true;
                 break;
             }
@@ -1001,7 +969,7 @@ mod tests {
         for _ in 0..120 {
             cx.simulate_keystrokes("shift-tab");
             settle(cx);
-            if cx.debug_bounds("connection-button").is_none() {
+            if cx.debug_bounds("back-button").is_none() {
                 back = true;
                 break;
             }

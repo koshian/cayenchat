@@ -606,27 +606,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_connection_button_is_at_the_right_and_connects_without_a_connection(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (form, cx) = form(SettingsTab::Connection, cx);
-        crate::support::scroll_settings_to(cx, "connection-button");
-        let viewport = cx.update(|window, _| window.viewport_size());
-        let button = cx.debug_bounds("connection-button").expect("drawn");
-        // The page is at most 720 px wide beside the 190 px list, with 16 px
-        // of padding; the button ends at its right edge.
-        let edge = viewport.width.min(gpui::px(190. + 720.)) - gpui::px(16.);
-        assert!(
-            button.right() > edge - gpui::px(24.),
-            "right-aligned: {button:?} in {viewport:?}"
-        );
-        assert!(form.read_with(cx, |form, _| !form.connected_shown));
-        let back = cx.debug_bounds("back-button").expect("drawn");
-        assert!(back.left() < button.left());
-    }
-
-    #[gpui::test]
-    fn the_connection_button_becomes_disconnect_in_the_same_place(cx: &mut gpui::TestAppContext) {
+    fn the_connection_page_has_no_connect_or_disconnect_button(cx: &mut gpui::TestAppContext) {
         crate::support::install_test_globals(cx);
         let settings = crate::settings_with_channels("#a");
         let owner = cx.add_window(|window, cx| {
@@ -638,8 +618,9 @@ mod tests {
             form
         });
         cx.run_until_parked();
-        crate::support::scroll_settings_to(cx, "connection-button");
-        let before = cx.debug_bounds("connection-button").expect("drawn");
+        crate::support::scroll_settings_to(cx, "back-button");
+        assert!(cx.debug_bounds("back-button").is_some());
+        assert!(cx.debug_bounds("connection-button").is_none());
         assert!(!form.read_with(cx, |form, _| form.connected_shown));
 
         // A reconnect scheduled for the shown server counts as connected.
@@ -654,9 +635,8 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert!(form.read_with(cx, |form, _| form.connected_shown));
-        let after = cx.debug_bounds("connection-button").expect("drawn");
-        assert_eq!(before.right(), after.right(), "the button does not move");
-        assert!(cx.debug_bounds("connection-switch").is_none());
+        // A connection does not add one either.
+        assert!(cx.debug_bounds("connection-button").is_none());
     }
 
     #[gpui::test]
@@ -688,8 +668,8 @@ mod tests {
         let flag = notified.clone();
         cx.update(|cx| cx.observe(&entity, move |_, _| flag.set(true)).detach());
 
-        // The button still follows the chat window: a reconnect scheduled
-        // for the shown server turns it on.
+        // The window still follows the chat window: a reconnect scheduled
+        // for the shown server turns the flag on.
         owner
             .update(cx, |chat, _, cx| {
                 let network = chat
