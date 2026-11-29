@@ -10,9 +10,7 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
@@ -66,14 +64,13 @@ impl From<io::Error> for DownloadError {
 }
 
 const CHUNK: usize = 64 * 1024;
-/// How often a waiting download looks at its cancel token.
-const POLL: Duration = Duration::from_millis(200);
-/// No data for this long ends the download with an error (a later call
-/// resumes it).
-const STALL: Duration = if cfg!(test) {
-    Duration::from_secs(2)
+/// One read on the socket that gets no data for this long fails (a later call
+/// resumes the download). The cancel token is looked at between reads, so a
+/// cancel takes effect within this time even when the server went silent.
+const READ_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(1)
 } else {
-    Duration::from_secs(30)
+    Duration::from_secs(10)
 };
 
 /// Downloads the model of `store` from the publisher (Hugging Face, over
@@ -132,7 +129,9 @@ fn fetch(
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
-        // A backstop for the reader thread only; stalls are caught by `STALL`.
+        // Each read on the socket, headers and body alike, may wait this long.
+        .timeout_per_read(Some(READ_TIMEOUT))
+        // A backstop for the whole body (the model is a few hundred MB).
         .timeout_recv_body(Some(Duration::from_secs(3 * 3600)))
         .build()
         .into();
@@ -164,57 +163,27 @@ fn fetch(
     } else {
         File::create(store.partial_path())?
     };
-    // A read on the socket can block for as long as the server is silent, and
-    // ureq has no per-read timeout. The body is read on its own thread and
-    // handed over in chunks, so this thread can notice a cancel or a stall
-    // within `POLL`. A stuck reader thread ends when the connection does (at
-    // the latest by the body timeout above) or when its next send finds the
-    // receiver gone.
-    let (sender, receiver) = mpsc::sync_channel::<io::Result<Vec<u8>>>(4);
-    thread::Builder::new()
-        .name("translate-download".into())
-        .spawn(move || {
-            let mut body = response.into_body();
-            let mut reader = body.as_reader();
-            loop {
-                let mut buffer = vec![0u8; CHUNK];
-                match reader.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        buffer.truncate(read);
-                        if sender.send(Ok(buffer)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        let _ = sender.send(Err(error));
-                        break;
-                    }
-                }
-            }
-        })?;
-    let mut last_data = Instant::now();
+    // Every read on the socket has a time limit (`READ_TIMEOUT`), so this
+    // thread is never stuck for longer than that: it looks at the cancel
+    // token between reads and gives the connection up when it returns.
+    let mut body = response.into_body();
+    let mut reader = body.as_reader();
+    let mut buffer = vec![0u8; CHUNK];
     let mut last_report = u64::MAX;
     loop {
         if cancel.is_cancelled() {
             return Err(DownloadError::Cancelled);
         }
-        let chunk = match receiver.recv_timeout(POLL) {
-            Ok(Ok(chunk)) => chunk,
-            Ok(Err(error)) => return Err(DownloadError::Network(error.to_string())),
-            Err(RecvTimeoutError::Timeout) => {
-                if last_data.elapsed() > STALL {
-                    return Err(DownloadError::Network(
-                        "the server stopped sending data".into(),
-                    ));
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) => {
+                if cancel.is_cancelled() {
+                    return Err(DownloadError::Cancelled);
                 }
-                continue;
+                return Err(DownloadError::Network(error.to_string()));
             }
-            Err(RecvTimeoutError::Disconnected) => break,
         };
-        last_data = Instant::now();
-        let read = chunk.len();
-        let buffer = chunk;
         // Never write more than the file is known to hold.
         if have + read as u64 > total {
             return Err(DownloadError::Network(
@@ -294,6 +263,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
+    use std::time::Instant;
 
     use super::*;
     use crate::model::{ModelSpec, PLAMO_3_TRANSLATE_0_8B};
@@ -470,8 +440,12 @@ mod tests {
         let started = Instant::now();
         let result = download_from(&url, false, &store, &cancel, &mut |_| {});
         assert!(matches!(result, Err(DownloadError::Cancelled)));
-        // Well before `STALL`: the cancel, not the stall, ended it.
-        assert!(started.elapsed() < STALL, "{:?}", started.elapsed());
+        // Within one read timeout (plus slack): the cancel ended it.
+        assert!(
+            started.elapsed() < READ_TIMEOUT * 3,
+            "{:?}",
+            started.elapsed()
+        );
         assert!(!store.is_installed());
         assert_eq!(fs::read(store.partial_path()).unwrap(), &BODY[..5]);
     }

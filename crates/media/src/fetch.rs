@@ -573,6 +573,7 @@ mod tests {
         let timeout = NextTimeout {
             after: ureq::unversioned::transport::time::Duration::NotHappening,
             reason: ureq::Timeout::Global,
+            ..Default::default()
         };
         assert!(matches!(
             resolver.resolve(&uri, &config, timeout),

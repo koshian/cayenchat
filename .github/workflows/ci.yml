@@ -360,4 +360,4 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           run: |
             . "$HOME/.cargo/env"
-            cargo check --workspace --all-targets --all-features --locked
+            cargo check --workspace --all-targets --locked

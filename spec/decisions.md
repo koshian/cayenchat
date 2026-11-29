@@ -4633,8 +4633,15 @@ translation engine.
   dropped and made again (the switch off and on) therefore never meets a
   backend the earlier worker still holds. The old worker may still be
   finishing its request, so two models can briefly be in memory together.
-- **Download stalls.** `ureq` has no timeout per read, so the body is read on
-  a helper thread and the downloading thread polls the cancel token every
-  200 ms. No data for 30 seconds ends the download with an error (a later call
-  resumes it). A helper thread stuck in a read ends with its connection, at
-  the latest at the 3 hour body timeout.
+- **Download stalls.** `ureq` 3.5 has `timeout_per_read`, so the download reads
+  the body on the downloading thread with every socket read limited to 10
+  seconds (headers and body). The cancel token is looked at between reads, so a
+  cancel takes effect within that time even when the server went silent, and a
+  silent server ends the download with an error (a later call resumes it). No
+  helper thread is left behind. The workspace lock uses `ureq` 3.5.2 for it.
+- **FreeBSD: no translation engine.** The pinned `llama-cpp-sys-2` build script
+  fails on `x86_64-unknown-freebsd` (`Failed to parse target os`). FreeBSD is
+  not supported for translation in this pull request: the FreeBSD CI job
+  checks the build without `--all-features`, so CayenChat builds there without
+  the translation feature and the Experimental tab says the build has no
+  engine. Supporting it would need a change upstream.
