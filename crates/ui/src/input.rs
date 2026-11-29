@@ -959,9 +959,11 @@ impl TextInput {
         }
     }
 
-    /// Text wins when the clipboard holds both text and an image, matching
-    /// what text fields elsewhere paste. An image-only clipboard in a draft
-    /// emits an event for the chat window's attachment flow after the read.
+    /// In an input that takes attachments an image wins over any text that
+    /// comes with it (a screenshot can carry its file path), then a single
+    /// image file from the system's file list; the chat window's attachment
+    /// flow gets it by an event after the read. Otherwise, and in other
+    /// inputs, the text is pasted.
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         let read = cx.read_from_clipboard_async();
         self.clipboard_read = Some(cx.spawn_in(window, async move |this, cx| {
@@ -970,7 +972,9 @@ impl TextInput {
                 let Some(item) = item else {
                     return;
                 };
-                if let Some(text) = item.text() {
+                if this.attachments && pastes_as_image(&item) {
+                    cx.emit(ClipboardImagePaste(item));
+                } else if let Some(text) = item.text() {
                     if this.draft
                         && text.trim().contains(['\r', '\n'])
                         && cx
@@ -981,8 +985,6 @@ impl TextInput {
                         return;
                     }
                     this.insert_pasted(&text, window, cx);
-                } else if this.attachments && clipboard_image(&item).is_some() {
-                    cx.emit(ClipboardImagePaste(item));
                 }
             });
         }));
@@ -1146,6 +1148,38 @@ pub fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
         gpui::ClipboardEntry::Image(image) => Some(image),
         _ => None,
     })
+}
+
+/// The file list the system offered (not text that looks like a path) when
+/// it is one local file named like an image. The content is still checked
+/// when the file is read. A network path (UNC) is never taken.
+pub fn clipboard_image_file(item: &ClipboardItem) -> Option<&gpui::ExternalPaths> {
+    item.entries().iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::ExternalPaths(files) => match files.paths() {
+            [path] if is_image_file_name(path) && !is_network_path(path) => Some(files),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+fn is_image_file_name(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        cayenchat_model::attachment::ImageFormat::FILE_EXTENSIONS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(e))
+    })
+}
+
+fn is_network_path(path: &std::path::Path) -> bool {
+    let text = path.to_string_lossy();
+    text.starts_with("\\\\") || text.starts_with("//")
+}
+
+/// Whether Paste in an attachment-capable input takes the clipboard as an
+/// image: image data first, else a single image file.
+fn pastes_as_image(item: &ClipboardItem) -> bool {
+    clipboard_image(item).is_some() || clipboard_image_file(item).is_some()
 }
 
 fn word_boundary_left(text: &str, offset: usize) -> usize {

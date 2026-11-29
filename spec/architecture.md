@@ -2339,8 +2339,15 @@ image paste (draft TextInput propagates image-only Paste)   file drop on draft r
            link inserted at the originating draft's cursor; never sent
 ```
 
-Text on the clipboard always pastes as text; only an image-only clipboard in a
-draft reaches the flow. Paste and drop share the flow and the prompts
+In a draft (and the avatar URL field) Paste picks the clipboard format in this
+order: image data, with any text that comes with it ignored (a screenshot can
+carry its file path); else the system's file list (`ClipboardEntry::ExternalPaths`,
+for example Windows CF_HDROP) holding exactly one local file named like an image
+(a network path is never taken), read off the UI thread by the file-drop path;
+else the text. Text that merely looks like a path is never opened, a failed read
+or an unset uploader shows the usual notice and never inserts the path, and
+other inputs paste text as before. Windows synthesizes CF_DIB from CF_DIBV5, so
+the vendored reader needs no CF_DIBV5 branch. Paste and drop share the flow and the prompts
 (confirmation naming the provider and the public-link consequences, setup
 guidance, reconnect guidance after an authentication failure). The flow allows
 one upload at a time; cancelling abandons the wait but cannot recall a request
