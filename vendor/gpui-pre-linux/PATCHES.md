@@ -69,3 +69,13 @@ in `enable_ime`. `set_ic_values` sends only `FocusWindow` and the preedit spot;
 built in `XimHandler::create_ic_attributes` and `spot_ic_attributes`, which the
 tests in `xim_handler.rs` check. Needs `zed-xim` to export `ClientCore` for the
 test client.
+
+## Image next to text on Wayland (CayenChat #1163)
+
+`DataOffer::read_async` returns the text item with the first offered image
+appended, instead of returning at the text, so an input that takes images can
+prefer it. The image read shares the 5 second deadline and 32 MiB budget of
+the text. `ClipboardItem::text()` still gives the text. Check on Wayland:
+copying an image together with text pastes the image into the send box and
+the text elsewhere. The synchronous `read_text`/`read_image` (X11 path and
+primary selection) are unchanged.

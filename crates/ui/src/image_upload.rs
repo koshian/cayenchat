@@ -765,8 +765,17 @@ mod tests {
 
     #[test]
     fn a_network_path_is_not_an_image_file() {
-        let item = files_clipboard(&[std::path::PathBuf::from("\\\\host\\share\\a.png")]);
-        assert!(crate::input::clipboard_image_file(&item).is_none());
+        for unc in [
+            r"\\host\share\a.png",
+            "//host/share/a.png",
+            r"/\host\share\a.png",
+            r"\/host/share/a.png",
+        ] {
+            let item = files_clipboard(&[std::path::PathBuf::from(unc)]);
+            assert!(crate::input::clipboard_image_file(&item).is_none(), "{unc}");
+        }
+        let local = files_clipboard(&[std::path::PathBuf::from("/home/u/a.png")]);
+        assert!(crate::input::clipboard_image_file(&local).is_some());
     }
 
     #[gpui::test]

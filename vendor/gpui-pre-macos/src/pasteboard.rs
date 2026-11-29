@@ -86,26 +86,36 @@ impl Pasteboard {
                         entries.push(string_item);
                     }
 
+                    entries.extend(self.read_any_image());
                     return Some(ClipboardItem { entries });
                 }
             }
 
-            // Next, check for a plain string.
+            // Next, check for a plain string. An image offered next to it is
+            // returned too, so a field that takes images can prefer it
+            // (CayenChat #1163).
             if let Some(string_entry) = self.read_string_from_pasteboard() {
-                return Some(ClipboardItem {
-                    entries: vec![string_entry],
-                });
+                let mut entries = vec![string_entry];
+                entries.extend(self.read_any_image());
+                return Some(ClipboardItem { entries });
             }
 
             // Finally, try the various supported image types.
-            for format in ImageFormat::iter() {
-                if let Some(item) = self.read_image(format) {
-                    return Some(item);
-                }
+            if let Some(image) = self.read_any_image() {
+                return Some(ClipboardItem {
+                    entries: vec![image],
+                });
             }
         }
 
         None
+    }
+
+    /// The first image of a supported type on the pasteboard.
+    fn read_any_image(&self) -> Option<ClipboardEntry> {
+        ImageFormat::iter()
+            .filter_map(|format| self.read_image(format))
+            .find_map(|item| item.entries.into_iter().next())
     }
 
     fn read_image(&self, format: ImageFormat) -> Option<ClipboardItem> {

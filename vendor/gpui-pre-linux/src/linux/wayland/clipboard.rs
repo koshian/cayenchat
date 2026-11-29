@@ -120,14 +120,16 @@ impl<T: ReceiveData> DataOffer<T> {
     ) -> Option<ClipboardItem> {
         let deadline = Instant::now() + CLIPBOARD_READ_DEADLINE;
         let mut budget = PIPE_READ_MAX_BYTES;
+        let mut item = None;
         if let Some(mime_type) = self.text_mime_type() {
             let bytes = self
                 .read_bytes_async(connection, executor, mime_type, deadline, &mut budget)
                 .await;
-            if let Some(item) = bytes.and_then(text_item) {
-                return Some(item);
-            }
+            item = bytes.and_then(text_item);
         }
+        // An image offered next to the text is returned with it, so a field
+        // that takes images can prefer it (CayenChat #1163). The image shares
+        // the deadline and byte budget of the text.
         for format in ImageFormat::iter() {
             let mime_type = format.mime_type();
             if !self.has_mime_type(mime_type) {
@@ -137,10 +139,17 @@ impl<T: ReceiveData> DataOffer<T> {
                 .read_bytes_async(connection, executor, mime_type, deadline, &mut budget)
                 .await
             {
-                return Some(image_item(format, bytes));
+                let image = image_item(format, bytes);
+                return Some(match item {
+                    Some(mut text) => {
+                        text.entries.extend(image.entries);
+                        text
+                    }
+                    None => image,
+                });
             }
         }
-        None
+        item
     }
 
     fn text_mime_type(&self) -> Option<&str> {

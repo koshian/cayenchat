@@ -1174,7 +1174,12 @@ fn is_image_file_name(path: &std::path::Path) -> bool {
 
 fn is_network_path(path: &std::path::Path) -> bool {
     let text = path.to_string_lossy();
-    text.starts_with("\\\\") || text.starts_with("//")
+    // Windows reads `/` as `\`, so the two leading characters may be mixed.
+    let mut chars = text.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('\\' | '/'), Some('\\' | '/'))
+    )
 }
 
 /// Whether Paste in an attachment-capable input takes the clipboard as an
