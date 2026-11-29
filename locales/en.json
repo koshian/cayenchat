@@ -235,7 +235,6 @@
   "regain_ops_hint": "If you are the only one in a channel you joined and have no operator status, CayenChat leaves and joins that channel once per connection. The channel is then created anew: its topic and plain modes (m, i, n, p, s, t) are set again, but the key, limit and ban lists are lost.",
   "sasl_account": "SASL account",
   "sasl_password": "SASL password",
-  "back": "Back",
   "disconnect": "Disconnect",
   "disconnect_all_title": "Disconnect from all servers?",
   "disconnect_all_detail": "Every connection, and every scheduled reconnect, will be ended.",

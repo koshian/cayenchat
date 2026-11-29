@@ -2222,7 +2222,7 @@ impl SettingsWindow {
     /// that may go on: when saving fails, the form and the error stay so the
     /// edits can be retried; nothing is discarded without a successful save.
     ///
-    /// Every way out passes here (the title bar, Escape, Back, a quit): a
+    /// Every way out passes here (the title bar, Escape, a quit): a
     /// Save or a credential change that waits for the store thread ends in
     /// this window, so leaving before it is in would lose its result (a
     /// server registration, the note that a password or key is saved). The
