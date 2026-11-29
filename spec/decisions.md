@@ -4533,3 +4533,25 @@ IRCv3 changes apply from the next connection stays while the server is
 connected. Typed passwords that are not saved are no longer carried into a
 connection from the settings window: the Save button of a password field
 stores it, and connecting reads the store.
+
+## D097 — A new server is a single draft, left by Save or Cancel (#1158)
+
+**Status:** Accepted. Refines D096 and the explicit save of #634.
+
+A server being added exists only in the settings window: nothing is written to
+the settings file or the credential store before Save, and the draft stays while
+the left pane moves between pages. There is one draft at a time. While it is
+shown, the Connection tab's "add a server" entry is unavailable and the server
+lists (Connection, IRCv3) offer only the draft, so the only ways out are Save
+and Cancel (and closing, below). This replaces "choosing another registered
+server keeps the draft", which would have needed a way back to a hidden draft.
+
+The footer of a server being added has Back, Cancel and Save. Cancel drops the
+draft and its typed passwords and shows the registered server selected before
+it (else the first, else the empty state). A registered server has no Cancel or
+Save; it is still saved as it is edited.
+
+Closing the window (title bar, Escape, Back) asks "discard and close / keep
+editing" only when the draft differs from how it started (blank or filled from a
+preset; a typed value or password counts), from any page. An untouched draft is
+dropped without asking. A quit does not ask and drops the draft as before.

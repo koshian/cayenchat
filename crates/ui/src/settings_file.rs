@@ -272,7 +272,11 @@ mod tests {
     use gpui::{Focusable, TestAppContext};
 
     use super::TestFile;
-    use crate::{SettingsWindow, secrets, settings_window::Credential, settings_with_channels};
+    use crate::{
+        SettingsWindow, secrets,
+        settings_window::{Credential, SettingsTab},
+        settings_with_channels,
+    };
 
     /// A server whose identity is complete, so Connect gets past validation.
     fn connectable(channels: &str) -> Settings {
@@ -1238,6 +1242,161 @@ mod tests {
             assert_eq!(form.settings.values.selected_server, b_id);
             assert!(form.save_before_leaving(cx));
         });
+        drop(file);
+    }
+
+    fn hosts_in_file() -> Vec<String> {
+        super::load()
+            .unwrap()
+            .unwrap()
+            .servers
+            .into_iter()
+            .map(|server| server.host)
+            .collect()
+    }
+
+    #[gpui::test]
+    fn a_new_server_stays_a_draft_across_pages_and_is_not_written(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let a_id = settings.selected_server.clone();
+        let file = TestFile::with(&settings);
+        let hosts = hosts_in_file();
+        let (form, cx) = open(&settings, cx);
+        form.update(cx, |form, cx| {
+            form.add_server("irc.example.net", cx);
+            let draft = form.settings.values.selected_server.clone();
+            form.settings
+                .custom_host
+                .update(cx, |field, cx| field.set_text("mine.example", cx));
+            form.show_tab(SettingsTab::Ircv3, cx);
+            // Neither the page's server list nor a selection leaves it.
+            form.select_server(a_id.clone(), cx);
+            form.add_server("irc.example.org", cx);
+            form.show_tab(SettingsTab::Connection, cx);
+            assert_eq!(form.settings.values.selected_server, draft);
+            assert_eq!(form.settings.values.servers.len(), 2);
+            assert_eq!(form.settings.custom_host.read(cx).text(), "mine.example");
+            assert!(form.autosave_committed(cx));
+        });
+        assert_eq!(hosts_in_file(), hosts);
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn cancelling_a_new_server_returns_to_the_registered_one(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let a_id = settings.selected_server.clone();
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        form.update(cx, |form, cx| {
+            form.add_server("irc.example.net", cx);
+            form.settings
+                .server_password
+                .update(cx, |field, cx| field.set_text("secret", cx));
+            form.cancel_new_server(cx);
+            assert_eq!(form.settings.values.selected_server, a_id);
+            assert_eq!(form.settings.values.servers.len(), 1);
+            assert!(form.settings.drafts.is_empty());
+            assert!(form.settings.server_password.read(cx).text().is_empty());
+            assert!(form.new_server().is_none());
+        });
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn closing_asks_only_for_a_changed_new_server(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let file = TestFile::with(&settings);
+        let (form, cx) = open(&settings, cx);
+        // Untouched, also after choosing a preset: closes without asking.
+        form.update_in(cx, |form, window, cx| {
+            form.add_server("irc.example.net", cx);
+            form.choose_preset("irc.ircnet.ne.jp", cx);
+            assert!(!form.new_server_modified(cx));
+            assert!(form.draft_allows_leaving(window, cx));
+            assert!(form.new_server().is_none());
+        });
+        assert!(!cx.has_pending_prompt());
+        // Changed, also while another page is shown: asks, and keeps it.
+        form.update_in(cx, |form, window, cx| {
+            form.add_server("irc.example.net", cx);
+            form.settings
+                .custom_host
+                .update(cx, |field, cx| field.set_text("mine.example", cx));
+            form.show_tab(SettingsTab::Ircv3, cx);
+            assert!(form.new_server_modified(cx));
+            assert!(!form.draft_allows_leaving(window, cx));
+        });
+        assert!(cx.has_pending_prompt());
+        // "Keep editing".
+        let keep = form.read_with(cx, |form, _| form.i18n.text("discard_server_keep"));
+        cx.simulate_prompt_answer(&keep);
+        cx.run_until_parked();
+        form.update(cx, |form, cx| {
+            assert!(form.new_server().is_some());
+            assert!(!form.leave_prompt_open);
+            // A password alone counts as a change.
+            form.settings
+                .custom_host
+                .update(cx, |field, cx| field.set_text("", cx));
+            assert!(!form.new_server_modified(cx));
+            form.settings
+                .server_password
+                .update(cx, |field, cx| field.set_text("secret", cx));
+            assert!(form.new_server_modified(cx));
+        });
+        // "Discard and close" drops the draft; nothing was written for it.
+        form.update_in(cx, |form, window, cx| {
+            assert!(!form.draft_allows_leaving(window, cx));
+        });
+        let discard = form.read_with(cx, |form, _| form.i18n.text("discard_server_confirm"));
+        cx.simulate_prompt_answer(&discard);
+        cx.run_until_parked();
+        form.update(cx, |form, _| {
+            assert!(form.new_server().is_none());
+            assert!(form.settings.drafts.is_empty());
+        });
+        assert_eq!(hosts_in_file().len(), 1);
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn closing_cannot_drop_a_draft_whose_save_waits_for_the_store(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let a_id = settings.selected_server.clone();
+        let file = TestFile::with(&settings);
+        let release = cx.update(|cx| Gated::install(true, cx).0);
+        let (form, cx) = open(&settings, cx);
+        let draft_id = form.update(cx, |form, cx| {
+            form.add_server("irc.example.net", cx);
+            form.settings
+                .server_password
+                .update(cx, |field, cx| field.set_text("secret", cx));
+            form.settings.set_remember(Credential::Server, true);
+            form.save_servers(cx);
+            assert!(form.store_busy());
+            form.new_server().unwrap().id.clone()
+        });
+        // The real close path: refused without a prompt, nothing dropped.
+        form.update_in(cx, |form, window, cx| {
+            assert!(!form.draft_allows_leaving(window, cx));
+            form.cancel_new_server(cx);
+            assert_eq!(
+                form.new_server().map(|p| p.id.clone()),
+                Some(draft_id.clone())
+            );
+        });
+        assert!(!cx.has_pending_prompt());
+
+        release.send(()).unwrap();
+        wait_for_store(&form, cx);
+        form.update(cx, |form, _| {
+            assert!(form.shown_server_registered());
+            assert_ne!(form.settings.values.selected_server, a_id);
+        });
+        let saved = super::load().unwrap().unwrap();
+        assert_eq!(saved.servers.len(), 2);
+        assert!(saved.profile(&draft_id).is_some());
         drop(file);
     }
 

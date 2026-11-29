@@ -169,10 +169,14 @@ impl SettingsWindow {
             return vec![self.note_item(this, "ircv3_no_server", false)];
         };
         let i18n = &self.i18n;
+        // A server being added is left only by Save or Cancel, so it is the
+        // only choice meanwhile (D097).
+        let adding = self.new_server().is_some();
         let mut options: Vec<(SharedString, SharedString)> = self
             .settings
             .values
             .ordered_servers()
+            .filter(|server| !adding || server.id == profile.id)
             .map(|server| {
                 (
                     SharedString::from(server.id.clone()),

@@ -1309,6 +1309,9 @@ pub(crate) struct SettingsWindow {
     /// any is pending the window neither closes nor shows another server:
     /// what finishes them is bound to this window and the server shown (D087).
     store_waits: usize,
+    /// The question whether to discard a new server's draft on closing is
+    /// open; closing again meanwhile does not ask a second time.
+    pub(crate) leave_prompt_open: bool,
     /// Why the shown server's typed text was not taken over (a bad port, no
     /// hostname). The text stays in its fields and the saved server is left
     /// as it was, until the text is valid.
@@ -1537,9 +1540,11 @@ impl SettingsWindow {
         // Leaving saves everything, including a password field that still
         // has focus.
         let view = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            view.update(cx, |this, cx| this.save_before_leaving(cx))
-                .unwrap_or(true)
+        window.on_window_should_close(cx, move |window, cx| {
+            view.update(cx, |this, cx| {
+                this.draft_allows_leaving(window, cx) && this.save_before_leaving(cx)
+            })
+            .unwrap_or(true)
         });
         subscriptions.push(cx.on_app_quit(|this, cx| {
             this.autosave_now(None, cx);
@@ -1590,6 +1595,7 @@ impl SettingsWindow {
             forget_pending: Vec::new(),
             host_change_open: false,
             store_waits: 0,
+            leave_prompt_open: false,
             field_error: None,
             avatar_feedback: None,
             avatar_refresh: Vec::new(),
@@ -2246,7 +2252,7 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn autosave_committed(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn autosave_committed(&mut self, cx: &mut Context<Self>) -> bool {
         // A job of the store thread may still change what the form holds
         // (the credential backend a move records in the file before the form
         // learns of it). Saving now could write the old value back, so the
@@ -2509,11 +2515,128 @@ impl ChatWindow {
 impl SettingsWindow {
     /// Closes the window once everything is saved; returns whether it did.
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let saved = self.save_before_leaving(cx);
+        let saved = self.draft_allows_leaving(window, cx) && self.save_before_leaving(cx);
         if saved {
             window.remove_window();
         }
         saved
+    }
+
+    /// The server being added, if one is shown: a profile that is not
+    /// registered. There is only ever one (D097).
+    pub(crate) fn new_server(&self) -> Option<&ServerProfile> {
+        self.settings
+            .values
+            .selected_profile()
+            .filter(|profile| self.saved.profile(&profile.id).is_none())
+    }
+
+    /// Whether the new server's draft differs from how it started (blank, or
+    /// filled in from a preset): anything typed or switched, or a password.
+    pub(crate) fn new_server_modified(&self, cx: &App) -> bool {
+        let Some(shown) = self.new_server() else {
+            return false;
+        };
+        let Ok(settings) = self.settings.snapshot(cx) else {
+            // Text that does not parse was typed.
+            return true;
+        };
+        let Some(profile) = settings.profile(&shown.id) else {
+            return false;
+        };
+        let preset = cayenchat_storage::PRESETS
+            .iter()
+            .any(|preset| preset.host == profile.host);
+        let host = if preset { profile.host.as_str() } else { "" };
+        let mut initial = Settings::default();
+        initial.add_server(host).id.clone_from(&profile.id);
+        let typed = |field: &Entity<TextInput>| !field.read(cx).text().is_empty();
+        (!preset && !profile.host.is_empty())
+            || *profile != initial.servers[0]
+            || self.settings.drafts.contains_key(&profile.id)
+            || typed(&self.settings.server_password)
+            || typed(&self.settings.sasl_password)
+    }
+
+    /// Drops the new server's draft and shows the registered server chosen
+    /// before it (the first one, or the empty state). Nothing was written
+    /// for a draft, so there is nothing to undo in the files or the store.
+    pub(crate) fn cancel_new_server(&mut self, cx: &mut Context<Self>) {
+        if self.store_busy() {
+            return;
+        }
+        let Some(id) = self.new_server().map(|profile| profile.id.clone()) else {
+            return;
+        };
+        self.settings.drafts.remove(&id);
+        self.settings
+            .values
+            .servers
+            .retain(|server| server.id != id);
+        let kept = &self.saved.selected_server;
+        self.settings.values.selected_server = self
+            .settings
+            .values
+            .profile(kept)
+            .or(self.settings.values.servers.first())
+            .map(|server| server.id.clone())
+            .unwrap_or_default();
+        self.avatar_feedback = None;
+        self.avatar_setup_link = false;
+        self.avatar_editor = None;
+        self.auto_join = None;
+        self.field_error = None;
+        self.show_selected_server(cx);
+    }
+
+    /// Whether closing may go on as far as a new server's draft is
+    /// concerned. An untouched draft is dropped at once; a changed one asks
+    /// to discard it and close, or to keep editing, and the window closes
+    /// from the answer (a close request meanwhile is refused).
+    pub(crate) fn draft_allows_leaving(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.new_server().is_none() {
+            return true;
+        }
+        // A save of the draft is waiting for the store: dropping it now would
+        // leave its passwords stored for a server that is never registered.
+        if self.store_busy() {
+            return false;
+        }
+        if !self.new_server_modified(cx) {
+            self.cancel_new_server(cx);
+            return true;
+        }
+        if !self.leave_prompt_open {
+            self.leave_prompt_open = true;
+            let answer = window.os_prompt(
+                PromptLevel::Warning,
+                &self.i18n.text("discard_server_title"),
+                Some(&self.i18n.text("discard_server_detail")),
+                &[
+                    PromptButton::ok(self.i18n.text("discard_server_confirm")),
+                    PromptButton::cancel(self.i18n.text("discard_server_keep")),
+                ],
+                cx,
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                let discard = answer.await == Ok(0);
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.leave_prompt_open = false;
+                    // The store may have started a save while the prompt was
+                    // open; then the draft stays.
+                    if discard && this.new_server().is_some() && !this.store_busy() {
+                        this.cancel_new_server(cx);
+                        this.close_settings(window, cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        false
     }
 
     /// Whether any field holds uncommitted IME text. GPUI never marks an
@@ -3388,6 +3511,10 @@ impl SettingsWindow {
     }
 
     pub(crate) fn select_server(&mut self, id: String, cx: &mut Context<Self>) {
+        // A new server is left only by Save or Cancel (D097).
+        if self.new_server().is_some_and(|draft| draft.id != id) {
+            return;
+        }
         self.switch_server(move |settings| settings.selected_server = id, cx);
     }
 
@@ -3890,7 +4017,7 @@ impl SettingsWindow {
     }
 
     /// Adds a server, blank or filled in from a preset's `host`.
-    fn choose_preset(&mut self, host: &str, cx: &mut Context<Self>) {
+    pub(crate) fn choose_preset(&mut self, host: &str, cx: &mut Context<Self>) {
         self.settings
             .custom_host
             .update(cx, |field, cx| field.set_text(host, cx));
@@ -3901,7 +4028,11 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn add_server(&mut self, host: &str, cx: &mut Context<Self>) {
+    pub(crate) fn add_server(&mut self, host: &str, cx: &mut Context<Self>) {
+        // One draft at a time: Save or Cancel ends it first (D097).
+        if self.new_server().is_some() {
+            return;
+        }
         let host = host.to_owned();
         self.switch_server(
             move |settings| {

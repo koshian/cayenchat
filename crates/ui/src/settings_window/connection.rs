@@ -702,6 +702,17 @@ impl SettingsWindow {
                         .child(div().flex_1())
                         .when(adding, |d| {
                             d.child(
+                                settings_theme::button("cancel-server-button", false, cx)
+                                    .debug_selector(|| "cancel-server-button".into())
+                                    .child(this.i18n.text("cancel"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        // Not while a save of this draft is on its way.
+                                        if !this.store_busy() {
+                                            this.cancel_new_server(cx);
+                                        }
+                                    })),
+                            )
+                            .child(
                                 settings_theme::button("save-button", false, cx)
                                     .debug_selector(|| "save-button".into())
                                     .child(this.i18n.text("save"))
