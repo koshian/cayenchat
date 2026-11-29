@@ -9,6 +9,7 @@
 //! when it was merely sent or refused. A key never reaches the settings
 //! file, a log, the diagnostics or the input history.
 
+use crate::localization::Key;
 use std::collections::BTreeMap;
 use std::future::Future;
 
@@ -238,7 +239,7 @@ impl ChatWindow {
         let session = self
             .sessions
             .get(&network)
-            .ok_or_else(|| self.i18n.text("not_connected"))?;
+            .ok_or_else(|| self.i18n.text(Key::NotConnected))?;
         let profile = session.profile_id.clone();
         let generation = session.generation;
         let revision = session.channel_key_revision;
@@ -420,7 +421,7 @@ impl ChatWindow {
             prompt.focus_pending = true;
             return true;
         }
-        let placeholder = self.i18n.text("key_prompt_placeholder");
+        let placeholder = self.i18n.text(Key::KeyPromptPlaceholder);
         let input = cx.new(|cx| TextInput::new_field(&placeholder, "", true, cx));
         self.key_prompts.push(KeyPrompt {
             network,
@@ -486,16 +487,16 @@ impl ChatWindow {
         self.key_write_clock += 1;
         let order = self.key_write_clock;
         let failure = match &change {
-            StoreChange::Save(_) => "channel_key_save_failed",
-            StoreChange::Forget => "channel_key_forget_failed",
+            StoreChange::Save(_) => Key::ChannelKeySaveFailed,
+            StoreChange::Forget => Key::ChannelKeyForgetFailed,
         };
         let writing = secrets::run(cx, move |store| match change {
             StoreChange::Save(typed) => store
                 .set(&key, &typed)
-                .map_err(|error| ("channel_key_save_failed", error)),
+                .map_err(|error| (Key::ChannelKeySaveFailed, error)),
             StoreChange::Forget => store
                 .delete(&key)
-                .map_err(|error| ("channel_key_forget_failed", error)),
+                .map_err(|error| (Key::ChannelKeyForgetFailed, error)),
         });
         cx.spawn(async move |this, cx| {
             let result = writing
@@ -525,7 +526,7 @@ impl ChatWindow {
         &mut self,
         network: NetworkId,
         write: KeyStoreWrite,
-        result: Result<(), (&'static str, cayenchat_storage::CredentialError)>,
+        result: Result<(), (Key, cayenchat_storage::CredentialError)>,
         cx: &mut Context<Self>,
     ) {
         let current = self.sessions.get(&network).is_some_and(|session| {
@@ -934,9 +935,9 @@ impl ChatWindow {
         let channel = prompt.channel.clone();
         let (remember, stale) = (prompt.remember, prompt.stale);
         let sent = if key.is_empty() {
-            Err(self.i18n.text("key_prompt_required"))
+            Err(self.i18n.text(Key::KeyPromptRequired))
         } else if !valid_channel_key(key.expose()) {
-            Err(self.i18n.text("key_prompt_invalid"))
+            Err(self.i18n.text(Key::KeyPromptInvalid))
         } else {
             self.registered_connection(network)
                 .and_then(|connection| connection.join_channel(&channel, Some(key.expose())))
@@ -1018,17 +1019,13 @@ impl ChatWindow {
             let network = prompt.network;
             let channel = prompt.channel.clone();
             let server = self.prompt_server_label(network);
-            let title = self.i18n.format(
-                "key_prompt_title",
-                &[(
-                    "channel",
-                    &cayenchat_model::display::neutralize_bidi(&prompt.channel),
-                )],
-            );
+            let title = self
+                .i18n
+                .key_prompt_title(&cayenchat_model::display::neutralize_bidi(&prompt.channel));
             let hint = if prompt.rejected {
-                Some(self.i18n.text("key_prompt_rejected"))
+                Some(self.i18n.text(Key::KeyPromptRejected))
             } else if prompt.stale {
-                Some(self.i18n.text("key_prompt_stale"))
+                Some(self.i18n.text(Key::KeyPromptStale))
             } else {
                 None
             };
@@ -1058,7 +1055,7 @@ impl ChatWindow {
                                 .gap_2()
                                 .cursor_pointer()
                                 .child(settings_theme::checkbox(remember, true, cx))
-                                .child(self.i18n.text("key_prompt_remember"))
+                                .child(self.i18n.text(Key::KeyPromptRemember))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(prompt) = this.key_prompts.iter_mut().find(|p| {
                                         p.network == network && p.channel == toggle_channel
@@ -1080,7 +1077,7 @@ impl ChatWindow {
                                         .py_1()
                                         .bg(theme.selected)
                                         .cursor_pointer()
-                                        .child(self.i18n.text("key_prompt_submit"))
+                                        .child(self.i18n.text(Key::KeyPromptSubmit))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.submit_key_prompt(
                                                 network,
@@ -1098,7 +1095,7 @@ impl ChatWindow {
                                         .border_1()
                                         .border_color(border)
                                         .cursor_pointer()
-                                        .child(self.i18n.text("key_prompt_cancel"))
+                                        .child(self.i18n.text(Key::KeyPromptCancel))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.cancel_key_prompt(
                                                 network,

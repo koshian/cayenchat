@@ -23,6 +23,7 @@ use cayenchat_translate::{CancelToken, Error, Language, Request, Translator};
 use gpui::{prelude::*, *};
 
 use crate::ChatWindow;
+use crate::localization::Key as TextKey;
 use crate::theme::Theme;
 use crate::tooltip::TextTooltip;
 
@@ -67,13 +68,13 @@ impl Failure {
     }
 
     /// The localization key of the text shown in the row.
-    pub(crate) fn text_key(self) -> &'static str {
+    pub(crate) fn text_key(self) -> TextKey {
         match self {
-            Self::Busy => "translation_error_busy",
-            Self::TooLong => "translation_error_too_long",
-            Self::NoModel => "translation_error_no_model",
-            Self::Unavailable => "translation_error_unavailable",
-            Self::Engine => "translation_error_engine",
+            Self::Busy => TextKey::TranslationErrorBusy,
+            Self::TooLong => TextKey::TranslationErrorTooLong,
+            Self::NoModel => TextKey::TranslationErrorNoModel,
+            Self::Unavailable => TextKey::TranslationErrorUnavailable,
+            Self::Engine => TextKey::TranslationErrorEngine,
         }
     }
 }
@@ -522,7 +523,7 @@ impl ChatWindow {
                             .text_color(theme.text_secondary),
                     )
                     .tooltip({
-                        let label: SharedString = self.i18n.text("translate_button").into();
+                        let label: SharedString = self.i18n.text(TextKey::TranslateButton).into();
                         move |_, cx| cx.new(|_| TextTooltip(label.clone())).into()
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -543,7 +544,7 @@ impl ChatWindow {
     ) -> Option<Stateful<Div>> {
         let key = (id, sequence);
         let (text, color) = match self.translation.view(key)? {
-            View::Pending => (self.i18n.text("translation_pending"), theme.time),
+            View::Pending => (self.i18n.text(TextKey::TranslationPending), theme.time),
             View::Text(text) => (
                 display::shown_line(&display::strip_formatting(text), Some(SHOWN_LIMIT)),
                 theme.time,

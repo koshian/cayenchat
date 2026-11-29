@@ -7,6 +7,7 @@
 //! operation, and the connection, the log and the unread state of a channel
 //! stay with its real server.
 
+use crate::localization::Key;
 use cayenchat_app::{GroupId, GroupMember, GroupSpec, HeadingMarks, Parent};
 use cayenchat_model::{ConversationId, NetworkId, display};
 use cayenchat_storage::order::{StoredGroup, StoredMember};
@@ -277,7 +278,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let placeholder = self.i18n.text("group_name_placeholder");
+        let placeholder = self.i18n.text(Key::GroupNamePlaceholder);
         let input = cx.new(|cx| TextInput::new_field(&placeholder, initial, false, cx));
         input.update(cx, |input, cx| input.select_everything(cx));
         let handle = input.focus_handle(cx);
@@ -410,12 +411,9 @@ impl ChatWindow {
             .border_color(theme.border)
             .shadow_md();
         if menu.confirming {
-            let message = self.i18n.format(
-                "group_delete_message",
-                &[
-                    ("name", &display::neutralize_bidi(&group.name)),
-                    ("count", &group.members.len().to_string()),
-                ],
+            let message = self.i18n.group_delete_message(
+                &display::neutralize_bidi(&group.name),
+                &group.members.len().to_string(),
             );
             return Some(
                 popup
@@ -429,7 +427,7 @@ impl ChatWindow {
                                     .py_1()
                                     .bg(theme.selected)
                                     .cursor_pointer()
-                                    .child(self.i18n.text("group_delete_confirm"))
+                                    .child(self.i18n.text(Key::GroupDeleteConfirm))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.delete_group_from_menu(cx)
                                     })),
@@ -442,7 +440,7 @@ impl ChatWindow {
                                     .border_1()
                                     .border_color(theme.border)
                                     .cursor_pointer()
-                                    .child(self.i18n.text("cancel"))
+                                    .child(self.i18n.text(Key::Cancel))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.group_menu = None;
                                         cx.notify();
@@ -461,7 +459,7 @@ impl ChatWindow {
                         .py_1()
                         .cursor_pointer()
                         .hover(|d| d.bg(theme.hover_strong))
-                        .child(self.i18n.text("group_rename"))
+                        .child(self.i18n.text(Key::GroupRename))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.begin_rename_group(window, cx)),
                         ),
@@ -473,7 +471,7 @@ impl ChatWindow {
                         .py_1()
                         .cursor_pointer()
                         .hover(|d| d.bg(theme.hover_strong))
-                        .child(self.i18n.text("group_delete"))
+                        .child(self.i18n.text(Key::GroupDelete))
                         .on_click(cx.listener(|this, _, _, cx| this.delete_group_from_menu(cx))),
                 )
                 .into_any_element(),
@@ -522,7 +520,7 @@ impl ChatWindow {
                     .py_1()
                     .cursor_pointer()
                     .hover(|d| d.bg(theme.hover_strong))
-                    .child(self.i18n.text("group_new"))
+                    .child(self.i18n.text(Key::GroupNew))
                     .on_click(cx.listener(|this, _, window, cx| this.begin_new_group(window, cx))),
             )
             .into_any_element()

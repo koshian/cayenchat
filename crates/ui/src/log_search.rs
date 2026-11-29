@@ -9,6 +9,7 @@
 //! a log and a message sequence, so lines that arrive, are trimmed or are
 //! inserted above cannot make it point at the wrong line.
 
+use crate::localization::Key;
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use cayenchat_app::{
@@ -143,7 +144,7 @@ impl ChatWindow {
         self.channel_menu = None;
         self.log_menu = None;
         if self.search.is_none() {
-            let placeholder = self.i18n.text("search_placeholder");
+            let placeholder = self.i18n.text(Key::SearchPlaceholder);
             let input = cx.new(|cx| TextInput::new_field(&placeholder, "", false, cx));
             let subscription = cx.observe_in(&input, window, |this, _, window, cx| {
                 this.search_field_changed(window, cx)
@@ -173,7 +174,7 @@ impl ChatWindow {
         let was_open = search.open;
         search.open = true;
         let input = search.input.clone();
-        let placeholder = self.i18n.text("search_placeholder");
+        let placeholder = self.i18n.text(Key::SearchPlaceholder);
         input.update(cx, |input, cx| {
             input.set_placeholder(&placeholder, cx);
             input.select_everything(cx);
@@ -601,7 +602,7 @@ impl ChatWindow {
             return "…".to_owned();
         }
         if hits.is_empty() {
-            return self.i18n.text("search_none");
+            return self.i18n.text(Key::SearchNone);
         }
         let position = search
             .current
@@ -625,11 +626,11 @@ impl ChatWindow {
         let status = self.search_status();
         let on_server = matches!(self.state.selection(), Selection::Server(_));
         let selected_label = self.i18n.text(if on_server {
-            "search_scope_log"
+            Key::SearchScopeLog
         } else {
-            "search_scope_channel"
+            Key::SearchScopeChannel
         });
-        let all_label = self.i18n.text("search_scope_all");
+        let all_label = self.i18n.text(Key::SearchScopeAll);
         let scope_button =
             |id: &'static str, label: String, mine: Scope, cx: &mut Context<Self>| {
                 let active = scope == mine;
@@ -711,7 +712,7 @@ impl ChatWindow {
                     .flex_shrink_0()
                     .flex()
                     .justify_center()
-                    .text_color(if has_term && status == self.i18n.text("search_none") {
+                    .text_color(if has_term && status == self.i18n.text(Key::SearchNone) {
                         theme.warning
                     } else {
                         theme.text_secondary
@@ -722,7 +723,7 @@ impl ChatWindow {
                 &theme,
                 "search-previous",
                 "chevron-up",
-                format!("{} (Shift+Enter)", self.i18n.text("search_previous")),
+                format!("{} (Shift+Enter)", self.i18n.text(Key::SearchPrevious)),
                 has_hits,
                 |this, window, cx| this.search_move(false, window, cx),
                 cx,
@@ -731,7 +732,7 @@ impl ChatWindow {
                 &theme,
                 "search-next",
                 "chevron-down",
-                format!("{} (Enter)", self.i18n.text("search_next")),
+                format!("{} (Enter)", self.i18n.text(Key::SearchNext)),
                 has_hits,
                 |this, window, cx| this.search_move(true, window, cx),
                 cx,
@@ -740,7 +741,7 @@ impl ChatWindow {
                 &theme,
                 "search-clear",
                 "circle-x",
-                self.i18n.text("search_clear"),
+                self.i18n.text(Key::SearchClear),
                 has_term,
                 |this, window, cx| this.search_clear(window, cx),
                 cx,
@@ -749,7 +750,7 @@ impl ChatWindow {
                 &theme,
                 "search-close",
                 "x",
-                format!("{} (Esc)", self.i18n.text("search_close")),
+                format!("{} (Esc)", self.i18n.text(Key::SearchClose)),
                 true,
                 |this, window, cx| this.close_search(&CloseSearch, window, cx),
                 cx,

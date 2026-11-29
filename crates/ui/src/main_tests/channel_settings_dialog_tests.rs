@@ -3,6 +3,7 @@
 //! it saves by itself and the chat window shows each change.
 use super::ChatWindow;
 use crate::channel_settings_dialog::ChannelSettingsView;
+use crate::localization::Key;
 use cayenchat_model::names::CaseMapping;
 use cayenchat_storage::{
     CharRefMode, DEFAULT_WALLPAPER_BLUR, TextEncoding, WallpaperFit, WallpaperRegion,
@@ -385,9 +386,9 @@ fn char_ref_choices_keep_their_order_and_ids() {
     assert_eq!(
         CHAR_REF_CHOICES,
         [
-            (CharRefMode::Auto, "char_refs_auto"),
-            (CharRefMode::Iso2022Jp, "char_refs_iso2022jp"),
-            (CharRefMode::Off, "char_refs_off"),
+            (CharRefMode::Auto, Key::CharRefsAuto),
+            (CharRefMode::Iso2022Jp, Key::CharRefsIso2022jp),
+            (CharRefMode::Off, Key::CharRefsOff),
         ]
     );
 }

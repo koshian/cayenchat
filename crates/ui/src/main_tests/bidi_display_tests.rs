@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{ChannelDragPreview, ChatWindow, MemberPromptKind, member_prompt_title};
+use crate::localization::Key;
 use crate::localization::Localizer;
 use cayenchat_storage::Language;
 
@@ -25,7 +26,7 @@ fn dialog_headings_neutralize_the_nickname() {
 #[test]
 fn not_found_and_rejected_headings_neutralize_the_nickname() {
     let i18n = Localizer::new(Language::English);
-    for key in ["whois_not_found", "nick_prompt_title"] {
+    for key in [Key::WhoisNotFound, Key::NickPromptTitle] {
         let text = i18n.format_nickname(key, RAW);
         assert!(text.contains(SAFE), "{text}");
         assert!(!text.contains('\u{202E}'), "{text}");

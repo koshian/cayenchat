@@ -3,6 +3,7 @@
 //! Drawn as Kit groups (#622); the debug log rows are built here because the
 //! switch may first ask for a file and the file row holds a chooser.
 
+use crate::localization::Key;
 use gpui::{prelude::*, *};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
 
@@ -39,13 +40,10 @@ impl SettingsWindow {
                     }
                     Ok(Ok(None)) => return,
                     Ok(Err(error)) => {
-                        this.feedback = Some(
-                            this.i18n
-                                .format("debug_log_error", &[("error", &error.to_string())]),
-                        );
+                        this.feedback = Some(this.i18n.debug_log_error(&error.to_string()));
                     }
                     Err(_) => {
-                        this.feedback = Some(this.i18n.text("debug_log_picker_failed"));
+                        this.feedback = Some(this.i18n.text(Key::DebugLogPickerFailed));
                     }
                 }
                 cx.notify();
@@ -82,15 +80,15 @@ impl SettingsWindow {
             .stderr_file
             .as_ref()
             .map(|path| path.display().to_string())
-            .unwrap_or_else(|| i18n.text("debug_log_no_file"));
+            .unwrap_or_else(|| i18n.text(Key::DebugLogNoFile));
         let active = diagnostics::configuration();
         let status = match active.stderr_file {
-            Some(path) => i18n.format("debug_log_active", &[("path", &path.display().to_string())]),
-            None => i18n.text("debug_log_inactive"),
+            Some(path) => i18n.debug_log_active(&path.display().to_string()),
+            None => i18n.text(Key::DebugLogInactive),
         };
         let toggle_target = this.clone();
         let switch = SettingItem::new(
-            i18n.text("debug_logging"),
+            i18n.text(Key::DebugLogging),
             SettingField::switch(
                 move |_| enabled,
                 move |_, cx| {
@@ -99,14 +97,14 @@ impl SettingsWindow {
             ),
         )
         .english(&[
-            &i18n.text("debug_logging"),
-            &i18n.text("debug_logging_hint"),
+            &i18n.text(Key::DebugLogging),
+            &i18n.text(Key::DebugLoggingHint),
         ])
-        .description(i18n.text("debug_logging_hint"));
+        .description(i18n.text(Key::DebugLoggingHint));
         let file = field_item(
             this,
-            i18n.text("debug_log_file"),
-            i18n.text("debug_log_file_hint"),
+            i18n.text(Key::DebugLogFile),
+            i18n.text(Key::DebugLogFileHint),
             move |this, _, cx| {
                 div()
                     .flex()
@@ -117,7 +115,7 @@ impl SettingsWindow {
                     .child(
                         settings_theme::button("choose-stderr-file", false, cx)
                             .debug_selector(|| "choose-stderr-file".into())
-                            .child(this.i18n.text("debug_log_choose"))
+                            .child(this.i18n.text(Key::DebugLogChoose))
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.choose_stderr_file(false, cx)),
                             ),
@@ -135,18 +133,18 @@ impl SettingsWindow {
             title,
             [
                 group(
-                    i18n.text("group_exp_display"),
+                    i18n.text(Key::GroupExpDisplay),
                     None,
                     self.kit_table(settings_items::EXPERIMENTAL, this),
                 ),
                 group(
-                    i18n.text("group_exp_translation"),
-                    Some(i18n.text("translation_group_hint")),
+                    i18n.text(Key::GroupExpTranslation),
+                    Some(i18n.text(Key::TranslationGroupHint)),
                     self.translation_items(this),
                 ),
                 group(
-                    i18n.text("group_exp_debug_log"),
-                    Some(i18n.text("debug_log_hint")),
+                    i18n.text(Key::GroupExpDebugLog),
+                    Some(i18n.text(Key::DebugLogHint)),
                     vec![switch, file, status],
                 ),
                 SettingGroup::new().item(footer_item(this, SettingsTab::Experimental)),

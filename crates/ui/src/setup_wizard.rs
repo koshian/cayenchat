@@ -10,6 +10,7 @@
 //! path of its own. Manual setup opens the connection settings and the import
 //! is the one of the File menu (D059).
 
+use crate::localization::Key;
 use cayenchat_storage::{PRESETS, ServerProfile, Settings, TextEncoding};
 use gpui::{prelude::*, *};
 
@@ -199,7 +200,7 @@ impl ChatWindow {
         }
         let nickname = self.setup_wizard.nickname.read(cx).text().trim().to_owned();
         let invalid = if nickname.is_empty() {
-            Some(self.i18n.text("wizard_nickname_required"))
+            Some(self.i18n.text(Key::WizardNicknameRequired))
         } else {
             // The checks of a connection, on a copy.
             let mut probe = self.saved.clone();
@@ -242,8 +243,8 @@ impl ChatWindow {
                 Ok((settings, id)) => this.wizard_saved(settings, id, window, cx),
                 Err(error) => {
                     let lines = [
-                        this.i18n.format("wizard_save_failed", &[("error", &error)]),
-                        this.i18n.text("wizard_unchanged"),
+                        this.i18n.wizard_save_failed(&error),
+                        this.i18n.text(Key::WizardUnchanged),
                     ];
                     this.setup_wizard.step = Step::Easy {
                         error: Some(lines.join("\n")),
@@ -268,7 +269,7 @@ impl ChatWindow {
         self.apply_settings_change(&previous, settings.clone(), true, window, cx);
         let connected = settings
             .profile(&id)
-            .ok_or_else(|| self.i18n.text("not_connected"))
+            .ok_or_else(|| self.i18n.text(Key::NotConnected))
             .and_then(|profile| {
                 crate::saved_connection_config(
                     profile,
@@ -332,12 +333,12 @@ impl ChatWindow {
                     .child(
                         div()
                             .text_color(theme.text)
-                            .child(self.i18n.text("wizard_intro")),
+                            .child(self.i18n.text(Key::WizardIntro)),
                     )
                     .child(self.choice_card(
                         "wizard-easy",
-                        "wizard_easy_title",
-                        "wizard_easy_hint",
+                        Key::WizardEasyTitle,
+                        Key::WizardEasyHint,
                         true,
                         &self.setup_wizard.easy,
                         |this, window, cx| this.wizard_choose_easy(window, cx),
@@ -346,8 +347,8 @@ impl ChatWindow {
                     ))
                     .child(self.choice_card(
                         "wizard-manual",
-                        "wizard_manual_title",
-                        "wizard_manual_hint",
+                        Key::WizardManualTitle,
+                        Key::WizardManualHint,
                         false,
                         &self.setup_wizard.manual,
                         |this, window, cx| this.wizard_choose_manual(window, cx),
@@ -356,8 +357,8 @@ impl ChatWindow {
                     ))
                     .child(self.choice_card(
                         "wizard-import",
-                        "wizard_import_title",
-                        "wizard_import_hint",
+                        Key::WizardImportTitle,
+                        Key::WizardImportHint,
                         false,
                         &self.setup_wizard.import,
                         |this, window, cx| this.wizard_choose_import(window, cx),
@@ -366,7 +367,7 @@ impl ChatWindow {
                     ))
                     .child(div().flex().child(dialog::cancel_button(
                         "wizard-later",
-                        self.i18n.text("wizard_later"),
+                        self.i18n.text(Key::WizardLater),
                         &self.setup_wizard.later,
                         &theme,
                         |this, window, cx| this.wizard_dismiss(window, cx),
@@ -391,17 +392,20 @@ impl ChatWindow {
                     .child(
                         div()
                             .text_color(theme.text)
-                            .child(self.i18n.text("wizard_easy_detail")),
+                            .child(self.i18n.text(Key::WizardEasyDetail)),
                     )
                     .child(row(
-                        &self.i18n.text("wizard_server_label"),
+                        &self.i18n.text(Key::WizardServerLabel),
                         PRESETS[0].host.into(),
                     ))
                     .child(row(
-                        &self.i18n.text("wizard_encoding_label"),
+                        &self.i18n.text(Key::WizardEncodingLabel),
                         ENCODING.label().into(),
                     ))
-                    .child(row(&self.i18n.text("wizard_channel_label"), CHANNEL.into()))
+                    .child(row(
+                        &self.i18n.text(Key::WizardChannelLabel),
+                        CHANNEL.into(),
+                    ))
                     .child(
                         div()
                             .flex()
@@ -410,7 +414,7 @@ impl ChatWindow {
                             .child(
                                 div()
                                     .font_weight(FontWeight::BOLD)
-                                    .child(self.i18n.text("wizard_nickname_label")),
+                                    .child(self.i18n.text(Key::WizardNicknameLabel)),
                             )
                             .child(
                                 div()
@@ -423,13 +427,13 @@ impl ChatWindow {
                             .child(
                                 div()
                                     .text_color(theme.text_secondary)
-                                    .child(self.i18n.text("wizard_nickname_hint")),
+                                    .child(self.i18n.text(Key::WizardNicknameHint)),
                             ),
                     )
                     .child(
                         div()
                             .text_color(theme.text_secondary)
-                            .child(self.i18n.text("wizard_startup_hint")),
+                            .child(self.i18n.text(Key::WizardStartupHint)),
                     )
                     .when_some(error.clone(), |d, error| {
                         d.child(div().text_color(theme.warning).child(error))
@@ -438,7 +442,7 @@ impl ChatWindow {
                         button_order::row(div().flex().gap_2())
                             .child(dialog::confirm_button(
                                 "wizard-connect",
-                                self.i18n.text("wizard_connect"),
+                                self.i18n.text(Key::WizardConnect),
                                 &self.setup_wizard.primary,
                                 &theme,
                                 |this, window, cx| this.wizard_connect(window, cx),
@@ -446,7 +450,7 @@ impl ChatWindow {
                             ))
                             .child(dialog::cancel_button(
                                 "wizard-back",
-                                self.i18n.text("wizard_back"),
+                                self.i18n.text(Key::WizardBack),
                                 &self.setup_wizard.secondary,
                                 &theme,
                                 |this, window, cx| this.wizard_back(window, cx),
@@ -458,7 +462,7 @@ impl ChatWindow {
                 body = body.child(
                     div()
                         .text_color(theme.text)
-                        .child(self.i18n.text("wizard_saving")),
+                        .child(self.i18n.text(Key::WizardSaving)),
                 );
             }
             Step::Failed { error, .. } => {
@@ -467,13 +471,13 @@ impl ChatWindow {
                     .child(
                         div()
                             .text_color(theme.text)
-                            .child(self.i18n.text("wizard_failed_saved")),
+                            .child(self.i18n.text(Key::WizardFailedSaved)),
                     )
                     .child(
                         button_order::row(div().flex().gap_2())
                             .child(dialog::confirm_button(
                                 "wizard-open-settings",
-                                self.i18n.text("wizard_open_settings"),
+                                self.i18n.text(Key::WizardOpenSettings),
                                 &self.setup_wizard.primary,
                                 &theme,
                                 |this, window, cx| this.wizard_open_settings(window, cx),
@@ -481,7 +485,7 @@ impl ChatWindow {
                             ))
                             .child(dialog::cancel_button(
                                 "wizard-close",
-                                self.i18n.text("transfer_close"),
+                                self.i18n.text(Key::TransferClose),
                                 &self.setup_wizard.secondary,
                                 &theme,
                                 |this, window, cx| this.wizard_dismiss(window, cx),
@@ -491,8 +495,8 @@ impl ChatWindow {
             }
         }
         let title = match self.setup_wizard.step {
-            Step::Failed { .. } => self.i18n.text("wizard_failed_title"),
-            _ => self.i18n.text("wizard_title"),
+            Step::Failed { .. } => self.i18n.text(Key::WizardFailedTitle),
+            _ => self.i18n.text(Key::WizardTitle),
         };
         Some(
             dialog::overlay("setup-wizard", &theme)
@@ -538,8 +542,8 @@ impl ChatWindow {
     fn choice_card(
         &self,
         id: &'static str,
-        title: &str,
-        hint: &str,
+        title: Key,
+        hint: Key,
         recommended: bool,
         focus: &FocusHandle,
         on_press: impl Fn(&mut ChatWindow, &mut Window, &mut Context<ChatWindow>) + Copy + 'static,
@@ -582,7 +586,7 @@ impl ChatWindow {
                                 .border_1()
                                 .border_color(theme.text)
                                 .text_color(theme.text)
-                                .child(self.i18n.text("wizard_recommended")),
+                                .child(self.i18n.text(Key::WizardRecommended)),
                         )
                     }),
             )

@@ -16,6 +16,7 @@ use gpui_component::setting::{SettingField, SettingItem};
 
 use crate::{
     SettingsWindow,
+    localization::Key,
     settings_kit::{EnglishSearch as _, element_item, field_item},
     settings_theme,
 };
@@ -105,7 +106,7 @@ impl SettingsWindow {
     fn start_model_download(&mut self, cx: &mut Context<Self>) {
         let Some(store) = store() else {
             self.translation.model =
-                Model::Failed(self.i18n.text("translation_model_no_directory"));
+                Model::Failed(self.i18n.text(Key::TranslationModelNoDirectory));
             cx.notify();
             return;
         };
@@ -189,9 +190,9 @@ impl SettingsWindow {
             Err(error) => {
                 log::warn!("translation model download failed: {error}");
                 let text = match error {
-                    DownloadError::Mismatch => self.i18n.text("translation_model_mismatch"),
-                    DownloadError::Io(_) => self.i18n.text("translation_model_io"),
-                    _ => self.i18n.text("translation_model_network"),
+                    DownloadError::Mismatch => self.i18n.text(Key::TranslationModelMismatch),
+                    DownloadError::Io(_) => self.i18n.text(Key::TranslationModelIo),
+                    _ => self.i18n.text(Key::TranslationModelNetwork),
                 };
                 self.translation.model = Model::Failed(text);
             }
@@ -210,7 +211,7 @@ impl SettingsWindow {
             && let Err(error) = store.remove()
         {
             log::warn!("translation model removal failed: {error}");
-            self.translation.model = Model::Failed(self.i18n.text("translation_model_io"));
+            self.translation.model = Model::Failed(self.i18n.text(Key::TranslationModelIo));
             cx.notify();
             return;
         }
@@ -232,14 +233,14 @@ impl SettingsWindow {
             return vec![element_item(this, |this, _, cx| {
                 div()
                     .text_color(settings_theme::palette(cx).text_secondary)
-                    .child(this.i18n.text("translation_no_engine"))
+                    .child(this.i18n.text(Key::TranslationNoEngine))
                     .into_any_element()
             })];
         }
         let on = self.settings.values.experimental.translation;
         let toggle = this.clone();
         let switch = SettingItem::new(
-            i18n.text("translation_switch"),
+            i18n.text(Key::TranslationSwitch),
             SettingField::switch(
                 move |_| on,
                 move |_, cx| {
@@ -248,10 +249,10 @@ impl SettingsWindow {
             ),
         )
         .english(&[
-            &i18n.text("translation_switch"),
-            &i18n.text("translation_switch_hint"),
+            &i18n.text(Key::TranslationSwitch),
+            &i18n.text(Key::TranslationSwitchHint),
         ])
-        .description(i18n.text("translation_switch_hint"));
+        .description(i18n.text(Key::TranslationSwitchHint));
         let mut items = vec![switch];
         if self.translation.consent_open {
             items.push(element_item(this, |this, _, cx| this.license_panel(cx)));
@@ -259,8 +260,8 @@ impl SettingsWindow {
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATION, this));
         items.push(field_item(
             this,
-            i18n.text("translation_model"),
-            i18n.text("translation_model_hint"),
+            i18n.text(Key::TranslationModel),
+            i18n.text(Key::TranslationModelHint),
             |this, _, cx| this.model_row(cx),
         ));
         items
@@ -273,7 +274,7 @@ impl SettingsWindow {
         let i18n = &self.i18n;
         let spec = *ModelStore::new("").spec();
         let size = megabytes(spec.bytes);
-        let url = if i18n.text("translation_license_lang") == "ja" {
+        let url = if i18n.text(Key::TranslationLicenseLang) == "ja" {
             LICENSE_URL_JA
         } else {
             LICENSE_URL_EN
@@ -289,25 +290,22 @@ impl SettingsWindow {
             .child(
                 div()
                     .font_weight(FontWeight::BOLD)
-                    .child(i18n.text("translation_license_title")),
+                    .child(i18n.text(Key::TranslationLicenseTitle)),
             )
-            .child(i18n.format(
-                "translation_license_intro",
-                &[("size", &size), ("source", spec.repo)],
-            ))
+            .child(i18n.translation_license_intro(&size, spec.repo))
             .children(
                 [
-                    "translation_license_point_use",
-                    "translation_license_point_output",
-                    "translation_license_point_commercial",
-                    "translation_license_point_local",
+                    Key::TranslationLicensePointUse,
+                    Key::TranslationLicensePointOutput,
+                    Key::TranslationLicensePointCommercial,
+                    Key::TranslationLicensePointLocal,
                 ]
                 .into_iter()
                 .map(|key| div().child(format!("・{}", i18n.text(key)))),
             )
             .child(
                 settings_theme::button("translation-license-open", false, cx)
-                    .child(i18n.text("translation_license_open"))
+                    .child(i18n.text(Key::TranslationLicenseOpen))
                     .on_click(cx.listener(move |_, _, _, cx| cx.open_url(url))),
             )
             .child(
@@ -317,7 +315,7 @@ impl SettingsWindow {
                     .child(
                         settings_theme::button("translation-license-accept", true, cx)
                             .debug_selector(|| "translation-license-accept".into())
-                            .child(i18n.text("translation_license_accept"))
+                            .child(i18n.text(Key::TranslationLicenseAccept))
                             .on_click(
                                 cx.listener(|this, _, _, cx| this.accept_translation_license(cx)),
                             ),
@@ -325,7 +323,7 @@ impl SettingsWindow {
                     .child(
                         settings_theme::button("translation-license-decline", false, cx)
                             .debug_selector(|| "translation-license-decline".into())
-                            .child(i18n.text("translation_license_decline"))
+                            .child(i18n.text(Key::TranslationLicenseDecline))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.translation.consent_open = false;
                                 cx.notify();
@@ -343,34 +341,25 @@ impl SettingsWindow {
         let size = megabytes(spec.bytes);
         let (status, color) = match &self.translation.model {
             Model::Downloading { progress, .. } => {
-                let key = match progress.phase {
-                    Phase::Downloading => "translation_model_downloading",
-                    Phase::Verifying => "translation_model_verifying",
-                };
                 let percent = (progress.done * 100)
                     .checked_div(progress.total)
-                    .unwrap_or(0);
-                (
-                    i18n.format(
-                        key,
-                        &[
-                            ("percent", &percent.to_string()),
-                            ("done", &megabytes(progress.done)),
-                            ("size", &size),
-                        ],
+                    .unwrap_or(0)
+                    .to_string();
+                let text = match progress.phase {
+                    Phase::Downloading => i18n.translation_model_downloading(
+                        &percent,
+                        &megabytes(progress.done),
+                        &size,
                     ),
-                    theme.text_secondary,
-                )
+                    Phase::Verifying => i18n.translation_model_verifying(&percent),
+                };
+                (text, theme.text_secondary)
             }
             Model::Failed(text) => (text.clone(), theme.warning),
-            Model::Idle if self.translation.installed => (
-                i18n.format("translation_model_ready", &[("size", &size)]),
-                theme.text_secondary,
-            ),
-            Model::Idle => (
-                i18n.format("translation_model_missing", &[("size", &size)]),
-                theme.text_secondary,
-            ),
+            Model::Idle if self.translation.installed => {
+                (i18n.translation_model_ready(&size), theme.text_secondary)
+            }
+            Model::Idle => (i18n.translation_model_missing(&size), theme.text_secondary),
         };
         let downloading = matches!(self.translation.model, Model::Downloading { .. });
         let installed = self.translation.installed;
@@ -383,7 +372,7 @@ impl SettingsWindow {
             .when(downloading, |d| {
                 d.child(
                     settings_theme::button("translation-model-cancel", false, cx)
-                        .child(i18n.text("translation_model_cancel"))
+                        .child(i18n.text(Key::TranslationModelCancel))
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Model::Downloading { cancel, .. } = &this.translation.model {
                                 cancel.cancel();
@@ -396,7 +385,7 @@ impl SettingsWindow {
                 d.child(
                     settings_theme::button("translation-model-remove", false, cx)
                         .debug_selector(|| "translation-model-remove".into())
-                        .child(i18n.text("translation_model_remove"))
+                        .child(i18n.text(Key::TranslationModelRemove))
                         .on_click(cx.listener(|this, _, _, cx| this.remove_translation_model(cx))),
                 )
             })
@@ -408,7 +397,7 @@ impl SettingsWindow {
                 |d| {
                     d.child(
                         settings_theme::button("translation-model-retry", false, cx)
-                            .child(i18n.text("translation_model_retry"))
+                            .child(i18n.text(Key::TranslationModelRetry))
                             .on_click(cx.listener(|this, _, _, cx| this.start_model_download(cx))),
                     )
                 },

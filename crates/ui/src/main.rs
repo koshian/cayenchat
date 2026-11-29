@@ -131,7 +131,7 @@ use futures_util::StreamExt;
 use gpui::{prelude::*, *};
 use input::TextInput;
 use ircv3_settings::own_avatar_failure;
-use localization::Localizer;
+use localization::{Key, Localizer};
 use log_list::LogList;
 use notifier::{DesktopNotification, Notifier};
 use os_text::WindowOsText;
@@ -493,7 +493,7 @@ fn connection_config_without_secrets(
         profile.channels(),
     );
     if profile.username.is_empty() {
-        return Err(i18n_error(language, "username_required"));
+        return Err(i18n_error(language, Key::UsernameRequired));
     }
     config.username = profile.username.clone();
     config.realname = profile.realname.clone();
@@ -976,7 +976,7 @@ async fn yield_now() {
     .await
 }
 
-fn i18n_error(language: Language, key: &str) -> String {
+fn i18n_error(language: Language, key: Key) -> String {
     Localizer::new(language).text(key)
 }
 
@@ -1354,12 +1354,12 @@ struct MemberMenu {
 }
 
 /// The CTCP submenu items in order: the menu label key and the request tag.
-const MEMBER_CTCP_ITEMS: [(&str, &str); 5] = [
-    ("member_ctcp_ping", "PING"),
-    ("member_ctcp_time", "TIME"),
-    ("member_ctcp_version", "VERSION"),
-    ("member_ctcp_userinfo", "USERINFO"),
-    ("member_ctcp_clientinfo", "CLIENTINFO"),
+const MEMBER_CTCP_ITEMS: [(Key, &str); 5] = [
+    (Key::MemberCtcpPing, "PING"),
+    (Key::MemberCtcpTime, "TIME"),
+    (Key::MemberCtcpVersion, "VERSION"),
+    (Key::MemberCtcpUserinfo, "USERINFO"),
+    (Key::MemberCtcpClientinfo, "CLIENTINFO"),
 ];
 
 #[derive(Clone, Copy)]
@@ -1380,12 +1380,12 @@ enum MemberPromptKind {
 fn member_prompt_title(i18n: &Localizer, kind: MemberPromptKind, nickname: &str) -> String {
     i18n.format_nickname(
         match kind {
-            MemberPromptKind::PrivateMessage => "member_message_title",
-            MemberPromptKind::Invite => "member_invite_title",
-            MemberPromptKind::Join => "channel_join_title",
-            MemberPromptKind::Nick => "nickname_change_title",
-            MemberPromptKind::Mode => "channel_mode_title",
-            MemberPromptKind::Topic => "channel_topic_title",
+            MemberPromptKind::PrivateMessage => Key::MemberMessageTitle,
+            MemberPromptKind::Invite => Key::MemberInviteTitle,
+            MemberPromptKind::Join => Key::ChannelJoinTitle,
+            MemberPromptKind::Nick => Key::NicknameChangeTitle,
+            MemberPromptKind::Mode => Key::ChannelModeTitle,
+            MemberPromptKind::Topic => Key::ChannelTopicTitle,
         },
         nickname,
     )
@@ -1504,21 +1504,20 @@ impl ChatWindow {
 
     fn status_text(&self, status: Option<&ConnectionStatus>) -> String {
         match status {
-            Some(ConnectionStatus::Connecting) => self.i18n.text("status_connecting"),
-            Some(ConnectionStatus::TransportConnected) => self.i18n.text("status_registering"),
-            Some(ConnectionStatus::Registered) => self.i18n.text("status_connected"),
+            Some(ConnectionStatus::Connecting) => self.i18n.text(Key::StatusConnecting),
+            Some(ConnectionStatus::TransportConnected) => self.i18n.text(Key::StatusRegistering),
+            Some(ConnectionStatus::Registered) => self.i18n.text(Key::StatusConnected),
             Some(ConnectionStatus::Disconnected(reason)) => {
                 Self::disconnected_status_text(&self.i18n, reason)
             }
-            None => self.i18n.text("status_unknown"),
+            None => self.i18n.text(Key::StatusUnknown),
         }
     }
 
     /// A disconnection reason comes from the server; neutralize it where the
     /// status row is drawn.
     fn disconnected_status_text(i18n: &Localizer, reason: &str) -> String {
-        display::neutralize_bidi(&i18n.format("status_disconnected", &[("reason", reason)]))
-            .into_owned()
+        display::neutralize_bidi(&i18n.status_disconnected(reason)).into_owned()
     }
 
     /// The label for a server: its saved display name when set, else the
@@ -1558,7 +1557,7 @@ impl ChatWindow {
             self.state.status(network.id),
             None | Some(ConnectionStatus::Disconnected(_))
         ) {
-            return format!("{} — {app}", self.i18n.text("title_not_connected"));
+            return format!("{} — {app}", self.i18n.text(Key::TitleNotConnected));
         }
         let network_name = self.network_label(network);
         match self.state.selected_channel() {
@@ -1697,7 +1696,7 @@ impl ChatWindow {
             notices: {
                 let mut notices = notices::Notices::default();
                 if let Some(detail) = feedback {
-                    let title = i18n.text("notice_title");
+                    let title = i18n.text(Key::NoticeTitle);
                     notices.post(
                         notices::Notice { title, detail },
                         notices::Origin::User,
@@ -2207,13 +2206,10 @@ impl ChatWindow {
             return;
         }
         let summary = match (trigger, channel) {
-            (Trigger::Mention | Trigger::Keyword, Some(channel)) => self.i18n.format(
-                "notification_channel_title",
-                &[("channel", channel), ("sender", sender)],
-            ),
-            _ => self
-                .i18n
-                .format("notification_private_title", &[("sender", sender)]),
+            (Trigger::Mention | Trigger::Keyword, Some(channel)) => {
+                self.i18n.notification_channel_title(sender, channel)
+            }
+            _ => self.i18n.notification_private_title(sender),
         };
         self.notifier.show(DesktopNotification {
             summary: display::neutralize_bidi_owned(summary),
@@ -2690,7 +2686,7 @@ impl ChatWindow {
     ) -> Result<(), String> {
         let network = self
             .network_of_profile(profile_id)
-            .ok_or_else(|| self.i18n.text("not_connected"))?;
+            .ok_or_else(|| self.i18n.text(Key::NotConnected))?;
         let outcome = self.connect_fresh(network, config, missing, window, cx);
         let target = self
             .state
@@ -2714,7 +2710,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let Some(session) = self.sessions.get_mut(&network) else {
-            return Err(self.i18n.text("not_connected"));
+            return Err(self.i18n.text(Key::NotConnected));
         };
         session.close();
         session.manual_disconnect = false;
@@ -2859,7 +2855,7 @@ impl ChatWindow {
                 self.raise_error(Some(network), error, notices::Origin::User, cx);
             }
         } else if cancelled_retry {
-            let message = self.i18n.text("event_retry_cancelled");
+            let message = self.i18n.text(Key::EventRetryCancelled);
             self.state.append_server_message(network, message);
         }
         cx.notify();
@@ -2881,11 +2877,11 @@ impl ChatWindow {
         }
         let answer = self.chat_prompt(
             PromptLevel::Warning,
-            &self.i18n.text("disconnect_all_title"),
-            Some(&self.i18n.text("disconnect_all_detail")),
+            &self.i18n.text(Key::DisconnectAllTitle),
+            Some(&self.i18n.text(Key::DisconnectAllDetail)),
             &[
-                PromptButton::ok(self.i18n.text("disconnect_all_confirm")),
-                PromptButton::cancel(self.i18n.text("cancel")),
+                PromptButton::ok(self.i18n.text(Key::DisconnectAllConfirm)),
+                PromptButton::cancel(self.i18n.text(Key::Cancel)),
             ],
             window,
             cx,
@@ -3000,7 +2996,7 @@ impl ChatWindow {
                 }
                 let started = match stored {
                     Some(stored) => this.connect_saved_with(network, stored, window, cx),
-                    None => Err(this.i18n.text("not_connected")),
+                    None => Err(this.i18n.text(Key::NotConnected)),
                 };
                 if let Err(error) = started {
                     this.raise_error(Some(network), error, notices::Origin::User, cx);
@@ -3048,11 +3044,11 @@ impl ChatWindow {
             .sessions
             .get(&network)
             .map(|session| session.profile_id.clone())
-            .ok_or_else(|| self.i18n.text("not_connected"))?;
+            .ok_or_else(|| self.i18n.text(Key::NotConnected))?;
         let profile = self
             .saved
             .profile(&profile_id)
-            .ok_or_else(|| self.i18n.text("not_connected"))?;
+            .ok_or_else(|| self.i18n.text(Key::NotConnected))?;
         let sasl = profile.sasl_enabled;
         let (config, missing, readable) =
             saved_connection_config_read(profile, self.saved.language, stored)?;
@@ -3066,7 +3062,7 @@ impl ChatWindow {
         // Without its key the connection is not started; the error opens the
         // server's settings, where the key is made.
         if missing.key {
-            return Err(self.i18n.text("sasl_key_required"));
+            return Err(self.i18n.text(Key::SaslKeyRequired));
         }
         Ok(self
             .connect_fresh(network, config, missing, window, cx)
@@ -3085,7 +3081,7 @@ impl ChatWindow {
         // selected and the server log is not.
         for network in &self.startup_connections {
             self.state
-                .append_server_message(*network, self.i18n.text("event_connecting"));
+                .append_server_message(*network, self.i18n.text(Key::EventConnecting));
             self.state
                 .set_status(*network, ConnectionStatus::Connecting);
             if let Some(session) = self.sessions.get_mut(network) {
@@ -3160,12 +3156,12 @@ impl ChatWindow {
             }
             let started = match stored {
                 Some(stored) => self.connect_saved_with(network, stored, window, cx),
-                None => Err(self.i18n.text("not_connected")),
+                None => Err(self.i18n.text(Key::NotConnected)),
             };
             let failed = match started {
                 Ok(failed) => failed,
                 Err(error) => {
-                    let message = self.i18n.format("startup_invalid", &[("error", &error)]);
+                    let message = self.i18n.startup_invalid(&error);
                     self.state
                         .set_status(network, ConnectionStatus::Disconnected(error));
                     self.raise_error(Some(network), message, notices::Origin::User, cx);
@@ -3225,7 +3221,7 @@ impl ChatWindow {
             .retain(|prompt| prompt.network != network);
         self.state.set_status(network, ConnectionStatus::Connecting);
         self.state
-            .append_server_message(network, self.i18n.text("event_reconnecting"));
+            .append_server_message(network, self.i18n.text(Key::EventReconnecting));
         self.prompt_feedback = None;
         match Connection::connect(config) {
             Ok(connection) => {
@@ -3286,11 +3282,8 @@ impl ChatWindow {
         session.retry_token += 1;
         let token = session.retry_token;
         let seconds = delay.as_secs().to_string();
-        self.state.append_server_message(
-            network,
-            self.i18n
-                .format("event_retry_scheduled", &[("seconds", &seconds)]),
-        );
+        self.state
+            .append_server_message(network, self.i18n.event_retry_scheduled(&seconds));
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |this, cx| {
@@ -3337,9 +3330,7 @@ impl ChatWindow {
         }
         self.state
             .set_status(network, ConnectionStatus::Disconnected(reason.clone()));
-        let message = self
-            .i18n
-            .format("status_disconnected", &[("reason", &reason)]);
+        let message = self.i18n.status_disconnected(&reason);
         if was_registered {
             self.state.append_network_activity(network, &message);
         }
@@ -3579,7 +3570,7 @@ impl ChatWindow {
             {
                 Ok(connection)
             }
-            _ => Err(self.i18n.text("not_connected")),
+            _ => Err(self.i18n.text(Key::NotConnected)),
         }
     }
 
@@ -3608,7 +3599,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if !self.peer_avatars_on(network) {
-            return Err(self.i18n.text("whois_avatar_off"));
+            return Err(self.i18n.text(Key::WhoisAvatarOff));
         }
         self.registered_connection(network)?
             .request_peer_avatar(nickname)?;
@@ -3910,7 +3901,7 @@ impl ChatWindow {
                         self.ensure_inputs(cx);
                         self.dispatch(Command::SelectChannel(id), window, cx);
                     } else {
-                        let message = self.i18n.text("private_conversation_limit");
+                        let message = self.i18n.text(Key::PrivateConversationLimit);
                         self.raise_error(Some(menu.network), message, notices::Origin::User, cx);
                     }
                 }
@@ -4117,14 +4108,11 @@ impl ChatWindow {
     /// The text of a `/charset` line that cannot be run.
     fn charset_problem(&self, problem: &charset_command::Problem) -> String {
         match problem {
-            charset_command::Problem::UnknownEncoding(name) => self.i18n.format(
-                "charset_unknown",
-                &[
-                    ("name", &display::neutralize_bidi(name)),
-                    ("encodings", &charset_command::supported_names()),
-                ],
+            charset_command::Problem::UnknownEncoding(name) => self.i18n.charset_unknown(
+                &display::neutralize_bidi(name),
+                &charset_command::supported_names(),
             ),
-            charset_command::Problem::Usage => self.i18n.text("charset_usage"),
+            charset_command::Problem::Usage => self.i18n.text(Key::CharsetUsage),
         }
     }
 
@@ -4133,10 +4121,10 @@ impl ChatWindow {
     fn run_help(&mut self, request: help_command::Request) -> Result<(), String> {
         let network = self
             .selected_network_id()
-            .ok_or_else(|| self.i18n.text("not_connected"))?;
+            .ok_or_else(|| self.i18n.text(Key::NotConnected))?;
         let text = match request {
-            help_command::Request::List => self.i18n.text("help_text"),
-            help_command::Request::Usage => self.i18n.text("help_usage"),
+            help_command::Request::List => self.i18n.text(Key::HelpText),
+            help_command::Request::Usage => self.i18n.text(Key::HelpUsage),
         };
         for line in text.lines() {
             self.state.append_server_message(network, line.to_owned());
@@ -4153,7 +4141,7 @@ impl ChatWindow {
         request: charset_command::Request,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let not_channel = || self.i18n.text("charset_not_channel");
+        let not_channel = || self.i18n.text(Key::CharsetNotChannel);
         let channel = self
             .state
             .selected_channel()
@@ -4175,26 +4163,20 @@ impl ChatWindow {
         // An encoding with where it comes from.
         let describe = |side: Option<cayenchat_storage::TextEncoding>| {
             let (encoding, origin) = match side {
-                Some(encoding) => (encoding, "charset_channel"),
-                None => (server, "charset_server"),
+                Some(encoding) => (encoding, Key::CharsetChannel),
+                None => (server, Key::CharsetServer),
             };
             format!("{} ({})", encoding.label(), self.i18n.text(origin))
         };
         let report = match request {
-            charset_command::Request::Help => self.i18n.format(
-                "charset_help",
-                &[("encodings", &charset_command::supported_names())],
-            ),
+            charset_command::Request::Help => {
+                self.i18n.charset_help(&charset_command::supported_names())
+            }
             charset_command::Request::Show => {
                 let (decode, encode) = charset_command::apply(request, current.as_ref());
-                let mut shown = self.i18n.format(
-                    "charset_show",
-                    &[
-                        ("channel", &shown_name),
-                        ("decode", &describe(decode)),
-                        ("encode", &describe(encode)),
-                    ],
-                );
+                let mut shown =
+                    self.i18n
+                        .charset_show(&shown_name, &describe(decode), &describe(encode));
                 // On a UTF8ONLY connection the saved values are not in effect.
                 let ignored = [decode, encode]
                     .into_iter()
@@ -4207,7 +4189,7 @@ impl ChatWindow {
                     .is_some_and(|connection| connection.utf8_only());
                 if ignored && utf8_only {
                     shown.push(' ');
-                    shown.push_str(&self.i18n.text("charset_note_utf8only"));
+                    shown.push_str(&self.i18n.text(Key::CharsetNoteUtf8only));
                 }
                 shown
             }
@@ -4216,8 +4198,7 @@ impl ChatWindow {
                     .as_ref()
                     .is_none_or(|entry| entry.decode.is_none() && entry.encode.is_none()) =>
             {
-                self.i18n
-                    .format("charset_reset_none", &[("channel", &shown_name)])
+                self.i18n.charset_reset_none(&shown_name)
             }
             charset_command::Request::Reset | charset_command::Request::Set { .. } => {
                 let (decode, encode) = charset_command::apply(request, current.as_ref());
@@ -4239,7 +4220,7 @@ impl ChatWindow {
                         .set_channel_encoding(&name, label(decode), label(encode), live_char_refs)
                         .map_err(|error| {
                             if connection.utf8_only() {
-                                self.i18n.text("charset_utf8only")
+                                self.i18n.text(Key::CharsetUtf8only)
                             } else {
                                 error
                             }
@@ -4305,19 +4286,10 @@ impl ChatWindow {
                     }
                 }
                 if decode.is_none() && encode.is_none() {
-                    self.i18n.format(
-                        "charset_reset",
-                        &[("channel", &shown_name), ("encoding", server.label())],
-                    )
+                    self.i18n.charset_reset(&shown_name, server.label())
                 } else {
-                    self.i18n.format(
-                        "charset_set",
-                        &[
-                            ("channel", &shown_name),
-                            ("decode", &describe(decode)),
-                            ("encode", &describe(encode)),
-                        ],
-                    )
+                    self.i18n
+                        .charset_set(&shown_name, &describe(decode), &describe(encode))
                 }
             }
         };
@@ -4491,7 +4463,7 @@ impl ChatWindow {
                 cx.activate(true);
             }
             Err(error) => {
-                let message = self.i18n.format("whois_open_failed", &[("error", &error)]);
+                let message = self.i18n.whois_open_failed(&error);
                 self.report(Some(message), cx);
             }
         }
@@ -4566,11 +4538,11 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let placeholder = self.i18n.text(match kind {
-            MemberPromptKind::PrivateMessage => "member_message_placeholder",
-            MemberPromptKind::Invite | MemberPromptKind::Join => "member_channel_placeholder",
-            MemberPromptKind::Nick => "nickname",
-            MemberPromptKind::Mode => "channel_mode_placeholder",
-            MemberPromptKind::Topic => "channel_topic_placeholder",
+            MemberPromptKind::PrivateMessage => Key::MemberMessagePlaceholder,
+            MemberPromptKind::Invite | MemberPromptKind::Join => Key::MemberChannelPlaceholder,
+            MemberPromptKind::Nick => Key::Nickname,
+            MemberPromptKind::Mode => Key::ChannelModePlaceholder,
+            MemberPromptKind::Topic => Key::ChannelTopicPlaceholder,
         });
         // A new nickname starts from the current one, all selected, so a
         // small change is a small edit and typing replaces it.
@@ -4621,7 +4593,7 @@ impl ChatWindow {
                 .update(cx, |input, cx| input.set_text(&suggestion, cx));
             return;
         }
-        let placeholder = self.i18n.text("nick_prompt_placeholder");
+        let placeholder = self.i18n.text(Key::NickPromptPlaceholder);
         let input = cx.new(|cx| TextInput::new_field(&placeholder, &suggestion, false, cx));
         self.nick_prompts.push(NickPrompt {
             network,
@@ -4643,10 +4615,10 @@ impl ChatWindow {
     ) -> Result<(), String> {
         let nickname = nickname.trim().to_owned();
         if nickname.is_empty() {
-            return Err(self.i18n.text("nick_prompt_required"));
+            return Err(self.i18n.text(Key::NickPromptRequired));
         }
         let Some(session) = self.sessions.get_mut(&network) else {
-            return Err(self.i18n.text("not_connected"));
+            return Err(self.i18n.text(Key::NotConnected));
         };
         if let Some(connection) = &session.irc {
             connection.change_nickname(&nickname)?;
@@ -4659,11 +4631,8 @@ impl ChatWindow {
             session.retry_attempt = 0;
             session.retry_token += 1;
         }
-        self.state.append_server_message(
-            network,
-            self.i18n
-                .format("event_nick_retry", &[("nickname", &nickname)]),
-        );
+        self.state
+            .append_server_message(network, self.i18n.event_nick_retry(&nickname));
         if closed {
             // The user submitted this nickname, so a failure is announced.
             // Only this attempt registers with the chosen nickname; the kept
@@ -4777,7 +4746,7 @@ impl ChatWindow {
             match self.registered_connection(network) {
                 Ok(connection) => match kind {
                     MemberPromptKind::PrivateMessage if value.trim().is_empty() => {
-                        Err(self.i18n.text("member_message_required"))
+                        Err(self.i18n.text(Key::MemberMessageRequired))
                     }
                     MemberPromptKind::PrivateMessage => {
                         connection.send_private_message(&nickname, &value, false)
@@ -4789,24 +4758,24 @@ impl ChatWindow {
                         },
                     ),
                     MemberPromptKind::Join if value.trim().is_empty() => {
-                        Err(self.i18n.text("channel_join_required"))
+                        Err(self.i18n.text(Key::ChannelJoinRequired))
                     }
                     MemberPromptKind::Join => {
                         connection.send_command(&format!("/join {}", value.trim()), None)
                     }
                     MemberPromptKind::Nick if value.trim().is_empty() => {
-                        Err(self.i18n.text("nickname_change_required"))
+                        Err(self.i18n.text(Key::NicknameChangeRequired))
                     }
                     MemberPromptKind::Nick => connection.change_nickname(value.trim()),
                     // The prompt's nickname is the channel. The value is not
                     // echoed anywhere: a mode may carry a channel key.
                     MemberPromptKind::Mode if value.trim().is_empty() => {
-                        Err(self.i18n.text("channel_mode_required"))
+                        Err(self.i18n.text(Key::ChannelModeRequired))
                     }
                     MemberPromptKind::Mode => connection
                         .send_command(&format!("/mode {} {}", nickname, value.trim()), None),
                     MemberPromptKind::Topic if value.trim().is_empty() => {
-                        Err(self.i18n.text("channel_topic_required"))
+                        Err(self.i18n.text(Key::ChannelTopicRequired))
                     }
                     MemberPromptKind::Topic => connection
                         .send_command(&format!("/topic {} :{}", nickname, value.trim()), None),
@@ -4960,7 +4929,7 @@ impl ChatWindow {
                 display_id,
                 window_min_size: Some(min_size),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(self.i18n.text("settings_title").into()),
+                    title: Some(self.i18n.text(Key::SettingsTitle).into()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -4994,9 +4963,7 @@ impl ChatWindow {
                 self.settings_window = Some(handle)
             }
             Err(error) => {
-                let message = self
-                    .i18n
-                    .format("settings_open_failed", &[("error", &error.to_string())]);
+                let message = self.i18n.settings_open_failed(&error.to_string());
                 self.report(Some(message), cx);
             }
         }
@@ -5852,7 +5819,7 @@ impl ChatWindow {
             } else if refused {
                 // Retrying rejected credentials risks account lockout or a ban.
                 self.state
-                    .append_server_message(network, self.i18n.text("event_retry_refused"));
+                    .append_server_message(network, self.i18n.text(Key::EventRetryRefused));
             } else {
                 self.schedule_retry(network, cx);
             }
@@ -5892,7 +5859,7 @@ impl ChatWindow {
                 self.state
                     .set_status(network, ConnectionStatus::TransportConnected);
                 self.state
-                    .append_server_message(network, self.i18n.text("event_transport_connected"));
+                    .append_server_message(network, self.i18n.text(Key::EventTransportConnected));
             }
             Event::Registered { nickname } => {
                 // A new connection: nobody's avatar is known yet.
@@ -5904,11 +5871,8 @@ impl ChatWindow {
                     session.own_nickname = Some(nickname.clone());
                 }
                 self.state.set_status(network, ConnectionStatus::Registered);
-                self.state.append_server_message(
-                    network,
-                    self.i18n
-                        .format("event_registered", &[("nickname", &nickname)]),
-                );
+                self.state
+                    .append_server_message(network, self.i18n.event_registered(&nickname));
             }
             Event::Joined { channel } | Event::JoinedReplayed { channel } => {
                 let folded = self.state.casemapping(network).fold(&channel);
@@ -5920,31 +5884,29 @@ impl ChatWindow {
                 if !replayed {
                     self.join_confirmed_switch(network, &channel);
                 }
-                self.state.append_server_message(
-                    network,
-                    self.i18n.format("event_joined", &[("channel", &channel)]),
-                );
+                self.state
+                    .append_server_message(network, self.i18n.event_joined(&channel));
             }
             Event::ChannelModes { channel, flags } => {
                 self.state.set_channel_modes(network, &channel, &flags);
             }
             Event::OpRegain { channel, status } => {
                 let key = match status {
-                    OpRegainStatus::Rejoining => "event_op_regain_rejoining",
+                    OpRegainStatus::Rejoining => Key::EventOpRegainRejoining,
                     OpRegainStatus::Regained { modes, topic } => match (modes, topic) {
-                        (true, true) => "event_op_regained_modes_topic",
-                        (true, false) => "event_op_regained_modes",
-                        (false, true) => "event_op_regained_topic",
-                        (false, false) => "event_op_regained",
+                        (true, true) => Key::EventOpRegainedModesTopic,
+                        (true, false) => Key::EventOpRegainedModes,
+                        (false, true) => Key::EventOpRegainedTopic,
+                        (false, false) => Key::EventOpRegained,
                     },
                     OpRegainStatus::RestoreFailed { modes, topic } => match (modes, topic) {
-                        (true, true) => "event_op_restore_failed_modes_topic",
-                        (true, false) => "event_op_restore_failed_modes",
-                        _ => "event_op_restore_failed_topic",
+                        (true, true) => Key::EventOpRestoreFailedModesTopic,
+                        (true, false) => Key::EventOpRestoreFailedModes,
+                        _ => Key::EventOpRestoreFailedTopic,
                     },
-                    OpRegainStatus::TopicTooLong => "event_op_topic_too_long",
-                    OpRegainStatus::NotRegained => "event_op_not_regained",
-                    OpRegainStatus::RejoinFailed => "event_op_rejoin_failed",
+                    OpRegainStatus::TopicTooLong => Key::EventOpTopicTooLong,
+                    OpRegainStatus::NotRegained => Key::EventOpNotRegained,
+                    OpRegainStatus::RejoinFailed => Key::EventOpRejoinFailed,
                 };
                 self.state.append_server_message(
                     network,
@@ -5957,20 +5919,15 @@ impl ChatWindow {
                     session.pending_parts.remove(&folded);
                 }
                 self.state.parted_channel(network, &channel);
-                self.state.append_server_message(
-                    network,
-                    self.i18n.format("event_parted", &[("channel", &channel)]),
-                );
+                self.state
+                    .append_server_message(network, self.i18n.event_parted(&channel));
             }
             Event::NickChanged { nickname } => {
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.own_nickname = Some(nickname.clone());
                 }
-                self.state.append_server_message(
-                    network,
-                    self.i18n
-                        .format("event_nick_changed", &[("nickname", &nickname)]),
-                );
+                self.state
+                    .append_server_message(network, self.i18n.event_nick_changed(&nickname));
             }
             Event::ChannelMessage {
                 channel,
@@ -6369,9 +6326,9 @@ impl ChatWindow {
             Event::ServerLine(line) => self.state.append_server_message(network, line),
             Event::SendFailed { command, reason } => {
                 let key = if command {
-                    "event_command_failed"
+                    Key::EventCommandFailed
                 } else {
-                    "event_send_failed"
+                    Key::EventSendFailed
                 };
                 let reason = self.i18n.reason(reason);
                 let line = self.i18n.format(key, &[("reason", &reason)]);
@@ -6406,19 +6363,16 @@ impl ChatWindow {
                 }
             }
             Event::RealNameChanged { realname } => {
-                let line = self
-                    .i18n
-                    .format("event_realname_changed", &[("realname", &realname)]);
+                let line = self.i18n.event_realname_changed(&realname);
                 self.state.append_server_message(network, line);
             }
             Event::RealNameFailed(failure) => {
                 let line = match failure {
-                    RealNameFailure::Unsupported => self.i18n.text("event_realname_unsupported"),
-                    RealNameFailure::Busy => self.i18n.text("event_realname_busy"),
+                    RealNameFailure::Unsupported => self.i18n.text(Key::EventRealnameUnsupported),
+                    RealNameFailure::Busy => self.i18n.text(Key::EventRealnameBusy),
                     RealNameFailure::Rejected(reason) => {
                         let reason = self.i18n.reason(reason);
-                        self.i18n
-                            .format("event_realname_rejected", &[("reason", &reason)])
+                        self.i18n.event_realname_rejected(&reason)
                     }
                 };
                 self.state.append_server_message(network, line);
@@ -6442,7 +6396,9 @@ impl ChatWindow {
                     .get_mut(&network)
                     .is_some_and(|session| session.pending_whois.remove(&key.1));
                 if requested && !info.found() && !self.whois_windows.contains_key(&key) {
-                    let message = self.i18n.format_nickname("whois_not_found", &info.nickname);
+                    let message = self
+                        .i18n
+                        .format_nickname(Key::WhoisNotFound, &info.nickname);
                     self.raise_error(Some(network), message, notices::Origin::User, cx);
                 }
                 if requested || self.whois_windows.contains_key(&key) {
@@ -6479,11 +6435,8 @@ impl ChatWindow {
                 } else if cayenchat_irc_core::valid_nickname(&channel) {
                     self.append_own_private(network, &channel, shown, kind, MessageMeta::live());
                 } else {
-                    self.state.append_server_message(
-                        network,
-                        self.i18n
-                            .format("event_message_queued", &[("channel", &channel)]),
-                    );
+                    self.state
+                        .append_server_message(network, self.i18n.event_message_queued(&channel));
                 }
                 // Our line is logged once the server's echo confirms it, or
                 // at once when the server sends none.
@@ -6570,17 +6523,12 @@ impl ChatWindow {
                     self.state.fail_message(id, sequence);
                 }
                 let reason = self.i18n.reason(reason);
-                let line = self
-                    .i18n
-                    .format("event_message_failed", &[("reason", &reason)]);
+                let line = self.i18n.event_message_failed(&reason);
                 self.state.append_server_message(network, line);
             }
             Event::NicknameRejected { nickname } => {
-                self.state.append_server_message(
-                    network,
-                    self.i18n
-                        .format("event_nick_rejected", &[("nickname", &nickname)]),
-                );
+                self.state
+                    .append_server_message(network, self.i18n.event_nick_rejected(&nickname));
             }
             Event::Disconnected(reason) | Event::Closed(reason) | Event::Refused(reason) => {
                 // Only a refusal (no automatic reconnect) needs the user; a
@@ -6590,7 +6538,7 @@ impl ChatWindow {
                 // A refused key has no dialog to ask again; the error says
                 // what to check.
                 let reason = if reason == cayenchat_irc_core::SASL_KEY_REFUSED {
-                    self.i18n.text("sasl_key_refused")
+                    self.i18n.text(Key::SaslKeyRefused)
                 } else {
                     reason
                 };
@@ -6725,22 +6673,22 @@ impl ChatWindow {
             if network.and_then(|network| self.state.status(network))
                 != Some(&ConnectionStatus::Registered)
             {
-                Err(self.i18n.text("wait_registration"))
+                Err(self.i18n.text(Key::WaitRegistration))
             } else if text.starts_with('/') {
                 connection.send_command(&text, selected.map(|channel| channel.name.as_str()))
             } else if let Some(channel) = selected {
                 if !self.state.is_active_channel(channel.id) {
-                    Err(self.i18n.text("wait_join"))
+                    Err(self.i18n.text(Key::WaitJoin))
                 } else if channel.is_private() {
                     connection.send_private_message(&channel.name, &text, notice)
                 } else {
                     connection.send_message(&channel.name, &text, notice)
                 }
             } else {
-                Err(self.i18n.text("select_channel"))
+                Err(self.i18n.text(Key::SelectChannel))
             }
         } else {
-            Err(self.i18n.text("not_connected"))
+            Err(self.i18n.text(Key::NotConnected))
         };
         match result {
             Ok(()) => {
@@ -6924,9 +6872,9 @@ enum Submit {
 /// The hint in an empty draft, naming the key that sends.
 fn draft_placeholder(i18n: &Localizer, send_key: SendKey) -> String {
     i18n.text(match send_key {
-        SendKey::Enter => "draft_placeholder",
-        SendKey::CtrlEnter => "draft_placeholder_ctrl_enter",
-        SendKey::DoubleEnter => "draft_placeholder_double_enter",
+        SendKey::Enter => Key::DraftPlaceholder,
+        SendKey::CtrlEnter => Key::DraftPlaceholderCtrlEnter,
+        SendKey::DoubleEnter => Key::DraftPlaceholderDoubleEnter,
     })
 }
 
@@ -7731,7 +7679,7 @@ impl ChatWindow {
                     _ => ("unlink", theme.text_muted),
                 };
                 let status_tip: SharedString = match self.state.status(server_id) {
-                    None => self.i18n.text("status_not_connected").into(),
+                    None => self.i18n.text(Key::StatusNotConnected).into(),
                     status => self.status_text(status).into(),
                 };
                 div()
@@ -8280,7 +8228,7 @@ impl ChatWindow {
             .on_click(cx.listener(|this, _, _, cx| this.scroll_channel_log_to_latest(cx)))
             .tooltip(move |_, cx| {
                 let name = chat
-                    .read_with(cx, |chat, _| chat.i18n.text("shortcut_scroll_to_latest"))
+                    .read_with(cx, |chat, _| chat.i18n.text(Key::ShortcutScrollToLatest))
                     .unwrap_or_default();
                 let text = toolbar::action_tooltip(&name, "scroll_to_latest", cx);
                 cx.new(|_| tooltip::TextTooltip(text.into())).into()
@@ -8584,7 +8532,7 @@ impl ChatWindow {
                                 .border_1()
                                 .border_color(border)
                                 .cursor_pointer()
-                                .child(self.i18n.text("upload_cancel"))
+                                .child(self.i18n.text(Key::UploadCancel))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.cancel_upload(window, cx)
                                 })),
@@ -8726,9 +8674,9 @@ impl ChatWindow {
                 let registered = self.registered_connection(network).is_ok();
                 // A server not connected in this run offers Connect, not Reconnect.
                 let connect_key = if session.is_some_and(ServerSession::used) {
-                    "reconnect"
+                    Key::Reconnect
                 } else {
-                    "connect"
+                    Key::Connect
                 };
                 div()
                     .id("server-context-menu")
@@ -8759,7 +8707,7 @@ impl ChatWindow {
                             .id("server-menu-disconnect")
                             .px_2()
                             .py_1()
-                            .child(self.i18n.text("disconnect"))
+                            .child(self.i18n.text(Key::Disconnect))
                             .when(can_disconnect, |d| {
                                 d.cursor_pointer()
                                     .hover(|d| d.bg(theme.hover_strong))
@@ -8772,8 +8720,8 @@ impl ChatWindow {
                     .child(div().my_1().border_t_1().border_color(theme.separator))
                     .children(
                         [
-                            (MemberPromptKind::Join, "server_menu_join"),
-                            (MemberPromptKind::Nick, "server_menu_nick"),
+                            (MemberPromptKind::Join, Key::ServerMenuJoin),
+                            (MemberPromptKind::Nick, Key::ServerMenuNick),
                         ]
                         .into_iter()
                         .enumerate()
@@ -8801,13 +8749,13 @@ impl ChatWindow {
                             .py_1()
                             .cursor_pointer()
                             .hover(|d| d.bg(theme.hover_strong))
-                            .child(self.i18n.text("server_menu_settings"))
+                            .child(self.i18n.text(Key::ServerMenuSettings))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_server_settings(window, cx)
                             })),
                     )
                     .child(div().my_1().border_t_1().border_color(theme.separator))
-                    .children([(true, "tree_move_up"), (false, "tree_move_down")].map(
+                    .children([(true, Key::TreeMoveUp), (false, Key::TreeMoveDown)].map(
                         |(up, key)| {
                             let position = self
                                 .state
@@ -8818,7 +8766,7 @@ impl ChatWindow {
                             let enabled =
                                 position.is_some_and(|at| if up { at > 0 } else { at < last });
                             div()
-                                .id(key)
+                                .id(key.as_str())
                                 .px_2()
                                 .py_1()
                                 .child(self.i18n.text(key))
@@ -8846,14 +8794,14 @@ impl ChatWindow {
                     .border_color(border)
                     .shadow_md();
                 let moves = [
-                    (MoveTo::Up, "tree_move_up"),
-                    (MoveTo::Down, "tree_move_down"),
-                    (MoveTo::First, "tree_move_first"),
-                    (MoveTo::Last, "tree_move_last"),
+                    (MoveTo::Up, Key::TreeMoveUp),
+                    (MoveTo::Down, Key::TreeMoveDown),
+                    (MoveTo::First, Key::TreeMoveFirst),
+                    (MoveTo::Last, Key::TreeMoveLast),
                 ]
                 .map(|(to, key)| {
                     div()
-                        .id(key)
+                        .id(key.as_str())
                         .px_2()
                         .py_1()
                         .cursor_pointer()
@@ -8875,7 +8823,7 @@ impl ChatWindow {
                                 .py_1()
                                 .cursor_pointer()
                                 .hover(|d| d.bg(theme.hover_strong))
-                                .child(self.i18n.text("conversation_close"))
+                                .child(self.i18n.text(Key::ConversationClose))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.close_private_conversation(cx)
                                 })),
@@ -8884,7 +8832,7 @@ impl ChatWindow {
                         .children(moves)
                         .into_any_element();
                 }
-                for (join, key) in [(true, "channel_join"), (false, "channel_part")] {
+                for (join, key) in [(true, Key::ChannelJoin), (false, Key::ChannelPart)] {
                     let enabled = registered && menu.joined != join;
                     popup = popup.child(
                         div()
@@ -8915,7 +8863,7 @@ impl ChatWindow {
                             .py_1()
                             .cursor_pointer()
                             .hover(|d| d.bg(theme.hover_strong))
-                            .child(format!("{} ›", self.i18n.text("group_move")))
+                            .child(format!("{} ›", self.i18n.text(Key::GroupMove)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(menu) = this.channel_menu.as_mut() {
                                     menu.groups_open = true;
@@ -8931,7 +8879,7 @@ impl ChatWindow {
                                 .py_1()
                                 .cursor_pointer()
                                 .hover(|d| d.bg(theme.hover_strong))
-                                .child(self.i18n.text("group_return"))
+                                .child(self.i18n.text(Key::GroupReturn))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.return_menu_channel_to_server(cx)
                                 })),
@@ -8944,7 +8892,7 @@ impl ChatWindow {
                             .py_1()
                             .cursor_pointer()
                             .hover(|d| d.bg(theme.hover_strong))
-                            .child(self.i18n.text("channel_settings_menu"))
+                            .child(self.i18n.text(Key::ChannelSettingsMenu))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_channel_settings(window, cx)
                             })),
@@ -8960,26 +8908,26 @@ impl ChatWindow {
             if menu.translate.is_some() && self.translation.ready() {
                 groups.push(vec![(
                     LogMenuChoice::Translate,
-                    self.i18n.text("log_menu_translate"),
+                    self.i18n.text(Key::LogMenuTranslate),
                     true,
                 )]);
             }
             if menu.url.is_some() {
                 groups.push(vec![(
                     LogMenuChoice::CopyUrl,
-                    self.i18n.text("log_menu_copy_url"),
+                    self.i18n.text(Key::LogMenuCopyUrl),
                     true,
                 )]);
             }
             groups.push(vec![
                 (
                     LogMenuChoice::Copy,
-                    self.i18n.text("log_menu_copy"),
+                    self.i18n.text(Key::LogMenuCopy),
                     self.has_log_selection(menu.source),
                 ),
                 (
                     LogMenuChoice::Paste,
-                    self.i18n.text("log_menu_paste"),
+                    self.i18n.text(Key::LogMenuPaste),
                     menu.can_paste,
                 ),
             ]);
@@ -8987,25 +8935,25 @@ impl ChatWindow {
                 groups.push(vec![
                     (
                         LogMenuChoice::Mode,
-                        self.i18n.text("log_menu_mode"),
+                        self.i18n.text(Key::LogMenuMode),
                         registered,
                     ),
                     (
                         LogMenuChoice::Topic,
-                        self.i18n.text("log_menu_topic"),
+                        self.i18n.text(Key::LogMenuTopic),
                         registered,
                     ),
                 ]);
             }
             groups.push(vec![(
                 LogMenuChoice::Nick,
-                self.i18n.text("log_menu_nick"),
+                self.i18n.text(Key::LogMenuNick),
                 registered,
             )]);
             if let Some(sender) = &menu.sender {
                 groups.push(vec![(
                     LogMenuChoice::Private,
-                    self.i18n.format_nickname("log_menu_private", sender),
+                    self.i18n.format_nickname(Key::LogMenuPrivate, sender),
                     true,
                 )]);
             }
@@ -9056,18 +9004,19 @@ impl ChatWindow {
             if !menu.group.is_empty() {
                 use cayenchat_irc_core::MemberMode;
                 popup = popup
-                    .child(div().px_2().py_1().text_color(theme.text_secondary).child(
-                        self.i18n.format(
-                            "member_group_title",
-                            &[("count", &menu.group.len().to_string())],
-                        ),
-                    ))
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_color(theme.text_secondary)
+                            .child(self.i18n.member_group_title(&menu.group.len().to_string())),
+                    )
                     .child(div().my_1().border_t_1().border_color(theme.separator));
                 for (index, (mode, key)) in [
-                    (MemberMode::Op, "member_give_op"),
-                    (MemberMode::Deop, "member_deop"),
-                    (MemberMode::Voice, "member_give_voice"),
-                    (MemberMode::Devoice, "member_devoice"),
+                    (MemberMode::Op, Key::MemberGiveOp),
+                    (MemberMode::Deop, Key::MemberDeop),
+                    (MemberMode::Voice, Key::MemberGiveVoice),
+                    (MemberMode::Devoice, Key::MemberDevoice),
                 ]
                 .into_iter()
                 .enumerate()
@@ -9091,11 +9040,11 @@ impl ChatWindow {
                 return popup;
             }
             let choices = [
-                (MemberMenuChoice::Whois, "member_whois"),
-                (MemberMenuChoice::PrivateMessage, "member_private_message"),
-                (MemberMenuChoice::Invite, "member_invite"),
-                (MemberMenuChoice::GiveOp, "member_give_op"),
-                (MemberMenuChoice::Deop, "member_deop"),
+                (MemberMenuChoice::Whois, Key::MemberWhois),
+                (MemberMenuChoice::PrivateMessage, Key::MemberPrivateMessage),
+                (MemberMenuChoice::Invite, Key::MemberInvite),
+                (MemberMenuChoice::GiveOp, Key::MemberGiveOp),
+                (MemberMenuChoice::Deop, Key::MemberDeop),
             ];
             let shown = member_menu_choice_count(menu.private, choices.len());
             for (index, (choice, key)) in choices.into_iter().take(shown).enumerate() {
@@ -9158,7 +9107,7 @@ impl ChatWindow {
                 .justify_between()
                 .px_2()
                 .py_1()
-                .child(self.i18n.text("member_ctcp"))
+                .child(self.i18n.text(Key::MemberCtcp))
                 .child(channel_groups::tree_icon(
                     "chevron-right",
                     if enabled {
@@ -9231,7 +9180,7 @@ impl ChatWindow {
                             .id("member-menu-nick")
                             .px_2()
                             .py_1()
-                            .child(self.i18n.text("server_menu_nick"))
+                            .child(self.i18n.text(Key::ServerMenuNick))
                             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                                 if *hovered {
                                     this.set_member_ctcp_open(false, cx);
@@ -9265,11 +9214,11 @@ impl ChatWindow {
                 )
             });
             let submit = self.i18n.text(match prompt.kind {
-                MemberPromptKind::Join => "channel_join",
+                MemberPromptKind::Join => Key::ChannelJoin,
                 MemberPromptKind::Nick | MemberPromptKind::Mode | MemberPromptKind::Topic => {
-                    "nickname_change_submit"
+                    Key::NicknameChangeSubmit
                 }
-                MemberPromptKind::PrivateMessage | MemberPromptKind::Invite => "member_submit",
+                MemberPromptKind::PrivateMessage | MemberPromptKind::Invite => Key::MemberSubmit,
             });
             div()
                 .id("member-prompt")
@@ -9317,7 +9266,7 @@ impl ChatWindow {
                                 .border_1()
                                 .border_color(border)
                                 .cursor_pointer()
-                                .child(self.i18n.text("cancel"))
+                                .child(self.i18n.text(Key::Cancel))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.cancel_member_prompt(window, cx)
                                 })),
@@ -9495,7 +9444,7 @@ impl ChatWindow {
             let server = self.prompt_server_label(network);
             let title = self
                 .i18n
-                .format_nickname("nick_prompt_title", &prompt.rejected);
+                .format_nickname(Key::NickPromptTitle, &prompt.rejected);
             dialog = dialog
                 .when(index > 0, |d| {
                     d.child(div().border_t_1().border_color(theme.separator))
@@ -9520,7 +9469,7 @@ impl ChatWindow {
                                         .py_1()
                                         .bg(theme.selected)
                                         .cursor_pointer()
-                                        .child(self.i18n.text("nick_prompt_submit"))
+                                        .child(self.i18n.text(Key::NickPromptSubmit))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.submit_nick_prompt(network, window, cx)
                                         })),
@@ -9533,7 +9482,7 @@ impl ChatWindow {
                                         .border_1()
                                         .border_color(border)
                                         .cursor_pointer()
-                                        .child(self.i18n.text("nick_prompt_cancel"))
+                                        .child(self.i18n.text(Key::NickPromptCancel))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.cancel_nick_prompt(network, window, cx)
                                         })),
@@ -9933,8 +9882,8 @@ impl ChatWindow {
                     Some(network) => self.status_text(self.state.status(network)),
                     None => format!(
                         "{} — {}",
-                        self.i18n.text("no_servers"),
-                        self.i18n.text("no_servers_hint")
+                        self.i18n.text(Key::NoServers),
+                        self.i18n.text(Key::NoServersHint)
                     ),
                 };
                 div()
@@ -10209,8 +10158,8 @@ impl ChatWindow {
         // Only rows with decoded references pay for the bubble's texts.
         let labels = (!originals.is_empty()).then(|| {
             (
-                self.i18n.text("char_ref_origin"),
-                self.i18n.text("copy_original_text"),
+                self.i18n.text(Key::CharRefOrigin),
+                self.i18n.text(Key::CopyOriginalText),
             )
         });
         // While the log menu is open the hover bubbles are left out (a
@@ -11042,19 +10991,19 @@ fn open_about(cx: &mut App) {
 /// Access keys for the menus of `app_menus` on Windows and Linux (File,
 /// Connection, Edit, View, Help), taken from the locale.
 fn menu_access_keys(i18n: &Localizer) -> menu_bar::AccessKeys {
-    let key = |id: &str| i18n.text(id).chars().next().map(|c| c.to_ascii_lowercase());
+    let key = |id: Key| i18n.text(id).chars().next().map(|c| c.to_ascii_lowercase());
     menu_bar::AccessKeys {
         keys: [
-            "menu_file_key",
-            "menu_connection_key",
-            "menu_edit_key",
-            "menu_view_key",
-            "menu_help_key",
+            Key::MenuFileKey,
+            Key::MenuConnectionKey,
+            Key::MenuEditKey,
+            Key::MenuViewKey,
+            Key::MenuHelpKey,
         ]
         .into_iter()
         .map(key)
         .collect(),
-        suffix: i18n.text("menu_access_suffix") == "yes",
+        suffix: i18n.text(Key::MenuAccessSuffix) == "yes",
     }
 }
 
@@ -11072,24 +11021,24 @@ fn app_menus(
     let mut app_items = Vec::new();
     #[cfg(target_os = "macos")]
     app_items.extend([
-        MenuItem::action(i18n.text("menu_about"), About),
+        MenuItem::action(i18n.text(Key::MenuAbout), About),
         MenuItem::separator(),
     ]);
     app_items.extend([
-        MenuItem::action(i18n.text("menu_settings"), OpenSettings),
-        MenuItem::action(i18n.text("menu_export_settings"), ExportSettings),
-        MenuItem::action(i18n.text("menu_import_settings"), ImportSettings),
+        MenuItem::action(i18n.text(Key::MenuSettings), OpenSettings),
+        MenuItem::action(i18n.text(Key::MenuExportSettings), ExportSettings),
+        MenuItem::action(i18n.text(Key::MenuImportSettings), ImportSettings),
         MenuItem::separator(),
     ]);
     #[cfg(target_os = "macos")]
     app_items.extend([
-        MenuItem::os_submenu(i18n.text("menu_services"), SystemMenuType::Services),
+        MenuItem::os_submenu(i18n.text(Key::MenuServices), SystemMenuType::Services),
         MenuItem::separator(),
     ]);
     let (app_menu_name, quit_label) = if cfg!(target_os = "macos") {
-        ("CayenChat".to_owned(), "menu_quit")
+        ("CayenChat".to_owned(), Key::MenuQuit)
     } else {
-        (i18n.text("menu_file"), "menu_exit")
+        (i18n.text(Key::MenuFile), Key::MenuExit)
     };
     app_items.push(MenuItem::action(i18n.text(quit_label), Quit));
     let mut view_items = Vec::new();
@@ -11097,9 +11046,9 @@ fn app_menus(
     #[cfg(not(target_os = "macos"))]
     view_items.push(MenuItem::action(
         i18n.text(if menu_bar_hidden {
-            "menu_show_menu_bar"
+            Key::MenuShowMenuBar
         } else {
-            "menu_hide_menu_bar"
+            Key::MenuHideMenuBar
         }),
         ToggleMenuBar,
     ));
@@ -11108,18 +11057,18 @@ fn app_menus(
     view_items.extend([
         MenuItem::action(
             i18n.text(if toolbar_shown {
-                "menu_hide_toolbar"
+                Key::MenuHideToolbar
             } else {
-                "menu_show_toolbar"
+                Key::MenuShowToolbar
             }),
             ToggleToolbar,
         ),
         MenuItem::separator(),
         MenuItem::action(
             if debug_enabled {
-                i18n.text("menu_hide_diagnostics")
+                i18n.text(Key::MenuHideDiagnostics)
             } else {
-                i18n.text("menu_show_diagnostics")
+                i18n.text(Key::MenuShowDiagnostics)
             },
             ToggleDebug,
         ),
@@ -11133,31 +11082,31 @@ fn app_menus(
             menu_type: None,
         },
         Menu {
-            name: i18n.text("menu_connection").into(),
+            name: i18n.text(Key::MenuConnection).into(),
             items: vec![
-                MenuItem::action(i18n.text("connect"), Connect),
-                MenuItem::action(i18n.text("disconnect"), Disconnect),
-                MenuItem::action(i18n.text("reconnect"), Reconnect),
+                MenuItem::action(i18n.text(Key::Connect), Connect),
+                MenuItem::action(i18n.text(Key::Disconnect), Disconnect),
+                MenuItem::action(i18n.text(Key::Reconnect), Reconnect),
             ],
             disabled: false,
             menu_type: None,
         },
         Menu {
-            name: i18n.text("menu_edit").into(),
+            name: i18n.text(Key::MenuEdit).into(),
             items: vec![
-                MenuItem::action(i18n.text("menu_undo"), input::Undo),
-                MenuItem::action(i18n.text("menu_redo"), input::Redo),
+                MenuItem::action(i18n.text(Key::MenuUndo), input::Undo),
+                MenuItem::action(i18n.text(Key::MenuRedo), input::Redo),
                 MenuItem::separator(),
-                MenuItem::action(i18n.text("menu_cut"), input::Cut),
-                MenuItem::action(i18n.text("menu_copy"), input::Copy),
-                MenuItem::action(i18n.text("menu_paste"), input::Paste),
-                MenuItem::action(i18n.text("menu_select_all"), input::SelectAll),
+                MenuItem::action(i18n.text(Key::MenuCut), input::Cut),
+                MenuItem::action(i18n.text(Key::MenuCopy), input::Copy),
+                MenuItem::action(i18n.text(Key::MenuPaste), input::Paste),
+                MenuItem::action(i18n.text(Key::MenuSelectAll), input::SelectAll),
             ],
             disabled: false,
             menu_type: None,
         },
         Menu {
-            name: i18n.text("menu_view").into(),
+            name: i18n.text(Key::MenuView).into(),
             items: view_items,
             disabled: false,
             menu_type: None,
@@ -11165,8 +11114,8 @@ fn app_menus(
     ];
     #[cfg(not(target_os = "macos"))]
     menus.push(Menu {
-        name: i18n.text("menu_help").into(),
-        items: vec![MenuItem::action(i18n.text("menu_about"), About)],
+        name: i18n.text(Key::MenuHelp).into(),
+        items: vec![MenuItem::action(i18n.text(Key::MenuAbout), About)],
         disabled: false,
         menu_type: None,
     });
@@ -11174,10 +11123,10 @@ fn app_menus(
     // and the like to it, so it holds just Minimize and Zoom.
     #[cfg(target_os = "macos")]
     menus.push(Menu {
-        name: i18n.text("menu_window").into(),
+        name: i18n.text(Key::MenuWindow).into(),
         items: vec![
-            MenuItem::action(i18n.text("menu_minimize"), MinimizeWindow),
-            MenuItem::action(i18n.text("menu_zoom"), ZoomWindow),
+            MenuItem::action(i18n.text(Key::MenuMinimize), MinimizeWindow),
+            MenuItem::action(i18n.text(Key::MenuZoom), ZoomWindow),
         ],
         disabled: false,
         menu_type: Some(SystemMenuType::Window),
@@ -11482,7 +11431,7 @@ fn load_settings_at_startup() -> (Settings, Option<String>, bool) {
     let i18n = Localizer::new(saved.language);
     let logging_error = diagnostics::configure(&saved.experimental)
         .err()
-        .map(|error| i18n.format("debug_log_error", &[("error", &error)]));
+        .map(|error| i18n.debug_log_error(&error));
     let notice = logging_error;
     (saved, notice, first_run)
 }

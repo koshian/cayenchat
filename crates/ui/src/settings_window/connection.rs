@@ -8,6 +8,7 @@
 //! through `SettingField::render` / `SettingItem::render`. Saving,
 //! validation and the secrets stay with the form, as before.
 
+use crate::localization::Key;
 use gpui::{Axis, EntityInputHandler};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
 use gpui_component::{
@@ -39,48 +40,57 @@ impl SettingsWindow {
             .as_ref()
             .is_some_and(|profile| self.saved.profile(&profile.id).is_none());
         let intro = self.i18n.text(if adding {
-            "adding_server_intro"
+            Key::AddingServerIntro
         } else {
-            "connection_intro"
+            Key::ConnectionIntro
         });
         let mut groups = vec![group(
-            self.i18n.text("group_conn_server"),
+            self.i18n.text(Key::GroupConnServer),
             Some(intro),
             self.server_items(profile.as_ref(), adding, this, cx),
         )];
         if let Some(profile) = &profile {
             groups.extend([
                 group(
-                    self.i18n.text("group_conn_auth"),
+                    self.i18n.text(Key::GroupConnAuth),
                     None,
                     self.auth_items(profile, this),
                 ),
                 group(
-                    self.i18n.text("group_conn_identity"),
+                    self.i18n.text(Key::GroupConnIdentity),
                     None,
                     self.identity_items(profile, this),
                 ),
                 group(
-                    self.i18n.text("group_conn_messages"),
+                    self.i18n.text(Key::GroupConnMessages),
                     None,
                     vec![
-                        self.text_item(this, "quit_message", |form| &form.quit_message),
-                        self.text_item(this, "sleep_quit_message", |form| &form.sleep_quit_message),
-                        self.text_item(this, "part_message", |form| &form.part_message),
+                        self.text_item(this, Key::QuitMessage, Key::QuitMessageDesc, |form| {
+                            &form.quit_message
+                        }),
+                        self.text_item(
+                            this,
+                            Key::SleepQuitMessage,
+                            Key::SleepQuitMessageDesc,
+                            |form| &form.sleep_quit_message,
+                        ),
+                        self.text_item(this, Key::PartMessage, Key::PartMessageDesc, |form| {
+                            &form.part_message
+                        }),
                     ],
                 ),
                 group(
-                    self.i18n.text("group_conn_encoding"),
+                    self.i18n.text(Key::GroupConnEncoding),
                     None,
                     self.encoding_items(profile, this),
                 ),
                 group(
-                    self.i18n.text("group_conn_behavior"),
+                    self.i18n.text(Key::GroupConnBehavior),
                     None,
                     self.behavior_items(profile, this, cx),
                 ),
                 group(
-                    self.i18n.text("group_conn_avatars"),
+                    self.i18n.text(Key::GroupConnAvatars),
                     None,
                     self.avatar_items(profile, this),
                 ),
@@ -104,7 +114,8 @@ impl SettingsWindow {
     fn text_item(
         &self,
         this: &WeakEntity<Self>,
-        key: &str,
+        key: Key,
+        desc: Key,
         field: fn(&SettingsForm) -> &Entity<TextInput>,
     ) -> SettingItem {
         let title = self.i18n.text(key);
@@ -165,18 +176,15 @@ impl SettingsWindow {
                 }
             }),
         )
-        .english(&[
-            &self.i18n.text(key),
-            &self.i18n.text(&format!("{key}_desc")),
-        ])
-        .description(self.i18n.text(&format!("{key}_desc")))
+        .english(&[&self.i18n.text(key), &self.i18n.text(desc)])
+        .description(self.i18n.text(desc))
     }
 
     /// A line of text under a row, in the warning color or not.
     pub(crate) fn note_item(
         &self,
         this: &WeakEntity<Self>,
-        key: &str,
+        key: Key,
         warning: bool,
     ) -> SettingItem {
         self.note_text_item(this, self.i18n.text(key), warning)
@@ -206,7 +214,8 @@ impl SettingsWindow {
     fn profile_switch(
         &self,
         this: &WeakEntity<Self>,
-        key: &str,
+        key: Key,
+        desc: Key,
         on: bool,
         set: fn(&mut ServerProfile, bool),
     ) -> SettingItem {
@@ -225,18 +234,16 @@ impl SettingsWindow {
                 },
             ),
         )
-        .english(&[
-            &self.i18n.text(key),
-            &self.i18n.text(&format!("{key}_desc")),
-        ])
-        .description(self.i18n.text(&format!("{key}_desc")))
+        .english(&[&self.i18n.text(key), &self.i18n.text(desc)])
+        .description(self.i18n.text(desc))
     }
 
     /// A Kit switch whose change is made by `toggle` (a flip that may refuse).
     fn toggle_switch(
         &self,
         this: &WeakEntity<Self>,
-        key: &str,
+        key: Key,
+        desc: Key,
         on: bool,
         toggle: fn(&mut Self, &mut Context<Self>),
     ) -> SettingItem {
@@ -250,18 +257,16 @@ impl SettingsWindow {
                 },
             ),
         )
-        .english(&[
-            &self.i18n.text(key),
-            &self.i18n.text(&format!("{key}_desc")),
-        ])
-        .description(self.i18n.text(&format!("{key}_desc")))
+        .english(&[&self.i18n.text(key), &self.i18n.text(desc)])
+        .description(self.i18n.text(desc))
     }
 
     /// A Kit dropdown over `labels`; `pick` gets the index chosen.
     fn index_dropdown(
         &self,
         this: &WeakEntity<Self>,
-        key: &str,
+        key: Key,
+        desc: Key,
         labels: Vec<String>,
         current: usize,
         pick: impl Fn(&mut Self, usize, &mut Context<Self>) + 'static,
@@ -289,11 +294,8 @@ impl SettingsWindow {
                 },
             ),
         )
-        .english(&[
-            &self.i18n.text(key),
-            &self.i18n.text(&format!("{key}_desc")),
-        ])
-        .description(self.i18n.text(&format!("{key}_desc")))
+        .english(&[&self.i18n.text(key), &self.i18n.text(desc)])
+        .description(self.i18n.text(desc))
     }
 
     /// The server to edit, and its address.
@@ -314,10 +316,7 @@ impl SettingsWindow {
                 .map(|preset| {
                     (
                         SharedString::from(preset.host),
-                        SharedString::from(i18n.format(
-                            "preset_option",
-                            &[("name", preset.name), ("host", preset.host)],
-                        )),
+                        SharedString::from(i18n.preset_option(preset.name, preset.host)),
                     )
                 })
                 .collect();
@@ -346,7 +345,7 @@ impl SettingsWindow {
                     )
                 })
                 .collect();
-            options.push((ADD_SERVER.into(), i18n.text("add_server").into()));
+            options.push((ADD_SERVER.into(), i18n.text(Key::AddServer).into()));
             (
                 options,
                 profile
@@ -357,7 +356,7 @@ impl SettingsWindow {
         let target = this.clone();
         let mut items = vec![
             SettingItem::new(
-                i18n.text("destination"),
+                i18n.text(Key::Destination),
                 SettingField::scrollable_dropdown(
                     options,
                     move |_| current.clone(),
@@ -374,48 +373,62 @@ impl SettingsWindow {
                     },
                 ),
             )
-            .english(&[&i18n.text("destination"), &i18n.text("destination_desc")])
-            .description(i18n.text("destination_desc")),
+            .english(&[
+                &i18n.text(Key::Destination),
+                &i18n.text(Key::DestinationDesc),
+            ])
+            .description(i18n.text(Key::DestinationDesc)),
         ];
         let Some(profile) = profile else {
-            items.push(self.note_item(this, "no_servers_hint", false));
+            items.push(self.note_item(this, Key::NoServersHint, false));
             return items;
         };
-        items.push(self.text_item(this, "display_name", |form| &form.display_name));
-        items.push(self.text_item(this, "host", |form| &form.custom_host));
-        items.push(self.text_item(this, "port", |form| &form.port));
-        items.push(self.toggle_switch(this, "tls", profile.use_tls, Self::toggle_tls));
+        items.push(
+            self.text_item(this, Key::DisplayName, Key::DisplayNameDesc, |form| {
+                &form.display_name
+            }),
+        );
+        items.push(self.text_item(this, Key::Host, Key::HostDesc, |form| &form.custom_host));
+        items.push(self.text_item(this, Key::Port, Key::PortDesc, |form| &form.port));
+        items.push(self.toggle_switch(
+            this,
+            Key::Tls,
+            Key::TlsDesc,
+            profile.use_tls,
+            Self::toggle_tls,
+        ));
         if profile.use_tls {
             items.push(self.toggle_switch(
                 this,
-                "verify_certificates",
+                Key::VerifyCertificates,
+                Key::VerifyCertificatesDesc,
                 profile.verify_tls_certificates,
                 Self::toggle_certificate_verification,
             ));
             if !profile.verify_tls_certificates {
-                items.push(self.note_item(this, "certificate_warning", true));
+                items.push(self.note_item(this, Key::CertificateWarning, true));
             }
         }
         let registered = self.saved.profile(&profile.id).is_some();
         items.push(field_item(
             this,
             i18n.text(if registered {
-                "remove_server"
+                Key::RemoveServer
             } else {
-                "cancel_add_server"
+                Key::CancelAddServer
             }),
             i18n.text(if registered {
-                "remove_server_desc"
+                Key::RemoveServerDesc
             } else {
-                "cancel_add_server_desc"
+                Key::CancelAddServerDesc
             }),
             move |this, _, cx| {
                 settings_theme::button("remove-server", false, cx)
                     .text_color(settings_theme::palette(cx).warning)
                     .child(this.i18n.text(if registered {
-                        "remove_server_button"
+                        Key::RemoveServerButton
                     } else {
-                        "cancel"
+                        Key::Cancel
                     }))
                     .on_click(cx.listener(|this, _, window, cx| this.remove_server(window, cx)))
                     .into_any_element()
@@ -427,13 +440,18 @@ impl SettingsWindow {
     /// The server password and SASL.
     fn auth_items(&self, profile: &ServerProfile, this: &WeakEntity<Self>) -> Vec<SettingItem> {
         let i18n = &self.i18n;
-        let mut items = vec![self.credential_item(this, Credential::Server, "server_password")];
+        let mut items = vec![self.credential_item(
+            this,
+            Credential::Server,
+            Key::ServerPassword,
+            Key::ServerPasswordDesc,
+        )];
         if !profile.use_tls {
             let target = this.clone();
             let window = self.window;
             items.push(
                 SettingItem::new(
-                    i18n.text("plaintext_pass"),
+                    i18n.text(Key::PlaintextPass),
                     SettingField::switch(
                         {
                             let on = profile.allow_plaintext_pass;
@@ -453,21 +471,28 @@ impl SettingsWindow {
                     ),
                 )
                 .english(&[
-                    &i18n.text("plaintext_pass"),
-                    &i18n.text("plaintext_pass_desc"),
+                    &i18n.text(Key::PlaintextPass),
+                    &i18n.text(Key::PlaintextPassDesc),
                 ])
-                .description(i18n.text("plaintext_pass_desc")),
+                .description(i18n.text(Key::PlaintextPassDesc)),
             );
             if profile.allow_plaintext_pass {
-                items.push(self.note_item(this, "plaintext_pass_warning", true));
+                items.push(self.note_item(this, Key::PlaintextPassWarning, true));
             }
         }
-        items.push(self.toggle_switch(this, "sasl", profile.sasl_enabled, Self::toggle_sasl));
+        items.push(self.toggle_switch(
+            this,
+            Key::Sasl,
+            Key::SaslDesc,
+            profile.sasl_enabled,
+            Self::toggle_sasl,
+        ));
         let mechanisms = SaslMechanism::ALL;
         items.push(
             self.index_dropdown(
                 this,
-                "sasl_mechanism",
+                Key::SaslMechanism,
+                Key::SaslMechanismDesc,
                 mechanisms
                     .iter()
                     .map(|mechanism| mechanism.name().to_owned())
@@ -484,12 +509,21 @@ impl SettingsWindow {
             ),
         );
         if profile.sasl_enabled {
-            items.push(self.note_item(this, "sasl_tls_note", false));
-            items.push(self.text_item(this, "sasl_account", |form| &form.sasl_username));
+            items.push(self.note_item(this, Key::SaslTlsNote, false));
+            items.push(
+                self.text_item(this, Key::SaslAccount, Key::SaslAccountDesc, |form| {
+                    &form.sasl_username
+                }),
+            );
             if profile.sasl_mechanism.uses_key() {
                 items.extend(self.sasl_key_items(profile.sasl_key_saved, this));
             } else {
-                items.push(self.credential_item(this, Credential::Sasl, "sasl_password"));
+                items.push(self.credential_item(
+                    this,
+                    Credential::Sasl,
+                    Key::SaslPassword,
+                    Key::SaslPasswordDesc,
+                ));
             }
         }
         items
@@ -499,10 +533,13 @@ impl SettingsWindow {
     fn identity_items(&self, profile: &ServerProfile, this: &WeakEntity<Self>) -> Vec<SettingItem> {
         let collisions = NickCollision::ALL;
         vec![
-            self.text_item(this, "nickname", |form| &form.nickname),
+            self.text_item(this, Key::Nickname, Key::NicknameDesc, |form| {
+                &form.nickname
+            }),
             self.index_dropdown(
                 this,
-                "nick_collision",
+                Key::NickCollision,
+                Key::NickCollisionDesc,
                 collisions
                     .iter()
                     .map(|choice| self.i18n.text(nick_collision_key(*choice)))
@@ -521,10 +558,16 @@ impl SettingsWindow {
                     cx.notify();
                 },
             ),
-            self.text_item(this, "alt_nicks", |form| &form.alt_nicks),
-            self.note_item(this, "nick_collision_hint", false),
-            self.text_item(this, "username", |form| &form.username),
-            self.text_item(this, "realname", |form| &form.realname),
+            self.text_item(this, Key::AltNicks, Key::AltNicksDesc, |form| {
+                &form.alt_nicks
+            }),
+            self.note_item(this, Key::NickCollisionHint, false),
+            self.text_item(this, Key::Username, Key::UsernameDesc, |form| {
+                &form.username
+            }),
+            self.text_item(this, Key::Realname, Key::RealnameDesc, |form| {
+                &form.realname
+            }),
         ]
     }
 
@@ -534,7 +577,8 @@ impl SettingsWindow {
         vec![
             self.index_dropdown(
                 this,
-                "encoding",
+                Key::Encoding,
+                Key::EncodingDesc,
                 encodings
                     .iter()
                     .map(|encoding| encoding.label().to_owned())
@@ -553,13 +597,14 @@ impl SettingsWindow {
                     cx.notify();
                 },
             ),
-            self.note_item(this, "encoding_hint", false),
+            self.note_item(this, Key::EncodingHint, false),
             self.index_dropdown(
                 this,
-                "iso2022jp_char_refs",
+                Key::Iso2022jpCharRefs,
+                Key::Iso2022jpCharRefsDesc,
                 CHAR_REF_CHOICES
                     .iter()
-                    .map(|(_, key)| self.i18n.text(key))
+                    .map(|(_, key)| self.i18n.text(*key))
                     .collect(),
                 CHAR_REF_CHOICES
                     .iter()
@@ -575,7 +620,7 @@ impl SettingsWindow {
                     cx.notify();
                 },
             ),
-            self.note_item(this, "iso2022jp_char_refs_hint", false),
+            self.note_item(this, Key::Iso2022jpCharRefsHint, false),
         ]
     }
 
@@ -590,8 +635,8 @@ impl SettingsWindow {
         vec![
             field_item(
                 this,
-                self.i18n.text("auto_join_channels"),
-                self.i18n.text("auto_join_channels_desc"),
+                self.i18n.text(Key::AutoJoinChannels),
+                self.i18n.text(Key::AutoJoinChannelsDesc),
                 move |this, _, cx| {
                     div()
                         .flex()
@@ -602,7 +647,7 @@ impl SettingsWindow {
                         .child(div().id("auto-join-summary").child(summary.clone()))
                         .child(
                             settings_theme::button("auto-join-edit", false, cx)
-                                .child(this.i18n.text("auto_join_edit"))
+                                .child(this.i18n.text(Key::AutoJoinEdit))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_auto_join(window, cx)
                                 })),
@@ -612,14 +657,19 @@ impl SettingsWindow {
             ),
             self.profile_switch(
                 this,
-                "connect_on_startup",
+                Key::ConnectOnStartup,
+                Key::ConnectOnStartupDesc,
                 profile.connect_on_startup,
                 |profile, on| profile.connect_on_startup = on,
             ),
-            self.profile_switch(this, "regain_ops", profile.regain_ops, |profile, on| {
-                profile.regain_ops = on
-            }),
-            self.note_item(this, "regain_ops_hint", false),
+            self.profile_switch(
+                this,
+                Key::RegainOps,
+                Key::RegainOpsDesc,
+                profile.regain_ops,
+                |profile, on| profile.regain_ops = on,
+            ),
+            self.note_item(this, Key::RegainOpsHint, false),
         ]
     }
 
@@ -629,10 +679,14 @@ impl SettingsWindow {
         let reiwa = self.settings.values.appearance.reiwa_mode;
         let target = this.clone();
         vec![
-            self.profile_switch(this, "user_avatars", profile.user_avatars, |profile, on| {
-                profile.user_avatars = on
-            }),
-            self.note_item(this, "user_avatars_hint", false),
+            self.profile_switch(
+                this,
+                Key::UserAvatars,
+                Key::UserAvatarsDesc,
+                profile.user_avatars,
+                |profile, on| profile.user_avatars = on,
+            ),
+            self.note_item(this, Key::UserAvatarsHint, false),
             element_item(this, |this, window, cx| {
                 let profile = this.settings.values.selected_profile().cloned();
                 match profile {
@@ -644,7 +698,7 @@ impl SettingsWindow {
             }),
             // App-wide, so outside what belongs to this server alone.
             SettingItem::new(
-                self.i18n.text("reiwa_mode"),
+                self.i18n.text(Key::ReiwaMode),
                 SettingField::switch(
                     move |_| reiwa,
                     move |value, cx| {
@@ -656,10 +710,10 @@ impl SettingsWindow {
                 ),
             )
             .english(&[
-                &self.i18n.text("reiwa_mode"),
-                &self.i18n.text("reiwa_mode_global_desc"),
+                &self.i18n.text(Key::ReiwaMode),
+                &self.i18n.text(Key::ReiwaModeGlobalDesc),
             ])
-            .description(self.i18n.text("reiwa_mode_global_desc")),
+            .description(self.i18n.text(Key::ReiwaModeGlobalDesc)),
         ]
     }
 
@@ -684,7 +738,7 @@ impl SettingsWindow {
                     d.child(
                         div()
                             .text_color(theme.text_secondary)
-                            .child(this.i18n.text("ircv3_next_connection")),
+                            .child(this.i18n.text(Key::Ircv3NextConnection)),
                     )
                 })
                 .when(adding, |d| {
@@ -697,7 +751,7 @@ impl SettingsWindow {
                             .child(
                                 settings_theme::button("cancel-server-button", false, cx)
                                     .debug_selector(|| "cancel-server-button".into())
-                                    .child(this.i18n.text("cancel"))
+                                    .child(this.i18n.text(Key::Cancel))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         // Not while a save of this draft is on its way.
                                         if !this.store_busy() {
@@ -708,7 +762,7 @@ impl SettingsWindow {
                             .child(
                                 settings_theme::button("save-button", false, cx)
                                     .debug_selector(|| "save-button".into())
-                                    .child(this.i18n.text("save"))
+                                    .child(this.i18n.text(Key::Save))
                                     .on_click(cx.listener(|this, _, _, cx| this.save_servers(cx))),
                             ),
                     )
@@ -727,12 +781,13 @@ impl SettingsWindow {
         &self,
         this: &WeakEntity<Self>,
         which: Credential,
-        key: &'static str,
+        key: Key,
+        desc: Key,
     ) -> SettingItem {
         field_item(
             this,
             self.i18n.text(key),
-            self.i18n.text(&format!("{key}_desc")),
+            self.i18n.text(desc),
             move |this, _, cx| this.credential_controls(which, cx).into_any_element(),
         )
     }
@@ -748,17 +803,17 @@ impl SettingsWindow {
             .gap_2();
         if saved && !changing {
             return row
-                .child(self.i18n.text("credential_saved"))
+                .child(self.i18n.text(Key::CredentialSaved))
                 .child(
                     settings_theme::button(("credential-change", slot), false, cx)
-                        .child(self.i18n.text("credential_change"))
+                        .child(self.i18n.text(Key::CredentialChange))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.change_credential(which, window, cx)
                         })),
                 )
                 .child(
                     settings_theme::button(("credential-delete", slot), false, cx)
-                        .child(self.i18n.text("credential_delete"))
+                        .child(self.i18n.text(Key::CredentialDelete))
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.delete_credential(which, cx)),
                         ),
@@ -783,7 +838,7 @@ impl SettingsWindow {
                         true,
                         cx,
                     ))
-                    .child(self.i18n.text("credential_remember"))
+                    .child(self.i18n.text(Key::CredentialRemember))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.toggle_remember(which, window, cx)
                     })),
@@ -791,7 +846,7 @@ impl SettingsWindow {
         }
         row.child(
             settings_theme::button(("credential-save", slot), true, cx)
-                .child(self.i18n.text("credential_save"))
+                .child(self.i18n.text(Key::CredentialSave))
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.save_credential(which, window, cx)),
                 ),
@@ -799,7 +854,7 @@ impl SettingsWindow {
         .when(changing, |row| {
             row.child(
                 settings_theme::button(("credential-cancel", slot), false, cx)
-                    .child(self.i18n.text("cancel"))
+                    .child(self.i18n.text(Key::Cancel))
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.cancel_credential_change(which, cx)),
                     ),
@@ -813,10 +868,10 @@ impl SettingsWindow {
     fn sasl_key_items(&self, saved: bool, this: &WeakEntity<Self>) -> Vec<SettingItem> {
         let mut items = vec![field_item(
             this,
-            self.i18n.text("sasl_key"),
-            self.i18n.text("sasl_key_desc"),
+            self.i18n.text(Key::SaslKey),
+            self.i18n.text(Key::SaslKeyDesc),
             move |this, _, cx| {
-                let button = |id: &'static str, label: &'static str, cx: &mut Context<Self>| {
+                let button = |id: &'static str, label: Key, cx: &mut Context<Self>| {
                     settings_theme::button(id, false, cx).child(this.i18n.text(label))
                 };
                 let mut actions =
@@ -827,27 +882,29 @@ impl SettingsWindow {
                         .justify_end()
                         .gap_2()
                         .child(this.i18n.text(if saved {
-                            "credential_saved"
+                            Key::CredentialSaved
                         } else {
-                            "sasl_key_none"
+                            Key::SaslKeyNone
                         }))
                         .child(
-                            button("sasl-key-generate", "sasl_key_generate", cx).on_click(
+                            button("sasl-key-generate", Key::SaslKeyGenerate, cx).on_click(
                                 cx.listener(|this, _, window, cx| this.generate_key(window, cx)),
                             ),
                         )
-                        .child(button("sasl-key-import", "sasl_key_import", cx).on_click(
+                        .child(button("sasl-key-import", Key::SaslKeyImport, cx).on_click(
                             cx.listener(|this, _, window, cx| this.import_key(window, cx)),
                         ));
                 if saved {
                     actions = actions
                         .child(
-                            button("sasl-key-show", "sasl_key_show_public", cx)
+                            button("sasl-key-show", Key::SaslKeyShowPublic, cx)
                                 .on_click(cx.listener(|this, _, _, cx| this.show_public_key(cx))),
                         )
-                        .child(button("sasl-key-delete", "credential_delete", cx).on_click(
-                            cx.listener(|this, _, window, cx| this.delete_key(window, cx)),
-                        ));
+                        .child(
+                            button("sasl-key-delete", Key::CredentialDelete, cx).on_click(
+                                cx.listener(|this, _, window, cx| this.delete_key(window, cx)),
+                            ),
+                        );
                 }
                 actions.into_any_element()
             },
@@ -865,7 +922,7 @@ impl SettingsWindow {
                     .child(
                         div()
                             .text_color(theme.text_secondary)
-                            .child(this.i18n.text("sasl_key_public")),
+                            .child(this.i18n.text(Key::SaslKeyPublic)),
                     )
                     .child(
                         div()
@@ -876,7 +933,7 @@ impl SettingsWindow {
                             .child(div().min_w_0().child(public))
                             .child(
                                 settings_theme::button("sasl-key-copy", false, cx)
-                                    .child(this.i18n.text("sasl_key_copy"))
+                                    .child(this.i18n.text(Key::SaslKeyCopy))
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.copy_public_key(cx)),
                                     ),
@@ -885,19 +942,19 @@ impl SettingsWindow {
                     .into_any_element()
             }));
         }
-        items.push(self.note_item(this, "sasl_key_note", false));
+        items.push(self.note_item(this, Key::SaslKeyNote, false));
         items
     }
 }
 
 /// The text of a way to react when the nickname is in use.
-fn nick_collision_key(choice: NickCollision) -> &'static str {
+fn nick_collision_key(choice: NickCollision) -> Key {
     match choice {
-        NickCollision::Underscore => "nick_collision_underscore",
-        NickCollision::Underscores => "nick_collision_underscores",
-        NickCollision::Digits => "nick_collision_digits",
-        NickCollision::Alternates => "nick_collision_alternates",
-        NickCollision::Dialog => "nick_collision_dialog",
+        NickCollision::Underscore => Key::NickCollisionUnderscore,
+        NickCollision::Underscores => Key::NickCollisionUnderscores,
+        NickCollision::Digits => Key::NickCollisionDigits,
+        NickCollision::Alternates => Key::NickCollisionAlternates,
+        NickCollision::Dialog => Key::NickCollisionDialog,
     }
 }
 
