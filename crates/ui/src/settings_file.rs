@@ -1358,6 +1358,46 @@ mod tests {
         drop(file);
     }
 
+    #[gpui::test]
+    fn closing_cannot_drop_a_draft_whose_save_waits_for_the_store(cx: &mut TestAppContext) {
+        let settings = connectable("#a");
+        let a_id = settings.selected_server.clone();
+        let file = TestFile::with(&settings);
+        let release = cx.update(|cx| Gated::install(true, cx).0);
+        let (form, cx) = open(&settings, cx);
+        let draft_id = form.update(cx, |form, cx| {
+            form.add_server("irc.example.net", cx);
+            form.settings
+                .server_password
+                .update(cx, |field, cx| field.set_text("secret", cx));
+            form.settings.set_remember(Credential::Server, true);
+            form.save_servers(cx);
+            assert!(form.store_busy());
+            form.new_server().unwrap().id.clone()
+        });
+        // The real close path: refused without a prompt, nothing dropped.
+        form.update_in(cx, |form, window, cx| {
+            assert!(!form.draft_allows_leaving(window, cx));
+            form.cancel_new_server(cx);
+            assert_eq!(
+                form.new_server().map(|p| p.id.clone()),
+                Some(draft_id.clone())
+            );
+        });
+        assert!(!cx.has_pending_prompt());
+
+        release.send(()).unwrap();
+        wait_for_store(&form, cx);
+        form.update(cx, |form, _| {
+            assert!(form.shown_server_registered());
+            assert_ne!(form.settings.values.selected_server, a_id);
+        });
+        let saved = super::load().unwrap().unwrap();
+        assert_eq!(saved.servers.len(), 2);
+        assert!(saved.profile(&draft_id).is_some());
+        drop(file);
+    }
+
     /// A store that holds a write or a deletion until the test lets it go,
     /// like a system store waiting for the user to allow it.
     struct Gated {

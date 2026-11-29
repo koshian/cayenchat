@@ -2562,6 +2562,9 @@ impl SettingsWindow {
     /// before it (the first one, or the empty state). Nothing was written
     /// for a draft, so there is nothing to undo in the files or the store.
     pub(crate) fn cancel_new_server(&mut self, cx: &mut Context<Self>) {
+        if self.store_busy() {
+            return;
+        }
         let Some(id) = self.new_server().map(|profile| profile.id.clone()) else {
             return;
         };
@@ -2598,6 +2601,11 @@ impl SettingsWindow {
         if self.new_server().is_none() {
             return true;
         }
+        // A save of the draft is waiting for the store: dropping it now would
+        // leave its passwords stored for a server that is never registered.
+        if self.store_busy() {
+            return false;
+        }
         if !self.new_server_modified(cx) {
             self.cancel_new_server(cx);
             return true;
@@ -2618,7 +2626,9 @@ impl SettingsWindow {
                 let discard = answer.await == Ok(0);
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.leave_prompt_open = false;
-                    if discard && this.new_server().is_some() {
+                    // The store may have started a save while the prompt was
+                    // open; then the draft stays.
+                    if discard && this.new_server().is_some() && !this.store_busy() {
                         this.cancel_new_server(cx);
                         this.close_settings(window, cx);
                     }
