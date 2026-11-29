@@ -102,7 +102,19 @@ jobs:
       - name: Build
         run: cargo build --workspace --locked --verbose
 
+      # The translation engine and its git dependency (D098) come only with the
+      # `translation` feature of the UI crate; a default build must not have it.
+      - name: Check the default build has no llama.cpp
+        if: runner.os == 'Linux'
+        run: |
+          if cargo tree -p cayenchat-ui --locked -e normal | grep -q llama; then
+            echo "llama-cpp is in the default dependency tree"
+            exit 1
+          fi
+
       # Each platform compiles its own `cfg` code, so lint it on every one.
+      # `--all-features` also builds the llama.cpp engine (CMake and a C++
+      # compiler are on the runners), which is the build check of each platform.
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 

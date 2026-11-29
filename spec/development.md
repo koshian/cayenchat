@@ -1413,6 +1413,30 @@ back through the clipboard and keeping all of it across `restart-app` were
 all seen in screenshots. The run also found that the app panicked on
 startup without servers, fixed separately.
 
+### Local translation (experimental, #1162, D098)
+
+`cargo build -p cayenchat-ui --features translation` builds the llama.cpp
+engine (CMake and a C++ compiler are needed; the first build compiles
+llama.cpp, about two minutes). Without the feature nothing of it is built and
+`cargo tree -p cayenchat-ui` has no llama crate (CI checks this on Linux;
+`clippy --all-features` builds the engine on every CI platform).
+
+The real model is not part of the ordinary tests. To translate with it:
+
+```text
+CAYENCHAT_TRANSLATE_DIR=$PWD/target/tmp/models \
+  cargo test -p cayenchat-translate --features llama --release \
+  --test real_model -- --ignored --nocapture --test-threads=1
+```
+
+It downloads the model on the first run (573,126,848 bytes), prints the
+translations and the time of each, and the resident memory before and after
+the model is loaded. This is also how to tell whether a crates.io release of
+`llama-cpp-2` can replace the git commit (D098). For the GUI, build with the
+feature, turn the switch on in Settings → Experimental and accept the license;
+the model goes to `<data directory>/CayenChat/models` (`models` in a test
+build's directory).
+
 ### Store screenshots
 
 For short, copy-and-run Linux, macOS and Windows instructions, see the
