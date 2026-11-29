@@ -1,0 +1,28 @@
+# Patches to gpui-component 0.9.1
+
+Base: the published `gpui-component` 0.9.1 without `tests/` and `Cargo.lock`.
+
+## Eased scroll between groups of a settings page (#1154)
+
+Clicking a group under the page already shown in the settings sidebar used to
+jump (`src/setting/page.rs`, `src/setting/settings.rs`). It now eases the
+list to the group in 240 ms (`ease_out_cubic`), driven by
+`Window::request_animation_frame`.
+
+- `SettingsState::smooth_scroll` is set by the group click only when the page
+  was already selected; a page switch, a search change and `App::reduce_motion`
+  jump as before.
+- `PageState::scroll_anim` holds the move. A new group click restarts it from
+  the current position. A scroll the list did not get from the animation
+  (wheel, scrollbar) ends it, and the sidebar follows the page again. While it
+  runs the sidebar keeps the clicked group.
+
+Switch back when a `gpui-component` release eases this scroll itself.
+
+A page's `ListState` measures all its groups (`measure_all`), so the distance
+to a group below the viewport is known when the move starts; each frame still
+measures what is left again. The sidebar follows the page in the frame where a
+manual scroll ended the move.
+
+Run the settings tests, including the two for this move, with
+`scripts/test-gpui-component.sh`.

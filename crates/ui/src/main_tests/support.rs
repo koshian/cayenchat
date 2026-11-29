@@ -49,11 +49,15 @@ pub(crate) fn window<'a>(
 }
 
 /// Scrolls the Kit's settings page down until the element with the debug
-/// selector `id` is drawn: a tall page draws only what is near the viewport.
+/// selector `id` is drawn inside the window: a tall page draws only what is
+/// near the viewport, and measured items off screen still report bounds.
 pub(crate) fn scroll_settings_to(cx: &mut gpui::VisualTestContext, id: &'static str) {
     let size = cx.update(|window, _| window.viewport_size());
     for _ in 0..200 {
-        if cx.debug_bounds(id).is_some() {
+        if let Some(b) = cx.debug_bounds(id)
+            && b.top() >= gpui::px(0.)
+            && b.bottom() <= size.height
+        {
             return;
         }
         cx.simulate_event(gpui::ScrollEvent {

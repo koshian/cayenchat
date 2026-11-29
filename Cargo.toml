@@ -49,6 +49,9 @@ flate2 = "1.1"
 # gpui-pre 0.3.12 compiles its queue and Wayland layer-shell modules on Linux
 # only, which breaks the FreeBSD build (#1081); see vendor/gpui-pre/PATCHES.md.
 gpui-pre = { path = "vendor/gpui-pre" }
+# Eased scroll between the groups of one settings page (#1154); see
+# vendor/gpui-component/PATCHES.md.
+gpui-component = { path = "vendor/gpui-component" }
 # The platform backends carry the IME patches (#1081); see
 # vendor/gpui-pre-*/PATCHES.md.
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
