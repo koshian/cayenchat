@@ -56,7 +56,7 @@ fn reference(tail: &str) -> Option<([Option<char>; 2], usize)> {
         if digits.is_empty() {
             return None;
         }
-        // One pass over the digits; leading zeros cost nothing and a value
+        // The value is computed in one pass over the digits; leading zeros cost nothing and a value
         // past the last code point stops the scan.
         let mut value: u32 = 0;
         for b in digits.bytes() {
@@ -87,7 +87,9 @@ fn reference(tail: &str) -> Option<([Option<char>; 2], usize)> {
 }
 
 /// Controls, noncharacters and the invisible characters that reorder or hide
-/// text; a reference to one stays as written.
+/// text; a reference to one stays as written. Beyond the BMP ranges, the
+/// supplementary ones are the Unicode `Cf` characters that are also
+/// `Default_Ignorable_Code_Point` (U+1BCA0..1BCA3, U+1D173..1D17A, tags).
 fn is_unsafe(c: char) -> bool {
     let n = c as u32;
     c.is_control()
@@ -96,7 +98,8 @@ fn is_unsafe(c: char) -> bool {
         || matches!(c,
             '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+            | '\u{fff9}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}')
 }
 
 #[cfg(test)]
@@ -182,6 +185,10 @@ mod tests {
             "&#x200b;",
             "&#x85;",
             "&#x2028;",
+            "&#x1BCA0;",
+            "&#x1BCA3;",
+            "&#x1D173;",
+            "&#x1D17A;",
         ] {
             assert_eq!(decode(s), s, "{s}");
         }
