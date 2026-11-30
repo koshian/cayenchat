@@ -60,6 +60,7 @@ impl SettingsWindow {
             SettingsTab::Keyboard => {
                 current.send_key == defaults.send_key
                     && current.notice_key == defaults.notice_key
+                    && current.translate_send_key == defaults.translate_send_key
                     && (cfg!(target_os = "macos")
                         || current.channel_number_modifier == defaults.channel_number_modifier)
                     && (!cfg!(unix_desktop) || current.text_key_theme == defaults.text_key_theme)
@@ -138,6 +139,7 @@ impl SettingsWindow {
                 let values = &mut self.settings.values;
                 values.send_key = defaults.send_key;
                 values.notice_key = defaults.notice_key;
+                values.translate_send_key = defaults.translate_send_key;
                 // Settings hidden on this platform keep their saved values.
                 if !cfg!(target_os = "macos") {
                     values.channel_number_modifier = defaults.channel_number_modifier;

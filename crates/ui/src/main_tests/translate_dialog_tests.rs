@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use super::{ChatWindow, ShortcutPrefs, apply_shortcuts};
+use crate::translate_dialog::{AUTO_UPDATE_DELAY, Progress};
+use cayenchat_storage::{NoticeKey, SendKey, Settings, TranslateSendKey};
+use cayenchat_translate::{Error, Translator};
+use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+fn settings(send_key: SendKey, notice_key: NoticeKey, translate: TranslateSendKey) -> Settings {
+    let mut settings = crate::settings_with_channels("#a");
+    settings.language = cayenchat_storage::Language::English;
+    settings.send_key = send_key;
+    settings.notice_key = notice_key;
+    settings.translate_send_key = translate;
+    settings.experimental.translation = true;
+    settings
+}
+
+/// A chat window with a draft, a translator that answers `en:<text>` and
+/// counts its calls, and the translate key bound.
+fn open_chat(
+    cx: &mut TestAppContext,
+    settings: Settings,
+    calls: Arc<AtomicUsize>,
+) -> (Entity<ChatWindow>, &mut VisualTestContext) {
+    cx.update(|cx| {
+        crate::secrets::install_memory(cx);
+        cx.set_global(crate::theme::Theme::new(
+            cayenchat_storage::ThemeMode::Light,
+            gpui::WindowAppearance::Light,
+            &cayenchat_storage::Appearance::default(),
+        ));
+        apply_shortcuts(ShortcutPrefs::from(&settings), cx);
+    });
+    cx.executor().allow_parking();
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    cx.run_until_parked();
+    chat.update(cx, |chat, _| {
+        chat.translation.force_ready();
+        chat.translation
+            .use_translator(Translator::from_fn(move |request, cancel| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                Ok(format!("en:{}", request.text))
+            }));
+    });
+    type_draft(&chat, cx, "今日のリリース");
+    (chat, cx)
+}
+
+fn type_draft(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext, text: &str) {
+    let input = chat.read_with(cx, |chat, _| chat.inputs[&chat.state.selection()].clone());
+    input.update(cx, |input, cx| input.set_text(text, cx));
+    let handle = input.read_with(cx, |input, cx| input.focus_handle(cx));
+    cx.update(|window, cx| window.focus(&handle, cx));
+    cx.run_until_parked();
+}
+
+fn press(cx: &mut VisualTestContext, keys: &str) {
+    cx.simulate_keystrokes(keys);
+    let keystroke = gpui::Keystroke::parse_with_os(keys, crate::shortcuts::HOST_OS).unwrap();
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    cx.run_until_parked();
+}
+
+/// Lets the worker thread answer and the answer be applied.
+fn settle(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) {
+    for _ in 0..500 {
+        cx.run_until_parked();
+        let idle = chat.read_with(cx, |chat, _| {
+            chat.translate_dialog.as_ref().is_none_or(|dialog| {
+                matches!(dialog.progress(), Progress::Idle | Progress::Failed(_))
+            })
+        });
+        if idle {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the translation did not finish");
+}
+
+fn text_of(input: &Entity<crate::input::TextInput>, cx: &mut VisualTestContext) -> String {
+    input.read_with(cx, |input, _| input.text().to_owned())
+}
+
+fn dialog_inputs(
+    chat: &Entity<ChatWindow>,
+    cx: &mut VisualTestContext,
+) -> (
+    Entity<crate::input::TextInput>,
+    Entity<crate::input::TextInput>,
+) {
+    chat.read_with(cx, |chat, _| {
+        let dialog = chat.translate_dialog.as_ref().expect("the dialog is open");
+        (dialog.source().clone(), dialog.translated().clone())
+    })
+}
+
+fn draft(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> String {
+    let input = chat.read_with(cx, |chat, _| chat.inputs[&chat.state.selection()].clone());
+    text_of(&input, cx)
+}
+
+fn dialog_is_open(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> bool {
+    chat.read_with(cx, |chat, _| chat.translate_dialog.is_some())
+}
+
+fn open_dialog(
+    cx: &mut TestAppContext,
+) -> (Entity<ChatWindow>, &mut VisualTestContext, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::AltEnter),
+        calls.clone(),
+    );
+    press(cx, "alt-enter");
+    assert!(dialog_is_open(&chat, cx), "the key opens the dialog");
+    settle(&chat, cx);
+    (chat, cx, calls)
+}
+
+#[gpui::test]
+fn the_key_opens_the_dialog_with_the_draft_translated_and_sends_nothing(cx: &mut TestAppContext) {
+    let (chat, cx, calls) = open_dialog(cx);
+    let (source, translated) = dialog_inputs(&chat, cx);
+    assert_eq!(text_of(&source, cx), "今日のリリース");
+    assert_eq!(text_of(&translated, cx), "en:今日のリリース");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // The defaults: Japanese into English.
+    chat.read_with(cx, |chat, _| {
+        let (from, into) = chat.translate_dialog.as_ref().unwrap().languages();
+        assert_eq!(from.code(), "ja");
+        assert_eq!(into.code(), "en");
+    });
+    assert_eq!(draft(&chat, cx), "今日のリリース", "the draft is untouched");
+}
+
+#[gpui::test]
+fn the_original_is_translated_again_half_a_second_after_the_last_key(cx: &mut TestAppContext) {
+    let (chat, cx, calls) = open_dialog(cx);
+    let (source, translated) = dialog_inputs(&chat, cx);
+    source.update(cx, |input, cx| input.set_text("明日", cx));
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(AUTO_UPDATE_DELAY - Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "not yet");
+    // Another key restarts the wait.
+    source.update(cx, |input, cx| input.set_text("明日の会議", cx));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the wait started over");
+    cx.executor().advance_clock(AUTO_UPDATE_DELAY);
+    settle(&chat, cx);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(text_of(&translated, cx), "en:明日の会議");
+}
+
+#[gpui::test]
+fn cancel_puts_the_edited_original_back_in_the_draft_and_sends_nothing(cx: &mut TestAppContext) {
+    let (chat, cx, _) = open_dialog(cx);
+    let (source, _) = dialog_inputs(&chat, cx);
+    source.update(cx, |input, cx| input.set_text("直した原文", cx));
+    cx.run_until_parked();
+    press(cx, "escape");
+    assert!(!dialog_is_open(&chat, cx));
+    assert_eq!(draft(&chat, cx), "直した原文");
+    assert!(!cx.has_pending_prompt(), "nothing was sent");
+}
+
+#[gpui::test]
+fn the_button_cancels_like_escape(cx: &mut TestAppContext) {
+    let (chat, cx, _) = open_dialog(cx);
+    chat.update_in(cx, |chat, window, cx| {
+        chat.cancel_translate_dialog(window, cx)
+    });
+    assert!(!dialog_is_open(&chat, cx));
+    assert_eq!(draft(&chat, cx), "今日のリリース");
+}
+
+#[gpui::test]
+fn a_translation_edited_by_hand_is_not_replaced_until_asked(cx: &mut TestAppContext) {
+    let (chat, cx, calls) = open_dialog(cx);
+    let (source, translated) = dialog_inputs(&chat, cx);
+    translated.update(cx, |input, cx| input.set_text("my own words", cx));
+    cx.run_until_parked();
+    chat.read_with(cx, |chat, _| {
+        assert!(chat.translate_dialog.as_ref().unwrap().manual())
+    });
+    source.update(cx, |input, cx| input.set_text("別の文", cx));
+    cx.run_until_parked();
+    cx.executor().advance_clock(AUTO_UPDATE_DELAY * 2);
+    cx.run_until_parked();
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no automatic update");
+    assert_eq!(text_of(&translated, cx), "my own words");
+    chat.update(cx, |chat, cx| chat.translate_dialog_again(cx));
+    settle(&chat, cx);
+    assert_eq!(text_of(&translated, cx), "en:別の文");
+    chat.read_with(cx, |chat, _| {
+        assert!(!chat.translate_dialog.as_ref().unwrap().manual())
+    });
+}
+
+#[gpui::test]
+fn changing_a_language_translates_again_without_changing_the_default(cx: &mut TestAppContext) {
+    let (chat, cx, calls) = open_dialog(cx);
+    let (_, translated) = dialog_inputs(&chat, cx);
+    // From Japanese to Japanese is the text itself: nothing to ask.
+    chat.update(cx, |chat, cx| chat.cycle_dialog_language(false, cx));
+    settle(&chat, cx);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(text_of(&translated, cx), "今日のリリース");
+    // From English into Japanese is a request.
+    chat.update(cx, |chat, cx| chat.cycle_dialog_language(true, cx));
+    settle(&chat, cx);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(text_of(&translated, cx), "en:今日のリリース");
+    chat.read_with(cx, |chat, _| {
+        let (from, into) = chat.translate_dialog.as_ref().unwrap().languages();
+        assert_eq!((from.code(), into.code()), ("en", "ja"));
+        // The dialog's own change is not the default.
+        let (from, into) = chat.translation.send_languages();
+        assert_eq!((from.code(), into.code()), ("ja", "en"));
+    });
+}
+
+#[gpui::test]
+fn a_failed_send_keeps_the_dialog_open_with_the_reason(cx: &mut TestAppContext) {
+    let (chat, cx, _) = open_dialog(cx);
+    // Not connected: the same path as the draft refuses.
+    chat.update_in(cx, |chat, window, cx| {
+        chat.confirm_translate_dialog(window, cx)
+    });
+    cx.run_until_parked();
+    assert!(dialog_is_open(&chat, cx));
+    chat.read_with(cx, |chat, _| {
+        assert!(chat.translate_dialog.as_ref().unwrap().error().is_some());
+    });
+    assert_eq!(draft(&chat, cx), "今日のリリース");
+}
+
+#[gpui::test]
+fn a_translation_that_looks_like_a_command_is_not_sent(cx: &mut TestAppContext) {
+    let (chat, cx, _) = open_dialog(cx);
+    let (_, translated) = dialog_inputs(&chat, cx);
+    translated.update(cx, |input, cx| input.set_text("/quit bye", cx));
+    cx.run_until_parked();
+    chat.update_in(cx, |chat, window, cx| {
+        chat.confirm_translate_dialog(window, cx)
+    });
+    chat.read_with(cx, |chat, _| {
+        assert!(chat.translate_dialog.as_ref().unwrap().error().is_some());
+    });
+}
+
+#[gpui::test]
+fn the_translate_key_does_nothing_for_an_empty_draft_or_a_command(cx: &mut TestAppContext) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::AltEnter),
+        calls,
+    );
+    for text in ["", "  ", "/join #x"] {
+        type_draft(&chat, cx, text);
+        press(cx, "alt-enter");
+        assert!(!dialog_is_open(&chat, cx), "{text:?}");
+    }
+}
+
+#[gpui::test]
+fn the_send_key_and_the_notice_key_win_over_the_same_translate_key(cx: &mut TestAppContext) {
+    for (send, notice, translate, keys) in [
+        (
+            SendKey::CtrlEnter,
+            NoticeKey::Off,
+            TranslateSendKey::CtrlEnter,
+            "ctrl-enter",
+        ),
+        (
+            SendKey::Enter,
+            NoticeKey::AltEnter,
+            TranslateSendKey::AltEnter,
+            "alt-enter",
+        ),
+        (
+            SendKey::Enter,
+            NoticeKey::CtrlEnter,
+            TranslateSendKey::CtrlEnter,
+            "ctrl-enter",
+        ),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (chat, cx) = open_chat(cx, settings(send, notice, translate), calls);
+        assert_eq!(
+            cx.update(|_, cx| cx.global::<ShortcutPrefs>().translate_key),
+            TranslateSendKey::Off
+        );
+        press(cx, keys);
+        assert!(
+            !dialog_is_open(&chat, cx),
+            "{keys} sends, it does not translate"
+        );
+        // The failed send (not connected) raised its dialog.
+        if cx.has_pending_prompt() {
+            cx.simulate_prompt_answer("Close");
+        }
+    }
+}
+
+#[gpui::test]
+fn the_key_is_off_while_translation_is_off(cx: &mut TestAppContext) {
+    let mut settings = settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::AltEnter);
+    assert_eq!(
+        ShortcutPrefs::from(&settings).translate_key,
+        TranslateSendKey::AltEnter
+    );
+    settings.experimental.translation = false;
+    assert_eq!(
+        ShortcutPrefs::from(&settings).translate_key,
+        TranslateSendKey::Off
+    );
+    let _ = cx;
+}

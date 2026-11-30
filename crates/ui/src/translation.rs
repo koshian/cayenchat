@@ -114,6 +114,10 @@ pub(crate) struct Translations {
     /// The engine is in this build and the model file is there.
     ready: bool,
     target: Language,
+    /// The languages "translate and send" opens with (#1167): what the user
+    /// writes in, and what it is translated into.
+    send_from: Language,
+    send_into: Language,
     translator: Option<Arc<Translator>>,
     entries: HashMap<Key, Entry>,
     /// Oldest first, for the bound.
@@ -126,6 +130,8 @@ impl Translations {
             enabled: false,
             ready: false,
             target: Language::Japanese,
+            send_from: Language::Japanese,
+            send_into: Language::English,
             translator: None,
             entries: HashMap::new(),
             order: VecDeque::new(),
@@ -150,6 +156,22 @@ impl Translations {
 
     pub(crate) fn set_target(&mut self, target: Language) {
         self.target = target;
+    }
+
+    /// The languages the "translate and send" dialog opens with.
+    pub(crate) fn send_languages(&self) -> (Language, Language) {
+        (self.send_from, self.send_into)
+    }
+
+    pub(crate) fn set_send_languages(&mut self, from: Language, into: Language) {
+        self.send_from = from;
+        self.send_into = into;
+    }
+
+    /// Answers with `translator` instead of loading the model.
+    #[cfg(test)]
+    pub(crate) fn use_translator(&mut self, translator: Translator) {
+        self.translator = Some(Arc::new(translator));
     }
 
     /// Applies the switch. Turning it off cancels everything, forgets the
@@ -334,7 +356,7 @@ impl Translations {
 const SHOWN_LIMIT: usize = 1000;
 
 impl ChatWindow {
-    fn translation_store() -> Option<ModelStore> {
+    pub(crate) fn translation_store() -> Option<ModelStore> {
         cayenchat_storage::translation_model_directory()
             .ok()
             .map(ModelStore::new)
@@ -348,12 +370,21 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let mut changed = self.translation.set_enabled(settings.translation);
+        let language = |target| match target {
+            TranslationTarget::Japanese => Language::Japanese,
+            TranslationTarget::English => Language::English,
+        };
         self.translation
-            .set_target(match settings.translation_target {
-                TranslationTarget::Japanese => Language::Japanese,
-                TranslationTarget::English => Language::English,
-            });
+            .set_target(language(settings.translation_target));
+        self.translation.set_send_languages(
+            language(settings.translate_send_source),
+            language(settings.translate_send_target),
+        );
         changed.extend(self.refresh_translation_model());
+        if !self.translation.ready() {
+            // Turned off or the model gone: the dialog's translation is too.
+            self.translate_dialog = None;
+        }
         self.redraw_translations(&changed, cx);
     }
 

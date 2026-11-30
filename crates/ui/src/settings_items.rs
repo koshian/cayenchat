@@ -19,7 +19,7 @@ use cayenchat_storage::{
     ChannelNumberModifier, DEFAULT_LINE_HEIGHT_PERCENT, LinuxDisplay, MAX_BACKGROUND_BLUR_RADIUS,
     MAX_LINE_HEIGHT_PERCENT, MIN_BACKGROUND_BLUR_RADIUS, MIN_LINE_HEIGHT_PERCENT, MIN_PANE_OPACITY,
     MIN_URL_TOOLTIP_OPACITY, NoticeKey, SendKey, Settings, TextKeyTheme, ThemeMode,
-    TranslationTarget, UnreadLogPosition,
+    TranslateSendKey, TranslationTarget, UnreadLogPosition,
 };
 use gpui::{prelude::*, *};
 
@@ -440,6 +440,59 @@ pub(crate) const KEYBOARD_SEND: &[Item] = &[
     Item::note("notice-key-hint", Key::NoticeKeyHint),
 ];
 
+/// The "translate and send" key row (#1167), right under the NOTICE key. The
+/// keyboard page adds it only while the experimental translation is on. Cmd+
+/// Ctrl+Enter is offered on macOS only.
+#[cfg(target_os = "macos")]
+pub(crate) const KEYBOARD_TRANSLATE_SEND: &[Item] = &[
+    Item::choice(
+        "translate_send_key",
+        Key::TranslateSendKey,
+        &[
+            option!(
+                Key::NoticeKeyOff,
+                translate_send_key = TranslateSendKey::Off
+            ),
+            option!(
+                Key::NoticeKeyCtrlEnter,
+                translate_send_key = TranslateSendKey::CtrlEnter
+            ),
+            option!(
+                Key::NoticeKeyAltEnter,
+                translate_send_key = TranslateSendKey::AltEnter
+            ),
+            option!(
+                Key::TranslateSendKeyCmdCtrlEnter,
+                translate_send_key = TranslateSendKey::CmdCtrlEnter
+            ),
+        ],
+    ),
+    Item::note("translate-send-key-hint", Key::TranslateSendKeyHint),
+];
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) const KEYBOARD_TRANSLATE_SEND: &[Item] = &[
+    Item::choice(
+        "translate_send_key",
+        Key::TranslateSendKey,
+        &[
+            option!(
+                Key::NoticeKeyOff,
+                translate_send_key = TranslateSendKey::Off
+            ),
+            option!(
+                Key::NoticeKeyCtrlEnter,
+                translate_send_key = TranslateSendKey::CtrlEnter
+            ),
+            option!(
+                Key::NoticeKeyAltEnter,
+                translate_send_key = TranslateSendKey::AltEnter
+            ),
+        ],
+    ),
+    Item::note("translate-send-key-hint", Key::TranslateSendKeyHint),
+];
+
 /// The channel number modifier (not macOS) and text key theme (Linux and
 /// other Unix desktops) rows of the Keyboard tab. The shortcut recorder
 /// rows below are their own widgets.
@@ -555,6 +608,44 @@ pub(crate) const EXPERIMENTAL_TRANSLATION: &[Item] = &[Item::select(
 )
 .hint(Key::TranslationTargetHint)
 .enabled_when(|s| s.experimental.translation)];
+
+/// The default languages of "translate and send" (#1167), separate from the
+/// target of received messages. The dialog opens with them and its own
+/// changes never write them back.
+pub(crate) const EXPERIMENTAL_TRANSLATE_SEND: &[Item] = &[
+    Item::select(
+        "translate-send-source",
+        Key::TranslateSendSource,
+        &[
+            option!(
+                Key::TranslationLangJa,
+                experimental.translate_send_source = TranslationTarget::Japanese
+            ),
+            option!(
+                Key::TranslationLangEn,
+                experimental.translate_send_source = TranslationTarget::English
+            ),
+        ],
+    )
+    .hint(Key::TranslateSendSourceHint)
+    .enabled_when(|s| s.experimental.translation),
+    Item::select(
+        "translate-send-target",
+        Key::TranslateSendTarget,
+        &[
+            option!(
+                Key::TranslationLangJa,
+                experimental.translate_send_target = TranslationTarget::Japanese
+            ),
+            option!(
+                Key::TranslationLangEn,
+                experimental.translate_send_target = TranslationTarget::English
+            ),
+        ],
+    )
+    .hint(Key::TranslateSendTargetHint)
+    .enabled_when(|s| s.experimental.translation),
+];
 
 /// The theme mode row at the top of the Appearance tab. The color, opacity,
 /// font and wallpaper rows are their own widgets.
@@ -698,11 +789,13 @@ const TABLES: &[&[Item]] = &[
     NOTIFICATIONS_KEYWORDS,
     EXPERIMENTAL,
     EXPERIMENTAL_TRANSLATION,
+    EXPERIMENTAL_TRANSLATE_SEND,
     APPLICATION_WINDOW,
     APPLICATION_BEHAVIOR,
     APPLICATION_LOG,
     APPLICATION_TEXT,
     KEYBOARD_SEND,
+    KEYBOARD_TRANSLATE_SEND,
     KEYBOARD_MODIFIERS,
 ];
 

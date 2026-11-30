@@ -58,6 +58,26 @@ impl Translator {
         Self::build(Some(store), loader, IDLE_UNLOAD)
     }
 
+    /// A translator that answers with `translate` instead of a model, for a
+    /// caller's tests: no file, no engine, the same queue and cancellation.
+    pub fn from_fn(
+        translate: impl Fn(&Request, &CancelToken) -> Result<String, Error> + Send + Sync + 'static,
+    ) -> Self {
+        struct Function<F>(Arc<F>);
+        impl<F: Fn(&Request, &CancelToken) -> Result<String, Error>> Backend for Function<F> {
+            fn translate(
+                &mut self,
+                request: &Request,
+                cancel: &CancelToken,
+            ) -> Result<String, Error> {
+                (self.0)(request, cancel)
+            }
+        }
+        let translate = Arc::new(translate);
+        let loader: Loader = Box::new(move || Ok(Box::new(Function(translate.clone()))));
+        Self::build(None, loader, IDLE_UNLOAD)
+    }
+
     #[cfg(test)]
     fn with_loader(loader: Loader, idle: Duration) -> Self {
         Self::build(None, loader, idle)

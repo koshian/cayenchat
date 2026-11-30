@@ -4,6 +4,7 @@
 //! can be undone for one action or for all of them.
 
 use crate::localization::Key;
+use cayenchat_translate::engine_available;
 use gpui::App;
 use gpui_component::setting::{SettingGroup, SettingItem, SettingPage};
 
@@ -267,6 +268,23 @@ impl SettingsWindow {
         let i18n = &self.i18n;
         let values = &self.settings.values;
         let mut sending = self.kit_table(settings_items::KEYBOARD_SEND, this);
+        let translate_send = values.experimental.translation && engine_available();
+        if translate_send {
+            // Right under the NOTICE key (#1167).
+            sending.extend(self.kit_table(settings_items::KEYBOARD_TRANSLATE_SEND, this));
+        }
+        if translate_send
+            && values
+                .translate_send_key
+                .clashes_with(values.send_key, values.notice_key)
+        {
+            sending.push(element_item(this, |this, _, cx| {
+                div()
+                    .text_color(settings_theme::palette(cx).warning)
+                    .child(this.i18n.text(Key::TranslateSendKeyClash))
+                    .into_any_element()
+            }));
+        }
         if values.notice_key.clashes_with(values.send_key) {
             sending.push(element_item(this, |this, _, cx| {
                 div()

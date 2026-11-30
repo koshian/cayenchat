@@ -96,6 +96,7 @@ mod theme;
 mod theme_settings;
 mod toolbar;
 mod tooltip;
+mod translate_dialog;
 mod translation;
 mod translation_settings;
 mod wake;
@@ -124,7 +125,8 @@ use cayenchat_storage::chatlog::{Kind as LogKind, Scope};
 use cayenchat_storage::{
     Appearance, ChannelLook, ChannelNumberModifier, CredentialError, CredentialStore,
     Ircv3Preferences, Language, NoticeKey, Notifications, Secret, SecretKey, SendKey,
-    ServerProfile, Settings, TextKeyTheme, ThemeMode, UnreadLogPosition, WallpaperRegion,
+    ServerProfile, Settings, TextKeyTheme, ThemeMode, TranslateSendKey, UnreadLogPosition,
+    WallpaperRegion,
 };
 use channel_groups::{GroupEdit, GroupMenu, HeadingTarget};
 use futures_util::StreamExt;
@@ -318,6 +320,7 @@ actions!(
         SendMessage,
         SendMessageWithCtrl,
         SendNotice,
+        TranslateAndSend,
         HistoryPrevious,
         HistoryNext,
         OpenSettings,
@@ -1096,6 +1099,8 @@ struct ChatWindow {
     confirm_server_dblclick_disconnect: bool,
     confirm_channel_dblclick_part: bool,
     paste_prompt: Option<paste_dialog::PastePrompt>,
+    /// The "translate and send" dialog (#1167).
+    translate_dialog: Option<translate_dialog::TranslateDialog>,
     /// A multi-line paste waiting for the next frame, which has the window to
     /// ask about it in (the draft inputs are made without one).
     pending_paste: Option<(Entity<TextInput>, String)>,
@@ -1744,6 +1749,7 @@ impl ChatWindow {
             confirm_server_dblclick_disconnect: saved.confirm_server_dblclick_disconnect,
             confirm_channel_dblclick_part: saved.confirm_channel_dblclick_part,
             paste_prompt: None,
+            translate_dialog: None,
             pending_paste: None,
             pending_image_paste: None,
             layout_file: None,
@@ -2638,6 +2644,13 @@ impl ChatWindow {
             {
                 self.paste_prompt = None;
             }
+            if self
+                .translate_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.network() == id)
+            {
+                self.translate_dialog = None;
+            }
         }
         let removed = self.state.sync_networks(&networks);
         self.restore_channel_orders();
@@ -2770,6 +2783,13 @@ impl ChatWindow {
             .is_some_and(|prompt| prompt.network() == network)
         {
             self.paste_prompt = None;
+        }
+        if self
+            .translate_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.network() == network)
+        {
+            self.translate_dialog = None;
         }
         if let Some(session) = self.sessions.get_mut(&network) {
             session.pending_parts.clear();
@@ -3786,6 +3806,11 @@ impl ChatWindow {
             .chain(self.group_edit.iter().map(|edit| &edit.input))
             .chain(self.part_prompt.iter().map(|prompt| &prompt.input))
             .chain(self.paste_prompt.iter().flat_map(|prompt| prompt.inputs()))
+            .chain(
+                self.translate_dialog
+                    .iter()
+                    .flat_map(|dialog| dialog.inputs()),
+            )
             .chain(self.nick_prompts.iter().map(|prompt| &prompt.input))
             .chain(self.key_prompts.iter().map(|prompt| prompt.input()))
             .chain(
@@ -5329,6 +5354,7 @@ impl ChatWindow {
             || self.part_prompt.is_some()
             || self.disconnect_prompt.is_some()
             || self.paste_prompt.is_some()
+            || self.translate_dialog.is_some()
             || self.member_prompt.is_some()
             || !self.nick_prompts.is_empty()
             || !self.key_prompts.is_empty()
@@ -6640,6 +6666,28 @@ impl ChatWindow {
         if text.trim().is_empty() {
             return;
         }
+        match self.send_text(&text, notice, window, cx) {
+            Ok(()) => input.update(cx, |input, cx| input.clear_after_send(cx)),
+            // The draft stays as typed; the dialog says why it was not sent.
+            Err(error) => {
+                let network = self.selected_network_id();
+                self.raise_error(network, error, notices::Origin::User, cx);
+            }
+        }
+        cx.notify();
+        window.refresh();
+    }
+
+    /// Sends `text` to the selected conversation the way the draft is sent
+    /// (commands, validation, lines, length), and remembers it. The caller
+    /// clears the draft and reports an error.
+    fn send_text(
+        &mut self,
+        text: &str,
+        notice: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let selected = self.state.selected_channel();
         let private_peer = selected
             .filter(|channel| channel.is_private())
@@ -6650,8 +6698,8 @@ impl ChatWindow {
             .and_then(|session| session.irc.as_ref());
         // Local to the application: nothing of it goes to the server, so it
         // works before registration and while disconnected too.
-        let charset = charset_command::parse(&text);
-        let help = help_command::parse(&text);
+        let charset = charset_command::parse(text);
+        let help = help_command::parse(text);
         let local_command = charset.is_some() || help.is_some();
         let result = if let Some(request) = help {
             self.run_help(request)
@@ -6665,7 +6713,7 @@ impl ChatWindow {
                 connection.is_some()
                     && self.state.status(*network) == Some(&ConnectionStatus::Registered)
             })
-            .zip(channel_keys::plain_join_channels(&text))
+            .zip(channel_keys::plain_join_channels(text))
         {
             // Joins with the saved keys; `/join #c key` is sent as typed.
             self.join_channels(network, &channels, cx)
@@ -6675,14 +6723,14 @@ impl ChatWindow {
             {
                 Err(self.i18n.text(Key::WaitRegistration))
             } else if text.starts_with('/') {
-                connection.send_command(&text, selected.map(|channel| channel.name.as_str()))
+                connection.send_command(text, selected.map(|channel| channel.name.as_str()))
             } else if let Some(channel) = selected {
                 if !self.state.is_active_channel(channel.id) {
                     Err(self.i18n.text(Key::WaitJoin))
                 } else if channel.is_private() {
-                    connection.send_private_message(&channel.name, &text, notice)
+                    connection.send_private_message(&channel.name, text, notice)
                 } else {
-                    connection.send_message(&channel.name, &text, notice)
+                    connection.send_message(&channel.name, text, notice)
                 }
             } else {
                 Err(self.i18n.text(Key::SelectChannel))
@@ -6690,28 +6738,22 @@ impl ChatWindow {
         } else {
             Err(self.i18n.text(Key::NotConnected))
         };
-        match result {
-            Ok(()) => {
-                // A plain `/join` was noted when it was sent, with its keys.
-                if let Some(network) = network {
-                    if channel_keys::plain_join_channels(&text).is_none() {
-                        self.note_join_request(network, &text);
-                    }
-                    self.note_join_switch(network, &text, window, cx);
-                    // The one place a send is remembered for a 417 or 400:
-                    // what the user said, not commands and not local ones.
-                    if !local_command && notices::is_spoken(&text) {
-                        self.note_spoken(network);
-                    }
+        if result.is_ok() {
+            // A plain `/join` was noted when it was sent, with its keys.
+            if let Some(network) = network {
+                if channel_keys::plain_join_channels(text).is_none() {
+                    self.note_join_request(network, text);
                 }
-                self.input_history.record(&text, private_peer.as_deref());
-                input.update(cx, |input, cx| input.clear_after_send(cx));
+                self.note_join_switch(network, text, window, cx);
+                // The one place a send is remembered for a 417 or 400:
+                // what the user said, not commands and not local ones.
+                if !local_command && notices::is_spoken(text) {
+                    self.note_spoken(network);
+                }
             }
-            // The draft stays as typed; the dialog says why it was not sent.
-            Err(error) => self.raise_error(network, error, notices::Origin::User, cx),
+            self.input_history.record(text, private_peer.as_deref());
         }
-        cx.notify();
-        window.refresh();
+        result
     }
 
     /// Replaces the draft with an older (`older`) or newer sent draft.
@@ -6782,7 +6824,9 @@ impl ChatWindow {
             self.commit_group_edit(window, cx);
         } else if self.part_prompt_field_focused(window, cx) {
             self.confirm_part_prompt(window, cx);
-        } else if self.submit_paste_prompt_field(window, cx) {
+        } else if self.submit_paste_prompt_field(window, cx)
+            || self.submit_translate_dialog(window, cx)
+        {
         } else if let Some(network) = self.focused_nick_prompt(window, cx) {
             self.submit_nick_prompt(network, window, cx);
         } else if let Some((network, channel)) = self.focused_key_prompt(window, cx) {
@@ -9291,6 +9335,7 @@ impl ChatWindow {
             self.paste_image(&item, window, cx);
         }
         let paste_prompt = self.render_paste_prompt(window, cx);
+        let translate_dialog = self.render_translate_dialog(window, cx);
         let transfer_dialog = self.render_transfer_dialog(window, cx);
         let setup_wizard = self.render_setup_wizard(window, cx);
         div()
@@ -9337,6 +9382,7 @@ impl ChatWindow {
             .on_action(cx.listener(Self::send_message))
             .on_action(cx.listener(Self::send_message_with_ctrl))
             .on_action(cx.listener(Self::send_notice))
+            .on_action(cx.listener(Self::translate_and_send))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
                 if event.keystroke.key == "enter" {
                     this.double_enter.key_up();
@@ -9404,6 +9450,7 @@ impl ChatWindow {
             .when_some(part_prompt, |d, dialog| d.child(dialog))
             .when_some(disconnect_prompt, |d, dialog| d.child(dialog))
             .when_some(paste_prompt, |d, dialog| d.child(dialog))
+            .when_some(translate_dialog, |d, dialog| d.child(dialog))
             .when_some(setup_wizard, |d, dialog| d.child(dialog))
             .when_some(transfer_dialog, |d, dialog| d.child(dialog))
             .when_some(quit_dialog, |d, dialog| d.child(dialog))
@@ -11142,6 +11189,9 @@ struct ShortcutPrefs {
     text_keys: TextKeyTheme,
     /// The NOTICE key in effect: off when it is the send key's own press.
     notice_key: NoticeKey,
+    /// The "translate and send" key in effect (#1167): off while translation
+    /// is off, and when it is the send key's or the NOTICE key's own press.
+    translate_key: TranslateSendKey,
     /// Navigation keys the user changed (action id → key).
     overrides: shortcuts::Overrides,
 }
@@ -11157,6 +11207,15 @@ impl From<&Settings> for ShortcutPrefs {
                 NoticeKey::Off
             } else {
                 settings.notice_key
+            },
+            translate_key: if settings.experimental.translation
+                && !settings
+                    .translate_send_key
+                    .clashes_with(settings.send_key, settings.notice_key)
+            {
+                settings.translate_send_key
+            } else {
+                TranslateSendKey::Off
             },
             overrides: settings.keybindings.clone(),
         }
@@ -11206,6 +11265,19 @@ fn rebind_shortcuts(cx: &mut App) {
         cx.bind_keys([KeyBinding::new(
             key,
             SendNotice,
+            Some("ChatWindow > TextInput"),
+        )]);
+    }
+    let translate = match prefs.translate_key {
+        TranslateSendKey::Off => None,
+        TranslateSendKey::CtrlEnter => Some("ctrl-enter"),
+        TranslateSendKey::AltEnter => Some("alt-enter"),
+        TranslateSendKey::CmdCtrlEnter => cfg!(target_os = "macos").then_some("cmd-ctrl-enter"),
+    };
+    if let Some(key) = translate {
+        cx.bind_keys([KeyBinding::new(
+            key,
+            TranslateAndSend,
             Some("ChatWindow > TextInput"),
         )]);
     }
@@ -11320,6 +11392,14 @@ fn fixed_bindings(channel_modifier: ChannelNumberModifier, cx: &App) -> Vec<KeyB
             "shift-tab",
             FocusPreviousField,
             Some("ChannelSettingsDialog"),
+        ),
+        KeyBinding::new("tab", FocusNextField, Some("TranslateDialog")),
+        KeyBinding::new("shift-tab", FocusPreviousField, Some("TranslateDialog")),
+        KeyBinding::new("tab", FocusNextField, Some("TranslateDialog > TextInput")),
+        KeyBinding::new(
+            "shift-tab",
+            FocusPreviousField,
+            Some("TranslateDialog > TextInput"),
         ),
         KeyBinding::new("tab", FocusNextField, Some("PasteDialog")),
         KeyBinding::new("shift-tab", FocusPreviousField, Some("PasteDialog")),
@@ -11921,6 +12001,10 @@ mod unread_log_position_tests;
 #[cfg(test)]
 #[path = "main_tests/send_key_tests.rs"]
 mod send_key_tests;
+
+#[cfg(test)]
+#[path = "main_tests/translate_dialog_tests.rs"]
+mod translate_dialog_tests;
 
 #[cfg(test)]
 #[path = "../../../vendor/gpui-pre-windows/src/clipboard_data.rs"]
