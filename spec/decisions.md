@@ -4639,6 +4639,13 @@ translation engine.
   cancel takes effect within that time even when the server went silent, and a
   silent server ends the download with an error (a later call resumes it). No
   helper thread is left behind. The workspace lock uses `ureq` 3.5.2 for it.
+- **In every package (#1177).** Test Build, Beta Release and Release packages
+  are all built with the `translation` feature, on all four platforms (an
+  earlier "not in the regular packages" was only temporary, #1169). The switch
+  stays off and the model is still not bundled. The Windows ARM64 package is
+  built for baseline ARMv8 (`spec/development.md`, "Test Build"), not for the
+  runner's CPU. llama.cpp's MIT license is in `licenses/` and
+  `THIRD_PARTY_NOTICES.md`, and the `cargo about` run uses the same features.
 - **FreeBSD: no translation engine.** The pinned `llama-cpp-sys-2` build script
   fails on `x86_64-unknown-freebsd` (`Failed to parse target os`). FreeBSD is
   not supported for translation in this pull request: the FreeBSD CI job

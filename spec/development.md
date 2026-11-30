@@ -382,14 +382,21 @@ desktop file and `/usr/share/cayenchat/locales`), so they cannot coexist:
 silently overwriting it (`dpkg -i` just fails). `isolated=true` builds with
 the `test-build` feature, so the reporter's own settings and passwords are
 not used (suffix `-isolated`).
-Every Test Build package is built with the `translation` feature (#1169,
-D098), so the experimental local translation can be turned on in all four
-platforms, with or without `isolated`; Beta Release and Release packages never
-have it. llama.cpp is built with the CMake and C++ compiler already on the
-runners. On Windows ARM64 the build gets `RUSTFLAGS=-C target-cpu=native`, as
-in `ci.yml`, because the pinned llama.cpp needs `GGML_NATIVE` there: that
-binary is tuned for the runner's CPU, so it may not run on an older ARM CPU.
-No platform is built without the translation.
+Every package (Test Build, Beta Release and Release) is built with the
+`translation` feature (#1169, #1177, D098), so the experimental local
+translation can be turned on in all four platforms, with or without
+`isolated`. It stays off until the user turns it on, and the model is not in
+the package. llama.cpp is built with the CMake and C++ compiler already on the
+runners. On Windows ARM64 the pinned llama.cpp needs `GGML_NATIVE` with MSVC,
+and its build script turns that on only for `target-cpu=native`, which would
+tune the binary to the runner's CPU. The package build therefore passes
+`RUSTFLAGS=-C target-cpu=native -C target-cpu=generic` (the build script sees
+the first, rustc uses the last, so the Rust code is generic) and
+`CMAKE_PROJECT_INCLUDE=scripts/ggml-arm64-baseline.cmake`, which answers
+ggml's CPU probes in advance (no dotprod, i8mm, SVE or SME), so the binary
+runs on any ARMv8 CPU, a little slower where those exist. `ci.yml` keeps
+`target-cpu=native` for the runner's own tests. No platform is built without
+the translation.
 It only has a read-only token and publishes nothing, so the beta is
 unaffected. Link the run and the commit SHA in the PR or issue; downloading
 an artifact needs a signed-in GitHub account. It,
