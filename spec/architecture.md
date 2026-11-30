@@ -419,6 +419,11 @@ a thumb only while the content overflows, and supports dragging the thumb and
 clicking the track to jump. The channel and combined logs, the member list, the
 channel tree, the settings navigation and pane, and the WHOIS details and
 channel menu use it. The font-choice drop-down in settings still has none.
+The two logs sit inside a padded frame (`channel_look::FRAME_X`/`FRAME_Y`);
+`log_scrollbar` moves their bar out over that padding, to the frame's outer
+edge and full height. The strip is wider than the padding, so the rows' last
+`channel_look::SCROLLBAR_OVERLAP` pixels are under it; anything drawn at a
+row's right end leaves that much free.
 resets on a double click. Sizes are saved and restored (D037).
 
 `ui::color_picker::ColorPicker` is a saturation/brightness square, a hue bar
