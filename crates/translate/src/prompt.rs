@@ -79,17 +79,17 @@ pub fn segments(request: &Request) -> Result<Vec<Segment<'_>>, Error> {
             Text(source.code()),
         ]);
     }
-    out.extend([
-        S(Special::Msg),
-        Text(text),
-        S(Special::Tag),
-        Text("output"),
-        S(Special::Key),
-        Text("lang"),
-        S(Special::Val),
-        Text(request.target.code()),
-        S(Special::Msg),
-    ]);
+    out.extend([S(Special::Msg), Text(text), S(Special::Tag), Text("output")]);
+    // Without a target the model switches between Japanese and English.
+    if let Some(target) = request.target {
+        out.extend([
+            S(Special::Key),
+            Text("lang"),
+            S(Special::Val),
+            Text(target.code()),
+        ]);
+    }
+    out.push(S(Special::Msg));
     Ok(out)
 }
 
@@ -112,7 +112,7 @@ mod tests {
         Request {
             text: text.into(),
             source,
-            target: Language::Japanese,
+            target: Some(Language::Japanese),
         }
     }
 
@@ -128,6 +128,37 @@ mod tests {
             "<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input\
              <|plamo:key|>lang<|plamo:val|>en<|plamo:msg|>hello\
              <|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>ja<|plamo:msg|>"
+        );
+    }
+
+    #[test]
+    fn leaves_the_output_language_out_without_a_target() {
+        let asked = Request {
+            text: "a\nb".into(),
+            source: None,
+            target: None,
+        };
+        assert_eq!(
+            render(&segments(&asked).unwrap()),
+            "<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>a\nb\
+             <|plamo:tag|>output<|plamo:msg|>"
+        );
+    }
+
+    #[test]
+    fn names_the_53_languages_of_the_model_card() {
+        assert_eq!(Language::ALL.len(), 53);
+        let mut codes: Vec<_> = Language::ALL.iter().map(|l| l.code()).collect();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(codes.len(), 53);
+        for language in Language::ALL {
+            assert_eq!(Language::from_code(language.code()), Some(language));
+        }
+        assert_eq!(Language::from_code("zh"), None);
+        assert_eq!(
+            Language::from_code("zh-hans"),
+            Some(Language::ChineseSimplified)
         );
     }
 

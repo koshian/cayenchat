@@ -39,7 +39,7 @@ fn translate_once(
             Request {
                 text: text.into(),
                 source: None,
-                target: Language::Japanese,
+                target: Some(Language::Japanese),
             },
             CancelToken::new(),
             move |result| {
@@ -87,7 +87,7 @@ fn translates_short_chat_lines() {
                 Request {
                     text: text.into(),
                     source: None,
-                    target,
+                    target: Some(target),
                 },
                 CancelToken::new(),
                 move |result| {
