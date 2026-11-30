@@ -560,7 +560,7 @@ fn swapping_names_no_language_the_user_did_not_choose(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn swapping_moves_the_answer_over_and_the_original_comes_back_with_undo(cx: &mut TestAppContext) {
+fn swapping_changes_the_languages_and_keeps_the_original(cx: &mut TestAppContext) {
     let (_chat, cx, _, panel) = open_panel(cx);
     let (source, translated) = panel_inputs(panel, cx);
     choose(panel, cx, Some(Language::French), Language::German);
@@ -577,19 +577,27 @@ fn swapping_moves_the_answer_over_and_the_original_comes_back_with_undo(cx: &mut
         languages_of(panel, cx),
         (Some(Language::German), Some(Language::French))
     );
-    // The answer became the original, which is translated back.
-    assert_eq!(text_of(&source, cx), "de:bonjour");
-    assert_eq!(text_of(&translated, cx), "fr:de:bonjour");
-    // One edit: Undo brings the earlier original back.
-    let focus = source.read_with(cx, |input, cx| input.focus_handle(cx));
-    panel
-        .update(cx, |_, window, cx| {
-            window.focus(&focus, cx);
-            window.dispatch_action(gpui::Action::boxed_clone(&crate::input::Undo), cx);
-        })
-        .unwrap();
-    cx.run_until_parked();
     assert_eq!(text_of(&source, cx), "bonjour");
+    assert_eq!(text_of(&translated, cx), "fr:bonjour");
+}
+
+#[gpui::test]
+fn swapping_keeps_the_original_when_the_translation_was_edited(cx: &mut TestAppContext) {
+    let (_chat, cx, _, panel) = open_panel(cx);
+    let (source, translated) = panel_inputs(panel, cx);
+    choose(panel, cx, Some(Language::French), Language::German);
+    source.update_in(cx, |input, window, cx| {
+        input.insert_pasted("bonjour", window, cx)
+    });
+    settle_panel(panel, cx);
+    translated.update(cx, |input, cx| input.set_text("My own rewrite", cx));
+    cx.run_until_parked();
+    panel
+        .update(cx, |panel, _, cx| translate_pair::swap(panel, cx))
+        .unwrap();
+    settle_panel(panel, cx);
+    assert_eq!(text_of(&source, cx), "bonjour");
+    assert_eq!(text_of(&translated, cx), "fr:bonjour");
 }
 
 #[gpui::test]
@@ -700,4 +708,30 @@ fn the_view_menu_offers_translate_only_while_translation_is_on(cx: &mut TestAppC
     };
     assert!(has(true));
     assert!(!has(false));
+}
+
+#[gpui::test]
+fn moving_focus_closes_an_open_language_list(cx: &mut TestAppContext) {
+    let (_chat, cx, _, panel) = open_panel(cx);
+    panel
+        .update(cx, |panel, _, cx| {
+            translate_pair::press_picker_for_test(panel, Side::Into, cx)
+        })
+        .unwrap();
+    assert!(
+        panel
+            .read_with(cx, |p, _| p.pair_for_test().picker_open())
+            .unwrap()
+    );
+    panel
+        .update(cx, |_, window, cx| {
+            window.dispatch_action(gpui::Action::boxed_clone(&crate::FocusNextField), cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        !panel
+            .read_with(cx, |p, _| p.pair_for_test().picker_open())
+            .unwrap()
+    );
 }

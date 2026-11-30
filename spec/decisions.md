@@ -4747,10 +4747,10 @@ then says the model is missing, with the way to get it).
   The window opens with both automatic, independent of the settings of
   received messages and of "translate and send".
 - **Swap never guesses.** Only two explicit languages can be swapped; with an
-  automatic side the button is disabled. The original stays as the user wrote
-  it. Only an answer that is for the original as it now is (not stale, not
-  still on its way) replaces it, as one edit that Undo takes back; then the
-  original is translated with the swapped languages.
+  automatic side the button is disabled. Swapping changes the two languages
+  only: the original always stays as the user wrote it (a translation, edited
+  by hand or not, never replaces it) and is translated with the swapped
+  languages. Moving focus (Tab) closes an open language list.
 - **The input limit holds for every language pair.** A text over 2000 bytes
   is the `TooLong` error also when both languages are the same, never copied
   into the translation.

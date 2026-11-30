@@ -87,13 +87,20 @@ pub(crate) struct TranslatePair {
     /// in "translate and send" a paste waits like typing, so Enter right
     /// after it still only brings the translation forward.
     paste_now: bool,
-    /// The translation is the model's answer for the original as it is now:
-    /// set when an answer arrives, cleared when the original changes.
-    settled: bool,
     _subscriptions: [Subscription; 3],
 }
 
+#[cfg(test)]
+pub(crate) fn press_picker_for_test<H: Host>(host: &mut H, side: Side, cx: &mut Context<H>) {
+    press_picker(host, side, cx);
+}
+
 impl TranslatePair {
+    #[cfg(test)]
+    pub(crate) fn picker_open(&self) -> bool {
+        self.picker.is_some()
+    }
+
     /// A pair over the two fields. `source` holds the original already.
     pub(crate) fn new<H: Host>(
         source: Entity<TextInput>,
@@ -125,7 +132,6 @@ impl TranslatePair {
             picker_scroll: ScrollHandle::new(),
             multiline,
             paste_now,
-            settled: false,
             _subscriptions: subscriptions,
         }
     }
@@ -236,7 +242,6 @@ fn source_edited<H: Host>(host: &mut H, cx: &mut Context<H>) {
         return;
     }
     pair.seen_source = text;
-    pair.settled = false;
     pair.error = None;
     if pair.manual {
         // Kept as the user left it; "Translate again" replaces it.
@@ -317,7 +322,6 @@ pub(crate) fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
     };
     pair.cancel_running();
     pair.error = None;
-    pair.settled = false;
     let text = pair.request_text(pair.source.read(cx).text());
     let (from, into) = (pair.from, pair.into);
     let token = CancelToken::new();
@@ -330,7 +334,6 @@ pub(crate) fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
     if text.trim().is_empty() || (from.is_some() && from == into) {
         // Nothing to translate, or already in that language.
         pair.progress = Progress::Idle;
-        pair.settled = false;
         set_translation(host, &text, cx);
         return;
     }
@@ -395,9 +398,6 @@ fn finished<H: Host>(
         Ok(text) => {
             pair.progress = Progress::Idle;
             set_translation(host, &text, cx);
-            if let Some(pair) = host.pair() {
-                pair.settled = !pair.translated.read(cx).text().is_empty();
-            }
         }
         Err(error) => {
             if let Error::Engine(detail) = &error {
@@ -466,10 +466,9 @@ pub(crate) fn swapped(
     Some((Some(into?), Some(from?)))
 }
 
-/// Swaps the languages. The original is kept as the user wrote it; only a
-/// translation that is the answer for it as it is now (not stale, not still
-/// on its way) becomes the original, as one edit that can be undone. The
-/// original is then translated with the swapped languages.
+/// Swaps the languages only. The original is kept as the user wrote it (a
+/// translation, edited by hand or not, never replaces it) and is translated
+/// with the swapped languages.
 pub(crate) fn swap<H: Host>(host: &mut H, cx: &mut Context<H>) {
     let Some(pair) = host.pair() else {
         return;
@@ -480,14 +479,6 @@ pub(crate) fn swap<H: Host>(host: &mut H, cx: &mut Context<H>) {
     pair.from = from;
     pair.into = into;
     pair.picker = None;
-    pair.cancel_running();
-    pair.delay = None;
-    let translated = pair.translated.read(cx).text().to_owned();
-    if pair.settled && matches!(pair.progress, Progress::Idle) && !translated.trim().is_empty() {
-        pair.seen_source = translated.clone();
-        pair.source
-            .update(cx, |source, cx| source.replace_text(&translated, cx));
-    }
     again(host, cx);
 }
 

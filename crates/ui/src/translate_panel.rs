@@ -81,6 +81,8 @@ impl TranslatePanel {
             self.copy.clone(),
             self.pair.translated.focus_handle(cx),
         ];
+        // An open language list would cover the field focus moves to.
+        translate_pair::close_picker(self, cx);
         let step = if forward { 1 } else { order.len() - 1 };
         let at = order.iter().position(|handle| handle.is_focused(window));
         window.focus(&order[at.map_or(0, |at| (at + step) % order.len())], cx);
