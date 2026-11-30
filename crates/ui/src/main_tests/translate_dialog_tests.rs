@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{ChatWindow, ShortcutPrefs, apply_shortcuts};
 use crate::translate_dialog::{AUTO_UPDATE_DELAY, Progress};
+use crate::translate_pair::{self, Side};
 use cayenchat_storage::{NoticeKey, SendKey, Settings, TranslateSendKey};
-use cayenchat_translate::{Error, Translator};
+use cayenchat_translate::{Error, Language, Translator};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -141,8 +142,8 @@ fn the_key_opens_the_dialog_with_the_draft_translated_and_sends_nothing(cx: &mut
     // The defaults: Japanese into English.
     chat.read_with(cx, |chat, _| {
         let (from, into) = chat.translate_dialog.as_ref().unwrap().languages();
-        assert_eq!(from.code(), "ja");
-        assert_eq!(into.code(), "en");
+        assert_eq!(from, Some(Language::Japanese));
+        assert_eq!(into, Some(Language::English));
     });
     assert_eq!(draft(&chat, cx), "今日のリリース", "the draft is untouched");
 }
@@ -219,18 +220,25 @@ fn changing_a_language_translates_again_without_changing_the_default(cx: &mut Te
     let (chat, cx, calls) = open_dialog(cx);
     let (_, translated) = dialog_inputs(&chat, cx);
     // From Japanese to Japanese is the text itself: nothing to ask.
-    chat.update(cx, |chat, cx| chat.cycle_dialog_language(false, cx));
+    chat.update(cx, |chat, cx| {
+        translate_pair::set_language(chat, Side::Into, Some(Language::Japanese), cx)
+    });
     settle(&chat, cx);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(text_of(&translated, cx), "今日のリリース");
     // From English into Japanese is a request.
-    chat.update(cx, |chat, cx| chat.cycle_dialog_language(true, cx));
+    chat.update(cx, |chat, cx| {
+        translate_pair::set_language(chat, Side::From, Some(Language::English), cx)
+    });
     settle(&chat, cx);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(text_of(&translated, cx), "en:今日のリリース");
     chat.read_with(cx, |chat, _| {
         let (from, into) = chat.translate_dialog.as_ref().unwrap().languages();
-        assert_eq!((from.code(), into.code()), ("en", "ja"));
+        assert_eq!(
+            (from, into),
+            (Some(Language::English), Some(Language::Japanese))
+        );
         // The dialog's own change is not the default.
         let (from, into) = chat.translation.send_languages();
         assert_eq!((from.code(), into.code()), ("ja", "en"));
@@ -387,4 +395,188 @@ fn a_translation_of_an_older_original_is_not_sent_after_a_failed_retranslation(
     chat.read_with(cx, |chat, _| {
         assert!(chat.translate_dialog.as_ref().unwrap().error().is_some());
     });
+}
+
+// ---- the translation window (#1171) ----
+
+type Panel = gpui::WindowHandle<crate::translate_panel::TranslatePanel>;
+
+fn open_panel(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<ChatWindow>,
+    &mut VisualTestContext,
+    Arc<AtomicUsize>,
+    Panel,
+) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        calls.clone(),
+    );
+    chat.update(cx, |chat, cx| chat.open_translate_panel(cx));
+    cx.run_until_parked();
+    let handle = chat
+        .read_with(cx, |chat, _| chat.translate_panel)
+        .expect("the window opens");
+    (chat, cx, calls, handle)
+}
+
+fn panel_inputs(
+    panel: Panel,
+    cx: &mut VisualTestContext,
+) -> (
+    Entity<crate::input::TextInput>,
+    Entity<crate::input::TextInput>,
+) {
+    panel
+        .read_with(cx, |panel, _| {
+            let pair = panel.pair_for_test();
+            (pair.source.clone(), pair.translated.clone())
+        })
+        .unwrap()
+}
+
+fn settle_panel(panel: Panel, cx: &mut VisualTestContext) {
+    for _ in 0..500 {
+        cx.run_until_parked();
+        let idle = panel
+            .read_with(cx, |panel, _| {
+                matches!(
+                    panel.pair_for_test().progress,
+                    Progress::Idle | Progress::Failed(_)
+                )
+            })
+            .unwrap();
+        if idle {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the translation did not finish");
+}
+
+#[gpui::test]
+fn the_window_translates_several_lines_by_itself_and_starts_automatic(cx: &mut TestAppContext) {
+    let (chat, cx, calls, panel) = open_panel(cx);
+    drop(chat);
+    let (source, translated) = panel_inputs(panel, cx);
+    panel
+        .read_with(cx, |panel, _| {
+            let pair = panel.pair_for_test();
+            // Detected source, Japanese/English switching.
+            assert_eq!((pair.from, pair.into), (None, None));
+        })
+        .unwrap();
+    // Opening the window translates nothing and reads no clipboard.
+    cx.run_until_parked();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    source.update(cx, |input, cx| input.set_text("one\n\ntwo", cx));
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(AUTO_UPDATE_DELAY - Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "typing waits half a second"
+    );
+    cx.executor().advance_clock(Duration::from_millis(200));
+    settle_panel(panel, cx);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(text_of(&translated, cx), "en:one\n\ntwo");
+}
+
+#[gpui::test]
+fn pasting_translates_the_whole_original_at_once(cx: &mut TestAppContext) {
+    let (_chat, cx, calls, panel) = open_panel(cx);
+    let (source, translated) = panel_inputs(panel, cx);
+    // Typing started a wait; the paste ends it and is the one request.
+    source.update(cx, |input, cx| input.set_text("typed ", cx));
+    cx.run_until_parked();
+    source.update_in(cx, |input, window, cx| {
+        input.insert_pasted("pasted\nlines", window, cx)
+    });
+    settle_panel(panel, cx);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "no wait for a paste");
+    assert_eq!(text_of(&translated, cx), "en:typed pasted\nlines");
+    cx.executor().advance_clock(AUTO_UPDATE_DELAY * 2);
+    cx.run_until_parked();
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the old wait is gone");
+}
+
+#[gpui::test]
+fn a_paste_does_not_replace_a_translation_edited_by_hand(cx: &mut TestAppContext) {
+    let (_chat, cx, calls, panel) = open_panel(cx);
+    let (source, translated) = panel_inputs(panel, cx);
+    translated.update(cx, |input, cx| input.set_text("mine", cx));
+    cx.run_until_parked();
+    source.update_in(cx, |input, window, cx| input.insert_pasted("x", window, cx));
+    cx.executor().advance_clock(AUTO_UPDATE_DELAY * 2);
+    cx.run_until_parked();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(text_of(&translated, cx), "mine");
+}
+
+#[gpui::test]
+fn swapping_names_no_language_the_user_did_not_choose(cx: &mut TestAppContext) {
+    let (_chat, cx, calls, panel) = open_panel(cx);
+    let (source, translated) = panel_inputs(panel, cx);
+    // Automatic on both sides cannot be swapped.
+    panel
+        .update(cx, |panel, _, cx| translate_pair::swap(panel, cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    panel
+        .update(cx, |panel, _, cx| {
+            translate_pair::set_language(panel, Side::From, Some(Language::French), cx);
+            translate_pair::set_language(panel, Side::Into, Some(Language::German), cx);
+        })
+        .unwrap();
+    source.update_in(cx, |input, window, cx| {
+        input.insert_pasted("bonjour", window, cx)
+    });
+    settle_panel(panel, cx);
+    assert_eq!(text_of(&translated, cx), "de:bonjour".replace("de:", "en:"));
+    panel
+        .update(cx, |panel, _, cx| translate_pair::swap(panel, cx))
+        .unwrap();
+    settle_panel(panel, cx);
+    panel
+        .read_with(cx, |panel, _| {
+            let pair = panel.pair_for_test();
+            assert_eq!(
+                (pair.from, pair.into),
+                (Some(Language::German), Some(Language::French))
+            );
+        })
+        .unwrap();
+    // The translation became the original.
+    assert_eq!(text_of(&source, cx), "en:bonjour");
+}
+
+#[gpui::test]
+fn turning_translation_off_closes_the_window(cx: &mut TestAppContext) {
+    let (chat, cx, _, _) = open_panel(cx);
+    chat.update(cx, |chat, cx| {
+        chat.apply_translation_settings(&cayenchat_storage::Experimental::default(), cx)
+    });
+    cx.run_until_parked();
+    assert!(chat.read_with(cx, |chat, _| chat.translate_panel.is_none()));
+}
+
+#[gpui::test]
+fn the_view_menu_offers_translate_only_while_translation_is_on(cx: &mut TestAppContext) {
+    let _ = cx;
+    let i18n = crate::localization::Localizer::new(cayenchat_storage::Language::English);
+    let has = |on| {
+        super::app_menus(false, true, false, on, &i18n)
+            .iter()
+            .flat_map(|menu| &menu.items)
+            .any(|item| matches!(item, gpui::MenuItem::Action { name, .. } if name == "Translate"))
+    };
+    assert!(has(true));
+    assert!(!has(false));
 }

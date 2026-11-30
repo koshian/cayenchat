@@ -144,6 +144,13 @@ impl Translations {
         }
     }
 
+    /// Whether the experimental translation is switched on, whether or not
+    /// the model is there (the translation window is offered then, and says
+    /// what is missing).
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Whether the button and the menu item are offered.
     pub(crate) fn ready(&self) -> bool {
         self.enabled && self.ready
@@ -387,6 +394,13 @@ impl ChatWindow {
             language(settings.translate_send_target),
         );
         changed.extend(self.refresh_translation_model());
+        // The View menu offers the translation window only while it is on.
+        self.refresh_menus(cx);
+        if !self.translation.enabled() {
+            self.close_translate_panel(cx);
+        } else if !self.translation.ready() {
+            self.stop_translate_panel(cx);
+        }
         if !self.translation.ready() {
             // Turned off or the model gone: the dialog's translation is too.
             self.translate_dialog = None;
@@ -474,7 +488,7 @@ impl ChatWindow {
         let request = Request {
             text,
             source: None,
-            target,
+            target: Some(target),
         };
         let submitted = translator.submit(request, token.clone(), move |result| {
             let _ = done.send(result);

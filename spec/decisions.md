@@ -4697,6 +4697,59 @@ before.
 - **Cancel and Escape** send nothing and put the original (as edited in the
   dialog) back in the draft; the draft is untouched until then, and a send
   empties it. Escape does not close while an input method is converting.
-- **Language buttons instead of a pop-up list.** With two languages a cycling
-  button reachable by Tab is the whole keyboard story; a list can replace it
-  when the model gains more.
+- **Language buttons.** Each opens a list of the languages (#1171 replaced the
+  cycling button, which suited two languages and not fifty-four): see D100.
+
+## D100 — A translation window of its own, 53 languages (#1171)
+
+**Status:** Accepted (experimental)
+
+The third step of D098. View > Translate opens a window that translates what
+is typed or pasted into it. It is not tied to a connection or a conversation,
+so it works without IRC and beside a conversation; nothing in it is sent to
+IRC or written back to a draft, and it has no Send. The item is in the View
+menu only while the experimental translation is on (D098); turning that off
+closes the window, and deleting the model stops what runs in it (the window
+then says the model is missing, with the way to get it).
+
+- **Shared with "translate and send" (D099), not copied.** The original and
+  translation fields, the automatic update, the protection of a hand-edited
+  translation, the cancel token that guards a result, and the language lists
+  are `translate_pair.rs`, which both views own through a `Host` trait. The
+  window asks the chat window for the translator, so the model, the queue and
+  the limits (2000 bytes of input, 768 tokens of output, 2048 tokens of
+  context, 8 waiting) are the app's one. A text over the limit is an error
+  shown as before (`TooLong`), never cut.
+- **Typing waits, pasting does not.** Typing is translated half a second after
+  the last key (D099). A paste (`input::Pasted`, emitted after the text is
+  inserted, from the key and from the context menu alike) cancels the wait and
+  the running request and translates the whole original as it now is. While an
+  input method is converting, or after the translation was edited by hand, a
+  paste follows the ordinary rules instead (it waits for the commit, or leaves
+  the translation). Opening the window reads no clipboard.
+- **53 languages, from the model card.** `translate::Language` lists the 53
+  languages of the PLaMo 3 Translate card with its prompt codes (Simplified and
+  Traditional Chinese are two); a code the file or the settings hold that is
+  not in the list is not a language. Names are in `locales/*.json`
+  (`translation_lang_<code>`).
+- **Automatic choices use the model's own omission.** The source "detect
+  language" leaves the input `lang` out; the target "Japanese/English
+  (automatic)" leaves the output `lang` out, which the model answers by
+  switching between Japanese and English (the card says it is for those two
+  only, so any other language needs an explicit target). `Request.target` is
+  an `Option` for this; no language detection library is added. The window
+  opens with both automatic, independent of the settings of received messages
+  and of "translate and send".
+- **Swap never guesses.** Explicit both: swapped. Detected into X: X becomes
+  the original's language and the target stays automatic, only for Japanese
+  and English; automatic target from X: detected into X. Otherwise the button
+  is disabled. The translation becomes the original and is translated back.
+- **Language lists** are a button with a drop-down of all entries (automatic
+  first) that scrolls; Up/Down/PageUp/PageDown/Home/End move in it, Enter or
+  Space on the button takes the entry, Escape closes it. The "translate and
+  send" dialog uses the same lists, so all languages work there too; its
+  default languages in Settings stay Japanese and English.
+- **Several lines.** The window's fields are multi-line and grow with the
+  window; the model's answer keeps its line breaks, each line going through
+  the display gate (`display::shown_line`) on its own. The dialog, which sends
+  one IRC line, still reduces both to one line.
