@@ -24,6 +24,7 @@ pub mod download;
 pub mod model;
 pub mod prompt;
 
+mod entities;
 mod worker;
 
 #[cfg(feature = "llama")]

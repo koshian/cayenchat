@@ -4763,3 +4763,24 @@ then says the model is missing, with the way to get it).
   window; the model's answer keeps its line breaks, each line going through
   the display gate (`display::shown_line`) on its own. The dialog, which sends
   one IRC line, still reduces both to one line.
+
+## D101 — HTML character references in a translation become text (#1175)
+
+**Status:** Accepted
+
+The model sometimes answers with `&#8212;` where the text should read `—`.
+`translate::entities::decode` runs on every translation in the worker
+(`worker::translate`), so received messages, "translate and send" and the
+window share it and the engine is not involved. It decodes decimal and
+hexadecimal numeric references (leading zeros allowed) and every name of the
+HTML standard's table, which comes from `markup5ever` (already in the
+lockfile; a name expanding to two characters works too), once and left to right:
+`&amp;lt;` becomes `&lt;`. It is no HTML parser; tags are not touched, and the
+original text, hand-edited text and logs never pass through it.
+
+Left as written: a reference without `;`, an unknown name, a number that is no
+character, and a reference to a control, a Unicode noncharacter or an invisible
+formatting or bidirectional character (soft hyphen, U+061C, ...). A reference therefore cannot produce a newline or a
+control that typing it would not; what it does produce goes through the same
+display gate and send checks as any other translation. Cost: a translation
+that deliberately contains a reference such as `&amp;` (code, a URL) shows `&`.
