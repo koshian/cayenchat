@@ -657,10 +657,14 @@ impl ChatWindow {
                         .when_some(dialog.error.clone(), |d, error| {
                             d.child(div().text_color(theme.warning).child(error))
                         })
+                        // The pair sits at the right edge; the OS decides
+                        // the order inside it (#1167).
                         .child(
-                            button_order::row(div().flex().gap_2())
-                                .child(confirm)
-                                .child(cancel),
+                            div().flex().justify_end().child(
+                                button_order::row(div().flex().gap_2())
+                                    .child(confirm)
+                                    .child(cancel),
+                            ),
                         ),
                 )
                 .into_any_element(),
