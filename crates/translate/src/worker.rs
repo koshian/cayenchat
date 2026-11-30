@@ -206,7 +206,10 @@ fn translate(
     match catch_unwind(AssertUnwindSafe(|| {
         loaded.translate(&job.request, &job.cancel)
     })) {
-        Ok(result) => result,
+        // The one place every translation passes (received messages,
+        // translate and send, the window): character references the model
+        // wrote become plain text, once (#1175).
+        Ok(result) => result.map(|text| crate::entities::decode(&text)),
         Err(_) => {
             *backend = None;
             Err(Error::Engine("the engine stopped unexpectedly".into()))
@@ -281,6 +284,17 @@ mod tests {
         assert_eq!(ask(&translator, "a").recv().unwrap(), Ok("en>a".into()));
         assert_eq!(ask(&translator, "b").recv().unwrap(), Ok("en>b".into()));
         assert_eq!(loads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn decodes_character_references_in_the_result() {
+        let translator = Translator::with_loader(echo(Arc::default(), None), IDLE_UNLOAD);
+        assert_eq!(
+            ask(&translator, "a &#8212; b &amp;lt; &#10;")
+                .recv()
+                .unwrap(),
+            Ok("en>a — b &lt; &#10;".into())
+        );
     }
 
     #[test]
