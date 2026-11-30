@@ -47,7 +47,11 @@ fn open_chat(
                 if cancel.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                Ok(format!("en:{}", request.text))
+                match request.text.as_str() {
+                    "FAIL" => Err(Error::Engine("test failure".into())),
+                    "BIDI" => Ok("invoice\u{202E}fdp.exe\u{202C} です".into()),
+                    text => Ok(format!("en:{text}")),
+                }
             }));
     });
     type_draft(&chat, cx, "今日のリリース");
@@ -330,4 +334,57 @@ fn the_key_is_off_while_translation_is_off(cx: &mut TestAppContext) {
         TranslateSendKey::Off
     );
     let _ = cx;
+}
+
+#[gpui::test]
+fn bidirectional_controls_in_the_answer_never_reach_the_translation_field(cx: &mut TestAppContext) {
+    let (chat, cx, _) = open_dialog(cx);
+    let (source, translated) = dialog_inputs(&chat, cx);
+    source.update(cx, |input, cx| input.set_text("BIDI", cx));
+    cx.run_until_parked();
+    cx.executor().advance_clock(AUTO_UPDATE_DELAY);
+    settle(&chat, cx);
+    let shown = text_of(&translated, cx);
+    assert!(shown.starts_with("invoice"), "{shown:?}");
+    assert!(!shown.contains(['\u{202E}', '\u{202C}']), "{shown:?}");
+}
+
+#[gpui::test]
+fn a_translation_of_an_older_original_is_not_sent_after_a_failed_retranslation(
+    cx: &mut TestAppContext,
+) {
+    let (chat, cx, _) = open_dialog(cx);
+    let (source, translated) = dialog_inputs(&chat, cx);
+    assert_eq!(text_of(&translated, cx), "en:今日のリリース");
+    source.update(cx, |input, cx| input.set_text("FAIL", cx));
+    cx.run_until_parked();
+    cx.executor().advance_clock(AUTO_UPDATE_DELAY);
+    settle(&chat, cx);
+    chat.read_with(cx, |chat, _| {
+        assert!(matches!(
+            chat.translate_dialog.as_ref().unwrap().progress(),
+            Progress::Failed(_)
+        ));
+    });
+    // The old translation is still in the field, but is not sent.
+    assert_eq!(text_of(&translated, cx), "en:今日のリリース");
+    chat.update_in(cx, |chat, window, cx| {
+        chat.confirm_translate_dialog(window, cx)
+    });
+    cx.run_until_parked();
+    assert!(dialog_is_open(&chat, cx));
+    chat.read_with(cx, |chat, _| {
+        // No send was tried (an unconnected send would leave a reason).
+        assert!(chat.translate_dialog.as_ref().unwrap().error().is_none());
+    });
+    assert_eq!(draft(&chat, cx), "今日のリリース");
+    // Typing a translation by hand makes it sendable again.
+    translated.update(cx, |input, cx| input.set_text("Hello", cx));
+    cx.run_until_parked();
+    chat.update_in(cx, |chat, window, cx| {
+        chat.confirm_translate_dialog(window, cx)
+    });
+    chat.read_with(cx, |chat, _| {
+        assert!(chat.translate_dialog.as_ref().unwrap().error().is_some());
+    });
 }

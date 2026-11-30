@@ -340,11 +340,14 @@ impl ChatWindow {
         let Some(dialog) = self.translate_dialog.as_mut() else {
             return;
         };
-        dialog.seen_translated = text.to_owned();
+        // The one display gate: the text is shown (and sent) as the user sees
+        // it, with no bidirectional controls to disguise it.
+        let text = display::shown_line(text, None);
+        dialog.seen_translated = text.clone();
         dialog.manual = false;
         dialog
             .translated
-            .update(cx, |translated, cx| translated.set_text(text, cx));
+            .update(cx, |translated, cx| translated.set_text(&text, cx));
         cx.notify();
     }
 
@@ -459,8 +462,10 @@ impl ChatWindow {
         if dialog.inputs().any(|input| input.read(cx).is_composing()) {
             return;
         }
-        // Not while the translation is on its way or about to start.
-        if matches!(dialog.progress, Progress::Waiting | Progress::Running(_)) {
+        // Not while the translation is on its way or about to start, nor after
+        // it failed: the field then holds the translation of an older original
+        // (editing it by hand makes it the user's and clears the failure).
+        if !matches!(dialog.progress, Progress::Idle) {
             return;
         }
         let text = dialog.translated.read(cx).text().trim().to_owned();
@@ -531,7 +536,7 @@ impl ChatWindow {
         let dialog = self.translate_dialog.as_ref()?;
         let i18n = &self.i18n;
         let box_width = dialog::box_width(BOX_WIDTH, window);
-        let can_send = !matches!(dialog.progress, Progress::Waiting | Progress::Running(_));
+        let can_send = matches!(dialog.progress, Progress::Idle);
         let (status, status_color) = match &dialog.progress {
             Progress::Waiting | Progress::Running(_) => {
                 (Some(i18n.text(Key::TranslateDialogPending)), theme.time)
