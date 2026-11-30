@@ -136,14 +136,17 @@ dangled when the thread's apartment went away. On Windows the app therefore
 holds the process-wide COM MTA with `CoIncrementMTAUsage`
 (`crates/ui/src/process_mta.rs`: at startup, before the settings theme read,
 before the autostart WinRT call), and WinRT calls must not initialize and
-uninitialize COM per thread. CI does
+uninitialize COM per thread. The all-features Clippy step sets
+`-C target-cpu=native` on the Windows ARM64 runner: the pinned llama.cpp
+requires `GGML_NATIVE=ON` with MSVC ARM, and its build script enables that when
+Rust's target CPU is `native`. This applies only to that CI step. CI does
 not exercise GUI interaction, IME, drag and drop or clipboard images.
 
 The "FreeBSD x86_64 (build only)" job runs `cargo check --workspace
 --all-targets --locked` in a FreeBSD VM (`vmactions/freebsd-vm`) whenever the
 Linux job runs, since FreeBSD builds the same platform code. A cross `cargo
 check` does not work (the C dependencies such as aws-lc need a FreeBSD
-toolchain). It runs no tests and builds no package, and nobody has started the
+toolchain). It leaves out `--all-features`: the translation engine (D098) does not build on FreeBSD (the llama.cpp build script rejects the target), so FreeBSD is checked without it. It runs no tests and builds no package, and nobody has started the
 app on a real FreeBSD, so do not claim more than that it builds.
 
 The "Dependency advisories" job runs `cargo deny check advisories` against
@@ -1425,6 +1428,30 @@ typing a nickname (autosaved to the session's settings file), reading it
 back through the clipboard and keeping all of it across `restart-app` were
 all seen in screenshots. The run also found that the app panicked on
 startup without servers, fixed separately.
+
+### Local translation (experimental, #1162, D098)
+
+`cargo build -p cayenchat-ui --features translation` builds the llama.cpp
+engine (CMake and a C++ compiler are needed; the first build compiles
+llama.cpp, about two minutes). Without the feature nothing of it is built and
+`cargo tree -p cayenchat-ui` has no llama crate (CI checks this on Linux;
+`clippy --all-features` builds the engine on every CI platform).
+
+The real model is not part of the ordinary tests. To translate with it:
+
+```text
+CAYENCHAT_TRANSLATE_DIR=$PWD/target/tmp/models \
+  cargo test -p cayenchat-translate --features llama --release \
+  --test real_model -- --ignored --nocapture --test-threads=1
+```
+
+It downloads the model on the first run (573,126,848 bytes), prints the
+translations and the time of each, and the resident memory before and after
+the model is loaded. This is also how to tell whether a crates.io release of
+`llama-cpp-2` can replace the git commit (D098). For the GUI, build with the
+feature, turn the switch on in Settings → Experimental and accept the license;
+the model goes to `<data directory>/CayenChat/models` (`models` in a test
+build's directory).
 
 ### Store screenshots
 

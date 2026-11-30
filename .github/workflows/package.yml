@@ -174,6 +174,12 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
+      # The git dependency's llama.cpp submodule has paths over 260 characters
+      # (D098); cargo fetches it even for a build without the translation.
+      - name: Allow long paths in git
+        shell: pwsh
+        run: git config --global core.longpaths true
+
       - name: Name the package
         shell: bash
         run: |
@@ -242,6 +248,12 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
+
+      # The git dependency's llama.cpp submodule has paths over 260 characters
+      # (D098); cargo fetches it even for a build without the translation.
+      - name: Allow long paths in git
+        shell: pwsh
+        run: git config --global core.longpaths true
 
       - name: Name the package
         shell: bash

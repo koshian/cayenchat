@@ -76,6 +76,14 @@ jobs:
         with:
           persist-credentials: false
 
+      # The llama.cpp submodule of the git dependency (D098) has paths longer
+      # than Windows' 260 characters under the Cargo home; without this the
+      # dependency fetch fails with "path too long" on every build.
+      - name: Allow long paths in git (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.longpaths true
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
@@ -102,8 +110,24 @@ jobs:
       - name: Build
         run: cargo build --workspace --locked --verbose
 
+      # The translation engine and its git dependency (D098) come only with the
+      # `translation` feature of the UI crate; a default build must not have it.
+      - name: Check the default build has no llama.cpp
+        if: runner.os == 'Linux'
+        run: |
+          if cargo tree -p cayenchat-ui --locked -e normal | grep -q llama; then
+            echo "llama-cpp is in the default dependency tree"
+            exit 1
+          fi
+
       # Each platform compiles its own `cfg` code, so lint it on every one.
+      # `--all-features` also builds the llama.cpp engine (CMake and a C++
+      # compiler are on the runners), which is the build check of each platform.
+      # The pinned llama.cpp requires GGML_NATIVE on MSVC ARM; target-cpu=native
+      # lets its build script enable that option on the native ARM runner.
       - name: Clippy
+        env:
+          RUSTFLAGS: ${{ matrix.os == 'windows-11-arm' && '-C target-cpu=native' || '' }}
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       # The default member is only the UI crate; test every crate so storage,
@@ -168,6 +192,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # See the same step in build-and-test.
+      - name: Allow long paths in git
+        shell: pwsh
+        run: git config --global core.longpaths true
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable

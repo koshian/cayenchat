@@ -22,7 +22,7 @@ The exact crate boundaries may evolve as implementation experience accumulates.
 
 ### License boundary (D042)
 
-The GPUI-free crates (`model`, `irc-core`, `storage`, `media`, `upload`,
+The GPUI-free crates (`model`, `irc-core`, `storage`, `media`, `upload`, `translate`,
 `app`) are MPL-2.0; `ui` is GPL-3.0-only. Each crate states its own
 `license` in `Cargo.toml` and core crates carry a `LICENSE` notice in their
 directory. A core crate must not depend on `ui` or on GPL-only code, and
@@ -145,6 +145,19 @@ must pass `media::policy::publishable_url` before they reach a draft
 part of the IRC wire implementation and must not depend on GPUI or `irc`.
 Protocols with native media must not route through it.
 
+### translate
+
+Local translation of messages (#1162, D098), without GPUI or IRC types
+(MPL-2.0): the PFML3 prompt as segments (`prompt`), the model file and its
+store (`model`), a resumable SHA-256 checked download (`download`), and
+`Translator`, one background thread with a bounded queue that loads the model
+for the first request and drops it when idle. The llama.cpp engine is behind
+the `llama` feature (the `ui` crate's `translation` feature); without it
+`Translator::submit` refuses with `Error::Unavailable`. Requests name source
+and target and carry a `CancelToken`. The `ui` crate keeps what is shown
+(`translation.rs`: per message state; `translation_settings.rs`: the
+Experimental tab rows).
+
 ### app
 
 Application state and orchestration: selected conversation, unread state, commands, event routing, network lifecycle, and services.
@@ -213,6 +226,7 @@ goes through its gate; a change that cannot should say why.
 | Fetched URLs (previews, avatars) | `media::policy::check_request` on every request and redirect, and the resolver's public-address filter | Done |
 | Links opened | `app::links::find` (`http`/`https` only), opened by the OS without a shell | Done |
 | Localized text with values | `localization::fill`: one pass, values never read as placeholders | Done |
+| Translations of messages (model output, experimental) | `model::display::strip_formatting` then `shown_line(text, Some(1000))` where the row is drawn (`translation.rs`); the input is the message text with formatting removed, tokenized without special tokens (`translate::prompt`) | Done (#1162) |
 | Clipboard | Copies use the retained text and `sender_prefix`; the connection diagnostics are server log lines and copy as such. Windows paste reads only `GlobalSize` bytes, requires an in-range UTF-16 NUL and an even, nonzero length, and caps text and metadata at 16 MiB | Done (#683) |
 
 ## Platform boundary

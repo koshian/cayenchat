@@ -19,7 +19,7 @@ use cayenchat_storage::{
     ChannelNumberModifier, DEFAULT_LINE_HEIGHT_PERCENT, LinuxDisplay, MAX_BACKGROUND_BLUR_RADIUS,
     MAX_LINE_HEIGHT_PERCENT, MIN_BACKGROUND_BLUR_RADIUS, MIN_LINE_HEIGHT_PERCENT, MIN_PANE_OPACITY,
     MIN_URL_TOOLTIP_OPACITY, NoticeKey, SendKey, Settings, TextKeyTheme, ThemeMode,
-    UnreadLogPosition,
+    TranslationTarget, UnreadLogPosition,
 };
 use gpui::{prelude::*, *};
 
@@ -537,6 +537,25 @@ pub(crate) const EXPERIMENTAL: &[Item] = &[
     Item::note("auto-phrase-hint", Key::AutoPhraseHint),
 ];
 
+/// The target language row of the translation group (#1162). The switch and
+/// the model rows around it are their own widgets (`translation_settings`).
+pub(crate) const EXPERIMENTAL_TRANSLATION: &[Item] = &[Item::select(
+    "translation-target",
+    Key::TranslationTarget,
+    &[
+        option!(
+            Key::TranslationLangJa,
+            experimental.translation_target = TranslationTarget::Japanese
+        ),
+        option!(
+            Key::TranslationLangEn,
+            experimental.translation_target = TranslationTarget::English
+        ),
+    ],
+)
+.hint(Key::TranslationTargetHint)
+.enabled_when(|s| s.experimental.translation)];
+
 /// The theme mode row at the top of the Appearance tab. The color, opacity,
 /// font and wallpaper rows are their own widgets.
 pub(crate) const APPEARANCE_THEME: &[Item] = &[Item::select(
@@ -678,6 +697,7 @@ const TABLES: &[&[Item]] = &[
     NOTIFICATIONS_DESKTOP,
     NOTIFICATIONS_KEYWORDS,
     EXPERIMENTAL,
+    EXPERIMENTAL_TRANSLATION,
     APPLICATION_WINDOW,
     APPLICATION_BEHAVIOR,
     APPLICATION_LOG,
@@ -1054,6 +1074,22 @@ mod tests {
                 Key::GroupExpDebugLog,
                 Key::DebugLoggingHint,
                 Key::DebugLogFileHint,
+                Key::GroupExpTranslation,
+                Key::TranslationGroupHint,
+                Key::TranslationSwitch,
+                Key::TranslationSwitchHint,
+                Key::TranslationTargetHint,
+                Key::TranslationModelHint,
+                Key::TranslationLicenseIntro,
+                Key::TranslationLicenseAccept,
+                Key::TranslateButton,
+                Key::LogMenuTranslate,
+                Key::TranslationPending,
+                Key::TranslationErrorBusy,
+                Key::TranslationErrorTooLong,
+                Key::TranslationErrorNoModel,
+                Key::TranslationErrorUnavailable,
+                Key::TranslationErrorEngine,
             ] {
                 assert_ne!(i18n.text(key), key.as_str(), "{key} is not translated");
             }

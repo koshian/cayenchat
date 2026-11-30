@@ -1671,3 +1671,34 @@ Conditions: Linux x86_64, AMD Ryzen 7 PRO 8840U (12 threads), `cargo test --rele
 Gate wait and cancellation: a 640 × 480 PNG requested 5 ms after a large AVIF began waited as long as the AVIF still needed (0.30 s behind the 4096² plasma, 0.53–0.65 s behind the 3584² noise file). A cancel request is only seen before decoding starts and in the reduction loop afterwards, so after a request the gate was released 0.08–0.29 s later (plasma) and 0.34–0.52 s later (noise), i.e. the cost of finishing the `rav1d` frame; a cancel that arrives early saves only the reduction part (0.29 s instead of 0.44 s total). All decoding runs on background threads (`load_thumbnail*`, `load_avatar_thumbnail`), so the UI thread is not blocked; the cost is a delay of other previews.
 
 Assessment: the worst accepted AVIF holds the gate for under 0.8 s in release (typical large photos 0.3–0.4 s), 4–7 times a JPEG of the same size but well below the tens of seconds seen in unoptimized builds (which `[profile.dev.package.rav1d] opt-level = 3` already addresses). Previews are loaded when scrolled into view and are off by default, so a queue of such images adds up to about 0.5 s each, not an unresponsive UI. No change is made: splitting the gate or cancelling inside `rav1d` is not justified. Should it ever be needed, `rav1d` offers no cancel hook (the vendored copy would need a check in its frame loop), and the smallest fix would be that check rather than a separate gate. Not measured: other CPUs (macOS arm64, Windows), `dist` (fat LTO) builds, and a real UI frame time while a decode runs.
+
+## Experimental translation: the hover button on message rows (2026-11-29, #1162)
+
+A short check, not a baseline run. Linux x86_64 (AMD Ryzen 7 PRO 8840U, 12
+threads), release build, headless `perf_baseline` (10 channels × 2,000
+lines), medians in µs, three runs alternated in one session, one number per
+run. `master` is `669437bb`; `off` is this branch with the switch off (its
+default); `on` is `perf_baseline_translation` (switch on and the model file
+present, so every message row has the hover group and the hidden button; the
+engine is not loaded and nothing is translated).
+
+| Step | master | off | on |
+| --- | --- | --- | --- |
+| Typing | 178 / 187 / 189 | 191 / 190 / 189 | 222 / 198 / 187 |
+| Channel switch | 1,481 / 1,546 / 1,578 | 1,995 / 1,548 / 1,721 | 1,947 / 1,697 / 1,705 |
+| Scroll 20 rows | 1,181 / 1,185 / 1,186 | 1,188 / 1,227 / 1,189 | 1,861 / 1,336 / 1,343 |
+| 256-event batch | 1,642 / 1,640 / 1,833 | 1,635 / 1,697 / 1,651 | 2,450 / 1,788 / 1,917 |
+| Resize | 1,954 / 1,925 / 1,991 | 1,980 / 1,971 / 1,926 | 2,231 / 2,087 / 2,346 |
+| Typing after | 187 / 190 / 192 | 195 / 198 / 223 | 231 / 193 / 194 |
+
+Off equals master within the run-to-run noise (the first off channel switch,
+1,995, was a noisy run; the other two match). On costs more per interaction
+that draws rows: scrolling 20 rows about +13 % (+0.15 ms; one run +57 %),
+resizing about +10 %, an event batch about +9 %, typing and channel switches
+within noise. The cost is the extra element per visible row (the button, laid
+out in a zero-height gutter), not anything per mouse move: hovering changes
+no state and the show/hide is GPUI's `group_hover`. It applies only while the
+switch is on and the model is installed. Not measured: a real window (frame
+time, text shaping), macOS and Windows, and the translation running (the
+worker is a background thread; loading the 0.8B model takes about 1.4 s and
+about 0.9 GiB, see D098 and the PR for #1162).

@@ -4555,3 +4555,93 @@ Closing the window (title bar, Escape) asks "discard and close / keep
 editing" only when the draft differs from how it started (blank or filled from a
 preset; a typed value or password counts), from any page. An untouched draft is
 dropped without asking. A quit does not ask and drops the draft as before.
+
+## D098 — Local translation with PLaMo 3 Translate, llama.cpp from a git commit (#1162)
+
+**Status:** Accepted (experimental)
+
+Received messages can be translated on request, on this computer, with PFN's
+PLaMo 3 Translate (0.8B, Q4_K_M GGUF) run by llama.cpp through `llama-cpp-2`.
+It is an experimental feature (Experimental tab, off by default) in the new
+GPUI-free `cayenchat-translate` crate (MPL-2.0, D042); the `ui` crate's
+`translation` cargo feature turns the engine on. Without the feature the app
+builds without CMake or a C++ compiler and the tab says the build has no
+translation engine.
+
+- **Not a dependency of PLaMo Translate Desktop.** Its `engine` crate is
+  `publish = false`; its design (PFML3 prompts, tokenizing user text with
+  special tokens off, resumable download with SHA-256) was only read. The code
+  here is written for CayenChat.
+- **Git reference.** crates.io's `llama-cpp-2` 0.1.161 (newest when this was
+  decided, 2026-11-03) vendors a llama.cpp that has the `plamo3` architecture
+  but not the `plamo3` tokenizer: loading the GGUF fails with `unknown
+  tokenizer: 'plamo3'`. The workspace therefore takes `llama-cpp-2` from
+  `https://github.com/utilityai/llama-cpp-rs` at commit
+  `0364f5da1c6a6ee37f507031f116ce4a09b28594` (version 0.1.162), the commit
+  PLaMo Translate Desktop pins, and the maintainer approved it in #1162.
+  `llama-cpp-sys-2` comes from the same checkout. Pinned by commit, never by
+  branch or tag. `deny.toml` keeps `unknown-git = "deny"` and allows this one
+  repository in `allow-git`. Only the optional `llama` feature of
+  `cayenchat-translate` uses it, so a build without the `translation` feature
+  has no git dependency in its dependency tree (`Cargo.lock` still lists it).
+- **Back to crates.io** when a `llama-cpp-2` release on crates.io loads the
+  PLaMo 3 Translate GGUF (check with the ignored test `real_model`); then the
+  `git`/`rev` in the workspace `Cargo.toml` becomes a `version`, `allow-git`
+  is removed from `deny.toml`, and this decision is marked superseded.
+- **Model and license.** The model is never bundled. Turning the switch on
+  without it shows a summary of the PLaMo Community License (with a link to the
+  full text) and downloads the file from the publisher's Hugging Face
+  repository, pinned to a repository commit, only after "accept". The download
+  uses `ureq` (as `media` and `upload`), HTTPS only, resumes from
+  `<file>.part` with a `Range` request, bounds the bytes by the expected size
+  and compares SHA-256 before the file gets its name. "Built with PLaMo" is
+  shown in the settings group. CayenChat does not give the model to anyone, so
+  Article 4's duties on providing it (license copy, notice) do not arise for
+  it; the dialog states them for users who pass the file on.
+- **CPU only.** The model loads with no devices and no GPU layers, so no GPU
+  (Metal included) is touched. The context is 2048 tokens, input at most 2000
+  bytes, output at most 768 tokens (and a multiple of the prompt), one request
+  at a time, at most 8 waiting. The model loads on the first request and is
+  dropped after 5 minutes idle or when the switch goes off.
+- **Safety at the sinks.** The model's input is the message text with IRC
+  formatting removed and nothing else (no names, history, credentials); the
+  user's text is tokenized with special tokens off. The output is drawn through
+  `display::strip_formatting` and `display::shown_line` (controls, bidi
+  controls, length) and is never logged, sent, searched or written to a file.
+  Whether a translation is part of a text selection: it is not (it is a
+  separate element under the row).
+- **State is keyed by what it guards.** A translation belongs to its message
+  (conversation and the message's never-reused sequence); a result is applied
+  only to the entry that still waits for that request's cancel token, so a
+  cancelled, repeated or removed translation cannot be overwritten by a late
+  result. Closing a conversation, the cross, pressing a running translation
+  again, turning the switch off or deleting the model cancel it.
+- **Second pull request.** "Translate and send" (a key and a dialog) builds on
+  `cayenchat_translate::Request`, which already names source and target and on
+  `CancelToken`.
+- **Windows: long paths.** The pinned checkout's llama.cpp submodule has files
+  whose path under `%USERPROFILE%\.cargo\git\checkouts` is over 260
+  characters. Cargo fetches it for every build that has the git dependency in
+  `Cargo.lock`, translation feature or not, so each Windows CI and package job
+  runs `git config --global core.longpaths true` first (`ci.yml`,
+  `package.yml`). Without it the dependency fetch stops with `path too long`.
+  A developer on Windows needs the same setting (or long paths enabled in
+  Windows).
+- **One backend per process.** llama.cpp's backend can be initialised only
+  once at a time. It is made once on first use and kept for the life of the
+  process (`engine.rs`); a `Translator` owns only its model. A `Translator`
+  dropped and made again (the switch off and on) therefore never meets a
+  backend the earlier worker still holds. The old worker may still be
+  finishing its request, so two models can briefly be in memory together.
+- **Download stalls.** `ureq` 3.5 has `timeout_per_read`, so the download reads
+  the body on the downloading thread with every socket read limited to 10
+  seconds (headers and body). The cancel token is looked at between reads, so a
+  cancel takes effect within that time even when the server went silent, and a
+  silent server ends the download with an error (a later call resumes it). No
+  helper thread is left behind. The workspace lock uses `ureq` 3.5.2 for it.
+- **FreeBSD: no translation engine.** The pinned `llama-cpp-sys-2` build script
+  fails on `x86_64-unknown-freebsd` (`Failed to parse target os`). FreeBSD is
+  not supported for translation in this pull request: the FreeBSD CI job
+  checks the build without `--all-features`, so CayenChat builds there without
+  the translation feature and the Experimental tab says the build has no
+  engine. Supporting it would need a change upstream.

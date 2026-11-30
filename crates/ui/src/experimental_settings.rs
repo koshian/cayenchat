@@ -138,6 +138,11 @@ impl SettingsWindow {
                     self.kit_table(settings_items::EXPERIMENTAL, this),
                 ),
                 group(
+                    i18n.text(Key::GroupExpTranslation),
+                    Some(i18n.text(Key::TranslationGroupHint)),
+                    self.translation_items(this),
+                ),
+                group(
                     i18n.text(Key::GroupExpDebugLog),
                     Some(i18n.text(Key::DebugLogHint)),
                     vec![switch, file, status],

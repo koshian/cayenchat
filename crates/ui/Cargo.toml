@@ -41,6 +41,7 @@ cayenchat-app.workspace = true
 cayenchat-irc-core.workspace = true
 cayenchat-upload.workspace = true
 cayenchat-media.workspace = true
+cayenchat-translate.workspace = true
 cayenchat-model.workspace = true
 cayenchat-storage = { path = "../storage" }
 sha2 = "0.10"
@@ -73,6 +74,11 @@ futures-util.workspace = true
 zeroize = "1"
 
 [features]
+# Local translation of received messages (#1162, experimental): builds the
+# llama.cpp engine, which needs CMake and a C++ compiler, and takes the
+# llama-cpp-rs git dependency (D098). Without it the app builds and runs
+# everywhere and the Experimental tab says the build has no translation engine.
+translation = ["cayenchat-translate/llama"]
 # See cayenchat-storage's `test-build`; also marks the window title.
 test-build = ["cayenchat-storage/test-build"]
 # Measurement and GUI checks only: links to images.cayenchat.test are read

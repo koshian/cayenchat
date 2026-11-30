@@ -1249,6 +1249,8 @@ pub(crate) struct SettingsWindow {
     pub(crate) owner: WindowHandle<ChatWindow>,
     pub(crate) settings: SettingsForm,
     pub(crate) feedback: Option<String>,
+    /// The translation rows of the Experimental tab (#1162).
+    pub(crate) translation: crate::translation_settings::TranslationSettings,
     pub(crate) tab: SettingsTab,
     /// Where the focus waits while no field has it, so Escape still reaches
     /// the window.
@@ -1572,6 +1574,7 @@ impl SettingsWindow {
             owner,
             settings,
             feedback: None,
+            translation: crate::translation_settings::TranslationSettings::new(),
             tab: SettingsTab::Connection,
             nav_focus: cx.focus_handle(),
             kit_generation: 0,
@@ -2494,6 +2497,9 @@ impl ChatWindow {
                 // Shown rows are laid out again on the next draw.
                 owner.auto_phrase = saved.experimental.auto_phrase;
                 cx.notify();
+            }
+            if previous.experimental != saved.experimental {
+                owner.apply_translation_settings(&saved.experimental, cx);
             }
             if appearance_changed {
                 // The channel settings dialog previews and takes back looks

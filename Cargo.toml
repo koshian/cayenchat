@@ -5,6 +5,7 @@ members = [
   "crates/storage",
   "crates/upload",
   "crates/media",
+  "crates/translate",
   "crates/app",
   "crates/ui",
 ]
@@ -25,6 +26,16 @@ cayenchat-app = { path = "crates/app" }
 cayenchat-irc-core = { path = "crates/irc-core" }
 cayenchat-upload = { path = "crates/upload" }
 cayenchat-media = { path = "crates/media" }
+cayenchat-translate = { path = "crates/translate" }
+# Local translation (#1162). A git reference, pinned by commit: crates.io's
+# 0.1.161 vendors a llama.cpp that has the `plamo3` model architecture but not
+# the `plamo3` tokenizer, so PLaMo 3 Translate's GGUF fails to load there
+# ("unknown tokenizer: 'plamo3'"). `llama-cpp-sys-2` comes from the same
+# checkout (a path dependency of llama-cpp-2 inside this repository). Only the
+# optional `llama` feature of cayenchat-translate uses it. Go back to a
+# crates.io release once one ships the `plamo3` tokenizer (D-translate-git in
+# spec/decisions.md).
+llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "0364f5da1c6a6ee37f507031f116ce4a09b28594", default-features = false }
 # GPUI Kit's GPUI (#1081): published as `gpui-pre`, imported as `gpui`. The
 # platform backends live in `gpui-pre-platform` (`gpui_platform`).
 gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false, features = ["font-kit"] }

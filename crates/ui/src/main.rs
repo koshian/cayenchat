@@ -96,6 +96,8 @@ mod theme;
 mod theme_settings;
 mod toolbar;
 mod tooltip;
+mod translation;
+mod translation_settings;
 mod wake;
 mod wallpaper_crop;
 mod whois;
@@ -1161,6 +1163,8 @@ struct ChatWindow {
     /// window state while they are drawn.
     auto_phrase: bool,
     phrase_joins: RefCell<phrase_wrap::PhraseJoins>,
+    /// Experimental translation of received messages (#1162).
+    translation: translation::Translations,
     theme_mode: ThemeMode,
     i18n: Localizer,
     log_focus: FocusHandle,
@@ -1316,10 +1320,14 @@ struct LogMenu {
     /// The selected conversation's input exists and is not composing. The
     /// clipboard is not read to open the menu.
     can_paste: bool,
+    /// The sequence of the clicked message when it can be translated
+    /// (experimental, #1162).
+    translate: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
 enum LogMenuChoice {
+    Translate,
     CopyUrl,
     Copy,
     Paste,
@@ -1769,6 +1777,7 @@ impl ChatWindow {
             appearance: saved.appearance.clone(),
             auto_phrase: saved.experimental.auto_phrase,
             phrase_joins: RefCell::default(),
+            translation: translation::Translations::new(),
             theme_mode: saved.theme,
             image_provider: saved.image_upload.provider.clone(),
             notification_rules: notification_rules(&saved.notifications),
@@ -1808,6 +1817,7 @@ impl ChatWindow {
             latest_button_drawn: false,
         };
         this.update_title(window);
+        this.apply_translation_settings(&this.saved.experimental.clone(), cx);
         cx.spawn(async move |this, cx| {
             let mut woken = log_woken;
             while woken.next().await.is_some() {
@@ -2459,6 +2469,8 @@ impl ChatWindow {
             self.inputs.remove(&Selection::Channel(*id));
             self.channel_log_lists.remove(&Selection::Channel(*id));
         }
+        // Their translations are cancelled.
+        self.translation.forget_conversations(removed);
         self.previews.retain_rows(|row| match row.selection {
             Selection::Channel(id) => !removed.contains(&id),
             _ => true,
@@ -3743,7 +3755,15 @@ impl ChatWindow {
             position: point(
                 position.x.min((viewport.width - px(230.)).max(px(0.))),
                 position.y.min(
-                    (viewport.height - if url.is_some() { px(220.) } else { px(190.) }).max(px(0.)),
+                    (viewport.height
+                        - if url.is_some() { px(220.) } else { px(190.) }
+                        // The translate item and its separator.
+                        - if self.translation.ready() {
+                            px(30.)
+                        } else {
+                            px(0.)
+                        })
+                    .max(px(0.)),
                 ),
             ),
             network,
@@ -3753,6 +3773,7 @@ impl ChatWindow {
             sender,
             url,
             can_paste: self.can_paste_into_input(cx),
+            translate: None,
         });
         cx.notify();
     }
@@ -3800,6 +3821,11 @@ impl ChatWindow {
             return;
         }
         match choice {
+            LogMenuChoice::Translate => {
+                if let (Selection::Channel(id), Some(sequence)) = (menu.source, menu.translate) {
+                    self.press_translation(id, sequence, cx);
+                }
+            }
             LogMenuChoice::CopyUrl => {
                 if let Some(url) = menu.url {
                     cx.write_to_clipboard(ClipboardItem::new_string(url));
@@ -8879,6 +8905,13 @@ impl ChatWindow {
         let log_menu = self.log_menu.as_ref().map(|menu| {
             let registered = self.registered_connection(menu.network).is_ok();
             let mut groups = Vec::new();
+            if menu.translate.is_some() && self.translation.ready() {
+                groups.push(vec![(
+                    LogMenuChoice::Translate,
+                    self.i18n.text(Key::LogMenuTranslate),
+                    true,
+                )]);
+            }
             if menu.url.is_some() {
                 groups.push(vec![(
                     LogMenuChoice::CopyUrl,
@@ -10213,12 +10246,16 @@ impl ChatWindow {
             .reveal_flash
             .filter(|&(id, sequence, _)| id == selected_channel && sequence == message.sequence)
             .and_then(|(_, _, started)| reveal_strength(started.elapsed()));
+        // Experimental translation: the button at the right end of the row
+        // while the pointer is on it, and the translation under the text.
+        let translatable = self.translatable(message);
         let row = div()
             .w_full()
             .flex()
             .items_start()
             .gap_1()
             .py(px(1.))
+            .when(translatable, |d| d.group(translation::ROW_GROUP))
             .map(|d| {
                 let slice = style.slice.as_ref().filter(|_| flash.is_none());
                 style.channel_plain_row(d, index, slice)
@@ -10259,6 +10296,9 @@ impl ChatWindow {
                                 .map(|(_, url)| url.clone())
                         });
                     this.open_log_menu_on(event.position, speaker.as_deref(), url, window, cx);
+                    if let Some(menu) = this.log_menu.as_mut() {
+                        menu.translate = translatable.then_some(sequence);
+                    }
                     cx.stop_propagation();
                 }),
             );
@@ -10396,7 +10436,18 @@ impl ChatWindow {
                     .into_any_element(),
             }
         };
-        if reiwa && lead != reiwa_group::Lead::Header {
+        let body = match self.translation_row(selected_channel, sequence, index, theme, cx) {
+            Some(translation) => div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(body)
+                .child(translation)
+                .into_any_element(),
+            None => body,
+        };
+        let row = if reiwa && lead != reiwa_group::Lead::Header {
             row.child(body)
         } else if reiwa {
             // Line one: nickname and time; line two: the message.
@@ -10431,7 +10482,11 @@ impl ChatWindow {
             )
         } else {
             row.child(body)
-        }
+        };
+        row.children(
+            translatable
+                .then(|| self.translation_button(selected_channel, sequence, index, theme, cx)),
+        )
         .into_any_element()
     }
 
