@@ -502,6 +502,33 @@ impl NoticeKey {
     }
 }
 
+/// An optional key press that opens the "translate and send" dialog (#1167,
+/// experimental). Off by default. The send key and the NOTICE key win when it
+/// is the same press.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslateSendKey {
+    #[default]
+    Off,
+    /// Ctrl+Enter on every platform, also on macOS.
+    CtrlEnter,
+    AltEnter,
+    /// Cmd+Ctrl+Enter. Only offered on macOS; elsewhere it binds nothing.
+    CmdCtrlEnter,
+}
+
+impl TranslateSendKey {
+    /// Whether this is the press that `send_key` or `notice_key` already
+    /// uses, so that one wins and this key does nothing.
+    pub fn clashes_with(self, send_key: SendKey, notice_key: NoticeKey) -> bool {
+        match self {
+            Self::CtrlEnter => send_key == SendKey::CtrlEnter || notice_key == NoticeKey::CtrlEnter,
+            Self::AltEnter => notice_key == NoticeKey::AltEnter,
+            Self::Off | Self::CmdCtrlEnter => false,
+        }
+    }
+}
+
 /// Draft-editing key bindings on Linux. `Auto` follows the desktop's GTK
 /// key theme (`gtk-key-theme`), so Emacs users get Ctrl+A/E/K and friends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2221,7 +2248,7 @@ impl ConversationLog {
 
 /// Opt-in diagnostics and experiments. Additive defaults keep older settings
 /// compatible.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Experimental {
     pub debug_logging: bool,
@@ -2236,6 +2263,25 @@ pub struct Experimental {
     pub translation: bool,
     /// The language a received message is translated into.
     pub translation_target: TranslationTarget,
+    /// The language the "translate and send" dialog opens with as the
+    /// language of the draft (#1167). Separate from `translation_target`.
+    pub translate_send_source: TranslationTarget,
+    /// The language the "translate and send" dialog translates into.
+    pub translate_send_target: TranslationTarget,
+}
+
+impl Default for Experimental {
+    fn default() -> Self {
+        Self {
+            debug_logging: false,
+            stderr_file: None,
+            auto_phrase: false,
+            translation: false,
+            translation_target: TranslationTarget::default(),
+            translate_send_source: TranslationTarget::Japanese,
+            translate_send_target: TranslationTarget::English,
+        }
+    }
 }
 
 /// A language messages can be translated into. The translation crate's own
@@ -2265,6 +2311,9 @@ pub struct Settings {
     /// The optional key that sends the chat draft as a NOTICE. Added after
     /// version 15 without a version change; files without it read as off.
     pub notice_key: NoticeKey,
+    /// The optional key that opens "translate and send" (#1167), used only
+    /// while the experimental translation is on. Files without it read as off.
+    pub translate_send_key: TranslateSendKey,
     /// Windows and Linux: hide the in-window menu bar until Alt, F10 or the
     /// top edge asks for it. Off shows it all the time. Added after version
     /// 15 without a version change; files without it read as off. macOS has
@@ -2360,6 +2409,7 @@ impl Default for Settings {
             text_key_theme: TextKeyTheme::Auto,
             send_key: SendKey::Enter,
             notice_key: NoticeKey::Off,
+            translate_send_key: TranslateSendKey::Off,
             appearance: Appearance::default(),
             restore_window_layout: true,
             always_on_top: false,
@@ -3829,6 +3879,8 @@ mod tests {
             auto_phrase: true,
             translation: true,
             translation_target: TranslationTarget::English,
+            translate_send_source: TranslationTarget::English,
+            translate_send_target: TranslationTarget::Japanese,
         };
         save_to(&path, &settings).unwrap();
         assert_eq!(
@@ -5337,6 +5389,46 @@ mod tests {
         settings.notice_key = NoticeKey::AltEnter;
         save_to(&path, &settings).unwrap();
         assert!(fs::read_to_string(&path).unwrap().contains("\"alt_enter\""));
+    }
+
+    #[test]
+    fn translate_send_key_defaults_off_and_round_trips() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(&path, r#"{"version":15,"selected_server":"","servers":[]}"#).unwrap();
+        let mut settings = load_from(&path).unwrap().unwrap();
+        assert_eq!(settings.translate_send_key, TranslateSendKey::Off);
+        // Japanese into English until the user picks otherwise.
+        assert_eq!(
+            settings.experimental.translate_send_source,
+            TranslationTarget::Japanese
+        );
+        assert_eq!(
+            settings.experimental.translate_send_target,
+            TranslationTarget::English
+        );
+        for key in [
+            TranslateSendKey::CtrlEnter,
+            TranslateSendKey::AltEnter,
+            TranslateSendKey::CmdCtrlEnter,
+            TranslateSendKey::Off,
+        ] {
+            settings.translate_send_key = key;
+            save_to(&path, &settings).unwrap();
+            assert_eq!(load_from(&path).unwrap(), Some(settings.clone()));
+        }
+    }
+
+    #[test]
+    fn translate_send_key_yields_to_the_send_and_notice_keys() {
+        use TranslateSendKey as T;
+        assert!(T::CtrlEnter.clashes_with(SendKey::CtrlEnter, NoticeKey::Off));
+        assert!(T::CtrlEnter.clashes_with(SendKey::Enter, NoticeKey::CtrlEnter));
+        assert!(!T::CtrlEnter.clashes_with(SendKey::Enter, NoticeKey::AltEnter));
+        assert!(T::AltEnter.clashes_with(SendKey::Enter, NoticeKey::AltEnter));
+        assert!(!T::AltEnter.clashes_with(SendKey::CtrlEnter, NoticeKey::CtrlEnter));
+        assert!(!T::CmdCtrlEnter.clashes_with(SendKey::CtrlEnter, NoticeKey::CtrlEnter));
+        assert!(!T::Off.clashes_with(SendKey::CtrlEnter, NoticeKey::CtrlEnter));
     }
 
     #[test]

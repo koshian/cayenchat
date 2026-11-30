@@ -440,6 +440,7 @@ mod tests {
             auto_phrase: true,
             translation: true,
             translation_target: TranslationTarget::English,
+            ..Experimental::default()
         };
         other.conversation_log.directory = Some(PathBuf::from("C:\\logs"));
         other.conversation_log.channels = true;

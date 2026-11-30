@@ -258,6 +258,7 @@ impl SettingsWindow {
             items.push(element_item(this, |this, _, cx| this.license_panel(cx)));
         }
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATION, this));
+        items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATE_SEND, this));
         items.push(field_item(
             this,
             i18n.text(Key::TranslationModel),

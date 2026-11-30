@@ -4645,3 +4645,58 @@ translation engine.
   checks the build without `--all-features`, so CayenChat builds there without
   the translation feature and the Experimental tab says the build has no
   engine. Supporting it would need a change upstream.
+
+## D099 — Translate and send: a key, a dialog, the draft's own send path (#1167)
+
+**Status:** Accepted (experimental)
+
+The second step of D098. While the experimental translation is on, an optional
+key opens a dialog with the chat draft as the original and its translation.
+"Send" sends the translation as a normal message (PRIVMSG); nothing is sent
+before.
+
+- **The key.** `Settings.translate_send_key` (`off` default, `ctrl_enter`,
+  `alt_enter`, `cmd_ctrl_enter`; the last is offered and bound on macOS only),
+  on the Keyboard tab right under the NOTICE key and shown only while
+  translation is on. The send key and the NOTICE key win when they are the same
+  press (`TranslateSendKey::clashes_with`, as D067 does for the NOTICE key): the
+  effective key is `off` then and the page warns. It is bound in
+  `rebind_shortcuts` next to the NOTICE key, in the same context. It opens the
+  dialog only from the focused draft of a channel or private conversation when
+  the draft is not empty, not composing and not a `/command`; it does nothing
+  inside the dialog (a held key repeats).
+- **The dialog** (`translate_dialog.rs`) has an original and a translation
+  field (both editable, including IME), a source and a target language button
+  and Cancel / Send. The languages come from the Experimental tab
+  (`experimental.translate_send_source` / `translate_send_target`, Japanese into
+  English by default, separate from the target of received messages); changes
+  made in the dialog are for that dialog only. The language buttons cycle
+  through `translate::Language::ALL`, so a language the model gains later is
+  one more variant; a source equal to the target is the text itself (no request).
+- **Automatic update.** Half a second after the last change of the original
+  (`AUTO_UPDATE_DELAY`; a conversion still in progress waits again) the running
+  translation is cancelled and the new original is translated. Enter in the
+  original brings a waiting update forward.
+- **A hand-edited translation is never replaced silently.** The first edit of
+  the translation by hand cancels what runs and stops the automatic update; the
+  dialog says so. "Translate again", or a change of a language, translates now
+  and replaces it.
+- **State is keyed by what it guards.** A result is applied only while the
+  dialog still waits for that request's cancel token; closing the dialog (or
+  turning translation off, or losing the connection's network) cancels it. The
+  field texts last seen are kept so that a caret move is not taken for an edit,
+  and a result written into the field is not taken for an edit by hand.
+- **Send path.** Send, Enter and the key go through `ChatWindow::send_text`,
+  which `send_draft` also uses (validation, line and length limits, history,
+  join notes), so there is no second path. A translation that starts with `/`
+  is refused in the dialog (it would run as a command); the model's output is
+  reduced to one line of plain text (`display::strip_formatting`) before it
+  is put in the field. Send is refused while a translation is running or about
+  to start, while the translation is empty and while a conversion is in
+  progress. A failure keeps the dialog open with the reason.
+- **Cancel and Escape** send nothing and put the original (as edited in the
+  dialog) back in the draft; the draft is untouched until then, and a send
+  empties it. Escape does not close while an input method is converting.
+- **Language buttons instead of a pop-up list.** With two languages a cycling
+  button reachable by Tab is the whole keyboard story; a list can replace it
+  when the model gains more.
