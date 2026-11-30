@@ -6,50 +6,16 @@
 //! once and left to right (what a reference produces is not scanned again, so
 //! `&amp;lt;` becomes `&lt;`). It is no HTML parser: tags are not touched.
 //!
-//! What stays as written: a reference without its `;`, an unknown name, a
-//! number that is no character, and a reference to a control or an invisible
-//! formatting character (a newline, a bidirectional control, ...). The latter
+//! Names come from the HTML standard's table (`markup5ever`, already in the
+//! lockfile); numbers may carry leading zeros. What stays as written: a
+//! reference without its `;`, an unknown name, a number that is no character,
+//! and a reference to a control, a noncharacter or an invisible formatting
+//! character (a newline, a bidirectional control, a soft hyphen, ...). The latter
 //! must not turn into a character that the output limits and the display
 //! sanitizing would have dealt with had it been typed.
 
-/// The named references the model is likely to write (HTML 4 punctuation and
-/// the common symbols). Anything else stays as written.
-const NAMED: &[(&str, char)] = &[
-    ("amp", '&'),
-    ("lt", '<'),
-    ("gt", '>'),
-    ("quot", '"'),
-    ("apos", '\''),
-    ("nbsp", '\u{a0}'),
-    ("mdash", '—'),
-    ("ndash", '–'),
-    ("hellip", '…'),
-    ("lsquo", '‘'),
-    ("rsquo", '’'),
-    ("ldquo", '“'),
-    ("rdquo", '”'),
-    ("laquo", '«'),
-    ("raquo", '»'),
-    ("bull", '•'),
-    ("middot", '·'),
-    ("copy", '©'),
-    ("reg", '®'),
-    ("trade", '™'),
-    ("times", '×'),
-    ("divide", '÷'),
-    ("deg", '°'),
-    ("euro", '€'),
-    ("pound", '£'),
-    ("yen", '¥'),
-    ("cent", '¢'),
-    ("sect", '§'),
-    ("para", '¶'),
-    ("larr", '←'),
-    ("rarr", '→'),
-];
-
-/// Longest reference body worth looking at (`#x10FFFF` is 8, `hellip` 6).
-const MAX_BODY: usize = 10;
+/// Longest name worth looking at (`CounterClockwiseContourIntegral` is 31).
+const MAX_NAME: usize = 40;
 
 pub fn decode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -58,8 +24,8 @@ pub fn decode(text: &str) -> String {
         out.push_str(&rest[..at]);
         let tail = &rest[at + 1..];
         match reference(tail) {
-            Some((c, used)) => {
-                out.push(c);
+            Some((chars, used)) => {
+                out.extend(chars.iter().flatten());
                 rest = &tail[used..];
             }
             None => {
@@ -72,31 +38,65 @@ pub fn decode(text: &str) -> String {
     out
 }
 
-/// The character of the reference after an `&`, and how many bytes of `tail`
-/// (the body and its `;`) it used.
-fn reference(tail: &str) -> Option<(char, usize)> {
-    let end = tail.bytes().take(MAX_BODY + 1).position(|b| b == b';')?;
+/// The characters of the reference after an `&` (one or two), and how many
+/// bytes of `tail` (the body and its `;`) it used.
+fn reference(tail: &str) -> Option<([Option<char>; 2], usize)> {
+    let end = tail
+        .bytes()
+        .position(|b| !b.is_ascii_alphanumeric() && b != b'#')?;
+    if tail.as_bytes()[end] != b';' {
+        return None;
+    }
     let body = &tail[..end];
-    let c = if let Some(number) = body.strip_prefix('#') {
+    let (first, second) = if let Some(number) = body.strip_prefix('#') {
         let (digits, radix) = match number.strip_prefix(['x', 'X']) {
             Some(hex) => (hex, 16),
             None => (number, 10),
         };
-        if digits.is_empty() || !digits.bytes().all(|b| (b as char).is_digit(radix)) {
+        if digits.is_empty() {
             return None;
         }
-        char::from_u32(u32::from_str_radix(digits, radix).ok()?)?
+        // One pass over the digits; leading zeros cost nothing and a value
+        // past the last code point stops the scan.
+        let mut value: u32 = 0;
+        for b in digits.bytes() {
+            let d = (b as char).to_digit(radix)?;
+            value = value.checked_mul(radix)?.checked_add(d)?;
+            if value > 0x10FFFF {
+                return None;
+            }
+        }
+        (value, 0)
     } else {
-        NAMED.iter().find(|(name, _)| *name == body)?.1
+        if body.len() > MAX_NAME {
+            return None;
+        }
+        // The table keys carry the `;`; only whole names count.
+        let key = &tail[..=end];
+        *markup5ever::data::NAMED_ENTITIES.get(key)?
     };
-    (!is_unsafe(c)).then_some((c, end + 1))
+    let first = char::from_u32(first)?;
+    let second = match second {
+        0 => None,
+        n => Some(char::from_u32(n)?),
+    };
+    if is_unsafe(first) || second.is_some_and(is_unsafe) {
+        return None;
+    }
+    Some(([Some(first), second], end + 1))
 }
 
-/// Controls and the invisible characters that reorder or hide text.
+/// Controls, noncharacters and the invisible characters that reorder or hide
+/// text; a reference to one stays as written.
 fn is_unsafe(c: char) -> bool {
+    let n = c as u32;
     c.is_control()
+        || (n & 0xFFFE) == 0xFFFE
+        || (0xFDD0..=0xFDEF).contains(&n)
         || matches!(c,
-            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
 }
 
 #[cfg(test)]
@@ -150,10 +150,38 @@ mod tests {
     }
 
     #[test]
+    fn decodes_standard_names_and_leading_zeros() {
+        assert_eq!(
+            decode("caf&eacute; &AMP; &NotEqualTilde;"),
+            "café & \u{2242}\u{338}"
+        );
+        assert_eq!(decode("&#0000008212; &#x000002014;"), "— —");
+        assert_eq!(decode("?a=1&amp;b=2"), "?a=1&b=2");
+    }
+
+    #[test]
     fn keeps_references_to_controls_and_invisibles() {
         for s in [
-            "&#10;", "&#13;", "&#0;", "&#x1b;", "&#9;", "&#x7f;", "&#x202e;", "&#8238;",
-            "&#x200b;", "&#x85;", "&#x2028;",
+            "&#xFFFF;",
+            "&#xFDD0;",
+            "&#x1FFFE;",
+            "&#x61c;",
+            "&#x00ad;",
+            "&#x000000;",
+            "&shy;",
+            "&NewLine;",
+            "&Tab;",
+            "&#10;",
+            "&#13;",
+            "&#0;",
+            "&#x1b;",
+            "&#9;",
+            "&#x7f;",
+            "&#x202e;",
+            "&#8238;",
+            "&#x200b;",
+            "&#x85;",
+            "&#x2028;",
         ] {
             assert_eq!(decode(s), s, "{s}");
         }

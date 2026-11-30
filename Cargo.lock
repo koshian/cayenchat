@@ -1024,6 +1024,7 @@ name = "cayenchat-translate"
 version = "1.2.0"
 dependencies = [
  "llama-cpp-2",
+ "markup5ever",
  "sha2 0.10.9",
  "tempfile",
  "ureq",
