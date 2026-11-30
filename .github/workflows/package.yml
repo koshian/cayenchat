@@ -110,7 +110,18 @@ jobs:
       - name: Generate third-party licenses
         run: cargo about generate --locked --manifest-path crates/ui/Cargo.toml ${FEATURES:+--features "$FEATURES"} about.hbs -o THIRD_PARTY_LICENSES.html
 
+      # ggml turns on AVX, AVX2, BMI2, FMA and F16C by default even without
+      # GGML_NATIVE, so the translation would stop with SIGILL on a CPU
+      # without them. They are turned off to keep the x86-64 baseline of the
+      # rest of the binary (the build script forwards GGML_* variables).
       - name: Build release binary
+        env:
+          GGML_SSE42: "OFF"
+          GGML_AVX: "OFF"
+          GGML_AVX2: "OFF"
+          GGML_BMI2: "OFF"
+          GGML_FMA: "OFF"
+          GGML_F16C: "OFF"
         run: cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"}
 
       - name: Build Debian package
@@ -197,8 +208,16 @@ jobs:
         with:
           toolchain: stable
 
+      # Same as the Linux build: no AVX or later instruction set by default.
       - name: Build release binary
         shell: bash
+        env:
+          GGML_SSE42: "OFF"
+          GGML_AVX: "OFF"
+          GGML_AVX2: "OFF"
+          GGML_BMI2: "OFF"
+          GGML_FMA: "OFF"
+          GGML_F16C: "OFF"
         run: cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"}
 
       # Pinned like cargo-deb: the notices are distributed, so a new release
@@ -279,12 +298,27 @@ jobs:
       # advance by the CMake file below (a baseline ARMv8.0 CPU) instead. The
       # second target-cpu overrides the first one for rustc (the last wins), so
       # the Rust code is generic too and the package runs on older ARM CPUs.
+      # The CMake file is written here, not read from the ref, so that refs
+      # branched before this existed can be packaged too. A probe is skipped
+      # when its result variable is already in the CMake cache; FMA is
+      # mandatory in ARMv8-A. CMAKE_PROJECT_INCLUDE is read right after
+      # project() and forwarded by the llama-cpp-sys-2 build script.
       - name: Build release binary
         shell: bash
         env:
           RUSTFLAGS: -C target-cpu=native -C target-cpu=generic
-          CMAKE_PROJECT_INCLUDE: ${{ github.workspace }}/scripts/ggml-arm64-baseline.cmake
-        run: cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"}
+        run: |
+          set -euxo pipefail
+          BASELINE="$RUNNER_TEMP/ggml-arm64-baseline.cmake"
+          cat > "$BASELINE" <<'EOF_CMAKE'
+          set(GGML_MACHINE_SUPPORTS_dotprod OFF CACHE BOOL "ggml probe preset" FORCE)
+          set(GGML_MACHINE_SUPPORTS_i8mm OFF CACHE BOOL "ggml probe preset" FORCE)
+          set(GGML_MACHINE_SUPPORTS_sve OFF CACHE BOOL "ggml probe preset" FORCE)
+          set(GGML_MACHINE_SUPPORTS_sme OFF CACHE BOOL "ggml probe preset" FORCE)
+          set(GGML_MACHINE_SUPPORTS_fma ON CACHE BOOL "ggml probe preset" FORCE)
+          EOF_CMAKE
+          export CMAKE_PROJECT_INCLUDE="$(cygpath -m "$BASELINE")"
+          cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"}
 
       # Pinned like cargo-deb: the notices are distributed, so a new release
       # is taken only by changing this version on purpose.

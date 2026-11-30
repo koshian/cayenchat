@@ -392,9 +392,14 @@ and its build script turns that on only for `target-cpu=native`, which would
 tune the binary to the runner's CPU. The package build therefore passes
 `RUSTFLAGS=-C target-cpu=native -C target-cpu=generic` (the build script sees
 the first, rustc uses the last, so the Rust code is generic) and
-`CMAKE_PROJECT_INCLUDE=scripts/ggml-arm64-baseline.cmake`, which answers
+`CMAKE_PROJECT_INCLUDE` pointing at a CMake file the job writes itself (not
+read from the ref, so an older ref can still be built), which answers
 ggml's CPU probes in advance (no dotprod, i8mm, SVE or SME), so the binary
-runs on any ARMv8 CPU, a little slower where those exist. `ci.yml` keeps
+runs on any ARMv8 CPU, a little slower where those exist. On x86_64 (Linux and
+Windows) ggml enables AVX, AVX2, BMI2, FMA and F16C by default even without
+`GGML_NATIVE`, so the jobs set `GGML_SSE42`, `GGML_AVX`, `GGML_AVX2`,
+`GGML_BMI2`, `GGML_FMA` and `GGML_F16C` to `OFF`: the translation then runs on
+any x86-64 CPU, as the rest of the binary does, but more slowly. `ci.yml` keeps
 `target-cpu=native` for the runner's own tests. No platform is built without
 the translation.
 It only has a read-only token and publishes nothing, so the beta is
@@ -640,9 +645,10 @@ Build inherits it.
 The notices of the dependency crates are one more file, `THIRD_PARTY_LICENSES.html`,
 installed beside the others. `package.yml` generates it in each job with
 `cargo about generate --locked --manifest-path crates/ui/Cargo.toml about.hbs`
-with the same `--features` as the build (`FEATURES`, so a Test Build lists
+with the same `--features` as the build (`FEATURES`, so every package lists
 `llama-cpp-2` and `llama-cpp-sys-2`; llama.cpp's own MIT notice is
-`licenses/LLAMA-CPP-MIT.txt`)
+`licenses/LLAMA-CPP-MIT.txt`, whose text `about.hbs` also prints at the end
+of the file, since llama.cpp is not a Rust crate)
 (cargo-about, installed at a pinned version like cargo-deb) and it is not
 committed (`.gitignore`). `about.toml` lists the platforms packaged and skips
 dev- and build-dependencies; its `accepted` list repeats `allow` in
