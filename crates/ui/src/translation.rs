@@ -33,6 +33,12 @@ pub(crate) const ROW_GROUP: &str = "message-row";
 /// The width reserved at the right end of a row for the button.
 const BUTTON_WIDTH: f32 = 30.;
 
+/// How far the log's scrollbar strip reaches into a row's right end: the
+/// strip is `TRACK_WIDTH` wide and the frame's side padding is `FRAME_X`
+/// (#1172 moves the strip to the pane's edge, so only the difference is left).
+/// The button stays this far from the row's right end, clear of the strip.
+const SCROLLBAR_OVERLAP: f32 = crate::scrollbar::TRACK_WIDTH - crate::channel_look::FRAME_X;
+
 /// Translations kept at once. A bounded log drops old messages; this bounds
 /// what is kept for them.
 pub(crate) const MAX_ENTRIES: usize = 200;
@@ -505,7 +511,7 @@ impl ChatWindow {
                     .debug_selector(move || format!("translate-button-{index}"))
                     .absolute()
                     .top_0()
-                    .right_0()
+                    .right(px(SCROLLBAR_OVERLAP))
                     .whitespace_nowrap()
                     .p(px(3.))
                     .invisible()
