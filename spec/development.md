@@ -382,6 +382,14 @@ desktop file and `/usr/share/cayenchat/locales`), so they cannot coexist:
 silently overwriting it (`dpkg -i` just fails). `isolated=true` builds with
 the `test-build` feature, so the reporter's own settings and passwords are
 not used (suffix `-isolated`).
+Every Test Build package is built with the `translation` feature (#1169,
+D098), so the experimental local translation can be turned on in all four
+platforms, with or without `isolated`; Beta Release and Release packages never
+have it. llama.cpp is built with the CMake and C++ compiler already on the
+runners. On Windows ARM64 the build gets `RUSTFLAGS=-C target-cpu=native`, as
+in `ci.yml`, because the pinned llama.cpp needs `GGML_NATIVE` there: that
+binary is tuned for the runner's CPU, so it may not run on an older ARM CPU.
+No platform is built without the translation.
 It only has a read-only token and publishes nothing, so the beta is
 unaffected. Link the run and the commit SHA in the PR or issue; downloading
 an artifact needs a signed-in GitHub account. It,
@@ -625,6 +633,9 @@ Build inherits it.
 The notices of the dependency crates are one more file, `THIRD_PARTY_LICENSES.html`,
 installed beside the others. `package.yml` generates it in each job with
 `cargo about generate --locked --manifest-path crates/ui/Cargo.toml about.hbs`
+with the same `--features` as the build (`FEATURES`, so a Test Build lists
+`llama-cpp-2` and `llama-cpp-sys-2`; llama.cpp's own MIT notice is
+`licenses/LLAMA-CPP-MIT.txt`)
 (cargo-about, installed at a pinned version like cargo-deb) and it is not
 committed (`.gitignore`). `about.toml` lists the platforms packaged and skips
 dev- and build-dependencies; its `accepted` list repeats `allow` in
