@@ -51,7 +51,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  FEATURES: ${{ inputs.isolated && 'cayenchat-ui/test-build' || '' }}
+  # A Test Build always has the experimental translation (llama.cpp, built
+  # with the CMake and C++ compiler of the runner); the regular packages never.
+  FEATURES: ${{ inputs.test && (inputs.isolated && 'cayenchat-ui/translation,cayenchat-ui/test-build' || 'cayenchat-ui/translation') || (inputs.isolated && 'cayenchat-ui/test-build' || '') }}
   SUFFIX: ${{ inputs.isolated && '-isolated' || '' }}
   TEST: ${{ inputs.test && 'true' || 'false' }}
   PREFIX: ${{ inputs.prefix }}
@@ -105,7 +107,7 @@ jobs:
 
       # Written to the repository root, where the .deb assets pick it up.
       - name: Generate third-party licenses
-        run: cargo about generate --locked --manifest-path crates/ui/Cargo.toml about.hbs -o THIRD_PARTY_LICENSES.html
+        run: cargo about generate --locked --manifest-path crates/ui/Cargo.toml ${FEATURES:+--features "$FEATURES"} about.hbs -o THIRD_PARTY_LICENSES.html
 
       - name: Build release binary
         run: cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"}
@@ -206,7 +208,7 @@ jobs:
 
       - name: Generate third-party licenses
         shell: bash
-        run: cargo about generate --locked --manifest-path crates/ui/Cargo.toml about.hbs -o THIRD_PARTY_LICENSES.html
+        run: cargo about generate --locked --manifest-path crates/ui/Cargo.toml ${FEATURES:+--features "$FEATURES"} about.hbs -o THIRD_PARTY_LICENSES.html
 
       - name: Package
         shell: pwsh
@@ -269,8 +271,13 @@ jobs:
         with:
           toolchain: stable
 
+      # The pinned llama.cpp requires GGML_NATIVE on MSVC ARM; target-cpu=native
+      # lets its build script enable that option (as in ci.yml). Only the Test
+      # Build has the translation, so the regular build keeps its flags.
       - name: Build release binary
         shell: bash
+        env:
+          RUSTFLAGS: ${{ inputs.test && '-C target-cpu=native' || '' }}
         run: cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"}
 
       # Pinned like cargo-deb: the notices are distributed, so a new release
@@ -281,7 +288,7 @@ jobs:
 
       - name: Generate third-party licenses
         shell: bash
-        run: cargo about generate --locked --manifest-path crates/ui/Cargo.toml about.hbs -o THIRD_PARTY_LICENSES.html
+        run: cargo about generate --locked --manifest-path crates/ui/Cargo.toml ${FEATURES:+--features "$FEATURES"} about.hbs -o THIRD_PARTY_LICENSES.html
 
       - name: Package
         shell: pwsh
@@ -349,7 +356,7 @@ jobs:
         run: cargo install cargo-about --version 0.9.2 --locked --features cli
 
       - name: Generate third-party licenses
-        run: cargo about generate --locked --manifest-path crates/ui/Cargo.toml about.hbs -o THIRD_PARTY_LICENSES.html
+        run: cargo about generate --locked --manifest-path crates/ui/Cargo.toml ${FEATURES:+--features "$FEATURES"} about.hbs -o THIRD_PARTY_LICENSES.html
 
       # The Test Build bundle has a separate name and identifier, so that it
       # is never mistaken for (or dragged over) an installed CayenChat.app.

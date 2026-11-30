@@ -17,7 +17,7 @@ use gpui::{
 };
 
 /// Width of the grabbable strip, in pixels.
-const TRACK_WIDTH: f32 = 10.;
+pub(crate) const TRACK_WIDTH: f32 = 10.;
 /// Width of the drawn thumb, centered in the strip.
 const THUMB_WIDTH: f32 = 6.;
 /// The thumb never gets shorter than this, however long the content is.

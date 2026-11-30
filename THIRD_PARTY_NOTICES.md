@@ -41,6 +41,12 @@ additionally under the MIT License. The upstream LICENSE, with both texts, is
 retained verbatim in `licenses/LUCIDE-ISC.txt`; the icons in use are listed in
 `assets/icons/ui/README.md`.
 
+The experimental translation (the `translation` feature, built into Test Build
+packages only) links [llama.cpp](https://github.com/ggml-org/llama.cpp) through
+the `llama-cpp-2` and `llama-cpp-sys-2` crates, which compile it. llama.cpp is
+licensed under the MIT License, Copyright (c) 2023-2026 The ggml authors; its
+LICENSE is retained verbatim in `licenses/LLAMA-CPP-MIT.txt`.
+
 ## Dependency crates in distributed binaries
 
 The license texts and copyright notices of every Rust crate linked into a
