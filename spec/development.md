@@ -633,6 +633,9 @@ Build inherits it.
 The notices of the dependency crates are one more file, `THIRD_PARTY_LICENSES.html`,
 installed beside the others. `package.yml` generates it in each job with
 `cargo about generate --locked --manifest-path crates/ui/Cargo.toml about.hbs`
+with the same `--features` as the build (`FEATURES`, so a Test Build lists
+`llama-cpp-2` and `llama-cpp-sys-2`; llama.cpp's own MIT notice is
+`licenses/LLAMA-CPP-MIT.txt`)
 (cargo-about, installed at a pinned version like cargo-deb) and it is not
 committed (`.gitignore`). `about.toml` lists the platforms packaged and skips
 dev- and build-dependencies; its `accepted` list repeats `allow` in
