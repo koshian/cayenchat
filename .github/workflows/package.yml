@@ -51,7 +51,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  FEATURES: ${{ inputs.isolated && 'cayenchat-ui/test-build' || '' }}
+  # A Test Build always has the experimental translation (llama.cpp, built
+  # with the CMake and C++ compiler of the runner); the regular packages never.
+  FEATURES: ${{ inputs.test && (inputs.isolated && 'cayenchat-ui/translation,cayenchat-ui/test-build' || 'cayenchat-ui/translation') || (inputs.isolated && 'cayenchat-ui/test-build' || '') }}
   SUFFIX: ${{ inputs.isolated && '-isolated' || '' }}
   TEST: ${{ inputs.test && 'true' || 'false' }}
   PREFIX: ${{ inputs.prefix }}
@@ -269,8 +271,13 @@ jobs:
         with:
           toolchain: stable
 
+      # The pinned llama.cpp requires GGML_NATIVE on MSVC ARM; target-cpu=native
+      # lets its build script enable that option (as in ci.yml). Only the Test
+      # Build has the translation, so the regular build keeps its flags.
       - name: Build release binary
         shell: bash
+        env:
+          RUSTFLAGS: ${{ inputs.test && '-C target-cpu=native' || '' }}
         run: cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"}
 
       # Pinned like cargo-deb: the notices are distributed, so a new release
