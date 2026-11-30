@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cayenchat_model::display;
-use cayenchat_translate::{CancelToken, Error, Language, Request, Translator};
+use cayenchat_translate::{CancelToken, Error, Language, MAX_INPUT_BYTES, Request, Translator};
 use gpui::{prelude::*, *};
 
 use crate::dialog;
@@ -83,6 +83,13 @@ pub(crate) struct TranslatePair {
     picker_scroll: ScrollHandle,
     /// Several lines are kept; otherwise everything is one line of text.
     multiline: bool,
+    /// A paste is translated at once. Only the translation window does this;
+    /// in "translate and send" a paste waits like typing, so Enter right
+    /// after it still only brings the translation forward.
+    paste_now: bool,
+    /// The translation is the model's answer for the original as it is now:
+    /// set when an answer arrives, cleared when the original changes.
+    settled: bool,
     _subscriptions: [Subscription; 3],
 }
 
@@ -94,6 +101,7 @@ impl TranslatePair {
         from: Option<Language>,
         into: Option<Language>,
         multiline: bool,
+        paste_now: bool,
         cx: &mut Context<H>,
     ) -> Self {
         let subscriptions = [
@@ -116,6 +124,8 @@ impl TranslatePair {
             picker: None,
             picker_scroll: ScrollHandle::new(),
             multiline,
+            paste_now,
+            settled: false,
             _subscriptions: subscriptions,
         }
     }
@@ -226,6 +236,7 @@ fn source_edited<H: Host>(host: &mut H, cx: &mut Context<H>) {
         return;
     }
     pair.seen_source = text;
+    pair.settled = false;
     pair.error = None;
     if pair.manual {
         // Kept as the user left it; "Translate again" replaces it.
@@ -254,7 +265,7 @@ fn pasted<H: Host>(host: &mut H, cx: &mut Context<H>) {
     let Some(pair) = host.pair() else {
         return;
     };
-    if pair.manual || pair.source.read(cx).is_composing() {
+    if !pair.paste_now || pair.manual || pair.source.read(cx).is_composing() {
         return;
     }
     // Whether the field's change was seen already or not, it is now: the
@@ -306,15 +317,23 @@ pub(crate) fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
     };
     pair.cancel_running();
     pair.error = None;
+    pair.settled = false;
     let text = pair.request_text(pair.source.read(cx).text());
     let (from, into) = (pair.from, pair.into);
+    let token = CancelToken::new();
+    if text.len() > MAX_INPUT_BYTES {
+        // Over the limit however it would be handled: never copied over.
+        pair.progress = Progress::Running(token.clone());
+        finished(host, &token, Err(Error::BadInput), cx);
+        return;
+    }
     if text.trim().is_empty() || (from.is_some() && from == into) {
         // Nothing to translate, or already in that language.
         pair.progress = Progress::Idle;
+        pair.settled = false;
         set_translation(host, &text, cx);
         return;
     }
-    let token = CancelToken::new();
     pair.progress = Progress::Running(token.clone());
     let Some(translator) = host.translator(cx) else {
         finished(host, &token, Err(Error::NoModel), cx);
@@ -376,6 +395,9 @@ fn finished<H: Host>(
         Ok(text) => {
             pair.progress = Progress::Idle;
             set_translation(host, &text, cx);
+            if let Some(pair) = host.pair() {
+                pair.settled = !pair.translated.read(cx).text().is_empty();
+            }
         }
         Err(error) => {
             if let Error::Engine(detail) = &error {
@@ -422,33 +444,32 @@ pub(crate) fn set_language<H: Host>(
     };
     match side {
         Side::From => pair.from = language,
-        Side::Into => pair.into = language,
+        Side::Into => {
+            pair.into = language;
+            // The automatic target allows no source language.
+            if language.is_none() {
+                pair.from = None;
+            }
+        }
     }
     pair.picker = None;
     again(host, cx);
 }
 
 /// The two languages after "swap", or `None` when swapping would mean
-/// guessing one. An automatic side is never turned into a language the user
-/// did not choose: the original's language is not known when it is detected,
-/// and the automatic target is for Japanese and English only.
+/// guessing one: an automatic side has no language to move to the other
+/// side, and the automatic target takes no source language.
 pub(crate) fn swapped(
     from: Option<Language>,
     into: Option<Language>,
 ) -> Option<(Option<Language>, Option<Language>)> {
-    match (from, into) {
-        (Some(from), Some(into)) => Some((Some(into), Some(from))),
-        // Back into the language written in, whatever it was.
-        (Some(from), None) => Some((None, Some(from))),
-        (None, Some(into)) if matches!(into, Language::Japanese | Language::English) => {
-            Some((Some(into), None))
-        }
-        _ => None,
-    }
+    Some((Some(into?), Some(from?)))
 }
 
-/// Swaps the languages, and the texts follow: the translation becomes the
-/// original and is translated back.
+/// Swaps the languages. The original is kept as the user wrote it; only a
+/// translation that is the answer for it as it is now (not stale, not still
+/// on its way) becomes the original, as one edit that can be undone. The
+/// original is then translated with the swapped languages.
 pub(crate) fn swap<H: Host>(host: &mut H, cx: &mut Context<H>) {
     let Some(pair) = host.pair() else {
         return;
@@ -459,16 +480,13 @@ pub(crate) fn swap<H: Host>(host: &mut H, cx: &mut Context<H>) {
     pair.from = from;
     pair.into = into;
     pair.picker = None;
-    // The translation becomes the original, so it is not an edit by hand of
-    // either field.
-    let translated = pair.translated.read(cx).text().to_owned();
     pair.cancel_running();
     pair.delay = None;
-    // An empty translation (still on its way, or failed) leaves the original.
-    if !translated.trim().is_empty() {
+    let translated = pair.translated.read(cx).text().to_owned();
+    if pair.settled && matches!(pair.progress, Progress::Idle) && !translated.trim().is_empty() {
         pair.seen_source = translated.clone();
         pair.source
-            .update(cx, |source, cx| source.set_text(&translated, cx));
+            .update(cx, |source, cx| source.replace_text(&translated, cx));
     }
     again(host, cx);
 }
@@ -476,16 +494,26 @@ pub(crate) fn swap<H: Host>(host: &mut H, cx: &mut Context<H>) {
 // ---- the language choice ----
 
 /// The entries of a language list: the automatic one, then every language.
-fn choices() -> impl Iterator<Item = Option<Language>> {
-    std::iter::once(None).chain(Language::ALL.into_iter().map(Some))
+/// While the target is automatic (Japanese/English switching) the original
+/// can only be detected, as the model's template allows no source language
+/// with it.
+fn choices(side: Side, into: Option<Language>) -> impl Iterator<Item = Option<Language>> {
+    let all = if side == Side::From && into.is_none() {
+        0
+    } else {
+        Language::ALL.len()
+    };
+    std::iter::once(None).chain(Language::ALL.into_iter().take(all).map(Some))
 }
 
-fn choice_at(index: usize) -> Option<Language> {
-    choices().nth(index).flatten()
+fn choice_at(side: Side, into: Option<Language>, index: usize) -> Option<Language> {
+    choices(side, into).nth(index).flatten()
 }
 
-fn index_of(choice: Option<Language>) -> usize {
-    choices().position(|entry| entry == choice).unwrap_or(0)
+fn index_of(side: Side, into: Option<Language>, choice: Option<Language>) -> usize {
+    choices(side, into)
+        .position(|entry| entry == choice)
+        .unwrap_or(0)
 }
 
 /// The text of a language, or of the automatic entry of `side`.
@@ -598,7 +626,7 @@ pub(crate) fn language_button<H: Host>(
             .shadow_md()
             .flex()
             .flex_col();
-        for (index, entry) in choices().enumerate() {
+        for (index, entry) in choices(side, pair.into).enumerate() {
             let hover = theme.hover_strong;
             rows = rows.child(
                 div()
@@ -625,14 +653,15 @@ fn press_picker<H: Host>(host: &mut H, side: Side, cx: &mut Context<H>) {
     let Some(pair) = host.pair() else {
         return;
     };
+    let into = pair.into;
     match pair.picker {
-        Some((open, at)) if open == side => set_language(host, side, choice_at(at), cx),
+        Some((open, at)) if open == side => set_language(host, side, choice_at(side, into, at), cx),
         _ => {
             let current = match side {
                 Side::From => pair.from,
                 Side::Into => pair.into,
             };
-            let at = index_of(current);
+            let at = index_of(side, pair.into, current);
             pair.picker = Some((side, at));
             pair.picker_scroll.scroll_to_item(at);
             cx.notify();
@@ -661,7 +690,7 @@ pub(crate) fn picker_key<H: Host>(host: &mut H, key: &str, cx: &mut Context<H>) 
     let Some((side, at)) = pair.picker else {
         return false;
     };
-    let last = choices().count() - 1;
+    let last = choices(side, pair.into).count() - 1;
     let at = match key {
         "up" => at.saturating_sub(1),
         "down" => (at + 1).min(last),
@@ -681,7 +710,9 @@ pub(crate) fn picker_key<H: Host>(host: &mut H, key: &str, cx: &mut Context<H>) 
 mod tests {
     // Named imports: `super::*` would bring in `gpui::test`, which shadows
     // the `#[test]` attribute.
-    use super::{choice_at, choices, index_of, language_key, one_plain_line, shown_lines, swapped};
+    use super::{
+        Side, choice_at, choices, index_of, language_key, one_plain_line, shown_lines, swapped,
+    };
     use cayenchat_translate::Language;
 
     #[test]
@@ -708,12 +739,10 @@ mod tests {
             swapped(Some(Japanese), Some(French)),
             Some((Some(French), Some(Japanese)))
         );
-        // Detected into English: back into the language the text was in
-        // is unknown, so the English side becomes the original.
-        assert_eq!(swapped(None, Some(English)), Some((Some(English), None)));
-        // The automatic target is for Japanese and English only.
-        assert_eq!(swapped(None, Some(French)), None);
-        assert_eq!(swapped(Some(French), None), Some((None, Some(French))));
+        // An automatic side has no language to move over, and the automatic
+        // target takes no source language.
+        assert_eq!(swapped(None, Some(English)), None);
+        assert_eq!(swapped(Some(French), None), None);
         assert_eq!(swapped(None, None), None);
     }
 
@@ -727,9 +756,17 @@ mod tests {
 
     #[test]
     fn the_list_starts_with_the_automatic_entry() {
-        assert_eq!(choice_at(0), None);
-        assert_eq!(choice_at(1), Some(Language::Japanese));
-        assert_eq!(index_of(Some(Language::English)), 2);
-        assert_eq!(choices().count(), 54);
+        let (from, into) = (Side::From, Some(Language::German));
+        assert_eq!(choice_at(from, into, 0), None);
+        assert_eq!(choice_at(from, into, 1), Some(Language::Japanese));
+        assert_eq!(index_of(from, into, Some(Language::English)), 2);
+        assert_eq!(choices(from, into).count(), 54);
+        assert_eq!(choices(Side::Into, None).count(), 54);
+    }
+
+    #[test]
+    fn an_automatic_target_leaves_only_detection_as_the_source() {
+        // The official template refuses a source language with it.
+        assert_eq!(choices(Side::From, None).count(), 1);
     }
 }

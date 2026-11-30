@@ -47,6 +47,9 @@ impl Special {
     }
 }
 
+/// The input language the template gives Japanese/English switching.
+const AUTO_SWITCH: &str = "ja/en";
+
 /// A piece of the prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Segment<'a> {
@@ -71,16 +74,19 @@ pub fn segments(request: &Request) -> Result<Vec<Segment<'_>>, Error> {
         S(Special::Tag),
         Text("input"),
     ];
-    if let Some(source) = request.source {
-        out.extend([
-            S(Special::Key),
-            Text("lang"),
-            S(Special::Val),
-            Text(source.code()),
-        ]);
+    // Japanese/English switching is the template's `auto`: the input says
+    // `ja/en` and the output names no language. The template refuses it
+    // together with a source language, and so do we.
+    let source = match (request.source, request.target) {
+        (Some(_), None) => return Err(Error::BadInput),
+        (None, None) => Some(AUTO_SWITCH),
+        (Some(source), Some(_)) => Some(source.code()),
+        (None, Some(_)) => None,
+    };
+    if let Some(source) = source {
+        out.extend([S(Special::Key), Text("lang"), S(Special::Val), Text(source)]);
     }
     out.extend([S(Special::Msg), Text(text), S(Special::Tag), Text("output")]);
-    // Without a target the model switches between Japanese and English.
     if let Some(target) = request.target {
         out.extend([
             S(Special::Key),
@@ -132,7 +138,7 @@ mod tests {
     }
 
     #[test]
-    fn leaves_the_output_language_out_without_a_target() {
+    fn switches_between_japanese_and_english_like_the_official_template() {
         let asked = Request {
             text: "a\nb".into(),
             source: None,
@@ -140,9 +146,16 @@ mod tests {
         };
         assert_eq!(
             render(&segments(&asked).unwrap()),
-            "<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>a\nb\
+            "<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input\
+             <|plamo:key|>lang<|plamo:val|>ja/en<|plamo:msg|>a\nb\
              <|plamo:tag|>output<|plamo:msg|>"
         );
+        // The template refuses a source language without a target.
+        let both = Request {
+            source: Some(Language::English),
+            ..asked
+        };
+        assert_eq!(segments(&both), Err(Error::BadInput));
     }
 
     #[test]

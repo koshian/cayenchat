@@ -133,7 +133,7 @@ impl ChatWindow {
         let (from, into) = self.translation.send_languages();
         let source = cx.new(|cx| TextInput::new_field("", &text, false, cx).bordered());
         let translated = cx.new(|cx| TextInput::new_field("", "", false, cx).bordered());
-        let pair = TranslatePair::new(source, translated, Some(from), Some(into), false, cx);
+        let pair = TranslatePair::new(source, translated, Some(from), Some(into), false, false, cx);
         self.server_menu = None;
         self.member_menu = None;
         self.channel_menu = None;

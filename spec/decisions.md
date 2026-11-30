@@ -4726,24 +4726,34 @@ then says the model is missing, with the way to get it).
   the running request and translates the whole original as it now is. While an
   input method is converting, or after the translation was edited by hand, a
   paste follows the ordinary rules instead (it waits for the commit, or leaves
-  the translation). Opening the window reads no clipboard.
+  the translation). Opening the window reads no clipboard. Only the window
+  does this: in "translate and send" a paste waits like typing, so the first
+  Enter after it only brings the translation forward and cannot send.
 - **53 languages, from the model card.** `translate::Language` lists the 53
   languages of the PLaMo 3 Translate card with its prompt codes (Simplified and
   Traditional Chinese are two); a code the file or the settings hold that is
   not in the list is not a language. Names are in `locales/*.json`
   (`translation_lang_<code>`).
-- **Automatic choices use the model's own omission.** The source "detect
-  language" leaves the input `lang` out; the target "Japanese/English
-  (automatic)" leaves the output `lang` out, which the model answers by
-  switching between Japanese and English (the card says it is for those two
-  only, so any other language needs an explicit target). `Request.target` is
-  an `Option` for this; no language detection library is added. The window
-  opens with both automatic, independent of the settings of received messages
-  and of "translate and send".
-- **Swap never guesses.** Explicit both: swapped. Detected into X: X becomes
-  the original's language and the target stays automatic, only for Japanese
-  and English; automatic target from X: detected into X. Otherwise the button
-  is disabled. The translation becomes the original and is translated back.
+- **Automatic choices follow the official template.** The source "detect
+  language" leaves the input `lang` out. The target "Japanese/English
+  (automatic)" is the template's `auto`: the input `lang` is `ja/en` and the
+  output `lang` is left out, so the model answers Japanese into English and
+  English into Japanese (for those two only; any other language needs an
+  explicit target). The template refuses `auto` together with a source
+  language, so the engine returns `BadInput` for that request, the source
+  list offers only "detect language" while the target is automatic, and
+  choosing the automatic target resets the source to detection.
+  `Request.target` is an `Option`; no language detection library is added.
+  The window opens with both automatic, independent of the settings of
+  received messages and of "translate and send".
+- **Swap never guesses.** Only two explicit languages can be swapped; with an
+  automatic side the button is disabled. The original stays as the user wrote
+  it. Only an answer that is for the original as it now is (not stale, not
+  still on its way) replaces it, as one edit that Undo takes back; then the
+  original is translated with the swapped languages.
+- **The input limit holds for every language pair.** A text over 2000 bytes
+  is the `TooLong` error also when both languages are the same, never copied
+  into the translation.
 - **Language lists** are a button with a drop-down of all entries (automatic
   first) that scrolls; Up/Down/PageUp/PageDown/Home/End move in it, Enter or
   Space on the button takes the entry, Escape closes it. The "translate and

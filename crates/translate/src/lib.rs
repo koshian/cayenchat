@@ -146,10 +146,10 @@ impl Language {
 }
 
 /// One translation request. A `source` of `None` lets the model detect the
-/// language. A `target` of `None` leaves the output language out, which the
-/// model answers by switching between Japanese and English (Japanese into
-/// English and the reverse); that is meant for Japanese and English only, so
-/// a text in another language needs a target.
+/// language. A `target` of `None` is the template's Japanese/English
+/// switching (Japanese into English and the reverse); that is meant for
+/// Japanese and English only, so a text in another language needs a target,
+/// and it cannot be combined with a `source` (the request is `BadInput`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub text: String,

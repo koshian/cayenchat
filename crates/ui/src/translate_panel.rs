@@ -17,12 +17,12 @@ use std::sync::Arc;
 use cayenchat_translate::Translator;
 use gpui::{prelude::*, *};
 
-use crate::ChatWindow;
 use crate::dialog;
 use crate::input::TextInput;
 use crate::localization::{Key, Localizer};
 use crate::os_text::WindowOsText;
 use crate::translate_pair::{self, Host, Side, StatusKind, TranslatePair};
+use crate::{ChatWindow, FocusNextField, FocusPreviousField};
 
 /// Lines of text the two fields keep at the least.
 const MIN_ROWS: usize = 3;
@@ -68,6 +68,22 @@ impl TranslatePanel {
     #[cfg(test)]
     pub(crate) fn pair_for_test(&self) -> &TranslatePair {
         &self.pair
+    }
+
+    /// Tab / Shift+Tab: the controls in the order they are drawn.
+    fn step_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let order = [
+            self.from_button.clone(),
+            self.swap.clone(),
+            self.into_button.clone(),
+            self.pair.source.focus_handle(cx),
+            self.again.clone(),
+            self.copy.clone(),
+            self.pair.translated.focus_handle(cx),
+        ];
+        let step = if forward { 1 } else { order.len() - 1 };
+        let at = order.iter().position(|handle| handle.is_focused(window));
+        window.focus(&order[at.map_or(0, |at| (at + step) % order.len())], cx);
     }
 
     fn copy_translation(&mut self, cx: &mut Context<Self>) {
@@ -155,6 +171,12 @@ impl Render for TranslatePanel {
         let content = div()
             .id("translate-panel")
             .key_context("TranslatePanel")
+            .on_action(cx.listener(|this, _: &FocusNextField, window, cx| {
+                this.step_focus(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusPreviousField, window, cx| {
+                this.step_focus(false, window, cx);
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let key = event.keystroke.key.as_str();
                 // An open language list takes the arrow keys, and Escape
@@ -209,7 +231,12 @@ impl Render for TranslatePanel {
                 )
             })
             .child(i18n.text(Key::TranslateDialogOriginal))
-            .child(div().flex_1().min_h_0().child(self.pair.source.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(80.))
+                    .child(self.pair.source.clone()),
+            )
             .child(
                 div()
                     .flex()
@@ -233,7 +260,12 @@ impl Render for TranslatePanel {
                     )
                     .child(div().flex().gap_2().child(again).child(copy)),
             )
-            .child(div().flex_1().min_h_0().child(self.pair.translated.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(80.))
+                    .child(self.pair.translated.clone()),
+            )
             .child(
                 div()
                     .text_sm()
@@ -280,13 +312,13 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, cx: &mut App) {
     }
     {
         let owner = chat.clone();
-        let bounds = Bounds::centered(None, crate::about::frame_size(size(px(560.), px(520.))), cx);
+        let bounds = Bounds::centered(None, crate::about::frame_size(size(px(560.), px(580.))), cx);
         let title = i18n.text(Key::TranslatePanelTitle);
         let opened = cx.open_window(
             WindowOptions {
                 app_id: Some(crate::APP_ID.into()),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(360.), px(360.))),
+                window_min_size: Some(size(px(400.), px(560.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some(title.clone().into()),
                     ..Default::default()
@@ -306,7 +338,7 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, cx: &mut App) {
                     // Detected source, Japanese/English switching (the
                     // window's own defaults, apart from the other
                     // translations' settings).
-                    let pair = TranslatePair::new(source, translated, None, None, true, cx);
+                    let pair = TranslatePair::new(source, translated, None, None, true, true, cx);
                     TranslatePanel {
                         chat,
                         pair,
