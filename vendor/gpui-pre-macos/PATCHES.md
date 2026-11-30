@@ -74,3 +74,13 @@ display.
 
 Not compiled on Linux; check on macOS: close and reopen the window several
 times and the size stays the same.
+
+## Image next to text on the pasteboard (CayenChat #1163)
+
+`Pasteboard::read` adds the first supported image (`read_any_image`) to the
+entries it returns for a file list or a string, instead of stopping at the
+text, so an input that takes images can prefer it. `ClipboardItem::text()`
+still gives the text. `test_read_image_next_to_string` exercises the native
+pasteboard read with both formats. Not compiled on Linux; check on macOS that
+copying an image together with text pastes the image into the send box and the
+text elsewhere.

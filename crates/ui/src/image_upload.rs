@@ -96,9 +96,6 @@ pub(crate) fn image_file_filter(i18n: &Localizer) -> PathPromptFilter {
 pub(crate) fn clipboard_attachment(
     item: &gpui::ClipboardItem,
 ) -> Option<Result<Attachment, AttachmentError>> {
-    if item.text().is_some() {
-        return None;
-    }
     let image = input::clipboard_image(item)?;
     Some(Attachment::image(
         None,
@@ -234,7 +231,8 @@ impl ChatWindow {
         )
     }
 
-    /// Paste in a draft whose clipboard has an image and no text.
+    /// Paste in a draft whose clipboard has an image, or one image file in
+    /// the system's file list. Any text with it is not inserted.
     pub(crate) fn paste_image(
         &mut self,
         item: &gpui::ClipboardItem,
@@ -244,6 +242,14 @@ impl ChatWindow {
         if let Some(attachment) = clipboard_attachment(item) {
             let target = self.state.selection();
             self.accept_attachment(attachment, target, window, cx);
+        } else if let Some(files) = input::clipboard_image_file(item) {
+            self.read_paths(
+                files.paths(),
+                files.keep_alive(),
+                AttachmentSource::Clipboard,
+                window,
+                cx,
+            );
         }
     }
 
@@ -257,8 +263,19 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.read_paths(paths, keep, AttachmentSource::Drop, window, cx);
+    }
+
+    fn read_paths(
+        &mut self,
+        paths: &[PathBuf],
+        keep: Option<Arc<PromisedFiles>>,
+        source: AttachmentSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target = self.state.selection();
-        let read = read_in_background(paths.to_vec(), keep, AttachmentSource::Drop, cx);
+        let read = read_in_background(paths.to_vec(), keep, source, cx);
         // Replacing the task drops an earlier read that is still running.
         self.file_read = Some(cx.spawn_in(window, async move |this, cx| {
             let read = read.await;
@@ -664,6 +681,101 @@ mod tests {
         assert_eq!(draft(&input, cx), "hello there");
         assert!(!cx.has_pending_prompt());
         assert_eq!(fake.calls(), 0);
+    }
+
+    fn files_clipboard(paths: &[std::path::PathBuf]) -> ClipboardItem {
+        ClipboardItem {
+            entries: vec![gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                paths.iter().cloned().collect(),
+                None,
+            ))],
+        }
+    }
+
+    #[gpui::test]
+    fn image_wins_over_the_text_that_comes_with_it(cx: &mut TestAppContext) {
+        let fake = Arc::new(FakeUploader::succeeding(URL));
+        let (_, input, _, cx) = open_chat(cx, Some(fake.clone()), None);
+        let mut item = image_clipboard();
+        item.entries.push(gpui::ClipboardEntry::String(
+            "C:\\shot.png".to_owned().into(),
+        ));
+        cx.write_to_clipboard(item);
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        assert!(cx.pending_prompt().is_some(), "the image is offered");
+        assert_eq!(draft(&input, cx), "", "the path is not inserted");
+        cx.simulate_prompt_answer("Upload");
+        cx.run_until_parked();
+        assert_eq!(draft(&input, cx), URL.to_owned());
+    }
+
+    #[gpui::test]
+    fn a_single_image_file_in_the_file_list_is_attached(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let image = directory.path().join("copied.png");
+        std::fs::write(&image, PNG).unwrap();
+        let fake = Arc::new(FakeUploader::succeeding(URL));
+        let (_, input, _, cx) = open_chat(cx, Some(fake.clone()), None);
+        cx.write_to_clipboard(files_clipboard(std::slice::from_ref(&image)));
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        let (_, detail) = cx.pending_prompt().expect("the file is offered");
+        assert!(detail.contains("copied.png"), "{detail}");
+        assert_eq!(fake.calls(), 0);
+        assert_eq!(draft(&input, cx), "");
+    }
+
+    #[gpui::test]
+    fn an_unreadable_image_file_shows_the_error_not_its_path(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("gone.png");
+        let fake = Arc::new(FakeUploader::succeeding(URL));
+        let (_, input, _, cx) = open_chat(cx, Some(fake), None);
+        cx.write_to_clipboard(files_clipboard(std::slice::from_ref(&missing)));
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        assert!(cx.pending_prompt().is_some(), "the failure is shown");
+        assert_eq!(draft(&input, cx), "");
+    }
+
+    #[gpui::test]
+    fn a_non_image_file_pastes_as_text(cx: &mut TestAppContext) {
+        let fake = Arc::new(FakeUploader::succeeding(URL));
+        let (_, input, _, cx) = open_chat(cx, Some(fake.clone()), None);
+        cx.write_to_clipboard(files_clipboard(&["notes.txt".into()]));
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(draft(&input, cx), "notes.txt");
+        assert_eq!(fake.calls(), 0);
+    }
+
+    #[gpui::test]
+    fn several_files_paste_as_text(cx: &mut TestAppContext) {
+        let fake = Arc::new(FakeUploader::succeeding(URL));
+        let (_, input, _, cx) = open_chat(cx, Some(fake.clone()), None);
+        cx.write_to_clipboard(files_clipboard(&["a.png".into(), "b.png".into()]));
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert!(draft(&input, cx).contains("a.png"));
+        assert_eq!(fake.calls(), 0);
+    }
+
+    #[test]
+    fn a_network_path_is_not_an_image_file() {
+        for unc in [
+            r"\\host\share\a.png",
+            "//host/share/a.png",
+            r"/\host\share\a.png",
+            r"\/host/share/a.png",
+        ] {
+            let item = files_clipboard(&[std::path::PathBuf::from(unc)]);
+            assert!(crate::input::clipboard_image_file(&item).is_none(), "{unc}");
+        }
+        let local = files_clipboard(&[std::path::PathBuf::from("/home/u/a.png")]);
+        assert!(crate::input::clipboard_image_file(&local).is_some());
     }
 
     #[gpui::test]

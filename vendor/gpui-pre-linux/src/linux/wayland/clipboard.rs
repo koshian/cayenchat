@@ -120,27 +120,33 @@ impl<T: ReceiveData> DataOffer<T> {
     ) -> Option<ClipboardItem> {
         let deadline = Instant::now() + CLIPBOARD_READ_DEADLINE;
         let mut budget = PIPE_READ_MAX_BYTES;
+        let mut item = None;
         if let Some(mime_type) = self.text_mime_type() {
             let bytes = self
                 .read_bytes_async(connection, executor, mime_type, deadline, &mut budget)
                 .await;
-            if let Some(item) = bytes.and_then(text_item) {
-                return Some(item);
-            }
+            item = bytes.and_then(text_item);
         }
+        // An image offered next to the text is returned with it, so a field
+        // that takes images can prefer it (CayenChat #1163). The image shares
+        // the deadline and byte budget of the text.
+        let mut image_offered = false;
+        let mut image = None;
         for format in ImageFormat::iter() {
             let mime_type = format.mime_type();
             if !self.has_mime_type(mime_type) {
                 continue;
             }
+            image_offered = true;
             if let Some(bytes) = self
                 .read_bytes_async(connection, executor, mime_type, deadline, &mut budget)
                 .await
             {
-                return Some(image_item(format, bytes));
+                image = Some(image_item(format, bytes));
+                break;
             }
         }
-        None
+        combine_text_and_image(item, image_offered, image)
     }
 
     fn text_mime_type(&self) -> Option<&str> {
@@ -185,6 +191,25 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 }
 
+fn combine_text_and_image(
+    mut text: Option<ClipboardItem>,
+    image_offered: bool,
+    image: Option<ClipboardItem>,
+) -> Option<ClipboardItem> {
+    // Do not fall back to accompanying text when an offered image could not be
+    // read (for example, because the shared size or time limit was reached).
+    if image_offered && image.is_none() {
+        return None;
+    }
+
+    match (text.as_mut(), image) {
+        (Some(text), Some(image)) => text.entries.extend(image.entries),
+        (None, Some(image)) => return Some(image),
+        _ => {}
+    }
+    text
+}
+
 fn text_item(bytes: Vec<u8>) -> Option<ClipboardItem> {
     let text_content = match String::from_utf8(bytes) {
         Ok(content) => content,
@@ -204,6 +229,71 @@ fn image_item(format: ImageFormat, bytes: Vec<u8>) -> ClipboardItem {
     let id = hash(&bytes);
     ClipboardItem {
         entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linux::platform::read_fd_async;
+
+    #[gpui::test]
+    async fn async_read_keeps_text_and_image_together(cx: &mut gpui::TestAppContext) {
+        let mut budget = 32;
+        let text_pipe = filedescriptor::Pipe::new().unwrap();
+        let mut text_writer = text_pipe.write;
+        text_writer.write_all(b"image path.png").unwrap();
+        drop(text_writer);
+        let text_bytes = read_fd_async(
+            text_pipe.read,
+            &cx.background_executor,
+            Instant::now() + CLIPBOARD_READ_DEADLINE,
+            &mut budget,
+        )
+        .await
+        .unwrap();
+
+        let image_pipe = filedescriptor::Pipe::new().unwrap();
+        let mut image_writer = image_pipe.write;
+        image_writer.write_all(b"png").unwrap();
+        drop(image_writer);
+        let image_bytes = read_fd_async(
+            image_pipe.read,
+            &cx.background_executor,
+            Instant::now() + CLIPBOARD_READ_DEADLINE,
+            &mut budget,
+        )
+        .await
+        .unwrap();
+
+        let item = combine_text_and_image(
+            text_item(text_bytes),
+            true,
+            Some(image_item(ImageFormat::Png, image_bytes)),
+        )
+        .expect("successful mixed read should return both entries");
+        assert!(matches!(item.entries[0], ClipboardEntry::String(_)));
+        assert!(matches!(item.entries[1], ClipboardEntry::Image(_)));
+    }
+
+    #[gpui::test]
+    async fn image_size_limit_failure_drops_accompanying_text(cx: &mut gpui::TestAppContext) {
+        let mut budget = 2;
+        let image_pipe = filedescriptor::Pipe::new().unwrap();
+        let mut image_writer = image_pipe.write;
+        image_writer.write_all(b"png").unwrap();
+        drop(image_writer);
+        let image_read = read_fd_async(
+            image_pipe.read,
+            &cx.background_executor,
+            Instant::now() + CLIPBOARD_READ_DEADLINE,
+            &mut budget,
+        )
+        .await;
+        assert!(image_read.is_err());
+
+        let text = Some(ClipboardItem::new_string("image path.png".into()));
+        assert!(combine_text_and_image(text, true, None).is_none());
     }
 }
 
