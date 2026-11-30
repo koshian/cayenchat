@@ -4697,6 +4697,69 @@ before.
 - **Cancel and Escape** send nothing and put the original (as edited in the
   dialog) back in the draft; the draft is untouched until then, and a send
   empties it. Escape does not close while an input method is converting.
-- **Language buttons instead of a pop-up list.** With two languages a cycling
-  button reachable by Tab is the whole keyboard story; a list can replace it
-  when the model gains more.
+- **Language buttons.** Each opens a list of the languages (#1171 replaced the
+  cycling button, which suited two languages and not fifty-four): see D100.
+
+## D100 — A translation window of its own, 53 languages (#1171)
+
+**Status:** Accepted (experimental)
+
+The third step of D098. View > Translate opens a window that translates what
+is typed or pasted into it. It is not tied to a connection or a conversation,
+so it works without IRC and beside a conversation; nothing in it is sent to
+IRC or written back to a draft, and it has no Send. The item is in the View
+menu only while the experimental translation is on (D098); turning that off
+closes the window, and deleting the model stops what runs in it (the window
+then says the model is missing, with the way to get it).
+
+- **Shared with "translate and send" (D099), not copied.** The original and
+  translation fields, the automatic update, the protection of a hand-edited
+  translation, the cancel token that guards a result, and the language lists
+  are `translate_pair.rs`, which both views own through a `Host` trait. The
+  window asks the chat window for the translator, so the model, the queue and
+  the limits (2000 bytes of input, 768 tokens of output, 2048 tokens of
+  context, 8 waiting) are the app's one. A text over the limit is an error
+  shown as before (`TooLong`), never cut.
+- **Typing waits, pasting does not.** Typing is translated half a second after
+  the last key (D099). A paste (`input::Pasted`, emitted after the text is
+  inserted, from the key and from the context menu alike) cancels the wait and
+  the running request and translates the whole original as it now is. While an
+  input method is converting, or after the translation was edited by hand, a
+  paste follows the ordinary rules instead (it waits for the commit, or leaves
+  the translation). Opening the window reads no clipboard. Only the window
+  does this: in "translate and send" a paste waits like typing, so the first
+  Enter after it only brings the translation forward and cannot send.
+- **53 languages, from the model card.** `translate::Language` lists the 53
+  languages of the PLaMo 3 Translate card with its prompt codes (Simplified and
+  Traditional Chinese are two); a code the file or the settings hold that is
+  not in the list is not a language. Names are in `locales/*.json`
+  (`translation_lang_<code>`).
+- **Automatic choices follow the official template.** The source "detect
+  language" leaves the input `lang` out. The target "Japanese/English
+  (automatic)" is the template's `auto`: the input `lang` is `ja/en` and the
+  output `lang` is left out, so the model answers Japanese into English and
+  English into Japanese (for those two only; any other language needs an
+  explicit target). The template refuses `auto` together with a source
+  language, so the engine returns `BadInput` for that request, the source
+  list offers only "detect language" while the target is automatic, and
+  choosing the automatic target resets the source to detection.
+  `Request.target` is an `Option`; no language detection library is added.
+  The window opens with both automatic, independent of the settings of
+  received messages and of "translate and send".
+- **Swap never guesses.** Only two explicit languages can be swapped; with an
+  automatic side the button is disabled. Swapping changes the two languages
+  only: the original always stays as the user wrote it (a translation, edited
+  by hand or not, never replaces it) and is translated with the swapped
+  languages. Moving focus (Tab) closes an open language list.
+- **The input limit holds for every language pair.** A text over 2000 bytes
+  is the `TooLong` error also when both languages are the same, never copied
+  into the translation.
+- **Language lists** are a button with a drop-down of all entries (automatic
+  first) that scrolls; Up/Down/PageUp/PageDown/Home/End move in it, Enter or
+  Space on the button takes the entry, Escape closes it. The "translate and
+  send" dialog uses the same lists, so all languages work there too; its
+  default languages in Settings stay Japanese and English.
+- **Several lines.** The window's fields are multi-line and grow with the
+  window; the model's answer keeps its line breaks, each line going through
+  the display gate (`display::shown_line`) on its own. The dialog, which sends
+  one IRC line, still reduces both to one line.

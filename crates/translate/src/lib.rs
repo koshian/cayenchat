@@ -55,32 +55,106 @@ pub const MAX_QUEUED: usize = 8;
 /// How long the model stays loaded after the last request.
 pub const IDLE_UNLOAD: Duration = Duration::from_secs(300);
 
-/// A language a request can name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Language {
-    Japanese,
-    English,
+macro_rules! languages {
+    ($($variant:ident => $code:literal,)+) => {
+        /// A language a request can name: the 53 languages of the model card
+        /// of PLaMo 3 Translate, with the code its prompt uses (Simplified and
+        /// Traditional Chinese count as two). Japanese and English come
+        /// first.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Language {
+            $($variant,)+
+        }
+
+        impl Language {
+            pub const ALL: [Language; [$(Language::$variant),+].len()] =
+                [$(Language::$variant),+];
+
+            /// The code the model's prompt uses.
+            pub const fn code(self) -> &'static str {
+                match self {
+                    $(Language::$variant => $code,)+
+                }
+            }
+        }
+    };
+}
+
+languages! {
+    Japanese => "ja",
+    English => "en",
+    ChineseSimplified => "zh-hans",
+    ChineseTraditional => "zh-hant",
+    Korean => "ko",
+    Arabic => "ar",
+    Azerbaijani => "az",
+    Belarusian => "be",
+    Bulgarian => "bg",
+    Bengali => "bn",
+    Catalan => "ca",
+    Cebuano => "ceb",
+    German => "de",
+    Spanish => "es",
+    Estonian => "et",
+    Basque => "eu",
+    Persian => "fa",
+    French => "fr",
+    Gujarati => "gu",
+    Hebrew => "he",
+    Hindi => "hi",
+    Croatian => "hr",
+    Hungarian => "hu",
+    Armenian => "hy",
+    Indonesian => "id",
+    Italian => "it",
+    Javanese => "jv",
+    Georgian => "ka",
+    Kazakh => "kk",
+    Khmer => "km",
+    Lithuanian => "lt",
+    Latvian => "lv",
+    Malayalam => "ml",
+    Marathi => "mr",
+    Malay => "ms",
+    Burmese => "my",
+    Nepali => "ne",
+    Dutch => "nl",
+    Punjabi => "pa",
+    Polish => "pl",
+    Russian => "ru",
+    Sinhala => "si",
+    Slovak => "sk",
+    Slovenian => "sl",
+    Serbian => "sr",
+    Swahili => "sw",
+    Tamil => "ta",
+    Telugu => "te",
+    Thai => "th",
+    Tagalog => "tl",
+    Urdu => "ur",
+    Uzbek => "uz",
+    Vietnamese => "vi",
 }
 
 impl Language {
-    pub const ALL: [Language; 2] = [Language::Japanese, Language::English];
-
-    /// The code the model's prompt uses.
-    pub const fn code(self) -> &'static str {
-        match self {
-            Language::Japanese => "ja",
-            Language::English => "en",
-        }
+    /// The language with this prompt code, if the model has it.
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|language| language.code() == code)
     }
 }
 
-/// One translation request. `source` `None` lets the model detect the
-/// language.
+/// One translation request. A `source` of `None` lets the model detect the
+/// language. A `target` of `None` is the template's Japanese/English
+/// switching (Japanese into English and the reverse); that is meant for
+/// Japanese and English only, so a text in another language needs a target,
+/// and it cannot be combined with a `source` (the request is `BadInput`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub text: String,
     pub source: Option<Language>,
-    pub target: Language,
+    pub target: Option<Language>,
 }
 
 /// What can go wrong with a request. The messages are for logs; the UI shows

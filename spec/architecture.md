@@ -154,9 +154,13 @@ store (`model`), a resumable SHA-256 checked download (`download`), and
 for the first request and drops it when idle. The llama.cpp engine is behind
 the `llama` feature (the `ui` crate's `translation` feature); without it
 `Translator::submit` refuses with `Error::Unavailable`. Requests name source
-and target and carry a `CancelToken`. The `ui` crate keeps what is shown
+and target (each `Option<Language>`; `None` is the model's own omission:
+detect, and Japanese/English switching, D100) among the 53 languages of the
+model card, and carry a `CancelToken`. The `ui` crate keeps what is shown
 (`translation.rs`: per message state; `translation_settings.rs`: the
-Experimental tab rows).
+Experimental tab rows; `translate_pair.rs`: the original/translation fields
+and language lists that "translate and send" and the translation window share;
+`translate_dialog.rs`; `translate_panel.rs`: View > Translate, #1171).
 
 ### app
 
@@ -228,6 +232,7 @@ goes through its gate; a change that cannot should say why.
 | Localized text with values | `localization::fill`: one pass, values never read as placeholders | Done |
 | Translations of messages (model output, experimental) | `model::display::strip_formatting` then `shown_line(text, Some(1000))` where the row is drawn (`translation.rs`); the input is the message text with formatting removed, tokenized without special tokens (`translate::prompt`) | Done (#1162) |
 | Translation typed into the "translate and send" dialog | Reduced to one plain line (`strip_formatting`) when put in the field; refused when it starts with `/`; sent through `send_text`, the draft's own gate (`translate_dialog.rs`, D099) | Done (#1167) |
+| Translation in the translation window (several lines, experimental) | Each line of the model's answer through `display::shown_line` (`translate_pair.rs`); the original is the user's own text, tokenized without special tokens (`translate::prompt`); nothing reaches IRC from it | Done (#1171, D100) |
 | Clipboard | Copies use the retained text and `sender_prefix`; the connection diagnostics are server log lines and copy as such. Windows paste reads only `GlobalSize` bytes, requires an in-range UTF-16 NUL and an even, nonzero length, and caps text and metadata at 16 MiB | Done (#683) |
 
 ## Platform boundary

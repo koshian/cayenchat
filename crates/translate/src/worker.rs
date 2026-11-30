@@ -244,7 +244,8 @@ mod tests {
             if request.text == "panic" {
                 panic!("boom");
             }
-            Ok(format!("{}>{}", request.target.code(), request.text))
+            let target = request.target.map_or("auto", Language::code);
+            Ok(format!("{target}>{}", request.text))
         }
     }
 
@@ -252,7 +253,7 @@ mod tests {
         Request {
             text: text.into(),
             source: None,
-            target: Language::English,
+            target: Some(Language::English),
         }
     }
 

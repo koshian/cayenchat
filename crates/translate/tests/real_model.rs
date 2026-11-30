@@ -39,7 +39,7 @@ fn translate_once(
             Request {
                 text: text.into(),
                 source: None,
-                target: Language::Japanese,
+                target: Some(Language::Japanese),
             },
             CancelToken::new(),
             move |result| {
@@ -87,7 +87,7 @@ fn translates_short_chat_lines() {
                 Request {
                     text: text.into(),
                     source: None,
-                    target,
+                    target: Some(target),
                 },
                 CancelToken::new(),
                 move |result| {
@@ -124,4 +124,36 @@ fn memory_before_during_and_after() {
     println!("before: {} MiB", rss_mib());
     translate_once(&translator, "ok").unwrap();
     println!("loaded: {} MiB", rss_mib());
+}
+
+/// Japanese/English switching follows the official template: the input says
+/// `ja/en` and the output names no language, so each side goes to the other.
+#[test]
+#[ignore = "runs the real model"]
+fn switches_between_japanese_and_english() {
+    let translator = Translator::new(installed_store());
+    let ask = |text: &str| {
+        let (tx, rx) = mpsc::channel();
+        translator
+            .submit(
+                Request {
+                    text: text.into(),
+                    source: None,
+                    target: None,
+                },
+                CancelToken::new(),
+                move |result| {
+                    let _ = tx.send(result);
+                },
+            )
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(120)).unwrap().unwrap()
+    };
+    let has_kana = |text: &str| text.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c));
+    let to_japanese = ask("The meeting starts at ten tomorrow.\nPlease bring the report.");
+    assert!(has_kana(&to_japanese), "{to_japanese}");
+    let to_english = ask("明日の会議は十時に始まります。\n資料を持ってきてください。");
+    assert!(!has_kana(&to_english), "{to_english}");
+    let short = ask("Thank you");
+    assert!(has_kana(&short), "{short}");
 }

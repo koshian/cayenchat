@@ -73,13 +73,15 @@ pub(crate) fn prompt_list(
         .p_2()
 }
 
-/// A focusable button that calls `on_press` on a click, Enter or Space.
-fn button(
+/// A focusable button that calls `on_press` on a click, Enter or Space. The
+/// buttons are generic over the view that draws them: the translation window
+/// (#1171) uses them as well.
+fn button<H: 'static>(
     id: &'static str,
     label: String,
     focus: &FocusHandle,
-    on_press: impl Fn(&mut ChatWindow, &mut Window, &mut Context<ChatWindow>) + Copy + 'static,
-    cx: &mut Context<ChatWindow>,
+    on_press: impl Fn(&mut H, &mut Window, &mut Context<H>) + Copy + 'static,
+    cx: &mut Context<H>,
 ) -> Stateful<Div> {
     div()
         .id(id)
@@ -106,13 +108,13 @@ fn button(
 }
 
 /// The filled button that accepts the question.
-pub(crate) fn confirm_button(
+pub(crate) fn confirm_button<H: 'static>(
     id: &'static str,
     label: String,
     focus: &FocusHandle,
     theme: &Theme,
-    on_press: impl Fn(&mut ChatWindow, &mut Window, &mut Context<ChatWindow>) + Copy + 'static,
-    cx: &mut Context<ChatWindow>,
+    on_press: impl Fn(&mut H, &mut Window, &mut Context<H>) + Copy + 'static,
+    cx: &mut Context<H>,
 ) -> Stateful<Div> {
     let text = theme.text;
     button(id, label, focus, on_press, cx)
@@ -122,13 +124,13 @@ pub(crate) fn confirm_button(
 }
 
 /// The outlined button that dismisses the question.
-pub(crate) fn cancel_button(
+pub(crate) fn cancel_button<H: 'static>(
     id: &'static str,
     label: String,
     focus: &FocusHandle,
     theme: &Theme,
-    on_press: impl Fn(&mut ChatWindow, &mut Window, &mut Context<ChatWindow>) + Copy + 'static,
-    cx: &mut Context<ChatWindow>,
+    on_press: impl Fn(&mut H, &mut Window, &mut Context<H>) + Copy + 'static,
+    cx: &mut Context<H>,
 ) -> Stateful<Div> {
     let text = theme.text;
     button(id, label, focus, on_press, cx)

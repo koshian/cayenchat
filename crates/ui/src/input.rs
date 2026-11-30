@@ -132,6 +132,11 @@ impl gpui::Global for ConfirmMultilinePaste {}
 pub struct MultilinePaste(pub String);
 pub struct ClipboardImagePaste(pub ClipboardItem);
 
+/// Pasted text has just been inserted (after the change it made was
+/// announced), by the Paste key or the context menu alike.
+pub struct Pasted;
+
+impl gpui::EventEmitter<Pasted> for TextInput {}
 impl gpui::EventEmitter<MultilinePaste> for TextInput {}
 impl gpui::EventEmitter<ClipboardImagePaste> for TextInput {}
 
@@ -199,8 +204,10 @@ pub struct TextInput {
     /// A quote mark that a new line repeats (with a space) when the line the
     /// caret is on starts with it (multi-line only).
     line_quote: Option<String>,
-    /// How many lines the box shows (multi-line only).
+    /// How many lines the box shows (multi-line only); with `fill` the least.
     rows: usize,
+    /// The box takes the height its parent gives it (multi-line only).
+    fill: bool,
     wrapped: Option<WrappedText>,
     /// How far the text is shifted up (multi-line only).
     scroll_y: Pixels,
@@ -958,6 +965,7 @@ impl TextInput {
             self.selected_range = start..self.selected_range.end;
             self.replace_text_in_range(None, &short, window, cx);
         }
+        cx.emit(Pasted);
     }
 
     /// In an input that takes attachments an image wins over any text that
@@ -1839,11 +1847,14 @@ impl Render for TextInput {
         let font_size = native.map_or(self.font_size.unwrap_or(13.), |n| n.input.font.size);
         let line_height = (font_size * 1.4).max(20.);
         // The menu is outside the field, which clips what it draws.
+        let fill = self.multiline && self.fill;
         div()
             .w_full()
+            .when(fill, |d| d.h_full())
             .child(
                 div()
                     .flex()
+                    .when(fill, |d| d.h_full())
                     .key_context(if self.multiline {
                         "TextInput MultilineInput"
                     } else {
@@ -1913,13 +1924,18 @@ impl Render for TextInput {
                     .when_some(native, |d, n| d.font_family(n.input.font.family.clone()))
                     .child(
                         div()
-                            .h(px(if self.multiline {
-                                line_height * self.rows as f32 + 10.
-                            } else {
-                                native.map_or(28. + extra_line_height(font_size), |n| {
-                                    n.input.min_height.max(line_height + 10.)
-                                })
-                            }))
+                            .when(!fill, |d| {
+                                d.h(px(if self.multiline {
+                                    line_height * self.rows as f32 + 10.
+                                } else {
+                                    native.map_or(28. + extra_line_height(font_size), |n| {
+                                        n.input.min_height.max(line_height + 10.)
+                                    })
+                                }))
+                            })
+                            .when(fill, |d| {
+                                d.h_full().min_h(px(line_height * self.rows as f32 + 10.))
+                            })
                             .w_full()
                             .p(px(4.))
                             .bg(theme.surface)
@@ -1976,6 +1992,7 @@ impl TextInput {
             multiline: false,
             line_quote: None,
             rows: 1,
+            fill: false,
             wrapped: None,
             scroll_y: px(0.),
             followed: None,
@@ -2043,6 +2060,13 @@ impl TextInput {
         input.multiline = true;
         input.rows = rows.max(1);
         input
+    }
+
+    /// Lets a multi-line box grow and shrink with the space its parent gives
+    /// it, at least the `rows` it was made with.
+    pub fn fill_height(mut self) -> Self {
+        self.fill = true;
+        self
     }
 
     /// Makes Enter continue a quoted line with `quote` and a space.
