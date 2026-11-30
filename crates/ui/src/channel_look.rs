@@ -380,6 +380,16 @@ pub(crate) fn alternate_row<T: Styled + ParentElement>(
 pub(crate) const FRAME_X: f32 = 8.;
 pub(crate) const FRAME_Y: f32 = 4.;
 
+/// How far the scrollbar's strip reaches into a log's rows. The strip sits at
+/// the log's outer edge, outside the frame, and is wider than `FRAME_X`, so
+/// the rows' last pixels are under it. Whatever a row draws at its right end
+/// (a hover button) leaves this much free.
+pub(crate) const SCROLLBAR_OVERLAP: f32 = if crate::scrollbar::TRACK_WIDTH > FRAME_X {
+    crate::scrollbar::TRACK_WIDTH - FRAME_X
+} else {
+    0.
+};
+
 pub(crate) fn frame(color: Rgba, slice: Option<&Slice>) -> [Div; 4] {
     let strip = || div().absolute();
     [

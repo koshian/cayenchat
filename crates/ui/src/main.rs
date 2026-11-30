@@ -8129,7 +8129,10 @@ impl ChatWindow {
                         });
                     });
                 }
-                let bar = scrollbar::scrollbar("scrollbar-main", &main.state, theme.text_muted);
+                let bar = log_scrollbar(
+                    "scrollbar-main",
+                    scrollbar::scrollbar("scrollbar-main", &main.state, theme.text_muted),
+                );
                 let latest_button = main
                     .is_behind_latest()
                     .then(|| Self::render_latest_button(&theme, cx));
@@ -8204,10 +8207,13 @@ impl ChatWindow {
                         .size_full(),
                     )
                     .children(filler)
-                    .child(scrollbar::scrollbar(
+                    .child(log_scrollbar(
                         "scrollbar-sub",
-                        &self.combined_list.state,
-                        theme.text_muted,
+                        scrollbar::scrollbar(
+                            "scrollbar-sub",
+                            &self.combined_list.state,
+                            theme.text_muted,
+                        ),
                     ))
                     .into_any_element()
             }
@@ -8248,7 +8254,7 @@ impl ChatWindow {
             .id("scroll-to-latest")
             .debug_selector(|| "scroll-to-latest".to_owned())
             .absolute()
-            .right(px(16.))
+            .right(px(channel_look::SCROLLBAR_OVERLAP + 6.))
             .bottom(px(8.))
             .size(px(SIZE))
             .flex()
@@ -8398,6 +8404,7 @@ impl ChatWindow {
         let panes = self.panes.get_or_insert_with(|| ChatPanes::new(cx)).clone();
         let channel_log = div()
             .id(("channel-log", log_id))
+            .debug_selector(|| "channel-log-frame".to_owned())
             .key_context("ChannelLog")
             .track_focus(&self.log_focus)
             .on_action(cx.listener(Self::copy_log_selection))
@@ -8444,6 +8451,7 @@ impl ChatWindow {
 
         let combined_log = div()
             .id("combined-log")
+            .debug_selector(|| "combined-log-frame".to_owned())
             .relative()
             .flex()
             .flex_col()
@@ -9672,6 +9680,21 @@ fn log_surface<T: Styled>(d: T, bg: Rgba) -> T {
         .px(px(channel_look::FRAME_X))
         .py(px(channel_look::FRAME_Y));
     if bg.a >= 1. { d.bg(bg) } else { d }
+}
+
+/// Moves a log's scrollbar out over the padding of [`log_surface`], to the
+/// outer edge of the log and the full height of its frame. The frame's own
+/// `overflow_hidden` (channel log) still clips it, and it paints after the
+/// frame strips, so it is not hidden.
+fn log_scrollbar(selector: &'static str, bar: impl IntoElement) -> Div {
+    div()
+        .debug_selector(|| selector.to_owned())
+        .absolute()
+        .right(px(-channel_look::FRAME_X))
+        .top(px(-channel_look::FRAME_Y))
+        .bottom(px(-channel_look::FRAME_Y))
+        .w(px(scrollbar::TRACK_WIDTH))
+        .child(bar)
 }
 
 /// The painted frame of a log pane drawn by [`log_surface`]: nothing on an

@@ -207,3 +207,18 @@ fn a_dialog_keeps_the_shortcut_from_moving_the_log(cx: &mut TestAppContext) {
     assert!(behind(&chat, cx), "the log stayed where it was");
     assert!(button_shown(&chat, cx));
 }
+
+#[gpui::test]
+fn the_log_scrollbars_touch_the_outer_edge_of_their_frames(cx: &mut TestAppContext) {
+    let (_chat, cx) = open_chat(cx, 200);
+    for (frame, bar) in [
+        ("channel-log-frame", "scrollbar-main"),
+        ("combined-log-frame", "scrollbar-sub"),
+    ] {
+        let frame = cx.debug_bounds(frame).expect("frame drawn");
+        let bar = cx.debug_bounds(bar).expect("scrollbar drawn");
+        assert_eq!(bar.right(), frame.right(), "{bar:?} in {frame:?}");
+        assert_eq!(bar.top(), frame.top());
+        assert_eq!(bar.bottom(), frame.bottom());
+    }
+}
