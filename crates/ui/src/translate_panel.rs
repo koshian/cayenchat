@@ -257,6 +257,8 @@ impl Render for TranslatePanel {
                                 d.child(
                                     div()
                                         .id("translate-panel-status")
+                                        .min_w_0()
+                                        .max_w_full()
                                         .text_color(color)
                                         .child(status),
                                 )
