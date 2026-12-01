@@ -395,15 +395,16 @@ the first, rustc uses the last, so the Rust code is generic) and
 `CMAKE_PROJECT_INCLUDE` pointing at a CMake file the job writes itself (not
 read from the ref, so an older ref can still be built), which answers
 ggml's CPU probes in advance (no dotprod, i8mm, SVE or SME), so the binary
-runs on any ARMv8 CPU, a little slower where those exist. A job step checks
-the one `CMakeCache.txt` and, in `ggml-cpu.vcxproj`, only the configuration
-that was compiled (the one with objects in `ggml-cpu.dir`): the four
-features are undefined (by the Undefine lines that apply to that
-configuration, by its own Condition or its group's, taken together) and not
-defined, FMA is defined. It fails otherwise,
-or when it cannot identify those files, so a renamed llama.cpp variable
-cannot silently bring back a runner-CPU build and another configuration or
-target cannot satisfy the check. On x86_64 (Linux and
+runs on any ARMv8 CPU, a little slower where those exist. A job step checks only the one
+`CMakeCache.txt` of llama.cpp: dotprod, i8mm, SVE and SME are OFF, FMA is ON,
+and no other `GGML_MACHINE_SUPPORTS_*` variable exists besides the matching
+`no*` ones. It fails otherwise, and when there is not exactly one cache, so a
+renamed or new ggml CPU probe cannot silently bring back a runner-CPU build.
+The compile flags are not checked automatically. **When bumping the llama.cpp
+rev, read the Windows ARM64 Test Build log by eye**: the ggml-cpu compile must
+undefine the four `__ARM_FEATURE_*` (`-U__ARM_FEATURE_DOTPROD` and so on; with
+the Visual Studio generator they show as `UndefinePreprocessorDefinitions` of
+the project) and define `__ARM_FEATURE_FMA=1`. On x86_64 (Linux and
 Windows) ggml enables AVX, AVX2, BMI2, FMA and F16C by default even without
 `GGML_NATIVE`, so the jobs set `GGML_SSE42`, `GGML_AVX`, `GGML_AVX2`,
 `GGML_BMI2`, `GGML_FMA` and `GGML_F16C` to `OFF`: the translation then runs on

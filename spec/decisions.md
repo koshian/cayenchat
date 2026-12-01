@@ -4655,8 +4655,12 @@ translation engine.
   maintainers accepted this as meeting the spec: Armv8-A + NEON + FMA. It
   depends on llama.cpp's variable names (`GGML_MACHINE_SUPPORTS_*`), and a
   rename would silently bring back the runner-CPU build, so the job checks
-  `CMakeCache.txt` and the ggml-cpu compile flags after the build and fails
-  unless dotprod, i8mm, SVE and SME are off and FMA is on. The translation is
+  `CMakeCache.txt` only (one cache; dotprod, i8mm, SVE and SME off, FMA on, no
+  other `GGML_MACHINE_SUPPORTS_*` variable) and fails otherwise. Not every
+  MSBuild configuration is checked; the rev is pinned by hand, so whoever bumps
+  it reads the Windows ARM64 Test Build log and confirms that ggml-cpu is
+  compiled with `-U__ARM_FEATURE_DOTPROD` and the other three, and with
+  `-D__ARM_FEATURE_FMA=1`. The translation is
   slower there (no dotprod or i8mm).
 - **Not done: pick ARM features at run time (#1177).** "Build for Armv8-A/NEON
   and detect the rest at run time" is not possible with the pinned llama.cpp:
