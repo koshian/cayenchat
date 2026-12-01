@@ -2621,6 +2621,42 @@ pub fn translation_model_directory() -> Result<PathBuf, String> {
     }
 }
 
+/// Where the running app listens for translation requests from other
+/// programs of the same user (#1179): a socket (`<runtime directory>`, else
+/// `<data directory>`, `/CayenChat/ipc/translate.sock`; a test build's
+/// directory instead) or, on Windows, the named pipe `\\.\pipe\CayenChat-translate-<user>`
+/// (`-test` in a test build). Nothing is created here.
+pub fn translation_ipc_path() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        // Pipe names may not hold a backslash.
+        let user: String = user.chars().filter(|c| c.is_alphanumeric()).collect();
+        let suffix = if cfg!(feature = "test-build") {
+            "-test"
+        } else {
+            ""
+        };
+        Ok(PathBuf::from(format!(
+            r"\\.\pipe\CayenChat-translate-{user}{suffix}"
+        )))
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(feature = "test-build")]
+        {
+            Ok(test_build_directory()?.join("ipc").join("translate.sock"))
+        }
+        #[cfg(not(feature = "test-build"))]
+        {
+            let base = dirs::runtime_dir()
+                .or_else(dirs::data_dir)
+                .ok_or("Could not find the user runtime or data directory.")?;
+            Ok(base.join("CayenChat").join("ipc").join("translate.sock"))
+        }
+    }
+}
+
 /// The directory `CAYENCHAT_TEST_DIR` names for a test build, created
 /// readable only by the user when it is missing. `None` when it is unset or
 /// empty. It is for trying what must survive a restart (the window layout,
