@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The local door to the translation (#1179, experimental): other programs on
+//! this computer, started by the same user, can have a text translated or
+//! opened in the translation window. It is a Unix domain socket (macOS,
+//! Linux, FreeBSD) or a named pipe (Windows), reachable by the owner only and
+//! never by the network.
+//!
+//! The wire format is one request and one answer per connection. Both start
+//! with a header line, then the bytes it announces:
+//!
+//! ```text
+//! cayenchat-translate/1 <translate|panel> <source|-> <target|-> <bytes>\n<text>
+//! ok <bytes>\n<text>
+//! err <reason> <bytes>\n<message>
+//! ```
+//!
+//! `-` is the model's own omission (detect, Japanese/English switching). The
+//! text is UTF-8 and at most [`MAX_INPUT_BYTES`]; a header or length over the
+//! limits is refused before the body is read. The server only calls a
+//! [`Handler`]; what the handler may do (and whether the translation is on)
+//! is decided there, so nothing here loads the model or reads settings.
+
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+
+use crate::{Error, Language, MAX_INPUT_BYTES, Request};
+
+#[cfg(unix)]
+#[path = "ipc_unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "ipc_windows.rs"]
+mod platform;
+#[cfg(not(any(unix, windows)))]
+mod platform {
+    //! No transport on this system: starting fails, every call fails.
+    use super::*;
+
+    pub(super) struct Listener;
+
+    pub(super) fn bind(_: &Path) -> io::Result<Listener> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    impl Listener {
+        pub(super) fn accept(&self) -> io::Result<Box<dyn Duplex>> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+
+        pub(super) fn wake(&self) -> bool {
+            false
+        }
+    }
+
+    pub(super) fn connect(_: &Path) -> io::Result<Box<dyn Duplex>> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+/// A connected peer, whatever the transport.
+pub(crate) trait Duplex: Read + Write + Send {
+    /// Writes out what is buffered, so the peer can read the answer before
+    /// the connection closes.
+    fn finish(&mut self) -> io::Result<()> {
+        self.flush()
+    }
+}
+
+const PROTOCOL: &str = "cayenchat-translate/1";
+
+/// Longest header line, in bytes.
+const MAX_HEADER: usize = 128;
+
+/// Longest answer a client reads: the model's output (768 tokens) fits well
+/// within it.
+const MAX_ANSWER: usize = 64 * 1024;
+
+/// Connections served at once. A further one is answered `busy` at once.
+pub const MAX_CONNECTIONS: usize = crate::MAX_QUEUED;
+
+/// What the caller asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Translate and return the result.
+    Translate(Request),
+    /// Open the translation window with this text; nothing is returned.
+    Panel(Request),
+}
+
+/// Why a request got no result, in terms both sides know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// The experimental translation is switched off.
+    Disabled,
+    NoModel,
+    Unavailable,
+    Busy,
+    BadInput,
+    Cancelled,
+    Engine,
+}
+
+impl Reason {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Reason::Disabled => "disabled",
+            Reason::NoModel => "no-model",
+            Reason::Unavailable => "unavailable",
+            Reason::Busy => "busy",
+            Reason::BadInput => "bad-input",
+            Reason::Cancelled => "cancelled",
+            Reason::Engine => "engine",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        [
+            Reason::Disabled,
+            Reason::NoModel,
+            Reason::Unavailable,
+            Reason::Busy,
+            Reason::BadInput,
+            Reason::Cancelled,
+            Reason::Engine,
+        ]
+        .into_iter()
+        .find(|reason| reason.code() == code)
+    }
+
+    /// The sentence a command line shows.
+    pub const fn message(self) -> &'static str {
+        match self {
+            Reason::Disabled => "the experimental translation is switched off in CayenChat",
+            Reason::NoModel => "the translation model is not downloaded",
+            Reason::Unavailable => "this CayenChat build has no translation engine",
+            Reason::Busy => "too many translations are waiting",
+            Reason::BadInput => "the text is empty or too long to translate",
+            Reason::Cancelled => "the translation was cancelled",
+            Reason::Engine => "the translation failed",
+        }
+    }
+}
+
+impl From<&Error> for Reason {
+    fn from(error: &Error) -> Self {
+        match error {
+            Error::Unavailable => Reason::Unavailable,
+            Error::NoModel => Reason::NoModel,
+            Error::Busy => Reason::Busy,
+            Error::BadInput => Reason::BadInput,
+            Error::Cancelled => Reason::Cancelled,
+            Error::Engine(_) => Reason::Engine,
+        }
+    }
+}
+
+impl fmt::Display for Reason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+/// Answers the commands of the connections. Called on the connection's own
+/// thread, which waits for the answer; the result of a [`Command::Panel`] is
+/// the empty string.
+pub trait Handler: Send + Sync + 'static {
+    fn handle(&self, command: Command) -> Result<String, Reason>;
+}
+
+/// A running door. Dropping it closes it and removes its socket.
+pub struct Server {
+    stop: Arc<AtomicBool>,
+    listener: Arc<platform::Listener>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Server {
+    /// Starts listening at `path` (a socket path, or a pipe name on Windows).
+    /// Fails when another process already listens there.
+    pub fn start(path: &Path, handler: Arc<dyn Handler>) -> io::Result<Self> {
+        let listener = Arc::new(platform::bind(path)?);
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
+        let thread = {
+            let (listener, stop) = (listener.clone(), stop.clone());
+            thread::Builder::new()
+                .name("translate-ipc".into())
+                .spawn(move || accept_loop(&listener, &stop, &active, &handler))?
+        };
+        Ok(Self {
+            stop,
+            listener,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let woken = self.listener.wake();
+        if let Some(thread) = self.thread.take() {
+            // A thread that could not be woken stays blocked in `accept`
+            // (until the process ends) rather than blocking the caller.
+            if woken {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+fn accept_loop(
+    listener: &platform::Listener,
+    stop: &AtomicBool,
+    active: &Arc<AtomicUsize>,
+    handler: &Arc<dyn Handler>,
+) {
+    loop {
+        let accepted = listener.accept();
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut stream = match accepted {
+            Ok(stream) => stream,
+            Err(error) => {
+                log::warn!("translation socket: accept failed: {error}");
+                // Do not spin on a failure that repeats.
+                thread::sleep(std::time::Duration::from_millis(200));
+                continue;
+            }
+        };
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            let _ = write_err(&mut stream, Reason::Busy);
+            continue;
+        }
+        let (active, handler) = (active.clone(), handler.clone());
+        let spawned = thread::Builder::new()
+            .name("translate-ipc-conn".into())
+            .spawn(move || {
+                let _ = serve(&mut stream, handler.as_ref());
+                let _ = stream.finish();
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            // The closure (and the count it holds) is gone with the error.
+            log::warn!("translation socket: could not start a thread");
+        }
+    }
+}
+
+fn language_field(field: &str) -> Result<Option<Language>, ()> {
+    if field == "-" {
+        Ok(None)
+    } else {
+        Language::from_code(field).map(Some).ok_or(())
+    }
+}
+
+fn read_header(stream: &mut impl Read) -> io::Result<String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if stream.read(&mut byte)? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        if line.len() >= MAX_HEADER {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "header too long",
+            ));
+        }
+        line.push(byte[0]);
+    }
+    String::from_utf8(line).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "header"))
+}
+
+fn write_err(stream: &mut impl Write, reason: Reason) -> io::Result<()> {
+    let message = reason.message();
+    write!(stream, "err {} {}\n{message}", reason.code(), message.len())?;
+    stream.flush()
+}
+
+/// Reads one request, asks the handler and writes the answer.
+fn serve(stream: &mut (impl Read + Write), handler: &dyn Handler) -> io::Result<()> {
+    let header = read_header(stream)?;
+    let fields: Vec<&str> = header.split(' ').collect();
+    let [protocol, operation, source, target, length] = fields[..] else {
+        return write_err(stream, Reason::BadInput);
+    };
+    let (Ok(source), Ok(target), Ok(length)) = (
+        language_field(source),
+        language_field(target),
+        length.parse::<usize>(),
+    ) else {
+        return write_err(stream, Reason::BadInput);
+    };
+    if protocol != PROTOCOL || length == 0 || length > MAX_INPUT_BYTES {
+        return write_err(stream, Reason::BadInput);
+    }
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body)?;
+    let Ok(text) = String::from_utf8(body) else {
+        return write_err(stream, Reason::BadInput);
+    };
+    let request = Request {
+        text,
+        source,
+        target,
+    };
+    let command = match operation {
+        "translate" => Command::Translate(request),
+        "panel" => Command::Panel(request),
+        _ => return write_err(stream, Reason::BadInput),
+    };
+    match handler.handle(command) {
+        Ok(text) => {
+            write!(stream, "ok {}\n{text}", text.len())?;
+            stream.flush()
+        }
+        Err(reason) => write_err(stream, reason),
+    }
+}
+
+/// Why a call failed on the caller's side.
+#[derive(Debug)]
+pub enum ClientError {
+    /// Nobody listens: CayenChat is not running, or its translation is off.
+    NotRunning(io::Error),
+    /// CayenChat answered that it will not translate.
+    Refused(Reason),
+    /// The connection broke or the answer was not understood.
+    Io(io::Error),
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ClientError::NotRunning(_) => f.write_str(
+                "CayenChat is not running, or its experimental translation is switched off",
+            ),
+            ClientError::Refused(reason) => reason.fmt(f),
+            ClientError::Io(error) => write!(f, "could not talk to CayenChat: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+/// Translates `request` in the running CayenChat.
+pub fn translate(path: &Path, request: &Request) -> Result<String, ClientError> {
+    call(path, "translate", request)
+}
+
+/// Has the running CayenChat open its translation window with `request`.
+pub fn open_panel(path: &Path, request: &Request) -> Result<(), ClientError> {
+    call(path, "panel", request).map(|_| ())
+}
+
+fn call(path: &Path, operation: &str, request: &Request) -> Result<String, ClientError> {
+    let mut stream = platform::connect(path).map_err(ClientError::NotRunning)?;
+    let code = |language: Option<Language>| language.map_or("-", Language::code);
+    let mut message = format!(
+        "{PROTOCOL} {operation} {} {} {}\n",
+        code(request.source),
+        code(request.target),
+        request.text.len()
+    )
+    .into_bytes();
+    message.extend_from_slice(request.text.as_bytes());
+    stream
+        .write_all(&message)
+        .and_then(|()| stream.flush())
+        .map_err(ClientError::Io)?;
+    let invalid = |what: &str| ClientError::Io(io::Error::new(io::ErrorKind::InvalidData, what));
+    let header = read_header(&mut stream).map_err(ClientError::Io)?;
+    let fields: Vec<&str> = header.split(' ').collect();
+    let (reason, length) = match fields[..] {
+        ["ok", length] => (None, length),
+        ["err", reason, length] => (
+            Some(Reason::from_code(reason).unwrap_or(Reason::Engine)),
+            length,
+        ),
+        _ => return Err(invalid("unexpected answer")),
+    };
+    let length: usize = length.parse().map_err(|_| invalid("answer length"))?;
+    if length > MAX_ANSWER {
+        return Err(invalid("answer too long"));
+    }
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body).map_err(ClientError::Io)?;
+    if let Some(reason) = reason {
+        return Err(ClientError::Refused(reason));
+    }
+    String::from_utf8(body).map_err(|_| invalid("answer is not UTF-8"))
+}
+
+#[cfg(test)]
+mod tests;
