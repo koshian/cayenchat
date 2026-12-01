@@ -4831,13 +4831,17 @@ stays in the app (D098); the command and any helper only hand text over.
   connection (header line, then bytes; the format is in the module's
   documentation). `storage::translation_ipc_path` names it:
   `$XDG_RUNTIME_DIR` or the data directory, `/CayenChat/ipc/translate.sock`
-  (the test build's directory in a test build; a path longer than `sun_path`
-  holds, 107 bytes on Linux and 103 on macOS and FreeBSD, becomes
-  `/tmp/cayenchat-<uid>/<hash of that path>.sock`, so each runtime or test
-  directory keeps a socket of its own; the directory is made 0700 and checked
-  to be the user's like any socket directory; #1182), and
+  (the test build's directory in a test build), and
   `\\.\pipe\CayenChat-translate` on Windows, to which the transport appends
-  `-<the user's SID>`. Never TCP, never the network.
+  `-<the user's SID>`. Never TCP, never the network. A socket address holds
+  fewer bytes than a path (107 on Linux, 103 on macOS and FreeBSD), so for a
+  longer path the Unix transport opens the socket's directory and names the
+  socket through it (`/proc/self/fd/<n>/translate.sock`, Linux only): the
+  socket stays in the user's own directory, there is no second, shared name
+  to take first, and the app and the command meet at the same place. On
+  macOS and FreeBSD there is no such way, so a path that long is refused with
+  an error (accepted limitation; macOS has no runtime directory and its data
+  directory is short; #1182).
 - **Owner only.** The socket's directory is made mode 0700 and must belong to
   the user (a directory of another user is refused), the socket is 0600. The
   pipe's security descriptor grants access to the user's SID alone, remote
@@ -4846,10 +4850,9 @@ stays in the app (D098); the command and any helper only hand text over.
   the app fail to listen instead of being talked to. A socket nobody listens on
   (a crash) is replaced; a regular file at the path is never removed; a second
   CayenChat finds the first listening and does not listen. The Unix client
-  does not trust the name either (a shared `/tmp` directory can be taken by
-  another user first, which only stops the feature, the app refusing it): it
   checks the connected socket's peer user (`SO_PEERCRED`, `getpeereid`) and
-  sends nothing to another user. The Windows client: it opens the pipe with anonymous impersonation and,
+  sends nothing to another user. The Windows client
+  does not trust the name: it opens the pipe with anonymous impersonation and,
   before sending anything, checks that the process serving it
   (`GetNamedPipeServerProcessId`) runs as the same user, else it refuses. A
   pipe that is momentarily busy (the server makes its next instance, already

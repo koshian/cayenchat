@@ -57,6 +57,57 @@ fn private_directory(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// How a socket at a path is reached (#1182). A socket address holds fewer
+/// bytes than a path may have (107 on Linux, 103 on macOS and FreeBSD), and a
+/// long runtime directory must still work. On Linux the directory is opened
+/// and the socket named through it (`/proc/self/fd/<n>/<name>`), so the
+/// socket stays in the user's own directory and no shared name is involved.
+/// Elsewhere there is no such way, and a path that is too long is refused.
+struct Address {
+    path: PathBuf,
+    /// Keeps the directory open while `path` goes through it.
+    _directory: Option<fs::File>,
+}
+
+impl Address {
+    fn new(path: &Path) -> io::Result<Address> {
+        use std::os::unix::ffi::OsStrExt;
+        // SAFETY: sockaddr_un is plain data, all zeros is a valid value.
+        let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        if path.as_os_str().as_bytes().len() < address.sun_path.len() {
+            return Ok(Address {
+                path: path.to_owned(),
+                _directory: None,
+            });
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            };
+            let directory = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+                .open(directory)?;
+            let through = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+            Ok(Address {
+                path: through.join(name),
+                _directory: Some(directory),
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the socket path is too long for a socket address on this system",
+        ))
+    }
+}
+
+fn connect_stream(path: &Path) -> io::Result<UnixStream> {
+    UnixStream::connect(Address::new(path)?.path)
+}
+
 pub(super) fn bind(path: &Path) -> io::Result<Listener> {
     let directory = path
         .parent()
@@ -69,7 +120,7 @@ pub(super) fn bind(path: &Path) -> io::Result<Listener> {
                 "the socket path is taken by another file",
             ));
         }
-        if UnixStream::connect(path).is_ok() {
+        if connect_stream(path).is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
                 "another CayenChat is listening",
@@ -78,7 +129,7 @@ pub(super) fn bind(path: &Path) -> io::Result<Listener> {
         // A socket nobody listens on is what a crashed run left.
         fs::remove_file(path)?;
     }
-    let listener = UnixListener::bind(path)?;
+    let listener = UnixListener::bind(Address::new(path)?.path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     let inode = fs::symlink_metadata(path)?.ino();
     Ok(Listener {
@@ -119,7 +170,7 @@ impl Listener {
     /// Ends a blocking `accept`; false when it could not be reached (the
     /// socket file was removed by someone else).
     pub(super) fn wake(&self) -> bool {
-        UnixStream::connect(&self.path).is_ok()
+        connect_stream(&self.path).is_ok()
     }
 }
 
@@ -133,9 +184,9 @@ impl Drop for Listener {
 }
 
 pub(super) fn connect(path: &Path) -> io::Result<Box<dyn Duplex>> {
-    let stream = UnixStream::connect(path)?;
-    // The name is not trusted (a shared `/tmp` directory can be taken by
-    // another user first): nothing is sent to a server of another user.
+    let stream = connect_stream(path)?;
+    // Whatever listens there is not trusted: nothing is sent to a server of
+    // another user.
     if peer_uid(&stream)? != own_uid() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -197,5 +248,45 @@ mod tests {
     fn the_peer_of_a_socket_is_found_by_its_user() {
         let (a, _b) = UnixStream::pair().unwrap();
         assert_eq!(peer_uid(&a).unwrap(), own_uid());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_socket_in_a_directory_too_long_for_a_socket_address_is_reached() {
+        use std::io::{Read, Write};
+        let root = tempfile::tempdir().unwrap();
+        let path = root
+            .path()
+            .join("a".repeat(120))
+            .join("CayenChat")
+            .join("ipc")
+            .join("translate.sock");
+        let listener = bind(&path).unwrap();
+        assert!(
+            UnixStream::connect(&path).is_err(),
+            "the plain path is too long"
+        );
+        // A second server finds the first one even by the long path.
+        assert_eq!(bind(&path).err().unwrap().kind(), io::ErrorKind::AddrInUse);
+        let server = std::thread::spawn(move || {
+            loop {
+                match listener.accept() {
+                    Ok(mut stream) => {
+                        let mut text = String::new();
+                        stream.read_to_string(&mut text).unwrap();
+                        // The other server's probe sends nothing.
+                        if !text.is_empty() {
+                            return text;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        });
+        let mut client = connect(&path).unwrap();
+        client.write_all(b"hello").unwrap();
+        drop(client);
+        assert_eq!(server.join().unwrap(), "hello");
     }
 }
