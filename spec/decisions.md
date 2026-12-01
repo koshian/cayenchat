@@ -5059,7 +5059,10 @@ the user's own.
   wait for that model or run with it (whoever made them: received messages,
   the dialog, the window, the socket; an IPC request has a child of its
   connection's door token, so the door stays open) and has the worker drop
-  the model if loaded, and only then removes the file. Requests for other
+  the model if loaded (`release` returns at once and the worker drops the
+  model when its running request has stopped, so the file removal that
+  follows can still meet a loaded model; on Windows that may fail, tracked
+  in #1201). Requests for other
   models and the translations already shown stay. The window and the dialog
   stop only if the model they themselves use (the window's may differ from
   the settings') is the lost one. A process-wide slot lets only one worker
@@ -5081,8 +5084,8 @@ the user's own.
   its download again. A failed row offers "retry", and a row with a partial file
   (interrupted or failed) offers "delete" to clear it.
 - **Memory.** Before a model is opened the worker refuses one whose estimate
-  (file + half + 1 GiB, above what was seen loaded: 8B 7.8 GiB, 2B 2.9 GiB)
-  is more than the memory free now (Linux `MemAvailable`, Windows available
+  (0.8B 1 GiB, 2B 3 GiB, 8B 9 GiB, each above what loading added when seen:
+  0.8 / 2.9 / 8.4 GiB; the 31B, not measured, file + half + 1 GiB) is more than the memory free now (Linux `MemAvailable`, Windows available
   physical memory; macOS and the BSDs only know the physical total), with an
   engine error whose text tells to choose a smaller model. It is a guard
   against paging the machine, not a promise; unknown memory allows the load.

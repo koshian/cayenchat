@@ -2,9 +2,9 @@
 //! A refusal before a model is loaded that the machine cannot hold (#1189).
 //!
 //! The file size is not the memory a model needs: a loaded 8B was seen at
-//! about 7.8 GiB for a 5.3 GB file, a 2B at about 2.9 GiB for 1.8 GB. The
-//! estimate is the file plus half of it plus 1 GiB (the context, the
-//! buffers), and the limit is the memory the system says is free (Linux,
+//! about 8.4 GiB for a 5.3 GB file, a 2B at about 2.9 GiB for 1.8 GB, a 0.8B
+//! at about 0.8 GiB. The estimate is the measured use with a margin for those
+//! three, and the file plus half of it plus 1 GiB for the 31B, and the limit is the memory the system says is free (Linux,
 //! Windows) or its physical memory (other Unix, which has no portable number
 //! for what is free). It is a guard against paging the whole machine, not a
 //! promise: a model it lets through can still fail to load, and that is the
@@ -17,8 +17,19 @@ const GIB: u64 = 1 << 30;
 
 /// The memory a loaded `model` is expected to use, at most.
 pub(crate) fn estimate(model: ModelId) -> u64 {
-    let bytes = model.spec().bytes;
-    bytes + bytes / 2 + GIB
+    match model {
+        // Measured loaded (Linux x86-64 release build) plus a margin: the
+        // 0.8B added about 0.8 GiB, the 2B about 2.9 GiB, the 8B about
+        // 8.4 GiB. The 0.8B must keep loading where it always did.
+        ModelId::Plamo0_8b => GIB,
+        ModelId::Plamo2b => 3 * GIB,
+        ModelId::Plamo8b => 9 * GIB,
+        // Not measured: the file plus half of it plus 1 GiB.
+        _ => {
+            let bytes = model.spec().bytes;
+            bytes + bytes / 2 + GIB
+        }
+    }
 }
 
 /// Refuses `model` before anything is loaded when its estimate is more than
@@ -101,15 +112,18 @@ mod tests {
         assert!(check_against(ModelId::Plamo31b, Some(64 * GIB)).is_ok());
         assert!(check_against(ModelId::Plamo8b, Some(16 * GIB)).is_ok());
         assert!(check_against(ModelId::Plamo8b, Some(4 * GIB)).is_err());
-        assert!(check_against(ModelId::Plamo0_8b, Some(GIB)).is_err());
+        assert!(check_against(ModelId::Plamo0_8b, Some(GIB / 2)).is_err());
+        // The default 0.8B loads where it always did (seen: 0.8 GiB).
+        assert!(check_against(ModelId::Plamo0_8b, Some(12 * GIB / 10)).is_ok());
         // Unknown memory does not stop anything.
         assert!(check_against(ModelId::Plamo31b, None).is_ok());
     }
 
     #[test]
     fn estimates_stay_above_the_measured_use() {
-        // Seen loaded on Linux x86-64: 8B 7.8 GiB, 2B 2.9 GiB.
-        assert!(estimate(ModelId::Plamo8b) > 78 * GIB / 10);
+        // Added by loading on Linux x86-64: 8B 8.4 GiB, 2B 2.9 GiB, 0.8B 0.8 GiB.
+        assert!(estimate(ModelId::Plamo8b) > 84 * GIB / 10);
         assert!(estimate(ModelId::Plamo2b) > 29 * GIB / 10);
+        assert!(estimate(ModelId::Plamo0_8b) > 8 * GIB / 10);
     }
 }
