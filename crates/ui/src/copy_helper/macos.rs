@@ -16,7 +16,7 @@ use cayenchat_translate::MAX_INPUT_BYTES;
 use super::{Event, Source};
 
 /// How often the change count is looked at. Cheap: it reads a number.
-const POLL: Duration = Duration::from_millis(100);
+const POLL: Duration = Duration::from_millis(50);
 
 /// Pasteboard types that programs add to what they copy to say it is not for
 /// clipboard managers (nspasteboard.org).
@@ -31,8 +31,11 @@ pub(super) struct Pasteboard {
     seen: isize,
     /// When that look was.
     looked: Instant,
-    /// Changes found by one look and not reported yet.
-    queued: VecDeque<Event>,
+    /// Changes found by one look and not reported yet, each with the change
+    /// count it brought the pasteboard to.
+    queued: VecDeque<(Event, isize)>,
+    /// The change count of the change reported last: the one to read.
+    reported: isize,
 }
 
 pub(super) fn source() -> Result<Pasteboard, String> {
@@ -40,6 +43,7 @@ pub(super) fn source() -> Result<Pasteboard, String> {
         seen: autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount()),
         looked: Instant::now(),
         queued: VecDeque::new(),
+        reported: 0,
     })
 }
 
@@ -49,7 +53,8 @@ impl Source for Pasteboard {
         // temporaries on every call: each look is its own pool, so a helper
         // that runs for days does not grow. Only owned values leave it.
         loop {
-            if let Some(event) = self.queued.pop_front() {
+            if let Some((event, count)) = self.queued.pop_front() {
+                self.reported = count;
                 return Some(event);
             }
             autoreleasepool(|_| self.look());
@@ -60,34 +65,42 @@ impl Source for Pasteboard {
     }
 
     fn read(&mut self) -> Option<String> {
-        let seen = self.seen;
-        autoreleasepool(|_| text_of(&NSPasteboard::generalPasteboard(), seen))
+        // Only the change that was reported: when the pasteboard is further
+        // on (a third copy came before the look), nothing is read.
+        let reported = self.reported;
+        autoreleasepool(|_| text_of(&NSPasteboard::generalPasteboard(), reported))
     }
 }
 
 impl Pasteboard {
     /// One look at the pasteboard's change count (and nothing else). A change
-    /// is timed by the look that found it, so it counts only when the looks
-    /// are close: after a late look (the process was held up) the time of the
-    /// changes is unknown, and they are paired with no other.
+    /// happened somewhere between this look and the one before, and is
+    /// reported with both, so a pair counts only when even the widest gap
+    /// they allow is short. After a late look (the process was held up) the
+    /// time is too vague, and the changes are paired with no other.
     fn look(&mut self) {
         let count = NSPasteboard::generalPasteboard().changeCount();
         let now = Instant::now();
-        let since = now.saturating_duration_since(self.looked);
+        let before = self.looked;
         self.looked = now;
         if count == self.seen {
             return;
         }
         let changes = count.wrapping_sub(self.seen);
         self.seen = count;
-        if since > POLL * 2 {
-            self.queued.push_back(Event::Unknown);
-        } else {
-            // Several changes between two close looks are all within that
-            // gap; two are enough to tell.
-            for _ in 0..changes.clamp(1, 2) {
-                self.queued.push_back(Event::Changed(now));
-            }
+        if now.saturating_duration_since(before) > POLL * 2 {
+            self.queued.push_back((Event::Unknown, count));
+            return;
+        }
+        // Several changes between two close looks are all within that gap,
+        // and the last two are enough to tell; with more, the one before
+        // them is no neighbour of the first of these.
+        if changes > 2 {
+            self.queued.push_back((Event::Unknown, count));
+        }
+        for step in (0..changes.clamp(1, 2)).rev() {
+            self.queued
+                .push_back((Event::Changed(before, now), count.wrapping_sub(step)));
         }
     }
 }

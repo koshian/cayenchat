@@ -1067,3 +1067,32 @@ fn copy_and_close_with_nothing_to_copy_keeps_the_window(cx: &mut TestAppContext)
     );
     assert!(panel.update(cx, |_, _, _| ()).is_ok(), "the window stays");
 }
+
+#[gpui::test]
+fn copy_and_close_keeps_the_window_when_it_is_edited_meanwhile(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::Command;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        calls,
+    );
+    ipc_answer(&chat, Command::Panel(ipc_request("一つ目")), cx).unwrap();
+    let panel = chat
+        .read_with(cx, |chat, _| chat.translate_panel)
+        .expect("the window opens");
+    settle_panel(panel, cx);
+    panel
+        .update(cx, |panel, window, cx| panel.copy_and_close(window, cx))
+        .unwrap();
+    // Typed after the click, before the look at the clipboard.
+    let (_source, translated) = panel_inputs(panel, cx);
+    translated.update(cx, |input, cx| input.set_text("en:一つ目 NEW", cx));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(
+        panel.update(cx, |_, _, _| ()).is_ok(),
+        "the new edit is not closed over"
+    );
+}

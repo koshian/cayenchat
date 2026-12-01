@@ -79,15 +79,16 @@ pub(crate) trait Source {
 /// What a [`Source`] reports.
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub(crate) enum Event {
-    /// The clipboard changed once, at this time.
-    Changed(Instant),
+    /// The clipboard changed once, at some time between these two (a source
+    /// that sees the exact time gives it twice; a poll gives its two looks).
+    Changed(Instant, Instant),
     /// Changes that cannot be told apart or timed (a backlog, a late look):
     /// no pair is made across it.
     Unknown,
 }
 
 /// Tells a double copy from single ones: two changes of the clipboard within
-/// [`INTERVAL`]. Holds only the time of the last change.
+/// [`INTERVAL`]. Holds only the earliest time the last change can have been.
 #[derive(Default)]
 pub(crate) struct DoubleCopy {
     previous: Option<Instant>,
@@ -98,14 +99,16 @@ impl DoubleCopy {
         Self::default()
     }
 
-    /// The clipboard changed at `now`. True when this completes a double
-    /// copy. A double copy ends the sequence, so a third change right after
-    /// starts over.
-    pub(crate) fn changed(&mut self, now: Instant) -> bool {
+    /// The clipboard changed some time between `earliest` and `latest`. True
+    /// when this completes a double copy: even the widest gap the times allow
+    /// (from the earliest of the one before to the latest of this one) is
+    /// within the interval. A double copy ends the sequence, so a third
+    /// change right after starts over.
+    pub(crate) fn changed(&mut self, earliest: Instant, latest: Instant) -> bool {
         let double = self
             .previous
-            .is_some_and(|at| now.saturating_duration_since(at) <= INTERVAL);
-        self.previous = if double { None } else { Some(now) };
+            .is_some_and(|first| latest.saturating_duration_since(first) <= INTERVAL);
+        self.previous = if double { None } else { Some(earliest) };
         double
     }
 
@@ -127,8 +130,8 @@ pub(crate) fn watch(source: &mut impl Source, mut fire: impl FnMut(String)) {
     while let Some(event) = source.next_change() {
         match event {
             Event::Unknown => detector.unknown(),
-            Event::Changed(at) => {
-                if detector.changed(at)
+            Event::Changed(earliest, latest) => {
+                if detector.changed(earliest, latest)
                     && let Some(text) = source.read().filter(|text| usable(text))
                 {
                     fire(text);

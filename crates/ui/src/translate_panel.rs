@@ -118,16 +118,27 @@ impl TranslatePanel {
         self.copy_translation(cx);
         // The write reports nothing (another program may hold the clipboard
         // open), and on Wayland it takes effect when the compositor says so:
-        // look once after a moment, and close only when the translation is
-        // what is there then.
+        // look once after a moment, and close only when the window is as it
+        // was (anything typed or translated meanwhile stays) and the
+        // translation is what is on the clipboard then.
+        let original = self.pair.source.read(cx).text().to_owned();
         let text = self.pair.translated.read(cx).text().to_owned();
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(COPY_CHECK_DELAY).await;
             cx.update(|window, cx| {
-                let copied = cx
-                    .read_from_clipboard()
-                    .and_then(|item| item.text())
-                    .is_some_and(|now| now == text);
+                let unchanged = this
+                    .read_with(cx, |panel, cx| {
+                        panel.can_copy_and_close(cx)
+                            && panel.pair.source.read(cx).text() == original
+                            && panel.pair.translated.read(cx).text() == text
+                    })
+                    .unwrap_or(false);
+                // Only then is the clipboard looked at.
+                let copied = unchanged
+                    && cx
+                        .read_from_clipboard()
+                        .and_then(|item| item.text())
+                        .is_some_and(|now| now == text);
                 if copied {
                     window.remove_window();
                 }
