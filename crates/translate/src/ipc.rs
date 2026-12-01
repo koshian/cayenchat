@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{Error, Language, MAX_INPUT_BYTES, Request};
 
@@ -58,7 +58,7 @@ mod platform {
         }
     }
 
-    pub(super) fn connect(_: &Path) -> io::Result<Box<dyn Duplex>> {
+    pub(super) fn connect(_: &Path, _: Instant) -> io::Result<Box<dyn Duplex>> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 }
@@ -684,16 +684,20 @@ pub fn open_panel(path: &Path, request: &Request) -> Result<(), ClientError> {
 /// The longest a caller waits for the whole call, from the connection to the
 /// last byte of the answer. It is one deadline for everything, so an answer
 /// that trickles in does not extend it. The worst honest wait is a first
-/// load of the model plus the running translation and the [`MAX_QUEUED`]
+/// load of the model plus the running translation and the [`crate::MAX_QUEUED`]
 /// ones ahead, each at most [`crate::MAX_OUTPUT_TOKENS`] tokens: on a slow
-/// CPU about 30 seconds each, so some five minutes, and a large model (#1189)
+/// CPU, assumed to take about 30 seconds each, so some five minutes, and a large model (#1189)
 /// loads for a minute or more. Ten minutes covers that with room and still
 /// ends a call whose answer never comes.
 pub const CALL_DEADLINE: Duration = Duration::from_secs(10 * 60);
 
-/// Aborts a connection when the deadline passes. Dropping it stops the
-/// watch and waits for its thread, so the abort can never reach a handle
-/// that is closed (declare it after the stream: it is dropped first).
+/// How often a connection past its deadline is aborted again.
+const ABORT_REPEAT: Duration = Duration::from_millis(50);
+
+/// Aborts a connection when the deadline passes, and keeps aborting until
+/// it is dropped. Dropping it stops the watch and waits for its thread, so
+/// the abort can never reach a handle that is closed (declare it after the
+/// stream: it is dropped first).
 struct Watchdog {
     stop: Option<std::sync::mpsc::Sender<()>>,
     fired: Arc<AtomicBool>,
@@ -715,7 +719,18 @@ impl Watchdog {
                 if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(limit)
                 {
                     flag.store(true, Ordering::SeqCst);
-                    abort();
+                    // An abort reaches only the I/O that is pending (a
+                    // pipe's `CancelIoEx`), so a read that starts after it
+                    // would wait again: repeat until the call has ended.
+                    loop {
+                        abort();
+                        if !matches!(
+                            stopped.recv_timeout(ABORT_REPEAT),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        ) {
+                            break;
+                        }
+                    }
                 }
             })?;
         Ok(Self {
@@ -749,16 +764,21 @@ fn call_within(
     request: &Request,
     limit: Duration,
 ) -> Result<String, ClientError> {
-    let mut stream = platform::connect(path).map_err(|error| match error.kind() {
+    // One deadline, fixed before anything is waited for.
+    let deadline = Instant::now() + limit;
+    let mut stream = platform::connect(path, deadline).map_err(|error| match error.kind() {
         // Nobody listens (a left-over socket refuses). Anything else (no
         // permission, a peer that is not ours) is a failure of its own.
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
             ClientError::NotRunning(error)
         }
+        // The connection was not made in time (a full backlog).
+        io::ErrorKind::TimedOut => ClientError::TimedOut(limit),
         _ => ClientError::Io(error),
     })?;
     // Declared after the stream: dropped (and ended) before it closes.
-    let watchdog = Watchdog::start(stream.as_ref(), limit).map_err(ClientError::Io)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let watchdog = Watchdog::start(stream.as_ref(), remaining).map_err(ClientError::Io)?;
     let result = exchange(stream.as_mut(), operation, request);
     // An abort by the deadline shows up as a failed read; say what it was.
     if watchdog.fired() && !matches!(result, Ok(_) | Err(ClientError::Refused(_))) {

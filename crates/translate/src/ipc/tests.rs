@@ -96,7 +96,7 @@ fn nobody_listening_is_not_running() {
 }
 
 fn raw(path: &Path, bytes: &[u8]) -> String {
-    let mut stream = platform::connect(path).unwrap();
+    let mut stream = platform::connect(path, Instant::now() + Duration::from_secs(60)).unwrap();
     stream.write_all(bytes).unwrap();
     let mut answer = Vec::new();
     // The server answers and closes; a reset after the answer is fine.
@@ -267,7 +267,7 @@ fn closing_ends_a_connection_that_waits_for_the_rest_of_its_request() {
 fn half_request(path: &Path) -> impl Sized {
     // The same connection a client makes (the named pipe carries the user's
     // SID in its name, so the test's own prefix cannot be opened directly).
-    let mut peer = platform::connect(path).unwrap();
+    let mut peer = platform::connect(path, Instant::now() + Duration::from_secs(60)).unwrap();
     peer.write_all(b"cayenchat-translate/1 translate - - 5\n")
         .unwrap();
     peer
@@ -502,6 +502,68 @@ mod deadline {
         });
         let result = call_within(&path, "translate", &request("a"), Duration::from_secs(10));
         assert_eq!(result.unwrap(), "A");
+    }
+
+    #[test]
+    fn a_server_that_stops_after_the_header_ends_the_call_at_the_deadline() {
+        let directory = tempdir().unwrap();
+        let (listener, path) = socket(directory.path());
+        let _stuck = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let _ = peer.write_all(b"ok 5\nA");
+            thread::sleep(Duration::from_secs(3));
+        });
+        let started = Instant::now();
+        let result = call_within(
+            &path,
+            "translate",
+            &request("a"),
+            Duration::from_millis(300),
+        );
+        assert!(
+            matches!(result, Err(ClientError::TimedOut(_))),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// A Linux listener whose backlog is full holds a plain `connect`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_backlog_ends_the_call_at_the_deadline() {
+        let directory = tempdir().unwrap();
+        let (listener, path) = socket(directory.path());
+        // A small queue (the default can be thousands), never accepted from:
+        // fill it until a connect cannot finish.
+        // SAFETY: listen on the listener's own descriptor.
+        unsafe {
+            libc::listen(std::os::fd::AsRawFd::as_raw_fd(&listener), 1);
+        }
+        let mut queued = Vec::new();
+        loop {
+            let until = Instant::now() + Duration::from_millis(50);
+            match platform::connect_until(&path, until) {
+                Ok(stream) => queued.push(stream),
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                    break;
+                }
+            }
+            assert!(queued.len() < 4096, "the backlog never filled");
+        }
+        let started = Instant::now();
+        let result = call_within(
+            &path,
+            "translate",
+            &request("a"),
+            Duration::from_millis(300),
+        );
+        assert!(
+            matches!(result, Err(ClientError::TimedOut(_))),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop((queued, listener));
     }
 
     #[test]
