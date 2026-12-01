@@ -5017,3 +5017,50 @@ stays in the app (D098); the command and any helper only hand text over.
 - **Linux.** No helper (Wayland does not let a program watch another's
   clipboard; X11 is not worth the special cases); `cayenslate --panel` with the
   user's own shortcut (`spec/development.md`).
+
+## D103 — Update effects of the translation window (#1188)
+
+**Status:** Accepted (experimental).
+
+A translation is so fast that a window that is open already shows a new
+original and translation without the eye noticing. The translation window
+(only it: not "translate and send", not the translation of received
+messages) makes the replacement visible without delaying anything.
+
+- **Original.** A text from outside (`cayenslate --panel`, copy twice) and an
+  explicit paste into the window light up the original's field: the system's
+  accent color (`settings_theme::primary_color`, else the theme's selected
+  color) at 30 % over the field, fading out over at most 500 ms
+  (`translate_pair::flash_source`, drawn by the panel with
+  `AnimationExt::with_animation` as an overlay that takes no mouse events).
+  Typing does not.
+- **Translation.** From the start of a request the field draws a mask: one `*`
+  per grapheme of the request's text, white space (`char::is_whitespace`)
+  kept. The moment the result is known it is put into the field as always,
+  and what is drawn goes from the mask to it by graphemes from the start
+  (`translate_effect::frame`), linearly in the real elapsed time of each
+  frame, over `min(setting, max(200, 4 × graphemes))` ms. Nothing waits for
+  it: the request, the result and `Progress` are as before.
+- **Draw only.** The mask and the frames are `TextInput::overlay`, used by
+  `prepaint` only. They are not in `content`, the undo history, the
+  clipboard or a request. An effect ends by itself when the field's text
+  changes (and, for the replacement, its selection), so an edit, a paste or
+  a click shows the real text at once without hooks in the editing
+  actions. While an overlay draws, the field keeps no layout for mapping a
+  position to an offset (a click lands at 0) and draws no caret. While the
+  mask stands (the result is not there), the field's own copy and cut do
+  nothing and "Copy translation" / "Copy and close" refuse, so the older
+  translation is never taken for the new one; after the result the full
+  translation can be copied at any moment of the replacement.
+- **Failure, cancel, stop** clear the mask (`clear_effect`); a new request
+  replaces the old mask and an older request's result is dropped by its
+  `CancelToken` as before.
+- **Setting.** Experimental > Translation > "Translation animation: longest
+  time (ms)" (`experimental.translate_animation_ms`, default 600, 0 to 2000,
+  steps of 100; `Experimental::animation_ms` keeps a file's value in range).
+  0, or the OS's reduced-motion setting (`App::reduce_motion`), shows
+  everything at once as before. The highlight's color mix and time (30 %,
+  500 ms) are constants, not settings; adjust after trying on real screens.
+- **Accepted limit.** The OS's accent color is read through the native-theme
+  layer as the primary button color; where it has none, the theme's
+  selection color stands in. No separate color setting.

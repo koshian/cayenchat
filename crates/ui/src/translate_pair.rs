@@ -17,7 +17,7 @@
 //! background tasks can reach it again.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cayenchat_model::display;
 use cayenchat_translate::{CancelToken, Error, Language, MAX_INPUT_BYTES, Request, Translator};
@@ -27,6 +27,7 @@ use crate::dialog;
 use crate::input::{Pasted, TextInput};
 use crate::localization::{Key, Localizer};
 use crate::theme::Theme;
+use crate::translate_effect;
 use crate::translation::Failure;
 
 /// How long the original must stay unchanged before it is translated again.
@@ -58,6 +59,28 @@ pub(crate) trait Host: Sized + 'static {
     fn pair(&mut self) -> Option<&mut TranslatePair>;
     /// The translator that runs the requests (the app's one, with its limits).
     fn translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>>;
+    /// The longest the update effects take (#1188), in milliseconds. 0 (the
+    /// default) shows every change at once: only the translation window asks
+    /// for the effects.
+    fn animation_ms(&mut self, _cx: &mut Context<Self>) -> u32 {
+        0
+    }
+}
+
+/// The original's highlight after a text from outside (#1188). Drawn by the
+/// view that owns the pair, while [`Highlight::active`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Highlight {
+    /// A new one for each highlight, so the view restarts its fade.
+    pub serial: usize,
+    pub duration: Duration,
+    started: Instant,
+}
+
+impl Highlight {
+    pub(crate) fn active(&self) -> bool {
+        self.started.elapsed() < self.duration
+    }
 }
 
 pub(crate) struct TranslatePair {
@@ -78,6 +101,9 @@ pub(crate) struct TranslatePair {
     /// The wait before an automatic update. Dropping it ends the wait.
     delay: Option<Task<()>>,
     pub error: Option<String>,
+    /// The original was replaced from outside or by a paste (#1188).
+    pub highlight: Option<Highlight>,
+    highlights: usize,
     /// The language list that is open, with the entry it points at.
     picker: Option<(Side, usize)>,
     picker_scroll: ScrollHandle,
@@ -128,6 +154,8 @@ impl TranslatePair {
             manual: false,
             delay: None,
             error: None,
+            highlight: None,
+            highlights: 0,
             picker: None,
             picker_scroll: ScrollHandle::new(),
             multiline,
@@ -277,6 +305,7 @@ fn pasted<H: Host>(host: &mut H, cx: &mut Context<H>) {
     // late notification must not start a wait that cancels this request.
     pair.seen_source = pair.source.read(cx).text().to_owned();
     pair.delay = None;
+    flash_source(host, cx);
     run(host, cx);
 }
 
@@ -317,6 +346,7 @@ fn auto_update_due<H: Host>(host: &mut H, cx: &mut Context<H>) -> bool {
 
 /// Translates the original now: cancels what runs, then asks again.
 pub(crate) fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    let animation_ms = effect_ms(host, cx);
     let Some(pair) = host.pair() else {
         return;
     };
@@ -334,10 +364,20 @@ pub(crate) fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
     if text.trim().is_empty() || (from.is_some() && from == into) {
         // Nothing to translate, or already in that language.
         pair.progress = Progress::Idle;
+        clear_effect(pair, cx);
         set_translation(host, &text, cx);
         return;
     }
     pair.progress = Progress::Running(token.clone());
+    // The translation field shows the mask from now until the result is
+    // there; the request is not held back for it.
+    if animation_ms > 0 {
+        let mask = translate_effect::mask(&text);
+        pair.translated
+            .update(cx, |translated, cx| translated.show_mask(&mask, cx));
+    } else {
+        clear_effect(pair, cx);
+    }
     let Some(translator) = host.translator(cx) else {
         finished(host, &token, Err(Error::NoModel), cx);
         return;
@@ -363,6 +403,40 @@ pub(crate) fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
         let _ = this.update(cx, |this, cx| finished(this, &token, result, cx));
     })
     .detach();
+    cx.notify();
+}
+
+/// The longest the update effects take now: 0 when the host asks for none or
+/// the system asks for less motion.
+fn effect_ms<H: Host>(host: &mut H, cx: &mut Context<H>) -> u32 {
+    if cx.reduce_motion() {
+        0
+    } else {
+        host.animation_ms(cx)
+    }
+}
+
+/// Ends the effect on the translation field: it draws its own text.
+fn clear_effect<H: 'static>(pair: &TranslatePair, cx: &mut Context<H>) {
+    pair.translated
+        .update(cx, |translated, cx| translated.clear_overlay(cx));
+}
+
+/// Highlights the original (#1188): a text came from outside, or was pasted.
+fn flash_source<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    let duration = translate_effect::highlight_duration(effect_ms(host, cx));
+    let Some(pair) = host.pair() else {
+        return;
+    };
+    pair.highlight = None;
+    if !duration.is_zero() {
+        pair.highlights += 1;
+        pair.highlight = Some(Highlight {
+            serial: pair.highlights,
+            duration,
+            started: Instant::now(),
+        });
+    }
     cx.notify();
 }
 
@@ -398,6 +472,14 @@ fn finished<H: Host>(
         Ok(text) => {
             pair.progress = Progress::Idle;
             set_translation(host, &text, cx);
+            // From the first grapheme, at once: the result is in the field
+            // already, only what is drawn is replaced step by step.
+            let animation_ms = effect_ms(host, cx);
+            if let Some(pair) = host.pair() {
+                pair.translated.update(cx, |translated, cx| {
+                    translated.replace_mask(animation_ms, cx)
+                });
+            }
         }
         Err(error) => {
             if let Error::Engine(detail) = &error {
@@ -407,6 +489,8 @@ fn finished<H: Host>(
                 Some(failure) => Progress::Failed(failure),
                 None => Progress::Idle,
             };
+            // No mask is left behind; the field shows what it held.
+            clear_effect(pair, cx);
             cx.notify();
         }
     }
@@ -439,6 +523,7 @@ pub(crate) fn load<H: Host>(
     // The field's notification is not an edit by the user: no wait is
     // started that would cancel this request.
     pair.seen_source = pair.source.read(cx).text().to_owned();
+    flash_source(host, cx);
     run(host, cx);
 }
 

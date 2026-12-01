@@ -1201,5 +1201,7 @@
   "translate_panel_copy": "Copy translation",
   "translate_panel_copy_close": "Copy and close",
   "translate_panel_swap": "Swap",
+  "translate_animation_ms": "Translation animation: longest time (ms)",
+  "translate_animation_ms_hint": "How long the translation window takes at most to show that its original and translation were replaced: the original's highlight and the translation's character-by-character replacement. 0 turns them off, as does the system's reduced-motion setting. The translation itself is never delayed.",
   "translate_panel_no_model_hint": "Download the model under Settings > Experimental first."
 }

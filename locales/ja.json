@@ -1201,5 +1201,7 @@
   "translate_panel_copy": "訳文をコピー",
   "translate_panel_copy_close": "コピーして閉じる",
   "translate_panel_swap": "入れ替え",
+  "translate_animation_ms": "翻訳アニメーションの最大時間 (ms)",
+  "translate_animation_ms_hint": "翻訳パネルで原文と訳文が置き換わったことを伝える演出（原文のハイライトと訳文の文字置換）に使う最長の時間です。0にすると演出なしで即時に表示します。OSのアニメーション軽減設定でも演出は省かれます。翻訳そのものは遅れません。",
   "translate_panel_no_model_hint": "先に設定の Experimental タブでモデルを取得してください。"
 }

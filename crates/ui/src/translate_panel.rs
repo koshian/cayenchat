@@ -21,8 +21,12 @@ use crate::dialog;
 use crate::input::TextInput;
 use crate::localization::{Key, Localizer};
 use crate::os_text::WindowOsText;
+use crate::settings_theme;
 use crate::translate_pair::{self, Host, Side, StatusKind, TranslatePair};
 use crate::{ChatWindow, FocusNextField, FocusPreviousField};
+
+/// How much of the accent color the original's highlight starts with.
+const HIGHLIGHT_MIX: f32 = 0.3;
 
 /// Lines of text the two fields keep at the least.
 const MIN_ROWS: usize = 3;
@@ -52,12 +56,22 @@ impl Host for TranslatePanel {
             .ok()
             .flatten()
     }
+
+    fn animation_ms(&mut self, cx: &mut Context<Self>) -> u32 {
+        self.chat
+            .read_with(cx, |chat, _| chat.translation.animation_ms())
+            .unwrap_or(0)
+    }
 }
 
 impl TranslatePanel {
     /// Cancels what is on its way (the model went away).
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
         self.pair.stop();
+        // A mask would wait for a result that does not come.
+        self.pair
+            .translated
+            .update(cx, |translated, cx| translated.clear_overlay(cx));
         cx.notify();
     }
 
@@ -90,7 +104,12 @@ impl TranslatePanel {
         window.focus(&order[at.map_or(0, |at| (at + step) % order.len())], cx);
     }
 
-    fn copy_translation(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn copy_translation(&mut self, cx: &mut Context<Self>) {
+        // While the mask stands for a translation to come, what the field
+        // holds is the answer to an older original.
+        if self.pair.translated.read(cx).masked() {
+            return;
+        }
         let text = self.pair.translated.read(cx).text().to_owned();
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -102,6 +121,7 @@ impl TranslatePanel {
     /// from before while the next is awaited or failed).
     fn can_copy_and_close(&self, cx: &App) -> bool {
         matches!(self.pair.progress, translate_pair::Progress::Idle)
+            && !self.pair.translated.read(cx).masked()
             && !self.pair.translated.read(cx).text().is_empty()
     }
 
@@ -146,6 +166,18 @@ impl Render for TranslatePanel {
                     StatusKind::Quiet => theme.time,
                     StatusKind::Warning => theme.warning,
                 },
+            )
+        });
+        // A text that came from outside or was pasted lights up the original
+        // in the system's accent color, which fades out. It is drawn over
+        // the field and takes no mouse events.
+        let highlight = self.pair.highlight.filter(|h| h.active()).map(|h| {
+            let accent = settings_theme::primary_color(cx);
+            let id = ("translate-panel-highlight", h.serial);
+            div().id(id).absolute().inset_0().with_animation(
+                id,
+                Animation::new(h.duration),
+                move |d, delta| d.bg(accent.opacity(HIGHLIGHT_MIX * (1. - delta).powi(2))),
             )
         });
         let can_swap = translate_pair::swapped(self.pair.from, self.pair.into).is_some();
@@ -253,9 +285,11 @@ impl Render for TranslatePanel {
             )
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h(px(80.))
-                    .child(self.pair.source.clone()),
+                    .child(self.pair.source.clone())
+                    .children(highlight),
             )
             .child(
                 div()

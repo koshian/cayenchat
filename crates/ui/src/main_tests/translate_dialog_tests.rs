@@ -1088,3 +1088,201 @@ fn copy_and_close_copies_the_translation_as_edited(cx: &mut TestAppContext) {
     );
     assert!(panel.update(cx, |_, _, _| ()).is_err());
 }
+
+// ---- the update effects of the translation window (#1188) ----
+
+fn overlay_of(
+    input: &Entity<crate::input::TextInput>,
+    cx: &mut VisualTestContext,
+) -> Option<String> {
+    input.update(cx, |input, _| input.overlay_text_for_test())
+}
+
+fn set_animation(chat: &Entity<ChatWindow>, ms: u32, cx: &mut VisualTestContext) {
+    chat.update(cx, |chat, _| chat.translation.set_animation_ms(ms));
+}
+
+fn translate_again(panel: Panel, cx: &mut VisualTestContext) {
+    panel
+        .update(cx, |panel, _, cx| translate_pair::again(panel, cx))
+        .unwrap();
+}
+
+#[gpui::test]
+fn the_translation_is_masked_until_the_result_and_then_replaced(cx: &mut TestAppContext) {
+    let (chat, cx, _, panel) = open_panel(cx);
+    set_animation(&chat, 100, cx);
+    let (source, translated) = panel_inputs(panel, cx);
+    source.update_in(cx, |input, window, cx| {
+        input.insert_pasted("ab c\nde", window, cx)
+    });
+    // The request is on its way: the mask has the original's shape, and the
+    // field's own text is not the mask.
+    assert_eq!(overlay_of(&translated, cx).as_deref(), Some("** *\n**"));
+    assert_eq!(text_of(&translated, cx), "");
+    settle_panel(panel, cx);
+    // The result is in the field at once; what is drawn is on its way to it.
+    assert_eq!(text_of(&translated, cx), "en:ab c\nde");
+    assert!(!translated.read_with(cx, |input, _| input.masked()));
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(overlay_of(&translated, cx), None);
+    assert_eq!(text_of(&translated, cx), "en:ab c\nde");
+}
+
+#[gpui::test]
+fn the_mask_does_not_let_the_old_translation_be_copied(cx: &mut TestAppContext) {
+    let (chat, cx, _, panel) = open_panel(cx);
+    set_animation(&chat, 100, cx);
+    let (source, translated) = panel_inputs(panel, cx);
+    source.update_in(cx, |input, window, cx| {
+        input.insert_pasted("one", window, cx)
+    });
+    settle_panel(panel, cx);
+    std::thread::sleep(Duration::from_millis(250));
+    overlay_of(&translated, cx);
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+    source.update(cx, |input, cx| input.set_text("two", cx));
+    cx.run_until_parked();
+    translate_again(panel, cx);
+    assert!(translated.read_with(cx, |input, _| input.masked()));
+    panel
+        .update(cx, |panel, _, cx| panel.copy_translation(cx))
+        .unwrap();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("before".to_owned()),
+        "the old translation is not taken for the new one"
+    );
+    settle_panel(panel, cx);
+    // While it is replaced the whole translation can be taken.
+    panel
+        .update(cx, |panel, _, cx| panel.copy_translation(cx))
+        .unwrap();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("en:two".to_owned())
+    );
+}
+
+#[gpui::test]
+fn a_failure_or_a_cancel_leaves_no_mask(cx: &mut TestAppContext) {
+    let (chat, cx, _, panel) = open_panel(cx);
+    set_animation(&chat, 600, cx);
+    let (source, translated) = panel_inputs(panel, cx);
+    source.update_in(cx, |input, window, cx| {
+        input.insert_pasted("FAIL", window, cx)
+    });
+    assert!(overlay_of(&translated, cx).is_some());
+    settle_panel(panel, cx);
+    assert_eq!(overlay_of(&translated, cx), None);
+    panel
+        .read_with(cx, |panel, _| {
+            assert!(matches!(
+                panel.pair_for_test().progress,
+                Progress::Failed(_)
+            ));
+        })
+        .unwrap();
+    // Stopped (the model went away): nothing waits for the mask to go.
+    source.update_in(cx, |input, window, cx| input.insert_pasted("x", window, cx));
+    assert!(overlay_of(&translated, cx).is_some());
+    panel.update(cx, |panel, _, cx| panel.stop(cx)).unwrap();
+    assert_eq!(overlay_of(&translated, cx), None);
+}
+
+#[gpui::test]
+fn zero_milliseconds_shows_everything_at_once(cx: &mut TestAppContext) {
+    let (chat, cx, _, panel) = open_panel(cx);
+    set_animation(&chat, 0, cx);
+    let (source, translated) = panel_inputs(panel, cx);
+    source.update_in(cx, |input, window, cx| {
+        input.insert_pasted("abc", window, cx)
+    });
+    assert_eq!(overlay_of(&translated, cx), None);
+    settle_panel(panel, cx);
+    assert_eq!(overlay_of(&translated, cx), None);
+    assert_eq!(text_of(&translated, cx), "en:abc");
+    panel
+        .read_with(cx, |panel, _| {
+            assert!(panel.pair_for_test().highlight.is_none())
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn editing_the_translation_ends_the_effect_and_keeps_the_text(cx: &mut TestAppContext) {
+    let (chat, cx, _, panel) = open_panel(cx);
+    set_animation(&chat, 2000, cx);
+    let (source, translated) = panel_inputs(panel, cx);
+    source.update_in(cx, |input, window, cx| {
+        input.insert_pasted(&"long text ".repeat(50), window, cx)
+    });
+    settle_panel(panel, cx);
+    assert!(
+        overlay_of(&translated, cx).is_some(),
+        "still being replaced"
+    );
+    translated.update(cx, |input, cx| input.set_text("mine", cx));
+    cx.run_until_parked();
+    assert_eq!(overlay_of(&translated, cx), None);
+    assert_eq!(text_of(&translated, cx), "mine");
+}
+
+#[gpui::test]
+fn only_a_text_from_outside_or_a_paste_lights_up_the_original(cx: &mut TestAppContext) {
+    let (chat, cx, _, panel) = open_panel(cx);
+    set_animation(&chat, 600, cx);
+    let (source, _) = panel_inputs(panel, cx);
+    let highlight = |panel: Panel, cx: &mut VisualTestContext| {
+        panel
+            .read_with(cx, |panel, _| {
+                panel.pair_for_test().highlight.map(|h| h.serial)
+            })
+            .unwrap()
+    };
+    // Typing does not.
+    source.update(cx, |input, cx| input.set_text("typed", cx));
+    cx.executor().advance_clock(AUTO_UPDATE_DELAY * 2);
+    settle_panel(panel, cx);
+    assert_eq!(highlight(panel, cx), None);
+    // A paste does.
+    source.update_in(cx, |input, window, cx| input.insert_pasted("p", window, cx));
+    settle_panel(panel, cx);
+    let first = highlight(panel, cx);
+    assert!(first.is_some());
+    // The same text from outside again does, as a new one.
+    let request = cayenchat_translate::Request {
+        text: "same".into(),
+        source: None,
+        target: Some(Language::English),
+    };
+    for _ in 0..2 {
+        panel
+            .update(cx, |panel, _, cx| {
+                translate_pair::load(panel, &request.text, None, Some(Language::English), cx)
+            })
+            .unwrap();
+        settle_panel(panel, cx);
+    }
+    assert!(highlight(panel, cx) > first);
+}
+
+#[gpui::test]
+fn the_systems_reduced_motion_setting_skips_the_effects(cx: &mut TestAppContext) {
+    let (chat, cx, _, panel) = open_panel(cx);
+    set_animation(&chat, 600, cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    let (source, translated) = panel_inputs(panel, cx);
+    source.update_in(cx, |input, window, cx| {
+        input.insert_pasted("abc", window, cx)
+    });
+    assert_eq!(overlay_of(&translated, cx), None);
+    settle_panel(panel, cx);
+    assert_eq!(overlay_of(&translated, cx), None);
+    assert_eq!(text_of(&translated, cx), "en:abc");
+    panel
+        .read_with(cx, |panel, _| {
+            assert!(panel.pair_for_test().highlight.is_none())
+        })
+        .unwrap();
+}

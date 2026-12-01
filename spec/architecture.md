@@ -160,7 +160,8 @@ model card, and carry a `CancelToken`. The `ui` crate keeps what is shown
 (`translation.rs`: per message state; `translation_settings.rs`: the
 Experimental tab rows; `translate_pair.rs`: the original/translation fields
 and language lists that "translate and send" and the translation window share;
-`translate_dialog.rs`; `translate_panel.rs`: View > Translation Panel, #1171).
+`translate_dialog.rs`; `translate_panel.rs`: View > Translation Panel, #1171;
+`translate_effect.rs`: the mask and frames of its update effects, #1188, D103).
 The `ipc` module is the local door for other programs of the same user (#1179,
 D102): a Unix socket or Windows named pipe reachable by the owner only, one
 request and one answer per connection, a `Handler` trait that the `ui` crate
