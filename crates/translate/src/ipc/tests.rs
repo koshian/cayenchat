@@ -27,6 +27,18 @@ fn request(text: &str) -> Request {
     }
 }
 
+/// A scratch directory short enough to hold a Unix socket: a socket path must
+/// fit `sockaddr_un.sun_path` (104 bytes on macOS), which a long `TMPDIR`
+/// exceeds. Falls back to `/tmp` then.
+fn tempdir() -> std::io::Result<tempfile::TempDir> {
+    let base = std::env::temp_dir();
+    // Room for the directory's own name and `/ipc/translate.sock`.
+    if cfg!(unix) && base.as_os_str().len() + 40 > 100 {
+        return tempfile::Builder::new().prefix("cy").tempdir_in("/tmp");
+    }
+    tempfile::tempdir()
+}
+
 #[cfg(unix)]
 fn endpoint(directory: &Path) -> std::path::PathBuf {
     directory.join("ipc").join("translate.sock")
@@ -48,7 +60,7 @@ fn start(directory: &Path) -> (Server, Arc<Echo>, std::path::PathBuf) {
 
 #[test]
 fn translate_and_panel_round_trip() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir().unwrap();
     let (_server, handler, path) = start(directory.path());
     assert_eq!(
         translate(&path, &request("héllo\nworld")).unwrap(),
@@ -67,7 +79,7 @@ fn translate_and_panel_round_trip() {
 
 #[test]
 fn a_refusal_carries_its_reason() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir().unwrap();
     let (_server, _handler, path) = start(directory.path());
     assert!(matches!(
         translate(&path, &request("off")),
@@ -77,7 +89,7 @@ fn a_refusal_carries_its_reason() {
 
 #[test]
 fn nobody_listening_is_not_running() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir().unwrap();
     let error = translate(&endpoint(directory.path()), &request("x")).unwrap_err();
     assert!(matches!(error, ClientError::NotRunning(_)), "{error}");
     assert!(error.to_string().contains("not running"));
@@ -94,7 +106,7 @@ fn raw(path: &Path, bytes: &[u8]) -> String {
 
 #[test]
 fn malformed_and_oversized_requests_are_refused_unread() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir().unwrap();
     let (_server, handler, path) = start(directory.path());
     let too_long = format!("{PROTOCOL} translate - - {}\n", MAX_INPUT_BYTES + 1);
     for header in [
@@ -124,7 +136,7 @@ fn malformed_and_oversized_requests_are_refused_unread() {
 
 #[test]
 fn closing_removes_the_endpoint_and_frees_it() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir().unwrap();
     let (server, _handler, path) = start(directory.path());
     // A second door at the same place is refused while the first runs.
     assert!(Server::start(&path, Arc::new(Echo(Mutex::default()))).is_err());
@@ -141,7 +153,7 @@ fn closing_removes_the_endpoint_and_frees_it() {
 #[test]
 fn only_the_owner_can_reach_the_socket() {
     use std::os::unix::fs::PermissionsExt;
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir().unwrap();
     let (_server, _handler, path) = start(directory.path());
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&path), 0o600);
@@ -152,7 +164,7 @@ fn only_the_owner_can_reach_the_socket() {
 #[test]
 fn a_wide_open_directory_is_closed_and_a_stale_socket_replaced() {
     use std::os::unix::fs::PermissionsExt;
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir().unwrap();
     let path = endpoint(directory.path());
     let folder = path.parent().unwrap();
     std::fs::create_dir(folder).unwrap();
@@ -170,7 +182,7 @@ fn a_wide_open_directory_is_closed_and_a_stale_socket_replaced() {
 #[cfg(unix)]
 #[test]
 fn a_regular_file_at_the_path_is_not_removed() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir().unwrap();
     let path = endpoint(directory.path());
     std::fs::create_dir(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "mine").unwrap();
@@ -201,7 +213,7 @@ fn connections_over_the_limit_are_told_busy() {
         entered: AtomicUsize::new(0),
         open: Mutex::new(open),
     });
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir().unwrap();
     let path = endpoint(directory.path());
     let _server = Server::start(&path, gate.clone()).unwrap();
     let waiting: Vec<_> = (0..MAX_CONNECTIONS)
@@ -233,7 +245,7 @@ fn connections_over_the_limit_are_told_busy() {
 #[test]
 fn closing_ends_a_connection_that_waits_for_the_rest_of_its_request() {
     use std::os::unix::net::UnixStream;
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir().unwrap();
     let (server, handler, path) = start(directory.path());
     let mut peer = UnixStream::connect(&path).unwrap();
     peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
@@ -263,7 +275,7 @@ fn half_request(path: &Path) -> impl Sized {
 
 #[test]
 fn the_door_opens_again_at_once_with_connections_left_over() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir().unwrap();
     let (server, _handler, path) = start(directory.path());
     // Several clients that wait for the rest of their request stay connected
     // while the door closes and opens again.
@@ -294,7 +306,7 @@ impl Handler for Waiting {
 
 #[test]
 fn the_door_opens_again_with_an_answer_still_awaited() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir().unwrap();
     let path = endpoint(directory.path());
     let (entered, reached) = mpsc::channel();
     let (door, cancel) = mpsc::channel::<()>();
@@ -324,7 +336,7 @@ fn the_door_opens_again_with_an_answer_still_awaited() {
 
 #[test]
 fn the_door_does_not_open_before_the_old_connection_is_released() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir().unwrap();
     let path = endpoint(directory.path());
     let (entered, reached) = mpsc::channel();
     let (door, cancel) = mpsc::channel::<()>();
@@ -354,7 +366,7 @@ fn the_door_does_not_open_before_the_old_connection_is_released() {
 
 #[test]
 fn a_listening_door_closes_and_opens_again_without_the_caller_waiting() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir().unwrap();
     let path = endpoint(directory.path());
     let (entered, reached) = mpsc::channel();
     let (door, cancel) = mpsc::channel::<()>();
@@ -404,7 +416,7 @@ fn a_listening_door_closes_and_opens_again_without_the_caller_waiting() {
 #[cfg(unix)]
 #[test]
 fn a_door_whose_socket_file_is_gone_still_closes() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = tempdir().unwrap();
     let (server, _handler, path) = start(directory.path());
     std::fs::remove_file(&path).unwrap();
     // `wake` cannot reach the thread; it ends by itself within a slice.
