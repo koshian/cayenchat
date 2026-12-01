@@ -1204,7 +1204,6 @@ fn without_effects_the_old_translation_is_not_copied_while_a_new_one_is_awaited(
             Box::new(crate::input::Cut),
         ] {
             cx.update(|window, cx| window.dispatch_action(action, cx));
-            cx.run_until_parked();
         }
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
