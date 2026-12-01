@@ -2654,23 +2654,44 @@ pub fn translation_ipc_path() -> Result<PathBuf, String> {
     }
 }
 
-/// The longest socket path used as is: `sun_path` holds 108 bytes on Linux
-/// and 104 on macOS and FreeBSD, one of them for the terminating NUL.
+/// The longest socket path the OS accepts: `sun_path` holds 108 bytes on
+/// Linux and 104 on macOS and FreeBSD, one of them for the terminating NUL.
 #[cfg(not(windows))]
-const SOCKET_PATH_LIMIT: usize = 100;
+fn socket_path_limit() -> usize {
+    // SAFETY: sockaddr_un is plain data, all zeros is a valid value.
+    let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_path.len() - 1
+}
 
-/// `path` when a socket can be bound there (#1182), else the user's own
-/// directory under `/tmp`, which the transport makes 0700 and checks to belong
-/// to the user. The app and the command derive it the same way, so they meet.
+/// `path` when a socket can be bound there (#1182), else a name of its own
+/// in the user's directory under `/tmp`: `<hash of path>.sock`, so every
+/// runtime or test directory gets its own socket and two never share one. The
+/// app and the command derive it the same way, so they meet. `/tmp` is shared
+/// and the directory's name can be taken by another user first, so the
+/// transport makes it 0700 and checks it belongs to the user when listening,
+/// and the client checks the user of the listening process before it sends.
 #[cfg(not(windows))]
 fn fit_socket_path(path: PathBuf) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    fit_socket_path_within(path, socket_path_limit(), |bytes| {
+        let hash = Sha256::digest(bytes);
+        hash[..12]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    })
+}
+
+#[cfg(not(windows))]
+fn fit_socket_path_within(path: PathBuf, limit: usize, name: impl Fn(&[u8]) -> String) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
-    if path.as_os_str().as_bytes().len() <= SOCKET_PATH_LIMIT {
+    if path.as_os_str().as_bytes().len() <= limit {
         return path;
     }
     // SAFETY: geteuid has no preconditions.
     let user = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/cayenchat-{user}")).join("translate.sock")
+    PathBuf::from(format!("/tmp/cayenchat-{user}"))
+        .join(format!("{}.sock", name(path.as_os_str().as_bytes())))
 }
 
 /// The directory `CAYENCHAT_TEST_DIR` names for a test build, created
@@ -2994,12 +3015,19 @@ mod tests {
     fn a_socket_path_too_long_for_sun_path_moves_to_a_short_one() {
         let short = PathBuf::from("/run/user/1000/CayenChat/ipc/translate.sock");
         assert_eq!(fit_socket_path(short.clone()), short);
+        // A path the OS still accepts is used as is, even over 100 bytes.
+        let limit = socket_path_limit();
+        let edge = PathBuf::from(format!("/{}", "a".repeat(limit - 1)));
+        assert_eq!(fit_socket_path(edge.clone()), edge);
         let long = PathBuf::from(format!("/{}/CayenChat/ipc/translate.sock", "a".repeat(120)));
         let fitted = fit_socket_path(long.clone());
         assert_ne!(fitted, long);
         assert!(fitted.starts_with("/tmp"));
-        assert!(fitted.as_os_str().len() <= SOCKET_PATH_LIMIT);
-        assert_eq!(fit_socket_path(long), fitted);
+        assert!(fitted.as_os_str().len() <= limit);
+        assert_eq!(fit_socket_path(long.clone()), fitted);
+        // Another runtime directory gets another socket.
+        let other = PathBuf::from(format!("/{}/CayenChat/ipc/translate.sock", "b".repeat(120)));
+        assert_ne!(fit_socket_path(other), fitted);
     }
 
     #[test]

@@ -134,7 +134,68 @@ impl Drop for Listener {
 
 pub(super) fn connect(path: &Path) -> io::Result<Box<dyn Duplex>> {
     let stream = UnixStream::connect(path)?;
+    // The name is not trusted (a shared `/tmp` directory can be taken by
+    // another user first): nothing is sent to a server of another user.
+    if peer_uid(&stream)? != own_uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the socket is served by another user",
+        ));
+    }
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     // The answer waits for the translation, which has its own bounds.
     Ok(Box::new(stream))
+}
+
+fn own_uid() -> libc::uid_t {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+/// The user of the process that listens on the other end of `stream`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
+    let mut credentials: libc::ucred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the pointers refer to a ucred and its length, valid for the call.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credentials as *mut libc::ucred).cast(),
+            &mut length,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(credentials.uid)
+}
+
+/// The user of the process that listens on the other end of `stream`.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: the pointers refer to two integers valid for the call.
+    let result = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(uid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_peer_of_a_socket_is_found_by_its_user() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert_eq!(peer_uid(&a).unwrap(), own_uid());
+    }
 }
