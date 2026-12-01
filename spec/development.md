@@ -398,7 +398,9 @@ ggml's CPU probes in advance (no dotprod, i8mm, SVE or SME), so the binary
 runs on any ARMv8 CPU, a little slower where those exist. A job step checks
 the one `CMakeCache.txt` and, in `ggml-cpu.vcxproj`, only the configuration
 that was compiled (the one with objects in `ggml-cpu.dir`): the four
-features are undefined and not defined, FMA is defined. It fails otherwise,
+features are undefined (by the Undefine lines that apply to that
+configuration, by its own Condition or its group's, taken together) and not
+defined, FMA is defined. It fails otherwise,
 or when it cannot identify those files, so a renamed llama.cpp variable
 cannot silently bring back a runner-CPU build and another configuration or
 target cannot satisfy the check. On x86_64 (Linux and

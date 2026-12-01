@@ -368,11 +368,26 @@ jobs:
               if grep -Eq "$banned" <<<"$line"; then echo "::error::an ARM feature is defined for $cfg"; fail=1; fi
             done <<<"$lines"
           done
-          undefs=$(grep -E '<UndefinePreprocessorDefinitions>' "$proj" || true)
-          echo "== undefines"
-          echo "$undefs"
-          for feature in DOTPROD MATMUL_INT8 SVE SME; do
-            grep -Eq "(^|[<>;])__ARM_FEATURE_$feature(;|<)" <<<"$undefs" || { echo "::error::__ARM_FEATURE_$feature is not undefined"; fail=1; }
+          # Each Undefine line is tied to the Condition of its own element or of
+          # the enclosing ItemDefinitionGroup (none: it applies to every
+          # configuration). For each compiled configuration, only the lines
+          # that apply to it count, and all four features must be undefined
+          # by them together.
+          alls=$(awk '
+            /<ItemDefinitionGroup/ { grp = ""; if (match($0, /Condition="[^"]*"/)) grp = substr($0, RSTART, RLENGTH) }
+            /<\/ItemDefinitionGroup>/ { grp = "" }
+            /<UndefinePreprocessorDefinitions/ {
+              key = grp
+              if (match($0, /Condition="[^"]*"/)) key = substr($0, RSTART, RLENGTH)
+              print key "\t" $0
+            }' "$proj")
+          echo "== undefines (condition, line)"
+          echo "$alls" | cut -c1-400
+          for cfg in "${configs[@]}"; do
+            undefs=$(awk -F'\t' -v c="'$cfg|" '$1 == "" || index($1, "==" c) { print $2 }' <<<"$alls")
+            for feature in DOTPROD MATMUL_INT8 SVE SME; do
+              grep -Eq "(^|[<>;])__ARM_FEATURE_$feature(;|<)" <<<"$undefs" || { echo "::error::__ARM_FEATURE_$feature is not undefined for $cfg"; fail=1; }
+            done
           done
           exit $fail
 
