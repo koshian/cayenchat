@@ -249,7 +249,9 @@ impl Render for TranslatePanel {
                     .child(
                         div()
                             .flex()
-                            .gap_2()
+                            .flex_wrap()
+                            .max_w_full()
+                            .gap_x_2()
                             .child(i18n.text(Key::TranslateDialogTranslation))
                             .when_some(status, |d, (status, color)| {
                                 d.child(
