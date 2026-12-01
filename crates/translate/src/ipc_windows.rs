@@ -276,9 +276,11 @@ fn check_server(pipe: &File) -> io::Result<()> {
     if same? { Ok(()) } else { Err(denied()) }
 }
 
-pub(super) fn connect(prefix: &Path) -> io::Result<Box<dyn Duplex>> {
+pub(super) fn connect(prefix: &Path, deadline: Instant) -> io::Result<Box<dyn Duplex>> {
     let (path, _) = pipe_name(prefix)?;
     let started = Instant::now();
+    // Never past the caller's deadline.
+    let busy_wait = BUSY_WAIT.min(deadline.saturating_duration_since(started));
     let pipe = loop {
         // The server does not act as this user (anonymous impersonation).
         match OpenOptions::new()
@@ -292,7 +294,7 @@ pub(super) fn connect(prefix: &Path) -> io::Result<Box<dyn Duplex>> {
             // next one at once. Not "not running".
             Err(error)
                 if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
-                    && started.elapsed() < BUSY_WAIT =>
+                    && started.elapsed() < busy_wait =>
             {
                 std::thread::sleep(Duration::from_millis(20));
             }

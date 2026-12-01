@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::Duplex;
 
@@ -168,9 +168,87 @@ impl Drop for Listener {
     }
 }
 
-pub(super) fn connect(path: &Path) -> io::Result<Box<dyn Duplex>> {
-    let stream = UnixStream::connect(path)?;
+/// Connects without waiting past `deadline`: a server whose backlog is full
+/// would otherwise hold a plain `connect` until it accepts.
+pub(super) fn connect_until(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    // SAFETY: an all-zero sockaddr_un is valid.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let bytes = path.as_os_str().as_bytes();
+    // Leave room for the terminating NUL.
+    if bytes.is_empty() || bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (to, from) in address.sun_path.iter_mut().zip(bytes) {
+        *to = *from as libc::c_char;
+    }
+    // SAFETY: plain system call; the descriptor is owned by the stream below.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a new socket nobody else owns.
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    // SAFETY: fcntl on our own descriptor.
+    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    stream.set_nonblocking(true)?;
+    loop {
+        // SAFETY: `address` is a valid sockaddr_un of the size given.
+        let done = unsafe {
+            libc::connect(
+                fd,
+                (&raw const address).cast(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if done == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => {}
+            // The backlog is full (Linux): try again until the deadline.
+            Some(libc::EAGAIN) => {
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Started: wait until it is writable, then ask how it ended.
+            Some(libc::EINPROGRESS) => {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                let mut poll = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let millis = wait.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
+                // SAFETY: one valid pollfd that lives through the call.
+                let ready = unsafe { libc::poll(&mut poll, 1, millis) };
+                if ready == 0 {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                if let Some(error) = stream.take_error()? {
+                    return Err(error);
+                }
+                if ready > 0 {
+                    break;
+                }
+            }
+            _ => return Err(error),
+        }
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+pub(super) fn connect(path: &Path, deadline: Instant) -> io::Result<Box<dyn Duplex>> {
+    let stream = connect_until(path, deadline)?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    // The answer waits for the translation, which has its own bounds.
+    // The answer waits for the translation: the caller's watchdog ends the
+    // call at the deadline.
     Ok(Box::new(stream))
 }

@@ -4899,6 +4899,26 @@ stays in the app (D098); the command and any helper only hand text over.
   before STDOUT: the model's answer may follow a hostile text, so escape
   sequences, formatting codes and bidirectional controls are removed; line
   breaks stay and nothing is cut.
+- **Deadline (#1190).** The client waits at most `ipc::CALL_DEADLINE` (10
+  minutes) for a whole call, `--panel` included, on Unix and Windows alike. A
+  watchdog thread aborts the connection (the server's own `aborter`: shutdown
+  on Unix, `CancelIoEx` on a pipe) when the time is up, so one deadline covers
+  the connection to the last byte and an answer that trickles in does not
+  extend it; the call then fails with "CayenChat did not answer within 10
+  minutes" on STDERR, exit 1, nothing on STDOUT. The deadline is fixed before
+  the connection is made: on Unix the connect itself is non-blocking and waits
+  no longer than it (a full backlog), and on Windows the wait for a free pipe
+  instance is cut to it. After it passes, the watchdog repeats the abort every
+  50 ms until the call ends, because a pipe's `CancelIoEx` reaches only the I/O
+  that is pending and a read started later (the body after the header) would
+  wait again. The figure is the honest worst case: a first load of the model
+  plus the running translation and 8 queued ones, each at most 768 tokens
+  (assumed about 30 s each on a slow CPU, so some five minutes), and a large model (#1189) loading for a minute or more. A client
+  that gives up leaves the translation it asked for in the app's queue (bounded
+  at 8, one at a time); it is not cancelled by the disconnect. A server that
+  closes at once (`busy`) before the request is written is still read for its
+  answer. Not reproduced on macOS hardware: the cause of the reported silence
+  is open; the deadline guarantees the command ends.
 - **Panel.** A text from outside replaces the original as one undoable edit
   (what was typed can be brought back) and goes through the window's display
   gate (`shown_lines`: controls, formatting codes and bidi controls). A window
