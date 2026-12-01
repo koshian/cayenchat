@@ -330,10 +330,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          out=$(find target -type d -path '*/build/llama-cpp-sys-2-*/out' | head -n 1)
-          [ -n "$out" ] || { echo "llama-cpp-sys-2 build directory not found"; exit 1; }
-          cache=$(find "$out" -name CMakeCache.txt | head -n 1)
-          [ -n "$cache" ] || { echo "CMakeCache.txt not found under $out"; exit 1; }
+          # find can fail on over-long paths below the build directory
+          cache=$(find target -name CMakeCache.txt -path '*llama-cpp-sys-2*' 2>/dev/null | head -n 1 || true)
+          if [ -z "$cache" ]; then
+            echo "::error::CMakeCache.txt of llama-cpp-sys-2 not found; build directories:"
+            ls -d target/*/build/llama-cpp-sys-2-* target/*/build/llama-cpp-sys-2-*/out/* || true
+            exit 1
+          fi
+          out=$(dirname "$cache")
           echo "== $cache"
           grep -E 'GGML_NATIVE|GGML_MACHINE_SUPPORTS' "$cache" || true
           fail=0
