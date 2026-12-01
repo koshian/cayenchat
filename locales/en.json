@@ -1179,6 +1179,8 @@
   "translate_send_source_hint": "The language you write in; the dialog opens with it. Changing it in the dialog does not change this.",
   "translate_send_target": "Translate and send: into",
   "translate_send_target_hint": "The language the dialog translates into when it opens. Separate from the language of received messages.",
+  "copy_helper": "Translate when copying twice",
+  "copy_helper_hint": "Copy the same text twice in a row (Ctrl/Cmd+C twice) in another app to open it in the translation window. A small helper watches the clipboard while CayenChat is running; it looks at the text only to tell a repeated copy from two different ones, keeps and logs nothing, and passes on only the text copied twice.",
   "translate_dialog_title": "Translate and send",
   "translate_dialog_from": "From",
   "translate_dialog_to": "Into",
@@ -1192,6 +1194,7 @@
   "menu_translate": "Translate",
   "translate_panel_title": "Translate",
   "translate_panel_copy": "Copy translation",
+  "translate_panel_copy_close": "Copy and close",
   "translate_panel_swap": "Swap",
   "translate_panel_no_model_hint": "Download the model under Settings > Experimental first.",
   "translate_panel_not_sent": "Nothing here is sent to IRC."

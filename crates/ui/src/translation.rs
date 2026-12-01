@@ -23,6 +23,7 @@ use cayenchat_translate::{CancelToken, Error, Language, Request, Translator};
 use gpui::{prelude::*, *};
 
 use crate::ChatWindow;
+use crate::copy_helper;
 use crate::localization::Key as TextKey;
 use crate::theme::Theme;
 use crate::tooltip::TextTooltip;
@@ -397,6 +398,13 @@ impl ChatWindow {
         // The View menu offers the translation window only while it is on.
         self.refresh_menus(cx);
         self.sync_translate_ipc(cx);
+        // Only while the translation is on: the helper hands text to the
+        // door that is open only then.
+        if !self.translation.enabled() || !settings.copy_helper {
+            self.copy_helper = None;
+        } else if self.copy_helper.is_none() {
+            self.copy_helper = copy_helper::Helper::start();
+        }
         if !self.translation.enabled() {
             self.close_translate_panel(cx);
         } else if !self.translation.ready() {

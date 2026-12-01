@@ -647,6 +647,17 @@ pub(crate) const EXPERIMENTAL_TRANSLATE_SEND: &[Item] = &[
     .enabled_when(|s| s.experimental.translation),
 ];
 
+/// The copy-twice helper's switch (#1179). Only where the helper exists.
+pub(crate) const EXPERIMENTAL_COPY_HELPER: &[Item] = &[Item::toggle(
+    "copy-helper",
+    Key::CopyHelper,
+    |s| s.experimental.copy_helper,
+    |s, on| s.experimental.copy_helper = on,
+)
+.hint(Key::CopyHelperHint)
+.only_if(cfg!(any(target_os = "macos", target_os = "windows")))
+.enabled_when(|s| s.experimental.translation)];
+
 /// The theme mode row at the top of the Appearance tab. The color, opacity,
 /// font and wallpaper rows are their own widgets.
 pub(crate) const APPEARANCE_THEME: &[Item] = &[Item::select(
@@ -790,6 +801,7 @@ const TABLES: &[&[Item]] = &[
     EXPERIMENTAL,
     EXPERIMENTAL_TRANSLATION,
     EXPERIMENTAL_TRANSLATE_SEND,
+    EXPERIMENTAL_COPY_HELPER,
     APPLICATION_WINDOW,
     APPLICATION_BEHAVIOR,
     APPLICATION_LOG,

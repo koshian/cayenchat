@@ -1179,6 +1179,8 @@
   "translate_send_source_hint": "自分が書く言語です。ダイアログはこの言語で開きます。ダイアログ内で変えても、この設定は変わりません。",
   "translate_send_target": "翻訳して送信: 翻訳先",
   "translate_send_target_hint": "ダイアログが開いたときに訳す言語です。受信した発言の翻訳先とは別の設定です。",
+  "copy_helper": "コピー2連打で翻訳",
+  "copy_helper_hint": "他のアプリで同じ文章を続けて2回コピー（Ctrl/Cmd+C を2連打）すると、翻訳ウィンドウで開きます。CayenChat の実行中、小さなヘルパーがクリップボードを見張ります。文章は「同じものが2回コピーされたか」を調べるためだけに見て、保存も記録もせず、2回コピーされた文章だけを本体に渡します。",
   "translate_dialog_title": "翻訳して送信",
   "translate_dialog_from": "翻訳元",
   "translate_dialog_to": "翻訳先",
@@ -1192,6 +1194,7 @@
   "menu_translate": "翻訳",
   "translate_panel_title": "翻訳",
   "translate_panel_copy": "訳文をコピー",
+  "translate_panel_copy_close": "コピーして閉じる",
   "translate_panel_swap": "入れ替え",
   "translate_panel_no_model_hint": "先に設定の Experimental タブでモデルを取得してください。",
   "translate_panel_not_sent": "ここでの文章は IRC には送信されません。"
