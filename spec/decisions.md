@@ -4936,9 +4936,14 @@ stays in the app (D098); the command and any helper only hand text over.
   anywhere, and passes on only the text of a double copy. Content marked as
   secret or temporary by the copying program (`org.nspasteboard.*` types on
   macOS, `ExcludeClipboardContentFromMonitorProcessing` on Windows) is never
-  read. Texts over 2000 bytes are never copied into the helper (Windows
+  read. Texts over 2000 bytes are not converted into a Rust string (Windows
   checks the block's size and NUL before converting; macOS checks the length
-  before converting). This is the one place where the helper does look at
+  before converting), and nothing over the limit is compared or passed on;
+  the system's own copy of the data (delayed rendering, the native string)
+  is out of the helper's hands. The helper starts only with `--exit-with-stdin`,
+  that is, only as the child of an app whose setting allows it; run by hand
+  it refuses. On macOS each look at the pasteboard is its own autorelease
+  pool (no run loop drains one in the helper). This is the one place where the helper does look at
   ordinary copies (the settings hint says so); the alternative (looking only
   at the second copy) cannot reject two different texts copied within the
   interval.
@@ -4948,7 +4953,10 @@ stays in the app (D098); the command and any helper only hand text over.
   `changeCount`, checked before and after reading, with the secret markers
   and the text taken from one snapshot of the items). A read that does not
   match, a count that jumped, or a full queue (Windows keeps four messages
-  and drops the rest) is `Lost`: no pair is drawn across it. The time of a
+  and drops the rest) is `Lost`: no pair is drawn across it. So is a
+  Windows message that waited more than 20 ms before it was handled
+  (`GetMessageTime`): its number is the clipboard's at handling, which
+  messages queued together would share. The time of a
   copy is when it was noticed, not when it was read. The same generation told
   twice counts once. The same language on both sides still opens the window
   (it shows the original as it is), and a test build's helper gets the app's
@@ -4958,7 +4966,9 @@ stays in the app (D098); the command and any helper only hand text over.
   switching and "Translate again" as in "translate and send", and no Send. It
   got a "Copy and close" button, which acts only when there is a current
   translation to copy (not while one is awaited or after it failed) and
-  otherwise leaves the window open. No separate mode of the "translate and send" dialog was added, since
+  otherwise leaves the window open; it also closes only once the clipboard
+  holds the translation (the write reports no failure, so it is read back).
+  No separate mode of the "translate and send" dialog was added, since
   that dialog's state (the draft, its destination) does not exist for a text
   that comes from another program.
 - **Linux.** No helper (Wayland does not let a program watch another's

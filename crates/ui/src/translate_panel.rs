@@ -112,7 +112,15 @@ impl TranslatePanel {
             return;
         }
         self.copy_translation(cx);
-        window.remove_window();
+        // The write reports nothing (another program may hold the clipboard
+        // open): close only when the translation is what is there now.
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some_and(|text| text == self.pair.translated.read(cx).text());
+        if copied {
+            window.remove_window();
+        }
     }
 
     /// Whether the app can translate now, and if not why: the model is not

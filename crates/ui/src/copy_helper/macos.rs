@@ -5,6 +5,7 @@
 
 use std::time::{Duration, Instant};
 
+use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 use objc2_foundation::NSString;
 
@@ -29,37 +30,49 @@ pub(super) struct Pasteboard {
 
 pub(super) fn source() -> Result<Pasteboard, String> {
     Ok(Pasteboard {
-        seen: NSPasteboard::generalPasteboard().changeCount(),
+        seen: autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount()),
     })
 }
 
 impl Source for Pasteboard {
     fn next_copy(&mut self) -> Option<Event> {
+        // No run loop drains pools in this process, and AppKit autoreleases
+        // temporaries on every call: each look is its own pool, so a helper
+        // that runs for days does not grow. Only owned values leave it.
         loop {
-            let board = NSPasteboard::generalPasteboard();
-            let count = board.changeCount();
-            if count == self.seen {
-                std::thread::sleep(POLL);
-                continue;
+            if let Some(event) = autoreleasepool(|_| self.look()) {
+                return Some(event);
             }
-            let at = Instant::now();
-            // A copy leaves the count one higher. More means something was
-            // copied between two looks, and what it was is not known.
-            let skipped = count - self.seen != 1;
-            self.seen = count;
-            if skipped {
-                return Some(Event::Lost);
-            }
-            return Some(match text_of(&board, count) {
-                Some(text) => Event::Copied {
-                    generation: count.unsigned_abs() as u64,
-                    at,
-                    text,
-                },
-                // The owner changed while it was read.
-                None => Event::Lost,
-            });
+            std::thread::sleep(POLL);
         }
+    }
+}
+
+impl Pasteboard {
+    /// One look at the pasteboard: what it tells, if it changed.
+    fn look(&mut self) -> Option<Event> {
+        let board = NSPasteboard::generalPasteboard();
+        let count = board.changeCount();
+        if count == self.seen {
+            return None;
+        }
+        let at = Instant::now();
+        // A copy leaves the count one higher. More means something was
+        // copied between two looks, and what it was is not known.
+        let skipped = count - self.seen != 1;
+        self.seen = count;
+        if skipped {
+            return Some(Event::Lost);
+        }
+        Some(match text_of(&board, count) {
+            Some(text) => Event::Copied {
+                generation: count.unsigned_abs() as u64,
+                at,
+                text,
+            },
+            // The owner changed while it was read.
+            None => Event::Lost,
+        })
     }
 }
 

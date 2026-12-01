@@ -142,3 +142,8 @@ fn a_skipped_generation_does_not_make_a_pair() {
     ]);
     assert!(fired.is_empty());
 }
+
+#[test]
+fn run_by_hand_the_helper_refuses_to_watch() {
+    assert_eq!(super::main(&[]), 2);
+}

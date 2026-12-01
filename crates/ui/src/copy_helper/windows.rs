@@ -21,9 +21,10 @@ use windows_sys::Win32::System::DataExchange::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
-    RegisterClassW, TranslateMessage, WM_CLIPBOARDUPDATE, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageTime, GetMessageW, HWND_MESSAGE,
+    MSG, RegisterClassW, TranslateMessage, WM_CLIPBOARDUPDATE, WNDCLASSW,
 };
 
 use cayenchat_translate::MAX_INPUT_BYTES;
@@ -35,6 +36,11 @@ const CF_UNICODETEXT: u32 = 13;
 /// Messages waiting for the reader. Few: the reader is quick, and one that is
 /// not (the app is slow to answer) must not pile them up.
 const QUEUE: usize = 4;
+
+/// How long a message may have waited before it is handled, in milliseconds,
+/// for its clipboard number to be trusted. The loop does nothing else, so a
+/// longer wait means the thread was stalled.
+const LATE_MS: u32 = 20;
 
 /// The window procedure has no user data, and there is one watcher per
 /// process.
@@ -54,8 +60,20 @@ fn wide(text: &str) -> Vec<u16> {
 unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if message == WM_CLIPBOARDUPDATE {
         if let Some(sender) = CHANGES.get() {
-            // SAFETY: a plain query.
-            let sequence = unsafe { GetClipboardSequenceNumber() };
+            // SAFETY: plain queries.
+            let (sequence, waited) = unsafe {
+                (
+                    GetClipboardSequenceNumber(),
+                    GetTickCount().wrapping_sub(GetMessageTime() as u32),
+                )
+            };
+            // The number is the clipboard's now, not the one of the copy the
+            // message tells of: a message that waited may share it with
+            // others behind it (`B`, then `A` again, would both read as the
+            // last `A`). No pair is drawn from such a time.
+            if waited > LATE_MS {
+                DROPPED.store(true, Ordering::SeqCst);
+            }
             if let Err(TrySendError::Full(_)) = sender.try_send((sequence, Instant::now())) {
                 DROPPED.store(true, Ordering::SeqCst);
             }

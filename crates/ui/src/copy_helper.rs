@@ -189,6 +189,13 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
             return 2;
         }
     }
+    // The clipboard is watched only for the app that started the helper and
+    // only while it lives: run by hand, the helper would read copies with no
+    // setting allowing it.
+    if !stdin_ends_it {
+        eprintln!("cayenchat copy-helper: only the app starts it ({EXIT_WITH_STDIN})");
+        return 2;
+    }
     let mut source = match platform::source() {
         Ok(source) => source,
         Err(message) => {
@@ -196,14 +203,12 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
             return 1;
         }
     };
-    if stdin_ends_it {
-        std::thread::spawn(|| {
-            let mut sink = [0u8; 64];
-            let mut stdin = std::io::stdin();
-            while stdin.read(&mut sink).is_ok_and(|read| read > 0) {}
-            std::process::exit(0);
-        });
-    }
+    std::thread::spawn(|| {
+        let mut sink = [0u8; 64];
+        let mut stdin = std::io::stdin();
+        while stdin.read(&mut sink).is_ok_and(|read| read > 0) {}
+        std::process::exit(0);
+    });
     watch(&mut source, open_panel);
     0
 }
