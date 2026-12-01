@@ -148,30 +148,44 @@ pub fn refresh(cx: &mut App) {
     }
 }
 
+/// Reads the system theme once if nothing has yet, for what is drawn outside
+/// the settings (the translation window's accent color and the OS's reduced
+/// motion setting, #1188). A later change of appearance reloads it as before.
+pub fn ensure_loaded(cx: &mut App) {
+    if !cx.has_global::<NativeSettingsTheme>() {
+        refresh(cx);
+    }
+}
+
 fn finish(result: native_theme::Result<SystemTheme>, cx: &mut App) {
-    let cache = cx.global_mut::<NativeSettingsTheme>();
-    cache.loading = false;
-    cache.generation = cache.generation.wrapping_add(1);
-    cache.variants = match result {
-        Ok(system) => Some([
-            Variant::new(
-                system.light,
-                &system.name,
-                false,
-                system.accessibility.reduce_transparency,
-            ),
-            Variant::new(
-                system.dark,
-                &system.name,
-                true,
-                system.accessibility.reduce_transparency,
-            ),
-        ]),
+    let variants = match result {
+        Ok(system) => {
+            // What the system asks for, for every animation of the app.
+            cx.set_reduce_motion(system.accessibility.reduce_motion);
+            Some([
+                Variant::new(
+                    system.light,
+                    &system.name,
+                    false,
+                    system.accessibility.reduce_transparency,
+                ),
+                Variant::new(
+                    system.dark,
+                    &system.name,
+                    true,
+                    system.accessibility.reduce_transparency,
+                ),
+            ])
+        }
         Err(error) => {
             log::warn!("Could not load native settings theme; using app colors: {error}");
             None
         }
     };
+    let cache = cx.global_mut::<NativeSettingsTheme>();
+    cache.loading = false;
+    cache.generation = cache.generation.wrapping_add(1);
+    cache.variants = variants;
     cx.refresh_windows();
 }
 

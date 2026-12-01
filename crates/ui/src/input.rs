@@ -1591,9 +1591,12 @@ struct PrepaintState {
     rects: Vec<PaintQuad>,
     scroll_y: Pixels,
     followed: Option<(usize, usize)>,
-    /// An effect's text is drawn: its layout is not the text's, so none of it
-    /// is kept for mapping a position to an offset, and there is no caret.
+    /// An effect's text is drawn: its layout is not the text's, so it is not
+    /// kept for mapping a position to an offset, and there is no caret.
     overlay: bool,
+    /// With an effect, the layout of the field's own text: a click or a key
+    /// is handled against it, as the effect ends with that very event.
+    mapping: Option<WrappedText>,
 }
 
 impl IntoElement for TextElement {
@@ -1685,6 +1688,7 @@ impl TextElement {
             scroll_y,
             followed: Some(followed),
             overlay: false,
+            mapping: None,
         }
     }
 
@@ -1700,17 +1704,38 @@ impl TextElement {
         cx: &mut App,
     ) -> PrepaintState {
         let input = self.input.read(cx);
+        let mut mapping = None;
         let (wrapped, line, scroll_y) = if input.multiline {
             let wrap_width = (bounds.size.width - px(2.)).max(px(1.));
             let lines = window
                 .text_system()
-                .shape_text(text, font_size, &[run], Some(wrap_width), None)
+                .shape_text(
+                    text,
+                    font_size,
+                    std::slice::from_ref(&run),
+                    Some(wrap_width),
+                    None,
+                )
                 .unwrap_or_default();
             let wrapped = WrappedText::new(lines, window.line_height());
             let scroll_y = input
                 .scroll_y
                 .min((wrapped.height() - bounds.size.height).max(px(0.)))
                 .max(px(0.));
+            let own = window
+                .text_system()
+                .shape_text(
+                    input.content.clone(),
+                    font_size,
+                    &[TextRun {
+                        len: input.content.len(),
+                        ..run.clone()
+                    }],
+                    Some(wrap_width),
+                    None,
+                )
+                .unwrap_or_default();
+            mapping = Some(WrappedText::new(own, window.line_height()));
             (Some(wrapped), None, scroll_y)
         } else {
             let line = window
@@ -1728,6 +1753,7 @@ impl TextElement {
             scroll_y,
             followed: input.followed,
             overlay: true,
+            mapping,
         }
     }
 }
@@ -1913,6 +1939,7 @@ impl Element for TextElement {
             scroll_y: px(0.),
             followed: None,
             overlay: false,
+            mapping: None,
         }
     }
 
@@ -1993,10 +2020,14 @@ impl TextElement {
                 window.paint_quad(caret);
             }
         });
-        let (scroll_y, followed, overlay) =
-            (prepaint.scroll_y, prepaint.followed, prepaint.overlay);
+        let (scroll_y, followed, mapping) = (
+            prepaint.scroll_y,
+            prepaint.followed,
+            prepaint.mapping.take(),
+        );
+        let overlay = prepaint.overlay;
         self.input.update(cx, |input, _cx| {
-            input.wrapped = (!overlay).then_some(wrapped);
+            input.wrapped = if overlay { mapping } else { Some(wrapped) };
             input.last_bounds = Some(bounds);
             input.scroll_y = scroll_y;
             input.followed = followed;

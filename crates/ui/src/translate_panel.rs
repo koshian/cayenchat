@@ -105,9 +105,10 @@ impl TranslatePanel {
     }
 
     pub(crate) fn copy_translation(&mut self, cx: &mut Context<Self>) {
-        // While the mask stands for a translation to come, what the field
-        // holds is the answer to an older original.
-        if self.pair.translated.read(cx).masked() {
+        // While a translation is awaited (or the last one failed), what the
+        // field holds is the answer to an older original, with or without a
+        // mask drawn over it.
+        if !matches!(self.pair.progress, translate_pair::Progress::Idle) {
             return;
         }
         let text = self.pair.translated.read(cx).text().to_owned();
@@ -121,7 +122,6 @@ impl TranslatePanel {
     /// from before while the next is awaited or failed).
     fn can_copy_and_close(&self, cx: &App) -> bool {
         matches!(self.pair.progress, translate_pair::Progress::Idle)
-            && !self.pair.translated.read(cx).masked()
             && !self.pair.translated.read(cx).text().is_empty()
     }
 
@@ -350,6 +350,10 @@ impl ChatWindow {
         if !self.translation.enabled() {
             return;
         }
+        // The accent color and the reduced-motion setting of the system are
+        // read when the window is first wanted, not only on opening the
+        // settings (#1188).
+        crate::settings_theme::ensure_loaded(cx);
         // Loading a text asks this window for the translator, so with a text
         // the open window is reached after this update too.
         if text.is_none()

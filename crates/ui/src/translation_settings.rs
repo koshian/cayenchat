@@ -306,7 +306,16 @@ impl SettingsWindow {
                     step: f64::from(TRANSLATE_ANIMATION_STEP_MS),
                 },
                 {
-                    let ms = self.settings.values.experimental.animation_ms();
+                    // As typed (only kept in range): the field rewrites what
+                    // is being typed with whatever this returns, so the step
+                    // is applied where the value is used
+                    // (`Experimental::animation_ms`), not here.
+                    let ms = self
+                        .settings
+                        .values
+                        .experimental
+                        .translate_animation_ms
+                        .min(TRANSLATE_ANIMATION_MAX_MS);
                     move |_| f64::from(ms)
                 },
                 move |value, cx| {

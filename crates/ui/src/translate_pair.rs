@@ -298,14 +298,24 @@ fn pasted<H: Host>(host: &mut H, cx: &mut Context<H>) {
     let Some(pair) = host.pair() else {
         return;
     };
-    if !pair.paste_now || pair.manual || pair.source.read(cx).is_composing() {
+    if !pair.paste_now || pair.source.read(cx).is_composing() {
         return;
     }
     // Whether the field's change was seen already or not, it is now: the
     // late notification must not start a wait that cancels this request.
     pair.seen_source = pair.source.read(cx).text().to_owned();
     pair.delay = None;
+    // The paste is shown whether or not it is translated.
     flash_source(host, cx);
+    let Some(pair) = host.pair() else {
+        return;
+    };
+    if pair.manual {
+        // The translation stays as the user left it.
+        pair.error = None;
+        cx.notify();
+        return;
+    }
     run(host, cx);
 }
 

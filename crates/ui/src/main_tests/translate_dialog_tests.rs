@@ -1165,6 +1165,75 @@ fn the_mask_does_not_let_the_old_translation_be_copied(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn without_effects_the_old_translation_is_not_copied_while_a_new_one_is_awaited(
+    cx: &mut TestAppContext,
+) {
+    for (ms, reduce_motion) in [(0, false), (600, true)] {
+        let (chat, cx, _, panel) = open_panel(cx);
+        set_animation(&chat, ms, cx);
+        cx.update(|_, cx| cx.set_reduce_motion(reduce_motion));
+        let (source, translated) = panel_inputs(panel, cx);
+        source.update_in(cx, |input, window, cx| {
+            input.insert_pasted("one", window, cx)
+        });
+        settle_panel(panel, cx);
+        assert_eq!(overlay_of(&translated, cx), None);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        source.update(cx, |input, cx| input.set_text("two", cx));
+        cx.run_until_parked();
+        // Waiting for the delay, then running: the field holds "en:one".
+        panel
+            .update(cx, |panel, _, cx| panel.copy_translation(cx))
+            .unwrap();
+        translate_again(panel, cx);
+        assert_eq!(text_of(&translated, cx), "en:one");
+        panel
+            .update(cx, |panel, _, cx| panel.copy_translation(cx))
+            .unwrap();
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("before".to_owned()),
+            "the old translation is not taken for the new one"
+        );
+        settle_panel(panel, cx);
+        panel
+            .update(cx, |panel, _, cx| panel.copy_translation(cx))
+            .unwrap();
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("en:two".to_owned())
+        );
+    }
+}
+
+#[gpui::test]
+fn a_paste_lights_up_the_original_even_when_the_translation_was_edited(cx: &mut TestAppContext) {
+    let (chat, cx, _, panel) = open_panel(cx);
+    set_animation(&chat, 600, cx);
+    let (source, translated) = panel_inputs(panel, cx);
+    source.update_in(cx, |input, window, cx| {
+        input.insert_pasted("one", window, cx)
+    });
+    settle_panel(panel, cx);
+    translated.update(cx, |input, cx| input.set_text("Manual draft", cx));
+    cx.run_until_parked();
+    let serial = |panel: Panel, cx: &mut VisualTestContext| {
+        panel
+            .read_with(cx, |panel, _| {
+                panel.pair_for_test().highlight.map(|h| h.serial)
+            })
+            .unwrap()
+    };
+    let before = serial(panel, cx);
+    source.update_in(cx, |input, window, cx| {
+        input.insert_pasted("two", window, cx)
+    });
+    settle_panel(panel, cx);
+    assert!(serial(panel, cx) > before);
+    assert_eq!(text_of(&translated, cx), "Manual draft", "still protected");
+}
+
+#[gpui::test]
 fn a_failure_or_a_cancel_leaves_no_mask(cx: &mut TestAppContext) {
     let (chat, cx, _, panel) = open_panel(cx);
     set_animation(&chat, 600, cx);

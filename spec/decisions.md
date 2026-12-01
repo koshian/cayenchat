@@ -5063,4 +5063,15 @@ messages) makes the replacement visible without delaying anything.
   500 ms) are constants, not settings; adjust after trying on real screens.
 - **Accepted limit.** The OS's accent color is read through the native-theme
   layer as the primary button color; where it has none, the theme's
-  selection color stands in. No separate color setting.
+  selection color stands in. No separate color setting. The build enables no
+  native-theme OS backend feature, so on Linux without one the preset's color
+  is what is read; turning a backend on is a dependency decision of its own.
+- **Review round 1.** The copy of the translation (and "Copy and close") is
+  refused whenever the pair is not idle, so it does not depend on the mask
+  being drawn (0 ms, reduced motion). The system theme (reduced motion and
+  accent color) is read when the window is first wanted, not only on opening
+  the settings; a request that comes before the read ends uses the effects.
+  While an effect is drawn the field keeps the layout of its own text for
+  clicks and keys. A paste lights up the original even when the translation
+  was edited by hand (which is still kept). The setting's number field shows
+  the stored value as typed; the 100 ms step is applied where it is used.
