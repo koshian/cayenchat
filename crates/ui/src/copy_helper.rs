@@ -36,7 +36,9 @@ mod platform;
 mod platform {
     //! No clipboard watcher on this system (Linux: Wayland does not let a
     //! program look at another's clipboard; use `cayenslate --panel`).
-    use super::{Event, Source};
+    use std::time::Instant;
+
+    use super::Source;
 
     pub(super) fn source() -> Result<impl Source, String> {
         Err::<Never, _>("the copy helper is only available on macOS and Windows".to_owned())
@@ -45,7 +47,7 @@ mod platform {
     pub(super) enum Never {}
 
     impl Source for Never {
-        fn next_change(&mut self) -> Option<Event> {
+        fn next_change(&mut self) -> Option<Instant> {
             match *self {}
         }
 
@@ -67,28 +69,17 @@ pub(crate) trait Source {
     /// Waits for the next change of the clipboard and says when it was (one
     /// report for each change). `None` when the watching is over. Looks at no
     /// content.
-    fn next_change(&mut self) -> Option<Event>;
+    fn next_change(&mut self) -> Option<Instant>;
 
-    /// The text on the clipboard now, if it is still the one of the last
-    /// reported change: `None` when there is none, when the program that
-    /// copied it marked it as secret, when it is over the limit or when it
-    /// changed again. Called only at a double copy.
+    /// The text on the clipboard now: `None` when there is none, when the
+    /// program that copied it marked it as secret or when it is over the
+    /// limit. Called only at a double copy; it may be the text of a copy that
+    /// came right after (the interval is a guide, not a promise).
     fn read(&mut self) -> Option<String>;
 }
 
-/// What a [`Source`] reports.
-#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
-pub(crate) enum Event {
-    /// The clipboard changed once, at some time between these two (a source
-    /// that sees the exact time gives it twice; a poll gives its two looks).
-    Changed(Instant, Instant),
-    /// Changes that cannot be told apart or timed (a backlog, a late look):
-    /// no pair is made across it.
-    Unknown,
-}
-
 /// Tells a double copy from single ones: two changes of the clipboard within
-/// [`INTERVAL`]. Holds only the earliest time the last change can have been.
+/// [`INTERVAL`] (about: the times are the system's and the polling's).
 #[derive(Default)]
 pub(crate) struct DoubleCopy {
     previous: Option<Instant>,
@@ -99,23 +90,25 @@ impl DoubleCopy {
         Self::default()
     }
 
-    /// The clipboard changed some time between `earliest` and `latest`. True
-    /// when this completes a double copy: even the widest gap the times allow
-    /// (from the earliest of the one before to the latest of this one) is
-    /// within the interval. A double copy ends the sequence, so a third
-    /// change right after starts over.
-    pub(crate) fn changed(&mut self, earliest: Instant, latest: Instant) -> bool {
+    /// The clipboard changed at `at`. True when this completes a double copy.
+    /// A double copy ends the sequence, so a third change right after starts
+    /// over.
+    pub(crate) fn changed(&mut self, at: Instant) -> bool {
         let double = self
             .previous
-            .is_some_and(|first| latest.saturating_duration_since(first) <= INTERVAL);
-        self.previous = if double { None } else { Some(earliest) };
+            .is_some_and(|first| at.saturating_duration_since(first) <= INTERVAL);
+        self.previous = if double { None } else { Some(at) };
         double
     }
+}
 
-    /// Changes that were not timed came: the one before is no first half.
-    pub(crate) fn unknown(&mut self) {
-        self.previous = None;
-    }
+/// The time of a message stamped `posted` (milliseconds of a 32-bit counter
+/// that wraps about every 49.7 days), given the stamp and time of the one
+/// before. The difference is taken modulo the counter's range, so a wrap
+/// between two messages is no jump.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn stamped_time(before: (u32, Instant), posted: u32) -> Instant {
+    before.1 + Duration::from_millis(u64::from(posted.wrapping_sub(before.0)))
 }
 
 /// Text the app would translate: not blank, and not over its limit.
@@ -127,16 +120,11 @@ fn usable(text: &str) -> bool {
 /// text is read only then.
 pub(crate) fn watch(source: &mut impl Source, mut fire: impl FnMut(String)) {
     let mut detector = DoubleCopy::new();
-    while let Some(event) = source.next_change() {
-        match event {
-            Event::Unknown => detector.unknown(),
-            Event::Changed(earliest, latest) => {
-                if detector.changed(earliest, latest)
-                    && let Some(text) = source.read().filter(|text| usable(text))
-                {
-                    fire(text);
-                }
-            }
+    while let Some(at) = source.next_change() {
+        if detector.changed(at)
+            && let Some(text) = source.read().filter(|text| usable(text))
+        {
+            fire(text);
         }
     }
 }

@@ -27,10 +27,6 @@ use crate::{ChatWindow, FocusNextField, FocusPreviousField};
 /// Lines of text the two fields keep at the least.
 const MIN_ROWS: usize = 3;
 
-/// How long after the copy "Copy and close" looks at the clipboard: long
-/// enough for a Wayland compositor to have taken the new selection.
-const COPY_CHECK_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
-
 pub(crate) struct TranslatePanel {
     chat: WeakEntity<ChatWindow>,
     pair: TranslatePair,
@@ -109,43 +105,16 @@ impl TranslatePanel {
             && !self.pair.translated.read(cx).text().is_empty()
     }
 
-    /// Copies the translation and closes the window; when there is nothing to
-    /// copy, the window stays, so the original is not lost for nothing.
+    /// Copies the translation as it is now and closes the window; when there
+    /// is nothing to copy, the window stays, so the original is not lost for
+    /// nothing. The write reports no result (GPUI gives none), so none is
+    /// checked and the clipboard is never read back.
     pub(crate) fn copy_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_copy_and_close(cx) {
             return;
         }
         self.copy_translation(cx);
-        // The write reports nothing (another program may hold the clipboard
-        // open), and on Wayland it takes effect when the compositor says so:
-        // look once after a moment, and close only when the window is as it
-        // was (anything typed or translated meanwhile stays) and the
-        // translation is what is on the clipboard then.
-        let original = self.pair.source.read(cx).text().to_owned();
-        let text = self.pair.translated.read(cx).text().to_owned();
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(COPY_CHECK_DELAY).await;
-            cx.update(|window, cx| {
-                let unchanged = this
-                    .read_with(cx, |panel, cx| {
-                        panel.can_copy_and_close(cx)
-                            && panel.pair.source.read(cx).text() == original
-                            && panel.pair.translated.read(cx).text() == text
-                    })
-                    .unwrap_or(false);
-                // Only then is the clipboard looked at.
-                let copied = unchanged
-                    && cx
-                        .read_from_clipboard()
-                        .and_then(|item| item.text())
-                        .is_some_and(|now| now == text);
-                if copied {
-                    window.remove_window();
-                }
-            })
-            .ok();
-        })
-        .detach();
+        window.remove_window();
     }
 
     /// Whether the app can translate now, and if not why: the model is not

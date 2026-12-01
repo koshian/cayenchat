@@ -4,7 +4,6 @@
 //! it has changed twice within the interval (and then not if the copying
 //! program marked it as secret or temporary).
 
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use objc2::rc::autoreleasepool;
@@ -13,7 +12,7 @@ use objc2_foundation::NSString;
 
 use cayenchat_translate::MAX_INPUT_BYTES;
 
-use super::{Event, Source};
+use super::Source;
 
 /// How often the change count is looked at. Cheap: it reads a number.
 const POLL: Duration = Duration::from_millis(50);
@@ -29,91 +28,54 @@ const NOT_FOR_US: [&str; 3] = [
 pub(super) struct Pasteboard {
     /// The change count at the last look.
     seen: isize,
-    /// When that look was.
-    looked: Instant,
-    /// Changes found by one look and not reported yet, each with the change
-    /// count it brought the pasteboard to.
-    queued: VecDeque<(Event, isize)>,
-    /// The change count of the change reported last: the one to read.
-    reported: isize,
+    /// Changes found by a look and not reported yet.
+    pending: isize,
 }
 
 pub(super) fn source() -> Result<Pasteboard, String> {
     Ok(Pasteboard {
         seen: autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount()),
-        looked: Instant::now(),
-        queued: VecDeque::new(),
-        reported: 0,
+        pending: 0,
     })
 }
 
 impl Source for Pasteboard {
-    fn next_change(&mut self) -> Option<Event> {
+    fn next_change(&mut self) -> Option<Instant> {
         // No run loop drains pools in this process, and AppKit autoreleases
         // temporaries on every call: each look is its own pool, so a helper
         // that runs for days does not grow. Only owned values leave it.
         loop {
-            if let Some((event, count)) = self.queued.pop_front() {
-                self.reported = count;
-                return Some(event);
+            if self.pending > 0 {
+                self.pending -= 1;
+                return Some(Instant::now());
             }
             autoreleasepool(|_| self.look());
-            if self.queued.is_empty() {
+            if self.pending == 0 {
                 std::thread::sleep(POLL);
             }
         }
     }
 
     fn read(&mut self) -> Option<String> {
-        // Only the change that was reported: when the pasteboard is further
-        // on (a third copy came before the look), nothing is read.
-        let reported = self.reported;
-        autoreleasepool(|_| text_of(&NSPasteboard::generalPasteboard(), reported))
+        autoreleasepool(|_| text_of(&NSPasteboard::generalPasteboard()))
     }
 }
 
 impl Pasteboard {
-    /// One look at the pasteboard's change count (and nothing else). A change
-    /// happened somewhere between this look and the one before, and is
-    /// reported with both, so a pair counts only when even the widest gap
-    /// they allow is short. After a late look (the process was held up) the
-    /// time is too vague, and the changes are paired with no other.
+    /// One look at the pasteboard's change count (and nothing else). Changes
+    /// found by one look are within one poll of each other, so the last two
+    /// are enough to tell a double copy.
     fn look(&mut self) {
         let count = NSPasteboard::generalPasteboard().changeCount();
-        let now = Instant::now();
-        let before = self.looked;
-        self.looked = now;
-        if count == self.seen {
-            return;
-        }
-        let changes = count.wrapping_sub(self.seen);
+        self.pending = count.wrapping_sub(self.seen).clamp(0, 2);
         self.seen = count;
-        if now.saturating_duration_since(before) > POLL * 2 {
-            self.queued.push_back((Event::Unknown, count));
-            return;
-        }
-        // Several changes between two close looks are all within that gap,
-        // and the last two are enough to tell; with more, the one before
-        // them is no neighbour of the first of these.
-        if changes > 2 {
-            self.queued.push_back((Event::Unknown, count));
-        }
-        for step in (0..changes.clamp(1, 2)).rev() {
-            self.queued
-                .push_back((Event::Changed(before, now), count.wrapping_sub(step)));
-        }
     }
 }
 
-/// The text of the clipboard as it was at change count `seen`. It is read only
-/// when the count is still that one, the markers and the text come from the
-/// same snapshot of the items, and the result is dropped when the count moved
-/// meanwhile, so text swapped in later is never used. `None` when there is no
-/// usable text (none, secret, over the limit, or changed).
-fn text_of(board: &NSPasteboard, seen: isize) -> Option<String> {
-    if board.changeCount() != seen {
-        return None;
-    }
+/// The text of the clipboard now. The secret markers and the text come from
+/// the same snapshot of the items. `None` when there is no usable text (none,
+/// secret, or over the limit).
+fn text_of(board: &NSPasteboard) -> Option<String> {
     let items = board.pasteboardItems()?;
     for item in items.iter() {
         if item
@@ -129,9 +91,7 @@ fn text_of(board: &NSPasteboard, seen: isize) -> Option<String> {
     let kind: &NSString = unsafe { NSPasteboardTypeString };
     // UTF-16 units are never more than the bytes of the text: a longer string
     // is over the limit, and not copied over.
-    let text = item
-        .stringForType(kind)
+    item.stringForType(kind)
         .filter(|string| string.length() <= MAX_INPUT_BYTES)
-        .map(|string| string.to_string());
-    (board.changeCount() == seen).then_some(text).flatten()
+        .map(|string| string.to_string())
 }

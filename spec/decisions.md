@@ -4923,7 +4923,7 @@ stays in the app (D098); the command and any helper only hand text over.
   second signing/packaging and has the settings to read the default languages;
   the process is still its own, so it loads no model, GPUI or credentials.
   It watches the clipboard's change (macOS `NSPasteboard.changeCount`, polled
-  every 100 ms; Windows `AddClipboardFormatListener`), never the keyboard, so
+  every 50 ms; Windows `AddClipboardFormatListener`), never the keyboard, so
   no accessibility or input-monitoring permission is asked for. Only the
   *count* of changes decides: when the clipboard changes twice within 500 ms
   (`DoubleCopy`, fed one timed event per change), the text on the clipboard
@@ -4947,30 +4947,25 @@ stays in the app (D098); the command and any helper only hand text over.
   block's size and NUL before converting; macOS checks the length before
   converting); the system's own copy of the data (delayed rendering, the
   native string) is out of the helper's hands. On macOS the secret markers and
-  the text come from one snapshot of the items, dropped when the change count
-  moved meanwhile. Information that needs no content (such as which program
+  the text come from one snapshot of the items. Information that needs no content (such as which program
   made the changes) may sharpen the decision later, but no new permission may
   be asked for it. The helper starts only with `--exit-with-stdin`, that is,
   only as the child of an app whose setting allows it; run by hand it
   refuses. On macOS each look at the pasteboard is its own autorelease pool
-  (no run loop drains one in the helper). **Which changes pair:** only ones
-  whose times are known, and only when even the widest gap the times allow is
-  within 0.5 s. On Windows each update message is timed by `GetMessageTime`,
-  when it was posted, so neither a held-up helper thread nor a backlog while
-  the app answers makes copies 700 ms apart look close. The queue is bounded
-  (16); when a change does not fit, the reader drops what is queued, reports an
-  unknown gap and is level again, so no pair is made across the gap and the
-  helper is not stuck. On macOS a change is somewhere between the poll that
-  found it and the one before (every 50 ms), and the pair counts only when the
-  earliest time of the first and the latest of the second are within 0.5 s (the
-  effective window is a little shorter); after a late poll (over 100 ms since
-  the last) the change is an unknown gap, and two changes found by one close
-  poll count as two. The text is read only if the clipboard is still at the
-  second change: on macOS the change count must equal the one of that change
-  (not of a third copy already in), on Windows the sequence number taken with
-  the message must equal the one after the clipboard is opened, and it is
-  taken as unknown when another update message was already waiting, or the
-  read is dropped (a third copy is not the one allowed).
+  (no run loop drains one in the helper).
+  **The 0.5 s is a guide, kept simple (maintainer's decision, #1179).** The
+  promise is only that a single copy is never read. Two changes a little
+  further apart than 0.5 s may still count (the system's clock, the polling and
+  a stalled thread blur it), and the text read at a double copy is whatever is
+  on the clipboard then: the second copy's, or one that came right after. No
+  generation, count matching or re-check was added for this, as the text may
+  not be used beyond the limits above. Windows times each update message by
+  `GetMessageTime` (when it was posted, so a held-up thread keeps the gaps),
+  and measures the gap to the message before modulo the 32-bit counter
+  (`stamped_time`), so the counter wrapping is no jump. Its queue is bounded
+  (16): a change that does not fit is dropped. On macOS a poll that finds the
+  count moved by two or more reports two changes (the last two are enough),
+  each at the time of the poll.
   The same language on both sides still opens the window (it shows the
   original as it is), and a test build's helper gets the app's
   `CAYENCHAT_TEST_DIR` so it finds the same settings and socket.
@@ -4979,15 +4974,12 @@ stays in the app (D098); the command and any helper only hand text over.
   switching and "Translate again" as in "translate and send", and no Send. It
   got a "Copy and close" button, which acts only when there is a current
   translation to copy (not while one is awaited or after it failed) and
-  otherwise leaves the window open; it also closes only if the clipboard holds
-  the translation when looked at once, 300 ms after the write, and only if the
-  original and the translation are still as they were (an edit made in between
-  keeps the window; the write
-  reports no failure, and on Wayland it takes effect only when the compositor
-  has taken the selection, so an immediate look would see the old one). The
-  look is the one read of the clipboard this window makes, and when the write
-  failed it sees another program's selection (accepted: GPUI reports no
-  result of a write).
+  otherwise leaves the window open. It writes the translation as it is at the
+  click (the same write as "Copy translation") and closes at once. The
+  clipboard is never read back: GPUI reports no result of a write, so a failed
+  write (another program holding the clipboard open) is not noticed, and
+  anything typed after the click is not part of the copy (accepted,
+  maintainer's decision, #1179).
   No separate mode of the "translate and send" dialog was added, since
   that dialog's state (the draft, its destination) does not exist for a text
   that comes from another program.
