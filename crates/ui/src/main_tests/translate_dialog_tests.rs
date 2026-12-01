@@ -1016,3 +1016,31 @@ fn a_command_of_a_closed_door_is_not_carried_out(cx: &mut TestAppContext) {
     assert_eq!(wait.try_recv().unwrap(), Err(Reason::Disabled));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
+
+#[gpui::test]
+fn copy_and_close_takes_the_translation_and_closes_the_window(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::Command;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        calls.clone(),
+    );
+    ipc_answer(&chat, Command::Panel(ipc_request("一つ目")), cx).unwrap();
+    let panel = chat
+        .read_with(cx, |chat, _| chat.translate_panel)
+        .expect("the window opens");
+    settle_panel(panel, cx);
+    panel
+        .update(cx, |panel, window, cx| panel.copy_and_close(window, cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("en:一つ目".to_owned())
+    );
+    assert!(
+        panel.update(cx, |_, _, _| ()).is_err(),
+        "the window is gone"
+    );
+}

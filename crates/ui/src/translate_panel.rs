@@ -36,6 +36,7 @@ pub(crate) struct TranslatePanel {
     swap: FocusHandle,
     again: FocusHandle,
     copy: FocusHandle,
+    copy_close: FocusHandle,
 }
 
 impl Host for TranslatePanel {
@@ -79,6 +80,7 @@ impl TranslatePanel {
             self.pair.source.focus_handle(cx),
             self.again.clone(),
             self.copy.clone(),
+            self.copy_close.clone(),
             self.pair.translated.focus_handle(cx),
         ];
         // An open language list would cover the field focus moves to.
@@ -93,6 +95,11 @@ impl TranslatePanel {
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
+    }
+
+    pub(crate) fn copy_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy_translation(cx);
+        window.remove_window();
     }
 
     /// Whether the app can translate now, and if not why: the model is not
@@ -168,6 +175,16 @@ impl Render for TranslatePanel {
             &self.copy,
             &theme,
             |this: &mut Self, _, cx| this.copy_translation(cx),
+            cx,
+        );
+        // For a text that came from another program (#1179): take the
+        // translation and be done. Nothing here is sent anywhere.
+        let copy_close = dialog::cancel_button(
+            "translate-panel-copy-close",
+            i18n.text(Key::TranslatePanelCopyClose),
+            &self.copy_close,
+            &theme,
+            |this: &mut Self, window, cx| this.copy_and_close(window, cx),
             cx,
         );
         let content = div()
@@ -260,7 +277,14 @@ impl Render for TranslatePanel {
                                 )
                             }),
                     )
-                    .child(div().flex().gap_2().child(again).child(copy)),
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(again)
+                            .child(copy)
+                            .child(copy_close),
+                    ),
             )
             .child(
                 div()
@@ -392,6 +416,7 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, text: Option<Reque
                         swap: cx.focus_handle().tab_stop(true),
                         again: cx.focus_handle().tab_stop(true),
                         copy: cx.focus_handle().tab_stop(true),
+                        copy_close: cx.focus_handle().tab_stop(true),
                     };
                     if let Some(request) = &text {
                         panel.load(request, cx);
