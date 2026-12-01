@@ -6,141 +6,126 @@ fn at(start: Instant, millis: u64) -> Instant {
 }
 
 #[test]
-fn the_same_text_twice_within_the_interval_fires() {
+fn two_changes_within_the_interval_fire() {
     let start = Instant::now();
     let mut detector = DoubleCopy::new();
-    assert!(!detector.copied(at(start, 0), 1, Some("hello")));
-    assert!(detector.copied(at(start, 300), 2, Some("hello")));
+    assert!(!detector.changed(at(start, 0), 1));
+    assert!(detector.changed(at(start, 300), 1));
 }
 
 #[test]
 fn the_interval_itself_still_counts() {
     let start = Instant::now();
     let mut detector = DoubleCopy::new();
-    assert!(!detector.copied(at(start, 0), 1, Some("hello")));
-    assert!(detector.copied(at(start, 500), 2, Some("hello")));
+    assert!(!detector.changed(at(start, 0), 1));
+    assert!(detector.changed(at(start, 500), 1));
 }
 
 #[test]
-fn two_copies_further_apart_do_not_fire() {
+fn a_single_change_does_not_fire() {
+    let mut detector = DoubleCopy::new();
+    assert!(!detector.changed(Instant::now(), 1));
+}
+
+#[test]
+fn two_changes_further_apart_do_not_fire() {
     let start = Instant::now();
     let mut detector = DoubleCopy::new();
-    assert!(!detector.copied(at(start, 0), 1, Some("hello")));
-    assert!(!detector.copied(at(start, 501), 2, Some("hello")));
+    assert!(!detector.changed(at(start, 0), 1));
+    assert!(!detector.changed(at(start, 501), 1));
     // The late one is the first of a new pair.
-    assert!(detector.copied(at(start, 700), 3, Some("hello")));
+    assert!(detector.changed(at(start, 700), 1));
 }
 
 #[test]
-fn different_text_does_not_fire() {
+fn a_third_change_starts_over() {
     let start = Instant::now();
     let mut detector = DoubleCopy::new();
-    assert!(!detector.copied(at(start, 0), 1, Some("hello")));
-    assert!(!detector.copied(at(start, 100), 2, Some("world")));
-    // ... and the second one is what the next copy is compared with.
-    assert!(detector.copied(at(start, 200), 3, Some("world")));
+    assert!(!detector.changed(at(start, 0), 1));
+    assert!(detector.changed(at(start, 100), 1));
+    assert!(!detector.changed(at(start, 200), 1));
+    assert!(detector.changed(at(start, 300), 1));
 }
 
 #[test]
-fn a_third_copy_starts_over() {
-    let start = Instant::now();
+fn changes_seen_at_once_are_a_double_copy() {
+    // Two changes between two looks of a poller.
     let mut detector = DoubleCopy::new();
-    assert!(!detector.copied(at(start, 0), 1, Some("a")));
-    assert!(detector.copied(at(start, 100), 2, Some("a")));
-    assert!(!detector.copied(at(start, 200), 3, Some("a")));
-    assert!(detector.copied(at(start, 300), 4, Some("a")));
+    assert!(detector.changed(Instant::now(), 2));
 }
 
-#[test]
-fn a_copy_without_usable_text_breaks_the_pair() {
-    let start = Instant::now();
-    let mut detector = DoubleCopy::new();
-    assert!(!detector.copied(at(start, 0), 1, Some("a")));
-    assert!(!detector.copied(at(start, 100), 2, None));
-    assert!(!detector.copied(at(start, 200), 3, Some("a")));
-    assert!(!detector.copied(at(start, 250), 4, Some("   ")));
-    assert!(!detector.copied(at(start, 300), 5, Some("a")));
-    let long = "a".repeat(MAX_INPUT_BYTES + 1);
-    assert!(!detector.copied(at(start, 350), 6, Some(&long)));
-    assert!(!detector.copied(at(start, 400), 7, Some(&long)));
+/// A clipboard that records every read.
+struct Fake {
+    changes: std::vec::IntoIter<Change>,
+    text: Option<String>,
+    reads: usize,
 }
-
-#[test]
-fn the_same_generation_told_twice_is_one_copy() {
-    let start = Instant::now();
-    let mut detector = DoubleCopy::new();
-    assert!(!detector.copied(at(start, 0), 1, Some("a")));
-    assert!(!detector.copied(at(start, 10), 1, Some("a")));
-    assert!(detector.copied(at(start, 100), 2, Some("a")));
-}
-
-#[test]
-fn a_possibly_missed_copy_breaks_the_pair() {
-    let start = Instant::now();
-    let mut detector = DoubleCopy::new();
-    assert!(!detector.copied(at(start, 0), 1, Some("a")));
-    detector.lost();
-    assert!(!detector.copied(at(start, 100), 3, Some("a")));
-    assert!(detector.copied(at(start, 200), 4, Some("a")));
-}
-
-struct Fake(std::vec::IntoIter<Event>);
 
 impl Source for Fake {
-    fn next_copy(&mut self) -> Option<Event> {
-        self.0.next()
+    fn next_change(&mut self) -> Option<Change> {
+        self.changes.next()
+    }
+
+    fn read(&mut self) -> Option<String> {
+        self.reads += 1;
+        self.text.clone()
     }
 }
 
-fn copied(start: Instant, generation: u64, millis: u64, text: &str) -> Event {
-    Event::Copied {
-        generation,
+fn change(start: Instant, millis: u64) -> Change {
+    Change {
         at: at(start, millis),
-        text: Some(text.to_owned()),
+        count: 1,
     }
 }
 
-fn watched(events: Vec<Event>) -> Vec<String> {
+/// Runs the watcher; what was passed on and how often the text was read.
+fn watched(changes: Vec<Change>, text: Option<&str>) -> (Vec<String>, usize) {
+    let mut source = Fake {
+        changes: changes.into_iter(),
+        text: text.map(str::to_owned),
+        reads: 0,
+    };
     let mut fired = Vec::new();
-    watch(&mut Fake(events.into_iter()), |text| fired.push(text));
-    fired
+    watch(&mut source, |text| fired.push(text));
+    (fired, source.reads)
 }
 
 #[test]
-fn the_watcher_passes_on_the_text_of_a_double_copy_only() {
+fn the_text_is_read_once_at_a_double_copy() {
     let start = Instant::now();
-    let fired = watched(vec![
-        copied(start, 1, 0, "x"),
-        copied(start, 2, 100, "y"),
-        copied(start, 3, 200, "y"),
-        copied(start, 4, 300, "z"),
-    ]);
-    assert_eq!(fired, ["y"]);
+    let (fired, reads) = watched(vec![change(start, 0), change(start, 200)], Some("hello"));
+    assert_eq!(fired, ["hello"]);
+    assert_eq!(reads, 1);
 }
 
 #[test]
-fn a_copy_between_two_reads_of_the_same_text_does_not_make_a_pair() {
-    // The copies were A then B, but both were read as B (the first read came
-    // late): the source says the first read was not its copy.
-    let start = Instant::now();
-    let fired = watched(vec![
-        copied(start, 1, 0, "a"),
-        Event::Lost,
-        copied(start, 3, 100, "b"),
-    ]);
+fn a_single_copy_is_never_read() {
+    let (fired, reads) = watched(vec![change(Instant::now(), 0)], Some("hello"));
     assert!(fired.is_empty());
+    assert_eq!(reads, 0);
 }
 
 #[test]
-fn a_skipped_generation_does_not_make_a_pair() {
-    // A, then B and A with no look in between: only the last is read.
+fn copies_further_apart_are_never_read() {
     let start = Instant::now();
-    let fired = watched(vec![
-        copied(start, 1, 0, "a"),
-        Event::Lost,
-        copied(start, 4, 50, "a"),
-    ]);
+    let (fired, reads) = watched(
+        vec![change(start, 0), change(start, 501), change(start, 1200)],
+        Some("hello"),
+    );
     assert!(fired.is_empty());
+    assert_eq!(reads, 0);
+}
+
+#[test]
+fn text_that_is_not_usable_is_dropped() {
+    let start = Instant::now();
+    let long = "a".repeat(MAX_INPUT_BYTES + 1);
+    for text in [None, Some("   "), Some(long.as_str())] {
+        let (fired, reads) = watched(vec![change(start, 0), change(start, 100)], text);
+        assert!(fired.is_empty());
+        assert_eq!(reads, 1);
+    }
 }
 
 #[test]

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The macOS clipboard: `NSPasteboard`'s change count, polled. The change
-//! count says only that something was copied; the text is read when it
-//! changed, unless the copying program marked it as secret or temporary.
+//! count says only that something was copied; no content is looked at until
+//! it has changed twice within the interval (and then not if the copying
+//! program marked it as secret or temporary).
 
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use objc2_foundation::NSString;
 
 use cayenchat_translate::MAX_INPUT_BYTES;
 
-use super::{Event, Source};
+use super::{Change, Source};
 
 /// How often the change count is looked at. Cheap: it reads a number.
 const POLL: Duration = Duration::from_millis(100);
@@ -35,76 +36,63 @@ pub(super) fn source() -> Result<Pasteboard, String> {
 }
 
 impl Source for Pasteboard {
-    fn next_copy(&mut self) -> Option<Event> {
+    fn next_change(&mut self) -> Option<Change> {
         // No run loop drains pools in this process, and AppKit autoreleases
         // temporaries on every call: each look is its own pool, so a helper
         // that runs for days does not grow. Only owned values leave it.
         loop {
-            if let Some(event) = autoreleasepool(|_| self.look()) {
-                return Some(event);
+            if let Some(change) = autoreleasepool(|_| self.look()) {
+                return Some(change);
             }
             std::thread::sleep(POLL);
         }
     }
+
+    fn read(&mut self) -> Option<String> {
+        autoreleasepool(|_| text_of(&NSPasteboard::generalPasteboard()))
+    }
 }
 
 impl Pasteboard {
-    /// One look at the pasteboard: what it tells, if it changed.
-    fn look(&mut self) -> Option<Event> {
-        let board = NSPasteboard::generalPasteboard();
-        let count = board.changeCount();
+    /// One look at the pasteboard's change count (and nothing else): how many
+    /// times it changed since the last look.
+    fn look(&mut self) -> Option<Change> {
+        let count = NSPasteboard::generalPasteboard().changeCount();
         if count == self.seen {
             return None;
         }
         let at = Instant::now();
-        // A copy leaves the count one higher. More means something was
-        // copied between two looks, and what it was is not known.
-        let skipped = count - self.seen != 1;
+        let changes = u32::try_from(count.wrapping_sub(self.seen)).unwrap_or(1);
         self.seen = count;
-        if skipped {
-            return Some(Event::Lost);
-        }
-        Some(match text_of(&board, count) {
-            Some(text) => Event::Copied {
-                generation: count.unsigned_abs() as u64,
-                at,
-                text,
-            },
-            // The owner changed while it was read.
-            None => Event::Lost,
-        })
+        Some(Change { at, count: changes })
     }
 }
 
-/// The text of the clipboard at change count `count`. The markers and the
-/// text come from the same snapshot of the items, and the result is dropped
-/// when the count moved meanwhile, so text that was swapped in after the
-/// markers were looked at is never used. `None` then; `Some(None)` when there
-/// is no usable text (none, secret, or over the limit).
-fn text_of(board: &NSPasteboard, count: isize) -> Option<Option<String>> {
-    let items = board.pasteboardItems();
-    let mut text = None;
-    let mut secret = false;
-    if let Some(items) = items {
-        for item in items.iter() {
-            if item
-                .types()
-                .iter()
-                .any(|kind| NOT_FOR_US.contains(&kind.to_string().as_str()))
-            {
-                secret = true;
-                break;
-            }
-        }
-        if !secret && let Some(item) = items.firstObject() {
-            // SAFETY: a constant of AppKit.
-            let kind: &NSString = unsafe { NSPasteboardTypeString };
-            text = item.stringForType(kind).and_then(|string| {
-                // UTF-16 units are never more than the bytes of the text:
-                // a longer string is over the limit, and not copied over.
-                (string.length() <= MAX_INPUT_BYTES).then(|| string.to_string())
-            });
+/// The text of the clipboard now. The markers and the text come from the same
+/// snapshot of the items, and the result is dropped when the change count
+/// moved meanwhile, so text swapped in after the markers were looked at is
+/// never used. `None` when there is no usable text (none, secret, over the
+/// limit, or changed while read).
+fn text_of(board: &NSPasteboard) -> Option<String> {
+    let count = board.changeCount();
+    let items = board.pasteboardItems()?;
+    for item in items.iter() {
+        if item
+            .types()
+            .iter()
+            .any(|kind| NOT_FOR_US.contains(&kind.to_string().as_str()))
+        {
+            return None;
         }
     }
-    (board.changeCount() == count).then_some(if secret { None } else { text })
+    let item = items.firstObject()?;
+    // SAFETY: a constant of AppKit.
+    let kind: &NSString = unsafe { NSPasteboardTypeString };
+    // UTF-16 units are never more than the bytes of the text: a longer string
+    // is over the limit, and not copied over.
+    let text = item
+        .stringForType(kind)
+        .filter(|string| string.length() <= MAX_INPUT_BYTES)
+        .map(|string| string.to_string());
+    (board.changeCount() == count).then_some(text).flatten()
 }

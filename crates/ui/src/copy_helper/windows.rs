@@ -1,56 +1,43 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The Windows clipboard: `WM_CLIPBOARDUPDATE`, sent to a hidden message-only
 //! window after `AddClipboardFormatListener`. The message says only that
-//! something was copied; the text is read when it did, unless the copying
-//! program excluded it from monitoring (password managers do).
-//!
-//! Each message carries the clipboard's sequence number as it was when the
-//! message came. The text is used only when the clipboard still has that
-//! number once it is opened: if another copy happened meanwhile, this one is
-//! over and what is there belongs to the message behind it.
+//! something was copied; no content is looked at until the app is told of a
+//! double copy, and then not if the copying program excluded it from
+//! monitoring (password managers do).
 
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    AddClipboardFormatListener, CloseClipboard, GetClipboardData, IsClipboardFormatAvailable,
+    OpenClipboard, RegisterClipboardFormatW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageTime, GetMessageW, HWND_MESSAGE,
-    MSG, RegisterClassW, TranslateMessage, WM_CLIPBOARDUPDATE, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
+    RegisterClassW, TranslateMessage, WM_CLIPBOARDUPDATE, WNDCLASSW,
 };
 
 use cayenchat_translate::MAX_INPUT_BYTES;
 
-use super::{Event, Source};
+use super::{Change, Source};
 
 const CF_UNICODETEXT: u32 = 13;
 
 /// Messages waiting for the reader. Few: the reader is quick, and one that is
-/// not (the app is slow to answer) must not pile them up.
+/// not (the app is slow to answer) must not pile them up. A full queue means
+/// several changes at once, which is a double copy anyway.
 const QUEUE: usize = 4;
-
-/// How long a message may have waited before it is handled, in milliseconds,
-/// for its clipboard number to be trusted. The loop does nothing else, so a
-/// longer wait means the thread was stalled.
-const LATE_MS: u32 = 20;
 
 /// The window procedure has no user data, and there is one watcher per
 /// process.
-static CHANGES: std::sync::OnceLock<SyncSender<(u32, Instant)>> = std::sync::OnceLock::new();
-
-/// A message was dropped because the queue was full.
-static DROPPED: AtomicBool = AtomicBool::new(false);
+static CHANGES: std::sync::OnceLock<SyncSender<std::time::Instant>> = std::sync::OnceLock::new();
 
 pub(super) struct Clipboard {
-    changes: Receiver<(u32, Instant)>,
+    changes: Receiver<std::time::Instant>,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -60,23 +47,8 @@ fn wide(text: &str) -> Vec<u16> {
 unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if message == WM_CLIPBOARDUPDATE {
         if let Some(sender) = CHANGES.get() {
-            // SAFETY: plain queries.
-            let (sequence, waited) = unsafe {
-                (
-                    GetClipboardSequenceNumber(),
-                    GetTickCount().wrapping_sub(GetMessageTime() as u32),
-                )
-            };
-            // The number is the clipboard's now, not the one of the copy the
-            // message tells of: a message that waited may share it with
-            // others behind it (`B`, then `A` again, would both read as the
-            // last `A`). No pair is drawn from such a time.
-            if waited > LATE_MS {
-                DROPPED.store(true, Ordering::SeqCst);
-            }
-            if let Err(TrySendError::Full(_)) = sender.try_send((sequence, Instant::now())) {
-                DROPPED.store(true, Ordering::SeqCst);
-            }
+            // Only the time; the content is not looked at.
+            let _: Result<(), TrySendError<_>> = sender.try_send(std::time::Instant::now());
         }
         return 0;
     }
@@ -143,26 +115,21 @@ pub(super) fn source() -> Result<Clipboard, String> {
 }
 
 impl Source for Clipboard {
-    fn next_copy(&mut self) -> Option<Event> {
-        let (sequence, at) = self.changes.recv().ok()?;
-        if DROPPED.swap(false, Ordering::SeqCst) {
-            return Some(Event::Lost);
-        }
-        Some(match read(sequence) {
-            Some(text) => Event::Copied {
-                generation: u64::from(sequence),
-                at,
-                text,
-            },
-            None => Event::Lost,
-        })
+    fn next_change(&mut self) -> Option<Change> {
+        let at = self.changes.recv().ok()?;
+        // Messages that came meanwhile are changes too.
+        let count = 1 + self.changes.try_iter().count() as u32;
+        Some(Change { at, count })
+    }
+
+    fn read(&mut self) -> Option<String> {
+        read()
     }
 }
 
-/// The text of the clipboard, when it is still the copy the message with
-/// `sequence` told of. `None` when it is not (or could not be opened);
-/// `Some(None)` when there is no usable text.
-fn read(sequence: u32) -> Option<Option<String>> {
+/// The text of the clipboard now, unless it is excluded from monitoring or
+/// not within the limit. `None` when it could not be opened either.
+fn read() -> Option<String> {
     // Another program may hold the clipboard open for a moment.
     let mut opened = false;
     for _ in 0..10 {
@@ -179,19 +146,14 @@ fn read(sequence: u32) -> Option<Option<String>> {
     // SAFETY: the clipboard is open until `CloseClipboard`, so nothing can
     // change it meanwhile; the handle is locked only while it is read.
     let text = unsafe {
-        if GetClipboardSequenceNumber() != sequence {
+        let exclude =
+            RegisterClipboardFormatW(wide("ExcludeClipboardContentFromMonitorProcessing").as_ptr());
+        if (exclude != 0 && IsClipboardFormatAvailable(exclude) != 0)
+            || IsClipboardFormatAvailable(CF_UNICODETEXT) == 0
+        {
             None
         } else {
-            let exclude = RegisterClipboardFormatW(
-                wide("ExcludeClipboardContentFromMonitorProcessing").as_ptr(),
-            );
-            if (exclude != 0 && IsClipboardFormatAvailable(exclude) != 0)
-                || IsClipboardFormatAvailable(CF_UNICODETEXT) == 0
-            {
-                Some(None)
-            } else {
-                Some(unicode_text())
-            }
+            unicode_text()
         }
     };
     // SAFETY: opened above.

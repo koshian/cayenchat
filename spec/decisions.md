@@ -4924,42 +4924,39 @@ stays in the app (D098); the command and any helper only hand text over.
   the process is still its own, so it loads no model, GPUI or credentials.
   It watches the clipboard's change (macOS `NSPasteboard.changeCount`, polled
   every 100 ms; Windows `AddClipboardFormatListener`), never the keyboard, so
-  no accessibility or input-monitoring permission is asked for. The same text
-  copied again within 500 ms of the previous copy is handed over with
-  `ipc::open_panel` and the "translate and send" languages; the third copy
-  starts over; any other sequence (different text, a longer pause, no text,
-  blank or over 2000 bytes) does nothing. It says nothing when the app is not
-  running or cannot translate.
-  **What it reads:** "the same text twice" cannot be told without the first
-  text, so the helper reads the text at every change, but keeps only a hash
-  (random key of this process) of the last one for 500 ms, writes nothing
-  anywhere, and passes on only the text of a double copy. Content marked as
-  secret or temporary by the copying program (`org.nspasteboard.*` types on
-  macOS, `ExcludeClipboardContentFromMonitorProcessing` on Windows) is never
-  read. Texts over 2000 bytes are not converted into a Rust string (Windows
-  checks the block's size and NUL before converting; macOS checks the length
-  before converting), and nothing over the limit is compared or passed on;
-  the system's own copy of the data (delayed rendering, the native string)
-  is out of the helper's hands. The helper starts only with `--exit-with-stdin`,
-  that is, only as the child of an app whose setting allows it; run by hand
-  it refuses. On macOS each look at the pasteboard is its own autorelease
-  pool (no run loop drains one in the helper). This is the one place where the helper does look at
-  ordinary copies (the settings hint says so); the alternative (looking only
-  at the second copy) cannot reject two different texts copied within the
-  interval.
-  **One copy, one generation:** each read is tied to the clipboard's own
-  count of changes (Windows `GetClipboardSequenceNumber`, taken when the
-  message came and checked again once the clipboard is open; macOS
-  `changeCount`, checked before and after reading, with the secret markers
-  and the text taken from one snapshot of the items). A read that does not
-  match, a count that jumped, or a full queue (Windows keeps four messages
-  and drops the rest) is `Lost`: no pair is drawn across it. So is a
-  Windows message that waited more than 20 ms before it was handled
-  (`GetMessageTime`): its number is the clipboard's at handling, which
-  messages queued together would share. The time of a
-  copy is when it was noticed, not when it was read. The same generation told
-  twice counts once. The same language on both sides still opens the window
-  (it shows the original as it is), and a test build's helper gets the app's
+  no accessibility or input-monitoring permission is asked for. Only the
+  *count* of changes decides: when the clipboard changes twice within 500 ms
+  (`DoubleCopy`; two changes seen between two polls count as two), the text on
+  the clipboard at that moment is read once and handed over with
+  `ipc::open_panel` and the "translate and send" languages. The third change
+  starts over. It says nothing when the app is not running or cannot
+  translate.
+  **What it reads (maintainer's decision, #1179):** a single copy is never
+  read, and neither are two copies further apart: the helper does not look at
+  the clipboard's content unless the count says it changed twice within the
+  interval. Two *different* texts copied within 500 ms therefore also open the
+  window (a person hardly does that; telling them apart would need the first
+  text, and so a read of every ordinary copy, which was refused). At a double
+  copy the text is read once, from the state at the second change, and kept
+  nowhere: it is passed on to the app and to nothing else, never stored,
+  logged or printed. Nothing is passed on when the copying program marked the
+  content as secret or temporary (`org.nspasteboard.*` types on macOS,
+  `ExcludeClipboardContentFromMonitorProcessing` on Windows), when it is not
+  text, is blank, or is over 2000 bytes: such a double copy is dropped. Texts
+  over 2000 bytes are not converted into a Rust string (Windows checks the
+  block's size and NUL before converting; macOS checks the length before
+  converting); the system's own copy of the data (delayed rendering, the
+  native string) is out of the helper's hands. On macOS the secret markers and
+  the text come from one snapshot of the items, dropped when the change count
+  moved meanwhile. Information that needs no content (such as which program
+  made the changes) may sharpen the decision later, but no new permission may
+  be asked for it. The helper starts only with `--exit-with-stdin`, that is,
+  only as the child of an app whose setting allows it; run by hand it
+  refuses. On macOS each look at the pasteboard is its own autorelease pool
+  (no run loop drains one in the helper). On Windows the update messages carry
+  only their time and a full queue (four) just means several changes at once.
+  The same language on both sides still opens the window (it shows the
+  original as it is), and a test build's helper gets the app's
   `CAYENCHAT_TEST_DIR` so it finds the same settings and socket.
 - **Window for a text from outside.** The translation window (#1171) is the
   view for such a text: original, translation (both editable), language

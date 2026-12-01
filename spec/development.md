@@ -1540,10 +1540,10 @@ half a second): the translation window opens with the text, already translated
 ("translate and send" languages). Nothing runs when CayenChat is not running
 and the helper starts nothing by itself. It watches the clipboard's change
 count, not the keyboard, so macOS asks for no accessibility permission. It
-reads the clipboard text at each change only to tell the same text copied
-twice from two different ones; it keeps nothing but a hash for half a second,
-logs nothing, never looks at what a password manager marks as secret and
-passes on only the text of the double copy. "Copy and close" in the window
+never reads the clipboard for a single copy: only when the clipboard changed
+twice within half a second does it read the text once (so two different texts
+copied that fast open the window too), logs and keeps nothing, never looks at
+what a password manager marks as secret and passes on only that text. "Copy and close" in the window
 copies the translation and closes it.
 
 Linux has no helper; bind a desktop shortcut to the commands above.

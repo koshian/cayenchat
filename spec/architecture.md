@@ -169,7 +169,8 @@ and answers from the same `Translator`). `cli.rs` is `cayenchat translate` /
 `cayenslate`, a client of that door that starts no GUI; `cli_link.rs` makes the
 macOS `cayenslate` link. `copy_helper.rs` (with `copy_helper/macos.rs` and
 `copy_helper/windows.rs`) is `cayenchat copy-helper`, the clipboard watcher the
-app starts as a child process (#1179, D102): the double-copy decision is
+app starts as a child process (#1179, D102): the double-copy decision (two
+changes of the clipboard's count within 500 ms; no content is read before it) is
 `DoubleCopy`, the clipboard of each system is a `Source`.
 
 ### app
