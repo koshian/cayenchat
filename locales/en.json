@@ -1180,7 +1180,7 @@
   "translate_send_target": "Translate and send: into",
   "translate_send_target_hint": "The language the dialog translates into when it opens. Separate from the language of received messages.",
   "copy_helper": "Translate when copying twice",
-  "copy_helper_hint": "Copy the same text twice in a row (Ctrl/Cmd+C twice) in another app to open it in the translation window. A small helper watches the clipboard while CayenChat is running; it looks at the text only to tell a repeated copy from two different ones, keeps and logs nothing, and passes on only the text copied twice.",
+  "copy_helper_hint": "Copy the same text twice in a row (Ctrl/Cmd+C twice) in another app to open it in the translation window. A small helper watches the clipboard while CayenChat is running; it reads the text of every short copy (not one an app marked secret) only to tell a repeated copy from two different ones, keeps and logs nothing, and passes on only the text copied twice.",
   "translate_dialog_title": "Translate and send",
   "translate_dialog_from": "From",
   "translate_dialog_to": "Into",

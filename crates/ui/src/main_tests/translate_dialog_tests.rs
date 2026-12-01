@@ -1044,3 +1044,19 @@ fn copy_and_close_takes_the_translation_and_closes_the_window(cx: &mut TestAppCo
         "the window is gone"
     );
 }
+
+#[gpui::test]
+fn copy_and_close_with_nothing_to_copy_keeps_the_window(cx: &mut TestAppContext) {
+    let (_chat, cx, _calls, panel) = open_panel(cx);
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".to_owned()));
+    // Nothing is translated yet: the translation is empty.
+    panel
+        .update(cx, |panel, window, cx| panel.copy_and_close(window, cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("before".to_owned())
+    );
+    assert!(panel.update(cx, |_, _, _| ()).is_ok(), "the window stays");
+}

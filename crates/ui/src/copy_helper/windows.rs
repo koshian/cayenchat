@@ -3,15 +3,21 @@
 //! window after `AddClipboardFormatListener`. The message says only that
 //! something was copied; the text is read when it did, unless the copying
 //! program excluded it from monitoring (password managers do).
+//!
+//! Each message carries the clipboard's sequence number as it was when the
+//! message came. The text is used only when the clipboard still has that
+//! number once it is opened: if another copy happened meanwhile, this one is
+//! over and what is there belongs to the message behind it.
 
 use std::ptr::{null, null_mut};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, GetClipboardData, IsClipboardFormatAvailable,
-    OpenClipboard, RegisterClipboardFormatW,
+    AddClipboardFormatListener, CloseClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
@@ -20,16 +26,25 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, TranslateMessage, WM_CLIPBOARDUPDATE, WNDCLASSW,
 };
 
-use super::Source;
+use cayenchat_translate::MAX_INPUT_BYTES;
+
+use super::{Event, Source};
 
 const CF_UNICODETEXT: u32 = 13;
 
+/// Messages waiting for the reader. Few: the reader is quick, and one that is
+/// not (the app is slow to answer) must not pile them up.
+const QUEUE: usize = 4;
+
 /// The window procedure has no user data, and there is one watcher per
 /// process.
-static CHANGES: std::sync::OnceLock<Sender<()>> = std::sync::OnceLock::new();
+static CHANGES: std::sync::OnceLock<SyncSender<(u32, Instant)>> = std::sync::OnceLock::new();
+
+/// A message was dropped because the queue was full.
+static DROPPED: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct Clipboard {
-    changes: Receiver<()>,
+    changes: Receiver<(u32, Instant)>,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -39,7 +54,11 @@ fn wide(text: &str) -> Vec<u16> {
 unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if message == WM_CLIPBOARDUPDATE {
         if let Some(sender) = CHANGES.get() {
-            let _ = sender.send(());
+            // SAFETY: a plain query.
+            let sequence = unsafe { GetClipboardSequenceNumber() };
+            if let Err(TrySendError::Full(_)) = sender.try_send((sequence, Instant::now())) {
+                DROPPED.store(true, Ordering::SeqCst);
+            }
         }
         return 0;
     }
@@ -47,11 +66,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
 }
 
 pub(super) fn source() -> Result<Clipboard, String> {
-    let (sender, changes) = channel();
+    let (sender, changes) = sync_channel(QUEUE);
     CHANGES
         .set(sender)
         .map_err(|_| "the clipboard is already being watched".to_owned())?;
-    let (ready, started) = channel();
+    let (ready, started) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let name = wide("CayenChatCopyHelper");
         // SAFETY: plain Win32 calls on this thread; the window and its
@@ -106,53 +125,88 @@ pub(super) fn source() -> Result<Clipboard, String> {
 }
 
 impl Source for Clipboard {
-    fn next_change(&mut self) -> bool {
-        self.changes.recv().is_ok()
+    fn next_copy(&mut self) -> Option<Event> {
+        let (sequence, at) = self.changes.recv().ok()?;
+        if DROPPED.swap(false, Ordering::SeqCst) {
+            return Some(Event::Lost);
+        }
+        Some(match read(sequence) {
+            Some(text) => Event::Copied {
+                generation: u64::from(sequence),
+                at,
+                text,
+            },
+            None => Event::Lost,
+        })
     }
+}
 
-    fn text(&mut self) -> Option<String> {
-        // Another program may hold the clipboard open for a moment.
-        let mut opened = false;
-        for _ in 0..10 {
-            // SAFETY: the clipboard is closed again below.
-            if unsafe { OpenClipboard(null_mut()) } != 0 {
-                opened = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+/// The text of the clipboard, when it is still the copy the message with
+/// `sequence` told of. `None` when it is not (or could not be opened);
+/// `Some(None)` when there is no usable text.
+fn read(sequence: u32) -> Option<Option<String>> {
+    // Another program may hold the clipboard open for a moment.
+    let mut opened = false;
+    for _ in 0..10 {
+        // SAFETY: the clipboard is closed again below.
+        if unsafe { OpenClipboard(null_mut()) } != 0 {
+            opened = true;
+            break;
         }
-        if !opened {
-            return None;
-        }
-        // SAFETY: the clipboard is open until `CloseClipboard`; the handle
-        // is locked only while it is read.
-        let text = unsafe {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !opened {
+        return None;
+    }
+    // SAFETY: the clipboard is open until `CloseClipboard`, so nothing can
+    // change it meanwhile; the handle is locked only while it is read.
+    let text = unsafe {
+        if GetClipboardSequenceNumber() != sequence {
+            None
+        } else {
             let exclude = RegisterClipboardFormatW(
                 wide("ExcludeClipboardContentFromMonitorProcessing").as_ptr(),
             );
             if (exclude != 0 && IsClipboardFormatAvailable(exclude) != 0)
                 || IsClipboardFormatAvailable(CF_UNICODETEXT) == 0
             {
-                None
+                Some(None)
             } else {
-                let handle = GetClipboardData(CF_UNICODETEXT);
-                if handle.is_null() {
-                    None
-                } else {
-                    let size = GlobalSize(handle) / 2;
-                    let pointer = GlobalLock(handle).cast::<u16>();
-                    let text = (!pointer.is_null()).then(|| {
-                        let units = std::slice::from_raw_parts(pointer, size);
-                        let end = units.iter().position(|&unit| unit == 0).unwrap_or(size);
-                        String::from_utf16_lossy(&units[..end])
-                    });
-                    GlobalUnlock(handle);
-                    text
-                }
+                Some(unicode_text())
             }
+        }
+    };
+    // SAFETY: opened above.
+    unsafe { CloseClipboard() };
+    text
+}
+
+/// The text in `CF_UNICODETEXT`, if it is valid, ends with a NUL within the
+/// limit, and so is not copied over before its size is known. The clipboard
+/// must be open.
+unsafe fn unicode_text() -> Option<String> {
+    // SAFETY: the caller has the clipboard open.
+    let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: locked only while it is read, and not read past its size.
+    unsafe {
+        let size = GlobalSize(handle) / 2;
+        let pointer = GlobalLock(handle).cast::<u16>();
+        let text = if pointer.is_null() {
+            None
+        } else {
+            // The text and its NUL are within the limit, wherever the block
+            // ends.
+            let scan = size.min(MAX_INPUT_BYTES + 1);
+            let units = std::slice::from_raw_parts(pointer, scan);
+            units
+                .iter()
+                .position(|&unit| unit == 0)
+                .and_then(|end| String::from_utf16(&units[..end]).ok())
         };
-        // SAFETY: opened above.
-        unsafe { CloseClipboard() };
+        GlobalUnlock(handle);
         text
     }
 }

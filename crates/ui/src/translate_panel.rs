@@ -97,7 +97,20 @@ impl TranslatePanel {
         }
     }
 
+    /// Whether "Copy and close" has a translation to take: one that is
+    /// there, and that is the answer for the original shown (not one left
+    /// from before while the next is awaited or failed).
+    fn can_copy_and_close(&self, cx: &App) -> bool {
+        matches!(self.pair.progress, translate_pair::Progress::Idle)
+            && !self.pair.translated.read(cx).text().is_empty()
+    }
+
+    /// Copies the translation and closes the window; when there is nothing to
+    /// copy, the window stays, so the original is not lost for nothing.
     pub(crate) fn copy_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_copy_and_close(cx) {
+            return;
+        }
         self.copy_translation(cx);
         window.remove_window();
     }
@@ -186,7 +199,8 @@ impl Render for TranslatePanel {
             &theme,
             |this: &mut Self, window, cx| this.copy_and_close(window, cx),
             cx,
-        );
+        )
+        .when(!self.can_copy_and_close(cx), |button| button.opacity(0.5));
         let content = div()
             .id("translate-panel")
             .key_context("TranslatePanel")

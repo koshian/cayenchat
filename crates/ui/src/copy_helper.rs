@@ -10,9 +10,11 @@
 //! translation socket, which opens the translation window with it. It loads no
 //! model and starts no window, and does nothing when the app is not running.
 //!
-//! What it reads: the text of the clipboard at each change, to tell a repeated
-//! copy from two different ones, and only as a hash held until the next change
-//! (the text itself is dropped at once). The text of a repeated copy is the one
+//! What it reads: the text of the clipboard at each change (when it is within
+//! the app's limit and not marked secret), to tell a repeated copy from two
+//! different ones, and only as a hash held until the next change (the text
+//! itself is dropped at once). A copy that may have gone by unseen, or that
+//! changed while it was read, is not paired with the next one. The text of a repeated copy is the one
 //! thing it passes on. Nothing is stored, logged or printed, and clipboard
 //! content that the copying program marks as secret (password managers) is not
 //! looked at.
@@ -36,7 +38,7 @@ mod platform;
 mod platform {
     //! No clipboard watcher on this system (Linux: Wayland does not let a
     //! program look at another's clipboard; use `cayenslate --panel`).
-    use super::Source;
+    use super::{Event, Source};
 
     pub(super) fn source() -> Result<impl Source, String> {
         Err::<Never, _>("the copy helper is only available on macOS and Windows".to_owned())
@@ -45,11 +47,7 @@ mod platform {
     pub(super) enum Never {}
 
     impl Source for Never {
-        fn next_change(&mut self) -> bool {
-            match *self {}
-        }
-
-        fn text(&mut self) -> Option<String> {
+        fn next_copy(&mut self) -> Option<Event> {
             match *self {}
         }
     }
@@ -62,13 +60,30 @@ pub const INTERVAL: Duration = Duration::from_millis(500);
 /// is when the app that started it goes away.
 const EXIT_WITH_STDIN: &str = "--exit-with-stdin";
 
+/// What the watcher learns about the clipboard.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+pub(crate) enum Event {
+    /// Something was copied. `generation` is the clipboard's own count of its
+    /// changes at the moment `text` was read (the text belongs to exactly
+    /// that one); `at` is when the copy was noticed, not when it was read.
+    /// `text` is `None` when there is none, when the program that copied it
+    /// marked it as secret, or when it is over the limit (nothing of such a
+    /// text is copied over).
+    Copied {
+        generation: u64,
+        at: Instant,
+        text: Option<String>,
+    },
+    /// A copy may have gone by unseen, or what was read is not the copy that
+    /// was noticed (it changed meanwhile). No pair can be drawn across this.
+    Lost,
+}
+
 /// The clipboard as the watcher sees it.
 pub(crate) trait Source {
-    /// Waits until the clipboard changed. False when the watching is over.
-    fn next_change(&mut self) -> bool;
-    /// The text of the clipboard now. `None` when there is none, or when the
-    /// program that copied it marked it as secret.
-    fn text(&mut self) -> Option<String>;
+    /// Waits until the clipboard changed and reports it. `None` when the
+    /// watching is over.
+    fn next_copy(&mut self) -> Option<Event>;
 }
 
 /// Tells a double copy from single ones: the same text copied again within
@@ -76,6 +91,8 @@ pub(crate) trait Source {
 pub(crate) struct DoubleCopy {
     hasher: RandomState,
     previous: Option<(Instant, u64)>,
+    /// The clipboard generation of the last copy seen.
+    generation: Option<u64>,
 }
 
 impl DoubleCopy {
@@ -83,13 +100,26 @@ impl DoubleCopy {
         Self {
             hasher: RandomState::new(),
             previous: None,
+            generation: None,
         }
     }
 
-    /// A copy happened at `now`. True when it is the second of a double copy.
-    /// A copy with no usable text (`None`) breaks the sequence; so does a
-    /// double copy, so a third copy right after starts over.
-    pub(crate) fn copied(&mut self, now: Instant, text: Option<&str>) -> bool {
+    /// Something may have been copied unseen: the next copy starts a pair.
+    pub(crate) fn lost(&mut self) {
+        self.previous = None;
+        self.generation = None;
+    }
+
+    /// A copy of clipboard `generation` happened at `now`. True when it is the
+    /// second of a double copy. A copy with no usable text (`None`) breaks
+    /// the sequence; so does a double copy, so a third copy right after
+    /// starts over. A generation seen already is the same copy told twice
+    /// (programs make more than one notification), and is not a new one.
+    pub(crate) fn copied(&mut self, now: Instant, generation: u64, text: Option<&str>) -> bool {
+        if self.generation == Some(generation) {
+            return false;
+        }
+        self.generation = Some(generation);
         let Some(text) = text.filter(|text| usable(text)) else {
             self.previous = None;
             return false;
@@ -110,19 +140,22 @@ fn usable(text: &str) -> bool {
 }
 
 /// Watches `source` and calls `fire` with the text of each double copy.
-pub(crate) fn watch(
-    source: &mut impl Source,
-    now: impl Fn() -> Instant,
-    mut fire: impl FnMut(String),
-) {
+pub(crate) fn watch(source: &mut impl Source, mut fire: impl FnMut(String)) {
     let mut detector = DoubleCopy::new();
-    while source.next_change() {
-        let text = source.text();
-        // The moment the text was read, not the moment the change was seen.
-        if detector.copied(now(), text.as_deref())
-            && let Some(text) = text
-        {
-            fire(text);
+    while let Some(event) = source.next_copy() {
+        match event {
+            Event::Copied {
+                generation,
+                at,
+                text,
+            } => {
+                if detector.copied(at, generation, text.as_deref())
+                    && let Some(text) = text
+                {
+                    fire(text);
+                }
+            }
+            Event::Lost => detector.lost(),
         }
     }
 }
@@ -133,10 +166,9 @@ fn open_panel(text: String) {
     let Ok(path) = cayenchat_storage::translation_ipc_path() else {
         return;
     };
+    // The same language on both sides is the window's to handle (it shows
+    // the original as it is).
     let defaults = Defaults::from_settings();
-    if defaults.from == defaults.to {
-        return;
-    }
     let request = Request {
         text,
         source: Some(defaults.from),
@@ -172,7 +204,7 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
             std::process::exit(0);
         });
     }
-    watch(&mut source, Instant::now, open_panel);
+    watch(&mut source, open_panel);
     0
 }
 
@@ -186,7 +218,14 @@ impl Helper {
             return None;
         }
         let executable = std::env::current_exe().ok()?;
-        match Command::new(executable)
+        let mut command = Command::new(executable);
+        // A test build keeps its settings and socket in a directory of its
+        // own: the helper must look in the same one.
+        #[cfg(feature = "test-build")]
+        if let Ok(directory) = cayenchat_storage::test_build_directory() {
+            command.env("CAYENCHAT_TEST_DIR", directory);
+        }
+        match command
             .arg("copy-helper")
             .arg(EXIT_WITH_STDIN)
             .stdin(Stdio::piped())

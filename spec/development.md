@@ -1548,8 +1548,9 @@ copies the translation and closes it.
 
 Linux has no helper; bind a desktop shortcut to the commands above.
 
-The tests (`cargo test -p cayenchat-translate ipc`, `cargo test -p
-cayenchat-ui cli translate copy_helper`) run the socket and the command against a
+The tests (`cargo test -p cayenchat-translate ipc`, and in `cayenchat-ui` one
+filter at a time: `cargo test -p cayenchat-ui cli`, `... translate`,
+`... copy_helper`) run the socket and the command against a
 fake translator; the real model is the one above.
 
 ### Store screenshots

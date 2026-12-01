@@ -4936,13 +4936,29 @@ stays in the app (D098); the command and any helper only hand text over.
   anywhere, and passes on only the text of a double copy. Content marked as
   secret or temporary by the copying program (`org.nspasteboard.*` types on
   macOS, `ExcludeClipboardContentFromMonitorProcessing` on Windows) is never
-  read. This is the one place where the helper does look at ordinary
-  copies; the alternative (looking only at the second copy) cannot reject two
-  different texts copied within the interval.
+  read. Texts over 2000 bytes are never copied into the helper (Windows
+  checks the block's size and NUL before converting; macOS checks the length
+  before converting). This is the one place where the helper does look at
+  ordinary copies (the settings hint says so); the alternative (looking only
+  at the second copy) cannot reject two different texts copied within the
+  interval.
+  **One copy, one generation:** each read is tied to the clipboard's own
+  count of changes (Windows `GetClipboardSequenceNumber`, taken when the
+  message came and checked again once the clipboard is open; macOS
+  `changeCount`, checked before and after reading, with the secret markers
+  and the text taken from one snapshot of the items). A read that does not
+  match, a count that jumped, or a full queue (Windows keeps four messages
+  and drops the rest) is `Lost`: no pair is drawn across it. The time of a
+  copy is when it was noticed, not when it was read. The same generation told
+  twice counts once. The same language on both sides still opens the window
+  (it shows the original as it is), and a test build's helper gets the app's
+  `CAYENCHAT_TEST_DIR` so it finds the same settings and socket.
 - **Window for a text from outside.** The translation window (#1171) is the
-  read-only view: original, translation, language switching and "Translate
-  again" as in "translate and send", and no Send. It got a "Copy and close"
-  button. No separate mode of the "translate and send" dialog was added, since
+  view for such a text: original, translation (both editable), language
+  switching and "Translate again" as in "translate and send", and no Send. It
+  got a "Copy and close" button, which acts only when there is a current
+  translation to copy (not while one is awaited or after it failed) and
+  otherwise leaves the window open. No separate mode of the "translate and send" dialog was added, since
   that dialog's state (the draft, its destination) does not exist for a text
   that comes from another program.
 - **Linux.** No helper (Wayland does not let a program watch another's
