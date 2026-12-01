@@ -138,8 +138,7 @@ impl ChatWindow {
         let pair = TranslatePair::new(
             source,
             translated,
-            Some(from),
-            Some(into),
+            (Some(from), Some(into)),
             model,
             false,
             false,

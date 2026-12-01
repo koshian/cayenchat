@@ -294,6 +294,11 @@ impl SettingsWindow {
             cx.notify();
             return;
         }
+        self.model_removed(model, cx);
+    }
+
+    /// The file of `model` is gone.
+    fn model_removed(&mut self, model: ModelId, cx: &mut Context<Self>) {
         let entry = self.translation.entry_mut(model);
         entry.installed = false;
         entry.state = Model::Idle;
@@ -671,5 +676,105 @@ impl SettingsWindow {
                 )
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Consent, Model, ModelId};
+    use crate::SettingsWindow;
+    use cayenchat_storage::TranslationModel as M;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+
+    fn open(
+        cx: &mut TestAppContext,
+        default: M,
+        send: Option<M>,
+        panel: Option<M>,
+        on: bool,
+    ) -> (Entity<SettingsWindow>, &mut VisualTestContext) {
+        crate::support::install_test_globals(cx);
+        let mut settings = crate::settings_with_channels("#a");
+        settings.experimental.translation = on;
+        settings.experimental.translation_model = default;
+        settings.experimental.translate_send_model = send;
+        settings.experimental.translate_panel_model = panel;
+        let owner = cx.add_window({
+            let settings = settings.clone();
+            move |window, cx| crate::ChatWindow::with_settings(settings, None, window, cx)
+        });
+        let (form, vcx) = cx
+            .add_window_view(|window, cx| SettingsWindow::new(owner, settings.clone(), window, cx));
+        vcx.run_until_parked();
+        // Whatever the machine has: only the 0.8B is there.
+        form.update(vcx, |form, _| {
+            for model in ModelId::ALL {
+                form.translation.entry_mut(model).installed = model == ModelId::Plamo0_8b;
+            }
+        });
+        (form, vcx)
+    }
+
+    #[gpui::test]
+    fn the_switch_asks_for_the_license_of_the_default_model(cx: &mut TestAppContext) {
+        let (form, cx) = open(cx, M::Plamo8b, None, None, false);
+        form.update(cx, |form, cx| form.toggle_translation(cx));
+        form.read_with(cx, |form, _| {
+            let Some(Consent { model, switch }) = form.translation.consent else {
+                panic!("the license is shown");
+            };
+            assert_eq!((model, switch), (ModelId::Plamo8b, true));
+            // Nothing is downloaded or switched on before the answer.
+            assert!(!form.settings.values.experimental.translation);
+            assert!(matches!(
+                form.translation.entry(ModelId::Plamo8b).state,
+                Model::Idle
+            ));
+        });
+        // With the 0.8B as the default the switch needs no question.
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        form.update(cx, |form, cx| form.toggle_translation(cx));
+        form.read_with(cx, |form, _| {
+            assert!(form.translation.consent.is_none());
+            assert!(form.settings.values.experimental.translation);
+        });
+    }
+
+    #[gpui::test]
+    fn a_model_a_use_is_set_to_and_that_is_missing_is_named_once(cx: &mut TestAppContext) {
+        let (form, cx) = open(cx, M::Plamo0_8b, Some(M::Plamo2b), Some(M::Plamo2b), true);
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.missing_selected_models(), [ModelId::Plamo2b]);
+        });
+        // A use that follows the default names the default.
+        let (form, cx) = open(cx, M::Plamo31b, None, Some(M::Plamo0_8b), true);
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.missing_selected_models(), [ModelId::Plamo31b]);
+        });
+        form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo31b, cx));
+        form.read_with(cx, |form, _| {
+            let consent = form.translation.consent.expect("asked");
+            assert_eq!((consent.model, consent.switch), (ModelId::Plamo31b, false));
+        });
+    }
+
+    #[gpui::test]
+    fn deleting_a_model_that_is_not_the_default_keeps_the_switch(cx: &mut TestAppContext) {
+        let (form, cx) = open(cx, M::Plamo0_8b, None, Some(M::Plamo2b), true);
+        form.update(cx, |form, cx| {
+            form.translation.entry_mut(ModelId::Plamo2b).installed = true;
+            form.model_removed(ModelId::Plamo2b, cx);
+        });
+        form.read_with(cx, |form, _| {
+            assert!(!form.translation.entry(ModelId::Plamo2b).installed);
+            assert!(form.translation.entry(ModelId::Plamo0_8b).installed);
+            assert!(form.settings.values.experimental.translation);
+            // The panel's choice stays and is now reported missing.
+            assert_eq!(form.missing_selected_models(), [ModelId::Plamo2b]);
+        });
+        form.update(cx, |form, cx| form.model_removed(ModelId::Plamo0_8b, cx));
+        form.read_with(cx, |form, _| {
+            assert!(!form.settings.values.experimental.translation);
+        });
     }
 }

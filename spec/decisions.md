@@ -5017,3 +5017,76 @@ stays in the app (D098); the command and any helper only hand text over.
 - **Linux.** No helper (Wayland does not let a program watch another's
   clipboard; X11 is not worth the special cases); `cayenslate --panel` with the
   user's own shortcut (`spec/development.md`).
+
+## D103 — Four model sizes, one model per use (#1189)
+
+**Status:** Accepted (experimental). Extends D098, D099, D100 and D102.
+
+PLaMo 3 Translate is offered in the four sizes of the publisher's GGUF
+repositories, all Q4_K_M: 0.8B (the default, and the file already on disk),
+2B, 8B and 31B. Each is a `ModelSpec` with its repository commit, file name,
+byte count and SHA-256 read from the repository (`model.rs`; 2B 1,807,203,040
+bytes, 8B 5,280,445,728, 31B 19,526,593,952). The `LICENSE/en` and `LICENSE/ja`
+files of the four repositories have the same SHA-256 at the pinned commits, so
+one consent text serves all of them. No quantization choice and no model of
+the user's own.
+
+- **A model per use.** `experimental.translation_model` (default 0.8B) is the
+  model of received messages and of every use that names none;
+  `translate_send_model` and `translate_panel_model` are `None` (follow the
+  default) or a size. Files without them run the 0.8B as before. They are
+  files of this machine, so a settings import leaves them alone like
+  `translation`. `Request.model` carries the choice: `None` is the caller's to
+  resolve (the app does it from these settings) and the worker reads it as the
+  0.8B.
+- **One translator, one model in memory.** The single worker thread, its queue
+  of 8, the cancellation and the 300 s idle release stay. The worker loads the
+  model a request names; a request for another model drops the loaded one
+  first and then loads. So two uses with the same model share the loaded one,
+  a 31B is never in memory beside an 8B, and a failed load (out of memory)
+  leaves nothing half loaded and the next request for another model works.
+  Cost, accepted: uses with different models that alternate reload each time
+  (about a second for the 0.8B, longer for the large ones). No cache of
+  several models was built; where memory allows, that is a later choice. Sizes
+  shown in the settings are file sizes, not the memory needed: the 31B needs
+  far more memory than its file, and nothing here measures or limits that, so
+  the settings text warns that larger models need much more and are slower.
+- **Stale results.** Unchanged: a result is applied only to the entry or pair
+  that still waits for that very request (its cancel token), so a request made
+  with the old model cannot overwrite the result of the new one. Losing a
+  model file (deleting it in the settings) cancels what runs and drops the
+  translator, which releases the loaded model, so no deleted file stays in
+  use. Which models are there is kept per model; a use is ready when its own
+  model is (received messages need the default; "translate and send" and the
+  window their own).
+- **Settings.** Select rows for the default model, the model of "translate and
+  send" and of the window ("use the default model" or a size). One row per
+  model in the model list: name, file size, state, progress, and download,
+  cancel, delete, retry, each model independent (separate file, partial file
+  and hash check). Downloads always start from the license text with the
+  model's size, never from selecting a model; a model a use is set to that is
+  not downloaded gets a notice with a "Download…" button instead. Turning the
+  switch on needs the default model; deleting or cancelling the default turns
+  it off as before, deleting another one does not.
+- **Window.** A "Model" button in the translation window lists the sizes (the
+  ones not downloaded are listed but cannot be taken). Taking one translates
+  again with it, like a change of language (an explicit request, so a
+  hand-edited translation is replaced); it changes that window only and writes
+  no setting. A text that comes from outside (the double copy, the key,
+  `cayenslate --panel`) starts from the window's setting unless it names a
+  model.
+- **Socket and command.** The header of D102 is now
+  `cayenchat-translate/2 <op> <source> <target> <model> <bytes>`; the model is
+  `0.8b|2b|8b|31b` or `-` for the settings' (the default for `translate`, the
+  window's for `panel`). `cayenslate --model` sets it for both operations. A
+  named model that is not downloaded gets `no-model`, never another model;
+  stdout, stderr and the exit codes are otherwise those of D102.
+- **Checked.** Hash, size, revision and license of all four from the
+  repositories on 2026-12-02. The real 2B was downloaded (hash checked), loaded
+  and translated with on Linux x86-64, CPU, release build: the four tests of
+  `real_model` passed, 2.9 GiB resident once loaded, 0.5–2.3 s per chat line.
+  The 8B and 31B were not run (the test machine had 15 GB of memory, 6 free)
+  and macOS and Windows were not tried; they are not part of the ordinary
+  tests (`CAYENCHAT_TRANSLATE_MODEL`, see `spec/development.md`). No
+  speed, memory or accuracy of the larger models is promised.
+

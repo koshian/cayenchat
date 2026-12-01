@@ -110,8 +110,7 @@ impl TranslatePair {
     pub(crate) fn new<H: Host>(
         source: Entity<TextInput>,
         translated: Entity<TextInput>,
-        from: Option<Language>,
-        into: Option<Language>,
+        (from, into): (Option<Language>, Option<Language>),
         model: ModelId,
         multiline: bool,
         paste_now: bool,

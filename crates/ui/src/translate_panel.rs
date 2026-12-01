@@ -524,8 +524,7 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, text: Option<Reque
                     let pair = TranslatePair::new(
                         source,
                         translated,
-                        None,
-                        Some(translate_pair::system_language()),
+                        (None, Some(translate_pair::system_language())),
                         model,
                         true,
                         true,
