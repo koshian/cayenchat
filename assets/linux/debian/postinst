@@ -1,0 +1,9 @@
+#!/bin/sh
+# `cayenslate` is `cayenchat translate` under another name (#1179).
+set -e
+case "$1" in
+    configure)
+        ln -sf cayenchat /usr/bin/cayenslate
+        ;;
+esac
+exit 0

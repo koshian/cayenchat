@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+case "$1" in
+    remove|purge)
+        # Only our own link: the package that conflicts with this one may
+        # have put its binary there.
+        if [ "$(readlink /usr/bin/cayenslate 2>/dev/null)" = cayenchat ]; then
+            rm -f /usr/bin/cayenslate
+        fi
+        ;;
+esac
+exit 0
