@@ -145,6 +145,14 @@ pub fn os_body(text: &str) -> String {
     os_text(text, true, OS_BODY_LIMIT)
 }
 
+/// Text for a terminal or a pipe, the sink of the `cayenslate` command (#1179):
+/// like [`os_body`] (no escape sequences, no formatting codes, no bidi
+/// controls, line breaks stay) but never cut, because a translation that
+/// ends early would look complete.
+pub fn terminal_text(text: &str) -> String {
+    os_text(text, true, usize::MAX)
+}
+
 /// The one gate in front of every operating system surface (dialogs,
 /// desktop notifications, window titles), whoever built the text:
 /// 1. bidirectional controls become U+200B ([`neutralize_bidi`]);

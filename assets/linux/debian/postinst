@@ -1,0 +1,20 @@
+#!/bin/sh
+# `cayenslate` is `cayenchat translate` under another name (#1179).
+set -e
+case "$1" in
+    configure)
+        # Never over a file or directory somebody else put there.
+        if [ -L /usr/bin/cayenslate ]; then
+            if [ "$(readlink /usr/bin/cayenslate)" = cayenchat ]; then
+                :
+            else
+                echo "cayenchat: /usr/bin/cayenslate exists, not replaced" >&2
+            fi
+        elif [ -e /usr/bin/cayenslate ]; then
+            echo "cayenchat: /usr/bin/cayenslate exists, not replaced" >&2
+        else
+            ln -s cayenchat /usr/bin/cayenslate
+        fi
+        ;;
+esac
+exit 0

@@ -21,6 +21,7 @@
 //! request fails with [`Error::Unavailable`] and the rest still builds.
 
 pub mod download;
+pub mod ipc;
 pub mod model;
 pub mod prompt;
 

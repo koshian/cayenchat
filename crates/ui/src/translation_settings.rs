@@ -37,6 +37,9 @@ pub(crate) struct TranslationSettings {
     pub(crate) model: Model,
     /// The license is shown and waits for the answer.
     pub(crate) consent_open: bool,
+    /// The last change of the `cayenslate` link failed (macOS).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) command_failed: bool,
     installed: bool,
 }
 
@@ -45,6 +48,7 @@ impl TranslationSettings {
         Self {
             model: Model::Idle,
             consent_open: false,
+            command_failed: false,
             installed: store().is_some_and(|store| store.is_installed()),
         }
     }
@@ -265,7 +269,80 @@ impl SettingsWindow {
             i18n.text(Key::TranslationModelHint),
             |this, _, cx| this.model_row(cx),
         ));
+        // The `cayenslate` link (#1179): macOS only, the other systems get
+        // it from the package or a batch file.
+        #[cfg(target_os = "macos")]
+        items.push(field_item(
+            this,
+            i18n.text(Key::TranslationCommand),
+            i18n.text(Key::TranslationCommandHint),
+            |this, _, cx| this.command_row(cx),
+        ));
         items
+    }
+
+    /// The `cayenslate` link: where it is, and the button that fits it.
+    #[cfg(target_os = "macos")]
+    fn command_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::cli_link::{self, Status};
+        let theme = settings_theme::palette(cx);
+        let i18n = &self.i18n;
+        let (Some(link), Ok(executable)) = (cli_link::link_path(), std::env::current_exe()) else {
+            return div().into_any_element();
+        };
+        let status = cli_link::status(&link, &executable);
+        let path = link.display().to_string();
+        let (text, color) = match status {
+            _ if self.translation.command_failed => {
+                (i18n.translation_command_failed(&path), theme.warning)
+            }
+            Status::Missing => (
+                i18n.translation_command_missing(&path),
+                theme.text_secondary,
+            ),
+            Status::Installed => (i18n.translation_command_ready(&path), theme.text_secondary),
+            Status::Occupied => (i18n.translation_command_occupied(&path), theme.warning),
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(div().text_color(color).child(text))
+            .when(status == Status::Missing, |d| {
+                d.child(
+                    settings_theme::button("translation-command-install", false, cx)
+                        .child(i18n.text(Key::TranslationCommandInstall))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.change_command(true, cx);
+                        })),
+                )
+            })
+            .when(status == Status::Installed, |d| {
+                d.child(
+                    settings_theme::button("translation-command-remove", false, cx)
+                        .child(i18n.text(Key::TranslationCommandRemove))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.change_command(false, cx);
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn change_command(&mut self, install: bool, cx: &mut Context<Self>) {
+        use crate::cli_link;
+        let (Some(link), Ok(executable)) = (cli_link::link_path(), std::env::current_exe()) else {
+            return;
+        };
+        let result = if install {
+            cli_link::install(&link, &executable)
+        } else {
+            cli_link::remove(&link, &executable)
+        };
+        self.translation.command_failed = result.is_err();
+        cx.notify();
     }
 
     /// The license shown before the first download: what it says that

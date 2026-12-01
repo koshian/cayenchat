@@ -735,3 +735,284 @@ fn moving_focus_closes_an_open_language_list(cx: &mut TestAppContext) {
             .unwrap()
     );
 }
+
+// ---- other programs through the socket (#1179) ----
+
+fn ipc_answer(
+    chat: &Entity<ChatWindow>,
+    command: cayenchat_translate::ipc::Command,
+    cx: &mut VisualTestContext,
+) -> Result<String, cayenchat_translate::ipc::Reason> {
+    let (answer, wait) = std::sync::mpsc::channel();
+    chat.update(cx, |chat, cx| {
+        chat.answer_translate_ipc(
+            crate::translate_ipc::Job {
+                command,
+                answer,
+                door: cayenchat_translate::CancelToken::new(),
+            },
+            cx,
+        )
+    });
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if let Ok(result) = wait.try_recv() {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("no answer");
+}
+
+fn ipc_request(text: &str) -> cayenchat_translate::Request {
+    cayenchat_translate::Request {
+        text: text.into(),
+        source: Some(Language::Japanese),
+        target: Some(Language::English),
+    }
+}
+
+#[gpui::test]
+fn a_translate_command_is_answered_by_the_apps_translator(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::Command;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        calls.clone(),
+    );
+    let answer = ipc_answer(&chat, Command::Translate(ipc_request("こんにちは")), cx);
+    assert_eq!(answer.as_deref(), Ok("en:こんにちは"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // The limits of the translation are the same: nothing to translate.
+    let answer = ipc_answer(&chat, Command::Translate(ipc_request("  ")), cx);
+    assert_eq!(answer, Err(cayenchat_translate::ipc::Reason::BadInput));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn a_panel_command_opens_the_window_with_the_text_and_translates_it(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::Command;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        calls.clone(),
+    );
+    let answer = ipc_answer(&chat, Command::Panel(ipc_request("一つ目")), cx);
+    assert_eq!(answer.as_deref(), Ok(""));
+    let panel = chat
+        .read_with(cx, |chat, _| chat.translate_panel)
+        .expect("the window opens");
+    settle_panel(panel, cx);
+    let (source, translated) = panel_inputs(panel, cx);
+    assert_eq!(
+        source.read_with(cx, |input, _| input.text().to_owned()),
+        "一つ目"
+    );
+    assert_eq!(
+        translated.read_with(cx, |input, _| input.text().to_owned()),
+        "en:一つ目"
+    );
+    panel
+        .read_with(cx, |panel, _| {
+            let pair = panel.pair_for_test();
+            assert_eq!(
+                (pair.from, pair.into),
+                (Some(Language::Japanese), Some(Language::English))
+            );
+        })
+        .unwrap();
+    // The open window takes the next text too.
+    ipc_answer(&chat, Command::Panel(ipc_request("二つ目")), cx).unwrap();
+    settle_panel(panel, cx);
+    assert_eq!(
+        source.read_with(cx, |input, _| input.text().to_owned()),
+        "二つ目"
+    );
+    assert_eq!(
+        translated.read_with(cx, |input, _| input.text().to_owned()),
+        "en:二つ目"
+    );
+}
+
+#[gpui::test]
+fn a_text_from_outside_keeps_what_was_typed_undoable_and_is_made_safe(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::Command;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        calls.clone(),
+    );
+    ipc_answer(&chat, Command::Panel(ipc_request("一つ目")), cx).unwrap();
+    let panel = chat
+        .read_with(cx, |chat, _| chat.translate_panel)
+        .expect("the window opens");
+    settle_panel(panel, cx);
+    let (source, _) = panel_inputs(panel, cx);
+    source.update(cx, |input, cx| {
+        input.replace_text("Unfinished original", cx)
+    });
+    ipc_answer(&chat, Command::Panel(ipc_request("A\u{202E}BC")), cx).unwrap();
+    settle_panel(panel, cx);
+    let shown = source.read_with(cx, |input, _| input.text().to_owned());
+    assert_eq!(shown, "A\u{200B}BC");
+    // The text typed before is one undo away.
+    assert!(source.read_with(cx, |input, _| input.can_undo()));
+}
+
+#[gpui::test]
+fn a_text_from_outside_opens_another_window_while_a_translation_is_edited(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::Command;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        calls.clone(),
+    );
+    ipc_answer(&chat, Command::Panel(ipc_request("一つ目")), cx).unwrap();
+    let first = chat
+        .read_with(cx, |chat, _| chat.translate_panel)
+        .expect("the window opens");
+    settle_panel(first, cx);
+    let (_, translated) = panel_inputs(first, cx);
+    translated.update(cx, |input, cx| input.set_text("Corrected translation", cx));
+    cx.run_until_parked();
+
+    ipc_answer(&chat, Command::Panel(ipc_request("二つ目")), cx).unwrap();
+    let second = chat
+        .read_with(cx, |chat, _| chat.translate_panel)
+        .expect("the new window");
+    settle_panel(second, cx);
+    assert_ne!(first.window_id(), second.window_id());
+    // The corrected translation is still there, not undone but untouched.
+    assert_eq!(
+        translated.read_with(cx, |input, _| input.text().to_owned()),
+        "Corrected translation"
+    );
+    let (source, new_translated) = panel_inputs(second, cx);
+    assert_eq!(
+        source.read_with(cx, |input, _| input.text().to_owned()),
+        "二つ目"
+    );
+    assert_eq!(
+        new_translated.read_with(cx, |input, _| input.text().to_owned()),
+        "en:二つ目"
+    );
+    // Switching the translation off closes both.
+    let off = cayenchat_storage::Experimental {
+        translation: false,
+        ..Default::default()
+    };
+    chat.update(cx, |chat, cx| chat.apply_translation_settings(&off, cx));
+    cx.run_until_parked();
+    assert!(first.update(cx, |_, _, _| ()).is_err());
+    assert!(second.update(cx, |_, _, _| ()).is_err());
+}
+
+#[gpui::test]
+fn commands_are_refused_while_the_translation_is_off(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::{Command, Reason};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        calls.clone(),
+    );
+    let off = cayenchat_storage::Experimental {
+        translation: false,
+        ..Default::default()
+    };
+    chat.update(cx, |chat, cx| chat.apply_translation_settings(&off, cx));
+    chat.read_with(cx, |chat, _| assert!(chat.translate_ipc.is_none()));
+    for command in [
+        Command::Translate(ipc_request("a")),
+        Command::Panel(ipc_request("a")),
+    ] {
+        assert_eq!(ipc_answer(&chat, command, cx), Err(Reason::Disabled));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    chat.read_with(cx, |chat, _| assert!(chat.translate_panel.is_none()));
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_program_translates_through_the_real_socket_and_closing_it_removes_it(cx: &mut TestAppContext) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        calls.clone(),
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("ipc").join("translate.sock");
+    chat.update(cx, |chat, cx| chat.listen_translate_ipc(&path, cx));
+    // The door opens on its own thread.
+    for _ in 0..1000 {
+        if path.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let client = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            cayenchat_translate::ipc::translate(&path, &ipc_request("こんにちは"))
+        })
+    };
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if client.is_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(client.join().unwrap().unwrap(), "en:こんにちは");
+    // Turning the translation off closes the door.
+    let off = cayenchat_storage::Experimental {
+        translation: false,
+        ..Default::default()
+    };
+    chat.update(cx, |chat, cx| chat.apply_translation_settings(&off, cx));
+    // It closes on its own thread, too.
+    for _ in 0..1000 {
+        if !path.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!path.exists());
+    assert!(matches!(
+        cayenchat_translate::ipc::translate(&path, &ipc_request("x")),
+        Err(cayenchat_translate::ipc::ClientError::NotRunning(_))
+    ));
+}
+
+#[gpui::test]
+fn a_command_of_a_closed_door_is_not_carried_out(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::{Command, Reason};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        calls.clone(),
+    );
+    // The translation is on (and ready) now, but the door the command came
+    // through was closed meanwhile.
+    let door = cayenchat_translate::CancelToken::new();
+    door.cancel();
+    let (answer, wait) = std::sync::mpsc::channel();
+    chat.update(cx, |chat, cx| {
+        chat.answer_translate_ipc(
+            crate::translate_ipc::Job {
+                command: Command::Translate(ipc_request("a")),
+                answer,
+                door,
+            },
+            cx,
+        )
+    });
+    assert_eq!(wait.try_recv().unwrap(), Err(Reason::Disabled));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}

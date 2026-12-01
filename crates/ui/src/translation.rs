@@ -396,6 +396,7 @@ impl ChatWindow {
         changed.extend(self.refresh_translation_model());
         // The View menu offers the translation window only while it is on.
         self.refresh_menus(cx);
+        self.sync_translate_ipc(cx);
         if !self.translation.enabled() {
             self.close_translate_panel(cx);
         } else if !self.translation.ready() {

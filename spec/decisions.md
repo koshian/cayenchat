@@ -4816,3 +4816,97 @@ formatting or bidirectional character (soft hyphen, U+061C, ...). A reference th
 control that typing it would not; what it does produce goes through the same
 display gate and send checks as any other translation. Cost: a translation
 that deliberately contains a reference such as `&amp;` (code, a URL) shows `&`.
+
+## D102 — Translating from other programs: a local socket and `cayenslate` (#1179)
+
+**Status:** Accepted (experimental). The first of two pull requests; the
+second (#1179) adds a clipboard-watching helper for macOS and Windows and a
+read-only mode of the translation window.
+
+The running app translates for other programs of the same user. The model
+stays in the app (D098); the command and any helper only hand text over.
+
+- **Door.** `cayenchat_translate::ipc`: a Unix domain socket (macOS, Linux,
+  FreeBSD) or a named pipe (Windows), one request and one answer per
+  connection (header line, then bytes; the format is in the module's
+  documentation). `storage::translation_ipc_path` names it:
+  `$XDG_RUNTIME_DIR` or the data directory, `/CayenChat/ipc/translate.sock`
+  (the test build's directory in a test build), and
+  `\\.\pipe\CayenChat-translate` on Windows, to which the transport appends
+  `-<the user's SID>`. Never TCP, never the network.
+- **Owner only.** The socket's directory is made mode 0700 and must belong to
+  the user (a directory of another user is refused), the socket is 0600. The
+  pipe's security descriptor grants access to the user's SID alone, remote
+  clients are refused and the first instance is created with
+  `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a program that took the name first makes
+  the app fail to listen instead of being talked to. A socket nobody listens on
+  (a crash) is replaced; a regular file at the path is never removed; a second
+  CayenChat finds the first listening and does not listen. The client does
+  not trust the name: it opens the pipe with anonymous impersonation and,
+  before sending anything, checks that the process serving it
+  (`GetNamedPipeServerProcessId`) runs as the same user, else it refuses. A
+  pipe that is momentarily busy (the server makes its next instance, already
+  made before a client is handed on) is retried, not reported as "not
+  running".
+- **Only while the translation is on.** The door is opened when the
+  experimental translation is switched on and closed (the socket removed) when
+  it goes off, so with it off nothing listens and the model is never loaded for
+  a caller. A caller that finds nobody listening is told "not running, or the
+  translation is switched off"; one that connects while the model is missing is
+  told so (`no-model`, `unavailable`). Closing the door ends what belongs to
+  it: connections already accepted are aborted (a client half way through its
+  request or slow to read is not waited for), and every command it took,
+  queued or being translated, carries the door's own cancel token, which is
+  cancelled, so nothing it took is carried out after the translation is
+  switched off, not even once it is switched on again (that opens a new door).
+  Stopping and opening again are ordered in `cayenchat_translate::ipc`:
+  `Server::start` first waits (at most 5 seconds; aborted connections end within
+  moments) until the accept thread and the connections of the previous server
+  at the same path have closed their handles, so the next endpoint (Windows'
+  first pipe instance) is made after the old one is released, and the app does
+  not retry. When they do not end in time it does not open (an error, logged).
+  The window never waits for this: `Listening::open` does the opening, the
+  waits and the closing on a thread of its own (changes one at a time), and
+  dropping it only asks that thread to close the door. The Unix accept waits
+  in 250 ms slices, so a thread ends even when its socket file was removed.
+  The accept thread's count ends only when the last listening handle is
+  released, so a waiting start never sees the endpoint free too early.
+- **Two operations.** `translate` (answer with the translation) and `panel`
+  (open the translation window with the text, already being translated; no
+  answer text). The model's input is the request's text and nothing else (no
+  names, history, credentials, diagnostics). The length (2000 bytes), the
+  queue (8 waiting) and the one-at-a-time worker are the translation's own;
+  at most 8 connections are served at once and a ninth is answered `busy`. A
+  header over 128 bytes, a length over the limit or text that is not UTF-8 is
+  refused before the text is read; a peer that stalls sending is dropped after
+  10 seconds (Unix; a pipe has no such timeout, and only the same user can
+  connect).
+- **Command.** `cayenchat translate` is the one implementation; started as
+  `cayenslate` (argument 0, extension and case ignored, like `vi` and `view`)
+  it is the same. It runs before logging and the GUI start and loads neither
+  the model nor credentials. STDIN to the end (at most 2000 bytes, UTF-8, one
+  trailing line break dropped), the translation and a line break to STDOUT;
+  `--from`, `--to` (codes of `Language`, `auto` for the model's detection),
+  `--panel`. A language left out is the one of "translate and send"; only
+  `--from auto` detects the source. Failure always says why on STDERR and exits 1
+  (usage 2). The translation is passed through `display::terminal_text`
+  before STDOUT: the model's answer may follow a hostile text, so escape
+  sequences, formatting codes and bidirectional controls are removed; line
+  breaks stay and nothing is cut.
+- **Panel.** A text from outside replaces the original as one undoable edit
+  (what was typed can be brought back) and goes through the window's display
+  gate (`shown_lines`: controls, formatting codes and bidi controls). A window
+  that holds a translation edited by hand, or text still being composed,
+  is not reused: a new window opens for the text and the old one stays (it is
+  closed with the others when the switch goes off).
+- **Distribution.** The Linux package's postinst makes a `cayenslate` link
+  next to `cayenchat` only where nothing is (a file, directory or another
+  link there is left alone); on macOS the Experimental tab makes and removes
+  only a link that is known to lead to the running executable (the file
+  system resolves it, from the link's own directory, to that file). Anything else is never
+  touched, by making or by removing: another installation's link, a link
+  whose target is gone or cannot be checked, a regular file. The tab only
+  says that another `cayenslate` is there; a link left behind by a moved app
+  is not replaced and the user removes it. Windows
+  puts nothing on `PATH`: the documentation gives a batch file that calls
+  `cayenchat.exe translate` (`spec/development.md`).

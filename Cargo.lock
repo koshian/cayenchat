@@ -1023,11 +1023,14 @@ dependencies = [
 name = "cayenchat-translate"
 version = "1.2.0"
 dependencies = [
+ "libc",
  "llama-cpp-2",
+ "log",
  "markup5ever",
  "sha2 0.10.9",
  "tempfile",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
