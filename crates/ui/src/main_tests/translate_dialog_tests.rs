@@ -863,6 +863,55 @@ fn a_text_from_outside_keeps_what_was_typed_undoable_and_is_made_safe(cx: &mut T
 }
 
 #[gpui::test]
+fn a_text_from_outside_opens_another_window_while_a_translation_is_edited(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::Command;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        calls.clone(),
+    );
+    ipc_answer(&chat, Command::Panel(ipc_request("一つ目")), cx).unwrap();
+    let first = chat
+        .read_with(cx, |chat, _| chat.translate_panel)
+        .expect("the window opens");
+    settle_panel(first, cx);
+    let (_, translated) = panel_inputs(first, cx);
+    translated.update(cx, |input, cx| input.set_text("Corrected translation", cx));
+    cx.run_until_parked();
+
+    ipc_answer(&chat, Command::Panel(ipc_request("二つ目")), cx).unwrap();
+    let second = chat
+        .read_with(cx, |chat, _| chat.translate_panel)
+        .expect("the new window");
+    settle_panel(second, cx);
+    assert_ne!(first.window_id(), second.window_id());
+    // The corrected translation is still there, not undone but untouched.
+    assert_eq!(
+        translated.read_with(cx, |input, _| input.text().to_owned()),
+        "Corrected translation"
+    );
+    let (source, new_translated) = panel_inputs(second, cx);
+    assert_eq!(
+        source.read_with(cx, |input, _| input.text().to_owned()),
+        "二つ目"
+    );
+    assert_eq!(
+        new_translated.read_with(cx, |input, _| input.text().to_owned()),
+        "en:二つ目"
+    );
+    // Switching the translation off closes both.
+    let off = cayenchat_storage::Experimental {
+        translation: false,
+        ..Default::default()
+    };
+    chat.update(cx, |chat, cx| chat.apply_translation_settings(&off, cx));
+    cx.run_until_parked();
+    assert!(first.update(cx, |_, _, _| ()).is_err());
+    assert!(second.update(cx, |_, _, _| ()).is_err());
+}
+
+#[gpui::test]
 fn commands_are_refused_while_the_translation_is_off(cx: &mut TestAppContext) {
     use cayenchat_translate::ipc::{Command, Reason};
     let calls = Arc::new(AtomicUsize::new(0));

@@ -4883,11 +4883,15 @@ stays in the app (D098); the command and any helper only hand text over.
   breaks stay and nothing is cut.
 - **Panel.** A text from outside replaces the original as one undoable edit
   (what was typed can be brought back) and goes through the window's display
-  gate (`shown_lines`: controls, formatting codes and bidi controls).
+  gate (`shown_lines`: controls, formatting codes and bidi controls). A window
+  that holds a translation edited by hand, or text still being composed,
+  is not reused: a new window opens for the text and the old one stays (it is
+  closed with the others when the switch goes off).
 - **Distribution.** The Linux package's postinst makes a `cayenslate` link
   next to `cayenchat` only where nothing is (a file, directory or another
   link there is left alone); on macOS the Experimental tab makes the link
-  (below), replacing only a link to a program of the same name and never
-  another file or link; Windows
+  (below), replacing only a link to a program of the same name that is no
+  longer there (the app moved) and never another file or a link to a program
+  that exists, even another installation of the app; Windows
   puts nothing on `PATH`: the documentation gives a batch file that calls
   `cayenchat.exe translate` (`spec/development.md`).

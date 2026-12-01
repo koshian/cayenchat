@@ -18,8 +18,8 @@ pub enum Status {
     Missing,
     /// A link to this executable.
     Installed,
-    /// A link to an executable of the same name elsewhere (the app was moved
-    /// or reinstalled): it can be replaced.
+    /// A link to an executable of the same name that is no longer there (the
+    /// app was moved or removed): it can be replaced.
     Stale,
     /// Something that is not our link (another file, or a link to another
     /// program); it is left alone.
@@ -43,10 +43,12 @@ pub fn status(link: &Path, executable: &Path) -> Status {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             match std::fs::read_link(link) {
                 Ok(target) if target == executable => Status::Installed,
-                // Ours only when it points to a program of the same name (the
-                // app, moved): a link somebody else made to another program
-                // stays theirs.
-                Ok(target) if target.file_name() == executable.file_name() => Status::Stale,
+                // Ours only when it points to where the app was and no longer
+                // is: a link to another program that exists, even another
+                // installation of the app, was somebody's choice and stays.
+                Ok(target) if target.file_name() == executable.file_name() && !target.exists() => {
+                    Status::Stale
+                }
                 _ => Status::Occupied,
             }
         }
@@ -110,6 +112,17 @@ mod tests {
         assert!(install(&link, app).is_err());
         assert!(remove(&link, app).is_err());
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "mine");
+
+        // A link to another installation that is there is somebody's choice.
+        let other = directory.path().join("Other").join("CayenChat");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, "").unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert_eq!(status(&link, app), Status::Occupied);
+        assert!(install(&link, app).is_err());
+        assert!(remove(&link, app).is_err());
+        assert_eq!(std::fs::read_link(&link).unwrap(), other);
 
         // Somebody else's link to another program is not ours either.
         std::fs::remove_file(&link).unwrap();

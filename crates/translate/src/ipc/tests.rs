@@ -249,3 +249,43 @@ fn closing_ends_a_connection_that_waits_for_the_rest_of_its_request() {
     assert!(answer.is_empty(), "{:?}", String::from_utf8_lossy(&answer));
     assert!(handler.0.lock().unwrap().is_empty());
 }
+
+/// A client that has connected and sent part of its request, then stays.
+fn half_request(path: &Path) -> impl Sized {
+    #[cfg(unix)]
+    let mut peer = std::os::unix::net::UnixStream::connect(path).unwrap();
+    #[cfg(windows)]
+    let mut peer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    peer.write_all(b"cayenchat-translate/1 translate - - 5\n")
+        .unwrap();
+    peer
+}
+
+#[test]
+fn the_door_opens_again_at_once_with_connections_left_over() {
+    let directory = tempfile::tempdir().unwrap();
+    let (server, _handler, path) = start(directory.path());
+    // Several clients that wait for the rest of their request stay connected
+    // while the door closes and opens again.
+    let peers: Vec<_> = (0..4).map(|_| half_request(&path)).collect();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    drop(server);
+    // The name is free again once the old connections have ended (their
+    // threads end on their own: they do not wait for the clients).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let again = loop {
+        match Server::start(&path, Arc::new(Echo(Mutex::default()))) {
+            Ok(server) => break server,
+            Err(error) if std::time::Instant::now() > deadline => {
+                panic!("the door did not open again: {error}")
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    };
+    assert_eq!(translate(&path, &request("a")).unwrap(), "A");
+    drop((again, peers));
+}

@@ -312,19 +312,32 @@ impl ChatWindow {
 }
 
 /// Raises the open window, with `text` in it when there is one. False when
-/// the window is gone.
+/// the window is gone, or when it holds work of the user's that a text from
+/// outside must not replace (the caller opens another window then).
 fn raise(handle: WindowHandle<TranslatePanel>, text: &Option<Request>, cx: &mut App) -> bool {
     handle
         .update(cx, |panel, window, cx| {
+            if text.is_some() && panel.holds_user_work(cx) {
+                return false;
+            }
             window.activate_window();
             if let Some(request) = text {
                 panel.load(request, cx);
             }
+            true
         })
-        .is_ok()
+        .unwrap_or(false)
 }
 
 impl TranslatePanel {
+    /// A translation edited by hand, or text still being composed with an
+    /// input method: not replaced by a request from another program.
+    fn holds_user_work(&self, cx: &App) -> bool {
+        self.pair.manual
+            || self.pair.source.read(cx).is_composing()
+            || self.pair.translated.read(cx).is_composing()
+    }
+
     /// Replaces the original with a text from outside and translates it.
     fn load(&mut self, request: &Request, cx: &mut Context<Self>) {
         translate_pair::load(self, &request.text, request.source, request.target, cx);
@@ -389,7 +402,18 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, text: Option<Reque
         );
         match opened {
             Ok(handle) => {
-                let _ = owner.update(cx, |chat, _| chat.translate_panel = Some(handle));
+                let _ = owner.update(cx, |chat, cx| {
+                    // The window that was kept for what it holds stays open
+                    // (and is closed with the others); the new one is the one
+                    // the next request reaches.
+                    if let Some(kept) = chat.translate_panel.replace(handle) {
+                        chat.translate_panels_aside
+                            .retain(|aside| aside.update(cx, |_, _, _| ()).is_ok());
+                        if kept.update(cx, |_, _, _| ()).is_ok() {
+                            chat.translate_panels_aside.push(kept);
+                        }
+                    }
+                });
             }
             Err(error) => log::warn!("Could not open the translation window: {error}"),
         }
@@ -399,7 +423,12 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, text: Option<Reque
 impl ChatWindow {
     /// The switch went off: the window goes with it.
     pub(crate) fn close_translate_panel(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.translate_panel.take() {
+        let handles = self
+            .translate_panel
+            .take()
+            .into_iter()
+            .chain(self.translate_panels_aside.drain(..));
+        for handle in handles {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
     }
@@ -407,20 +436,27 @@ impl ChatWindow {
     /// The model went away: nothing in the window may still be waiting for
     /// it.
     pub(crate) fn stop_translate_panel(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.translate_panel {
+        for handle in self
+            .translate_panel
+            .into_iter()
+            .chain(self.translate_panels_aside.clone())
+        {
             let _ = handle.update(cx, |panel, _, cx| panel.stop(cx));
         }
     }
 
     /// The language changed.
     pub(crate) fn localize_translate_panel(&mut self, cx: &mut Context<Self>) {
-        let Some(handle) = self.translate_panel else {
-            return;
-        };
-        let i18n = self.i18n.clone();
-        let _ = handle.update(cx, |panel, window, cx| {
-            window.os_set_title(&i18n.text(Key::TranslatePanelTitle));
-            panel.set_localizer(i18n, cx);
-        });
+        for handle in self
+            .translate_panel
+            .into_iter()
+            .chain(self.translate_panels_aside.clone())
+        {
+            let i18n = self.i18n.clone();
+            let _ = handle.update(cx, |panel, window, cx| {
+                window.os_set_title(&i18n.text(Key::TranslatePanelTitle));
+                panel.set_localizer(i18n, cx);
+            });
+        }
     }
 }

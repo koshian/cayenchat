@@ -1526,7 +1526,9 @@ it says so on standard error and exits with 1 (2 for a wrong command line).
   ```
 
   (use the folder CayenChat is installed in). Pipe text in as usual:
-  `echo Hello | cayenslate.cmd --to ja`. The release build is a GUI program, so
+  `echo Hello | cayenslate.cmd --from en --to ja` (an omitted language follows
+  the "translate and send" defaults, so `--to ja` alone would be Japanese into
+  Japanese; `--from auto` detects it). The release build is a GUI program, so
   run it from a console or redirect its output.
 
 The tests (`cargo test -p cayenchat-translate ipc`, `cargo test -p

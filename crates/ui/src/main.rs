@@ -1110,6 +1110,9 @@ struct ChatWindow {
     translate_dialog: Option<translate_dialog::TranslateDialog>,
     /// The translation window of View > Translate (#1171).
     translate_panel: Option<WindowHandle<translate_panel::TranslatePanel>>,
+    /// Earlier translation windows kept open because a request from another
+    /// program (#1179) came while they held the user's own edits.
+    translate_panels_aside: Vec<WindowHandle<translate_panel::TranslatePanel>>,
     /// The socket other programs translate through (#1179); open only while
     /// the translation is on.
     translate_ipc: Option<translate_ipc::TranslateIpc>,
@@ -1764,6 +1767,7 @@ impl ChatWindow {
             paste_prompt: None,
             translate_dialog: None,
             translate_panel: None,
+            translate_panels_aside: Vec::new(),
             translate_ipc: None,
             pending_paste: None,
             pending_image_paste: None,
