@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use cayenchat_translate::Translator;
+use cayenchat_translate::{Request, Translator};
 use gpui::{prelude::*, *};
 
 use crate::dialog;
@@ -282,13 +282,24 @@ impl ChatWindow {
     /// Opens the translation window, or raises the open one. Only while the
     /// experimental translation is on.
     pub(crate) fn open_translate_panel(&mut self, cx: &mut Context<Self>) {
+        self.open_translate_panel_with(None, cx);
+    }
+
+    /// Opens the window with `text` as the original, already being
+    /// translated (#1179), or raises the open one and replaces what it holds.
+    pub(crate) fn open_translate_panel_with(
+        &mut self,
+        text: Option<Request>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.translation.enabled() {
             return;
         }
-        if let Some(handle) = self.translate_panel
-            && handle
-                .update(cx, |_, window, _| window.activate_window())
-                .is_ok()
+        // Loading a text asks this window for the translator, so with a text
+        // the open window is reached after this update too.
+        if text.is_none()
+            && let Some(handle) = self.translate_panel
+            && raise(handle, &text, cx)
         {
             return;
         }
@@ -296,19 +307,37 @@ impl ChatWindow {
         let i18n = self.i18n.clone();
         // After this update: the new window may draw at once and then asks
         // the chat window whether the model is there.
-        cx.defer(move |cx| open_window(chat, i18n, cx));
+        cx.defer(move |cx| open_window(chat, i18n, text, cx));
     }
 }
 
-fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, cx: &mut App) {
+/// Raises the open window, with `text` in it when there is one. False when
+/// the window is gone.
+fn raise(handle: WindowHandle<TranslatePanel>, text: &Option<Request>, cx: &mut App) -> bool {
+    handle
+        .update(cx, |panel, window, cx| {
+            window.activate_window();
+            if let Some(request) = text {
+                panel.load(request, cx);
+            }
+        })
+        .is_ok()
+}
+
+impl TranslatePanel {
+    /// Replaces the original with a text from outside and translates it.
+    fn load(&mut self, request: &Request, cx: &mut Context<Self>) {
+        translate_pair::load(self, &request.text, request.source, request.target, cx);
+    }
+}
+
+fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, text: Option<Request>, cx: &mut App) {
     // A second request that came before this one ran finds the window.
     if let Some(handle) = chat
         .read_with(cx, |chat, _| chat.translate_panel)
         .ok()
         .flatten()
-        && handle
-            .update(cx, |_, window, _| window.activate_window())
-            .is_ok()
+        && raise(handle, &text, cx)
     {
         return;
     }
@@ -341,7 +370,7 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, cx: &mut App) {
                     // window's own defaults, apart from the other
                     // translations' settings).
                     let pair = TranslatePair::new(source, translated, None, None, true, true, cx);
-                    TranslatePanel {
+                    let mut panel = TranslatePanel {
                         chat,
                         pair,
                         i18n,
@@ -350,7 +379,11 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, cx: &mut App) {
                         swap: cx.focus_handle().tab_stop(true),
                         again: cx.focus_handle().tab_stop(true),
                         copy: cx.focus_handle().tab_stop(true),
+                    };
+                    if let Some(request) = &text {
+                        panel.load(request, cx);
                     }
+                    panel
                 })
             },
         );

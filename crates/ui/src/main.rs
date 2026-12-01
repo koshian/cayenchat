@@ -31,6 +31,8 @@ mod channel_look;
 mod channel_settings_dialog;
 mod char_refs;
 mod charset_command;
+mod cli;
+mod cli_link;
 mod color_picker;
 mod compact_urls;
 mod connect_auth;
@@ -97,6 +99,7 @@ mod theme_settings;
 mod toolbar;
 mod tooltip;
 mod translate_dialog;
+mod translate_ipc;
 mod translate_pair;
 mod translate_panel;
 mod translation;
@@ -1106,6 +1109,9 @@ struct ChatWindow {
     translate_dialog: Option<translate_dialog::TranslateDialog>,
     /// The translation window of View > Translate (#1171).
     translate_panel: Option<WindowHandle<translate_panel::TranslatePanel>>,
+    /// The socket other programs translate through (#1179); open only while
+    /// the translation is on.
+    translate_ipc: Option<cayenchat_translate::ipc::Server>,
     /// A multi-line paste waiting for the next frame, which has the window to
     /// ask about it in (the draft inputs are made without one).
     pending_paste: Option<(Entity<TextInput>, String)>,
@@ -1757,6 +1763,7 @@ impl ChatWindow {
             paste_prompt: None,
             translate_dialog: None,
             translate_panel: None,
+            translate_ipc: None,
             pending_paste: None,
             pending_image_paste: None,
             layout_file: None,
@@ -11578,6 +11585,12 @@ fn load_settings_at_startup() -> (Settings, Option<String>, bool) {
 }
 
 fn main() {
+    // `cayenslate`, or `cayenchat translate`: a command that talks to the
+    // running app and starts neither the logger nor the GUI (#1179).
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(rest) = cli::translate_arguments(&args) {
+        std::process::exit(cli::main(rest));
+    }
     diagnostics::init();
     #[cfg(target_os = "windows")]
     process_mta::keep();

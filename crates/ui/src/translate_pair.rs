@@ -412,6 +412,31 @@ fn finished<H: Host>(
     }
 }
 
+/// Puts a text that came from outside (#1179, `cayenslate --panel`) into the
+/// original with its languages and translates it now, replacing whatever the
+/// fields held.
+pub(crate) fn load<H: Host>(
+    host: &mut H,
+    text: &str,
+    from: Option<Language>,
+    into: Option<Language>,
+    cx: &mut Context<H>,
+) {
+    let Some(pair) = host.pair() else {
+        return;
+    };
+    pair.from = from;
+    pair.into = into;
+    pair.manual = false;
+    pair.delay = None;
+    pair.source
+        .update(cx, |source, cx| source.set_text(text, cx));
+    // The field's notification is not an edit by the user: no wait is
+    // started that would cancel this request.
+    pair.seen_source = pair.source.read(cx).text().to_owned();
+    run(host, cx);
+}
+
 /// Ends the wait of an automatic update and translates now (Enter in the
 /// original).
 pub(crate) fn bring_forward<H: Host>(host: &mut H, cx: &mut Context<H>) {
