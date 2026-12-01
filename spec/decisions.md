@@ -4639,6 +4639,38 @@ translation engine.
   cancel takes effect within that time even when the server went silent, and a
   silent server ends the download with an error (a later call resumes it). No
   helper thread is left behind. The workspace lock uses `ureq` 3.5.2 for it.
+- **In every package (#1177).** Test Build, Beta Release and Release packages
+  are all built with the `translation` feature, on all four platforms (an
+  earlier "not in the regular packages" was only temporary, #1169). The switch
+  stays off and the model is still not bundled. The Windows ARM64 package is
+  built for baseline ARMv8 (`spec/development.md`, "Test Build"), not for the
+  runner's CPU. llama.cpp's MIT license is in `licenses/` and
+  `THIRD_PARTY_NOTICES.md`, and the `cargo about` run uses the same features.
+- **Windows ARM64: `GGML_NATIVE=ON` with the CPU probes answered in advance
+  (#1177).** The issue's "do not use `GGML_NATIVE`" was a means; the aim is a
+  binary that is not tied to the runner's CPU. With MSVC ARM the pinned
+  llama.cpp (`0364f5d`, `ggml-cpu/CMakeLists.txt`) adds no `-mcpu=native`; it
+  only forwards `-D__ARM_FEATURE_*` / `-U__ARM_FEATURE_*` from the probe
+  results, and a probe whose result variable is already cached is skipped. The
+  maintainers accepted this as meeting the spec: Armv8-A + NEON + FMA. It
+  depends on llama.cpp's variable names (`GGML_MACHINE_SUPPORTS_*`), and a
+  rename would silently bring back the runner-CPU build, so the job checks
+  `CMakeCache.txt` only (one cache; dotprod, i8mm, SVE and SME off, FMA on, no
+  other `GGML_MACHINE_SUPPORTS_*` variable) and fails otherwise. Not every
+  MSBuild configuration is checked; the rev is pinned by hand, so whoever bumps
+  it reads the Windows ARM64 Test Build log and confirms that ggml-cpu is
+  compiled with `-U__ARM_FEATURE_DOTPROD` and the other three, and with
+  `-D__ARM_FEATURE_FMA=1`. The translation is
+  slower there (no dotprod or i8mm).
+- **Not done: pick ARM features at run time (#1177).** "Build for Armv8-A/NEON
+  and detect the rest at run time" is not possible with the pinned llama.cpp:
+  ggml's ARM code is selected by compile-time definitions, so detecting in Rust
+  (e.g. winarm-cpufeatures) gives ggml nothing to act on, and ggml's own run
+  time selection (`GGML_CPU_ALL_VARIANTS` with `GGML_BACKEND_DL`) covers ARM
+  only on Linux, Android and Apple, not Windows ARM (and MSVC cannot build the
+  per-feature variants). To reconsider when upstream supports
+  `GGML_CPU_ALL_VARIANTS` on Windows ARM built with clang; the engine would then
+  be split into DLLs and the package layout would change.
 - **FreeBSD: no translation engine.** The pinned `llama-cpp-sys-2` build script
   fails on `x86_64-unknown-freebsd` (`Failed to parse target os`). FreeBSD is
   not supported for translation in this pull request: the FreeBSD CI job

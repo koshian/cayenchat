@@ -51,9 +51,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # A Test Build always has the experimental translation (llama.cpp, built
-  # with the CMake and C++ compiler of the runner); the regular packages never.
-  FEATURES: ${{ inputs.test && (inputs.isolated && 'cayenchat-ui/translation,cayenchat-ui/test-build' || 'cayenchat-ui/translation') || (inputs.isolated && 'cayenchat-ui/test-build' || '') }}
+  # Every package (Test Build, Beta Release and Release) has the experimental
+  # translation (llama.cpp, built with the CMake and C++ compiler of the
+  # runner); it is off until the user turns it on. `isolated` adds test-build.
+  FEATURES: ${{ inputs.isolated && 'cayenchat-ui/translation,cayenchat-ui/test-build' || 'cayenchat-ui/translation' }}
   SUFFIX: ${{ inputs.isolated && '-isolated' || '' }}
   TEST: ${{ inputs.test && 'true' || 'false' }}
   PREFIX: ${{ inputs.prefix }}
@@ -109,7 +110,18 @@ jobs:
       - name: Generate third-party licenses
         run: cargo about generate --locked --manifest-path crates/ui/Cargo.toml ${FEATURES:+--features "$FEATURES"} about.hbs -o THIRD_PARTY_LICENSES.html
 
+      # ggml turns on AVX, AVX2, BMI2, FMA and F16C by default even without
+      # GGML_NATIVE, so the translation would stop with SIGILL on a CPU
+      # without them. They are turned off to keep the x86-64 baseline of the
+      # rest of the binary (the build script forwards GGML_* variables).
       - name: Build release binary
+        env:
+          GGML_SSE42: "OFF"
+          GGML_AVX: "OFF"
+          GGML_AVX2: "OFF"
+          GGML_BMI2: "OFF"
+          GGML_FMA: "OFF"
+          GGML_F16C: "OFF"
         run: cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"}
 
       - name: Build Debian package
@@ -196,8 +208,16 @@ jobs:
         with:
           toolchain: stable
 
+      # Same as the Linux build: no AVX or later instruction set by default.
       - name: Build release binary
         shell: bash
+        env:
+          GGML_SSE42: "OFF"
+          GGML_AVX: "OFF"
+          GGML_AVX2: "OFF"
+          GGML_BMI2: "OFF"
+          GGML_FMA: "OFF"
+          GGML_F16C: "OFF"
         run: cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"}
 
       # Pinned like cargo-deb: the notices are distributed, so a new release
@@ -271,14 +291,66 @@ jobs:
         with:
           toolchain: stable
 
-      # The pinned llama.cpp requires GGML_NATIVE on MSVC ARM; target-cpu=native
-      # lets its build script enable that option (as in ci.yml). Only the Test
-      # Build has the translation, so the regular build keeps its flags.
+      # The pinned llama.cpp requires GGML_NATIVE on MSVC ARM, and its build
+      # script turns that on only when the first target-cpu in RUSTFLAGS is
+      # native. GGML_NATIVE makes CMake probe the runner's CPU (dotprod, i8mm,
+      # SVE, SME) and compile for what it finds, so the probes are answered in
+      # advance by the CMake file below (a baseline ARMv8.0 CPU) instead. The
+      # second target-cpu overrides the first one for rustc (the last wins), so
+      # the Rust code is generic too and the package runs on older ARM CPUs.
+      # The CMake file is written here, not read from the ref, so that refs
+      # branched before this existed can be packaged too. A probe is skipped
+      # when its result variable is already in the CMake cache; FMA is
+      # mandatory in ARMv8-A. CMAKE_PROJECT_INCLUDE is read right after
+      # project() and forwarded by the llama-cpp-sys-2 build script.
       - name: Build release binary
         shell: bash
         env:
-          RUSTFLAGS: ${{ inputs.test && '-C target-cpu=native' || '' }}
-        run: cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"}
+          RUSTFLAGS: -C target-cpu=native -C target-cpu=generic
+        run: |
+          set -euxo pipefail
+          BASELINE="$RUNNER_TEMP/ggml-arm64-baseline.cmake"
+          cat > "$BASELINE" <<'EOF_CMAKE'
+          set(GGML_MACHINE_SUPPORTS_dotprod OFF CACHE BOOL "ggml probe preset" FORCE)
+          set(GGML_MACHINE_SUPPORTS_i8mm OFF CACHE BOOL "ggml probe preset" FORCE)
+          set(GGML_MACHINE_SUPPORTS_sve OFF CACHE BOOL "ggml probe preset" FORCE)
+          set(GGML_MACHINE_SUPPORTS_sme OFF CACHE BOOL "ggml probe preset" FORCE)
+          set(GGML_MACHINE_SUPPORTS_fma ON CACHE BOOL "ggml probe preset" FORCE)
+          EOF_CMAKE
+          export CMAKE_PROJECT_INCLUDE="$(cygpath -m "$BASELINE")"
+          cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"}
+
+      # The presets above depend on llama.cpp's internal variable names. If a
+      # newer llama.cpp renames them, the preset is ignored and the build
+      # silently targets the runner's CPU, so the CMake cache is checked: the
+      # presets are still there, and no other GGML_MACHINE_SUPPORTS_* variable
+      # exists (a renamed or new probe would show up as one). The compile flags
+      # are not checked here; whoever bumps the llama.cpp rev reads them in the
+      # Test Build log (spec/development.md).
+      - name: Check the build is baseline ARMv8
+        shell: bash
+        run: |
+          set -euo pipefail
+          # find can fail on over-long paths below the build directory
+          mapfile -t caches < <(find target -name CMakeCache.txt -path '*llama-cpp-sys-2*' 2>/dev/null || true)
+          if [ "${#caches[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one CMakeCache.txt of llama-cpp-sys-2, found ${#caches[@]}: ${caches[*]:-}"
+            exit 1
+          fi
+          cache=${caches[0]}
+          echo "== $cache"
+          grep -E 'GGML_NATIVE|GGML_MACHINE_SUPPORTS' "$cache" || true
+          fail=0
+          for tag in dotprod i8mm sve sme; do
+            grep -Eq "^GGML_MACHINE_SUPPORTS_$tag:[A-Z]+=(OFF|FALSE|0)$" "$cache" || { echo "::error::$tag was not preset to OFF"; fail=1; }
+          done
+          grep -Eq '^GGML_MACHINE_SUPPORTS_fma:[A-Z]+=(ON|TRUE|1)$' "$cache" || { echo "::error::fma was not ON"; fail=1; }
+          unknown=$(grep -oE '^GGML_MACHINE_SUPPORTS_[A-Za-z0-9_]*' "$cache" | grep -Ev '^GGML_MACHINE_SUPPORTS_(no)?(dotprod|i8mm|sve|sme|fma)$' || true)
+          if [ -n "$unknown" ]; then
+            echo "::error::llama.cpp probes the CPU under new names (update the presets): $unknown"
+            fail=1
+          fi
+          exit $fail
 
       # Pinned like cargo-deb: the notices are distributed, so a new release
       # is taken only by changing this version on purpose.
