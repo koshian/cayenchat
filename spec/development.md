@@ -1531,8 +1531,25 @@ it says so on standard error and exits with 1 (2 for a wrong command line).
   Japanese; `--from auto` detects it). The release build is a GUI program, so
   run it from a console or redirect its output.
 
+#### Copy twice (macOS and Windows)
+
+Settings > Experimental > "Translate when copying twice" (off by default;
+needs the translation on) keeps a small helper running while CayenChat runs.
+Select text in another app and copy it twice in a row (Cmd/Ctrl+C, C within
+half a second): the translation window opens with the text, already translated
+("translate and send" languages). Nothing runs when CayenChat is not running
+and the helper starts nothing by itself. It watches the clipboard's change
+count, not the keyboard, so macOS asks for no accessibility permission. It
+reads the clipboard text at each change only to tell the same text copied
+twice from two different ones; it keeps nothing but a hash for half a second,
+logs nothing, never looks at what a password manager marks as secret and
+passes on only the text of the double copy. "Copy and close" in the window
+copies the translation and closes it.
+
+Linux has no helper; bind a desktop shortcut to the commands above.
+
 The tests (`cargo test -p cayenchat-translate ipc`, `cargo test -p
-cayenchat-ui cli translate`) run the socket and the command against a
+cayenchat-ui cli translate copy_helper`) run the socket and the command against a
 fake translator; the real model is the one above.
 
 ### Store screenshots

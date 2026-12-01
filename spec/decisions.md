@@ -4819,9 +4819,10 @@ that deliberately contains a reference such as `&amp;` (code, a URL) shows `&`.
 
 ## D102 — Translating from other programs: a local socket and `cayenslate` (#1179)
 
-**Status:** Accepted (experimental). The first of two pull requests; the
-second (#1179) adds a clipboard-watching helper for macOS and Windows and a
-read-only mode of the translation window.
+**Status:** Accepted (experimental). The first of two pull requests added the
+door and the command; the second (below, "Copy twice") added the
+clipboard-watching helper for macOS and Windows and the "copy and close"
+button of the translation window.
 
 The running app translates for other programs of the same user. The model
 stays in the app (D098); the command and any helper only hand text over.
@@ -4910,3 +4911,40 @@ stays in the app (D098); the command and any helper only hand text over.
   is not replaced and the user removes it. Windows
   puts nothing on `PATH`: the documentation gives a batch file that calls
   `cayenchat.exe translate` (`spec/development.md`).
+- **Copy twice (macOS, Windows).** `cayenchat copy-helper` (`copy_helper.rs`)
+  is the detection helper: a subcommand of the same executable, started by the
+  app as a child process while the translation and the switch "Translate when
+  copying twice" (`experimental.copy_helper`, off by default, this machine's
+  choice like `translation`, left alone by a settings import) are on, and
+  ended when either goes off, the app quits or dies (its standard input is a
+  pipe the app holds). It is not a login item: nothing runs without the app,
+  and nothing is started on its own. A separate bundled program was not made
+  because the app's own executable already is on every installation, needs no
+  second signing/packaging and has the settings to read the default languages;
+  the process is still its own, so it loads no model, GPUI or credentials.
+  It watches the clipboard's change (macOS `NSPasteboard.changeCount`, polled
+  every 100 ms; Windows `AddClipboardFormatListener`), never the keyboard, so
+  no accessibility or input-monitoring permission is asked for. The same text
+  copied again within 500 ms of the previous copy is handed over with
+  `ipc::open_panel` and the "translate and send" languages; the third copy
+  starts over; any other sequence (different text, a longer pause, no text,
+  blank or over 2000 bytes) does nothing. It says nothing when the app is not
+  running or cannot translate.
+  **What it reads:** "the same text twice" cannot be told without the first
+  text, so the helper reads the text at every change, but keeps only a hash
+  (random key of this process) of the last one for 500 ms, writes nothing
+  anywhere, and passes on only the text of a double copy. Content marked as
+  secret or temporary by the copying program (`org.nspasteboard.*` types on
+  macOS, `ExcludeClipboardContentFromMonitorProcessing` on Windows) is never
+  read. This is the one place where the helper does look at ordinary
+  copies; the alternative (looking only at the second copy) cannot reject two
+  different texts copied within the interval.
+- **Window for a text from outside.** The translation window (#1171) is the
+  read-only view: original, translation, language switching and "Translate
+  again" as in "translate and send", and no Send. It got a "Copy and close"
+  button. No separate mode of the "translate and send" dialog was added, since
+  that dialog's state (the draft, its destination) does not exist for a text
+  that comes from another program.
+- **Linux.** No helper (Wayland does not let a program watch another's
+  clipboard; X11 is not worth the special cases); `cayenslate --panel` with the
+  user's own shortcut (`spec/development.md`).

@@ -167,7 +167,10 @@ request and one answer per connection, a `Handler` trait that the `ui` crate
 implements (`translate_ipc.rs`, which hands each command to the chat window
 and answers from the same `Translator`). `cli.rs` is `cayenchat translate` /
 `cayenslate`, a client of that door that starts no GUI; `cli_link.rs` makes the
-macOS `cayenslate` link.
+macOS `cayenslate` link. `copy_helper.rs` (with `copy_helper/macos.rs` and
+`copy_helper/windows.rs`) is `cayenchat copy-helper`, the clipboard watcher the
+app starts as a child process (#1179, D102): the double-copy decision is
+`DoubleCopy`, the clipboard of each system is a `Source`.
 
 ### app
 
