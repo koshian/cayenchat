@@ -2,16 +2,21 @@
 //! The background worker: one thread, one request at a time, a bounded queue.
 //!
 //! The thread starts with the first request and ends when the [`Translator`]
-//! is dropped. It loads the model when a request needs it and drops it after
-//! [`IDLE_UNLOAD`] without one, so a model nobody uses holds no memory.
+//! is dropped. It loads the model a request names when it needs it and drops
+//! it after [`IDLE_UNLOAD`] without one, so a model nobody uses holds no
+//! memory. At most one model is loaded: a request for another model drops the
+//! loaded one first, so the memory never holds two (a 31B next to an 8B would
+//! be more than most machines have), and requests for the same model, from
+//! whichever use, share the one that is loaded (#1189).
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::model::ModelStore;
+use crate::model::{ModelId, ModelStore};
 use crate::{CancelToken, Error, IDLE_UNLOAD, MAX_QUEUED, Request, prompt};
 
 /// A loaded model that can translate. Dropped when it has been idle.
@@ -19,7 +24,7 @@ pub(crate) trait Backend {
     fn translate(&mut self, request: &Request, cancel: &CancelToken) -> Result<String, Error>;
 }
 
-type Loader = Box<dyn Fn() -> Result<Box<dyn Backend>, Error> + Send>;
+type Loader = Box<dyn Fn(ModelId) -> Result<Box<dyn Backend>, Error> + Send>;
 type Done = Box<dyn FnOnce(Result<String, Error>) + Send>;
 
 struct Job {
@@ -44,18 +49,25 @@ struct Shared {
 /// loaded until the first request.
 pub struct Translator {
     shared: Arc<Shared>,
-    store: Option<ModelStore>,
+    /// The directory the model files are in; `None` for a translator that
+    /// has no files (`from_fn`).
+    directory: Option<PathBuf>,
     // Taken by the thread when it starts.
     loader: Mutex<Option<(Loader, Duration)>>,
 }
 
 impl Translator {
-    /// A translator for the model in `store`, with the llama.cpp engine when
-    /// this build has one.
-    pub fn new(store: ModelStore) -> Self {
-        let path = store.path();
-        let loader: Loader = Box::new(move || crate::engine_loader(&path));
-        Self::build(Some(store), loader, IDLE_UNLOAD)
+    /// A translator for the models in `directory`, with the llama.cpp engine
+    /// when this build has one.
+    pub fn new(directory: impl Into<PathBuf>) -> Self {
+        let directory = directory.into();
+        let loader: Loader = {
+            let directory = directory.clone();
+            Box::new(move |model| {
+                crate::engine_loader(&ModelStore::for_model(&directory, model).path())
+            })
+        };
+        Self::build(Some(directory), loader, IDLE_UNLOAD)
     }
 
     /// A translator that answers with `translate` instead of a model, for a
@@ -74,7 +86,7 @@ impl Translator {
             }
         }
         let translate = Arc::new(translate);
-        let loader: Loader = Box::new(move || Ok(Box::new(Function(translate.clone()))));
+        let loader: Loader = Box::new(move |_| Ok(Box::new(Function(translate.clone()))));
         Self::build(None, loader, IDLE_UNLOAD)
     }
 
@@ -83,13 +95,13 @@ impl Translator {
         Self::build(None, loader, idle)
     }
 
-    fn build(store: Option<ModelStore>, loader: Loader, idle: Duration) -> Self {
+    fn build(directory: Option<PathBuf>, loader: Loader, idle: Duration) -> Self {
         Self {
             shared: Arc::new(Shared {
                 queue: Mutex::default(),
                 wake: Condvar::new(),
             }),
-            store,
+            directory,
             loader: Mutex::new(Some((loader, idle))),
         }
     }
@@ -105,15 +117,14 @@ impl Translator {
         cancel: CancelToken,
         done: impl FnOnce(Result<String, Error>) + Send + 'static,
     ) -> Result<(), Error> {
-        if !crate::engine_available() && self.store.is_some() {
-            return Err(Error::Unavailable);
-        }
-        if self
-            .store
-            .as_ref()
-            .is_some_and(|store| !store.is_installed())
-        {
-            return Err(Error::NoModel);
+        if let Some(directory) = &self.directory {
+            if !crate::engine_available() {
+                return Err(Error::Unavailable);
+            }
+            let model = request.model.unwrap_or_default();
+            if !ModelStore::for_model(directory, model).is_installed() {
+                return Err(Error::NoModel);
+            }
         }
         prompt::segments(&request)?;
         let mut queue = self.shared.queue.lock().unwrap();
@@ -161,7 +172,7 @@ impl Drop for Translator {
 }
 
 fn run(shared: &Shared, loader: Loader, idle: Duration) {
-    let mut backend: Option<Box<dyn Backend>> = None;
+    let mut backend: Option<Loaded> = None;
     loop {
         let job = {
             let mut queue = shared.queue.lock().unwrap();
@@ -192,15 +203,26 @@ fn run(shared: &Shared, loader: Loader, idle: Duration) {
     }
 }
 
-fn translate(
-    backend: &mut Option<Box<dyn Backend>>,
-    loader: &Loader,
-    job: &Job,
-) -> Result<String, Error> {
-    if backend.is_none() {
-        *backend = Some(loader()?);
+/// The model in memory and which one it is.
+struct Loaded {
+    model: ModelId,
+    backend: Box<dyn Backend>,
+}
+
+fn translate(backend: &mut Option<Loaded>, loader: &Loader, job: &Job) -> Result<String, Error> {
+    let model = job.request.model.unwrap_or_default();
+    if backend.as_ref().is_some_and(|loaded| loaded.model != model) {
+        // Freed before the next one is read, so the two are never in memory
+        // together, and a failed load leaves nothing half loaded.
+        *backend = None;
     }
-    let loaded = backend.as_mut().expect("loaded above");
+    if backend.is_none() {
+        *backend = Some(Loaded {
+            model,
+            backend: loader(model)?,
+        });
+    }
+    let loaded = &mut backend.as_mut().expect("loaded above").backend;
     // A panic in the engine must not take the worker, and with it every later
     // request, down; the model is dropped and loaded again next time.
     match catch_unwind(AssertUnwindSafe(|| {
@@ -224,6 +246,7 @@ mod tests {
 
     use super::*;
     use crate::Language;
+    use crate::model::ModelId;
 
     struct Echo {
         gate: Option<Arc<(Mutex<bool>, Condvar)>>,
@@ -257,11 +280,12 @@ mod tests {
             text: text.into(),
             source: None,
             target: Some(Language::English),
+            model: None,
         }
     }
 
     fn echo(loads: Arc<AtomicUsize>, gate: Option<Arc<(Mutex<bool>, Condvar)>>) -> Loader {
-        Box::new(move || {
+        Box::new(move |_| {
             loads.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(Echo { gate: gate.clone() }))
         })
@@ -378,5 +402,120 @@ mod tests {
         drop(translator);
         assert_eq!(waiting.recv().unwrap(), Err(Error::Cancelled));
         *gate.0.lock().unwrap() = true;
+    }
+
+    /// A loader that records which models were loaded and how many are in
+    /// memory at once, and a backend that says which model answered.
+    struct Memory {
+        loaded: Mutex<Vec<ModelId>>,
+        live: AtomicUsize,
+        most_live: AtomicUsize,
+    }
+
+    struct Named {
+        model: ModelId,
+        memory: Arc<Memory>,
+    }
+
+    impl Drop for Named {
+        fn drop(&mut self) {
+            self.memory.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Backend for Named {
+        fn translate(&mut self, request: &Request, _: &CancelToken) -> Result<String, Error> {
+            Ok(format!("{}>{}", self.model.code(), request.text))
+        }
+    }
+
+    fn named(memory: Arc<Memory>, fail: Option<ModelId>) -> Loader {
+        Box::new(move |model| {
+            if fail == Some(model) {
+                return Err(Error::Engine("out of memory".into()));
+            }
+            memory.loaded.lock().unwrap().push(model);
+            let live = memory.live.fetch_add(1, Ordering::SeqCst) + 1;
+            memory.most_live.fetch_max(live, Ordering::SeqCst);
+            Ok(Box::new(Named {
+                model,
+                memory: memory.clone(),
+            }))
+        })
+    }
+
+    fn memory() -> Arc<Memory> {
+        Arc::new(Memory {
+            loaded: Mutex::default(),
+            live: AtomicUsize::new(0),
+            most_live: AtomicUsize::new(0),
+        })
+    }
+
+    fn ask_model(
+        translator: &Translator,
+        text: &str,
+        model: Option<ModelId>,
+    ) -> Result<String, Error> {
+        let (tx, rx) = mpsc::channel();
+        let mut request = request(text);
+        request.model = model;
+        translator
+            .submit(request, CancelToken::new(), move |result| {
+                let _ = tx.send(result);
+            })
+            .unwrap();
+        rx.recv().unwrap()
+    }
+
+    #[test]
+    fn requests_for_the_same_model_share_it_and_none_is_the_default() {
+        let memory = memory();
+        let translator = Translator::with_loader(named(memory.clone(), None), IDLE_UNLOAD);
+        assert_eq!(ask_model(&translator, "a", None), Ok("0.8b>a".into()));
+        assert_eq!(
+            ask_model(&translator, "b", Some(ModelId::Plamo0_8b)),
+            Ok("0.8b>b".into())
+        );
+        assert_eq!(*memory.loaded.lock().unwrap(), [ModelId::Plamo0_8b]);
+    }
+
+    #[test]
+    fn another_model_replaces_the_loaded_one_and_never_sits_beside_it() {
+        let memory = memory();
+        let translator = Translator::with_loader(named(memory.clone(), None), IDLE_UNLOAD);
+        assert_eq!(ask_model(&translator, "a", None), Ok("0.8b>a".into()));
+        assert_eq!(
+            ask_model(&translator, "b", Some(ModelId::Plamo8b)),
+            Ok("8b>b".into())
+        );
+        assert_eq!(ask_model(&translator, "c", None), Ok("0.8b>c".into()));
+        assert_eq!(
+            *memory.loaded.lock().unwrap(),
+            [ModelId::Plamo0_8b, ModelId::Plamo8b, ModelId::Plamo0_8b]
+        );
+        assert_eq!(memory.most_live.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_model_that_fails_to_load_leaves_the_others_usable() {
+        let memory = memory();
+        let translator =
+            Translator::with_loader(named(memory.clone(), Some(ModelId::Plamo31b)), IDLE_UNLOAD);
+        assert_eq!(ask_model(&translator, "a", None), Ok("0.8b>a".into()));
+        assert!(matches!(
+            ask_model(&translator, "b", Some(ModelId::Plamo31b)),
+            Err(Error::Engine(_))
+        ));
+        assert_eq!(ask_model(&translator, "c", None), Ok("0.8b>c".into()));
+    }
+
+    #[test]
+    fn a_model_that_is_not_downloaded_is_refused_at_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let translator = Translator::new(directory.path());
+        let refused = translator.submit(request("a"), CancelToken::new(), |_| {});
+        // No engine in this build, or no file: either way nothing is queued.
+        assert!(matches!(refused, Err(Error::Unavailable | Error::NoModel)));
     }
 }

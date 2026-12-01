@@ -8,12 +8,14 @@
 //! - [`prompt`]: the PFML3 prompt as segments, so the engine can map special
 //!   tokens to ids and tokenize the user's text *without* special-token
 //!   parsing (a `<|plamo:msg|>` inside a chat line cannot reshape the prompt).
-//! - [`model`] and [`download`]: the one model file the app uses, where it is
+//! - [`model`] and [`download`]: the model files the app uses (four sizes, one
+//!   chosen per use, #1189), where each is
 //!   kept, and a resumable, SHA-256 checked download of it. The model is never
 //!   bundled.
-//! - [`Translator`]: a background worker that owns the model, loads it when it
-//!   is first needed, releases it after a while without use, and runs one
-//!   request at a time. A request names its source and target language and can
+//! - [`Translator`]: a background worker that owns the model, loads the one a
+//!   request names when it is first needed (a request for another model
+//!   releases the loaded one first, so one model is in memory at a time),
+//!   releases it after a while without use, and runs one request at a time. A request names its source and target language and can
 //!   be cancelled at any moment (the second pull request, "translate and
 //!   send", uses both).
 //!
@@ -36,6 +38,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+pub use model::ModelId;
 pub use worker::Translator;
 
 /// Longest text one request may translate, in bytes. An IRC line is at most a
@@ -195,11 +198,15 @@ mod locale_tests {
 /// switching (Japanese into English and the reverse); that is meant for
 /// Japanese and English only, so a text in another language needs a target,
 /// and it cannot be combined with a `source` (the request is `BadInput`).
+///
+/// A `model` of `None` is the caller's to resolve (the settings of the use
+/// it belongs to, #1189); the [`Translator`] reads it as the default model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub text: String,
     pub source: Option<Language>,
     pub target: Option<Language>,
+    pub model: Option<ModelId>,
 }
 
 /// What can go wrong with a request. The messages are for logs; the UI shows
