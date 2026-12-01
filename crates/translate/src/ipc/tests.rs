@@ -321,3 +321,33 @@ fn the_door_opens_again_with_an_answer_still_awaited() {
     assert_eq!(translate(&path, &request("new")).unwrap(), "NEW");
     drop(again);
 }
+
+#[test]
+fn the_door_does_not_open_before_the_old_connection_is_released() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = endpoint(directory.path());
+    let (entered, reached) = mpsc::channel();
+    let (door, cancel) = mpsc::channel::<()>();
+    let waiting = Arc::new(Waiting {
+        entered: Mutex::new(entered),
+        cancel: Mutex::new(cancel),
+    });
+    let server = Server::start(&path, waiting).unwrap();
+    let old_client = {
+        let path = path.clone();
+        thread::spawn(move || translate(&path, &request("old")))
+    };
+    reached.recv().unwrap();
+    // The old handler still holds its answer: the endpoint is not released,
+    // so the next door is not opened (instead of racing the old handle).
+    drop(server);
+    let handler = Arc::new(Echo(Mutex::default()));
+    let early = Server::start_waiting(&path, handler.clone(), Duration::from_millis(50));
+    assert_eq!(early.err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
+    // Once the old handler has answered, the door opens.
+    drop(door);
+    let again = Server::start(&path, handler).unwrap();
+    assert!(old_client.join().unwrap().is_err());
+    assert_eq!(translate(&path, &request("new")).unwrap(), "NEW");
+    drop(again);
+}

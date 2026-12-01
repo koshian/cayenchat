@@ -4861,9 +4861,10 @@ stays in the app (D098); the command and any helper only hand text over.
   switched off, not even once it is switched on again (that opens a new door).
   Stopping and opening again are ordered in `cayenchat_translate::ipc`:
   `Server::start` first waits (at most 5 seconds; aborted connections end within
-  moments) until the connections of the previous server at the same path have
-  closed their handles, so the next endpoint (Windows' first pipe instance) is
-  made after the old one is released, and the app does not retry.
+  moments) until the accept thread and the connections of the previous server
+  at the same path have closed their handles, so the next endpoint (Windows'
+  first pipe instance) is made after the old one is released, and the app does
+  not retry. When they do not end in time it does not open (an error, logged).
 - **Two operations.** `translate` (answer with the translation) and `panel`
   (open the translation window with the text, already being translated; no
   answer text). The model's input is the request's text and nothing else (no
@@ -4895,8 +4896,8 @@ stays in the app (D098); the command and any helper only hand text over.
 - **Distribution.** The Linux package's postinst makes a `cayenslate` link
   next to `cayenchat` only where nothing is (a file, directory or another
   link there is left alone); on macOS the Experimental tab makes and removes
-  only a link that is known to lead to the running executable (its target,
-  read from the link's own directory, is that path). Anything else is never
+  only a link that is known to lead to the running executable (the file
+  system resolves it, from the link's own directory, to that file). Anything else is never
   touched, by making or by removing: another installation's link, a link
   whose target is gone or cannot be checked, a regular file. The tab only
   says that another `cayenslate` is there; a link left behind by a moved app

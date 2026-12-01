@@ -37,13 +37,20 @@ pub fn link_path() -> Option<PathBuf> {
 pub fn status(link: &Path, executable: &Path) -> Status {
     match std::fs::symlink_metadata(link) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Status::Missing,
-        Ok(metadata) if metadata.file_type().is_symlink() => match std::fs::read_link(link) {
-            // A relative target is relative to the link's directory.
-            Ok(target) if link.parent().unwrap_or(Path::new("")).join(&target) == executable => {
-                Status::Installed
+        // The file system resolves the link (a relative target from the
+        // link's directory); only a link that is seen to reach this very
+        // executable is ours. Whatever cannot be resolved or checked (a
+        // missing or unreadable target, a path that merely looks the same)
+        // is not.
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            match (
+                std::fs::canonicalize(link),
+                std::fs::canonicalize(executable),
+            ) {
+                (Ok(reached), Ok(own)) if reached == own => Status::Installed,
+                _ => Status::Occupied,
             }
-            _ => Status::Occupied,
-        },
+        }
         // Not a link, or not even readable: not ours.
         _ => Status::Occupied,
     }
@@ -86,35 +93,43 @@ mod tests {
         assert!(std::fs::symlink_metadata(link).is_ok());
     }
 
+    /// An executable file at `directory/name/CayenChat`.
+    fn executable(directory: &Path, name: &str) -> PathBuf {
+        let path = directory.join(name).join("CayenChat");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        path
+    }
+
     #[test]
     fn only_a_link_to_this_executable_is_made_and_removed() {
         let directory = tempfile::tempdir().unwrap();
         let link = directory.path().join("bin").join("cayenslate");
-        let app = Path::new("/Applications/CayenChat");
-        assert_eq!(status(&link, app), Status::Missing);
-        install(&link, app).unwrap();
-        assert_eq!(status(&link, app), Status::Installed);
+        let app = executable(directory.path(), "Here");
+        assert_eq!(status(&link, &app), Status::Missing);
+        install(&link, &app).unwrap();
+        assert_eq!(status(&link, &app), Status::Installed);
         assert_eq!(std::fs::read_link(&link).unwrap(), app);
-        install(&link, app).unwrap();
-        // The app moved: the old link is not ours to replace or remove.
-        assert_kept(&link, Path::new("/Elsewhere/CayenChat"));
-        remove(&link, app).unwrap();
-        assert_eq!(status(&link, app), Status::Missing);
-        remove(&link, app).unwrap();
+        install(&link, &app).unwrap();
+        remove(&link, &app).unwrap();
+        assert_eq!(status(&link, &app), Status::Missing);
+        remove(&link, &app).unwrap();
 
-        // A relative link to this executable is read from the link's directory.
-        let bin = directory.path().join("bin");
-        let relative = directory.path().join("Here").join("CayenChat");
+        // A relative link that reaches it is read from the link's directory.
         std::os::unix::fs::symlink("../Here/CayenChat", &link).unwrap();
-        assert_eq!(
-            status(&link, &bin.join("../Here/CayenChat")),
-            Status::Installed
-        );
-        assert_eq!(status(&link, &relative), Status::Occupied);
+        assert_eq!(status(&link, &app), Status::Installed);
+        remove(&link, &app).unwrap();
+        assert_eq!(status(&link, &app), Status::Missing);
+
+        // A path that only looks the same, but cannot be reached.
+        let mut shaped = app.clone().into_os_string();
+        shaped.push("/");
+        std::os::unix::fs::symlink(&shaped, &link).unwrap();
+        assert_kept(&link, &app);
         std::fs::remove_file(&link).unwrap();
 
         std::fs::write(&link, "mine").unwrap();
-        assert_kept(&link, app);
+        assert_kept(&link, &app);
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "mine");
     }
 
@@ -122,20 +137,18 @@ mod tests {
     fn a_link_to_another_installation_is_kept() {
         let directory = tempfile::tempdir().unwrap();
         let link = directory.path().join("cayenslate");
-        let app = Path::new("/Applications/CayenChat");
-        let other = directory.path().join("Other").join("CayenChat");
-        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
-        std::fs::write(&other, "").unwrap();
+        let app = executable(directory.path(), "Here");
+        let other = executable(directory.path(), "Other");
         std::os::unix::fs::symlink(&other, &link).unwrap();
-        assert_kept(&link, app);
+        assert_kept(&link, &app);
         assert_eq!(std::fs::read_link(&link).unwrap(), other);
         // The same relative to the link's directory, and one that leads nowhere.
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink("Other/CayenChat", &link).unwrap();
-        assert_kept(&link, app);
+        assert_kept(&link, &app);
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink("/usr/bin/other", &link).unwrap();
-        assert_kept(&link, app);
+        assert_kept(&link, &app);
     }
 
     #[test]
@@ -143,17 +156,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let link = directory.path().join("cayenslate");
-        let app = Path::new("/Applications/CayenChat");
-        let closed = directory.path().join("Closed");
-        std::fs::create_dir(&closed).unwrap();
-        std::fs::write(closed.join("CayenChat"), "").unwrap();
-        std::os::unix::fs::symlink("Closed/CayenChat", &link).unwrap();
-        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
-        assert_kept(&link, app);
-        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(
-            std::fs::read_link(&link).unwrap(),
-            Path::new("Closed/CayenChat")
-        );
+        // The link's text equals this executable's path, but the directory
+        // in between cannot be searched, so it is not seen to reach it.
+        let app = executable(directory.path(), "Closed");
+        std::os::unix::fs::symlink(&app, &link).unwrap();
+        let closed = app.parent().unwrap();
+        std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_kept(&link, &app);
+        std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), app);
     }
 }

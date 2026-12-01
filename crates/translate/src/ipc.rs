@@ -112,48 +112,87 @@ impl Drop for Slot {
 /// closed). A server that is started at the same place waits for them.
 #[derive(Default)]
 struct Active {
-    count: Mutex<usize>,
+    state: Mutex<Counts>,
     ended: Condvar,
+}
+
+#[derive(Default)]
+struct Counts {
+    /// Connections being served (at most `MAX_CONNECTIONS`).
+    connections: usize,
+    /// The accept thread, which holds the listening handle.
+    listeners: usize,
 }
 
 impl Active {
     /// Counts one more unless `MAX_CONNECTIONS` are being served.
     fn enter(self: &Arc<Self>) -> Option<Count> {
-        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
-        if *count >= MAX_CONNECTIONS {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.connections >= MAX_CONNECTIONS {
             return None;
         }
-        *count += 1;
-        Some(Count(self.clone()))
+        state.connections += 1;
+        Some(Count {
+            active: self.clone(),
+            listener: false,
+        })
     }
 
-    /// Waits until no connection is left, for at most `limit`.
-    fn wait_idle(&self, limit: Duration) {
-        let count = self.count.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self
+    /// Counts the accept thread, until the guard is dropped.
+    fn listen(self: &Arc<Self>) -> Count {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .listeners += 1;
+        Count {
+            active: self.clone(),
+            listener: true,
+        }
+    }
+
+    /// Waits until no connection and no accept thread is left, for at most
+    /// `limit`; false when something still holds the endpoint.
+    fn wait_idle(&self, limit: Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, _) = self
             .ended
-            .wait_timeout_while(count, limit, |count| *count > 0);
+            .wait_timeout_while(state, limit, |state| {
+                state.connections > 0 || state.listeners > 0
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        state.connections == 0 && state.listeners == 0
     }
 }
 
-/// One connection counted in [`Active`]; given back when dropped.
-struct Count(Arc<Active>);
+/// One connection (or the accept thread) counted in [`Active`]; given back
+/// when dropped.
+struct Count {
+    active: Arc<Active>,
+    listener: bool,
+}
 
 impl Drop for Count {
     fn drop(&mut self) {
-        *self.0.count.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        self.0.ended.notify_all();
+        let mut state = self.active.state.lock().unwrap_or_else(|e| e.into_inner());
+        if self.listener {
+            state.listeners -= 1;
+        } else {
+            state.connections -= 1;
+        }
+        drop(state);
+        self.active.ended.notify_all();
     }
 }
 
 /// The connections of the server that last listened at each path. Stopping
 /// and opening again happen here, in order: [`Server::start`] first waits
-/// for the connections of the previous server of its path to end (they are
-/// aborted when it closes, so this is short), so the endpoint is released
-/// before the next one is made.
+/// for the accept thread and the connections of the previous server of its
+/// path to end (they are aborted when it closes, so this is short), so the
+/// endpoint is released before the next one is made. When something does
+/// not end in time, the new server is not opened.
 static PREVIOUS: LazyLock<Mutex<HashMap<PathBuf, Arc<Active>>>> = LazyLock::new(Mutex::default);
 
-/// Longest wait for the previous server's connections.
+/// Longest wait for the previous server's accept thread and connections.
 const RELEASE_WAIT: Duration = Duration::from_secs(5);
 
 /// A connection with its slot. The slot is declared first so it is given back
@@ -286,13 +325,22 @@ impl Server {
     /// Starts listening at `path` (a socket path, or a pipe name on Windows).
     /// Fails when another process already listens there.
     pub fn start(path: &Path, handler: Arc<dyn Handler>) -> io::Result<Self> {
+        Self::start_waiting(path, handler, RELEASE_WAIT)
+    }
+
+    fn start_waiting(path: &Path, handler: Arc<dyn Handler>, wait: Duration) -> io::Result<Self> {
         let previous = PREVIOUS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(path)
             .cloned();
-        if let Some(previous) = previous {
-            previous.wait_idle(RELEASE_WAIT);
+        if let Some(previous) = previous
+            && !previous.wait_idle(wait)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the previous translation socket is still closing",
+            ));
         }
         let listener = Arc::new(platform::bind(path)?);
         let active = Arc::new(Active::default());
@@ -309,9 +357,16 @@ impl Server {
         let (stop, connections) = (shared.stop.clone(), shared.connections.clone());
         let thread = {
             let listener = listener.clone();
+            let held = shared.active.listen();
             thread::Builder::new()
                 .name("translate-ipc".into())
-                .spawn(move || accept_loop(&listener, &shared))?
+                .spawn(move || {
+                    let _held = held;
+                    accept_loop(&listener, &shared);
+                    // The handle is released before the thread is counted out.
+                    drop(listener);
+                    drop(shared);
+                })?
         };
         Ok(Self {
             stop,
@@ -335,11 +390,19 @@ impl Drop for Server {
                 abort();
             }
         }
-        let woken = self.listener.wake();
         if let Some(thread) = self.thread.take() {
-            // A thread that could not be woken stays blocked in `accept`
-            // (until the process ends) rather than blocking the caller.
-            if woken {
+            // The connection that wakes `accept` can fail while the pipe has
+            // no free instance (a Windows client took the last one), so it
+            // is repeated until the thread has ended and released its handle.
+            // A thread that cannot be woken stays blocked in `accept` (the
+            // next `start` at this path then refuses to open) rather than
+            // blocking the caller for good.
+            let deadline = std::time::Instant::now() + RELEASE_WAIT;
+            while !thread.is_finished() && std::time::Instant::now() < deadline {
+                self.listener.wake();
+                thread::sleep(Duration::from_millis(5));
+            }
+            if thread.is_finished() {
                 let _ = thread.join();
             }
         }
