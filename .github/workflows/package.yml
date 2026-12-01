@@ -323,20 +323,21 @@ jobs:
       # The presets above depend on llama.cpp's internal variable names. If a
       # newer llama.cpp renames them, the preset is ignored and the build
       # silently targets the runner's CPU, so the build output is checked: the
-      # real "no<feature>" probes must have run, and ggml-cpu must be compiled
-      # with -U__ARM_FEATURE_* for dotprod, i8mm, SVE and SME and with no
-      # -D__ARM_FEATURE_* for them (FMA is forwarded with -D).
+      # real "no<feature>" probes must have run, and ggml-cpu, in the
+      # configuration that was compiled, must undefine __ARM_FEATURE_* for
+      # dotprod, i8mm, SVE and SME, define none of them, and define FMA. The
+      # job fails if the expected files cannot be identified.
       - name: Check the build is baseline ARMv8
         shell: bash
         run: |
           set -euo pipefail
           # find can fail on over-long paths below the build directory
-          cache=$(find target -name CMakeCache.txt -path '*llama-cpp-sys-2*' 2>/dev/null | head -n 1 || true)
-          if [ -z "$cache" ]; then
-            echo "::error::CMakeCache.txt of llama-cpp-sys-2 not found; build directories:"
-            ls -d target/*/build/llama-cpp-sys-2-* target/*/build/llama-cpp-sys-2-*/out/* || true
+          mapfile -t caches < <(find target -name CMakeCache.txt -path '*llama-cpp-sys-2*' 2>/dev/null || true)
+          if [ "${#caches[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one CMakeCache.txt of llama-cpp-sys-2, found ${#caches[@]}: ${caches[*]:-}"
             exit 1
           fi
+          cache=${caches[0]}
           out=$(dirname "$cache")
           echo "== $cache"
           grep -E 'GGML_NATIVE|GGML_MACHINE_SUPPORTS' "$cache" || true
@@ -346,34 +347,33 @@ jobs:
             grep -Eq "^GGML_MACHINE_SUPPORTS_no$tag:[A-Z]+=(ON|TRUE|1)$" "$cache" || { echo "::error::the no$tag probe did not run (llama.cpp renamed its variables?)"; fail=1; }
           done
           grep -Eq '^GGML_MACHINE_SUPPORTS_fma:[A-Z]+=(ON|TRUE|1)$' "$cache" || { echo "::error::fma was not ON"; fail=1; }
-          # Compile flags of ggml-cpu (Visual Studio project, Ninja or Makefile)
-          files=$(find "$out" \( -name 'ggml-cpu*.vcxproj' -o -name flags.make -o -name build.ninja \) | tr '\n' ' ')
-          [ -n "$files" ] || { echo "::error::no ggml-cpu compile flags found under $out"; exit 1; }
-          echo "== compile flags (lines mentioning __ARM_FEATURE)"
-          # shellcheck disable=SC2086
-          grep -h __ARM_FEATURE_ $files | cut -c1-400 | sort -u || true
-          # One "U name" or "D name" per token: a -U/-D/\U/\D prefix says which
-          # it is; a bare name in a Visual Studio project is a define, unless
-          # it is on an Undefine... line.
-          flags=$(
-            # shellcheck disable=SC2086
-            grep -h __ARM_FEATURE_ $files | while read -r line; do
-              for tok in $(grep -o -E '([-/][DU])?__ARM_FEATURE_[A-Z0-9_]+' <<<"$line"); do
-                case $tok in
-                  [-/]U*) echo "U ${tok#??}" ;;
-                  [-/]D*) echo "D ${tok#??}" ;;
-                  *) case $line in *Undefine*) echo "U $tok" ;; *) echo "D $tok" ;; esac ;;
-                esac
-              done
-            done | sort -u
-          )
-          echo "== interpreted"
-          echo "$flags"
-          for feature in DOTPROD MATMUL_INT8 SVE SME; do
-            grep -qx "U __ARM_FEATURE_$feature" <<<"$flags" || { echo "::error::__ARM_FEATURE_$feature is not undefined"; fail=1; }
-            if grep -qx "D __ARM_FEATURE_$feature" <<<"$flags"; then echo "::error::__ARM_FEATURE_$feature is defined"; fail=1; fi
+          # The compile flags come from the Visual Studio project of ggml-cpu
+          # itself and only from the configuration that was actually compiled
+          # (the one with objects in ggml-cpu.dir), so that settings left in
+          # another configuration or target cannot satisfy the check.
+          mapfile -t projs < <(find "$out" -name 'ggml-cpu.vcxproj')
+          [ "${#projs[@]}" -eq 1 ] || { echo "::error::expected exactly one ggml-cpu.vcxproj under $out, found ${#projs[@]}"; exit 1; }
+          proj=${projs[0]}
+          mapfile -t configs < <(find "$out" -path '*/ggml-cpu.dir/*' -name '*.obj' | sed -E 's#.*/ggml-cpu\.dir/([^/]+)/.*#\1#' | sort -u)
+          [ "${#configs[@]}" -ge 1 ] || { echo "::error::no compiled ggml-cpu objects found under $out"; exit 1; }
+          echo "== $proj, compiled configurations: ${configs[*]}"
+          banned='__ARM_FEATURE_(DOTPROD|MATMUL_INT8|SVE|SME)'
+          for cfg in "${configs[@]}"; do
+            lines=$(grep -E '<PreprocessorDefinitions>' "$proj" | grep -E "CMAKE_INTDIR=\\\\?\"$cfg\\\\?\"" || true)
+            [ -n "$lines" ] || { echo "::error::no compile definitions for $cfg in $proj"; fail=1; continue; }
+            echo "== $cfg definitions"
+            echo "$lines" | cut -c1-400
+            while IFS= read -r line; do
+              grep -q '__ARM_FEATURE_FMA' <<<"$line" || { echo "::error::__ARM_FEATURE_FMA is not defined for $cfg"; fail=1; }
+              if grep -Eq "$banned" <<<"$line"; then echo "::error::an ARM feature is defined for $cfg"; fail=1; fi
+            done <<<"$lines"
           done
-          grep -qx 'D __ARM_FEATURE_FMA' <<<"$flags" || { echo "::error::__ARM_FEATURE_FMA is not defined"; fail=1; }
+          undefs=$(grep -E '<UndefinePreprocessorDefinitions>' "$proj" || true)
+          echo "== undefines"
+          echo "$undefs"
+          for feature in DOTPROD MATMUL_INT8 SVE SME; do
+            grep -Eq "(^|[<>;])__ARM_FEATURE_$feature(;|<)" <<<"$undefs" || { echo "::error::__ARM_FEATURE_$feature is not undefined"; fail=1; }
+          done
           exit $fail
 
       # Pinned like cargo-deb: the notices are distributed, so a new release

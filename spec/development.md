@@ -396,9 +396,12 @@ the first, rustc uses the last, so the Rust code is generic) and
 read from the ref, so an older ref can still be built), which answers
 ggml's CPU probes in advance (no dotprod, i8mm, SVE or SME), so the binary
 runs on any ARMv8 CPU, a little slower where those exist. A job step checks
-`CMakeCache.txt` and the ggml-cpu compile flags after the build (`-U` for
-those four, no `-D`, FMA on) and fails otherwise, so a renamed llama.cpp
-variable cannot silently bring back a runner-CPU build. On x86_64 (Linux and
+the one `CMakeCache.txt` and, in `ggml-cpu.vcxproj`, only the configuration
+that was compiled (the one with objects in `ggml-cpu.dir`): the four
+features are undefined and not defined, FMA is defined. It fails otherwise,
+or when it cannot identify those files, so a renamed llama.cpp variable
+cannot silently bring back a runner-CPU build and another configuration or
+target cannot satisfy the check. On x86_64 (Linux and
 Windows) ggml enables AVX, AVX2, BMI2, FMA and F16C by default even without
 `GGML_NATIVE`, so the jobs set `GGML_SSE42`, `GGML_AVX`, `GGML_AVX2`,
 `GGML_BMI2`, `GGML_FMA` and `GGML_F16C` to `OFF`: the translation then runs on
