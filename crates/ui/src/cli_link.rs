@@ -43,11 +43,14 @@ pub fn status(link: &Path, executable: &Path) -> Status {
         // missing or unreadable target, a path that merely looks the same)
         // is not.
         Ok(metadata) if metadata.file_type().is_symlink() => {
+            // `canonicalize` may drop a trailing `/` (macOS `realpath`), so
+            // the target as written must also be reachable by itself.
             match (
+                std::fs::metadata(link),
                 std::fs::canonicalize(link),
                 std::fs::canonicalize(executable),
             ) {
-                (Ok(reached), Ok(own)) if reached == own => Status::Installed,
+                (Ok(_), Ok(reached), Ok(own)) if reached == own => Status::Installed,
                 _ => Status::Occupied,
             }
         }
