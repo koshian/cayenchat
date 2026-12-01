@@ -75,9 +75,9 @@ impl TranslatePanel {
     fn step_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let order = [
             self.from_button.clone(),
-            self.swap.clone(),
             self.pair.source.focus_handle(cx),
             self.into_button.clone(),
+            self.swap.clone(),
             self.pair.translated.focus_handle(cx),
             self.again.clone(),
             self.copy.clone(),
@@ -169,7 +169,7 @@ impl Render for TranslatePanel {
         );
         let swap = dialog::cancel_button(
             "translate-panel-swap",
-            format!("⇄ {}", i18n.text(Key::TranslatePanelSwap)),
+            format!("⇅ {}", i18n.text(Key::TranslatePanelSwap)),
             &self.swap,
             &theme,
             |this: &mut Self, _, cx| translate_pair::swap(this, cx),
@@ -249,8 +249,7 @@ impl Render for TranslatePanel {
                     .items_center()
                     .gap_2()
                     .child(i18n.text(Key::TranslateDialogOriginal))
-                    .child(from_button)
-                    .child(swap),
+                    .child(from_button),
             )
             .child(
                 div()
@@ -275,7 +274,9 @@ impl Render for TranslatePanel {
                                 .text_color(color)
                                 .child(status),
                         )
-                    }),
+                    })
+                    // At the right end of the translation heading.
+                    .child(div().ml_auto().child(swap)),
             )
             .child(
                 div()
