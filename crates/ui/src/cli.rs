@@ -16,7 +16,7 @@ use std::path::Path;
 use cayenchat_model::display;
 use cayenchat_storage::TranslationTarget;
 use cayenchat_translate::ipc;
-use cayenchat_translate::{Language, MAX_INPUT_BYTES, Request};
+use cayenchat_translate::{Language, MAX_INPUT_BYTES, ModelId, Request};
 
 /// The name the command is also known by, as a link or a copy of the
 /// executable (like `vi` and `view`).
@@ -51,12 +51,15 @@ struct Options {
     /// `Some(None)` is `--from auto`.
     from: Option<Option<Language>>,
     to: Option<Language>,
+    /// `None`: CayenChat's setting for what is asked (the default model, or
+    /// with `--panel` the translation window's).
+    model: Option<ModelId>,
     panel: bool,
 }
 
 const USAGE: &str = "\
-Usage: cayenslate [--from LANG] [--to LANG] [--panel]
-       cayenchat translate [--from LANG] [--to LANG] [--panel]
+Usage: cayenslate [--from LANG] [--to LANG] [--model MODEL] [--panel]
+       cayenchat translate [--from LANG] [--to LANG] [--model MODEL] [--panel]
 
 Translates the text read from standard input with the running CayenChat and
 writes the translation to standard output. CayenChat must be running with
@@ -66,6 +69,9 @@ Options:
   -f, --from LANG   language of the text: a code such as ja, en, zh-hans, or
                     auto to let the model detect it
   -t, --to LANG     language to translate into
+  -m, --model MODEL model to translate with: 0.8b, 2b, 8b or 31b (PLaMo 3
+                    Translate, Q4_K_M); it must be downloaded in CayenChat,
+                    or the command fails instead of using another one
   -p, --panel       open the text in CayenChat's translation window instead
                     of printing the translation
   -h, --help        show this help
@@ -73,12 +79,22 @@ Options:
 A language left out is the one of the experimental \"translate and send\"
 setting (Japanese into English by default). Use --from auto to have the
 language of the text detected.
+
+Without --model the translation uses the default model of CayenChat's
+settings, and with --panel the model of the translation window.
 ";
 
 fn language(code: &str) -> Result<Language, String> {
     Language::from_code(&code.to_ascii_lowercase()).ok_or_else(|| {
         let codes: Vec<&str> = Language::ALL.iter().map(|l| l.code()).collect();
         format!("unknown language \"{code}\" (one of {})", codes.join(" "))
+    })
+}
+
+fn model(code: &str) -> Result<ModelId, String> {
+    ModelId::from_code(&code.to_ascii_lowercase()).ok_or_else(|| {
+        let codes: Vec<&str> = ModelId::ALL.iter().map(|m| m.code()).collect();
+        format!("unknown model \"{code}\" (one of {})", codes.join(" "))
     })
 }
 
@@ -100,7 +116,14 @@ fn parse(args: &[OsString]) -> Result<Parsed, String> {
                     .next()
                     .and_then(|value| value.to_str())
                     .map(str::to_owned)
-                    .ok_or_else(|| format!("{name} needs a language")),
+                    .ok_or_else(|| {
+                        let what = if matches!(name, "-m" | "--model") {
+                            "a model"
+                        } else {
+                            "a language"
+                        };
+                        format!("{name} needs {what}")
+                    }),
             }
         };
         match name {
@@ -115,6 +138,7 @@ fn parse(args: &[OsString]) -> Result<Parsed, String> {
                 });
             }
             "-t" | "--to" => options.to = Some(language(&value(name)?)?),
+            "-m" | "--model" => options.model = Some(model(&value(name)?)?),
             _ => return Err(format!("unknown argument \"{arg}\"")),
         }
     }
@@ -228,6 +252,7 @@ pub fn run(
         text,
         source: from,
         target: Some(to),
+        model: options.model,
     };
     if options.panel {
         return match ipc::open_panel(path, &request) {

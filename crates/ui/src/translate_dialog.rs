@@ -17,6 +17,7 @@ use gpui::{prelude::*, *};
 
 use crate::localization::Key;
 use crate::translate_pair::{self, Host, Side, StatusKind, TranslatePair};
+use crate::translation::Use;
 use crate::{
     ChatWindow, FocusNextField, FocusPreviousField, Selection, TranslateAndSend, button_order,
     dialog, input::TextInput, theme,
@@ -96,7 +97,7 @@ impl Host for ChatWindow {
     }
 
     fn translator(&mut self, _: &mut Context<Self>) -> Option<Arc<Translator>> {
-        self.translation.translator(Self::translation_store)
+        self.translation.translator(Self::translation_directory)
     }
 }
 
@@ -109,7 +110,8 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.translation.ready() || self.dialog_open() {
+        let model = self.translation.model_for(Use::Send);
+        if !self.translation.usable(model) || self.dialog_open() {
             return;
         }
         let selection = self.state.selection();
@@ -133,7 +135,16 @@ impl ChatWindow {
         let (from, into) = self.translation.send_languages();
         let source = cx.new(|cx| TextInput::new_field("", &text, false, cx).bordered());
         let translated = cx.new(|cx| TextInput::new_field("", "", false, cx).bordered());
-        let pair = TranslatePair::new(source, translated, Some(from), Some(into), false, false, cx);
+        let pair = TranslatePair::new(
+            source,
+            translated,
+            Some(from),
+            Some(into),
+            model,
+            false,
+            false,
+            cx,
+        );
         self.server_menu = None;
         self.member_menu = None;
         self.channel_menu = None;

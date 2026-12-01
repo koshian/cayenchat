@@ -19,6 +19,7 @@ use futures_util::StreamExt;
 use gpui::*;
 
 use crate::ChatWindow;
+use crate::translation::Use;
 
 pub(crate) type Answer = mpsc::Sender<Result<String, Reason>>;
 
@@ -137,7 +138,17 @@ impl ChatWindow {
             let _ = answer.send(Err(Reason::Disabled));
             return;
         }
-        if !self.translation.ready() {
+        // The model the request names, else the settings' for what it asks
+        // for (the default model; the translation window's). One that is not
+        // downloaded is an error, never another model in its place (#1189).
+        let (purpose, request) = match command {
+            Command::Panel(request) => (Use::Panel, request),
+            Command::Translate(request) => (Use::Received, request),
+        };
+        let model = request
+            .model
+            .unwrap_or_else(|| self.translation.model_for(purpose));
+        if !self.translation.usable(model) {
             let reason = if !self.translation.enabled() {
                 Reason::Disabled
             } else if cayenchat_translate::engine_available() {
@@ -148,17 +159,21 @@ impl ChatWindow {
             let _ = answer.send(Err(reason));
             return;
         }
-        match command {
-            Command::Panel(request) => {
+        let request = Request {
+            model: Some(model),
+            ..request
+        };
+        match purpose {
+            Use::Panel => {
                 self.open_translate_panel_with(Some(request), cx);
                 let _ = answer.send(Ok(String::new()));
             }
-            Command::Translate(request) => self.translate_for_ipc(request, door, answer),
+            _ => self.translate_for_ipc(request, door, answer),
         }
     }
 
     fn translate_for_ipc(&mut self, request: Request, door: CancelToken, answer: Answer) {
-        let Some(translator) = self.translation.translator(Self::translation_store) else {
+        let Some(translator) = self.translation.translator(Self::translation_directory) else {
             let _ = answer.send(Err(Reason::NoModel));
             return;
         };

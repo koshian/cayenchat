@@ -19,7 +19,7 @@ use cayenchat_storage::{
     ChannelNumberModifier, DEFAULT_LINE_HEIGHT_PERCENT, LinuxDisplay, MAX_BACKGROUND_BLUR_RADIUS,
     MAX_LINE_HEIGHT_PERCENT, MIN_BACKGROUND_BLUR_RADIUS, MIN_LINE_HEIGHT_PERCENT, MIN_PANE_OPACITY,
     MIN_URL_TOOLTIP_OPACITY, NoticeKey, SendKey, Settings, TextKeyTheme, ThemeMode,
-    TranslateSendKey, TranslationTarget, UnreadLogPosition,
+    TranslateSendKey, TranslationModel, TranslationTarget, UnreadLogPosition,
 };
 use gpui::{prelude::*, *};
 
@@ -590,24 +590,52 @@ pub(crate) const EXPERIMENTAL: &[Item] = &[
     Item::note("auto-phrase-hint", Key::AutoPhraseHint),
 ];
 
-/// The target language row of the translation group (#1162). The switch and
-/// the model rows around it are their own widgets (`translation_settings`).
-pub(crate) const EXPERIMENTAL_TRANSLATION: &[Item] = &[Item::select(
-    "translation-target",
-    Key::TranslationTarget,
-    &[
-        option!(
-            Key::TranslationLangJa,
-            experimental.translation_target = TranslationTarget::Japanese
-        ),
-        option!(
-            Key::TranslationLangEn,
-            experimental.translation_target = TranslationTarget::English
-        ),
-    ],
-)
-.hint(Key::TranslationTargetHint)
-.enabled_when(|s| s.experimental.translation)];
+/// The target language row of the translation group (#1162) and the model
+/// that translates received messages (#1189), which the other two uses
+/// follow unless they name their own. The switch and the model list around
+/// them are their own widgets (`translation_settings`).
+pub(crate) const EXPERIMENTAL_TRANSLATION: &[Item] = &[
+    Item::select(
+        "translation-target",
+        Key::TranslationTarget,
+        &[
+            option!(
+                Key::TranslationLangJa,
+                experimental.translation_target = TranslationTarget::Japanese
+            ),
+            option!(
+                Key::TranslationLangEn,
+                experimental.translation_target = TranslationTarget::English
+            ),
+        ],
+    )
+    .hint(Key::TranslationTargetHint)
+    .enabled_when(|s| s.experimental.translation),
+    Item::select(
+        "translation-default-model",
+        Key::TranslationDefaultModel,
+        &[
+            option!(
+                Key::TranslationModelName08b,
+                experimental.translation_model = TranslationModel::Plamo0_8b
+            ),
+            option!(
+                Key::TranslationModelName2b,
+                experimental.translation_model = TranslationModel::Plamo2b
+            ),
+            option!(
+                Key::TranslationModelName8b,
+                experimental.translation_model = TranslationModel::Plamo8b
+            ),
+            option!(
+                Key::TranslationModelName31b,
+                experimental.translation_model = TranslationModel::Plamo31b
+            ),
+        ],
+    )
+    .hint(Key::TranslationDefaultModelHint)
+    .enabled_when(|s| s.experimental.translation),
+];
 
 /// The default languages of "translate and send" (#1167), separate from the
 /// target of received messages. The dialog opens with them and its own
@@ -645,7 +673,66 @@ pub(crate) const EXPERIMENTAL_TRANSLATE_SEND: &[Item] = &[
     )
     .hint(Key::TranslateSendTargetHint)
     .enabled_when(|s| s.experimental.translation),
+    Item::select(
+        "translate-send-model",
+        Key::TranslateSendModel,
+        &[
+            option!(
+                Key::TranslationModelFollowDefault,
+                experimental.translate_send_model = None
+            ),
+            option!(
+                Key::TranslationModelName08b,
+                experimental.translate_send_model = Some(TranslationModel::Plamo0_8b)
+            ),
+            option!(
+                Key::TranslationModelName2b,
+                experimental.translate_send_model = Some(TranslationModel::Plamo2b)
+            ),
+            option!(
+                Key::TranslationModelName8b,
+                experimental.translate_send_model = Some(TranslationModel::Plamo8b)
+            ),
+            option!(
+                Key::TranslationModelName31b,
+                experimental.translate_send_model = Some(TranslationModel::Plamo31b)
+            ),
+        ],
+    )
+    .hint(Key::TranslateSendModelHint)
+    .enabled_when(|s| s.experimental.translation),
 ];
+
+/// The model the translation window starts with (#1189). Its own choice in
+/// the window changes that window only.
+pub(crate) const EXPERIMENTAL_TRANSLATE_PANEL: &[Item] = &[Item::select(
+    "translate-panel-model",
+    Key::TranslatePanelModelSetting,
+    &[
+        option!(
+            Key::TranslationModelFollowDefault,
+            experimental.translate_panel_model = None
+        ),
+        option!(
+            Key::TranslationModelName08b,
+            experimental.translate_panel_model = Some(TranslationModel::Plamo0_8b)
+        ),
+        option!(
+            Key::TranslationModelName2b,
+            experimental.translate_panel_model = Some(TranslationModel::Plamo2b)
+        ),
+        option!(
+            Key::TranslationModelName8b,
+            experimental.translate_panel_model = Some(TranslationModel::Plamo8b)
+        ),
+        option!(
+            Key::TranslationModelName31b,
+            experimental.translate_panel_model = Some(TranslationModel::Plamo31b)
+        ),
+    ],
+)
+.hint(Key::TranslatePanelModelSettingHint)
+.enabled_when(|s| s.experimental.translation)];
 
 /// The copy-twice helper's switch (#1179). Only where the helper exists.
 pub(crate) const EXPERIMENTAL_COPY_HELPER: &[Item] = &[Item::toggle(
@@ -801,6 +888,7 @@ const TABLES: &[&[Item]] = &[
     EXPERIMENTAL,
     EXPERIMENTAL_TRANSLATION,
     EXPERIMENTAL_TRANSLATE_SEND,
+    EXPERIMENTAL_TRANSLATE_PANEL,
     EXPERIMENTAL_COPY_HELPER,
     APPLICATION_WINDOW,
     APPLICATION_BEHAVIOR,
@@ -1185,6 +1273,17 @@ mod tests {
                 Key::TranslationSwitchHint,
                 Key::TranslationTargetHint,
                 Key::TranslationModelHint,
+                Key::TranslationDefaultModel,
+                Key::TranslationDefaultModelHint,
+                Key::TranslateSendModel,
+                Key::TranslateSendModelHint,
+                Key::TranslatePanelModelSetting,
+                Key::TranslatePanelModelSettingHint,
+                Key::TranslationModelFollowDefault,
+                Key::TranslationModelName08b,
+                Key::TranslationModelName31b,
+                Key::TranslatePanelModel,
+                Key::TranslatePanelModelMissing,
                 Key::TranslationLicenseIntro,
                 Key::TranslationLicenseAccept,
                 Key::TranslateButton,
