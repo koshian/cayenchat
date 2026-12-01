@@ -4646,6 +4646,27 @@ translation engine.
   built for baseline ARMv8 (`spec/development.md`, "Test Build"), not for the
   runner's CPU. llama.cpp's MIT license is in `licenses/` and
   `THIRD_PARTY_NOTICES.md`, and the `cargo about` run uses the same features.
+- **Windows ARM64: `GGML_NATIVE=ON` with the CPU probes answered in advance
+  (#1177).** The issue's "do not use `GGML_NATIVE`" was a means; the aim is a
+  binary that is not tied to the runner's CPU. With MSVC ARM the pinned
+  llama.cpp (`0364f5d`, `ggml-cpu/CMakeLists.txt`) adds no `-mcpu=native`; it
+  only forwards `-D__ARM_FEATURE_*` / `-U__ARM_FEATURE_*` from the probe
+  results, and a probe whose result variable is already cached is skipped. The
+  maintainers accepted this as meeting the spec: Armv8-A + NEON + FMA. It
+  depends on llama.cpp's variable names (`GGML_MACHINE_SUPPORTS_*`), and a
+  rename would silently bring back the runner-CPU build, so the job checks
+  `CMakeCache.txt` and the ggml-cpu compile flags after the build and fails
+  unless dotprod, i8mm, SVE and SME are off and FMA is on. The translation is
+  slower there (no dotprod or i8mm).
+- **Not done: pick ARM features at run time (#1177).** "Build for Armv8-A/NEON
+  and detect the rest at run time" is not possible with the pinned llama.cpp:
+  ggml's ARM code is selected by compile-time definitions, so detecting in Rust
+  (e.g. winarm-cpufeatures) gives ggml nothing to act on, and ggml's own run
+  time selection (`GGML_CPU_ALL_VARIANTS` with `GGML_BACKEND_DL`) covers ARM
+  only on Linux, Android and Apple, not Windows ARM (and MSVC cannot build the
+  per-feature variants). To reconsider when upstream supports
+  `GGML_CPU_ALL_VARIANTS` on Windows ARM built with clang; the engine would then
+  be split into DLLs and the package layout would change.
 - **FreeBSD: no translation engine.** The pinned `llama-cpp-sys-2` build script
   fails on `x86_64-unknown-freebsd` (`Failed to parse target os`). FreeBSD is
   not supported for translation in this pull request: the FreeBSD CI job

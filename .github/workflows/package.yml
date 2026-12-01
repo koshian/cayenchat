@@ -320,6 +320,43 @@ jobs:
           export CMAKE_PROJECT_INCLUDE="$(cygpath -m "$BASELINE")"
           cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"}
 
+      # The presets above depend on llama.cpp's internal variable names. If a
+      # newer llama.cpp renames them, the preset is ignored and the build
+      # silently targets the runner's CPU, so the build output is checked: the
+      # real "no<feature>" probes must have run, and ggml-cpu must be compiled
+      # with -U__ARM_FEATURE_* for dotprod, i8mm, SVE and SME and with no
+      # -D__ARM_FEATURE_* for them (FMA is forwarded with -D).
+      - name: Check the build is baseline ARMv8
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=$(find target -type d -path '*/build/llama-cpp-sys-2-*/out' | head -n 1)
+          [ -n "$out" ] || { echo "llama-cpp-sys-2 build directory not found"; exit 1; }
+          cache=$(find "$out" -name CMakeCache.txt | head -n 1)
+          [ -n "$cache" ] || { echo "CMakeCache.txt not found under $out"; exit 1; }
+          echo "== $cache"
+          grep -E 'GGML_NATIVE|GGML_MACHINE_SUPPORTS' "$cache" || true
+          fail=0
+          for tag in dotprod i8mm sve sme; do
+            grep -Eq "^GGML_MACHINE_SUPPORTS_$tag:[A-Z]+=(OFF|FALSE|0)$" "$cache" || { echo "::error::$tag was not preset to OFF"; fail=1; }
+            grep -Eq "^GGML_MACHINE_SUPPORTS_no$tag:[A-Z]+=(ON|TRUE|1)$" "$cache" || { echo "::error::the no$tag probe did not run (llama.cpp renamed its variables?)"; fail=1; }
+          done
+          grep -Eq '^GGML_MACHINE_SUPPORTS_fma:[A-Z]+=(ON|TRUE|1)$' "$cache" || { echo "::error::fma was not ON"; fail=1; }
+          # Compile flags of ggml-cpu (Visual Studio project, Ninja or Makefile)
+          files=$(find "$out" \( -name 'ggml-cpu*.vcxproj' -o -name flags.make -o -name build.ninja \) | tr '\n' ' ')
+          [ -n "$files" ] || { echo "::error::no ggml-cpu compile flags found under $out"; exit 1; }
+          echo "== compile flags"
+          # shellcheck disable=SC2086
+          grep -ho -E '[-/][DU]__ARM_FEATURE_[A-Z0-9_]+(=[0-9]+)?' $files | sort | uniq -c
+          # shellcheck disable=SC2086
+          flags=$(grep -ho -E '[-/][DU]__ARM_FEATURE_[A-Z0-9_]+' $files | sort -u)
+          for feature in DOTPROD MATMUL_INT8 SVE SME; do
+            echo "$flags" | grep -q "^[-/]U__ARM_FEATURE_$feature\$" || { echo "::error::-U__ARM_FEATURE_$feature is missing"; fail=1; }
+            if echo "$flags" | grep -q "^[-/]D__ARM_FEATURE_$feature\$"; then echo "::error::-D__ARM_FEATURE_$feature is set"; fail=1; fi
+          done
+          echo "$flags" | grep -q '^[-/]D__ARM_FEATURE_FMA$' || { echo "::error::-D__ARM_FEATURE_FMA is missing"; fail=1; }
+          exit $fail
+
       # Pinned like cargo-deb: the notices are distributed, so a new release
       # is taken only by changing this version on purpose.
       - name: Install cargo-about
