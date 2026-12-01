@@ -267,6 +267,11 @@ impl SettingsWindow {
         // shows once the translation is on.
         if on {
             items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_COPY_HELPER, this));
+            if cfg!(any(target_os = "macos", target_os = "windows"))
+                && self.settings.values.experimental.copy_helper
+            {
+                items.push(self.copy_key_item(this));
+            }
         }
         items.push(field_item(
             this,

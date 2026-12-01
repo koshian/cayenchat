@@ -2273,6 +2273,12 @@ pub struct Experimental {
     /// succession (#1179; macOS and Windows). Off by default, and part of
     /// this machine's choices like `translation`.
     pub copy_helper: bool,
+    /// The key that opens the translation window with the text on the
+    /// clipboard, pressed once, in the form GPUI reports a key (`ctrl-shift-t`;
+    /// #1179). `None` is the default: copying twice in quick succession. A
+    /// key that cannot be used reads as the default. Files without it read as
+    /// `None`.
+    pub copy_helper_key: Option<String>,
 }
 
 impl Default for Experimental {
@@ -2286,6 +2292,7 @@ impl Default for Experimental {
             translate_send_source: TranslationTarget::Japanese,
             translate_send_target: TranslationTarget::English,
             copy_helper: false,
+            copy_helper_key: None,
         }
     }
 }
@@ -3922,6 +3929,7 @@ mod tests {
             translate_send_source: TranslationTarget::English,
             translate_send_target: TranslationTarget::Japanese,
             copy_helper: true,
+            copy_helper_key: Some("ctrl-shift-t".into()),
         };
         save_to(&path, &settings).unwrap();
         assert_eq!(

@@ -18,14 +18,17 @@ use windows_sys::Win32::System::DataExchange::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageTime, GetMessageW, HWND_MESSAGE,
-    MSG, RegisterClassW, TranslateMessage, WM_CLIPBOARDUPDATE, WNDCLASSW,
+    MSG, RegisterClassW, TranslateMessage, WM_CLIPBOARDUPDATE, WM_HOTKEY, WNDCLASSW,
 };
 
 use cayenchat_translate::MAX_INPUT_BYTES;
 
-use super::{Source, stamped_time};
+use super::{Hotkey, Source, hotkey::windows_code, stamped_time};
 
 const CF_UNICODETEXT: u32 = 13;
 
@@ -127,6 +130,49 @@ pub(super) fn source() -> Result<Clipboard, String> {
     started
         .recv()
         .map_err(|_| "could not watch the clipboard".to_owned())??;
+    Ok(Clipboard { changes })
+}
+
+/// Waits for `key` pressed, anywhere: `RegisterHotKey` on a thread of its own
+/// that has the message loop the press is posted to. It takes no permission,
+/// and sees no other key. The reports are the presses.
+pub(super) fn hotkey_source(key: &Hotkey) -> Result<Clipboard, String> {
+    let code = windows_code(&key.key).ok_or_else(|| "that key cannot be used".to_owned())?;
+    let mut modifiers = MOD_NOREPEAT;
+    for (held, flag) in [
+        (key.control, MOD_CONTROL),
+        (key.alt, MOD_ALT),
+        (key.shift, MOD_SHIFT),
+        (key.platform, MOD_WIN),
+    ] {
+        if held {
+            modifiers |= flag;
+        }
+    }
+    let (sender, changes) = sync_channel(QUEUE);
+    let (ready, started) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // SAFETY: plain Win32 calls on this thread, whose queue receives the
+        // hotkey's message.
+        unsafe {
+            if RegisterHotKey(null_mut(), 1, modifiers, code) == 0 {
+                let _ = ready.send(Err(
+                    "could not register the key (another program may have it)".to_owned(),
+                ));
+                return;
+            }
+            let _ = ready.send(Ok(()));
+            let mut message: MSG = std::mem::zeroed();
+            while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+                if message.message == WM_HOTKEY {
+                    let _ = sender.try_send(Instant::now());
+                }
+            }
+        }
+    });
+    started
+        .recv()
+        .map_err(|_| "could not register the key".to_owned())??;
     Ok(Clipboard { changes })
 }
 

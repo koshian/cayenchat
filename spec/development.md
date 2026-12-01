@@ -1546,6 +1546,8 @@ copied that fast open the window too), logs and keeps nothing, never looks at
 what a password manager marks as secret and passes on only that text. "Copy and close" in the window
 copies the translation and closes it.
 
+In Settings, Experimental, "Shortcut" is the double copy until you record a key of your own (it opens the text on the clipboard when pressed once: copy first, then press it); "Restore default" goes back. Check on a Mac and on Windows that the key works from other apps, that a key another program holds does not break the app, and that changing it restarts the helper.
+
 Linux has no helper; bind a desktop shortcut to the commands above.
 
 The tests (`cargo test -p cayenchat-translate ipc`, and in `cayenchat-ui` one

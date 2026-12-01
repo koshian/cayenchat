@@ -171,7 +171,7 @@ macOS `cayenslate` link. `copy_helper.rs` (with `copy_helper/macos.rs` and
 `copy_helper/windows.rs`) is `cayenchat copy-helper`, the clipboard watcher the
 app starts as a child process (#1179, D102): the double-copy decision (two
 changes of the clipboard's count within 500 ms; no content is read before it) is
-`DoubleCopy`, the clipboard of each system is a `Source`.
+`DoubleCopy`, the clipboard of each system is a `Source`. With a key of the user's own (`--key`; `copy_helper/hotkey.rs` turns it into each system's key code) the helper registers a global hotkey instead and reads the text at each press.
 
 ### app
 

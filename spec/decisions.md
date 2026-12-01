@@ -4979,6 +4979,27 @@ stays in the app (D098); the command and any helper only hand text over.
   The same language on both sides still opens the window (it shows the
   original as it is), and a test build's helper gets the app's
   `CAYENCHAT_TEST_DIR` so it finds the same settings and socket.
+  **Its own key (maintainer's decision, #1179).** The default stays the
+  double copy. Settings also let the user record one key combination
+  (`experimental.copy_helper_key`, in the form GPUI reports a key, shown only
+  while the translation and the switch are on, with "Restore default" back to
+  the double copy; `None` is the default; a key the tables cannot register
+  reads as the default). Pressed once, anywhere, it opens the window with the
+  text on the clipboard then: the user copies first, the key does not copy
+  the selection of the other app. The app starts the helper as
+  `copy-helper --exit-with-stdin --key <key>`, and restarts it when the key
+  changes. In that mode the helper does not watch the clipboard at all: it
+  registers a global hotkey (macOS Carbon `RegisterEventHotKey`, events
+  taken with `ReceiveNextEvent` on the main thread; Windows `RegisterHotKey`
+  on a thread with a message loop) which needs no input-monitoring or
+  accessibility permission and shows the helper no other key. It reads the
+  text only at a press, with the same limits and secret markers as at a
+  double copy, and keeps nothing. The key names map to the systems' codes in
+  `copy_helper/hotkey.rs` (macOS virtual key codes, which are key positions;
+  Windows `VK_*` with the US OEM keys for symbols); a shifted symbol is its
+  key and Shift. A key already taken by another program fails to register,
+  and the helper then ends without a message (the double copy is not a
+  fallback: the user's choice is visible in the settings row).
 - **Window for a text from outside.** The translation window (#1171) is the
   view for such a text: original, translation (both editable), language
   switching and "Translate again" as in "translate and send", and no Send. It

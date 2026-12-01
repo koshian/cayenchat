@@ -135,6 +135,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Power",
   "Win32_System_Registry",
   "Win32_System_Threading",
+  "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }
 # Packaged (MSIX) login startup through the WinRT StartupTask (#153).

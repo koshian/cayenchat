@@ -400,10 +400,13 @@ impl ChatWindow {
         self.sync_translate_ipc(cx);
         // Only while the translation is on: the helper hands text to the
         // door that is open only then.
+        let key = copy_helper::effective_key(settings.copy_helper_key.as_deref());
         if !self.translation.enabled() || !settings.copy_helper {
             self.copy_helper = None;
-        } else if self.copy_helper.is_none() {
-            self.copy_helper = copy_helper::Helper::start();
+        } else if self.copy_helper.as_ref().map(copy_helper::Helper::key) != Some(key) {
+            // Not running, or waiting for another key: a new one.
+            self.copy_helper = None;
+            self.copy_helper = copy_helper::Helper::start(key);
         }
         if !self.translation.enabled() {
             self.close_translate_panel(cx);
