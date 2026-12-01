@@ -2642,17 +2642,35 @@ pub fn translation_ipc_path() -> Result<PathBuf, String> {
     #[cfg(not(windows))]
     {
         #[cfg(feature = "test-build")]
-        {
-            Ok(test_build_directory()?.join("ipc").join("translate.sock"))
-        }
+        let path = test_build_directory()?.join("ipc").join("translate.sock");
         #[cfg(not(feature = "test-build"))]
-        {
+        let path = {
             let base = dirs::runtime_dir()
                 .or_else(dirs::data_dir)
                 .ok_or("Could not find the user runtime or data directory.")?;
-            Ok(base.join("CayenChat").join("ipc").join("translate.sock"))
-        }
+            base.join("CayenChat").join("ipc").join("translate.sock")
+        };
+        Ok(fit_socket_path(path))
     }
+}
+
+/// The longest socket path used as is: `sun_path` holds 108 bytes on Linux
+/// and 104 on macOS and FreeBSD, one of them for the terminating NUL.
+#[cfg(not(windows))]
+const SOCKET_PATH_LIMIT: usize = 100;
+
+/// `path` when a socket can be bound there (#1182), else the user's own
+/// directory under `/tmp`, which the transport makes 0700 and checks to belong
+/// to the user. The app and the command derive it the same way, so they meet.
+#[cfg(not(windows))]
+fn fit_socket_path(path: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    if path.as_os_str().as_bytes().len() <= SOCKET_PATH_LIMIT {
+        return path;
+    }
+    // SAFETY: geteuid has no preconditions.
+    let user = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/cayenchat-{user}")).join("translate.sock")
 }
 
 /// The directory `CAYENCHAT_TEST_DIR` names for a test build, created
@@ -2970,6 +2988,19 @@ pub fn keep_unreadable_copy_of(path: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_socket_path_too_long_for_sun_path_moves_to_a_short_one() {
+        let short = PathBuf::from("/run/user/1000/CayenChat/ipc/translate.sock");
+        assert_eq!(fit_socket_path(short.clone()), short);
+        let long = PathBuf::from(format!("/{}/CayenChat/ipc/translate.sock", "a".repeat(120)));
+        let fitted = fit_socket_path(long.clone());
+        assert_ne!(fitted, long);
+        assert!(fitted.starts_with("/tmp"));
+        assert!(fitted.as_os_str().len() <= SOCKET_PATH_LIMIT);
+        assert_eq!(fit_socket_path(long), fitted);
+    }
 
     #[test]
     fn disabled_auto_join_entries_stay_saved_but_are_not_joined() {

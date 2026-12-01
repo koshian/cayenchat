@@ -4831,7 +4831,9 @@ stays in the app (D098); the command and any helper only hand text over.
   connection (header line, then bytes; the format is in the module's
   documentation). `storage::translation_ipc_path` names it:
   `$XDG_RUNTIME_DIR` or the data directory, `/CayenChat/ipc/translate.sock`
-  (the test build's directory in a test build), and
+  (the test build's directory in a test build; a path over 100 bytes, too long
+  for `sun_path`, becomes `/tmp/cayenchat-<uid>/translate.sock`, made 0700 and
+  checked to be the user's like any socket directory; #1182), and
   `\\.\pipe\CayenChat-translate` on Windows, to which the transport appends
   `-<the user's SID>`. Never TCP, never the network.
 - **Owner only.** The socket's directory is made mode 0700 and must belong to
