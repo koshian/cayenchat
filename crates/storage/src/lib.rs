@@ -2279,6 +2279,17 @@ pub struct Experimental {
     /// key that cannot be used reads as the default. Files without it read as
     /// `None`.
     pub copy_helper_key: Option<String>,
+    /// The model that translates received messages, and the one the two
+    /// uses below follow when they have none of their own (#1189). Files
+    /// without it read as the 0.8B, which is what they used before. Like
+    /// `translation`, it is about the files on this machine, so a settings
+    /// import leaves it alone.
+    pub translation_model: TranslationModel,
+    /// The model of "translate and send"; `None` follows `translation_model`.
+    pub translate_send_model: Option<TranslationModel>,
+    /// The model the translation window starts with; `None` follows
+    /// `translation_model`.
+    pub translate_panel_model: Option<TranslationModel>,
 }
 
 impl Default for Experimental {
@@ -2293,8 +2304,26 @@ impl Default for Experimental {
             translate_send_target: TranslationTarget::English,
             copy_helper: false,
             copy_helper_key: None,
+            translation_model: TranslationModel::default(),
+            translate_send_model: None,
+            translate_panel_model: None,
         }
     }
+}
+
+/// One of the four sizes of PLaMo 3 Translate. The translation crate's own
+/// `ModelId` has the same members; this one is what the settings file holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TranslationModel {
+    #[default]
+    #[serde(rename = "0.8b")]
+    Plamo0_8b,
+    #[serde(rename = "2b")]
+    Plamo2b,
+    #[serde(rename = "8b")]
+    Plamo8b,
+    #[serde(rename = "31b")]
+    Plamo31b,
 }
 
 /// A language messages can be translated into. The translation crate's own
@@ -3930,6 +3959,9 @@ mod tests {
             translate_send_target: TranslationTarget::Japanese,
             copy_helper: true,
             copy_helper_key: Some("ctrl-shift-t".into()),
+            translation_model: TranslationModel::Plamo2b,
+            translate_send_model: Some(TranslationModel::Plamo8b),
+            translate_panel_model: None,
         };
         save_to(&path, &settings).unwrap();
         assert_eq!(
@@ -5438,6 +5470,32 @@ mod tests {
         settings.notice_key = NoticeKey::AltEnter;
         save_to(&path, &settings).unwrap();
         assert!(fs::read_to_string(&path).unwrap().contains("\"alt_enter\""));
+    }
+
+    #[test]
+    fn translation_models_default_to_the_08b_and_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        // A file from before the choice: the 0.8B everywhere, as it ran then.
+        fs::write(
+            &path,
+            r#"{"version":15,"selected_server":"","servers":[],"experimental":{"translation":true}}"#,
+        )
+        .unwrap();
+        let mut settings = load_from(&path).unwrap().unwrap();
+        let experimental = &settings.experimental;
+        assert_eq!(experimental.translation_model, TranslationModel::Plamo0_8b);
+        assert_eq!(experimental.translate_send_model, None);
+        assert_eq!(experimental.translate_panel_model, None);
+        settings.experimental.translation_model = TranslationModel::Plamo8b;
+        settings.experimental.translate_send_model = Some(TranslationModel::Plamo2b);
+        settings.experimental.translate_panel_model = Some(TranslationModel::Plamo31b);
+        save_to(&path, &settings).unwrap();
+        assert_eq!(load_from(&path).unwrap(), Some(settings));
+        let text = fs::read_to_string(&path).unwrap();
+        for name in ["\"8b\"", "\"2b\"", "\"31b\""] {
+            assert!(text.contains(name), "{name}");
+        }
     }
 
     #[test]

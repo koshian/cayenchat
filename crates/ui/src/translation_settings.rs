@@ -4,12 +4,15 @@
 //!
 //! Turning the switch on with no model asks first: the license is shown and
 //! only "accept" starts the download from the publisher. The switch is on
-//! while the model is being fetched, and goes off when the fetch is cancelled
-//! or the model removed, so "on" always means "ready or on its way".
+//! while the model is being fetched. Cancelling, failing or removing a model
+//! leaves the switch and the other models alone: only the uses of that model
+//! wait for it, and the default model can always be chosen again (#1189).
+
+use std::path::PathBuf;
 
 use cayenchat_translate::download::{self, DownloadError, Phase, Progress};
 use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
-use cayenchat_translate::{CancelToken, engine_available};
+use cayenchat_translate::{CancelToken, ModelId, engine_available};
 use futures_util::StreamExt;
 use gpui::{prelude::*, *};
 use gpui_component::setting::{SettingField, SettingItem};
@@ -19,9 +22,10 @@ use crate::{
     localization::Key,
     settings_kit::{EnglishSearch as _, element_item, field_item},
     settings_theme,
+    translation::{model_id, model_key},
 };
 
-/// What the model is doing.
+/// What a model is doing.
 pub(crate) enum Model {
     Idle,
     Downloading {
@@ -33,46 +37,99 @@ pub(crate) enum Model {
     Failed(String),
 }
 
+/// One model of the four: its file and what is being done to it. Each is
+/// independent, so a download, a failure or a removal of one never touches
+/// another (#1189).
+pub(crate) struct Entry {
+    pub(crate) state: Model,
+    installed: bool,
+    /// A partial file may be there (an interrupted or failed download).
+    partial: bool,
+}
+
+/// The license is shown for one model and waits for the answer.
+#[derive(Clone, Copy)]
+pub(crate) struct Consent {
+    pub(crate) model: ModelId,
+    /// The question came from the switch (accepting turns it on) rather than
+    /// from a model's own button.
+    switch: bool,
+}
+
 pub(crate) struct TranslationSettings {
-    pub(crate) model: Model,
-    /// The license is shown and waits for the answer.
-    pub(crate) consent_open: bool,
+    entries: [Entry; 4],
+    pub(crate) consent: Option<Consent>,
     /// The last change of the `cayenslate` link failed (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) command_failed: bool,
-    installed: bool,
+}
+
+fn slot(model: ModelId) -> usize {
+    ModelId::ALL
+        .iter()
+        .position(|&other| other == model)
+        .expect("every model is listed")
 }
 
 impl TranslationSettings {
     pub(crate) fn new() -> Self {
         Self {
-            model: Model::Idle,
-            consent_open: false,
+            entries: ModelId::ALL.map(|model| Entry {
+                state: Model::Idle,
+                installed: store(model).is_some_and(|store| store.is_installed()),
+                partial: store(model).is_some_and(|store| store.partial_bytes() > 0),
+            }),
+            consent: None,
             command_failed: false,
-            installed: store().is_some_and(|store| store.is_installed()),
+        }
+    }
+
+    pub(crate) fn entry(&self, model: ModelId) -> &Entry {
+        &self.entries[slot(model)]
+    }
+
+    fn entry_mut(&mut self, model: ModelId) -> &mut Entry {
+        &mut self.entries[slot(model)]
+    }
+
+    fn cancel_downloads(&self) {
+        for entry in &self.entries {
+            if let Model::Downloading { cancel, .. } = &entry.state {
+                cancel.cancel();
+            }
         }
     }
 }
 
 impl Drop for TranslationSettings {
-    /// Closing the settings window stops a download (the partial file stays
-    /// and is continued next time).
+    /// Closing the settings window stops the downloads (the partial files
+    /// stay and are continued next time).
     fn drop(&mut self) {
-        if let Model::Downloading { cancel, .. } = &self.model {
-            cancel.cancel();
-        }
+        self.cancel_downloads();
     }
 }
 
-fn store() -> Option<ModelStore> {
-    cayenchat_storage::translation_model_directory()
-        .ok()
-        .map(ModelStore::new)
+fn directory() -> Option<PathBuf> {
+    cayenchat_storage::translation_model_directory().ok()
 }
 
-/// Megabytes as shown (1 MB = 10^6 bytes, as on the model's download page).
-fn megabytes(bytes: u64) -> String {
-    format!("{:.0}", bytes as f64 / 1e6)
+fn store(model: ModelId) -> Option<ModelStore> {
+    directory().map(|directory| ModelStore::for_model(directory, model))
+}
+
+/// A file size as shown: megabytes, or gigabytes from 1 GB on (1 MB = 10^6
+/// bytes, as on the model's download page).
+fn size_text(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1e9)
+    } else {
+        format!("{:.0} MB", bytes as f64 / 1e6)
+    }
+}
+
+/// The model's name as the lists show it.
+fn model_name(i18n: &crate::localization::Localizer, model: ModelId) -> String {
+    format!("PLaMo 3 Translate {}", i18n.text(model_key(model)))
 }
 
 impl SettingsWindow {
@@ -84,41 +141,52 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// The model that translates received messages, which the switch needs.
+    fn default_translation_model(&self) -> ModelId {
+        model_id(self.settings.values.experimental.translation_model)
+    }
+
     pub(crate) fn toggle_translation(&mut self, cx: &mut Context<Self>) {
-        let t = &mut self.translation;
+        let default = self.default_translation_model();
         if self.settings.values.experimental.translation {
-            // Off stops a download in progress too.
-            if let Model::Downloading { cancel, .. } = &t.model {
-                cancel.cancel();
-            }
-            t.consent_open = false;
+            // Off stops the downloads in progress too.
+            self.translation.cancel_downloads();
+            self.translation.consent = None;
             self.set_translation(false, cx);
-        } else if t.installed {
+        } else if self.translation.entry(default).installed {
             self.set_translation(true, cx);
         } else {
-            t.consent_open = true;
+            self.translation.consent = Some(Consent {
+                model: default,
+                switch: true,
+            });
             cx.notify();
         }
     }
 
-    fn accept_translation_license(&mut self, cx: &mut Context<Self>) {
-        self.translation.consent_open = false;
-        self.set_translation(true, cx);
-        self.start_model_download(cx);
+    fn accept_translation_license(&mut self, consent: Consent, cx: &mut Context<Self>) {
+        self.translation.consent = None;
+        if consent.switch {
+            self.set_translation(true, cx);
+        }
+        self.start_model_download(consent.model, cx);
     }
 
-    fn start_model_download(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = store() else {
-            self.translation.model =
+    fn start_model_download(&mut self, model: ModelId, cx: &mut Context<Self>) {
+        let Some(store) = store(model) else {
+            self.translation.entry_mut(model).state =
                 Model::Failed(self.i18n.text(Key::TranslationModelNoDirectory));
             cx.notify();
             return;
         };
-        if matches!(self.translation.model, Model::Downloading { .. }) {
+        if matches!(
+            self.translation.entry(model).state,
+            Model::Downloading { .. }
+        ) {
             return;
         }
         let cancel = CancelToken::new();
-        self.translation.model = Model::Downloading {
+        self.translation.entry_mut(model).state = Model::Downloading {
             progress: Progress {
                 phase: Phase::Downloading,
                 done: store.partial_bytes(),
@@ -143,7 +211,7 @@ impl SettingsWindow {
                     if let Model::Downloading {
                         progress: shown,
                         cancel: current,
-                    } = &mut this.translation.model
+                    } = &mut this.translation.entry_mut(model).state
                         && current.same(&progress_for)
                     {
                         *shown = progress;
@@ -160,7 +228,7 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.model_download_finished(&finished, result, cx)
+                this.model_download_finished(model, &finished, result, cx)
             });
         })
         .detach();
@@ -168,13 +236,14 @@ impl SettingsWindow {
 
     fn model_download_finished(
         &mut self,
+        model: ModelId,
         token: &CancelToken,
         result: Result<(), DownloadError>,
         cx: &mut Context<Self>,
     ) {
         // A download that was cancelled and started again is not this one.
         let current = matches!(
-            &self.translation.model,
+            &self.translation.entry(model).state,
             Model::Downloading { cancel, .. } if cancel.same(token)
         );
         if !current {
@@ -182,23 +251,25 @@ impl SettingsWindow {
         }
         match result {
             Ok(()) => {
-                self.translation.model = Model::Idle;
-                self.translation.installed = true;
+                let entry = self.translation.entry_mut(model);
+                entry.state = Model::Idle;
+                entry.installed = true;
             }
             Err(DownloadError::Cancelled) => {
-                self.translation.model = Model::Idle;
-                if self.settings.values.experimental.translation {
-                    self.set_translation(false, cx);
-                }
+                // What was fetched stays and is continued, or deleted.
+                let entry = self.translation.entry_mut(model);
+                entry.state = Model::Idle;
+                entry.partial = true;
             }
             Err(error) => {
+                self.translation.entry_mut(model).partial = true;
                 log::warn!("translation model download failed: {error}");
                 let text = match error {
                     DownloadError::Mismatch => self.i18n.text(Key::TranslationModelMismatch),
                     DownloadError::Io(_) => self.i18n.text(Key::TranslationModelIo),
                     _ => self.i18n.text(Key::TranslationModelNetwork),
                 };
-                self.translation.model = Model::Failed(text);
+                self.translation.entry_mut(model).state = Model::Failed(text);
             }
         }
         let _ = self
@@ -207,23 +278,38 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn remove_translation_model(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.translation.model, Model::Downloading { .. }) {
+    fn remove_translation_model(&mut self, model: ModelId, cx: &mut Context<Self>) {
+        if matches!(
+            self.translation.entry(model).state,
+            Model::Downloading { .. }
+        ) {
             return;
         }
-        if let Some(store) = store()
+        // What uses the model stops and the loaded one is dropped first, so
+        // the file is not in use when it goes (#1189).
+        let _ = self
+            .owner
+            .update(cx, |owner, _, _| owner.translation.release(model));
+        if let Some(store) = store(model)
             && let Err(error) = store.remove()
         {
             log::warn!("translation model removal failed: {error}");
-            self.translation.model = Model::Failed(self.i18n.text(Key::TranslationModelIo));
+            self.translation.entry_mut(model).state =
+                Model::Failed(self.i18n.text(Key::TranslationModelIo));
             cx.notify();
             return;
         }
-        self.translation.installed = false;
-        self.translation.model = Model::Idle;
-        if self.settings.values.experimental.translation {
-            self.set_translation(false, cx);
-        }
+        self.model_removed(model, cx);
+    }
+
+    /// The file of `model` is gone.
+    fn model_removed(&mut self, model: ModelId, cx: &mut Context<Self>) {
+        let entry = self.translation.entry_mut(model);
+        entry.installed = false;
+        entry.partial = false;
+        entry.state = Model::Idle;
+        // Only the uses of this model stop (the chat window sees to it); the
+        // switch, the other models and the choices stay as they are.
         let _ = self
             .owner
             .update(cx, |owner, _, cx| owner.translation_model_changed(cx));
@@ -258,11 +344,23 @@ impl SettingsWindow {
         ])
         .description(i18n.text(Key::TranslationSwitchHint));
         let mut items = vec![switch];
-        if self.translation.consent_open {
-            items.push(element_item(this, |this, _, cx| this.license_panel(cx)));
+        if let Some(consent) = self.translation.consent {
+            items.push(element_item(this, move |this, _, cx| {
+                this.license_panel(consent, cx)
+            }));
         }
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATION, this));
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATE_SEND, this));
+        items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATE_PANEL, this));
+        // A model a use is set to and that is not downloaded: said right
+        // here, with the way to get it.
+        if on {
+            for model in self.missing_selected_models() {
+                items.push(element_item(this, move |this, _, cx| {
+                    this.missing_model_notice(model, cx)
+                }));
+            }
+        }
         // The shortcut that opens the translation window from another app
         // shows once the translation is on.
         if on {
@@ -273,12 +371,21 @@ impl SettingsWindow {
                 items.push(self.copy_key_item(this));
             }
         }
-        items.push(field_item(
-            this,
-            i18n.text(Key::TranslationModel),
-            i18n.text(Key::TranslationModelHint),
-            |this, _, cx| this.model_row(cx),
-        ));
+        // The models, one row each: file size, state and what can be done.
+        items.push(element_item(this, |this, _, cx| {
+            div()
+                .text_color(settings_theme::palette(cx).text_secondary)
+                .child(this.i18n.text(Key::TranslationModelHint))
+                .into_any_element()
+        }));
+        for model in ModelId::ALL {
+            items.push(field_item(
+                this,
+                model_name(i18n, model),
+                size_text(model.spec().bytes),
+                move |this, _, cx| this.model_row(model, cx),
+            ));
+        }
         // The `cayenslate` link (#1179): macOS only, the other systems get
         // it from the package or a batch file.
         #[cfg(target_os = "macos")]
@@ -355,13 +462,73 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// The license shown before the first download: what it says that
-    /// matters here, and the full text of the publisher.
-    fn license_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// The models the three uses are set to that are not downloaded and not
+    /// being downloaded, each once.
+    fn missing_selected_models(&self) -> Vec<ModelId> {
+        let experimental = &self.settings.values.experimental;
+        let default = model_id(experimental.translation_model);
+        let uses = [
+            default,
+            experimental.translate_send_model.map_or(default, model_id),
+            experimental.translate_panel_model.map_or(default, model_id),
+        ];
+        let mut missing = Vec::new();
+        for model in uses {
+            let entry = self.translation.entry(model);
+            if !entry.installed
+                && !matches!(entry.state, Model::Downloading { .. })
+                && !missing.contains(&model)
+            {
+                missing.push(model);
+            }
+        }
+        missing
+    }
+
+    /// "This model is chosen but not downloaded", and the button that leads
+    /// to its license and download. Nothing is downloaded before that.
+    fn missing_model_notice(&mut self, model: ModelId, cx: &mut Context<Self>) -> AnyElement {
         let theme = settings_theme::palette(cx);
         let i18n = &self.i18n;
-        let spec = *ModelStore::new("").spec();
-        let size = megabytes(spec.bytes);
+        let text = i18n.translation_model_selected_missing(
+            &model_name(i18n, model),
+            &size_text(model.spec().bytes),
+        );
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(div().text_color(theme.warning).child(text))
+            .child(
+                settings_theme::button(
+                    format!("translation-model-notice-{}", model.code()),
+                    false,
+                    cx,
+                )
+                .child(i18n.text(Key::TranslationModelDownload))
+                .on_click(cx.listener(move |this, _, _, cx| this.ask_model_license(model, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// Shows the license before a model's download (explicit consent; the
+    /// same text for every size).
+    fn ask_model_license(&mut self, model: ModelId, cx: &mut Context<Self>) {
+        self.translation.consent = Some(Consent {
+            model,
+            switch: false,
+        });
+        cx.notify();
+    }
+
+    /// The license shown before a download: what it says that matters here,
+    /// and the full text of the publisher.
+    fn license_panel(&mut self, consent: Consent, cx: &mut Context<Self>) -> AnyElement {
+        let theme = settings_theme::palette(cx);
+        let i18n = &self.i18n;
+        let spec = consent.model.spec();
+        let size = size_text(spec.bytes);
         let url = if i18n.text(Key::TranslationLicenseLang) == "ja" {
             LICENSE_URL_JA
         } else {
@@ -380,7 +547,11 @@ impl SettingsWindow {
                     .font_weight(FontWeight::BOLD)
                     .child(i18n.text(Key::TranslationLicenseTitle)),
             )
-            .child(i18n.translation_license_intro(&size, spec.repo))
+            .child(i18n.translation_license_intro(
+                &model_name(i18n, consent.model),
+                &size,
+                spec.repo,
+            ))
             .children(
                 [
                     Key::TranslationLicensePointUse,
@@ -404,16 +575,16 @@ impl SettingsWindow {
                         settings_theme::button("translation-license-accept", true, cx)
                             .debug_selector(|| "translation-license-accept".into())
                             .child(i18n.text(Key::TranslationLicenseAccept))
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.accept_translation_license(cx)),
-                            ),
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.accept_translation_license(consent, cx)
+                            })),
                     )
                     .child(
                         settings_theme::button("translation-license-decline", false, cx)
                             .debug_selector(|| "translation-license-decline".into())
                             .child(i18n.text(Key::TranslationLicenseDecline))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.translation.consent_open = false;
+                                this.translation.consent = None;
                                 cx.notify();
                             })),
                     ),
@@ -421,13 +592,14 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// The model's state and the button that fits it.
-    fn model_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// One model's state and the buttons that fit it.
+    fn model_row(&mut self, model: ModelId, cx: &mut Context<Self>) -> AnyElement {
         let theme = settings_theme::palette(cx);
         let i18n = &self.i18n;
-        let spec = *ModelStore::new("").spec();
-        let size = megabytes(spec.bytes);
-        let (status, color) = match &self.translation.model {
+        let code = model.code();
+        let entry = self.translation.entry(model);
+        let size = size_text(model.spec().bytes);
+        let (status, color) = match &entry.state {
             Model::Downloading { progress, .. } => {
                 let percent = (progress.done * 100)
                     .checked_div(progress.total)
@@ -436,7 +608,7 @@ impl SettingsWindow {
                 let text = match progress.phase {
                     Phase::Downloading => i18n.translation_model_downloading(
                         &percent,
-                        &megabytes(progress.done),
+                        &size_text(progress.done),
                         &size,
                     ),
                     Phase::Verifying => i18n.translation_model_verifying(&percent),
@@ -444,13 +616,15 @@ impl SettingsWindow {
                 (text, theme.text_secondary)
             }
             Model::Failed(text) => (text.clone(), theme.warning),
-            Model::Idle if self.translation.installed => {
+            Model::Idle if entry.installed => {
                 (i18n.translation_model_ready(&size), theme.text_secondary)
             }
             Model::Idle => (i18n.translation_model_missing(&size), theme.text_secondary),
         };
-        let downloading = matches!(self.translation.model, Model::Downloading { .. });
-        let installed = self.translation.installed;
+        let downloading = matches!(entry.state, Model::Downloading { .. });
+        let installed = entry.installed;
+        let failed = matches!(entry.state, Model::Failed(_));
+        let partial = entry.partial;
         div()
             .flex()
             .flex_wrap()
@@ -459,37 +633,183 @@ impl SettingsWindow {
             .child(div().text_color(color).child(status))
             .when(downloading, |d| {
                 d.child(
-                    settings_theme::button("translation-model-cancel", false, cx)
+                    settings_theme::button(format!("translation-model-cancel-{code}"), false, cx)
                         .child(i18n.text(Key::TranslationModelCancel))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Model::Downloading { cancel, .. } = &this.translation.model {
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Model::Downloading { cancel, .. } =
+                                &this.translation.entry(model).state
+                            {
                                 cancel.cancel();
                             }
                             cx.notify();
                         })),
                 )
             })
-            .when(!downloading && installed, |d| {
+            .when(!downloading && (installed || partial), |d| {
                 d.child(
-                    settings_theme::button("translation-model-remove", false, cx)
-                        .debug_selector(|| "translation-model-remove".into())
+                    settings_theme::button(format!("translation-model-remove-{code}"), false, cx)
+                        .debug_selector(move || format!("translation-model-remove-{code}"))
                         .child(i18n.text(Key::TranslationModelRemove))
-                        .on_click(cx.listener(|this, _, _, cx| this.remove_translation_model(cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_translation_model(model, cx)
+                        })),
                 )
             })
-            .when(
-                !downloading
-                    && !installed
-                    && matches!(self.translation.model, Model::Failed(_))
-                    && self.settings.values.experimental.translation,
-                |d| {
-                    d.child(
-                        settings_theme::button("translation-model-retry", false, cx)
-                            .child(i18n.text(Key::TranslationModelRetry))
-                            .on_click(cx.listener(|this, _, _, cx| this.start_model_download(cx))),
-                    )
-                },
-            )
+            // A failed download continues from what is there, without asking
+            // for the license again.
+            .when(!downloading && !installed && failed, |d| {
+                d.child(
+                    settings_theme::button(format!("translation-model-retry-{code}"), false, cx)
+                        .child(i18n.text(Key::TranslationModelRetry))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.start_model_download(model, cx)),
+                        ),
+                )
+            })
+            .when(!downloading && !installed && !failed, |d| {
+                d.child(
+                    settings_theme::button(format!("translation-model-download-{code}"), false, cx)
+                        .debug_selector(move || format!("translation-model-download-{code}"))
+                        .child(i18n.text(Key::TranslationModelDownload))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.ask_model_license(model, cx)),
+                        ),
+                )
+            })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Consent, Model, ModelId};
+    use crate::SettingsWindow;
+    use cayenchat_storage::TranslationModel as M;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+
+    fn open(
+        cx: &mut TestAppContext,
+        default: M,
+        send: Option<M>,
+        panel: Option<M>,
+        on: bool,
+    ) -> (Entity<SettingsWindow>, &mut VisualTestContext) {
+        crate::support::install_test_globals(cx);
+        let mut settings = crate::settings_with_channels("#a");
+        settings.experimental.translation = on;
+        settings.experimental.translation_model = default;
+        settings.experimental.translate_send_model = send;
+        settings.experimental.translate_panel_model = panel;
+        let owner = cx.add_window({
+            let settings = settings.clone();
+            move |window, cx| crate::ChatWindow::with_settings(settings, None, window, cx)
+        });
+        let (form, vcx) = cx
+            .add_window_view(|window, cx| SettingsWindow::new(owner, settings.clone(), window, cx));
+        vcx.run_until_parked();
+        // Whatever the machine has: only the 0.8B is there.
+        form.update(vcx, |form, _| {
+            for model in ModelId::ALL {
+                form.translation.entry_mut(model).installed = model == ModelId::Plamo0_8b;
+            }
+        });
+        (form, vcx)
+    }
+
+    #[gpui::test]
+    fn the_switch_asks_for_the_license_of_the_default_model(cx: &mut TestAppContext) {
+        let (form, cx) = open(cx, M::Plamo8b, None, None, false);
+        form.update(cx, |form, cx| form.toggle_translation(cx));
+        form.read_with(cx, |form, _| {
+            let Some(Consent { model, switch }) = form.translation.consent else {
+                panic!("the license is shown");
+            };
+            assert_eq!((model, switch), (ModelId::Plamo8b, true));
+            // Nothing is downloaded or switched on before the answer.
+            assert!(!form.settings.values.experimental.translation);
+            assert!(matches!(
+                form.translation.entry(ModelId::Plamo8b).state,
+                Model::Idle
+            ));
+        });
+        // With the 0.8B as the default the switch needs no question.
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        form.update(cx, |form, cx| form.toggle_translation(cx));
+        form.read_with(cx, |form, _| {
+            assert!(form.translation.consent.is_none());
+            assert!(form.settings.values.experimental.translation);
+        });
+    }
+
+    #[gpui::test]
+    fn a_model_a_use_is_set_to_and_that_is_missing_is_named_once(cx: &mut TestAppContext) {
+        let (form, cx) = open(cx, M::Plamo0_8b, Some(M::Plamo2b), Some(M::Plamo2b), true);
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.missing_selected_models(), [ModelId::Plamo2b]);
+        });
+        // A use that follows the default names the default.
+        let (form, cx) = open(cx, M::Plamo31b, None, Some(M::Plamo0_8b), true);
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.missing_selected_models(), [ModelId::Plamo31b]);
+        });
+        form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo31b, cx));
+        form.read_with(cx, |form, _| {
+            let consent = form.translation.consent.expect("asked");
+            assert_eq!((consent.model, consent.switch), (ModelId::Plamo31b, false));
+        });
+    }
+
+    #[gpui::test]
+    fn deleting_a_model_that_is_not_the_default_keeps_the_switch(cx: &mut TestAppContext) {
+        let (form, cx) = open(cx, M::Plamo0_8b, None, Some(M::Plamo2b), true);
+        form.update(cx, |form, cx| {
+            form.translation.entry_mut(ModelId::Plamo2b).installed = true;
+            form.model_removed(ModelId::Plamo2b, cx);
+        });
+        form.read_with(cx, |form, _| {
+            assert!(!form.translation.entry(ModelId::Plamo2b).installed);
+            assert!(form.translation.entry(ModelId::Plamo0_8b).installed);
+            assert!(form.settings.values.experimental.translation);
+            // The panel's choice stays and is now reported missing.
+            assert_eq!(form.missing_selected_models(), [ModelId::Plamo2b]);
+        });
+        // Not even the default's removal turns the switch off: the default
+        // can be chosen again and the other models keep working (#1189).
+        form.update(cx, |form, cx| form.model_removed(ModelId::Plamo0_8b, cx));
+        form.read_with(cx, |form, _| {
+            assert!(form.settings.values.experimental.translation);
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_or_cancelled_download_keeps_its_partial_file_to_retry_or_delete(
+        cx: &mut TestAppContext,
+    ) {
+        use cayenchat_translate::CancelToken;
+        use cayenchat_translate::download::DownloadError;
+        // The switch is off: the model's own button still works.
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        form.update(cx, |form, cx| {
+            let token = CancelToken::new();
+            form.translation.entry_mut(ModelId::Plamo8b).state = Model::Downloading {
+                progress: cayenchat_translate::download::Progress {
+                    phase: cayenchat_translate::download::Phase::Downloading,
+                    done: 1,
+                    total: 2,
+                },
+                cancel: token.clone(),
+            };
+            form.model_download_finished(
+                ModelId::Plamo8b,
+                &token,
+                Err(DownloadError::Cancelled),
+                cx,
+            );
+        });
+        form.read_with(cx, |form, _| {
+            let entry = form.translation.entry(ModelId::Plamo8b);
+            assert!(entry.partial && !entry.installed);
+            assert!(matches!(entry.state, Model::Idle));
+        });
     }
 }

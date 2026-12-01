@@ -24,6 +24,7 @@ fn request(text: &str) -> Request {
         text: text.into(),
         source: Some(Language::Japanese),
         target: None,
+        model: None,
     }
 }
 
@@ -78,6 +79,27 @@ fn translate_and_panel_round_trip() {
 }
 
 #[test]
+fn the_model_of_a_request_reaches_the_handler() {
+    let directory = tempdir().unwrap();
+    let (_server, handler, path) = start(directory.path());
+    for model in ModelId::ALL {
+        let mut asked = request("m");
+        asked.model = Some(model);
+        translate(&path, &asked).unwrap();
+        open_panel(&path, &asked).unwrap();
+    }
+    let seen = handler.0.lock().unwrap().clone();
+    let models: Vec<_> = seen
+        .iter()
+        .map(|command| match command {
+            Command::Translate(request) | Command::Panel(request) => request.model.unwrap(),
+        })
+        .collect();
+    let expected: Vec<_> = ModelId::ALL.into_iter().flat_map(|m| [m, m]).collect();
+    assert_eq!(models, expected);
+}
+
+#[test]
 fn a_refusal_carries_its_reason() {
     let directory = tempdir().unwrap();
     let (_server, _handler, path) = start(directory.path());
@@ -108,14 +130,15 @@ fn raw(path: &Path, bytes: &[u8]) -> String {
 fn malformed_and_oversized_requests_are_refused_unread() {
     let directory = tempdir().unwrap();
     let (_server, handler, path) = start(directory.path());
-    let too_long = format!("{PROTOCOL} translate - - {}\n", MAX_INPUT_BYTES + 1);
+    let too_long = format!("{PROTOCOL} translate - - - {}\n", MAX_INPUT_BYTES + 1);
     for header in [
         "garbage\n".to_owned(),
-        format!("{PROTOCOL} translate - -\n"),
-        format!("{PROTOCOL} translate xx - 1\nx"),
-        format!("{PROTOCOL} frobnicate - - 1\nx"),
-        format!("{PROTOCOL} translate - - 0\n"),
-        "cayenchat-translate/2 translate - - 1\nx".to_owned(),
+        format!("{PROTOCOL} translate - - -\n"),
+        format!("{PROTOCOL} translate xx - - 1\nx"),
+        format!("{PROTOCOL} translate - - 3b 1\nx"),
+        format!("{PROTOCOL} frobnicate - - - 1\nx"),
+        format!("{PROTOCOL} translate - - - 0\n"),
+        "cayenchat-translate/1 translate - - - 1\nx".to_owned(),
         too_long,
     ] {
         let answer = raw(&path, header.as_bytes());
@@ -251,7 +274,7 @@ fn closing_ends_a_connection_that_waits_for_the_rest_of_its_request() {
     peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .unwrap();
     // The header, but not the five bytes it announces.
-    peer.write_all(b"cayenchat-translate/1 translate - - 5\n")
+    peer.write_all(b"cayenchat-translate/2 translate - - - 5\n")
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(100));
     drop(server);
@@ -268,7 +291,7 @@ fn half_request(path: &Path) -> impl Sized {
     // The same connection a client makes (the named pipe carries the user's
     // SID in its name, so the test's own prefix cannot be opened directly).
     let mut peer = platform::connect(path, Instant::now() + Duration::from_secs(60)).unwrap();
-    peer.write_all(b"cayenchat-translate/1 translate - - 5\n")
+    peer.write_all(b"cayenchat-translate/2 translate - - - 5\n")
         .unwrap();
     peer
 }
