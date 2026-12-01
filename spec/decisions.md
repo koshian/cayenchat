@@ -4865,6 +4865,12 @@ stays in the app (D098); the command and any helper only hand text over.
   at the same path have closed their handles, so the next endpoint (Windows'
   first pipe instance) is made after the old one is released, and the app does
   not retry. When they do not end in time it does not open (an error, logged).
+  The window never waits for this: `Listening::open` does the opening, the
+  waits and the closing on a thread of its own (changes one at a time), and
+  dropping it only asks that thread to close the door. The Unix accept waits
+  in 250 ms slices, so a thread ends even when its socket file was removed.
+  The accept thread's count ends only when the last listening handle is
+  released, so a waiting start never sees the endpoint free too early.
 - **Two operations.** `translate` (answer with the translation) and `panel`
   (open the translation window with the text, already being translated; no
   answer text). The model's input is the request's text and nothing else (no

@@ -5,12 +5,17 @@
 
 use std::fs;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::Duplex;
+
+/// How long `accept` waits before it returns `TimedOut` for the caller to look
+/// at its stop flag.
+const ACCEPT_SLICE_MS: libc::c_int = 250;
 
 /// How long a peer may take to send its request or to read the answer.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,6 +90,26 @@ pub(super) fn bind(path: &Path) -> io::Result<Listener> {
 
 impl Listener {
     pub(super) fn accept(&self) -> io::Result<Box<dyn Duplex>> {
+        // Wait in slices, so the thread ends (and the stop is seen) even when
+        // the socket file was removed and `wake` cannot reach it.
+        let mut poll = libc::pollfd {
+            fd: self.listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd that lives through the call.
+        let ready = unsafe { libc::poll(&mut poll, 1, ACCEPT_SLICE_MS) };
+        if ready == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            return Err(if error.kind() == io::ErrorKind::Interrupted {
+                io::ErrorKind::TimedOut.into()
+            } else {
+                error
+            });
+        }
         let (stream, _) = self.listener.accept()?;
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;

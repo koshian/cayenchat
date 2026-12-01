@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use cayenchat_translate::ipc::{Command, Handler, Reason, Server};
+use cayenchat_translate::ipc::{Command, Handler, Listening, Reason};
 use cayenchat_translate::{CancelToken, Error, Request};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures_util::StreamExt;
@@ -32,10 +32,10 @@ pub(crate) struct Job {
     pub(crate) door: CancelToken,
 }
 
-/// An open door: the server, and the token its commands carry.
+/// An open door: the listener, and the token its commands carry.
 pub(crate) struct TranslateIpc {
     door: CancelToken,
-    _server: Server,
+    _listening: Listening,
 }
 
 impl Drop for TranslateIpc {
@@ -101,18 +101,15 @@ impl ChatWindow {
             jobs: sender,
             door: door.clone(),
         };
-        // `start` first waits (briefly) for the connections of the door that
-        // was closed a moment ago, so the endpoint is free when it opens.
-        match Server::start(path, Arc::new(bridge)) {
-            Ok(server) => {
-                self.translate_ipc = Some(TranslateIpc {
-                    door,
-                    _server: server,
-                });
-                self.serve_translate_ipc(receiver, cx);
-            }
-            Err(error) => log::warn!("translation socket: could not listen: {error}"),
-        }
+        // Opening and closing (with the wait for the door closed a moment ago
+        // to release the endpoint) happen on the IPC's own thread, so this
+        // returns at once.
+        let listening = Listening::open(path, Arc::new(bridge));
+        self.translate_ipc = Some(TranslateIpc {
+            door,
+            _listening: listening,
+        });
+        self.serve_translate_ipc(receiver, cx);
     }
 
     fn serve_translate_ipc(&mut self, mut jobs: UnboundedReceiver<Job>, cx: &mut Context<Self>) {

@@ -948,6 +948,13 @@ fn a_program_translates_through_the_real_socket_and_closing_it_removes_it(cx: &m
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("ipc").join("translate.sock");
     chat.update(cx, |chat, cx| chat.listen_translate_ipc(&path, cx));
+    // The door opens on its own thread.
+    for _ in 0..1000 {
+        if path.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let client = {
         let path = path.clone();
         std::thread::spawn(move || {
@@ -968,6 +975,13 @@ fn a_program_translates_through_the_real_socket_and_closing_it_removes_it(cx: &m
         ..Default::default()
     };
     chat.update(cx, |chat, cx| chat.apply_translation_settings(&off, cx));
+    // It closes on its own thread, too.
+    for _ in 0..1000 {
+        if !path.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(!path.exists());
     assert!(matches!(
         cayenchat_translate::ipc::translate(&path, &ipc_request("x")),

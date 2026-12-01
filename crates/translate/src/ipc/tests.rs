@@ -351,3 +351,67 @@ fn the_door_does_not_open_before_the_old_connection_is_released() {
     assert_eq!(translate(&path, &request("new")).unwrap(), "NEW");
     drop(again);
 }
+
+#[test]
+fn a_listening_door_closes_and_opens_again_without_the_caller_waiting() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = endpoint(directory.path());
+    let (entered, reached) = mpsc::channel();
+    let (door, cancel) = mpsc::channel::<()>();
+    let waiting = Arc::new(Waiting {
+        entered: Mutex::new(entered),
+        cancel: Mutex::new(cancel),
+    });
+    let first = Listening::open(&path, waiting);
+    let old_client = {
+        let path = path.clone();
+        thread::spawn(move || {
+            // The door opens on its own thread: retry until it is there.
+            loop {
+                match translate(&path, &request("old")) {
+                    Err(ClientError::NotRunning(_)) => thread::sleep(Duration::from_millis(5)),
+                    other => return other,
+                }
+            }
+        })
+    };
+    // The request is in the handler, awaiting its answer.
+    reached.recv().unwrap();
+    // Closing and opening again return at once, though the old handler still
+    // holds its answer (the new door waits for it on its own thread).
+    let started = std::time::Instant::now();
+    drop(first);
+    let again = Listening::open(&path, Arc::new(Echo(Mutex::default())));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    // The old handler gives its answer up: the old connection is over, and
+    // the new door opens and answers.
+    drop(door);
+    assert!(old_client.join().unwrap().is_err());
+    // (Until then a client may still meet the old door, which refuses it.)
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let answer = loop {
+        match translate(&path, &request("new")) {
+            Err(_) if std::time::Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            other => break other,
+        }
+    };
+    assert_eq!(answer.unwrap(), "NEW");
+    drop(again);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_door_whose_socket_file_is_gone_still_closes() {
+    let directory = tempfile::tempdir().unwrap();
+    let (server, _handler, path) = start(directory.path());
+    std::fs::remove_file(&path).unwrap();
+    // `wake` cannot reach the thread; it ends by itself within a slice.
+    let started = std::time::Instant::now();
+    drop(server);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let again = Server::start(&path, Arc::new(Echo(Mutex::default()))).unwrap();
+    assert_eq!(translate(&path, &request("a")).unwrap(), "A");
+    drop(again);
+}

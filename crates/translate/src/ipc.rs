@@ -308,9 +308,18 @@ pub trait Handler: Send + Sync + 'static {
 /// A running door. Dropping it closes it and removes its socket.
 pub struct Server {
     stop: Arc<AtomicBool>,
-    listener: Arc<platform::Listener>,
+    listener: Arc<Bound>,
     connections: Arc<Mutex<Connections>>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// The listening handle, shared by the server and its accept thread. It is
+/// counted in [`Active`] until the last of them lets go (the handle first,
+/// then the count), so a waiting [`Server::start`] never sees the endpoint
+/// released while a handle is still open.
+struct Bound {
+    listener: platform::Listener,
+    _held: Count,
 }
 
 /// What the accept thread works with.
@@ -329,6 +338,17 @@ impl Server {
     }
 
     fn start_waiting(path: &Path, handler: Arc<dyn Handler>, wait: Duration) -> io::Result<Self> {
+        Self::start_unless(path, handler, wait, || false)
+    }
+
+    /// Like `start`, but does not bind when `cancelled` says so once the
+    /// previous server has released the endpoint.
+    fn start_unless(
+        path: &Path,
+        handler: Arc<dyn Handler>,
+        wait: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Self> {
         let previous = PREVIOUS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -342,8 +362,14 @@ impl Server {
                 "the previous translation socket is still closing",
             ));
         }
-        let listener = Arc::new(platform::bind(path)?);
+        if cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
         let active = Arc::new(Active::default());
+        let listener = Arc::new(Bound {
+            listener: platform::bind(path)?,
+            _held: active.listen(),
+        });
         PREVIOUS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -357,13 +383,10 @@ impl Server {
         let (stop, connections) = (shared.stop.clone(), shared.connections.clone());
         let thread = {
             let listener = listener.clone();
-            let held = shared.active.listen();
             thread::Builder::new()
                 .name("translate-ipc".into())
                 .spawn(move || {
-                    let _held = held;
-                    accept_loop(&listener, &shared);
-                    // The handle is released before the thread is counted out.
+                    accept_loop(&listener.listener, &shared);
                     drop(listener);
                     drop(shared);
                 })?
@@ -374,6 +397,63 @@ impl Server {
             connections,
             thread: Some(thread),
         })
+    }
+}
+
+/// Opening and closing of the door, done off the caller's thread: the waits
+/// for the previous door's accept thread and connections (and the closing's
+/// own) happen on a thread of their own, in order, so a window that switches
+/// the translation on and off never waits for them. Dropping it only asks the
+/// thread to close the door; the endpoint is bound again only after the
+/// previous door has released it.
+pub struct Listening {
+    closed: Arc<(Mutex<bool>, Condvar)>,
+}
+
+/// Door changes are made one at a time, so a door that was closed before it
+/// opened never binds ahead of the one that replaced it.
+static OPENING: Mutex<()> = Mutex::new(());
+
+impl Listening {
+    pub fn open(path: &Path, handler: Arc<dyn Handler>) -> Self {
+        let closed = Arc::new((Mutex::new(false), Condvar::new()));
+        let flag = closed.clone();
+        let path = path.to_owned();
+        let spawned = thread::Builder::new()
+            .name("translate-ipc-door".into())
+            .spawn(move || {
+                let is_closed = || *flag.0.lock().unwrap_or_else(|e| e.into_inner());
+                let server = {
+                    let _opening = OPENING.lock().unwrap_or_else(|e| e.into_inner());
+                    Server::start_unless(&path, handler, RELEASE_WAIT, is_closed)
+                };
+                let server = match server {
+                    Ok(server) => server,
+                    Err(error) => {
+                        if error.kind() != io::ErrorKind::Interrupted {
+                            log::warn!("translation socket: could not listen: {error}");
+                        }
+                        return;
+                    }
+                };
+                let mut closed = flag.0.lock().unwrap_or_else(|e| e.into_inner());
+                while !*closed {
+                    closed = flag.1.wait(closed).unwrap_or_else(|e| e.into_inner());
+                }
+                drop(closed);
+                drop(server);
+            });
+        if let Err(error) = spawned {
+            log::warn!("translation socket: could not start a thread: {error}");
+        }
+        Self { closed }
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        *self.closed.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.closed.1.notify_all();
     }
 }
 
@@ -399,7 +479,7 @@ impl Drop for Server {
             // blocking the caller for good.
             let deadline = std::time::Instant::now() + RELEASE_WAIT;
             while !thread.is_finished() && std::time::Instant::now() < deadline {
-                self.listener.wake();
+                self.listener.listener.wake();
                 thread::sleep(Duration::from_millis(5));
             }
             if thread.is_finished() {
@@ -423,6 +503,8 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
         }
         let mut stream = match accepted {
             Ok(stream) => stream,
+            // A slice of waiting is over (Unix): look at the stop flag again.
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
             Err(error) => {
                 log::warn!("translation socket: accept failed: {error}");
                 // Do not spin on a failure that repeats.
