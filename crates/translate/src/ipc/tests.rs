@@ -427,3 +427,91 @@ fn a_door_whose_socket_file_is_gone_still_closes() {
     assert_eq!(translate(&path, &request("a")).unwrap(), "A");
     drop(again);
 }
+
+/// The caller's side of a server that never answers, or answers slowly.
+#[cfg(unix)]
+mod deadline {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+
+    fn socket(directory: &Path) -> (UnixListener, std::path::PathBuf) {
+        let path = directory.join("s.sock");
+        (UnixListener::bind(&path).unwrap(), path)
+    }
+
+    #[test]
+    fn a_server_that_never_answers_ends_the_call_at_the_deadline() {
+        let directory = tempdir().unwrap();
+        let (listener, path) = socket(directory.path());
+        let _silent = thread::spawn(move || {
+            let held = listener.accept();
+            thread::sleep(Duration::from_secs(3));
+            drop(held);
+        });
+        let started = Instant::now();
+        let result = call_within(
+            &path,
+            "translate",
+            &request("a"),
+            Duration::from_millis(300),
+        );
+        assert!(
+            matches!(result, Err(ClientError::TimedOut(_))),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn an_answer_that_trickles_in_does_not_extend_the_deadline() {
+        let directory = tempdir().unwrap();
+        let (listener, path) = socket(directory.path());
+        let _slow = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            // "ok 1\n" one byte at a time, each well inside the deadline.
+            for byte in b"ok 1\nA" {
+                thread::sleep(Duration::from_millis(150));
+                if peer.write_all(&[*byte]).is_err() {
+                    return;
+                }
+            }
+        });
+        let result = call_within(
+            &path,
+            "translate",
+            &request("a"),
+            Duration::from_millis(400),
+        );
+        assert!(
+            matches!(result, Err(ClientError::TimedOut(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_slow_answer_within_the_deadline_is_delivered() {
+        let directory = tempdir().unwrap();
+        let (listener, path) = socket(directory.path());
+        let _slow = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(300));
+            let _ = peer.write_all(b"ok 1\nA");
+            thread::sleep(Duration::from_millis(100));
+        });
+        let result = call_within(&path, "translate", &request("a"), Duration::from_secs(10));
+        assert_eq!(result.unwrap(), "A");
+    }
+
+    #[test]
+    fn a_server_that_hangs_up_fails_at_once() {
+        let directory = tempdir().unwrap();
+        let (listener, path) = socket(directory.path());
+        let _gone = thread::spawn(move || drop(listener.accept()));
+        let started = Instant::now();
+        let result = call_within(&path, "translate", &request("a"), Duration::from_secs(30));
+        assert!(matches!(result, Err(ClientError::Io(_))), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}
