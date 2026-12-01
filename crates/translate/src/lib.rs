@@ -28,6 +28,7 @@ pub mod model;
 pub mod prompt;
 
 mod entities;
+mod memory;
 mod worker;
 
 #[cfg(feature = "llama")]
@@ -247,26 +248,40 @@ pub const fn engine_available() -> bool {
     cfg!(feature = "llama")
 }
 
-/// Cancels one request, from any thread. Cloning shares the flag.
+/// Cancels one request, from any thread. Cloning shares the flag. A
+/// [`child`](Self::child) is cancelled by its own flag or its parent's, so
+/// the worker can stop one request (its model was removed) without closing
+/// what the parent stands for (an IPC connection door, #1189).
 #[derive(Clone, Debug, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+    parent: Option<Box<CancelToken>>,
+}
 
 impl CancelToken {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// A token of its own that is also cancelled when `self` is.
+    pub fn child(&self) -> Self {
+        Self {
+            flag: Arc::default(),
+            parent: Some(Box::new(self.clone())),
+        }
+    }
+
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.flag.store(true, Ordering::Relaxed);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.flag.load(Ordering::Relaxed) || self.parent.as_ref().is_some_and(|p| p.is_cancelled())
     }
 
     /// Whether both are the same token (or a clone of it).
     pub fn same(&self, other: &CancelToken) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.flag, &other.flag)
     }
 }
 

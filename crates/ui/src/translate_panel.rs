@@ -62,9 +62,13 @@ impl Host for TranslatePanel {
 
 impl TranslatePanel {
     /// Cancels what is on its way (the model went away).
-    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
-        self.pair.stop();
-        cx.notify();
+    pub(crate) fn stop(&mut self, lost: &[ModelId], cx: &mut Context<Self>) {
+        // Only a window that uses a model that went (it may have been changed
+        // there from the settings'): the others keep what they wait for.
+        if lost.contains(&self.pair.model) {
+            self.pair.stop();
+            cx.notify();
+        }
     }
 
     pub(crate) fn set_localizer(&mut self, i18n: Localizer, cx: &mut Context<Self>) {
@@ -585,15 +589,15 @@ impl ChatWindow {
         }
     }
 
-    /// The model went away: nothing in the window may still be waiting for
-    /// it.
-    pub(crate) fn stop_translate_panel(&mut self, cx: &mut Context<Self>) {
+    /// A model went away: nothing in a window that uses it may still be
+    /// waiting for it.
+    pub(crate) fn stop_translate_panel(&mut self, lost: &[ModelId], cx: &mut Context<Self>) {
         for handle in self
             .translate_panel
             .into_iter()
             .chain(self.translate_panels_aside.clone())
         {
-            let _ = handle.update(cx, |panel, _, cx| panel.stop(cx));
+            let _ = handle.update(cx, |panel, _, cx| panel.stop(lost, cx));
         }
     }
 

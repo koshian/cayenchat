@@ -276,7 +276,9 @@ impl Reason {
             Reason::Busy => "too many translations are waiting",
             Reason::BadInput => "the text is empty or too long to translate",
             Reason::Cancelled => "the translation was cancelled",
-            Reason::Engine => "the translation failed",
+            Reason::Engine => {
+                "the translation failed (if the model could not be loaded, for example for lack of memory, choose a smaller one)"
+            }
         }
     }
 }

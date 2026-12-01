@@ -44,6 +44,11 @@ pub(crate) struct TranslateDialog {
 }
 
 impl TranslateDialog {
+    /// The model its translations are made with.
+    pub(crate) fn model(&self) -> cayenchat_translate::ModelId {
+        self.pair.model
+    }
+
     pub(crate) fn network(&self) -> cayenchat_model::NetworkId {
         self.network
     }

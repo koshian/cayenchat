@@ -178,8 +178,9 @@ impl ChatWindow {
             return;
         };
         let reply = answer.clone();
-        // The door's token: closing the door also stops this translation.
-        let submitted = translator.submit(request, door, move |result| {
+        // Closing the door also stops this translation, and so does losing
+        // its model, which must not close the door of the others (#1189).
+        let submitted = translator.submit(request, door.child(), move |result| {
             if let Err(Error::Engine(detail)) = &result {
                 log::warn!("translation failed: {detail}");
             }

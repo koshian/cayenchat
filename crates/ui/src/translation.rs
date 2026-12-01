@@ -287,13 +287,31 @@ impl Translations {
         self.clear()
     }
 
-    /// Notes which model files are there. Losing one ends the running
-    /// translations and releases the loaded model (a deleted file must not
-    /// stay in use). Returns the messages whose rows changed.
-    pub(crate) fn set_installed(&mut self, installed: HashSet<ModelId>) -> Vec<Key> {
-        let lost = self.installed.difference(&installed).next().is_some();
+    /// Notes which model files are there. Losing a model ends the requests
+    /// that wait for it or run with it, whoever made them, and releases it
+    /// if loaded (a deleted file must not stay in use); requests for the
+    /// other models and the translations already shown stay. Their rows
+    /// settle when the cancelled requests answer. Returns the lost models.
+    pub(crate) fn set_installed(&mut self, installed: HashSet<ModelId>) -> Vec<ModelId> {
+        let lost: Vec<ModelId> = ModelId::ALL
+            .into_iter()
+            .filter(|model| self.installed.contains(model) && !installed.contains(model))
+            .collect();
         self.installed = installed;
-        if lost { self.clear() } else { Vec::new() }
+        if let Some(translator) = &self.translator {
+            for &model in &lost {
+                translator.release(model);
+            }
+        }
+        lost
+    }
+
+    /// The model of `model`'s file is about to go: stops what uses it before
+    /// the file is removed.
+    pub(crate) fn release(&self, model: ModelId) {
+        if let Some(translator) = &self.translator {
+            translator.release(model);
+        }
     }
 
     fn clear(&mut self) -> Vec<Key> {
@@ -462,7 +480,7 @@ impl ChatWindow {
         settings: &Experimental,
         cx: &mut Context<Self>,
     ) {
-        let mut changed = self.translation.set_enabled(settings.translation);
+        let changed = self.translation.set_enabled(settings.translation);
         let language = |target| match target {
             TranslationTarget::Japanese => Language::Japanese,
             TranslationTarget::English => Language::English,
@@ -478,7 +496,7 @@ impl ChatWindow {
             settings.translate_send_model.map(model_id),
             settings.translate_panel_model.map(model_id),
         );
-        changed.extend(self.refresh_translation_model());
+        let lost = self.refresh_translation_model();
         // The View menu offers the translation window only while it is on.
         self.refresh_menus(cx);
         self.sync_translate_ipc(cx);
@@ -492,41 +510,38 @@ impl ChatWindow {
             self.copy_helper = None;
             self.copy_helper = copy_helper::Helper::start(key);
         }
-        self.close_unusable_translation_views(cx);
+        self.close_unusable_translation_views(&lost, cx);
         self.redraw_translations(&changed, cx);
     }
 
     /// What is on screen for a translation that cannot run any more: the
     /// window goes with the switch, and what waits for a model that is gone
+    /// (the model the window or the dialog itself uses, not the settings')
     /// stops.
-    fn close_unusable_translation_views(&mut self, cx: &mut Context<Self>) {
+    fn close_unusable_translation_views(&mut self, lost: &[ModelId], cx: &mut Context<Self>) {
         if !self.translation.enabled() {
             self.close_translate_panel(cx);
-        } else if !self
-            .translation
-            .usable(self.translation.model_for(Use::Panel))
-        {
-            self.stop_translate_panel(cx);
+        } else if !lost.is_empty() {
+            self.stop_translate_panel(lost, cx);
         }
-        // Turned off or the model gone: the dialog's translation is too.
-        if !self
-            .translation
-            .usable(self.translation.model_for(Use::Send))
-        {
+        // Turned off or its model gone: the dialog's translation is too.
+        let gone = self.translate_dialog.as_ref().is_some_and(|dialog| {
+            !self.translation.usable(dialog.model()) || lost.contains(&dialog.model())
+        });
+        if gone {
             self.translate_dialog = None;
         }
     }
 
     /// A model file was downloaded or deleted in the settings window.
     pub(crate) fn translation_model_changed(&mut self, cx: &mut Context<Self>) {
-        let changed = self.refresh_translation_model();
-        self.close_unusable_translation_views(cx);
-        self.redraw_translations(&changed, cx);
+        let lost = self.refresh_translation_model();
+        self.close_unusable_translation_views(&lost, cx);
         // The buttons appear or go.
         cx.notify();
     }
 
-    fn refresh_translation_model(&mut self) -> Vec<Key> {
+    fn refresh_translation_model(&mut self) -> Vec<ModelId> {
         // A build without an engine has no model that counts as there.
         let installed = Self::translation_directory()
             .filter(|_| cayenchat_translate::engine_available())

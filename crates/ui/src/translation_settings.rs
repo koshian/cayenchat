@@ -4,8 +4,9 @@
 //!
 //! Turning the switch on with no model asks first: the license is shown and
 //! only "accept" starts the download from the publisher. The switch is on
-//! while the model is being fetched, and goes off when the fetch is cancelled
-//! or the model removed, so "on" always means "ready or on its way".
+//! while the model is being fetched. Cancelling, failing or removing a model
+//! leaves the switch and the other models alone: only the uses of that model
+//! wait for it, and the default model can always be chosen again (#1189).
 
 use std::path::PathBuf;
 
@@ -42,6 +43,8 @@ pub(crate) enum Model {
 pub(crate) struct Entry {
     pub(crate) state: Model,
     installed: bool,
+    /// A partial file may be there (an interrupted or failed download).
+    partial: bool,
 }
 
 /// The license is shown for one model and waits for the answer.
@@ -74,6 +77,7 @@ impl TranslationSettings {
             entries: ModelId::ALL.map(|model| Entry {
                 state: Model::Idle,
                 installed: store(model).is_some_and(|store| store.is_installed()),
+                partial: store(model).is_some_and(|store| store.partial_bytes() > 0),
             }),
             consent: None,
             command_failed: false,
@@ -252,17 +256,13 @@ impl SettingsWindow {
                 entry.installed = true;
             }
             Err(DownloadError::Cancelled) => {
-                self.translation.entry_mut(model).state = Model::Idle;
-                // "On" means ready or on its way: the switch follows the
-                // download of the model it needs.
-                if self.settings.values.experimental.translation
-                    && model == self.default_translation_model()
-                    && !self.translation.entry(model).installed
-                {
-                    self.set_translation(false, cx);
-                }
+                // What was fetched stays and is continued, or deleted.
+                let entry = self.translation.entry_mut(model);
+                entry.state = Model::Idle;
+                entry.partial = true;
             }
             Err(error) => {
+                self.translation.entry_mut(model).partial = true;
                 log::warn!("translation model download failed: {error}");
                 let text = match error {
                     DownloadError::Mismatch => self.i18n.text(Key::TranslationModelMismatch),
@@ -285,6 +285,11 @@ impl SettingsWindow {
         ) {
             return;
         }
+        // What uses the model stops and the loaded one is dropped first, so
+        // the file is not in use when it goes (#1189).
+        let _ = self
+            .owner
+            .update(cx, |owner, _, _| owner.translation.release(model));
         if let Some(store) = store(model)
             && let Err(error) = store.remove()
         {
@@ -301,14 +306,10 @@ impl SettingsWindow {
     fn model_removed(&mut self, model: ModelId, cx: &mut Context<Self>) {
         let entry = self.translation.entry_mut(model);
         entry.installed = false;
+        entry.partial = false;
         entry.state = Model::Idle;
-        // Without the model it needs, the translation is off. The other
-        // models and the choices of the settings stay as they are.
-        if self.settings.values.experimental.translation
-            && model == self.default_translation_model()
-        {
-            self.set_translation(false, cx);
-        }
+        // Only the uses of this model stop (the chat window sees to it); the
+        // switch, the other models and the choices stay as they are.
         let _ = self
             .owner
             .update(cx, |owner, _, cx| owner.translation_model_changed(cx));
@@ -623,7 +624,7 @@ impl SettingsWindow {
         let downloading = matches!(entry.state, Model::Downloading { .. });
         let installed = entry.installed;
         let failed = matches!(entry.state, Model::Failed(_));
-        let on = self.settings.values.experimental.translation;
+        let partial = entry.partial;
         div()
             .flex()
             .flex_wrap()
@@ -644,7 +645,7 @@ impl SettingsWindow {
                         })),
                 )
             })
-            .when(!downloading && installed, |d| {
+            .when(!downloading && (installed || partial), |d| {
                 d.child(
                     settings_theme::button(format!("translation-model-remove-{code}"), false, cx)
                         .debug_selector(move || format!("translation-model-remove-{code}"))
@@ -656,7 +657,7 @@ impl SettingsWindow {
             })
             // A failed download continues from what is there, without asking
             // for the license again.
-            .when(!downloading && !installed && failed && on, |d| {
+            .when(!downloading && !installed && failed, |d| {
                 d.child(
                     settings_theme::button(format!("translation-model-retry-{code}"), false, cx)
                         .child(i18n.text(Key::TranslationModelRetry))
@@ -772,9 +773,43 @@ mod tests {
             // The panel's choice stays and is now reported missing.
             assert_eq!(form.missing_selected_models(), [ModelId::Plamo2b]);
         });
+        // Not even the default's removal turns the switch off: the default
+        // can be chosen again and the other models keep working (#1189).
         form.update(cx, |form, cx| form.model_removed(ModelId::Plamo0_8b, cx));
         form.read_with(cx, |form, _| {
-            assert!(!form.settings.values.experimental.translation);
+            assert!(form.settings.values.experimental.translation);
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_or_cancelled_download_keeps_its_partial_file_to_retry_or_delete(
+        cx: &mut TestAppContext,
+    ) {
+        use cayenchat_translate::CancelToken;
+        use cayenchat_translate::download::DownloadError;
+        // The switch is off: the model's own button still works.
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        form.update(cx, |form, cx| {
+            let token = CancelToken::new();
+            form.translation.entry_mut(ModelId::Plamo8b).state = Model::Downloading {
+                progress: cayenchat_translate::download::Progress {
+                    phase: cayenchat_translate::download::Phase::Downloading,
+                    done: 1,
+                    total: 2,
+                },
+                cancel: token.clone(),
+            };
+            form.model_download_finished(
+                ModelId::Plamo8b,
+                &token,
+                Err(DownloadError::Cancelled),
+                cx,
+            );
+        });
+        form.read_with(cx, |form, _| {
+            let entry = form.translation.entry(ModelId::Plamo8b);
+            assert!(entry.partial && !entry.installed);
+            assert!(matches!(entry.state, Model::Idle));
         });
     }
 }

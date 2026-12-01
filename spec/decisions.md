@@ -5054,9 +5054,17 @@ the user's own.
 - **Stale results.** Unchanged: a result is applied only to the entry or pair
   that still waits for that very request (its cancel token), so a request made
   with the old model cannot overwrite the result of the new one. Losing a
-  model file (deleting it in the settings) cancels what runs and drops the
-  translator, which releases the loaded model, so no deleted file stays in
-  use. Which models are there is kept per model; a use is ready when its own
+  model file (deleting it in the settings) is per model: the settings window
+  first calls `Translator::release(model)`, which cancels the requests that
+  wait for that model or run with it (whoever made them: received messages,
+  the dialog, the window, the socket; an IPC request has a child of its
+  connection's door token, so the door stays open) and has the worker drop
+  the model if loaded, and only then removes the file. Requests for other
+  models and the translations already shown stay. The window and the dialog
+  stop only if the model they themselves use (the window's may differ from
+  the settings') is the lost one. A process-wide slot lets only one worker
+  hold a loaded model, so a translator dropped while its last request still
+  runs cannot be loaded beside by the next one. Which models are there is kept per model; a use is ready when its own
   model is (received messages need the default; "translate and send" and the
   window their own).
 - **Settings.** Select rows for the default model, the model of "translate and
@@ -5065,9 +5073,19 @@ the user's own.
   cancel, delete, retry, each model independent (separate file, partial file
   and hash check). Downloads always start from the license text with the
   model's size, never from selecting a model; a model a use is set to that is
-  not downloaded gets a notice with a "Download…" button instead. Turning the
-  switch on needs the default model; deleting or cancelling the default turns
-  it off as before, deleting another one does not.
+  not downloaded gets a notice with a "Download…" button instead. The
+  default model can be chosen with the switch on or off. Turning the switch on
+  needs the default model (the license question), but failing, cancelling or
+  deleting any model, the default included, leaves the switch and the other
+  models alone; only the uses of that model wait for it, and the notice offers
+  its download again. A failed row offers "retry", and a row with a partial file
+  (interrupted or failed) offers "delete" to clear it.
+- **Memory.** Before a model is opened the worker refuses one whose estimate
+  (file + half + 1 GiB, above what was seen loaded: 8B 7.8 GiB, 2B 2.9 GiB)
+  is more than the memory free now (Linux `MemAvailable`, Windows available
+  physical memory; macOS and the BSDs only know the physical total), with an
+  engine error whose text tells to choose a smaller model. It is a guard
+  against paging the machine, not a promise; unknown memory allows the load.
 - **Window.** A "Model" button in the translation window lists the sizes (the
   ones not downloaded are listed but cannot be taken). Taking one translates
   again with it, like a change of language (an explicit request, so a
@@ -5080,7 +5098,10 @@ the user's own.
   `0.8b|2b|8b|31b` or `-` for the settings' (the default for `translate`, the
   window's for `panel`). `cayenslate --model` sets it for both operations. A
   named model that is not downloaded gets `no-model`, never another model;
-  stdout, stderr and the exit codes are otherwise those of D102.
+  stdout, stderr and the exit codes are otherwise those of D102. The command
+  stays socket-only as in D102: with no running CayenChat it exits 1 with no
+  output. A standalone path that loads the model itself is part of the design
+  study #1192, which also says how `--model` follows there.
 - **Checked.** Hash, size, revision and license of all four from the
   repositories on 2026-12-02. The real 2B was downloaded (hash checked), loaded
   and translated with on Linux x86-64, CPU, release build: the four tests of

@@ -1254,21 +1254,58 @@ fn a_model_that_is_not_downloaded_is_refused_not_replaced(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn losing_a_model_ends_what_runs_with_it(cx: &mut TestAppContext) {
+fn losing_a_model_ends_only_the_requests_that_use_it(cx: &mut TestAppContext) {
+    use cayenchat_translate::{CancelToken, Error, Request, Translator};
     let (chat, cx) = open_chat(
         cx,
         settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
         Arc::default(),
     );
     chat.update(cx, |chat, _| {
+        // A 2B request runs (until it is cancelled) and a 0.8B one waits.
+        chat.translation
+            .use_translator(Translator::from_fn(|request, cancel| {
+                while request.model == Some(ModelId::Plamo2b) && !cancel.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                Ok(format!("done:{}", request.text))
+            }));
+        let translator = chat.translation.translator(|| None).expect("set above");
+        let ask = |text: &str, model| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let request = Request {
+                text: text.into(),
+                source: None,
+                target: Some(Language::English),
+                model: Some(model),
+            };
+            let door = CancelToken::new();
+            translator
+                .submit(request, door.child(), move |result| {
+                    let _ = tx.send(result);
+                })
+                .unwrap();
+            (rx, door)
+        };
+        let (running, door) = ask("a", ModelId::Plamo2b);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (waiting, _) = ask("b", ModelId::Plamo0_8b);
+        let (waiting_2b, _) = ask("c", ModelId::Plamo2b);
         assert!(chat.translation.ready());
-        // The 2B goes while the default is still there: the loaded model
-        // is released (the translator dropped), nothing else changes.
-        assert!(chat.translation.has_translator());
+        // The 2B goes while the default is still there: its requests end,
+        // the one of the 0.8B is answered, the translator stays, and the
+        // connection door the running one came through is not closed.
         let mut left: std::collections::HashSet<_> = ModelId::ALL.into_iter().collect();
         left.remove(&ModelId::Plamo2b);
-        chat.translation.set_installed(left);
-        assert!(!chat.translation.has_translator());
+        assert_eq!(chat.translation.set_installed(left), [ModelId::Plamo2b]);
+        assert_eq!(running.recv().unwrap(), Err(Error::Cancelled));
+        assert_eq!(waiting_2b.recv().unwrap(), Err(Error::Cancelled));
+        assert_eq!(waiting.recv().unwrap(), Ok("done:b".into()));
+        assert!(!door.is_cancelled());
+        assert!(chat.translation.has_translator());
         assert!(chat.translation.ready());
         assert!(!chat.translation.usable(ModelId::Plamo2b));
     });

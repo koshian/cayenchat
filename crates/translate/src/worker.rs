@@ -38,7 +38,50 @@ struct Queue {
     jobs: VecDeque<Job>,
     closed: bool,
     started: bool,
+    /// The model and the token of the request the thread is running.
+    running: Option<(ModelId, CancelToken)>,
+    /// Models whose files are going away: the thread drops them if loaded.
+    release: Vec<ModelId>,
 }
+
+/// The one place in memory for a model, for the whole process. A worker that
+/// has a model loaded holds it; another worker (the next `Translator`, made
+/// after the old one was dropped while its last request still ran) waits for
+/// it before it loads, so two models are never in memory together however
+/// the translators come and go (#1189).
+pub(crate) struct Slot {
+    taken: Mutex<bool>,
+    freed: Condvar,
+}
+
+impl Slot {
+    const fn new() -> Self {
+        Self {
+            taken: Mutex::new(false),
+            freed: Condvar::new(),
+        }
+    }
+
+    fn take(&'static self) -> SlotGuard {
+        let mut taken = self.taken.lock().unwrap();
+        while *taken {
+            taken = self.freed.wait(taken).unwrap();
+        }
+        *taken = true;
+        SlotGuard(self)
+    }
+}
+
+struct SlotGuard(&'static Slot);
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        *self.0.taken.lock().unwrap() = false;
+        self.0.freed.notify_one();
+    }
+}
+
+static SLOT: Slot = Slot::new();
 
 struct Shared {
     queue: Mutex<Queue>,
@@ -54,6 +97,7 @@ pub struct Translator {
     directory: Option<PathBuf>,
     // Taken by the thread when it starts.
     loader: Mutex<Option<(Loader, Duration)>>,
+    slot: &'static Slot,
 }
 
 impl Translator {
@@ -64,10 +108,13 @@ impl Translator {
         let loader: Loader = {
             let directory = directory.clone();
             Box::new(move |model| {
+                // Before the file is opened: a model the machine cannot hold
+                // is refused without loading anything.
+                crate::memory::check(model)?;
                 crate::engine_loader(&ModelStore::for_model(&directory, model).path())
             })
         };
-        Self::build(Some(directory), loader, IDLE_UNLOAD)
+        Self::build(Some(directory), loader, IDLE_UNLOAD, &SLOT)
     }
 
     /// A translator that answers with `translate` instead of a model, for a
@@ -87,15 +134,20 @@ impl Translator {
         }
         let translate = Arc::new(translate);
         let loader: Loader = Box::new(move |_| Ok(Box::new(Function(translate.clone()))));
-        Self::build(None, loader, IDLE_UNLOAD)
+        Self::build(None, loader, IDLE_UNLOAD, Box::leak(Box::new(Slot::new())))
     }
 
     #[cfg(test)]
     fn with_loader(loader: Loader, idle: Duration) -> Self {
-        Self::build(None, loader, idle)
+        Self::build(None, loader, idle, Box::leak(Box::new(Slot::new())))
     }
 
-    fn build(directory: Option<PathBuf>, loader: Loader, idle: Duration) -> Self {
+    fn build(
+        directory: Option<PathBuf>,
+        loader: Loader,
+        idle: Duration,
+        slot: &'static Slot,
+    ) -> Self {
         Self {
             shared: Arc::new(Shared {
                 queue: Mutex::default(),
@@ -103,6 +155,31 @@ impl Translator {
             }),
             directory,
             loader: Mutex::new(Some((loader, idle))),
+            slot,
+        }
+    }
+
+    /// The file of `model` is going away: what waits for it or runs with it
+    /// is cancelled and the loaded model is dropped, before the file is
+    /// removed. Requests for other models are not touched. Returns at once;
+    /// the worker drops the model when the running request has stopped.
+    pub fn release(&self, model: ModelId) {
+        let mut queue = self.shared.queue.lock().unwrap();
+        let (waiting, kept): (Vec<_>, Vec<_>) = queue
+            .jobs
+            .drain(..)
+            .partition(|job| job.request.model.unwrap_or_default() == model);
+        queue.jobs = kept.into();
+        if let Some((running, token)) = &queue.running
+            && *running == model
+        {
+            token.cancel();
+        }
+        queue.release.push(model);
+        drop(queue);
+        self.shared.wake.notify_one();
+        for job in waiting {
+            (job.done)(Err(Error::Cancelled));
         }
     }
 
@@ -143,9 +220,10 @@ impl Translator {
             queue.started = true;
             let (loader, idle) = self.loader.lock().unwrap().take().expect("started once");
             let shared = self.shared.clone();
+            let slot = self.slot;
             let spawned = thread::Builder::new()
                 .name("translate".into())
-                .spawn(move || run(&shared, loader, idle));
+                .spawn(move || run(&shared, loader, idle, slot));
             if spawned.is_err() {
                 queue.started = false;
                 queue.jobs.pop_back();
@@ -161,6 +239,11 @@ impl Drop for Translator {
     fn drop(&mut self) {
         let mut queue = self.shared.queue.lock().unwrap();
         queue.closed = true;
+        // What runs is not waited for (its result has nobody), but it is told
+        // to stop, so the old worker lets go of its model soon.
+        if let Some((_, token)) = &queue.running {
+            token.cancel();
+        }
         // The requests still waiting are told, so no caller waits for ever.
         let waiting: Vec<_> = queue.jobs.drain(..).collect();
         drop(queue);
@@ -171,17 +254,22 @@ impl Drop for Translator {
     }
 }
 
-fn run(shared: &Shared, loader: Loader, idle: Duration) {
+fn run(shared: &Shared, loader: Loader, idle: Duration, slot: &'static Slot) {
     let mut backend: Option<Loaded> = None;
     loop {
-        let job = {
+        let (job, released) = {
             let mut queue = shared.queue.lock().unwrap();
             loop {
                 if queue.closed {
                     return;
                 }
+                if !queue.release.is_empty() {
+                    break (None, std::mem::take(&mut queue.release));
+                }
                 if let Some(job) = queue.jobs.pop_front() {
-                    break job;
+                    queue.running =
+                        Some((job.request.model.unwrap_or_default(), job.cancel.clone()));
+                    break (Some(job), Vec::new());
                 }
                 if backend.is_none() {
                     queue = shared.wake.wait(queue).unwrap();
@@ -194,11 +282,19 @@ fn run(shared: &Shared, loader: Loader, idle: Duration) {
                 }
             }
         };
+        if backend
+            .as_ref()
+            .is_some_and(|loaded| released.contains(&loaded.model))
+        {
+            backend = None;
+        }
+        let Some(job) = job else { continue };
         let result = if job.cancel.is_cancelled() {
             Err(Error::Cancelled)
         } else {
-            translate(&mut backend, &loader, &job)
+            translate(&mut backend, &loader, &job, slot)
         };
+        shared.queue.lock().unwrap().running = None;
         (job.done)(result);
     }
 }
@@ -207,9 +303,16 @@ fn run(shared: &Shared, loader: Loader, idle: Duration) {
 struct Loaded {
     model: ModelId,
     backend: Box<dyn Backend>,
+    // Last, so the place is free again only once the model is dropped.
+    _slot: SlotGuard,
 }
 
-fn translate(backend: &mut Option<Loaded>, loader: &Loader, job: &Job) -> Result<String, Error> {
+fn translate(
+    backend: &mut Option<Loaded>,
+    loader: &Loader,
+    job: &Job,
+    slot: &'static Slot,
+) -> Result<String, Error> {
     let model = job.request.model.unwrap_or_default();
     if backend.as_ref().is_some_and(|loaded| loaded.model != model) {
         // Freed before the next one is read, so the two are never in memory
@@ -217,9 +320,15 @@ fn translate(backend: &mut Option<Loaded>, loader: &Loader, job: &Job) -> Result
         *backend = None;
     }
     if backend.is_none() {
+        let slot = slot.take();
+        // The wait for another worker's model may have been long.
+        if job.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         *backend = Some(Loaded {
             model,
             backend: loader(model)?,
+            _slot: slot,
         });
     }
     let loaded = &mut backend.as_mut().expect("loaded above").backend;
@@ -508,6 +617,136 @@ mod tests {
             Err(Error::Engine(_))
         ));
         assert_eq!(ask_model(&translator, "c", None), Ok("0.8b>c".into()));
+    }
+
+    /// A backend of `Named` that blocks until `gate` opens or it is cancelled.
+    struct Gated {
+        inner: Named,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Backend for Gated {
+        fn translate(&mut self, request: &Request, cancel: &CancelToken) -> Result<String, Error> {
+            let (open, signal) = &*self.gate;
+            let mut open = open.lock().unwrap();
+            while !*open && !cancel.is_cancelled() {
+                open = signal
+                    .wait_timeout(open, Duration::from_millis(5))
+                    .unwrap()
+                    .0;
+            }
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            self.inner.translate(request, cancel)
+        }
+    }
+
+    fn submit_model(
+        translator: &Translator,
+        text: &str,
+        model: ModelId,
+        cancel: CancelToken,
+    ) -> mpsc::Receiver<Result<String, Error>> {
+        let (tx, rx) = mpsc::channel();
+        let mut request = request(text);
+        request.model = Some(model);
+        translator
+            .submit(request, cancel, move |result| {
+                let _ = tx.send(result);
+            })
+            .unwrap();
+        rx
+    }
+
+    #[test]
+    fn releasing_a_model_stops_only_its_requests_and_frees_it() {
+        let memory = memory();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let loader: Loader = {
+            let (memory, gate) = (memory.clone(), gate.clone());
+            let inner = named(memory.clone(), None);
+            Box::new(move |model| {
+                let backend = inner(model)?;
+                drop(backend);
+                // `named` counted one live model; hand out a gated one that
+                // counts the same way.
+                memory.live.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(Gated {
+                    inner: Named {
+                        model,
+                        memory: memory.clone(),
+                    },
+                    gate: gate.clone(),
+                }))
+            })
+        };
+        let translator = Translator::with_loader(loader, IDLE_UNLOAD);
+        // 8B runs (blocked), a 2B and another 8B wait.
+        let door = CancelToken::new();
+        let running = submit_model(&translator, "r", ModelId::Plamo8b, door.child());
+        thread::sleep(Duration::from_millis(100));
+        let other = submit_model(&translator, "o", ModelId::Plamo2b, CancelToken::new());
+        let same = submit_model(&translator, "s", ModelId::Plamo8b, CancelToken::new());
+        translator.release(ModelId::Plamo8b);
+        assert_eq!(running.recv().unwrap(), Err(Error::Cancelled));
+        assert_eq!(same.recv().unwrap(), Err(Error::Cancelled));
+        // The parent (the connection's door) is not closed by it.
+        assert!(!door.is_cancelled());
+        // The request of the other model is still answered, after the 8B went.
+        *gate.0.lock().unwrap() = true;
+        assert_eq!(other.recv().unwrap(), Ok("2b>o".into()));
+        assert_eq!(memory.most_live.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            memory.loaded.lock().unwrap().as_slice(),
+            [ModelId::Plamo8b, ModelId::Plamo2b]
+        );
+    }
+
+    #[test]
+    fn releasing_the_loaded_model_drops_it_and_a_new_request_loads_again() {
+        let memory = memory();
+        let translator = Translator::with_loader(named(memory.clone(), None), IDLE_UNLOAD);
+        assert_eq!(ask_model(&translator, "a", None), Ok("0.8b>a".into()));
+        assert_eq!(memory.live.load(Ordering::SeqCst), 1);
+        translator.release(ModelId::Plamo0_8b);
+        // The thread drops it on its own; a request made right after waits
+        // for that, so the load never overlaps the old model.
+        assert_eq!(ask_model(&translator, "b", None), Ok("0.8b>b".into()));
+        assert_eq!(memory.loaded.lock().unwrap().len(), 2);
+        assert_eq!(memory.most_live.load(Ordering::SeqCst), 1);
+        // Releasing a model that is not loaded changes nothing.
+        translator.release(ModelId::Plamo31b);
+        assert_eq!(ask_model(&translator, "c", None), Ok("0.8b>c".into()));
+        assert_eq!(memory.loaded.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_child_token_is_cancelled_by_its_parent_but_not_the_other_way() {
+        let parent = CancelToken::new();
+        let child = parent.child();
+        child.cancel();
+        assert!(child.is_cancelled() && !parent.is_cancelled());
+        let child = parent.child();
+        parent.cancel();
+        assert!(child.is_cancelled());
+        assert!(!child.same(&parent));
+    }
+
+    #[test]
+    fn a_dropped_translator_and_the_next_one_never_hold_two_models() {
+        let memory = memory();
+        let slot: &'static Slot = Box::leak(Box::new(Slot::new()));
+        let make = || Translator::build(None, named(memory.clone(), None), IDLE_UNLOAD, slot);
+        let first = make();
+        assert_eq!(ask_model(&first, "a", None), Ok("0.8b>a".into()));
+        drop(first);
+        let second = make();
+        assert_eq!(
+            ask_model(&second, "b", Some(ModelId::Plamo2b)),
+            Ok("2b>b".into())
+        );
+        assert_eq!(memory.most_live.load(Ordering::SeqCst), 1);
     }
 
     #[test]

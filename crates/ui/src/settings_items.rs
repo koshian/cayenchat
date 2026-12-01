@@ -633,8 +633,7 @@ pub(crate) const EXPERIMENTAL_TRANSLATION: &[Item] = &[
             ),
         ],
     )
-    .hint(Key::TranslationDefaultModelHint)
-    .enabled_when(|s| s.experimental.translation),
+    .hint(Key::TranslationDefaultModelHint),
 ];
 
 /// The default languages of "translate and send" (#1167), separate from the

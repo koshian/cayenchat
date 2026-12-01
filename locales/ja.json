@@ -1185,7 +1185,7 @@
   "translation_error_too_long": "この発言は空か、長すぎて翻訳できません。",
   "translation_error_no_model": "翻訳モデルが取得されていません。",
   "translation_error_unavailable": "この CayenChat には翻訳エンジンが含まれていません。",
-  "translation_error_engine": "翻訳に失敗しました。",
+  "translation_error_engine": "翻訳に失敗しました。モデルを読み込めない場合（メモリ不足など）は、より小さいモデルを選んでください。",
   "translate_send_key": "翻訳して送信のキー",
   "translate_send_key_cmd_ctrl_enter": "Cmd+Ctrl+Enter",
   "translate_send_key_hint": "既定はオフです。選んだキーで、送信欄の文を原文にしたダイアログを開き、このコンピューター上で訳します。「送信」を押すまで何も送られません。",
