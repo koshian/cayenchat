@@ -38,6 +38,7 @@ mod color_picker;
 mod compact_urls;
 mod connect_auth;
 mod conversation_log;
+mod copy_helper;
 mod crop_editor;
 mod decorations;
 mod default_avatar;
@@ -1116,6 +1117,9 @@ struct ChatWindow {
     /// The socket other programs translate through (#1179); open only while
     /// the translation is on.
     translate_ipc: Option<translate_ipc::TranslateIpc>,
+    /// The helper that watches for a text copied twice (#1179); running only
+    /// while the translation and its own switch are on.
+    copy_helper: Option<copy_helper::Helper>,
     /// A multi-line paste waiting for the next frame, which has the window to
     /// ask about it in (the draft inputs are made without one).
     pending_paste: Option<(Entity<TextInput>, String)>,
@@ -1769,6 +1773,7 @@ impl ChatWindow {
             translate_panel: None,
             translate_panels_aside: Vec::new(),
             translate_ipc: None,
+            copy_helper: None,
             pending_paste: None,
             pending_image_paste: None,
             layout_file: None,
@@ -11595,6 +11600,10 @@ fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if let Some(rest) = cli::translate_arguments(&args) {
         std::process::exit(cli::main(rest));
+    }
+    // The clipboard watcher the app starts for itself (#1179).
+    if args.get(1).is_some_and(|arg| arg == "copy-helper") {
+        std::process::exit(copy_helper::main(&args[2..]));
     }
     diagnostics::init();
     #[cfg(target_os = "windows")]

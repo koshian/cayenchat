@@ -4736,7 +4736,7 @@ before.
 
 **Status:** Accepted (experimental)
 
-The third step of D098. View > Translate opens a window that translates what
+The third step of D098. View > Translation Panel opens a window that translates what
 is typed or pasted into it. It is not tied to a connection or a conversation,
 so it works without IRC and beside a conversation; nothing in it is sent to
 IRC or written back to a draft, and it has no Send. The item is in the View
@@ -4819,9 +4819,10 @@ that deliberately contains a reference such as `&amp;` (code, a URL) shows `&`.
 
 ## D102 — Translating from other programs: a local socket and `cayenslate` (#1179)
 
-**Status:** Accepted (experimental). The first of two pull requests; the
-second (#1179) adds a clipboard-watching helper for macOS and Windows and a
-read-only mode of the translation window.
+**Status:** Accepted (experimental). The first of two pull requests added the
+door and the command; the second (below, "Copy twice") added the
+clipboard-watching helper for macOS and Windows and the "copy and close"
+button of the translation window.
 
 The running app translates for other programs of the same user. The model
 stays in the app (D098); the command and any helper only hand text over.
@@ -4899,6 +4900,16 @@ stays in the app (D098); the command and any helper only hand text over.
   that holds a translation edited by hand, or text still being composed,
   is not reused: a new window opens for the text and the old one stays (it is
   closed with the others when the switch goes off).
+- **The window's defaults (maintainer's test, #1179).** The window starts
+  with the source detected and the target the OS locale's language (English
+  when the locale is not one the model has); a text from the helper comes with
+  the same, not with the languages of "translate and send". Each language
+  choice sits beside the heading of its side (Original, Translation), with no
+  "from"/"into" labels and no note that nothing is sent to IRC; the actions
+  are one row under the translation. Opening or raising the window activates
+  the app and the window, so a text from another program is noticed. The
+  menu item and the title are "Translation Panel". The helper's switch is shown
+  in the settings once the translation is on.
 - **Distribution.** The Linux package's postinst makes a `cayenslate` link
   next to `cayenchat` only where nothing is (a file, directory or another
   link there is left alone); on macOS the Experimental tab makes and removes
@@ -4910,3 +4921,99 @@ stays in the app (D098); the command and any helper only hand text over.
   is not replaced and the user removes it. Windows
   puts nothing on `PATH`: the documentation gives a batch file that calls
   `cayenchat.exe translate` (`spec/development.md`).
+- **Copy twice (macOS, Windows).** `cayenchat copy-helper` (`copy_helper.rs`)
+  is the detection helper: a subcommand of the same executable, started by the
+  app as a child process while the translation and the switch "Translate when
+  copying twice" (`experimental.copy_helper`, off by default, this machine's
+  choice like `translation`, left alone by a settings import) are on, and
+  ended when either goes off, the app quits or dies (its standard input is a
+  pipe the app holds). It is not a login item: nothing runs without the app,
+  and nothing is started on its own. A separate bundled program was not made
+  because the app's own executable already is on every installation, needs no
+  second signing/packaging and has the settings to read the default languages;
+  the process is still its own, so it loads no model, GPUI or credentials.
+  It watches the clipboard's change (macOS `NSPasteboard.changeCount`, polled
+  every 50 ms; Windows `AddClipboardFormatListener`), never the keyboard, so
+  no accessibility or input-monitoring permission is asked for. Only the
+  *count* of changes decides: when the clipboard changes twice within 500 ms
+  (`DoubleCopy`, fed one timed event per change), the text on the clipboard
+  at that moment is read once and handed over with
+  `ipc::open_panel` and the "translate and send" languages. The third change
+  starts over. It says nothing when the app is not running or cannot
+  translate.
+  **What it reads (maintainer's decision, #1179):** a single copy is never
+  read, and neither are two copies further apart: the helper does not look at
+  the clipboard's content unless the count says it changed twice within the
+  interval. Two *different* texts copied within 500 ms therefore also open the
+  window (a person hardly does that; telling them apart would need the first
+  text, and so a read of every ordinary copy, which was refused). At a double
+  copy the text is read once, from the state at the second change, and kept
+  nowhere: it is passed on to the app and to nothing else, never stored,
+  logged or printed. Nothing is passed on when the copying program marked the
+  content as secret or temporary (`org.nspasteboard.*` types on macOS,
+  `ExcludeClipboardContentFromMonitorProcessing` on Windows), when it is not
+  text, is blank, or is over 2000 bytes: such a double copy is dropped. Texts
+  over 2000 bytes are not converted into a Rust string (Windows checks the
+  block's size and NUL before converting; macOS checks the length before
+  converting); the system's own copy of the data (delayed rendering, the
+  native string) is out of the helper's hands. On macOS the secret markers and
+  the text come from one snapshot of the items. Information that needs no content (such as which program
+  made the changes) may sharpen the decision later, but no new permission may
+  be asked for it. The helper starts only with `--exit-with-stdin`, that is,
+  only as the child of an app whose setting allows it; run by hand it
+  refuses. On macOS each look at the pasteboard is its own autorelease pool
+  (no run loop drains one in the helper).
+  **The 0.5 s is a guide, kept simple (maintainer's decision, #1179).** The
+  promise is only that a single copy is never read. Two changes a little
+  further apart than 0.5 s may still count (the system's clock, the polling and
+  a stalled thread blur it), and the text read at a double copy is whatever is
+  on the clipboard then: the second copy's, or one that came right after. No
+  generation, count matching or re-check was added for this, as the text may
+  not be used beyond the limits above. Windows times each update message by
+  `GetMessageTime` (when it was posted, so a held-up thread keeps the gaps),
+  and measures the gap to the message before modulo the 32-bit counter
+  (`stamped_time`), so the counter wrapping is no jump. Its queue is bounded
+  (16): a change that does not fit is dropped. On macOS a poll that finds the
+  count moved by two or more reports two changes (the last two are enough),
+  each at the time of the poll.
+  The same language on both sides still opens the window (it shows the
+  original as it is), and a test build's helper gets the app's
+  `CAYENCHAT_TEST_DIR` so it finds the same settings and socket.
+  **Its own key (maintainer's decision, #1179).** The default stays the
+  double copy. Settings also let the user record one key combination
+  (`experimental.copy_helper_key`, in the form GPUI reports a key, shown only
+  while the translation and the switch are on, with "Restore default" back to
+  the double copy; `None` is the default; a key the tables cannot register
+  reads as the default). Pressed once, anywhere, it opens the window with the
+  text on the clipboard then: the user copies first, the key does not copy
+  the selection of the other app. The app starts the helper as
+  `copy-helper --exit-with-stdin --key <key>`, and restarts it when the key
+  changes. In that mode the helper does not watch the clipboard at all: it
+  registers a global hotkey (macOS Carbon `RegisterEventHotKey`, events
+  taken with `ReceiveNextEvent` on the main thread; Windows `RegisterHotKey`
+  on a thread with a message loop) which needs no input-monitoring or
+  accessibility permission and shows the helper no other key. It reads the
+  text only at a press, with the same limits and secret markers as at a
+  double copy, and keeps nothing. The key names map to the systems' codes in
+  `copy_helper/hotkey.rs` (macOS virtual key codes, which are key positions;
+  Windows `VK_*` with the US OEM keys for symbols); a shifted symbol is its
+  key and Shift. A key already taken by another program fails to register,
+  and the helper then ends without a message (the double copy is not a
+  fallback: the user's choice is visible in the settings row).
+- **Window for a text from outside.** The translation window (#1171) is the
+  view for such a text: original, translation (both editable), language
+  switching and "Translate again" as in "translate and send", and no Send. It
+  got a "Copy and close" button, which acts only when there is a current
+  translation to copy (not while one is awaited or after it failed) and
+  otherwise leaves the window open. It writes the translation as it is at the
+  click (the same write as "Copy translation") and closes at once. The
+  clipboard is never read back: GPUI reports no result of a write, so a failed
+  write (another program holding the clipboard open) is not noticed, and
+  anything typed after the click is not part of the copy (accepted,
+  maintainer's decision, #1179).
+  No separate mode of the "translate and send" dialog was added, since
+  that dialog's state (the draft, its destination) does not exist for a text
+  that comes from another program.
+- **Linux.** No helper (Wayland does not let a program watch another's
+  clipboard; X11 is not worth the special cases); `cayenslate --panel` with the
+  user's own shortcut (`spec/development.md`).

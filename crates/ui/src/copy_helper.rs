@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The copy-twice helper (#1179, experimental; macOS and Windows).
+//!
+//! `cayenchat copy-helper` is a small process of its own, started by the
+//! running app while the translation and the helper's switch are on. It
+//! watches the system clipboard for changes (macOS's change count, Windows'
+//! clipboard update message), never the keyboard, so no accessibility or
+//! input-monitoring permission is asked for. When the clipboard changes twice
+//! within [`INTERVAL`], it hands the text then on it to the running app over
+//! the translation socket, which opens the translation window with it. It
+//! loads no model and starts no window, and does nothing when the app is not
+//! running.
+//!
+//! What it reads: nothing, until the clipboard has changed twice within
+//! [`INTERVAL`]. A single copy, or two copies further apart, is never looked
+//! at (the detection uses only the count of changes). At the second change the
+//! text is read once, and only if it is within the app's limit and not marked
+//! secret by the copying program (password managers); it is passed on to the
+//! app and nothing else. Nothing is stored, logged or printed.
+//!
+//! With `--key` the helper does not watch the clipboard at all: it registers
+//! the key as a global hotkey (macOS `RegisterEventHotKey`, Windows
+//! `RegisterHotKey`; neither needs an input-monitoring or accessibility
+//! permission) and, each time the key is pressed, reads the text then on the
+//! clipboard once, with the same limits. The text is read only when the key
+//! is pressed.
+
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use cayenchat_translate::{MAX_INPUT_BYTES, Request, ipc};
+
+use crate::translate_pair::system_language;
+
+mod hotkey;
+pub(crate) use hotkey::Hotkey;
+
+#[cfg(target_os = "macos")]
+#[path = "copy_helper/macos.rs"]
+mod platform;
+#[cfg(target_os = "windows")]
+#[path = "copy_helper/windows.rs"]
+mod platform;
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+mod platform {
+    //! No clipboard watcher on this system (Linux: Wayland does not let a
+    //! program look at another's clipboard; use `cayenslate --panel`).
+    use std::time::Instant;
+
+    use super::Source;
+
+    pub(super) fn source() -> Result<impl Source, String> {
+        Err::<Never, _>("the copy helper is only available on macOS and Windows".to_owned())
+    }
+
+    pub(super) fn hotkey_source(_: &super::Hotkey) -> Result<impl Source, String> {
+        source()
+    }
+
+    pub(super) enum Never {}
+
+    impl Source for Never {
+        fn next_change(&mut self) -> Option<Instant> {
+            match *self {}
+        }
+
+        fn read(&mut self) -> Option<String> {
+            match *self {}
+        }
+    }
+}
+
+/// How close two changes of the clipboard must be to count as a double copy.
+pub const INTERVAL: Duration = Duration::from_millis(500);
+
+/// The argument that makes the helper end when its standard input does, which
+/// is when the app that started it goes away.
+const EXIT_WITH_STDIN: &str = "--exit-with-stdin";
+
+/// The argument, with the key after it, that makes the helper wait for that
+/// key instead of a double copy.
+const KEY: &str = "--key";
+
+/// The clipboard as the watcher sees it.
+pub(crate) trait Source {
+    /// Waits for the next change of the clipboard and says when it was (one
+    /// report for each change); for a hotkey, for its next press. `None` when
+    /// the watching is over. Looks at no content.
+    fn next_change(&mut self) -> Option<Instant>;
+
+    /// The text on the clipboard now: `None` when there is none, when the
+    /// program that copied it marked it as secret or when it is over the
+    /// limit. Called only at a double copy; it may be the text of a copy that
+    /// came right after (the interval is a guide, not a promise).
+    fn read(&mut self) -> Option<String>;
+}
+
+/// Tells a double copy from single ones: two changes of the clipboard within
+/// [`INTERVAL`] (about: the times are the system's and the polling's).
+#[derive(Default)]
+pub(crate) struct DoubleCopy {
+    previous: Option<Instant>,
+}
+
+impl DoubleCopy {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// The clipboard changed at `at`. True when this completes a double copy.
+    /// A double copy ends the sequence, so a third change right after starts
+    /// over.
+    pub(crate) fn changed(&mut self, at: Instant) -> bool {
+        let double = self
+            .previous
+            .is_some_and(|first| at.saturating_duration_since(first) <= INTERVAL);
+        self.previous = if double { None } else { Some(at) };
+        double
+    }
+}
+
+/// The time of a message stamped `posted` (milliseconds of a 32-bit counter
+/// that wraps about every 49.7 days), given the stamp and time of the one
+/// before. The difference is taken modulo the counter's range, so a wrap
+/// between two messages is no jump.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn stamped_time(before: (u32, Instant), posted: u32) -> Instant {
+    before.1 + Duration::from_millis(u64::from(posted.wrapping_sub(before.0)))
+}
+
+/// Text the app would translate: not blank, and not over its limit.
+fn usable(text: &str) -> bool {
+    text.len() <= MAX_INPUT_BYTES && !text.trim().is_empty()
+}
+
+/// Watches `source` and calls `fire` with the text of each double copy. The
+/// text is read only then.
+pub(crate) fn watch(source: &mut (impl Source + ?Sized), mut fire: impl FnMut(String)) {
+    let mut detector = DoubleCopy::new();
+    while let Some(at) = source.next_change() {
+        if detector.changed(at)
+            && let Some(text) = source.read().filter(|text| usable(text))
+        {
+            fire(text);
+        }
+    }
+}
+
+/// Waits for the hotkey and calls `fire` with the text on the clipboard at
+/// each press. The text is read only then.
+pub(crate) fn watch_key(source: &mut (impl Source + ?Sized), mut fire: impl FnMut(String)) {
+    while source.next_change().is_some() {
+        if let Some(text) = source.read().filter(|text| usable(text)) {
+            fire(text);
+        }
+    }
+}
+
+/// Hands `text` to the running app. Nothing happens when it is not running,
+/// the translation is off or the model is missing: the helper says nothing.
+fn open_panel(text: String) {
+    let Ok(path) = cayenchat_storage::translation_ipc_path() else {
+        return;
+    };
+    // The window's own defaults: the language of the original is detected
+    // and the translation is into the user's locale. The same language on
+    // both sides is the window's to handle (it shows the original as it is).
+    let request = Request {
+        text,
+        source: None,
+        target: Some(system_language()),
+    };
+    let _ = ipc::open_panel(&path, &request);
+}
+
+/// The process entry of `cayenchat copy-helper`; the result is the exit
+/// status.
+pub fn main(args: &[std::ffi::OsString]) -> i32 {
+    let mut stdin_ends_it = false;
+    let mut key = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == EXIT_WITH_STDIN {
+            stdin_ends_it = true;
+        } else if arg == KEY {
+            let Some(value) = args.next().and_then(|value| value.to_str()) else {
+                eprintln!("cayenchat copy-helper: {KEY} needs a key");
+                return 2;
+            };
+            let Some(hotkey) = Hotkey::parse(value) else {
+                eprintln!("cayenchat copy-helper: {value:?} cannot be used as a key");
+                return 2;
+            };
+            key = Some(hotkey);
+        } else {
+            eprintln!("cayenchat copy-helper: unknown argument {arg:?}");
+            return 2;
+        }
+    }
+    // The clipboard is watched only for the app that started the helper and
+    // only while it lives: run by hand, the helper would read copies with no
+    // setting allowing it.
+    if !stdin_ends_it {
+        eprintln!("cayenchat copy-helper: only the app starts it ({EXIT_WITH_STDIN})");
+        return 2;
+    }
+    let source: Result<Box<dyn Source>, String> = match &key {
+        Some(key) => platform::hotkey_source(key).map(|source| Box::new(source) as _),
+        None => platform::source().map(|source| Box::new(source) as _),
+    };
+    let mut source = match source {
+        Ok(source) => source,
+        Err(message) => {
+            eprintln!("cayenchat copy-helper: {message}");
+            return 1;
+        }
+    };
+    std::thread::spawn(|| {
+        let mut sink = [0u8; 64];
+        let mut stdin = std::io::stdin();
+        while stdin.read(&mut sink).is_ok_and(|read| read > 0) {}
+        std::process::exit(0);
+    });
+    if key.is_some() {
+        watch_key(&mut *source, open_panel);
+    } else {
+        watch(&mut *source, open_panel);
+    }
+    0
+}
+
+/// The key the helper is to wait for: `key` when it can be registered, else
+/// `None`, the double copy.
+pub(crate) fn effective_key(key: Option<&str>) -> Option<&str> {
+    key.filter(|key| Hotkey::parse(key).is_some())
+}
+
+/// The running helper, owned by the chat window. Dropping it ends it.
+pub(crate) struct Helper {
+    child: Child,
+    /// The key it waits for (`None`: a double copy), as it was asked for.
+    key: Option<String>,
+}
+
+impl Helper {
+    /// The key this helper waits for, as it was asked for.
+    pub(crate) fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+
+    /// Starts the helper where this system has one. `key` is the hotkey in
+    /// the form kept in settings; `None`, or one that cannot be registered,
+    /// is the double copy.
+    pub(crate) fn start(key: Option<&str>) -> Option<Self> {
+        if !cfg!(any(target_os = "macos", target_os = "windows")) || cfg!(test) {
+            return None;
+        }
+        let executable = std::env::current_exe().ok()?;
+        let mut command = Command::new(executable);
+        // A test build keeps its settings and socket in a directory of its
+        // own: the helper must look in the same one.
+        #[cfg(feature = "test-build")]
+        if let Ok(directory) = cayenchat_storage::test_build_directory() {
+            command.env("CAYENCHAT_TEST_DIR", directory);
+        }
+        let key = effective_key(key);
+        command.arg("copy-helper").arg(EXIT_WITH_STDIN);
+        if let Some(key) = key {
+            command.arg(KEY).arg(key);
+        }
+        match command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => Some(Self {
+                child,
+                key: key.map(str::to_owned),
+            }),
+            Err(error) => {
+                log::warn!("could not start the copy helper: {error}");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        // Its standard input closes with the child handle, which also ends it;
+        // the kill is for a helper that is not reading it.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests;

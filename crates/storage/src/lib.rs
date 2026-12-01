@@ -2268,6 +2268,17 @@ pub struct Experimental {
     pub translate_send_source: TranslationTarget,
     /// The language the "translate and send" dialog translates into.
     pub translate_send_target: TranslationTarget,
+    /// While the translation is on, keep a helper running that opens the
+    /// translation window when the clipboard changes twice in quick
+    /// succession (#1179; macOS and Windows). Off by default, and part of
+    /// this machine's choices like `translation`.
+    pub copy_helper: bool,
+    /// The key that opens the translation window with the text on the
+    /// clipboard, pressed once, in the form GPUI reports a key (`ctrl-shift-t`;
+    /// #1179). `None` is the default: copying twice in quick succession. A
+    /// key that cannot be used reads as the default. Files without it read as
+    /// `None`.
+    pub copy_helper_key: Option<String>,
 }
 
 impl Default for Experimental {
@@ -2280,6 +2291,8 @@ impl Default for Experimental {
             translation_target: TranslationTarget::default(),
             translate_send_source: TranslationTarget::Japanese,
             translate_send_target: TranslationTarget::English,
+            copy_helper: false,
+            copy_helper_key: None,
         }
     }
 }
@@ -3915,6 +3928,8 @@ mod tests {
             translation_target: TranslationTarget::English,
             translate_send_source: TranslationTarget::English,
             translate_send_target: TranslationTarget::Japanese,
+            copy_helper: true,
+            copy_helper_key: Some("ctrl-shift-t".into()),
         };
         save_to(&path, &settings).unwrap();
         assert_eq!(

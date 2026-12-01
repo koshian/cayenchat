@@ -145,6 +145,49 @@ impl Language {
             .into_iter()
             .find(|language| language.code() == code)
     }
+
+    /// The language of an OS locale tag (`ja_JP`, `en-US`, `zh-TW`), if the
+    /// model has it. Chinese is Traditional for Taiwan, Hong Kong, Macau or
+    /// an explicit `Hant`, and Simplified otherwise.
+    pub fn from_locale(tag: &str) -> Option<Self> {
+        let tag = tag.to_ascii_lowercase().replace('_', "-");
+        let mut parts = tag.split(['-', '.', '@']);
+        let language = parts.next()?;
+        if language == "zh" {
+            let traditional = parts.any(|part| matches!(part, "hant" | "tw" | "hk" | "mo"));
+            return Some(if traditional {
+                Self::ChineseTraditional
+            } else {
+                Self::ChineseSimplified
+            });
+        }
+        Self::from_code(language)
+    }
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::Language;
+
+    #[test]
+    fn locale_tags_name_a_language() {
+        assert_eq!(
+            Language::from_locale("ja_JP.UTF-8"),
+            Some(Language::Japanese)
+        );
+        assert_eq!(Language::from_locale("en-US"), Some(Language::English));
+        assert_eq!(
+            Language::from_locale("zh-TW"),
+            Some(Language::ChineseTraditional)
+        );
+        assert_eq!(
+            Language::from_locale("zh-Hans-CN"),
+            Some(Language::ChineseSimplified)
+        );
+        assert_eq!(Language::from_locale("ko-KR"), Some(Language::Korean));
+        assert_eq!(Language::from_locale("xx-YY"), None);
+        assert_eq!(Language::from_locale(""), None);
+    }
 }
 
 /// One translation request. A `source` of `None` lets the model detect the

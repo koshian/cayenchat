@@ -19,6 +19,10 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 
+/// The recording id of the key that opens the translation window from another
+/// app (#1179), which is a setting of its own, not an action of the list.
+pub(crate) const COPY_KEY: &str = "copy_helper_key";
+
 /// A key being recorded for one action.
 pub(crate) struct ShortcutRecording {
     action: &'static str,
@@ -114,6 +118,10 @@ impl SettingsWindow {
         recorded: Recorded,
         cx: &mut Context<Self>,
     ) {
+        if action == COPY_KEY {
+            self.copy_key_recorded(recorded, cx);
+            return;
+        }
         match recorded {
             Recorded::Key(key) => {
                 self.shortcut_recording = None;
@@ -144,6 +152,106 @@ impl SettingsWindow {
             }
         }
         cx.notify();
+    }
+
+    /// What the recording of the translation window's key came to. A key the
+    /// system cannot register as a hotkey is refused like one that types text.
+    fn copy_key_recorded(&mut self, recorded: Recorded, cx: &mut Context<Self>) {
+        match recorded {
+            Recorded::Key(key) if crate::copy_helper::Hotkey::parse(&key).is_some() => {
+                self.shortcut_recording = None;
+                self.settings.values.experimental.copy_helper_key = Some(key);
+            }
+            Recorded::Key(_) => self.copy_key_notice(Key::CopyKeyUnsupported),
+            Recorded::Cancelled => self.shortcut_recording = None,
+            Recorded::Rejected(Rejection::NeedsModifier) => {
+                self.copy_key_notice(Key::ShortcutNeedsModifier)
+            }
+            Recorded::Rejected(Rejection::TypesText) => {
+                self.copy_key_notice(Key::ShortcutTypesText)
+            }
+        }
+        cx.notify();
+    }
+
+    fn copy_key_notice(&mut self, key: Key) {
+        if let Some(recording) = &mut self.shortcut_recording {
+            recording.notice = Some(key);
+        }
+    }
+
+    /// The Kit row of the key that opens the translation window from another
+    /// app: the double copy until the user records a key, which is pressed
+    /// once. Change records, Restore default goes back to the double copy.
+    pub(crate) fn copy_key_item(&self, this: &WeakEntity<Self>) -> SettingItem {
+        field_item(
+            this,
+            self.i18n.text(Key::CopyKey),
+            self.i18n.text(Key::CopyKeyHint),
+            |this, _, cx| this.copy_key_control(cx).into_any_element(),
+        )
+    }
+
+    fn copy_key_control(&self, cx: &mut Context<Self>) -> Div {
+        let theme = settings_theme::palette(cx);
+        let key = self.settings.values.experimental.copy_helper_key.as_deref();
+        let recording = self
+            .shortcut_recording
+            .as_ref()
+            .filter(|recording| recording.action == COPY_KEY);
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap_2()
+            .child(
+                div()
+                    .min_w_0()
+                    .when(key.is_some() && recording.is_none(), |d| {
+                        d.font_weight(FontWeight::BOLD)
+                    })
+                    .child(match recording {
+                        Some(recording) => {
+                            div()
+                                .text_color(theme.text_secondary)
+                                .child(match recording.notice {
+                                    Some(notice) => self.i18n.text(notice),
+                                    None => self.i18n.text(Key::ShortcutPress),
+                                })
+                        }
+                        None => div().child(match key {
+                            Some(key) => key_recorder::describe(key),
+                            None => self.i18n.text(Key::CopyKeyDefault),
+                        }),
+                    }),
+            )
+            .child(
+                settings_theme::button("copy-key-change", recording.is_some(), cx)
+                    .debug_selector(|| "copy-key-change".to_owned())
+                    .child(self.i18n.text(Key::ShortcutChange))
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.toggle_shortcut_recording(COPY_KEY, cx)),
+                    ),
+            )
+            .when(key.is_some(), |row| {
+                row.child(
+                    settings_theme::button("copy-key-reset", false, cx)
+                        .debug_selector(|| "copy-key-reset".to_owned())
+                        .child(self.i18n.text(Key::CopyKeyReset))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.values.experimental.copy_helper_key = None;
+                            if this
+                                .shortcut_recording
+                                .as_ref()
+                                .is_some_and(|recording| recording.action == COPY_KEY)
+                            {
+                                this.shortcut_recording = None;
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
     }
 
     /// The control of an action's Kit row: its keys (or the prompt while a
@@ -325,6 +433,75 @@ mod tests {
                 for key in [action.name, action.hint] {
                     assert_ne!(i18n.text(key), key.as_str(), "{language:?} lacks {key}");
                 }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn the_translation_key_is_recorded_and_restored(cx: &mut gpui::TestAppContext) {
+        use super::COPY_KEY;
+        crate::support::install_test_globals(cx);
+        let settings = crate::settings_with_channels("#a");
+        let owner = cx.add_window(|window, cx| {
+            crate::ChatWindow::with_settings(settings.clone(), None, window, cx)
+        });
+        let (form, cx) = cx
+            .add_window_view(|window, cx| SettingsWindow::new(owner, settings.clone(), window, cx));
+        cx.run_until_parked();
+        let key = |form: &Entity<SettingsWindow>, cx: &mut gpui::VisualTestContext| {
+            form.read_with(cx, |form, _| {
+                form.settings.values.experimental.copy_helper_key.clone()
+            })
+        };
+        // The default is the double copy: no key.
+        assert_eq!(key(&form, cx), None);
+
+        // A key pressed after Change is kept, and it is not an action of the
+        // list.
+        form.update(cx, |form, cx| form.toggle_shortcut_recording(COPY_KEY, cx));
+        cx.simulate_keystrokes("ctrl-shift-t");
+        let recorded = Keystroke::parse("ctrl-shift-t")
+            .unwrap()
+            .unparse(crate::shortcuts::HOST_OS);
+        assert_eq!(key(&form, cx), Some(recorded));
+        assert!(form.read_with(cx, |form, _| form.shortcut_recording.is_none()));
+        assert!(form.read_with(cx, |form, _| form.settings.values.keybindings.is_empty()));
+
+        // A key the system cannot register keeps recording, with the reason.
+        form.update(cx, |form, cx| form.toggle_shortcut_recording(COPY_KEY, cx));
+        form.update(cx, |form, cx| {
+            form.shortcut_recorded(COPY_KEY, Recorded::Key("ctrl-escape".into()), cx)
+        });
+        assert!(form.read_with(cx, |form, _| {
+            form.shortcut_recording
+                .as_ref()
+                .is_some_and(|recording| recording.notice == Some(Key::CopyKeyUnsupported))
+        }));
+        // Escape leaves it as it was.
+        cx.simulate_keystrokes("escape");
+        assert!(key(&form, cx).is_some());
+
+        // Restoring the default clears the key.
+        form.update(cx, |form, cx| {
+            form.settings.values.experimental.copy_helper_key = None;
+            cx.notify();
+        });
+        assert_eq!(key(&form, cx), None);
+    }
+
+    #[test]
+    fn the_translation_key_texts_exist_in_both_languages() {
+        use cayenchat_storage::Language;
+        for language in [Language::Japanese, Language::English] {
+            let i18n = crate::localization::Localizer::new(language);
+            for key in [
+                Key::CopyKey,
+                Key::CopyKeyHint,
+                Key::CopyKeyDefault,
+                Key::CopyKeyReset,
+                Key::CopyKeyUnsupported,
+            ] {
+                assert_ne!(i18n.text(key), key.as_str(), "{language:?} lacks {key}");
             }
         }
     }

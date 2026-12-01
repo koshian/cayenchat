@@ -468,8 +468,8 @@ fn the_window_translates_several_lines_by_itself_and_starts_automatic(cx: &mut T
     panel
         .read_with(cx, |panel, _| {
             let pair = panel.pair_for_test();
-            // Detected source, Japanese/English switching.
-            assert_eq!((pair.from, pair.into), (None, None));
+            // Detected source, into the locale (English in tests).
+            assert_eq!((pair.from, pair.into), (None, Some(Language::English)));
         })
         .unwrap();
     // Opening the window translates nothing and reads no clipboard.
@@ -488,7 +488,7 @@ fn the_window_translates_several_lines_by_itself_and_starts_automatic(cx: &mut T
     cx.executor().advance_clock(Duration::from_millis(200));
     settle_panel(panel, cx);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(text_of(&translated, cx), "auto:one\n\ntwo");
+    assert_eq!(text_of(&translated, cx), "en:one\n\ntwo");
 }
 
 #[gpui::test]
@@ -503,7 +503,7 @@ fn pasting_translates_the_whole_original_at_once(cx: &mut TestAppContext) {
     });
     settle_panel(panel, cx);
     assert_eq!(calls.load(Ordering::SeqCst), 1, "no wait for a paste");
-    assert_eq!(text_of(&translated, cx), "auto:typed pasted\nlines");
+    assert_eq!(text_of(&translated, cx), "en:typed pasted\nlines");
     cx.executor().advance_clock(AUTO_UPDATE_DELAY * 2);
     cx.run_until_parked();
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the old wait is gone");
@@ -544,13 +544,13 @@ fn choose(panel: Panel, cx: &mut VisualTestContext, from: Option<Language>, into
 #[gpui::test]
 fn swapping_names_no_language_the_user_did_not_choose(cx: &mut TestAppContext) {
     let (_chat, cx, calls, panel) = open_panel(cx);
-    // Automatic on both sides cannot be swapped.
+    // A detected source cannot be swapped.
     panel
         .update(cx, |panel, _, cx| translate_pair::swap(panel, cx))
         .unwrap();
     cx.run_until_parked();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert_eq!(languages_of(panel, cx), (None, None));
+    assert_eq!(languages_of(panel, cx), (None, Some(Language::English)));
     // Neither can a detected source into a language.
     choose(panel, cx, None, Language::German);
     panel
@@ -704,7 +704,7 @@ fn the_view_menu_offers_translate_only_while_translation_is_on(cx: &mut TestAppC
         super::app_menus(false, true, false, on, &i18n)
             .iter()
             .flat_map(|menu| &menu.items)
-            .any(|item| matches!(item, gpui::MenuItem::Action { name, .. } if name == "Translate"))
+            .any(|item| matches!(item, gpui::MenuItem::Action { name, .. } if name == "Translation Panel"))
     };
     assert!(has(true));
     assert!(!has(false));
@@ -1015,4 +1015,76 @@ fn a_command_of_a_closed_door_is_not_carried_out(cx: &mut TestAppContext) {
     });
     assert_eq!(wait.try_recv().unwrap(), Err(Reason::Disabled));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[gpui::test]
+fn copy_and_close_takes_the_translation_and_closes_the_window(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::Command;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        calls.clone(),
+    );
+    ipc_answer(&chat, Command::Panel(ipc_request("一つ目")), cx).unwrap();
+    let panel = chat
+        .read_with(cx, |chat, _| chat.translate_panel)
+        .expect("the window opens");
+    settle_panel(panel, cx);
+    panel
+        .update(cx, |panel, window, cx| panel.copy_and_close(window, cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("en:一つ目".to_owned())
+    );
+    assert!(
+        panel.update(cx, |_, _, _| ()).is_err(),
+        "the window is gone"
+    );
+}
+
+#[gpui::test]
+fn copy_and_close_with_nothing_to_copy_keeps_the_window(cx: &mut TestAppContext) {
+    let (_chat, cx, _calls, panel) = open_panel(cx);
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".to_owned()));
+    // Nothing is translated yet: the translation is empty.
+    panel
+        .update(cx, |panel, window, cx| panel.copy_and_close(window, cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("before".to_owned())
+    );
+    assert!(panel.update(cx, |_, _, _| ()).is_ok(), "the window stays");
+}
+
+#[gpui::test]
+fn copy_and_close_copies_the_translation_as_edited(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::Command;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        calls,
+    );
+    ipc_answer(&chat, Command::Panel(ipc_request("一つ目")), cx).unwrap();
+    let panel = chat
+        .read_with(cx, |chat, _| chat.translate_panel)
+        .expect("the window opens");
+    settle_panel(panel, cx);
+    // Edited by hand before the click: what is there at the click is copied.
+    let (_source, translated) = panel_inputs(panel, cx);
+    translated.update(cx, |input, cx| input.set_text("en:一つ目 NEW", cx));
+    panel
+        .update(cx, |panel, window, cx| panel.copy_and_close(window, cx))
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("en:一つ目 NEW".to_owned())
+    );
+    assert!(panel.update(cx, |_, _, _| ()).is_err());
 }

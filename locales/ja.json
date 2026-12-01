@@ -1179,6 +1179,13 @@
   "translate_send_source_hint": "自分が書く言語です。ダイアログはこの言語で開きます。ダイアログ内で変えても、この設定は変わりません。",
   "translate_send_target": "翻訳して送信: 翻訳先",
   "translate_send_target_hint": "ダイアログが開いたときに訳す言語です。受信した発言の翻訳先とは別の設定です。",
+  "copy_helper": "他のアプリの文章を翻訳",
+  "copy_helper_hint": "他のアプリでコピーした文章を、翻訳パネルで開きます。既定は続けて2回コピー（Ctrl/Cmd+C を2連打）です。下で自分のキーを決めると、そのキーを1回押したときにクリップボードの文章を開きます。CayenChat の実行中、小さなヘルパーが動きます。見るのは決めたキーだけで、入力監視やアクセシビリティの許可は要らず、1回だけのコピーの中身は読みません。2連打のときは、クリップボードが変わった回数を数え、約0.5秒以内に2回変わったときだけ文章を1度読みます。自分のキーのときは、そのキーを押したときだけ読みます（パスワード管理アプリなどが秘密と印を付けたものは除く）。保存も記録もせず、本体にだけ渡します。",
+  "copy_key": "ショートカット",
+  "copy_key_hint": "続けて2回コピー（既定）、または決めた1つのキー（クリップボードの文章を開きます）。先に文章をコピーしてから、キーを押します。",
+  "copy_key_default": "コピー2連打（既定）",
+  "copy_key_reset": "既定に戻す",
+  "copy_key_unsupported": "このキーはここでは使えません。別のキーを押してください。",
   "translate_dialog_title": "翻訳して送信",
   "translate_dialog_from": "翻訳元",
   "translate_dialog_to": "翻訳先",
@@ -1189,10 +1196,10 @@
   "translate_dialog_retranslate": "再翻訳",
   "translate_dialog_send": "送信",
   "translate_dialog_slash": "訳文が「/」で始まっているため、コマンドと見なされます。先に直してください。",
-  "menu_translate": "翻訳",
-  "translate_panel_title": "翻訳",
+  "menu_translate": "翻訳パネル",
+  "translate_panel_title": "翻訳パネル",
   "translate_panel_copy": "訳文をコピー",
+  "translate_panel_copy_close": "コピーして閉じる",
   "translate_panel_swap": "入れ替え",
-  "translate_panel_no_model_hint": "先に設定の Experimental タブでモデルを取得してください。",
-  "translate_panel_not_sent": "ここでの文章は IRC には送信されません。"
+  "translate_panel_no_model_hint": "先に設定の Experimental タブでモデルを取得してください。"
 }

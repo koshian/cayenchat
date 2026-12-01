@@ -36,6 +36,7 @@ pub(crate) struct TranslatePanel {
     swap: FocusHandle,
     again: FocusHandle,
     copy: FocusHandle,
+    copy_close: FocusHandle,
 }
 
 impl Host for TranslatePanel {
@@ -74,12 +75,13 @@ impl TranslatePanel {
     fn step_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let order = [
             self.from_button.clone(),
-            self.swap.clone(),
-            self.into_button.clone(),
             self.pair.source.focus_handle(cx),
+            self.into_button.clone(),
+            self.swap.clone(),
+            self.pair.translated.focus_handle(cx),
             self.again.clone(),
             self.copy.clone(),
-            self.pair.translated.focus_handle(cx),
+            self.copy_close.clone(),
         ];
         // An open language list would cover the field focus moves to.
         translate_pair::close_picker(self, cx);
@@ -93,6 +95,26 @@ impl TranslatePanel {
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
+    }
+
+    /// Whether "Copy and close" has a translation to take: one that is
+    /// there, and that is the answer for the original shown (not one left
+    /// from before while the next is awaited or failed).
+    fn can_copy_and_close(&self, cx: &App) -> bool {
+        matches!(self.pair.progress, translate_pair::Progress::Idle)
+            && !self.pair.translated.read(cx).text().is_empty()
+    }
+
+    /// Copies the translation as it is now and closes the window; when there
+    /// is nothing to copy, the window stays, so the original is not lost for
+    /// nothing. The write reports no result (GPUI gives none), so none is
+    /// checked and the clipboard is never read back.
+    pub(crate) fn copy_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_copy_and_close(cx) {
+            return;
+        }
+        self.copy_translation(cx);
+        window.remove_window();
     }
 
     /// Whether the app can translate now, and if not why: the model is not
@@ -147,7 +169,7 @@ impl Render for TranslatePanel {
         );
         let swap = dialog::cancel_button(
             "translate-panel-swap",
-            format!("⇄ {}", i18n.text(Key::TranslatePanelSwap)),
+            format!("⇅ {}", i18n.text(Key::TranslatePanelSwap)),
             &self.swap,
             &theme,
             |this: &mut Self, _, cx| translate_pair::swap(this, cx),
@@ -170,6 +192,17 @@ impl Render for TranslatePanel {
             |this: &mut Self, _, cx| this.copy_translation(cx),
             cx,
         );
+        // For a text that came from another program (#1179): take the
+        // translation and be done. Nothing here is sent anywhere.
+        let copy_close = dialog::cancel_button(
+            "translate-panel-copy-close",
+            i18n.text(Key::TranslatePanelCopyClose),
+            &self.copy_close,
+            &theme,
+            |this: &mut Self, window, cx| this.copy_and_close(window, cx),
+            cx,
+        )
+        .when(!self.can_copy_and_close(cx), |button| button.opacity(0.5));
         let content = div()
             .id("translate-panel")
             .key_context("TranslatePanel")
@@ -196,31 +229,6 @@ impl Render for TranslatePanel {
             .p_3()
             .bg(theme.window)
             .text_color(theme.text)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    // Each label stays with its button when the row wraps.
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(i18n.text(Key::TranslateDialogFrom))
-                            .child(from_button)
-                            .child(swap),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(i18n.text(Key::TranslateDialogTo))
-                            .child(into_button),
-                    ),
-            )
             .when_some(missing, |d, key| {
                 d.child(
                     div()
@@ -232,7 +240,17 @@ impl Render for TranslatePanel {
                         }),
                 )
             })
-            .child(i18n.text(Key::TranslateDialogOriginal))
+            // Each heading carries the language choice of its side, so the
+            // fields need no "from" / "into" labels.
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(i18n.text(Key::TranslateDialogOriginal))
+                    .child(from_button),
+            )
             .child(
                 div()
                     .flex_1()
@@ -244,27 +262,21 @@ impl Render for TranslatePanel {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .justify_between()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .max_w_full()
-                            .gap_x_2()
-                            .child(i18n.text(Key::TranslateDialogTranslation))
-                            .when_some(status, |d, (status, color)| {
-                                d.child(
-                                    div()
-                                        .id("translate-panel-status")
-                                        .min_w_0()
-                                        .max_w_full()
-                                        .text_color(color)
-                                        .child(status),
-                                )
-                            }),
-                    )
-                    .child(div().flex().gap_2().child(again).child(copy)),
+                    .child(i18n.text(Key::TranslateDialogTranslation))
+                    .child(into_button)
+                    .when_some(status, |d, (status, color)| {
+                        d.child(
+                            div()
+                                .id("translate-panel-status")
+                                .min_w_0()
+                                .max_w_full()
+                                .text_color(color)
+                                .child(status),
+                        )
+                    })
+                    // At the right end of the translation heading.
+                    .child(div().ml_auto().child(swap)),
             )
             .child(
                 div()
@@ -272,11 +284,16 @@ impl Render for TranslatePanel {
                     .min_h(px(80.))
                     .child(self.pair.translated.clone()),
             )
+            // The actions are one row under the translation, at the right.
             .child(
                 div()
-                    .text_sm()
-                    .text_color(theme.text_secondary)
-                    .child(i18n.text(Key::TranslatePanelNotSent)),
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_2()
+                    .child(again)
+                    .child(copy)
+                    .child(copy_close),
             );
         crate::decorations::window_frame(window, cx, i18n.text(Key::TranslatePanelTitle), content)
     }
@@ -324,6 +341,9 @@ fn raise(handle: WindowHandle<TranslatePanel>, text: &Option<Request>, cx: &mut 
             if text.is_some() && panel.holds_user_work(cx) {
                 return false;
             }
+            // A text from another program must be noticed: the window comes
+            // to the front, and the app with it.
+            cx.activate(true);
             window.activate_window();
             if let Some(request) = text {
                 panel.load(request, cx);
@@ -383,10 +403,18 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, text: Option<Reque
                         cx.new(|cx| TextInput::new_multiline("", MIN_ROWS, cx).fill_height());
                     let focus = source.focus_handle(cx);
                     window.focus(&focus, cx);
-                    // Detected source, Japanese/English switching (the
-                    // window's own defaults, apart from the other
-                    // translations' settings).
-                    let pair = TranslatePair::new(source, translated, None, None, true, true, cx);
+                    // Detected source, into the user's locale (the window's
+                    // own defaults, apart from the other translations'
+                    // settings).
+                    let pair = TranslatePair::new(
+                        source,
+                        translated,
+                        None,
+                        Some(translate_pair::system_language()),
+                        true,
+                        true,
+                        cx,
+                    );
                     let mut panel = TranslatePanel {
                         chat,
                         pair,
@@ -396,6 +424,7 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, text: Option<Reque
                         swap: cx.focus_handle().tab_stop(true),
                         again: cx.focus_handle().tab_stop(true),
                         copy: cx.focus_handle().tab_stop(true),
+                        copy_close: cx.focus_handle().tab_stop(true),
                     };
                     if let Some(request) = &text {
                         panel.load(request, cx);
@@ -406,6 +435,8 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, text: Option<Reque
         );
         match opened {
             Ok(handle) => {
+                cx.activate(true);
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
                 let _ = owner.update(cx, |chat, cx| {
                     // The window that was kept for what it holds stays open
                     // (and is closed with the others); the new one is the one

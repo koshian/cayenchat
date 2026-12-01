@@ -1179,6 +1179,13 @@
   "translate_send_source_hint": "The language you write in; the dialog opens with it. Changing it in the dialog does not change this.",
   "translate_send_target": "Translate and send: into",
   "translate_send_target_hint": "The language the dialog translates into when it opens. Separate from the language of received messages.",
+  "copy_helper": "Translate from other apps",
+  "copy_helper_hint": "Opens the text you copy in another app in the translation window. By default, copy it twice in a row (Ctrl/Cmd+C twice); or set a key of your own below, which opens the text on the clipboard when pressed once. A small helper runs while CayenChat is running. It sees no keys but the one you set, needs no input-monitoring or accessibility permission, and never reads what you copy once: with the double copy it counts how often the clipboard changes and reads the text only when it changed twice within about half a second, and with your own key it reads the text only when you press it (not if an app marked it secret, such as a password manager). It keeps and logs nothing, and passes the text only to CayenChat.",
+  "copy_key": "Shortcut",
+  "copy_key_hint": "Copy twice in a row (the default), or one key you set that opens the text on the clipboard. Copy the text first, then press the key.",
+  "copy_key_default": "Copy twice (default)",
+  "copy_key_reset": "Restore default",
+  "copy_key_unsupported": "That key cannot be used here. Press another.",
   "translate_dialog_title": "Translate and send",
   "translate_dialog_from": "From",
   "translate_dialog_to": "Into",
@@ -1189,10 +1196,10 @@
   "translate_dialog_retranslate": "Translate again",
   "translate_dialog_send": "Send",
   "translate_dialog_slash": "The translation starts with \"/\" and would be taken for a command. Edit it first.",
-  "menu_translate": "Translate",
-  "translate_panel_title": "Translate",
+  "menu_translate": "Translation Panel",
+  "translate_panel_title": "Translation Panel",
   "translate_panel_copy": "Copy translation",
+  "translate_panel_copy_close": "Copy and close",
   "translate_panel_swap": "Swap",
-  "translate_panel_no_model_hint": "Download the model under Settings > Experimental first.",
-  "translate_panel_not_sent": "Nothing here is sent to IRC."
+  "translate_panel_no_model_hint": "Download the model under Settings > Experimental first."
 }

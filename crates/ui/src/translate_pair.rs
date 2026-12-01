@@ -537,6 +537,19 @@ fn index_of(side: Side, into: Option<Language>, choice: Option<Language>) -> usi
         .unwrap_or(0)
 }
 
+/// The language of the user's OS locale, which a translation window starts
+/// with as its target; English when the locale is unknown or not one the
+/// model has.
+pub(crate) fn system_language() -> Language {
+    // Tests do not depend on the machine they run on.
+    #[cfg(test)]
+    return Language::English;
+    #[cfg(not(test))]
+    sys_locale::get_locale()
+        .and_then(|tag| Language::from_locale(&tag))
+        .unwrap_or(Language::English)
+}
+
 /// The text of a language, or of the automatic entry of `side`.
 pub(crate) fn choice_text(i18n: &Localizer, side: Side, choice: Option<Language>) -> String {
     i18n.text(match (choice, side) {

@@ -160,14 +160,18 @@ model card, and carry a `CancelToken`. The `ui` crate keeps what is shown
 (`translation.rs`: per message state; `translation_settings.rs`: the
 Experimental tab rows; `translate_pair.rs`: the original/translation fields
 and language lists that "translate and send" and the translation window share;
-`translate_dialog.rs`; `translate_panel.rs`: View > Translate, #1171).
+`translate_dialog.rs`; `translate_panel.rs`: View > Translation Panel, #1171).
 The `ipc` module is the local door for other programs of the same user (#1179,
 D102): a Unix socket or Windows named pipe reachable by the owner only, one
 request and one answer per connection, a `Handler` trait that the `ui` crate
 implements (`translate_ipc.rs`, which hands each command to the chat window
 and answers from the same `Translator`). `cli.rs` is `cayenchat translate` /
 `cayenslate`, a client of that door that starts no GUI; `cli_link.rs` makes the
-macOS `cayenslate` link.
+macOS `cayenslate` link. `copy_helper.rs` (with `copy_helper/macos.rs` and
+`copy_helper/windows.rs`) is `cayenchat copy-helper`, the clipboard watcher the
+app starts as a child process (#1179, D102): the double-copy decision (two
+changes of the clipboard's count within 500 ms; no content is read before it) is
+`DoubleCopy`, the clipboard of each system is a `Source`. With a key of the user's own (`--key`; `copy_helper/hotkey.rs` turns it into each system's key code) the helper registers a global hotkey instead and reads the text at each press.
 
 ### app
 
