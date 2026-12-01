@@ -252,14 +252,9 @@ fn closing_ends_a_connection_that_waits_for_the_rest_of_its_request() {
 
 /// A client that has connected and sent part of its request, then stays.
 fn half_request(path: &Path) -> impl Sized {
-    #[cfg(unix)]
-    let mut peer = std::os::unix::net::UnixStream::connect(path).unwrap();
-    #[cfg(windows)]
-    let mut peer = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .unwrap();
+    // The same connection a client makes (the named pipe carries the user's
+    // SID in its name, so the test's own prefix cannot be opened directly).
+    let mut peer = platform::connect(path).unwrap();
     peer.write_all(b"cayenchat-translate/1 translate - - 5\n")
         .unwrap();
     peer

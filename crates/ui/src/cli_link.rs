@@ -46,7 +46,15 @@ pub fn status(link: &Path, executable: &Path) -> Status {
                 // Ours only when it points to where the app was and no longer
                 // is: a link to another program that exists, even another
                 // installation of the app, was somebody's choice and stays.
-                Ok(target) if target.file_name() == executable.file_name() && !target.exists() => {
+                // A relative target is relative to the link's directory.
+                Ok(target)
+                    if target.file_name() == executable.file_name()
+                        && !link
+                            .parent()
+                            .unwrap_or(Path::new(""))
+                            .join(&target)
+                            .exists() =>
+                {
                     Status::Stale
                 }
                 _ => Status::Occupied,
@@ -123,6 +131,15 @@ mod tests {
         assert!(install(&link, app).is_err());
         assert!(remove(&link, app).is_err());
         assert_eq!(std::fs::read_link(&link).unwrap(), other);
+
+        // The same holds for a relative link, which is read from the link's
+        // own directory, not from the working directory.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("../Other/CayenChat", &link).unwrap();
+        assert_eq!(status(&link, app), Status::Occupied);
+        assert!(install(&link, app).is_err());
+        assert!(remove(&link, app).is_err());
+        assert!(std::fs::symlink_metadata(&link).is_ok());
 
         // Somebody else's link to another program is not ours either.
         std::fs::remove_file(&link).unwrap();
