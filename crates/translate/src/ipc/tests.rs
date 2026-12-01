@@ -430,11 +430,13 @@ fn a_door_whose_socket_file_is_gone_still_closes() {
 }
 
 /// Waits until the client has gone, the way the app's bridge does.
+#[cfg(unix)]
 struct WatchesPeer {
     entered: Mutex<mpsc::Sender<()>>,
     seen: Mutex<mpsc::Sender<()>>,
 }
 
+#[cfg(unix)]
 impl Handler for WatchesPeer {
     fn handle(&self, _: Command, peer: &Peer) -> Result<String, Reason> {
         self.entered.lock().unwrap().send(()).unwrap();
