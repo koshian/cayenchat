@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use cayenchat_translate::{MAX_INPUT_BYTES, Request, ipc};
 
-use crate::cli::Defaults;
+use crate::translate_pair::system_language;
 
 #[cfg(target_os = "macos")]
 #[path = "copy_helper/macos.rs"]
@@ -135,13 +135,13 @@ fn open_panel(text: String) {
     let Ok(path) = cayenchat_storage::translation_ipc_path() else {
         return;
     };
-    // The same language on both sides is the window's to handle (it shows
-    // the original as it is).
-    let defaults = Defaults::from_settings();
+    // The window's own defaults: the language of the original is detected
+    // and the translation is into the user's locale. The same language on
+    // both sides is the window's to handle (it shows the original as it is).
     let request = Request {
         text,
-        source: Some(defaults.from),
-        target: Some(defaults.to),
+        source: None,
+        target: Some(system_language()),
     };
     let _ = ipc::open_panel(&path, &request);
 }

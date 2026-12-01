@@ -1191,11 +1191,10 @@
   "translate_dialog_retranslate": "再翻訳",
   "translate_dialog_send": "送信",
   "translate_dialog_slash": "訳文が「/」で始まっているため、コマンドと見なされます。先に直してください。",
-  "menu_translate": "翻訳",
-  "translate_panel_title": "翻訳",
+  "menu_translate": "翻訳パネル",
+  "translate_panel_title": "翻訳パネル",
   "translate_panel_copy": "訳文をコピー",
   "translate_panel_copy_close": "コピーして閉じる",
   "translate_panel_swap": "入れ替え",
-  "translate_panel_no_model_hint": "先に設定の Experimental タブでモデルを取得してください。",
-  "translate_panel_not_sent": "ここでの文章は IRC には送信されません。"
+  "translate_panel_no_model_hint": "先に設定の Experimental タブでモデルを取得してください。"
 }

@@ -1533,11 +1533,11 @@ it says so on standard error and exits with 1 (2 for a wrong command line).
 
 #### Copy twice (macOS and Windows)
 
-Settings > Experimental > "Translate when copying twice" (off by default;
+Settings > Experimental > "Translate when copying twice" (shown once the translation is on; off by default;
 needs the translation on) keeps a small helper running while CayenChat runs.
 Select text in another app and copy it twice in a row (Cmd/Ctrl+C, C within
 half a second): the translation window opens with the text, already translated
-("translate and send" languages). Nothing runs when CayenChat is not running
+(the language is detected and translated into the OS locale; the window opens in front). Nothing runs when CayenChat is not running
 and the helper starts nothing by itself. It watches the clipboard's change
 count, not the keyboard, so macOS asks for no accessibility permission. It
 never reads the clipboard for a single copy: only when the clipboard changed

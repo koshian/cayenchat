@@ -468,8 +468,8 @@ fn the_window_translates_several_lines_by_itself_and_starts_automatic(cx: &mut T
     panel
         .read_with(cx, |panel, _| {
             let pair = panel.pair_for_test();
-            // Detected source, Japanese/English switching.
-            assert_eq!((pair.from, pair.into), (None, None));
+            // Detected source, into the locale (English in tests).
+            assert_eq!((pair.from, pair.into), (None, Some(Language::English)));
         })
         .unwrap();
     // Opening the window translates nothing and reads no clipboard.
@@ -488,7 +488,7 @@ fn the_window_translates_several_lines_by_itself_and_starts_automatic(cx: &mut T
     cx.executor().advance_clock(Duration::from_millis(200));
     settle_panel(panel, cx);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(text_of(&translated, cx), "auto:one\n\ntwo");
+    assert_eq!(text_of(&translated, cx), "en:one\n\ntwo");
 }
 
 #[gpui::test]
@@ -503,7 +503,7 @@ fn pasting_translates_the_whole_original_at_once(cx: &mut TestAppContext) {
     });
     settle_panel(panel, cx);
     assert_eq!(calls.load(Ordering::SeqCst), 1, "no wait for a paste");
-    assert_eq!(text_of(&translated, cx), "auto:typed pasted\nlines");
+    assert_eq!(text_of(&translated, cx), "en:typed pasted\nlines");
     cx.executor().advance_clock(AUTO_UPDATE_DELAY * 2);
     cx.run_until_parked();
     assert_eq!(calls.load(Ordering::SeqCst), 1, "the old wait is gone");
@@ -544,13 +544,13 @@ fn choose(panel: Panel, cx: &mut VisualTestContext, from: Option<Language>, into
 #[gpui::test]
 fn swapping_names_no_language_the_user_did_not_choose(cx: &mut TestAppContext) {
     let (_chat, cx, calls, panel) = open_panel(cx);
-    // Automatic on both sides cannot be swapped.
+    // A detected source cannot be swapped.
     panel
         .update(cx, |panel, _, cx| translate_pair::swap(panel, cx))
         .unwrap();
     cx.run_until_parked();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert_eq!(languages_of(panel, cx), (None, None));
+    assert_eq!(languages_of(panel, cx), (None, Some(Language::English)));
     // Neither can a detected source into a language.
     choose(panel, cx, None, Language::German);
     panel
@@ -704,7 +704,7 @@ fn the_view_menu_offers_translate_only_while_translation_is_on(cx: &mut TestAppC
         super::app_menus(false, true, false, on, &i18n)
             .iter()
             .flat_map(|menu| &menu.items)
-            .any(|item| matches!(item, gpui::MenuItem::Action { name, .. } if name == "Translate"))
+            .any(|item| matches!(item, gpui::MenuItem::Action { name, .. } if name == "Translation Panel"))
     };
     assert!(has(true));
     assert!(!has(false));

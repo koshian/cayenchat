@@ -4736,7 +4736,7 @@ before.
 
 **Status:** Accepted (experimental)
 
-The third step of D098. View > Translate opens a window that translates what
+The third step of D098. View > Translation Panel opens a window that translates what
 is typed or pasted into it. It is not tied to a connection or a conversation,
 so it works without IRC and beside a conversation; nothing in it is sent to
 IRC or written back to a draft, and it has no Send. The item is in the View
@@ -4900,6 +4900,16 @@ stays in the app (D098); the command and any helper only hand text over.
   that holds a translation edited by hand, or text still being composed,
   is not reused: a new window opens for the text and the old one stays (it is
   closed with the others when the switch goes off).
+- **The window's defaults (maintainer's test, #1179).** The window starts
+  with the source detected and the target the OS locale's language (English
+  when the locale is not one the model has); a text from the helper comes with
+  the same, not with the languages of "translate and send". Each language
+  choice sits beside the heading of its side (Original, Translation), with no
+  "from"/"into" labels and no note that nothing is sent to IRC; the actions
+  are one row under the translation. Opening or raising the window activates
+  the app and the window, so a text from another program is noticed. The
+  menu item and the title are "Translation Panel". The helper's switch is shown
+  in the settings once the translation is on.
 - **Distribution.** The Linux package's postinst makes a `cayenslate` link
   next to `cayenchat` only where nothing is (a file, directory or another
   link there is left alone); on macOS the Experimental tab makes and removes

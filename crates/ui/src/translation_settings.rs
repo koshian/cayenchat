@@ -263,7 +263,11 @@ impl SettingsWindow {
         }
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATION, this));
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATE_SEND, this));
-        items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_COPY_HELPER, this));
+        // The shortcut that opens the translation window from another app
+        // shows once the translation is on.
+        if on {
+            items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_COPY_HELPER, this));
+        }
         items.push(field_item(
             this,
             i18n.text(Key::TranslationModel),

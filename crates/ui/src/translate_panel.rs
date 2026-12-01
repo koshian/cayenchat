@@ -76,12 +76,12 @@ impl TranslatePanel {
         let order = [
             self.from_button.clone(),
             self.swap.clone(),
-            self.into_button.clone(),
             self.pair.source.focus_handle(cx),
+            self.into_button.clone(),
+            self.pair.translated.focus_handle(cx),
             self.again.clone(),
             self.copy.clone(),
             self.copy_close.clone(),
-            self.pair.translated.focus_handle(cx),
         ];
         // An open language list would cover the field focus moves to.
         translate_pair::close_picker(self, cx);
@@ -229,31 +229,6 @@ impl Render for TranslatePanel {
             .p_3()
             .bg(theme.window)
             .text_color(theme.text)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    // Each label stays with its button when the row wraps.
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(i18n.text(Key::TranslateDialogFrom))
-                            .child(from_button)
-                            .child(swap),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(i18n.text(Key::TranslateDialogTo))
-                            .child(into_button),
-                    ),
-            )
             .when_some(missing, |d, key| {
                 d.child(
                     div()
@@ -265,7 +240,18 @@ impl Render for TranslatePanel {
                         }),
                 )
             })
-            .child(i18n.text(Key::TranslateDialogOriginal))
+            // Each heading carries the language choice of its side, so the
+            // fields need no "from" / "into" labels.
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(i18n.text(Key::TranslateDialogOriginal))
+                    .child(from_button)
+                    .child(swap),
+            )
             .child(
                 div()
                     .flex_1()
@@ -277,34 +263,19 @@ impl Render for TranslatePanel {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .justify_between()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .max_w_full()
-                            .gap_x_2()
-                            .child(i18n.text(Key::TranslateDialogTranslation))
-                            .when_some(status, |d, (status, color)| {
-                                d.child(
-                                    div()
-                                        .id("translate-panel-status")
-                                        .min_w_0()
-                                        .max_w_full()
-                                        .text_color(color)
-                                        .child(status),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(again)
-                            .child(copy)
-                            .child(copy_close),
-                    ),
+                    .child(i18n.text(Key::TranslateDialogTranslation))
+                    .child(into_button)
+                    .when_some(status, |d, (status, color)| {
+                        d.child(
+                            div()
+                                .id("translate-panel-status")
+                                .min_w_0()
+                                .max_w_full()
+                                .text_color(color)
+                                .child(status),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -312,11 +283,16 @@ impl Render for TranslatePanel {
                     .min_h(px(80.))
                     .child(self.pair.translated.clone()),
             )
+            // The actions are one row under the translation, at the right.
             .child(
                 div()
-                    .text_sm()
-                    .text_color(theme.text_secondary)
-                    .child(i18n.text(Key::TranslatePanelNotSent)),
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_2()
+                    .child(again)
+                    .child(copy)
+                    .child(copy_close),
             );
         crate::decorations::window_frame(window, cx, i18n.text(Key::TranslatePanelTitle), content)
     }
@@ -364,6 +340,9 @@ fn raise(handle: WindowHandle<TranslatePanel>, text: &Option<Request>, cx: &mut 
             if text.is_some() && panel.holds_user_work(cx) {
                 return false;
             }
+            // A text from another program must be noticed: the window comes
+            // to the front, and the app with it.
+            cx.activate(true);
             window.activate_window();
             if let Some(request) = text {
                 panel.load(request, cx);
@@ -423,10 +402,18 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, text: Option<Reque
                         cx.new(|cx| TextInput::new_multiline("", MIN_ROWS, cx).fill_height());
                     let focus = source.focus_handle(cx);
                     window.focus(&focus, cx);
-                    // Detected source, Japanese/English switching (the
-                    // window's own defaults, apart from the other
-                    // translations' settings).
-                    let pair = TranslatePair::new(source, translated, None, None, true, true, cx);
+                    // Detected source, into the user's locale (the window's
+                    // own defaults, apart from the other translations'
+                    // settings).
+                    let pair = TranslatePair::new(
+                        source,
+                        translated,
+                        None,
+                        Some(translate_pair::system_language()),
+                        true,
+                        true,
+                        cx,
+                    );
                     let mut panel = TranslatePanel {
                         chat,
                         pair,
@@ -447,6 +434,8 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, text: Option<Reque
         );
         match opened {
             Ok(handle) => {
+                cx.activate(true);
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
                 let _ = owner.update(cx, |chat, cx| {
                     // The window that was kept for what it holds stays open
                     // (and is closed with the others); the new one is the one
