@@ -749,7 +749,7 @@ fn ipc_answer(
             crate::translate_ipc::Job {
                 command,
                 answer,
-                door: cayenchat_translate::CancelToken::new(),
+                cancel: cayenchat_translate::CancelToken::new(),
             },
             cx,
         )
@@ -1008,7 +1008,7 @@ fn a_command_of_a_closed_door_is_not_carried_out(cx: &mut TestAppContext) {
             crate::translate_ipc::Job {
                 command: Command::Translate(ipc_request("a")),
                 answer,
-                door,
+                cancel: door,
             },
             cx,
         )

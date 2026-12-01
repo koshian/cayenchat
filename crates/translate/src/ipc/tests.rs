@@ -2,11 +2,12 @@
 use super::*;
 use std::sync::{Mutex, mpsc};
 use std::thread;
+use std::time::Duration;
 
 struct Echo(Mutex<Vec<Command>>);
 
 impl Handler for Echo {
-    fn handle(&self, command: Command) -> Result<String, Reason> {
+    fn handle(&self, command: Command, _: &Peer) -> Result<String, Reason> {
         let text = match &command {
             Command::Translate(request) | Command::Panel(request) => request.text.clone(),
         };
@@ -202,7 +203,7 @@ fn connections_over_the_limit_are_told_busy() {
         open: Mutex<mpsc::Receiver<()>>,
     }
     impl Handler for Gate {
-        fn handle(&self, _: Command) -> Result<String, Reason> {
+        fn handle(&self, _: Command, _: &Peer) -> Result<String, Reason> {
             self.entered.fetch_add(1, Ordering::SeqCst);
             let _ = self.open.lock().unwrap().recv();
             Ok(String::new())
@@ -296,7 +297,7 @@ struct Waiting {
 }
 
 impl Handler for Waiting {
-    fn handle(&self, _: Command) -> Result<String, Reason> {
+    fn handle(&self, _: Command, _: &Peer) -> Result<String, Reason> {
         self.entered.lock().unwrap().send(()).unwrap();
         // Returns when the sender is gone.
         let _ = self.cancel.lock().unwrap().recv();
@@ -426,4 +427,49 @@ fn a_door_whose_socket_file_is_gone_still_closes() {
     let again = Server::start(&path, Arc::new(Echo(Mutex::default()))).unwrap();
     assert_eq!(translate(&path, &request("a")).unwrap(), "A");
     drop(again);
+}
+
+/// Waits until the client has gone, the way the app's bridge does.
+struct WatchesPeer {
+    entered: Mutex<mpsc::Sender<()>>,
+    seen: Mutex<mpsc::Sender<()>>,
+}
+
+impl Handler for WatchesPeer {
+    fn handle(&self, _: Command, peer: &Peer) -> Result<String, Reason> {
+        self.entered.lock().unwrap().send(()).unwrap();
+        let limit = std::time::Instant::now() + Duration::from_secs(5);
+        while !peer.is_gone() && std::time::Instant::now() < limit {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if peer.is_gone() {
+            self.seen.lock().unwrap().send(()).unwrap();
+        }
+        Err(Reason::Disabled)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_handler_sees_the_client_go() {
+    use std::io::Write;
+    let directory = tempdir().unwrap();
+    let path = endpoint(directory.path());
+    let (entered, reached) = mpsc::channel();
+    let (seen, gone) = mpsc::channel();
+    let handler = Arc::new(WatchesPeer {
+        entered: Mutex::new(entered),
+        seen: Mutex::new(seen),
+    });
+    let server = Server::start(&path, handler).unwrap();
+    let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    client
+        .write_all(format!("{PROTOCOL} translate - - 2\nhi").as_bytes())
+        .unwrap();
+    reached.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Still connected: not gone.
+    assert!(gone.recv_timeout(Duration::from_millis(100)).is_err());
+    drop(client);
+    assert!(gone.recv_timeout(Duration::from_secs(5)).is_ok());
+    drop(server);
 }
