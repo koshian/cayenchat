@@ -349,16 +349,31 @@ jobs:
           # Compile flags of ggml-cpu (Visual Studio project, Ninja or Makefile)
           files=$(find "$out" \( -name 'ggml-cpu*.vcxproj' -o -name flags.make -o -name build.ninja \) | tr '\n' ' ')
           [ -n "$files" ] || { echo "::error::no ggml-cpu compile flags found under $out"; exit 1; }
-          echo "== compile flags"
+          echo "== compile flags (lines mentioning __ARM_FEATURE)"
           # shellcheck disable=SC2086
-          grep -ho -E '[-/][DU]__ARM_FEATURE_[A-Z0-9_]+(=[0-9]+)?' $files | sort | uniq -c
-          # shellcheck disable=SC2086
-          flags=$(grep -ho -E '[-/][DU]__ARM_FEATURE_[A-Z0-9_]+' $files | sort -u)
+          grep -h __ARM_FEATURE_ $files | cut -c1-400 | sort -u || true
+          # One "U name" or "D name" per token: a -U/-D/\U/\D prefix says which
+          # it is; a bare name in a Visual Studio project is a define, unless
+          # it is on an Undefine... line.
+          flags=$(
+            # shellcheck disable=SC2086
+            grep -h __ARM_FEATURE_ $files | while read -r line; do
+              for tok in $(grep -o -E '([-/][DU])?__ARM_FEATURE_[A-Z0-9_]+' <<<"$line"); do
+                case $tok in
+                  [-/]U*) echo "U ${tok#??}" ;;
+                  [-/]D*) echo "D ${tok#??}" ;;
+                  *) case $line in *Undefine*) echo "U $tok" ;; *) echo "D $tok" ;; esac ;;
+                esac
+              done
+            done | sort -u
+          )
+          echo "== interpreted"
+          echo "$flags"
           for feature in DOTPROD MATMUL_INT8 SVE SME; do
-            echo "$flags" | grep -q "^[-/]U__ARM_FEATURE_$feature\$" || { echo "::error::-U__ARM_FEATURE_$feature is missing"; fail=1; }
-            if echo "$flags" | grep -q "^[-/]D__ARM_FEATURE_$feature\$"; then echo "::error::-D__ARM_FEATURE_$feature is set"; fail=1; fi
+            grep -qx "U __ARM_FEATURE_$feature" <<<"$flags" || { echo "::error::__ARM_FEATURE_$feature is not undefined"; fail=1; }
+            if grep -qx "D __ARM_FEATURE_$feature" <<<"$flags"; then echo "::error::__ARM_FEATURE_$feature is defined"; fail=1; fi
           done
-          echo "$flags" | grep -q '^[-/]D__ARM_FEATURE_FMA$' || { echo "::error::-D__ARM_FEATURE_FMA is missing"; fail=1; }
+          grep -qx 'D __ARM_FEATURE_FMA' <<<"$flags" || { echo "::error::__ARM_FEATURE_FMA is not defined"; fail=1; }
           exit $fail
 
       # Pinned like cargo-deb: the notices are distributed, so a new release
