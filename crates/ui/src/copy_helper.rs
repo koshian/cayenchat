@@ -36,7 +36,7 @@ mod platform;
 mod platform {
     //! No clipboard watcher on this system (Linux: Wayland does not let a
     //! program look at another's clipboard; use `cayenslate --panel`).
-    use super::{Change, Source};
+    use super::{Event, Source};
 
     pub(super) fn source() -> Result<impl Source, String> {
         Err::<Never, _>("the copy helper is only available on macOS and Windows".to_owned())
@@ -45,7 +45,7 @@ mod platform {
     pub(super) enum Never {}
 
     impl Source for Never {
-        fn next_change(&mut self) -> Option<Change> {
+        fn next_change(&mut self) -> Option<Event> {
             match *self {}
         }
 
@@ -64,21 +64,26 @@ const EXIT_WITH_STDIN: &str = "--exit-with-stdin";
 
 /// The clipboard as the watcher sees it.
 pub(crate) trait Source {
-    /// Waits until the clipboard changed and says when it did and how many
-    /// times (the number of changes since the last report, at least one).
-    /// `None` when the watching is over. Looks at no content.
-    fn next_change(&mut self) -> Option<Change>;
+    /// Waits for the next change of the clipboard and says when it was (one
+    /// report for each change). `None` when the watching is over. Looks at no
+    /// content.
+    fn next_change(&mut self) -> Option<Event>;
 
-    /// The text on the clipboard now: `None` when there is none, when the
-    /// program that copied it marked it as secret, when it is over the limit
-    /// or when it changed while it was read. Called only at a double copy.
+    /// The text on the clipboard now, if it is still the one of the last
+    /// reported change: `None` when there is none, when the program that
+    /// copied it marked it as secret, when it is over the limit or when it
+    /// changed again. Called only at a double copy.
     fn read(&mut self) -> Option<String>;
 }
 
-/// The clipboard changed `count` times, noticed at `at`.
-pub(crate) struct Change {
-    pub(crate) at: Instant,
-    pub(crate) count: u32,
+/// What a [`Source`] reports.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+pub(crate) enum Event {
+    /// The clipboard changed once, at this time.
+    Changed(Instant),
+    /// Changes that cannot be told apart or timed (a backlog, a late look):
+    /// no pair is made across it.
+    Unknown,
 }
 
 /// Tells a double copy from single ones: two changes of the clipboard within
@@ -93,17 +98,20 @@ impl DoubleCopy {
         Self::default()
     }
 
-    /// The clipboard changed `count` times, the last at `now`. True when this
-    /// completes a double copy. A double copy ends the sequence, so a third
-    /// change right after starts over.
-    pub(crate) fn changed(&mut self, now: Instant, count: u32) -> bool {
-        // Several changes seen at once (between two polls) are close enough.
-        let double = count >= 2
-            || self
-                .previous
-                .is_some_and(|at| now.saturating_duration_since(at) <= INTERVAL);
+    /// The clipboard changed at `now`. True when this completes a double
+    /// copy. A double copy ends the sequence, so a third change right after
+    /// starts over.
+    pub(crate) fn changed(&mut self, now: Instant) -> bool {
+        let double = self
+            .previous
+            .is_some_and(|at| now.saturating_duration_since(at) <= INTERVAL);
         self.previous = if double { None } else { Some(now) };
         double
+    }
+
+    /// Changes that were not timed came: the one before is no first half.
+    pub(crate) fn unknown(&mut self) {
+        self.previous = None;
     }
 }
 
@@ -116,11 +124,16 @@ fn usable(text: &str) -> bool {
 /// text is read only then.
 pub(crate) fn watch(source: &mut impl Source, mut fire: impl FnMut(String)) {
     let mut detector = DoubleCopy::new();
-    while let Some(change) = source.next_change() {
-        if detector.changed(change.at, change.count)
-            && let Some(text) = source.read().filter(|text| usable(text))
-        {
-            fire(text);
+    while let Some(event) = source.next_change() {
+        match event {
+            Event::Unknown => detector.unknown(),
+            Event::Changed(at) => {
+                if detector.changed(at)
+                    && let Some(text) = source.read().filter(|text| usable(text))
+                {
+                    fire(text);
+                }
+            }
         }
     }
 }

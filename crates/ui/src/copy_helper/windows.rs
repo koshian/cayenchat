@@ -6,13 +6,15 @@
 //! monitoring (password managers do).
 
 use std::ptr::{null, null_mut};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, GetClipboardData, IsClipboardFormatAvailable,
-    OpenClipboard, RegisterClipboardFormatW,
+    AddClipboardFormatListener, CloseClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
@@ -23,21 +25,33 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use cayenchat_translate::MAX_INPUT_BYTES;
 
-use super::{Change, Source};
+use super::{Event, Source};
 
 const CF_UNICODETEXT: u32 = 13;
 
-/// Messages waiting for the reader. Few: the reader is quick, and one that is
-/// not (the app is slow to answer) must not pile them up. A full queue means
-/// several changes at once, which is a double copy anyway.
-const QUEUE: usize = 4;
+/// Changes waiting for the reader. Few: the reader is quick, and one that is
+/// not (the app is slow to answer) must not pile them up. When the queue is
+/// full the changes after it are dropped, behind an `Unknown`.
+const QUEUE: usize = 16;
+
+/// A change as the window procedure saw it: when, and the clipboard's
+/// sequence number then.
+enum Message {
+    Changed(Instant, u32),
+    Unknown,
+}
 
 /// The window procedure has no user data, and there is one watcher per
 /// process.
-static CHANGES: std::sync::OnceLock<SyncSender<std::time::Instant>> = std::sync::OnceLock::new();
+static CHANGES: OnceLock<Sender<Message>> = OnceLock::new();
+
+/// Messages sent and not yet taken by the reader.
+static PENDING: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) struct Clipboard {
-    changes: Receiver<std::time::Instant>,
+    changes: Receiver<Message>,
+    /// The sequence number of the last change reported.
+    sequence: u32,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -47,8 +61,17 @@ fn wide(text: &str) -> Vec<u16> {
 unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if message == WM_CLIPBOARDUPDATE {
         if let Some(sender) = CHANGES.get() {
-            // Only the time; the content is not looked at.
-            let _: Result<(), TrySendError<_>> = sender.try_send(std::time::Instant::now());
+            // Each change on its own, timed when the message is handled (this
+            // thread does nothing else); the content is not looked at.
+            let queued = PENDING.fetch_add(1, Ordering::SeqCst);
+            if queued < QUEUE {
+                // SAFETY: a plain call.
+                let sequence = unsafe { GetClipboardSequenceNumber() };
+                let _ = sender.send(Message::Changed(Instant::now(), sequence));
+            } else if queued == QUEUE {
+                // Later ones are dropped: no pair across the gap.
+                let _ = sender.send(Message::Unknown);
+            }
         }
         return 0;
     }
@@ -56,7 +79,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
 }
 
 pub(super) fn source() -> Result<Clipboard, String> {
-    let (sender, changes) = sync_channel(QUEUE);
+    let (sender, changes) = channel();
     CHANGES
         .set(sender)
         .map_err(|_| "the clipboard is already being watched".to_owned())?;
@@ -111,25 +134,34 @@ pub(super) fn source() -> Result<Clipboard, String> {
     started
         .recv()
         .map_err(|_| "could not watch the clipboard".to_owned())??;
-    Ok(Clipboard { changes })
+    Ok(Clipboard {
+        changes,
+        sequence: 0,
+    })
 }
 
 impl Source for Clipboard {
-    fn next_change(&mut self) -> Option<Change> {
-        let at = self.changes.recv().ok()?;
-        // Messages that came meanwhile are changes too.
-        let count = 1 + self.changes.try_iter().count() as u32;
-        Some(Change { at, count })
+    fn next_change(&mut self) -> Option<Event> {
+        let message = self.changes.recv().ok()?;
+        PENDING.fetch_sub(1, Ordering::SeqCst);
+        Some(match message {
+            Message::Changed(at, sequence) => {
+                self.sequence = sequence;
+                Event::Changed(at)
+            }
+            Message::Unknown => Event::Unknown,
+        })
     }
 
     fn read(&mut self) -> Option<String> {
-        read()
+        read(self.sequence)
     }
 }
 
-/// The text of the clipboard now, unless it is excluded from monitoring or
-/// not within the limit. `None` when it could not be opened either.
-fn read() -> Option<String> {
+/// The text of the clipboard as it was at `sequence`, unless it is excluded
+/// from monitoring or not within the limit. `None` when it could not be
+/// opened, or has changed since.
+fn read(sequence: u32) -> Option<String> {
     // Another program may hold the clipboard open for a moment.
     let mut opened = false;
     for _ in 0..10 {
@@ -148,7 +180,10 @@ fn read() -> Option<String> {
     let text = unsafe {
         let exclude =
             RegisterClipboardFormatW(wide("ExcludeClipboardContentFromMonitorProcessing").as_ptr());
-        if (exclude != 0 && IsClipboardFormatAvailable(exclude) != 0)
+        // Open, so the number cannot move on from here: a later copy is not
+        // the one that was allowed.
+        if GetClipboardSequenceNumber() != sequence
+            || (exclude != 0 && IsClipboardFormatAvailable(exclude) != 0)
             || IsClipboardFormatAvailable(CF_UNICODETEXT) == 0
         {
             None

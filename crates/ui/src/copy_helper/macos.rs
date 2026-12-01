@@ -4,6 +4,7 @@
 //! it has changed twice within the interval (and then not if the copying
 //! program marked it as secret or temporary).
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use objc2::rc::autoreleasepool;
@@ -12,7 +13,7 @@ use objc2_foundation::NSString;
 
 use cayenchat_translate::MAX_INPUT_BYTES;
 
-use super::{Change, Source};
+use super::{Event, Source};
 
 /// How often the change count is looked at. Cheap: it reads a number.
 const POLL: Duration = Duration::from_millis(100);
@@ -26,55 +27,80 @@ const NOT_FOR_US: [&str; 3] = [
 ];
 
 pub(super) struct Pasteboard {
+    /// The change count at the last look.
     seen: isize,
+    /// When that look was.
+    looked: Instant,
+    /// Changes found by one look and not reported yet.
+    queued: VecDeque<Event>,
 }
 
 pub(super) fn source() -> Result<Pasteboard, String> {
     Ok(Pasteboard {
         seen: autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount()),
+        looked: Instant::now(),
+        queued: VecDeque::new(),
     })
 }
 
 impl Source for Pasteboard {
-    fn next_change(&mut self) -> Option<Change> {
+    fn next_change(&mut self) -> Option<Event> {
         // No run loop drains pools in this process, and AppKit autoreleases
         // temporaries on every call: each look is its own pool, so a helper
         // that runs for days does not grow. Only owned values leave it.
         loop {
-            if let Some(change) = autoreleasepool(|_| self.look()) {
-                return Some(change);
+            if let Some(event) = self.queued.pop_front() {
+                return Some(event);
             }
-            std::thread::sleep(POLL);
+            autoreleasepool(|_| self.look());
+            if self.queued.is_empty() {
+                std::thread::sleep(POLL);
+            }
         }
     }
 
     fn read(&mut self) -> Option<String> {
-        autoreleasepool(|_| text_of(&NSPasteboard::generalPasteboard()))
+        let seen = self.seen;
+        autoreleasepool(|_| text_of(&NSPasteboard::generalPasteboard(), seen))
     }
 }
 
 impl Pasteboard {
-    /// One look at the pasteboard's change count (and nothing else): how many
-    /// times it changed since the last look.
-    fn look(&mut self) -> Option<Change> {
+    /// One look at the pasteboard's change count (and nothing else). A change
+    /// is timed by the look that found it, so it counts only when the looks
+    /// are close: after a late look (the process was held up) the time of the
+    /// changes is unknown, and they are paired with no other.
+    fn look(&mut self) {
         let count = NSPasteboard::generalPasteboard().changeCount();
+        let now = Instant::now();
+        let since = now.saturating_duration_since(self.looked);
+        self.looked = now;
         if count == self.seen {
-            return None;
+            return;
         }
-        let at = Instant::now();
-        let changes = u32::try_from(count.wrapping_sub(self.seen)).unwrap_or(1);
+        let changes = count.wrapping_sub(self.seen);
         self.seen = count;
-        Some(Change { at, count: changes })
+        if since > POLL * 2 {
+            self.queued.push_back(Event::Unknown);
+        } else {
+            // Several changes between two close looks are all within that
+            // gap; two are enough to tell.
+            for _ in 0..changes.clamp(1, 2) {
+                self.queued.push_back(Event::Changed(now));
+            }
+        }
     }
 }
 
-/// The text of the clipboard now. The markers and the text come from the same
-/// snapshot of the items, and the result is dropped when the change count
-/// moved meanwhile, so text swapped in after the markers were looked at is
-/// never used. `None` when there is no usable text (none, secret, over the
-/// limit, or changed while read).
-fn text_of(board: &NSPasteboard) -> Option<String> {
-    let count = board.changeCount();
+/// The text of the clipboard as it was at change count `seen`. It is read only
+/// when the count is still that one, the markers and the text come from the
+/// same snapshot of the items, and the result is dropped when the count moved
+/// meanwhile, so text swapped in later is never used. `None` when there is no
+/// usable text (none, secret, over the limit, or changed).
+fn text_of(board: &NSPasteboard, seen: isize) -> Option<String> {
+    if board.changeCount() != seen {
+        return None;
+    }
     let items = board.pasteboardItems()?;
     for item in items.iter() {
         if item
@@ -94,5 +120,5 @@ fn text_of(board: &NSPasteboard) -> Option<String> {
         .stringForType(kind)
         .filter(|string| string.length() <= MAX_INPUT_BYTES)
         .map(|string| string.to_string());
-    (board.changeCount() == count).then_some(text).flatten()
+    (board.changeCount() == seen).then_some(text).flatten()
 }

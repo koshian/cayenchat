@@ -1035,6 +1035,11 @@ fn copy_and_close_takes_the_translation_and_closes_the_window(cx: &mut TestAppCo
         .update(cx, |panel, window, cx| panel.copy_and_close(window, cx))
         .unwrap();
     cx.run_until_parked();
+    // The window closes after the look at the clipboard, not at the click.
+    assert!(panel.update(cx, |_, _, _| ()).is_ok());
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
     assert_eq!(
         cx.read_from_clipboard().and_then(|item| item.text()),
         Some("en:一つ目".to_owned())
@@ -1053,6 +1058,8 @@ fn copy_and_close_with_nothing_to_copy_keeps_the_window(cx: &mut TestAppContext)
     panel
         .update(cx, |panel, window, cx| panel.copy_and_close(window, cx))
         .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
     cx.run_until_parked();
     assert_eq!(
         cx.read_from_clipboard().and_then(|item| item.text()),

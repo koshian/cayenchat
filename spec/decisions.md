@@ -4926,8 +4926,8 @@ stays in the app (D098); the command and any helper only hand text over.
   every 100 ms; Windows `AddClipboardFormatListener`), never the keyboard, so
   no accessibility or input-monitoring permission is asked for. Only the
   *count* of changes decides: when the clipboard changes twice within 500 ms
-  (`DoubleCopy`; two changes seen between two polls count as two), the text on
-  the clipboard at that moment is read once and handed over with
+  (`DoubleCopy`, fed one timed event per change), the text on the clipboard
+  at that moment is read once and handed over with
   `ipc::open_panel` and the "translate and send" languages. The third change
   starts over. It says nothing when the app is not running or cannot
   translate.
@@ -4953,9 +4953,18 @@ stays in the app (D098); the command and any helper only hand text over.
   be asked for it. The helper starts only with `--exit-with-stdin`, that is,
   only as the child of an app whose setting allows it; run by hand it
   refuses. On macOS each look at the pasteboard is its own autorelease pool
-  (no run loop drains one in the helper). On Windows the update messages carry
-  only their time and a full queue (four) just means several changes at once.
-  The same language on both sides still opens the window (it shows the
+  (no run loop drains one in the helper). **Which changes pair:** only ones
+  whose times are known. On Windows each update message is timed when the
+  helper's window handles it (a thread that does nothing else) and queued with
+  its own time, so a backlog while the app answers does not make copies 700 ms
+  apart look close; a full queue (16) drops what follows behind an unknown gap,
+  and no pair is made across it. On macOS a change is timed by the poll that
+  finds it; after a late poll (over 200 ms since the last) the change is an
+  unknown gap, and two changes found by one close poll count as two. The text
+  is read only if the clipboard is still at the second change: on macOS the
+  change count must equal the one observed, on Windows the sequence number
+  taken with the message must equal the one after the clipboard is opened, or
+  the read is dropped (a third copy is not the one allowed). The same language on both sides still opens the window (it shows the
   original as it is), and a test build's helper gets the app's
   `CAYENCHAT_TEST_DIR` so it finds the same settings and socket.
 - **Window for a text from outside.** The translation window (#1171) is the
@@ -4963,8 +4972,10 @@ stays in the app (D098); the command and any helper only hand text over.
   switching and "Translate again" as in "translate and send", and no Send. It
   got a "Copy and close" button, which acts only when there is a current
   translation to copy (not while one is awaited or after it failed) and
-  otherwise leaves the window open; it also closes only once the clipboard
-  holds the translation (the write reports no failure, so it is read back).
+  otherwise leaves the window open; it also closes only if the clipboard holds
+  the translation when looked at once, 300 ms after the write (the write
+  reports no failure, and on Wayland it takes effect only when the compositor
+  has taken the selection, so an immediate look would see the old one).
   No separate mode of the "translate and send" dialog was added, since
   that dialog's state (the draft, its destination) does not exist for a text
   that comes from another program.
