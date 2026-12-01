@@ -161,6 +161,13 @@ model card, and carry a `CancelToken`. The `ui` crate keeps what is shown
 Experimental tab rows; `translate_pair.rs`: the original/translation fields
 and language lists that "translate and send" and the translation window share;
 `translate_dialog.rs`; `translate_panel.rs`: View > Translate, #1171).
+The `ipc` module is the local door for other programs of the same user (#1179,
+D102): a Unix socket or Windows named pipe reachable by the owner only, one
+request and one answer per connection, a `Handler` trait that the `ui` crate
+implements (`translate_ipc.rs`, which hands each command to the chat window
+and answers from the same `Translator`). `cli.rs` is `cayenchat translate` /
+`cayenslate`, a client of that door that starts no GUI; `cli_link.rs` makes the
+macOS `cayenslate` link.
 
 ### app
 
@@ -233,6 +240,7 @@ goes through its gate; a change that cannot should say why.
 | Translations of messages (model output, experimental) | `model::display::strip_formatting` then `shown_line(text, Some(1000))` where the row is drawn (`translation.rs`); the input is the message text with formatting removed, tokenized without special tokens (`translate::prompt`) | Done (#1162) |
 | Translation typed into the "translate and send" dialog | Reduced to one plain line (`strip_formatting`) when put in the field; refused when it starts with `/`; sent through `send_text`, the draft's own gate (`translate_dialog.rs`, D099) | Done (#1167) |
 | Translation in the translation window (several lines, experimental) | Each line of the model's answer through `display::shown_line` (`translate_pair.rs`); the original is the user's own text, tokenized without special tokens (`translate::prompt`); nothing reaches IRC from it | Done (#1171, D100) |
+| Text from other programs over the translation socket / `cayenslate` standard input (experimental) | Over 2000 bytes, not UTF-8 or empty is refused before the model sees it (`translate::ipc`); only the owner can connect (0700 directory and 0600 socket, or a pipe limited to the user's SID); nothing else is sent to the model; the translation goes to the terminal through `display::terminal_text` (controls, formatting codes and bidi controls removed, not cut), to the window through `translate_pair::shown_lines` | Done (#1179, D102) |
 | Clipboard | Copies use the retained text and `sender_prefix`; the connection diagnostics are server log lines and copy as such. Windows paste reads only `GlobalSize` bytes, requires an in-range UTF-16 NUL and an even, nonzero length, and caps text and metadata at 16 MiB | Done (#683) |
 
 ## Platform boundary

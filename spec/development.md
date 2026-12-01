@@ -1464,6 +1464,53 @@ feature, turn the switch on in Settings → Experimental and accept the license;
 the model goes to `<data directory>/CayenChat/models` (`models` in a test
 build's directory).
 
+### Translating from other programs: `cayenslate` (experimental, #1179, D102)
+
+While the experimental translation is on and the model is downloaded, the
+running app translates text for other programs of the same user through a
+local socket (a named pipe on Windows). `cayenchat translate` is the client;
+started under the name `cayenslate` (a link or a copy of the executable) it is
+the same command.
+
+```text
+echo "こんにちは" | cayenslate                  # Japanese into English (the "translate and send" languages)
+echo "Hello"      | cayenslate --from en --to ja
+echo "Hello"      | cayenslate --to ja          # the language of the text is detected
+echo "Hello"      | cayenslate --panel          # opens it in the translation window, prints nothing
+```
+
+It reads standard input to the end (at most 2000 bytes of UTF-8) and writes
+the translation and a line break to standard output. `--from` and `--to` take
+the codes of the model card (`ja`, `en`, `zh-hans`, ...; `--from auto` detects).
+When CayenChat is not running, its translation is off or the model is missing,
+it says so on standard error and exits with 1 (2 for a wrong command line).
+
+- **Linux:** the Debian package makes `/usr/bin/cayenslate`. With another
+  package, `ln -s cayenchat /usr/local/bin/cayenslate`. A shortcut for the
+  selection is up to the user's desktop: on X11 `xclip -o | cayenslate --panel`,
+  on Wayland `wl-paste --primary | cayenslate --panel` (no helper watches other
+  applications' clipboards on Linux).
+- **macOS:** Settings > Experimental > Command line tool makes the link
+  `~/.local/bin/cayenslate` to the app's executable (and removes it). Add that
+  folder to `PATH` if Terminal does not find it. A test build's socket is in its
+  own directory, so set `CAYENCHAT_TEST_DIR` to the same directory for the app
+  and for the command.
+- **Windows:** nothing is put on `PATH`. A batch file such as
+  `cayenslate.cmd` in a folder of the user's choice calls the app:
+
+  ```bat
+  @echo off
+  "%LOCALAPPDATA%\Programs\CayenChat\cayenchat.exe" translate %*
+  ```
+
+  (use the folder CayenChat is installed in). Pipe text in as usual:
+  `echo Hello | cayenslate.cmd --to ja`. The release build is a GUI program, so
+  run it from a console or redirect its output.
+
+The tests (`cargo test -p cayenchat-translate ipc`, `cargo test -p
+cayenchat-ui cli translate`) run the socket and the command against a
+fake translator; the real model is the one above.
+
 ### Store screenshots
 
 For short, copy-and-run Linux, macOS and Windows instructions, see the

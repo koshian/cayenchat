@@ -4784,3 +4784,62 @@ formatting or bidirectional character (soft hyphen, U+061C, ...). A reference th
 control that typing it would not; what it does produce goes through the same
 display gate and send checks as any other translation. Cost: a translation
 that deliberately contains a reference such as `&amp;` (code, a URL) shows `&`.
+
+## D102 — Translating from other programs: a local socket and `cayenslate` (#1179)
+
+**Status:** Accepted (experimental). The first of two pull requests; the
+second (#1179) adds a clipboard-watching helper for macOS and Windows and a
+read-only mode of the translation window.
+
+The running app translates for other programs of the same user. The model
+stays in the app (D098); the command and any helper only hand text over.
+
+- **Door.** `cayenchat_translate::ipc`: a Unix domain socket (macOS, Linux,
+  FreeBSD) or a named pipe (Windows), one request and one answer per
+  connection (header line, then bytes; the format is in the module's
+  documentation). `storage::translation_ipc_path` names it:
+  `$XDG_RUNTIME_DIR` or the data directory, `/CayenChat/ipc/translate.sock`
+  (the test build's directory in a test build), and
+  `\\.\pipe\CayenChat-translate-<user>` on Windows. Never TCP, never the
+  network.
+- **Owner only.** The socket's directory is made mode 0700 and must belong to
+  the user (a directory of another user is refused), the socket is 0600. The
+  pipe's security descriptor grants access to the user's SID alone, remote
+  clients are refused and the first instance is created with
+  `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a program that took the name first makes
+  the app fail to listen instead of being talked to. A socket nobody listens on
+  (a crash) is replaced; a regular file at the path is never removed; a second
+  CayenChat finds the first listening and does not listen.
+- **Only while the translation is on.** The door is opened when the
+  experimental translation is switched on and closed (the socket removed) when
+  it goes off, so with it off nothing listens and the model is never loaded for
+  a caller. A caller that finds nobody listening is told "not running, or the
+  translation is switched off"; one that connects while the model is missing is
+  told so (`no-model`, `unavailable`).
+- **Two operations.** `translate` (answer with the translation) and `panel`
+  (open the translation window with the text, already being translated; no
+  answer text). The model's input is the request's text and nothing else (no
+  names, history, credentials, diagnostics). The length (2000 bytes), the
+  queue (8 waiting) and the one-at-a-time worker are the translation's own;
+  at most 8 connections are served at once and a ninth is answered `busy`. A
+  header over 128 bytes, a length over the limit or text that is not UTF-8 is
+  refused before the text is read; a peer that stalls sending is dropped after
+  10 seconds (Unix; a pipe has no such timeout, and only the same user can
+  connect).
+- **Command.** `cayenchat translate` is the one implementation; started as
+  `cayenslate` (argument 0, extension and case ignored, like `vi` and `view`)
+  it is the same. It runs before logging and the GUI start and loads neither
+  the model nor credentials. STDIN to the end (at most 2000 bytes, UTF-8, one
+  trailing line break dropped), the translation and a line break to STDOUT;
+  `--from`, `--to` (codes of `Language`, `auto` for the model's detection),
+  `--panel`. Without options the languages of "translate and send" are used;
+  with only `--to` the source is detected, so `--to ja` does not mean
+  "Japanese into Japanese". Failure always says why on STDERR and exits 1
+  (usage 2). The translation is passed through `display::terminal_text`
+  before STDOUT: the model's answer may follow a hostile text, so escape
+  sequences, formatting codes and bidirectional controls are removed; line
+  breaks stay and nothing is cut.
+- **Distribution.** The Linux package installs a `cayenslate` link next to
+  `cayenchat`; on macOS the Experimental tab makes the link (below); Windows
+  puts nothing on `PATH`: the documentation gives a batch file that calls
+  `cayenchat.exe translate` (`spec/development.md`).
