@@ -67,7 +67,7 @@ impl Host for TranslatePanel {
 impl TranslatePanel {
     /// Cancels what is on its way (the model went away).
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
-        self.pair.stop();
+        self.pair.stop(cx);
         // A mask would wait for a result that does not come.
         self.pair
             .translated
@@ -172,7 +172,7 @@ impl Render for TranslatePanel {
         // in the system's accent color, which fades out. It is drawn over
         // the field and takes no mouse events.
         let highlight = self.pair.highlight.filter(|h| h.active()).map(|h| {
-            let accent = settings_theme::primary_color(cx);
+            let accent = settings_theme::accent_color(cx);
             let id = ("translate-panel-highlight", h.serial);
             div().id(id).absolute().inset_0().with_animation(
                 id,

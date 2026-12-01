@@ -225,6 +225,9 @@ pub struct TextInput {
     /// What is drawn instead of the text for a moment (#1188). Never the
     /// text: it is not in `content`, the undo history or the clipboard.
     overlay: Option<Overlay>,
+    /// Copy and cut do nothing: the text is the answer to an older original
+    /// (the translation window sets it while a translation is awaited).
+    copy_locked: bool,
 }
 
 /// A text drawn in place of the field's own, for the translation window's
@@ -299,12 +302,15 @@ impl TextInput {
         }
     }
 
-    /// Whether the mask stands for a result that is not here yet, so the
-    /// text the field holds is not the answer to what the mask hides.
-    pub(crate) fn masked(&self) -> bool {
-        self.overlay.as_ref().is_some_and(|overlay| {
-            matches!(overlay.phase, OverlayPhase::Masked(_)) && overlay.content == self.content
-        })
+    /// Whether the text is the answer to an older original, so copy and cut
+    /// must not take it (whatever is drawn over it).
+    #[cfg(test)]
+    pub(crate) fn copy_locked(&self) -> bool {
+        self.copy_locked
+    }
+
+    pub(crate) fn set_copy_locked(&mut self, locked: bool) {
+        self.copy_locked = locked;
     }
 
     /// What an effect draws now, if one is on.
@@ -966,7 +972,7 @@ impl TextInput {
     fn menu_entries(&self, labels: &MenuLabels) -> Vec<Vec<(MenuChoice, String, bool)>> {
         let selected = !self.selected_range.is_empty();
         // A secret never reaches the clipboard (see `copy`).
-        let may_copy = selected && !self.secret;
+        let may_copy = selected && !self.secret && !self.copy_locked;
         let mut groups = vec![
             vec![
                 (MenuChoice::Undo, labels.undo.clone(), !self.undo.is_empty()),
@@ -1135,15 +1141,14 @@ impl TextInput {
     // applications could read it; copy and cut do nothing, like the system
     // password fields.
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        // What a mask hides is the answer to an older original.
-        if !self.secret && !self.masked() && !self.selected_range.is_empty() {
+        if !self.secret && !self.copy_locked && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
         }
     }
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.secret && !self.masked() && !self.selected_range.is_empty() {
+        if !self.secret && !self.copy_locked && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -2235,6 +2240,7 @@ impl TextInput {
             clipboard_read: None,
             pending_links: Vec::new(),
             overlay: None,
+            copy_locked: false,
         }
     }
 

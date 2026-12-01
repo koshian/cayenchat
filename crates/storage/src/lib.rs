@@ -2292,11 +2292,11 @@ pub const TRANSLATE_ANIMATION_MAX_MS: u32 = 2000;
 pub const TRANSLATE_ANIMATION_STEP_MS: u32 = 100;
 
 impl Experimental {
-    /// The animation time in range, in whole steps; a file may hold anything.
+    /// The animation time in range; a file may hold anything. The step only
+    /// belongs to the field's `+` and `-`: a value typed in is kept as it is,
+    /// so what the field shows, what is saved and what is used are one.
     pub fn animation_ms(&self) -> u32 {
-        let ms = self.translate_animation_ms.min(TRANSLATE_ANIMATION_MAX_MS);
-        (ms + TRANSLATE_ANIMATION_STEP_MS / 2) / TRANSLATE_ANIMATION_STEP_MS
-            * TRANSLATE_ANIMATION_STEP_MS
+        self.translate_animation_ms.min(TRANSLATE_ANIMATION_MAX_MS)
     }
 }
 
@@ -3941,8 +3941,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(at(0).animation_ms(), 0);
-        assert_eq!(at(149).animation_ms(), 100);
-        assert_eq!(at(150).animation_ms(), 200);
+        assert_eq!(at(150).animation_ms(), 150);
         assert_eq!(at(2000).animation_ms(), 2000);
         assert_eq!(at(u32::MAX).animation_ms(), 2000);
         let directory = tempfile::tempdir().unwrap();

@@ -155,6 +155,42 @@ pub fn ensure_loaded(cx: &mut App) {
     if !cx.has_global::<NativeSettingsTheme>() {
         refresh(cx);
     }
+    load_accessibility(cx);
+}
+
+/// Whether the system's accessibility settings were read yet.
+#[derive(Default)]
+struct Accessibility {
+    known: bool,
+}
+impl Global for Accessibility {}
+
+/// Reads the OS's reduced-motion setting once, apart from the theme (the
+/// theme read may fail or come from a build without an OS backend, and the
+/// setting must not depend on it). Until it is known `known` is false.
+fn load_accessibility(cx: &mut App) {
+    // The tests install the settings themselves (see `refresh`).
+    if cfg!(test) || cx.has_global::<Accessibility>() {
+        return;
+    }
+    cx.set_global(Accessibility::default());
+    #[cfg(target_os = "windows")]
+    crate::process_mta::keep();
+    let read = cx.background_spawn(async { native_theme::AccessibilityPreferences::from_system() });
+    cx.spawn(async move |cx| {
+        let preferences = read.await;
+        cx.update(|cx| {
+            cx.set_reduce_motion(preferences.reduce_motion);
+            cx.global_mut::<Accessibility>().known = true;
+        });
+    })
+    .detach();
+}
+
+/// Whether the reduced-motion setting of the system is known, so an effect
+/// may be shown (before that the answer would be a guess).
+pub fn accessibility_known(cx: &App) -> bool {
+    cfg!(test) || cx.try_global::<Accessibility>().is_some_and(|a| a.known)
 }
 
 fn finish(result: native_theme::Result<SystemTheme>, cx: &mut App) {
@@ -236,6 +272,19 @@ pub fn input_palette(cx: &App) -> crate::theme::Theme {
         palette.text_selection = color(native.input.selection_background);
     }
     palette
+}
+
+/// The system's accent color, or the app theme's selection color where the
+/// system gives none. `native-theme` is built without its OS backends (see
+/// `Cargo.toml`), so what `current` holds there is a preset, not the
+/// system's: it is not taken for the accent.
+pub fn accent_color(cx: &App) -> Hsla {
+    const OS_COLORS: bool = false;
+    if OS_COLORS {
+        primary_color(cx)
+    } else {
+        crate::theme::current(cx).selected.into()
+    }
 }
 
 /// The fill of a primary button, for controls that should look as active.

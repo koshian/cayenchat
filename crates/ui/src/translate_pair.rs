@@ -176,13 +176,23 @@ impl TranslatePair {
         }
     }
 
+    /// Sets the progress and, with it, whether the translation field may be
+    /// copied from: not while it holds the answer to an older original
+    /// (awaited or failed), whether or not a mask is drawn over it.
+    pub(crate) fn set_progress(&mut self, progress: Progress, cx: &mut App) {
+        let locked = !matches!(progress, Progress::Idle);
+        self.progress = progress;
+        self.translated
+            .update(cx, |translated, _| translated.set_copy_locked(locked));
+    }
+
     /// Cancels everything that is on its way (the running translation and the
     /// wait before one), leaving the fields as they are.
-    pub(crate) fn stop(&mut self) {
+    pub(crate) fn stop(&mut self, cx: &mut App) {
         self.cancel_running();
         self.delay = None;
         if matches!(self.progress, Progress::Running(_) | Progress::Waiting) {
-            self.progress = Progress::Idle;
+            self.set_progress(Progress::Idle, cx);
         }
     }
 
@@ -277,7 +287,7 @@ fn source_edited<H: Host>(host: &mut H, cx: &mut Context<H>) {
         return;
     }
     pair.cancel_running();
-    pair.progress = Progress::Waiting;
+    pair.set_progress(Progress::Waiting, cx);
     pair.delay = Some(cx.spawn(async move |this, cx| {
         loop {
             cx.background_executor().timer(AUTO_UPDATE_DELAY).await;
@@ -334,7 +344,7 @@ fn translation_edited<H: Host>(host: &mut H, cx: &mut Context<H>) {
     // A result still on its way would replace what was just typed.
     pair.cancel_running();
     pair.delay = None;
-    pair.progress = Progress::Idle;
+    pair.set_progress(Progress::Idle, cx);
     cx.notify();
 }
 
@@ -367,18 +377,18 @@ pub(crate) fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
     let token = CancelToken::new();
     if text.len() > MAX_INPUT_BYTES {
         // Over the limit however it would be handled: never copied over.
-        pair.progress = Progress::Running(token.clone());
+        pair.set_progress(Progress::Running(token.clone()), cx);
         finished(host, &token, Err(Error::BadInput), cx);
         return;
     }
     if text.trim().is_empty() || (from.is_some() && from == into) {
         // Nothing to translate, or already in that language.
-        pair.progress = Progress::Idle;
+        pair.set_progress(Progress::Idle, cx);
         clear_effect(pair, cx);
         set_translation(host, &text, cx);
         return;
     }
-    pair.progress = Progress::Running(token.clone());
+    pair.set_progress(Progress::Running(token.clone()), cx);
     // The translation field shows the mask from now until the result is
     // there; the request is not held back for it.
     if animation_ms > 0 {
@@ -417,9 +427,9 @@ pub(crate) fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
 }
 
 /// The longest the update effects take now: 0 when the host asks for none or
-/// the system asks for less motion.
+/// the system asks for less motion (or has not yet said).
 fn effect_ms<H: Host>(host: &mut H, cx: &mut Context<H>) -> u32 {
-    if cx.reduce_motion() {
+    if cx.reduce_motion() || !crate::settings_theme::accessibility_known(cx) {
         0
     } else {
         host.animation_ms(cx)
@@ -480,7 +490,7 @@ fn finished<H: Host>(
     }
     match result {
         Ok(text) => {
-            pair.progress = Progress::Idle;
+            pair.set_progress(Progress::Idle, cx);
             set_translation(host, &text, cx);
             // From the first grapheme, at once: the result is in the field
             // already, only what is drawn is replaced step by step.
@@ -495,10 +505,11 @@ fn finished<H: Host>(
             if let Error::Engine(detail) = &error {
                 log::warn!("translation failed: {detail}");
             }
-            pair.progress = match Failure::of(&error) {
+            let progress = match Failure::of(&error) {
                 Some(failure) => Progress::Failed(failure),
                 None => Progress::Idle,
             };
+            pair.set_progress(progress, cx);
             // No mask is left behind; the field shows what it held.
             clear_effect(pair, cx);
             cx.notify();

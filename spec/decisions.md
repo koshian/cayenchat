@@ -5075,3 +5075,14 @@ messages) makes the replacement visible without delaying anything.
   clicks and keys. A paste lights up the original even when the translation
   was edited by hand (which is still kept). The setting's number field shows
   the stored value as typed; the 100 ms step is applied where it is used.
+- **Review round 2.** Copy and cut in the translation field itself are
+  locked by the pair's progress (`TranslatePair::set_progress` sets
+  `TextInput::copy_locked`: one decision for the field, its menu and the
+  buttons), not by the mask. The OS's reduced-motion setting is read apart
+  from the theme (`settings_theme::load_accessibility`, at window opening);
+  until it is known no effect is shown (the translation starts at once). The
+  accent color is the OS's only where the build has an OS backend; without
+  one (this build) the theme's selection color is used
+  (`settings_theme::accent_color`). The number field keeps a typed value
+  (no rounding to the step, which the field's `+` and `-` use), so shown,
+  saved and used values agree.

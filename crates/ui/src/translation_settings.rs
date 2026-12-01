@@ -307,9 +307,8 @@ impl SettingsWindow {
                 },
                 {
                     // As typed (only kept in range): the field rewrites what
-                    // is being typed with whatever this returns, so the step
-                    // is applied where the value is used
-                    // (`Experimental::animation_ms`), not here.
+                    // is being typed with whatever this returns, and what is
+                    // used (`Experimental::animation_ms`) is the same value.
                     let ms = self
                         .settings
                         .values

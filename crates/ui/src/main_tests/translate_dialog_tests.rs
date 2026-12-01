@@ -1123,7 +1123,7 @@ fn the_translation_is_masked_until_the_result_and_then_replaced(cx: &mut TestApp
     settle_panel(panel, cx);
     // The result is in the field at once; what is drawn is on its way to it.
     assert_eq!(text_of(&translated, cx), "en:ab c\nde");
-    assert!(!translated.read_with(cx, |input, _| input.masked()));
+    assert!(!translated.read_with(cx, |input, _| input.copy_locked()));
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(overlay_of(&translated, cx), None);
     assert_eq!(text_of(&translated, cx), "en:ab c\nde");
@@ -1144,7 +1144,7 @@ fn the_mask_does_not_let_the_old_translation_be_copied(cx: &mut TestAppContext) 
     source.update(cx, |input, cx| input.set_text("two", cx));
     cx.run_until_parked();
     translate_again(panel, cx);
-    assert!(translated.read_with(cx, |input, _| input.masked()));
+    assert!(translated.read_with(cx, |input, _| input.copy_locked()));
     panel
         .update(cx, |panel, _, cx| panel.copy_translation(cx))
         .unwrap();
@@ -1195,6 +1195,23 @@ fn without_effects_the_old_translation_is_not_copied_while_a_new_one_is_awaited(
             Some("before".to_owned()),
             "the old translation is not taken for the new one"
         );
+        // The field's own Copy and Cut take nothing either.
+        let handle = translated.read_with(cx, |input, cx| input.focus_handle(cx));
+        cx.update(|window, cx| window.focus(&handle, cx));
+        for action in [
+            Box::new(crate::input::SelectAll) as Box<dyn gpui::Action>,
+            Box::new(crate::input::Copy),
+            Box::new(crate::input::Cut),
+        ] {
+            cx.update(|window, cx| window.dispatch_action(action, cx));
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("before".to_owned()),
+            "the field's Copy and Cut take nothing while the answer is awaited"
+        );
+        assert_eq!(text_of(&translated, cx), "en:one");
         settle_panel(panel, cx);
         panel
             .update(cx, |panel, _, cx| panel.copy_translation(cx))
