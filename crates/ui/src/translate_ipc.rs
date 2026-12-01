@@ -65,7 +65,7 @@ impl Handler for Bridge {
             })
             .map_err(|_| Reason::Disabled)?;
         loop {
-            match wait.recv_timeout(Duration::from_millis(100)) {
+            match wait.recv_timeout(Duration::from_millis(20)) {
                 Ok(result) => return result,
                 Err(mpsc::RecvTimeoutError::Timeout) if !door.is_cancelled() => {}
                 Err(_) => return Err(Reason::Disabled),
@@ -95,19 +95,14 @@ impl ChatWindow {
     }
 
     pub(crate) fn listen_translate_ipc(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
-        if !self.try_listen_translate_ipc(path, cx) {
-            self.listen_translate_ipc_later(path.to_owned(), cx);
-        }
-    }
-
-    /// False when the socket could not be opened.
-    fn try_listen_translate_ipc(&mut self, path: &std::path::Path, cx: &mut Context<Self>) -> bool {
         let (sender, receiver) = unbounded();
         let door = CancelToken::new();
         let bridge = Bridge {
             jobs: sender,
             door: door.clone(),
         };
+        // `start` first waits (briefly) for the connections of the door that
+        // was closed a moment ago, so the endpoint is free when it opens.
         match Server::start(path, Arc::new(bridge)) {
             Ok(server) => {
                 self.translate_ipc = Some(TranslateIpc {
@@ -116,36 +111,8 @@ impl ChatWindow {
                 });
                 self.serve_translate_ipc(receiver, cx);
             }
-            Err(error) => {
-                log::warn!("translation socket: could not listen: {error}");
-                return false;
-            }
+            Err(error) => log::warn!("translation socket: could not listen: {error}"),
         }
-        true
-    }
-
-    /// The name may still be held by the connections of the door that was
-    /// closed a moment ago (Windows keeps a pipe's name until the last
-    /// server handle is closed): try again while the translation stays on,
-    /// without making the window wait.
-    fn listen_translate_ipc_later(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
-        const ATTEMPTS: usize = 40;
-        const PAUSE: Duration = Duration::from_millis(100);
-        cx.spawn(async move |this, cx| {
-            for _ in 0..ATTEMPTS {
-                cx.background_executor().timer(PAUSE).await;
-                let done = this.update(cx, |chat, cx| {
-                    if !chat.translation.enabled() || chat.translate_ipc.is_some() {
-                        return true;
-                    }
-                    chat.try_listen_translate_ipc(&path, cx)
-                });
-                if done.unwrap_or(true) {
-                    return;
-                }
-            }
-        })
-        .detach();
     }
 
     fn serve_translate_ipc(&mut self, mut jobs: UnboundedReceiver<Job>, cx: &mut Context<Self>) {

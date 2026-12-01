@@ -301,7 +301,6 @@ impl SettingsWindow {
                 theme.text_secondary,
             ),
             Status::Installed => (i18n.translation_command_ready(&path), theme.text_secondary),
-            Status::Stale => (i18n.translation_command_stale(&path), theme.text_secondary),
             Status::Occupied => (i18n.translation_command_occupied(&path), theme.warning),
         };
         div()
@@ -310,7 +309,7 @@ impl SettingsWindow {
             .items_center()
             .gap_2()
             .child(div().text_color(color).child(text))
-            .when(matches!(status, Status::Missing | Status::Stale), |d| {
+            .when(status == Status::Missing, |d| {
                 d.child(
                     settings_theme::button("translation-command-install", false, cx)
                         .child(i18n.text(Key::TranslationCommandInstall))
@@ -319,7 +318,7 @@ impl SettingsWindow {
                         })),
                 )
             })
-            .when(matches!(status, Status::Installed | Status::Stale), |d| {
+            .when(status == Status::Installed, |d| {
                 d.child(
                     settings_theme::button("translation-command-remove", false, cx)
                         .child(i18n.text(Key::TranslationCommandRemove))

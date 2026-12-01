@@ -23,10 +23,11 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::{Error, Language, MAX_INPUT_BYTES, Request};
 
@@ -89,12 +90,10 @@ struct Connections {
     aborters: HashMap<u64, Aborter>,
 }
 
-/// A served connection's claim on the server: its place among the active
-/// ones and its entry in [`Connections`]. Dropping it (also after a panic, or
-/// when the thread could not start) gives both back.
+/// A served connection's claim on the server's table. Dropping it (also
+/// after a panic, or when the thread could not start) gives the entry back.
 struct Slot {
     id: u64,
-    active: Arc<AtomicUsize>,
     connections: Arc<Mutex<Connections>>,
 }
 
@@ -105,15 +104,65 @@ impl Drop for Slot {
             .unwrap_or_else(|e| e.into_inner())
             .aborters
             .remove(&self.id);
-        self.active.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
+/// The connections of one server that are still alive, which hold its
+/// endpoint (a Windows pipe's name lives until the last server handle is
+/// closed). A server that is started at the same place waits for them.
+#[derive(Default)]
+struct Active {
+    count: Mutex<usize>,
+    ended: Condvar,
+}
+
+impl Active {
+    /// Counts one more unless `MAX_CONNECTIONS` are being served.
+    fn enter(self: &Arc<Self>) -> Option<Count> {
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        if *count >= MAX_CONNECTIONS {
+            return None;
+        }
+        *count += 1;
+        Some(Count(self.clone()))
+    }
+
+    /// Waits until no connection is left, for at most `limit`.
+    fn wait_idle(&self, limit: Duration) {
+        let count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self
+            .ended
+            .wait_timeout_while(count, limit, |count| *count > 0);
+    }
+}
+
+/// One connection counted in [`Active`]; given back when dropped.
+struct Count(Arc<Active>);
+
+impl Drop for Count {
+    fn drop(&mut self) {
+        *self.0.count.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.ended.notify_all();
+    }
+}
+
+/// The connections of the server that last listened at each path. Stopping
+/// and opening again happen here, in order: [`Server::start`] first waits
+/// for the connections of the previous server of its path to end (they are
+/// aborted when it closes, so this is short), so the endpoint is released
+/// before the next one is made.
+static PREVIOUS: LazyLock<Mutex<HashMap<PathBuf, Arc<Active>>>> = LazyLock::new(Mutex::default);
+
+/// Longest wait for the previous server's connections.
+const RELEASE_WAIT: Duration = Duration::from_secs(5);
+
 /// A connection with its slot. The slot is declared first so it is given back
-/// (and the aborter can no longer be called) before the stream closes.
+/// (and the aborter can no longer be called) before the stream closes; the
+/// count is last, so it is given back only after the stream is closed.
 struct Served {
     _slot: Slot,
     stream: Box<dyn Duplex>,
+    _count: Count,
 }
 
 const PROTOCOL: &str = "cayenchat-translate/1";
@@ -228,7 +277,7 @@ pub struct Server {
 /// What the accept thread works with.
 struct Shared {
     stop: Arc<AtomicBool>,
-    active: Arc<AtomicUsize>,
+    active: Arc<Active>,
     connections: Arc<Mutex<Connections>>,
     handler: Arc<dyn Handler>,
 }
@@ -237,10 +286,23 @@ impl Server {
     /// Starts listening at `path` (a socket path, or a pipe name on Windows).
     /// Fails when another process already listens there.
     pub fn start(path: &Path, handler: Arc<dyn Handler>) -> io::Result<Self> {
+        let previous = PREVIOUS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .cloned();
+        if let Some(previous) = previous {
+            previous.wait_idle(RELEASE_WAIT);
+        }
         let listener = Arc::new(platform::bind(path)?);
+        let active = Arc::new(Active::default());
+        PREVIOUS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_owned(), active.clone());
         let shared = Shared {
             stop: Arc::new(AtomicBool::new(false)),
-            active: Arc::new(AtomicUsize::new(0)),
+            active,
             connections: Arc::default(),
             handler,
         };
@@ -305,16 +367,14 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
                 continue;
             }
         };
-        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-            active.fetch_sub(1, Ordering::SeqCst);
+        let Some(count) = active.enter() else {
             let _ = write_err(&mut stream, Reason::Busy);
             continue;
-        }
-        // From here the slot gives the count back, whatever happens.
+        };
+        // From here the slot and the count are given back, whatever happens.
         let aborter = stream.aborter();
         let mut slot = Slot {
             id: 0,
-            active: active.clone(),
             connections: connections.clone(),
         };
         {
@@ -332,6 +392,7 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
         let served = Served {
             _slot: slot,
             stream,
+            _count: count,
         };
         let spawned = thread::Builder::new()
             .name("translate-ipc-conn".into())

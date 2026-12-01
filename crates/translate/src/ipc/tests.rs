@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
+use std::thread;
 
 struct Echo(Mutex<Vec<Command>>);
 
@@ -267,20 +268,56 @@ fn the_door_opens_again_at_once_with_connections_left_over() {
     // Several clients that wait for the rest of their request stay connected
     // while the door closes and opens again.
     let peers: Vec<_> = (0..4).map(|_| half_request(&path)).collect();
-    std::thread::sleep(std::time::Duration::from_millis(100));
     drop(server);
-    // The name is free again once the old connections have ended (their
-    // threads end on their own: they do not wait for the clients).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    let again = loop {
-        match Server::start(&path, Arc::new(Echo(Mutex::default()))) {
-            Ok(server) => break server,
-            Err(error) if std::time::Instant::now() > deadline => {
-                panic!("the door did not open again: {error}")
-            }
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
-        }
-    };
+    // `Server::start` itself waits for the old connections to release the
+    // endpoint (they do not wait for their clients): no retry is needed.
+    let again = Server::start(&path, Arc::new(Echo(Mutex::default()))).unwrap();
     assert_eq!(translate(&path, &request("a")).unwrap(), "A");
     drop((again, peers));
+}
+
+/// A request that has reached the handler and waits there for its answer,
+/// until the sender is dropped (the way the app's door cancels it).
+struct Waiting {
+    entered: Mutex<mpsc::Sender<()>>,
+    cancel: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Handler for Waiting {
+    fn handle(&self, _: Command) -> Result<String, Reason> {
+        self.entered.lock().unwrap().send(()).unwrap();
+        // Returns when the sender is gone.
+        let _ = self.cancel.lock().unwrap().recv();
+        Err(Reason::Disabled)
+    }
+}
+
+#[test]
+fn the_door_opens_again_with_an_answer_still_awaited() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = endpoint(directory.path());
+    let (entered, reached) = mpsc::channel();
+    let (door, cancel) = mpsc::channel::<()>();
+    let waiting = Arc::new(Waiting {
+        entered: Mutex::new(entered),
+        cancel: Mutex::new(cancel),
+    });
+    let server = Server::start(&path, waiting).unwrap();
+    let old_client = {
+        let path = path.clone();
+        thread::spawn(move || translate(&path, &request("old")))
+    };
+    // The request is in the handler, and the client waits for its answer.
+    reached.recv().unwrap();
+    // The door closes the way the app does: its commands are cancelled, then
+    // the server is dropped, and the next one opens at once.
+    drop(door);
+    drop(server);
+    let handler = Arc::new(Echo(Mutex::default()));
+    let again = Server::start(&path, handler).unwrap();
+    // The old request is over (refused or cut off, never answered), and the
+    // new connection is answered.
+    assert!(old_client.join().unwrap().is_err());
+    assert_eq!(translate(&path, &request("new")).unwrap(), "NEW");
+    drop(again);
 }

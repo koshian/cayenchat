@@ -4859,6 +4859,11 @@ stays in the app (D098); the command and any helper only hand text over.
   queued or being translated, carries the door's own cancel token, which is
   cancelled, so nothing it took is carried out after the translation is
   switched off, not even once it is switched on again (that opens a new door).
+  Stopping and opening again are ordered in `cayenchat_translate::ipc`:
+  `Server::start` first waits (at most 5 seconds; aborted connections end within
+  moments) until the connections of the previous server at the same path have
+  closed their handles, so the next endpoint (Windows' first pipe instance) is
+  made after the old one is released, and the app does not retry.
 - **Two operations.** `translate` (answer with the translation) and `panel`
   (open the translation window with the text, already being translated; no
   answer text). The model's input is the request's text and nothing else (no
@@ -4889,9 +4894,12 @@ stays in the app (D098); the command and any helper only hand text over.
   closed with the others when the switch goes off).
 - **Distribution.** The Linux package's postinst makes a `cayenslate` link
   next to `cayenchat` only where nothing is (a file, directory or another
-  link there is left alone); on macOS the Experimental tab makes the link
-  (below), replacing only a link to a program of the same name that is no
-  longer there (the app moved) and never another file or a link to a program
-  that exists, even another installation of the app; Windows
+  link there is left alone); on macOS the Experimental tab makes and removes
+  only a link that is known to lead to the running executable (its target,
+  read from the link's own directory, is that path). Anything else is never
+  touched, by making or by removing: another installation's link, a link
+  whose target is gone or cannot be checked, a regular file. The tab only
+  says that another `cayenslate` is there; a link left behind by a moved app
+  is not replaced and the user removes it. Windows
   puts nothing on `PATH`: the documentation gives a batch file that calls
   `cayenchat.exe translate` (`spec/development.md`).
