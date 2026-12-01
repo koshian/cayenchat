@@ -20,11 +20,12 @@
 //! [`Handler`]; what the handler may do (and whether the translation is on)
 //! is decided there, so nothing here loads the model or reads settings.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::{Error, Language, MAX_INPUT_BYTES, Request};
@@ -68,6 +69,51 @@ pub(crate) trait Duplex: Read + Write + Send {
     fn finish(&mut self) -> io::Result<()> {
         self.flush()
     }
+
+    /// Something that makes this connection's blocked reads and writes fail,
+    /// callable from another thread while the connection is still open (the
+    /// server calls it only then). `None` when the transport has no such way.
+    fn aborter(&self) -> Option<Aborter> {
+        None
+    }
+}
+
+pub(crate) type Aborter = Box<dyn Fn() + Send + Sync>;
+
+/// The connections of one server that are being served, so closing the server
+/// can end them instead of leaving them to a peer's pace.
+#[derive(Default)]
+struct Connections {
+    closed: bool,
+    next: u64,
+    aborters: HashMap<u64, Aborter>,
+}
+
+/// A served connection's claim on the server: its place among the active
+/// ones and its entry in [`Connections`]. Dropping it (also after a panic, or
+/// when the thread could not start) gives both back.
+struct Slot {
+    id: u64,
+    active: Arc<AtomicUsize>,
+    connections: Arc<Mutex<Connections>>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .aborters
+            .remove(&self.id);
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A connection with its slot. The slot is declared first so it is given back
+/// (and the aborter can no longer be called) before the stream closes.
+struct Served {
+    _slot: Slot,
+    stream: Box<dyn Duplex>,
 }
 
 const PROTOCOL: &str = "cayenchat-translate/1";
@@ -175,7 +221,16 @@ pub trait Handler: Send + Sync + 'static {
 pub struct Server {
     stop: Arc<AtomicBool>,
     listener: Arc<platform::Listener>,
+    connections: Arc<Mutex<Connections>>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// What the accept thread works with.
+struct Shared {
+    stop: Arc<AtomicBool>,
+    active: Arc<AtomicUsize>,
+    connections: Arc<Mutex<Connections>>,
+    handler: Arc<dyn Handler>,
 }
 
 impl Server {
@@ -183,17 +238,23 @@ impl Server {
     /// Fails when another process already listens there.
     pub fn start(path: &Path, handler: Arc<dyn Handler>) -> io::Result<Self> {
         let listener = Arc::new(platform::bind(path)?);
-        let stop = Arc::new(AtomicBool::new(false));
-        let active = Arc::new(AtomicUsize::new(0));
+        let shared = Shared {
+            stop: Arc::new(AtomicBool::new(false)),
+            active: Arc::new(AtomicUsize::new(0)),
+            connections: Arc::default(),
+            handler,
+        };
+        let (stop, connections) = (shared.stop.clone(), shared.connections.clone());
         let thread = {
-            let (listener, stop) = (listener.clone(), stop.clone());
+            let listener = listener.clone();
             thread::Builder::new()
                 .name("translate-ipc".into())
-                .spawn(move || accept_loop(&listener, &stop, &active, &handler))?
+                .spawn(move || accept_loop(&listener, &shared))?
         };
         Ok(Self {
             stop,
             listener,
+            connections,
             thread: Some(thread),
         })
     }
@@ -202,6 +263,16 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        // End the connections already accepted: a peer that is half way
+        // through its request (or slow to read the answer) does not keep the
+        // closed door's connection alive.
+        {
+            let mut connections = self.connections.lock().unwrap_or_else(|e| e.into_inner());
+            connections.closed = true;
+            for (_, abort) in connections.aborters.drain() {
+                abort();
+            }
+        }
         let woken = self.listener.wake();
         if let Some(thread) = self.thread.take() {
             // A thread that could not be woken stays blocked in `accept`
@@ -213,12 +284,13 @@ impl Drop for Server {
     }
 }
 
-fn accept_loop(
-    listener: &platform::Listener,
-    stop: &AtomicBool,
-    active: &Arc<AtomicUsize>,
-    handler: &Arc<dyn Handler>,
-) {
+fn accept_loop(listener: &platform::Listener, shared: &Shared) {
+    let Shared {
+        stop,
+        active,
+        connections,
+        handler,
+    } = shared;
     loop {
         let accepted = listener.accept();
         if stop.load(Ordering::SeqCst) {
@@ -238,16 +310,40 @@ fn accept_loop(
             let _ = write_err(&mut stream, Reason::Busy);
             continue;
         }
-        let (active, handler) = (active.clone(), handler.clone());
+        // From here the slot gives the count back, whatever happens.
+        let aborter = stream.aborter();
+        let mut slot = Slot {
+            id: 0,
+            active: active.clone(),
+            connections: connections.clone(),
+        };
+        {
+            let mut table = connections.lock().unwrap_or_else(|e| e.into_inner());
+            if table.closed {
+                return;
+            }
+            table.next += 1;
+            slot.id = table.next;
+            if let Some(aborter) = aborter {
+                table.aborters.insert(slot.id, aborter);
+            }
+        }
+        let (handler, stop) = (handler.clone(), stop.clone());
+        let served = Served {
+            _slot: slot,
+            stream,
+        };
         let spawned = thread::Builder::new()
             .name("translate-ipc-conn".into())
             .spawn(move || {
-                let _ = serve(&mut stream, handler.as_ref());
-                let _ = stream.finish();
-                active.fetch_sub(1, Ordering::SeqCst);
+                // The whole struct moves in (a closure would take only the
+                // stream field, and the slot would be given back at once).
+                let mut served = served;
+                let _ = serve(&mut served.stream, handler.as_ref(), &stop);
+                let _ = served.stream.finish();
             });
         if spawned.is_err() {
-            // The closure (and the count it holds) is gone with the error.
+            // The closure (and the slot it holds) is gone with the error.
             log::warn!("translation socket: could not start a thread");
         }
     }
@@ -289,7 +385,11 @@ fn write_err(stream: &mut impl Write, reason: Reason) -> io::Result<()> {
 }
 
 /// Reads one request, asks the handler and writes the answer.
-fn serve(stream: &mut (impl Read + Write), handler: &dyn Handler) -> io::Result<()> {
+fn serve(
+    stream: &mut (impl Read + Write),
+    handler: &dyn Handler,
+    stop: &AtomicBool,
+) -> io::Result<()> {
     let header = read_header(stream)?;
     let fields: Vec<&str> = header.split(' ').collect();
     let [protocol, operation, source, target, length] = fields[..] else {
@@ -320,6 +420,10 @@ fn serve(stream: &mut (impl Read + Write), handler: &dyn Handler) -> io::Result<
         "panel" => Command::Panel(request),
         _ => return write_err(stream, Reason::BadInput),
     };
+    // The server was closed while the request came in: it is not served.
+    if stop.load(Ordering::SeqCst) {
+        return write_err(stream, Reason::Disabled);
+    }
     match handler.handle(command) {
         Ok(text) => {
             write!(stream, "ok {}\n{text}", text.len())?;
@@ -365,7 +469,14 @@ pub fn open_panel(path: &Path, request: &Request) -> Result<(), ClientError> {
 }
 
 fn call(path: &Path, operation: &str, request: &Request) -> Result<String, ClientError> {
-    let mut stream = platform::connect(path).map_err(ClientError::NotRunning)?;
+    let mut stream = platform::connect(path).map_err(|error| match error.kind() {
+        // Nobody listens (a left-over socket refuses). Anything else (no
+        // permission, a peer that is not ours) is a failure of its own.
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+            ClientError::NotRunning(error)
+        }
+        _ => ClientError::Io(error),
+    })?;
     let code = |language: Option<Language>| language.map_or("-", Language::code);
     let mut message = format!(
         "{PROTOCOL} {operation} {} {} {}\n",

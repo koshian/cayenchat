@@ -227,3 +227,25 @@ fn connections_over_the_limit_are_told_busy() {
         "{over:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn closing_ends_a_connection_that_waits_for_the_rest_of_its_request() {
+    use std::os::unix::net::UnixStream;
+    let directory = tempfile::tempdir().unwrap();
+    let (server, handler, path) = start(directory.path());
+    let mut peer = UnixStream::connect(&path).unwrap();
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    // The header, but not the five bytes it announces.
+    peer.write_all(b"cayenchat-translate/1 translate - - 5\n")
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    drop(server);
+    // The connection is ended at once; the late body is never served.
+    let _ = peer.write_all(b"hello");
+    let mut answer = Vec::new();
+    let _ = peer.read_to_end(&mut answer);
+    assert!(answer.is_empty(), "{:?}", String::from_utf8_lossy(&answer));
+    assert!(handler.0.lock().unwrap().is_empty());
+}

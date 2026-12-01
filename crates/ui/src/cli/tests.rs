@@ -91,14 +91,16 @@ fn stdin_to_stdout_with_the_settings_languages() {
 #[test]
 fn options_name_the_languages() {
     let socket = socket(Ok("x".into()), true);
-    let cases: [(&[&str], Option<Language>, Language); 4] = [
+    let cases: [(&[&str], Option<Language>, Language); 5] = [
         (
             &["--from", "en", "--to", "de"],
             Some(Language::English),
             Language::German,
         ),
-        // Only --to: the model detects the language of the text.
-        (&["--to=ja"], None, Language::Japanese),
+        // A language left out follows the settings (Japanese here)...
+        (&["--to=de"], Some(Language::Japanese), Language::German),
+        // ...and only `--from auto` is detection.
+        (&["--from", "auto", "--to=ja"], None, Language::Japanese),
         (&["-f", "auto", "-t", "ko"], None, Language::Korean),
         (&["--from", "FR"], Some(Language::French), Language::English),
     ];

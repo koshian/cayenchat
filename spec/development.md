@@ -1497,7 +1497,7 @@ the same command.
 ```text
 echo "こんにちは" | cayenslate                  # Japanese into English (the "translate and send" languages)
 echo "Hello"      | cayenslate --from en --to ja
-echo "Hello"      | cayenslate --to ja          # the language of the text is detected
+echo "Hello"      | cayenslate --from auto --to ja   # the language of the text is detected
 echo "Hello"      | cayenslate --panel          # opens it in the translation window, prints nothing
 ```
 

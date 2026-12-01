@@ -15,7 +15,14 @@ use super::Duplex;
 /// How long a peer may take to send its request or to read the answer.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-impl Duplex for UnixStream {}
+impl Duplex for UnixStream {
+    fn aborter(&self) -> Option<super::Aborter> {
+        let stream = self.try_clone().ok()?;
+        Some(Box::new(move || {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }))
+    }
+}
 
 pub(super) struct Listener {
     listener: UnixListener,

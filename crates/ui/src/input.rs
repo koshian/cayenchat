@@ -283,6 +283,12 @@ impl TextInput {
         &self.content
     }
 
+    /// Whether an edit can be undone.
+    #[cfg(test)]
+    pub(crate) fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
     pub fn selection(&self) -> Range<usize> {
         self.selected_range.clone()
     }

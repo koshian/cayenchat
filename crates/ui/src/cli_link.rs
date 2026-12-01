@@ -18,10 +18,11 @@ pub enum Status {
     Missing,
     /// A link to this executable.
     Installed,
-    /// A link to another executable (the app was moved or reinstalled): it can
-    /// be replaced.
+    /// A link to an executable of the same name elsewhere (the app was moved
+    /// or reinstalled): it can be replaced.
     Stale,
-    /// Something that is not a link; it is left alone.
+    /// Something that is not our link (another file, or a link to another
+    /// program); it is left alone.
     Occupied,
 }
 
@@ -40,10 +41,13 @@ pub fn status(link: &Path, executable: &Path) -> Status {
     match std::fs::symlink_metadata(link) {
         Err(_) => Status::Missing,
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            if std::fs::read_link(link).is_ok_and(|target| target == executable) {
-                Status::Installed
-            } else {
-                Status::Stale
+            match std::fs::read_link(link) {
+                Ok(target) if target == executable => Status::Installed,
+                // Ours only when it points to a program of the same name (the
+                // app, moved): a link somebody else made to another program
+                // stays theirs.
+                Ok(target) if target.file_name() == executable.file_name() => Status::Stale,
+                _ => Status::Occupied,
             }
         }
         Ok(_) => Status::Occupied,
@@ -86,7 +90,7 @@ mod tests {
         let link = directory.path().join("bin").join("cayenslate");
         let (app, moved) = (
             Path::new("/Applications/CayenChat"),
-            Path::new("/Elsewhere"),
+            Path::new("/Elsewhere/CayenChat"),
         );
         assert_eq!(status(&link, app), Status::Missing);
         install(&link, app).unwrap();
@@ -106,5 +110,16 @@ mod tests {
         assert!(install(&link, app).is_err());
         assert!(remove(&link, app).is_err());
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "mine");
+
+        // Somebody else's link to another program is not ours either.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/other", &link).unwrap();
+        assert_eq!(status(&link, app), Status::Occupied);
+        assert!(install(&link, app).is_err());
+        assert!(remove(&link, app).is_err());
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            Path::new("/usr/bin/other")
+        );
     }
 }

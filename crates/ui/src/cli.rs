@@ -70,9 +70,9 @@ Options:
                     of printing the translation
   -h, --help        show this help
 
-Without --from and --to the languages of the experimental \"translate and
-send\" setting are used (Japanese into English by default). With only --to,
-the language of the text is detected.
+A language left out is the one of the experimental \"translate and send\"
+setting (Japanese into English by default). Use --from auto to have the
+language of the text detected.
 ";
 
 fn language(code: &str) -> Result<Language, String> {
@@ -148,16 +148,11 @@ impl Defaults {
 }
 
 impl Options {
-    /// The request's source and target. Only `--to` leaves the source to the
-    /// model, so that `--to ja` is not "Japanese into Japanese" because the
-    /// default source is Japanese.
+    /// The request's source and target. Each one left out follows the
+    /// settings; `--from auto` is how the model is asked to detect the source.
     fn languages(&self, defaults: Defaults) -> (Option<Language>, Language) {
         let to = self.to.unwrap_or(defaults.to);
-        let from = match (self.from, self.to) {
-            (Some(from), _) => from,
-            (None, Some(_)) => None,
-            (None, None) => Some(defaults.from),
-        };
+        let from = self.from.unwrap_or(Some(defaults.from));
         (from, to)
     }
 }

@@ -745,7 +745,14 @@ fn ipc_answer(
 ) -> Result<String, cayenchat_translate::ipc::Reason> {
     let (answer, wait) = std::sync::mpsc::channel();
     chat.update(cx, |chat, cx| {
-        chat.answer_translate_ipc(crate::translate_ipc::Job { command, answer }, cx)
+        chat.answer_translate_ipc(
+            crate::translate_ipc::Job {
+                command,
+                answer,
+                door: cayenchat_translate::CancelToken::new(),
+            },
+            cx,
+        )
     });
     for _ in 0..500 {
         cx.run_until_parked();
@@ -830,6 +837,32 @@ fn a_panel_command_opens_the_window_with_the_text_and_translates_it(cx: &mut Tes
 }
 
 #[gpui::test]
+fn a_text_from_outside_keeps_what_was_typed_undoable_and_is_made_safe(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::Command;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        calls.clone(),
+    );
+    ipc_answer(&chat, Command::Panel(ipc_request("一つ目")), cx).unwrap();
+    let panel = chat
+        .read_with(cx, |chat, _| chat.translate_panel)
+        .expect("the window opens");
+    settle_panel(panel, cx);
+    let (source, _) = panel_inputs(panel, cx);
+    source.update(cx, |input, cx| {
+        input.replace_text("Unfinished original", cx)
+    });
+    ipc_answer(&chat, Command::Panel(ipc_request("A\u{202E}BC")), cx).unwrap();
+    settle_panel(panel, cx);
+    let shown = source.read_with(cx, |input, _| input.text().to_owned());
+    assert_eq!(shown, "A\u{200B}BC");
+    // The text typed before is one undo away.
+    assert!(source.read_with(cx, |input, _| input.can_undo()));
+}
+
+#[gpui::test]
 fn commands_are_refused_while_the_translation_is_off(cx: &mut TestAppContext) {
     use cayenchat_translate::ipc::{Command, Reason};
     let calls = Arc::new(AtomicUsize::new(0));
@@ -891,4 +924,32 @@ fn a_program_translates_through_the_real_socket_and_closing_it_removes_it(cx: &m
         cayenchat_translate::ipc::translate(&path, &ipc_request("x")),
         Err(cayenchat_translate::ipc::ClientError::NotRunning(_))
     ));
+}
+
+#[gpui::test]
+fn a_command_of_a_closed_door_is_not_carried_out(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::{Command, Reason};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        calls.clone(),
+    );
+    // The translation is on (and ready) now, but the door the command came
+    // through was closed meanwhile.
+    let door = cayenchat_translate::CancelToken::new();
+    door.cancel();
+    let (answer, wait) = std::sync::mpsc::channel();
+    chat.update(cx, |chat, cx| {
+        chat.answer_translate_ipc(
+            crate::translate_ipc::Job {
+                command: Command::Translate(ipc_request("a")),
+                answer,
+                door,
+            },
+            cx,
+        )
+    });
+    assert_eq!(wait.try_recv().unwrap(), Err(Reason::Disabled));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

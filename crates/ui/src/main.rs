@@ -32,6 +32,7 @@ mod channel_settings_dialog;
 mod char_refs;
 mod charset_command;
 mod cli;
+#[cfg(unix)]
 mod cli_link;
 mod color_picker;
 mod compact_urls;
@@ -1111,7 +1112,7 @@ struct ChatWindow {
     translate_panel: Option<WindowHandle<translate_panel::TranslatePanel>>,
     /// The socket other programs translate through (#1179); open only while
     /// the translation is on.
-    translate_ipc: Option<cayenchat_translate::ipc::Server>,
+    translate_ipc: Option<translate_ipc::TranslateIpc>,
     /// A multi-line paste waiting for the next frame, which has the window to
     /// ask about it in (the draft inputs are made without one).
     pending_paste: Option<(Entity<TextInput>, String)>,

@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 use std::sync::mpsc;
+use std::time::Duration;
 
 use cayenchat_translate::ipc::{Command, Handler, Reason, Server};
 use cayenchat_translate::{CancelToken, Error, Request};
@@ -24,19 +25,52 @@ pub(crate) type Answer = mpsc::Sender<Result<String, Reason>>;
 pub(crate) struct Job {
     pub(crate) command: Command,
     pub(crate) answer: Answer,
+    /// Belongs to the door that took the command: cancelled when that door is
+    /// closed, so a command that was still on its way (or waiting, or being
+    /// translated) when the translation went off is not carried out later,
+    /// not even after it is switched on again.
+    pub(crate) door: CancelToken,
+}
+
+/// An open door: the server, and the token its commands carry.
+pub(crate) struct TranslateIpc {
+    door: CancelToken,
+    _server: Server,
+}
+
+impl Drop for TranslateIpc {
+    fn drop(&mut self) {
+        self.door.cancel();
+    }
 }
 
 /// Carries a command from a connection thread to the window.
-struct Bridge(UnboundedSender<Job>);
+struct Bridge {
+    jobs: UnboundedSender<Job>,
+    door: CancelToken,
+}
 
 impl Handler for Bridge {
     fn handle(&self, command: Command) -> Result<String, Reason> {
         let (answer, wait) = mpsc::channel();
-        self.0
-            .unbounded_send(Job { command, answer })
+        let door = self.door.clone();
+        if door.is_cancelled() {
+            return Err(Reason::Disabled);
+        }
+        self.jobs
+            .unbounded_send(Job {
+                command,
+                answer,
+                door: door.clone(),
+            })
             .map_err(|_| Reason::Disabled)?;
-        // No answer comes when the translation was switched off meanwhile.
-        wait.recv().map_err(|_| Reason::Cancelled)?
+        loop {
+            match wait.recv_timeout(Duration::from_millis(100)) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) if !door.is_cancelled() => {}
+                Err(_) => return Err(Reason::Disabled),
+            }
+        }
     }
 }
 
@@ -62,9 +96,17 @@ impl ChatWindow {
 
     pub(crate) fn listen_translate_ipc(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         let (sender, receiver) = unbounded();
-        match Server::start(path, Arc::new(Bridge(sender))) {
+        let door = CancelToken::new();
+        let bridge = Bridge {
+            jobs: sender,
+            door: door.clone(),
+        };
+        match Server::start(path, Arc::new(bridge)) {
             Ok(server) => {
-                self.translate_ipc = Some(server);
+                self.translate_ipc = Some(TranslateIpc {
+                    door,
+                    _server: server,
+                });
                 self.serve_translate_ipc(receiver, cx);
             }
             Err(error) => log::warn!("translation socket: could not listen: {error}"),
@@ -87,7 +129,15 @@ impl ChatWindow {
     }
 
     pub(crate) fn answer_translate_ipc(&mut self, job: Job, cx: &mut Context<Self>) {
-        let Job { command, answer } = job;
+        let Job {
+            command,
+            answer,
+            door,
+        } = job;
+        if door.is_cancelled() {
+            let _ = answer.send(Err(Reason::Disabled));
+            return;
+        }
         if !self.translation.ready() {
             let reason = if !self.translation.enabled() {
                 Reason::Disabled
@@ -104,17 +154,18 @@ impl ChatWindow {
                 self.open_translate_panel_with(Some(request), cx);
                 let _ = answer.send(Ok(String::new()));
             }
-            Command::Translate(request) => self.translate_for_ipc(request, answer),
+            Command::Translate(request) => self.translate_for_ipc(request, door, answer),
         }
     }
 
-    fn translate_for_ipc(&mut self, request: Request, answer: Answer) {
+    fn translate_for_ipc(&mut self, request: Request, door: CancelToken, answer: Answer) {
         let Some(translator) = self.translation.translator(Self::translation_store) else {
             let _ = answer.send(Err(Reason::NoModel));
             return;
         };
         let reply = answer.clone();
-        let submitted = translator.submit(request, CancelToken::new(), move |result| {
+        // The door's token: closing the door also stops this translation.
+        let submitted = translator.submit(request, door, move |result| {
             if let Err(Error::Engine(detail)) = &result {
                 log::warn!("translation failed: {detail}");
             }

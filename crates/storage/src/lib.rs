@@ -2624,21 +2624,19 @@ pub fn translation_model_directory() -> Result<PathBuf, String> {
 /// Where the running app listens for translation requests from other
 /// programs of the same user (#1179): a socket (`<runtime directory>`, else
 /// `<data directory>`, `/CayenChat/ipc/translate.sock`; a test build's
-/// directory instead) or, on Windows, the named pipe `\\.\pipe\CayenChat-translate-<user>`
-/// (`-test` in a test build). Nothing is created here.
+/// directory instead) or, on Windows, the named pipe prefix
+/// `\\.\pipe\CayenChat-translate` (`-test` in a test build), to which the
+/// pipe transport appends the user's SID. Nothing is created here.
 pub fn translation_ipc_path() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
-        let user = std::env::var("USERNAME").unwrap_or_default();
-        // Pipe names may not hold a backslash.
-        let user: String = user.chars().filter(|c| c.is_alphanumeric()).collect();
         let suffix = if cfg!(feature = "test-build") {
             "-test"
         } else {
             ""
         };
         Ok(PathBuf::from(format!(
-            r"\\.\pipe\CayenChat-translate-{user}{suffix}"
+            r"\\.\pipe\CayenChat-translate{suffix}"
         )))
     }
     #[cfg(not(windows))]

@@ -429,8 +429,13 @@ pub(crate) fn load<H: Host>(
     pair.into = into;
     pair.manual = false;
     pair.delay = None;
+    // What another program sends is not trusted to display: control
+    // characters, formatting codes and bidirectional controls go through the
+    // same gate as the translation. The replacement is one edit, so what was
+    // typed here before can be brought back with undo.
+    let text = pair.shown(text);
     pair.source
-        .update(cx, |source, cx| source.set_text(text, cx));
+        .update(cx, |source, cx| source.replace_text(&text, cx));
     // The field's notification is not an edit by the user: no wait is
     // started that would cancel this request.
     pair.seen_source = pair.source.read(cx).text().to_owned();
