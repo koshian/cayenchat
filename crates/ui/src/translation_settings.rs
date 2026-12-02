@@ -28,14 +28,7 @@ use crate::{
     translation::{model_id, model_key},
 };
 
-/// Frames the page may take to scroll to a question that was just opened.
-const CONSENT_REVEAL_FRAMES: u8 = 40;
-
-/// Frames the question or row may stay where it is before the page counts as
-/// having stopped.
-const REVEAL_STALLED_FRAMES: u8 = 4;
-
-/// How long the question takes to fade in.
+/// How long the question takes to fade in and to fold away.
 const CONSENT_FADE_MS: u64 = 150;
 
 /// What a model is doing.
@@ -72,17 +65,9 @@ pub(crate) struct Consent {
 pub(crate) struct TranslationSettings {
     entries: [Entry; 4],
     pub(crate) consent: Option<Consent>,
-    /// Where the question was last painted (below its model's row), and the
-    /// frames still allowed to scroll it into view (#1217).
+    /// Where the question was last painted (below its model's row): its
+    /// height is what folds away when it is declined (#1217).
     consent_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    consent_reveal: u8,
-    consent_seen: Option<Bounds<Pixels>>,
-    reveal_stalled: u8,
-    reveal_waiting_for_bounds: bool,
-    /// Where each model's row was last painted, and the row that the page is
-    /// to show after its question was accepted (its progress is there).
-    row_bounds: Rc<Cell<[Option<Bounds<Pixels>>; 4]>>,
-    reveal_row: Option<ModelId>,
     /// A declined question while it folds away: its model and its height.
     /// It cannot be answered any more.
     consent_closing: Option<(Consent, Pixels, u64)>,
@@ -109,12 +94,6 @@ impl TranslationSettings {
             }),
             consent: None,
             consent_bounds: Rc::default(),
-            consent_reveal: 0,
-            consent_seen: None,
-            reveal_stalled: 0,
-            reveal_waiting_for_bounds: false,
-            row_bounds: Rc::default(),
-            reveal_row: None,
             consent_closing: None,
             consent_close_generation: 0,
             command_failed: false,
@@ -203,17 +182,12 @@ impl SettingsWindow {
         }
     }
 
-    /// Opens the question below its model's row (only one is open) and has
-    /// the page scroll to it.
+    /// Opens the question below its model's row (only one is open). The page
+    /// does not scroll to it.
     fn show_consent(&mut self, consent: Consent, cx: &mut Context<Self>) {
         self.translation.consent = Some(consent);
         self.translation.consent_closing = None;
-        self.translation.reveal_row = None;
         self.translation.consent_bounds.set(None);
-        self.translation.consent_seen = None;
-        self.translation.reveal_stalled = 0;
-        self.translation.consent_reveal = CONSENT_REVEAL_FRAMES;
-        self.translation.reveal_waiting_for_bounds = true;
         cx.notify();
     }
 
@@ -228,7 +202,6 @@ impl SettingsWindow {
     }
 
     fn fold_translation_license(&mut self, consent: Consent, cx: &mut Context<Self>) {
-        self.translation.consent_reveal = 0;
         let height = self.translation.consent_bounds.get().map(|b| b.size.height);
         if let Some(height) = height.filter(|_| !cx.reduce_motion()) {
             self.translation.consent_close_generation =
@@ -255,96 +228,6 @@ impl SettingsWindow {
         }
     }
 
-    /// While the question is new, scrolls the page by the least that shows
-    /// all of it, a part of the way each frame (at once when the system asks
-    /// for less motion). The page paints the whole group, so the question
-    /// has bounds as soon as it is drawn; a question already in view does
-    /// not scroll the page.
-    pub(crate) fn reveal_consent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.translation.consent_reveal == 0 {
-            return;
-        }
-        // After an accepted question folded away, the row's place is only
-        // known once the layout stopped changing.
-        if self.translation.consent.is_none() && self.translation.consent_closing.is_some() {
-            let mut rows = self.translation.row_bounds.get();
-            if let Some(model) = self.translation.reveal_row {
-                rows[slot(model)] = None;
-                self.translation.row_bounds.set(rows);
-            }
-            self.translation.consent_seen = None;
-            self.translation.reveal_stalled = 0;
-            self.translation.reveal_waiting_for_bounds = true;
-            Self::another_frame(window, cx);
-            return;
-        }
-        // The question; after it was accepted, the row of its model.
-        let bounds = match (self.translation.consent, self.translation.reveal_row) {
-            (Some(_), _) => self.translation.consent_bounds.get(),
-            (None, Some(model)) => self.translation.row_bounds.get()[slot(model)],
-            (None, None) => {
-                self.translation.consent_reveal = 0;
-                return;
-            }
-        };
-        let Some(bounds) = bounds else {
-            if self.translation.reveal_waiting_for_bounds {
-                self.translation.reveal_waiting_for_bounds = false;
-                Self::another_frame(window, cx);
-            } else {
-                self.translation.consent_reveal = 0;
-            }
-            return;
-        };
-        self.translation.reveal_waiting_for_bounds = false;
-        let Some(view) = self.kit_page_view() else {
-            self.translation.consent_reveal = 0;
-            return;
-        };
-        // A scroll step is dispatched a frame later, so bounds that did not
-        // move yet are not the end: stop once they stayed put for a few frames
-        // (the page reached its end).
-        if self.translation.consent_seen == Some(bounds) {
-            self.translation.reveal_stalled += 1;
-            if self.translation.reveal_stalled >= REVEAL_STALLED_FRAMES {
-                self.translation.consent_reveal = 0;
-                return;
-            }
-            self.translation.consent_reveal = self.translation.consent_reveal.saturating_sub(1);
-            if self.translation.consent_reveal > 0 {
-                Self::another_frame(window, cx);
-            }
-            return;
-        }
-        self.translation.reveal_stalled = 0;
-        // A question taller than the page shows its end, where the buttons are.
-        let room = (view.size.height - px(16.)).max(px(0.));
-        let target = if self.translation.consent.is_some() && bounds.size.height > room {
-            Bounds::new(
-                point(bounds.origin.x, bounds.bottom() - room),
-                size(bounds.size.width, room),
-            )
-        } else {
-            bounds
-        };
-        let delta = crate::focus_reveal::delta_to_reveal(view, target);
-        if delta == px(0.) {
-            self.translation.consent_reveal = 0;
-            return;
-        }
-        self.translation.consent_reveal -= 1;
-        if self.translation.consent_reveal > 0 {
-            self.translation.consent_seen = Some(bounds);
-            let step = if cx.reduce_motion() || delta.abs() <= px(8.) {
-                delta
-            } else {
-                delta * 0.3
-            };
-            Self::scroll_kit_page(view, step, window, cx);
-            Self::another_frame(window, cx);
-        }
-    }
-
     fn accept_translation_license(&mut self, consent: Consent, cx: &mut Context<Self>) {
         if !self
             .translation
@@ -355,16 +238,6 @@ impl SettingsWindow {
         }
         self.translation.consent = None;
         self.fold_translation_license(consent, cx);
-        // The page then shows the progress of that row, not what the folded
-        // question leaves below it.
-        self.translation.reveal_row = Some(consent.model);
-        let mut rows = self.translation.row_bounds.get();
-        rows[slot(consent.model)] = None;
-        self.translation.row_bounds.set(rows);
-        self.translation.consent_seen = None;
-        self.translation.reveal_stalled = 0;
-        self.translation.consent_reveal = CONSENT_REVEAL_FRAMES;
-        self.translation.reveal_waiting_for_bounds = true;
         if consent.switch {
             self.set_translation(true, cx);
         }
@@ -571,9 +444,12 @@ impl SettingsWindow {
         // here, with the way to get it.
         if on {
             for model in self.missing_selected_models() {
-                items.push(element_item(this, move |this, _, cx| {
-                    this.missing_model_notice(model, cx)
-                }));
+                items.push(
+                    element_item(this, move |this, _, cx| {
+                        this.missing_model_notice(model, cx)
+                    })
+                    .keywords([model_name(i18n, model)]),
+                );
             }
         }
         // The shortcut that opens the translation window from another app
@@ -601,19 +477,27 @@ impl SettingsWindow {
                 size_text(model.spec().bytes),
                 move |this, _, cx| this.model_row(model, cx),
             ));
-            // The question is asked right below the row of its model.
+            // The question is asked right below the row of its model. The
+            // Kit drops a row without keywords while searching; it is found
+            // by the model's name, as the row is (#1221).
             if let Some(consent) = self.translation.consent.filter(|c| c.model == model) {
-                items.push(element_item(this, move |this, _, cx| {
-                    this.license_panel(consent, None, true, cx)
-                }));
+                items.push(
+                    element_item(this, move |this, _, cx| {
+                        this.license_panel(consent, None, true, cx)
+                    })
+                    .keywords([model_name(i18n, model)]),
+                );
             } else if let Some((consent, height, generation)) = self
                 .translation
                 .consent_closing
                 .filter(|(c, _, _)| c.model == model)
             {
-                items.push(element_item(this, move |this, _, cx| {
-                    this.license_panel(consent, Some((height, generation)), false, cx)
-                }));
+                items.push(
+                    element_item(this, move |this, _, cx| {
+                        this.license_panel(consent, Some((height, generation)), false, cx)
+                    })
+                    .keywords([model_name(i18n, model)]),
+                );
             }
         }
         // The `cayenslate` link (#1179): macOS only, the other systems get
@@ -766,7 +650,7 @@ impl SettingsWindow {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(div().text_color(theme.warning).child(text))
+            .child(div().min_w_0().text_color(theme.warning).child(text))
             .child(
                 settings_theme::button(
                     format!("translation-model-notice-{}", model.code()),
@@ -940,27 +824,12 @@ impl SettingsWindow {
         let installed = entry.installed;
         let failed = matches!(entry.state, Model::Failed(_));
         let partial = entry.partial;
-        let row_bounds = self.translation.row_bounds.clone();
-        let row_code = code;
         div()
-            .debug_selector(move || format!("translation-model-row-{row_code}"))
-            .relative()
-            .child(
-                canvas(move |bounds, _, _| bounds, {
-                    move |_, bounds, _, _| {
-                        let mut rows = row_bounds.get();
-                        rows[slot(model)] = Some(bounds);
-                        row_bounds.set(rows);
-                    }
-                })
-                .absolute()
-                .size_full(),
-            )
             .flex()
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(div().text_color(color).child(status))
+            .child(div().min_w_0().text_color(color).child(status))
             .when(downloading, |d| {
                 d.child(
                     settings_theme::button(format!("translation-model-cancel-{code}"), false, cx)
@@ -1072,7 +941,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_question_opens_below_its_model_and_scrolls_into_view(cx: &mut TestAppContext) {
+    fn the_question_opens_below_its_model_and_moves_to_another(cx: &mut TestAppContext) {
         use crate::settings_window::SettingsTab;
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
         if !super::engine_available() {
@@ -1080,32 +949,27 @@ mod tests {
         }
         form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
         cx.run_until_parked();
-        let size = cx.update(|window, _| window.viewport_size());
         crate::support::scroll_settings_to(cx, "translation-model-download-31b");
         let button = cx.debug_bounds("translation-model-download-31b").unwrap();
         form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo31b, cx));
         cx.run_until_parked();
-        for _ in 0..super::CONSENT_REVEAL_FRAMES {
-            cx.update(|window, _| window.refresh());
-            cx.run_until_parked();
-        }
-        // Right below the button of that model, and shown whole.
+        // Right below the button of that model, and only one.
         let accept = cx.debug_bounds("translation-license-accept").unwrap();
-        let decline = cx.debug_bounds("translation-license-decline").unwrap();
         assert!(accept.top() > button.bottom());
-        assert!(accept.bottom() <= size.height, "{accept:?} in {size:?}");
-        assert!(decline.bottom() <= size.height, "{decline:?} in {size:?}");
-        // Another model's button moves the question; there is only one.
+        // Another model's button moves the question.
         form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo2b, cx));
         cx.run_until_parked();
         form.read_with(cx, |form, _| {
             assert_eq!(form.translation.consent.unwrap().model, ModelId::Plamo2b);
         });
         crate::support::scroll_settings_to(cx, "translation-license-accept");
+        let button = cx.debug_bounds("translation-model-download-2b").unwrap();
+        let accept = cx.debug_bounds("translation-license-accept").unwrap();
+        assert!(accept.top() > button.bottom());
     }
 
     #[gpui::test]
-    fn cancelling_folds_the_license_without_starting_a_download(cx: &mut TestAppContext) {
+    fn cancelling_closes_the_license_without_starting_a_download(cx: &mut TestAppContext) {
         use crate::settings_window::SettingsTab;
         use gpui::Modifiers;
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
@@ -1114,20 +978,16 @@ mod tests {
         }
         form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
         cx.run_until_parked();
-        crate::support::scroll_settings_to(cx, "translation-model-download-31b");
-        form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo31b, cx));
+        form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo2b, cx));
         cx.run_until_parked();
-        for _ in 0..super::CONSENT_REVEAL_FRAMES {
-            cx.update(|window, _| window.refresh());
-            cx.run_until_parked();
-        }
+        crate::support::scroll_settings_to(cx, "translation-license-decline");
         let decline = cx.debug_bounds("translation-license-decline").unwrap();
         cx.simulate_click(decline.center(), Modifiers::default());
         cx.run_until_parked();
         form.read_with(cx, |form, _| {
             assert!(form.translation.consent.is_none());
             assert!(matches!(
-                form.translation.entry(ModelId::Plamo31b).state,
+                form.translation.entry(ModelId::Plamo2b).state,
                 Model::Idle
             ));
         });
