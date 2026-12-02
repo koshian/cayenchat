@@ -1,9 +1,84 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The model file: which one, where it is kept and whether it is there.
 
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use crate::{CancelToken, Error};
+
+const CHUNK: usize = 64 * 1024;
+
+pub(crate) enum HashError {
+    Cancelled,
+    Io(io::Error),
+    /// The file holds more than `total` bytes.
+    TooLong,
+}
+
+/// Lowercase hex SHA-256 of `file` from its start to its end, which must be
+/// `total` bytes (a shorter file gives the hash of what is there, which will
+/// not match; a longer one is [`HashError::TooLong`]). `progress` gets the
+/// bytes read so far after each chunk. `cancel` is looked at before each read,
+/// including the one that finds the end.
+pub(crate) fn hash(
+    file: &mut File,
+    total: u64,
+    cancel: &CancelToken,
+    progress: &mut dyn FnMut(u64),
+) -> Result<String, HashError> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; CHUNK];
+    let mut done = 0u64;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(HashError::Cancelled);
+        }
+        let read = file.read(&mut buffer).map_err(HashError::Io)?;
+        if read == 0 {
+            break;
+        }
+        if done + read as u64 > total {
+            return Err(HashError::TooLong);
+        }
+        hasher.update(&buffer[..read]);
+        done += read as u64;
+        progress(done);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// What an open file's metadata says about its content: size, modification
+/// time and, on Unix, change time. Equal before and after a read means no
+/// write was seen during it.
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn of(file: &File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            changed: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.ctime(), meta.ctime_nsec())
+            },
+        })
+    }
+}
 
 /// A downloadable GGUF file, pinned by repository commit so the URL always
 /// serves the bytes `sha256` describes.
@@ -155,11 +230,79 @@ impl ModelStore {
         self.directory.join(format!("{}.part", self.spec.file_name))
     }
 
-    /// Whether the finished file is there with the expected size. The hash was
-    /// checked when it was downloaded; checking it on every use would read
-    /// half a gigabyte.
+    /// Whether the finished file is there with the expected size. This is a
+    /// cheap check for the UI thread and does **not** say the content is
+    /// right: [`ModelStore::verify`] does, and the worker calls it before the
+    /// file reaches llama.cpp.
     pub fn is_installed(&self) -> bool {
         fs::metadata(self.path()).is_ok_and(|meta| meta.is_file() && meta.len() == self.spec.bytes)
+    }
+
+    /// Checks the finished file against the SHA-256 of its [`ModelSpec`]
+    /// before it is loaded (#1205). Blocks (reads the whole file); run it on a
+    /// background thread. `cancel` is looked at between chunks.
+    ///
+    /// The file is hashed every time the worker opens the model, with no
+    /// record of an earlier check: file metadata cannot tell a same-size
+    /// rewrite (through a mapping, or a replacement that reuses the inode and
+    /// the times) from the file that was checked, and a record that is
+    /// trusted on it would pass such damage. A loaded model stays loaded in
+    /// the worker, so this is the cost of a load, not of a translation.
+    ///
+    /// Limit: the file is opened again by llama.cpp after this returns, so a
+    /// swap in between is not detected (the same user, or a process running as
+    /// them, can do that anyway).
+    ///
+    /// Nothing is deleted on a mismatch; the user removes the file in the
+    /// settings and downloads it again.
+    pub fn verify(&self, cancel: &CancelToken) -> Result<(), Error> {
+        self.verify_with(cancel, &mut |_| {})
+    }
+
+    /// [`verify`](Self::verify) with a hook after each chunk (tests change
+    /// the file from it).
+    fn verify_with(
+        &self,
+        cancel: &CancelToken,
+        on_chunk: &mut dyn FnMut(u64),
+    ) -> Result<(), Error> {
+        let io_error =
+            |error: io::Error| Error::Engine(format!("could not read the model: {error}"));
+        let path = self.path();
+        if !fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == self.spec.bytes) {
+            return Err(Error::NoModel);
+        }
+        let mut file = File::open(&path).map_err(io_error)?;
+        // The state of the handle being read, compared after the hash: a
+        // write while it was read (same size or not) is refused. This sees
+        // only changes made during the hash, not a later swap.
+        let before = Stamp::of(&file).map_err(io_error)?;
+        let digest = match hash(&mut file, self.spec.bytes, cancel, on_chunk) {
+            Ok(digest) => digest,
+            Err(HashError::Cancelled) => return Err(Error::Cancelled),
+            Err(HashError::Io(error)) => return Err(io_error(error)),
+            // Longer than the spec: not the pinned file.
+            Err(HashError::TooLong) => return Err(self.damaged()),
+        };
+        if digest != self.spec.sha256 || Stamp::of(&file).map_err(io_error)? != before {
+            return Err(self.damaged());
+        }
+        // A cancel that came while the last chunk was hashed must not go on
+        // to load the model.
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// The mismatch: keeps the file, says why in the log.
+    fn damaged(&self) -> Error {
+        log::warn!(
+            "the model file {} does not match its official SHA-256; it was not loaded and not \
+             deleted",
+            self.spec.file_name
+        );
+        Error::ModelDamaged
     }
 
     /// Size of the partial file, if any (what a resumed download continues
@@ -184,6 +327,7 @@ impl ModelStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn url_is_pinned_to_the_revision() {
@@ -244,5 +388,164 @@ mod tests {
         assert!(!store.is_installed());
         assert_eq!(store.partial_bytes(), 0);
         store.remove().unwrap();
+    }
+
+    const BODY: &[u8] = b"synthetic model";
+
+    fn digest(bytes: &[u8]) -> &'static str {
+        let hex: String = Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Box::leak(hex.into_boxed_str())
+    }
+
+    fn store_of(dir: &Path, model: ModelId, body: &[u8]) -> ModelStore {
+        let spec = ModelSpec {
+            bytes: body.len() as u64,
+            sha256: digest(BODY),
+            ..model.spec()
+        };
+        let store = ModelStore::with_spec(dir, spec);
+        fs::write(store.path(), body).unwrap();
+        store
+    }
+
+    fn damaged(result: Result<(), Error>) {
+        assert_eq!(result, Err(Error::ModelDamaged));
+    }
+
+    #[test]
+    fn verify_accepts_the_right_file_every_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_of(dir.path(), ModelId::Plamo0_8b, BODY);
+        store.verify(&CancelToken::new()).unwrap();
+        store.verify(&CancelToken::new()).unwrap();
+        // Nothing but the model is written next to it.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn verify_refuses_a_same_size_file_without_deleting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bad = BODY.to_vec();
+        bad[0] ^= 1;
+        let store = store_of(dir.path(), ModelId::Plamo0_8b, &bad);
+        damaged(store.verify(&CancelToken::new()));
+        assert!(store.path().exists());
+    }
+
+    #[test]
+    fn a_same_size_change_after_a_good_check_is_found() {
+        // Nothing of an earlier check is trusted: same size, same inode (an
+        // in-place rewrite), times put back, still found.
+        for _ in 0..50 {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store_of(dir.path(), ModelId::Plamo0_8b, BODY);
+            store.verify(&CancelToken::new()).unwrap();
+            let modified = fs::metadata(store.path()).unwrap().modified().unwrap();
+            let mut bad = BODY.to_vec();
+            bad[3] ^= 1;
+            {
+                let mut file = File::options().write(true).open(store.path()).unwrap();
+                file.write_all(&bad).unwrap();
+                file.set_modified(modified).unwrap();
+                // Closed before the delete: Windows keeps a deleted file
+                // that is still open, and refuses the same name meanwhile.
+            }
+            damaged(store.verify(&CancelToken::new()));
+            fs::remove_file(store.path()).unwrap();
+            fs::write(store.path(), &bad).unwrap();
+            damaged(store.verify(&CancelToken::new()));
+        }
+    }
+
+    #[test]
+    fn a_write_during_the_hash_is_refused() {
+        // Two chunks and a bit; the first byte is changed after the first
+        // chunk was read, so the digest still matches what was read.
+        let body = vec![7u8; CHUNK * 2 + 5];
+        let dir = tempfile::tempdir().unwrap();
+        let spec = ModelSpec {
+            bytes: body.len() as u64,
+            sha256: digest(&body),
+            ..ModelId::Plamo0_8b.spec()
+        };
+        let store = ModelStore::with_spec(dir.path(), spec);
+        fs::write(store.path(), &body).unwrap();
+        // An old mtime, so the write below is seen even on a coarse clock.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        File::options()
+            .write(true)
+            .open(store.path())
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let mut changed = false;
+        let result = store.verify_with(&CancelToken::new(), &mut |_| {
+            if !changed {
+                changed = true;
+                let mut file = File::options().write(true).open(store.path()).unwrap();
+                file.write_all(&[8]).unwrap();
+            }
+        });
+        damaged(result);
+        assert!(store.path().exists());
+    }
+
+    #[test]
+    fn verify_state_is_kept_per_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = store_of(dir.path(), ModelId::Plamo0_8b, BODY);
+        let mut bad = BODY.to_vec();
+        bad[0] ^= 1;
+        let broken = store_of(dir.path(), ModelId::Plamo2b, &bad);
+        good.verify(&CancelToken::new()).unwrap();
+        damaged(broken.verify(&CancelToken::new()));
+        good.verify(&CancelToken::new()).unwrap();
+    }
+
+    #[test]
+    fn hash_needs_the_exact_end_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        fs::write(&path, b"0123456789").unwrap();
+        let cancel = CancelToken::new();
+        let mut file = File::open(&path).unwrap();
+        assert!(matches!(
+            hash(&mut file, 9, &cancel, &mut |_| {}),
+            Err(HashError::TooLong)
+        ));
+        // Cancelled by the last progress report: the read that finds the end
+        // still looks at the token.
+        let mut file = File::open(&path).unwrap();
+        let canceller = cancel.clone();
+        assert!(matches!(
+            hash(&mut file, 10, &cancel, &mut |done| {
+                if done == 10 {
+                    canceller.cancel();
+                }
+            }),
+            Err(HashError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn verify_reports_a_missing_or_short_file_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_of(dir.path(), ModelId::Plamo0_8b, BODY);
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        assert!(matches!(store.verify(&cancelled), Err(Error::Cancelled)));
+        fs::write(store.path(), b"short").unwrap();
+        assert!(matches!(
+            store.verify(&CancelToken::new()),
+            Err(Error::NoModel)
+        ));
+        store.remove().unwrap();
+        assert!(matches!(
+            store.verify(&CancelToken::new()),
+            Err(Error::NoModel)
+        ));
     }
 }

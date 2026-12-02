@@ -61,6 +61,8 @@ pub(crate) enum Failure {
     Unavailable,
     /// Loading the model or generating failed.
     Engine,
+    /// The model file does not match its official SHA-256 (#1205).
+    ModelDamaged,
 }
 
 impl Failure {
@@ -72,6 +74,7 @@ impl Failure {
             Error::NoModel => Some(Self::NoModel),
             Error::Unavailable => Some(Self::Unavailable),
             Error::Engine(_) => Some(Self::Engine),
+            Error::ModelDamaged => Some(Self::ModelDamaged),
         }
     }
 
@@ -83,6 +86,7 @@ impl Failure {
             Self::NoModel => TextKey::TranslationErrorNoModel,
             Self::Unavailable => TextKey::TranslationErrorUnavailable,
             Self::Engine => TextKey::TranslationErrorEngine,
+            Self::ModelDamaged => TextKey::TranslationErrorModelDamaged,
         }
     }
 }
