@@ -5165,7 +5165,9 @@ the user's own.
   the page scrolls by the least that shows all of it, except when the question
   is taller than the page, when it prioritizes the license link and answer
   buttons (a part of the way each frame, at once with reduced motion; not at
-  all when the target is in view). After acceptance the page keeps the model's
+  all when the target is in view; it ends when the target stayed put for a few
+  frames, as a step takes a frame to show). After acceptance and once the
+  question has folded away, the page shows the model's
   progress row in view. It fades in and folds away on acceptance or
   cancellation, unless the system asks for less motion. A model a use is set
   to that is

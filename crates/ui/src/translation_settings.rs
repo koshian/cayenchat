@@ -31,6 +31,10 @@ use crate::{
 /// Frames the page may take to scroll to a question that was just opened.
 const CONSENT_REVEAL_FRAMES: u8 = 40;
 
+/// Frames the question or row may stay where it is before the page counts as
+/// having stopped.
+const REVEAL_STALLED_FRAMES: u8 = 4;
+
 /// How long the question takes to fade in.
 const CONSENT_FADE_MS: u64 = 150;
 
@@ -73,6 +77,7 @@ pub(crate) struct TranslationSettings {
     consent_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     consent_reveal: u8,
     consent_seen: Option<Bounds<Pixels>>,
+    reveal_stalled: u8,
     reveal_waiting_for_bounds: bool,
     /// Where each model's row was last painted, and the row that the page is
     /// to show after its question was accepted (its progress is there).
@@ -106,6 +111,7 @@ impl TranslationSettings {
             consent_bounds: Rc::default(),
             consent_reveal: 0,
             consent_seen: None,
+            reveal_stalled: 0,
             reveal_waiting_for_bounds: false,
             row_bounds: Rc::default(),
             reveal_row: None,
@@ -205,6 +211,7 @@ impl SettingsWindow {
         self.translation.reveal_row = None;
         self.translation.consent_bounds.set(None);
         self.translation.consent_seen = None;
+        self.translation.reveal_stalled = 0;
         self.translation.consent_reveal = CONSENT_REVEAL_FRAMES;
         self.translation.reveal_waiting_for_bounds = true;
         cx.notify();
@@ -257,6 +264,20 @@ impl SettingsWindow {
         if self.translation.consent_reveal == 0 {
             return;
         }
+        // After an accepted question folded away, the row's place is only
+        // known once the layout stopped changing.
+        if self.translation.consent.is_none() && self.translation.consent_closing.is_some() {
+            let mut rows = self.translation.row_bounds.get();
+            if let Some(model) = self.translation.reveal_row {
+                rows[slot(model)] = None;
+                self.translation.row_bounds.set(rows);
+            }
+            self.translation.consent_seen = None;
+            self.translation.reveal_stalled = 0;
+            self.translation.reveal_waiting_for_bounds = true;
+            Self::another_frame(window, cx);
+            return;
+        }
         // The question; after it was accepted, the row of its model.
         let bounds = match (self.translation.consent, self.translation.reveal_row) {
             (Some(_), _) => self.translation.consent_bounds.get(),
@@ -280,11 +301,22 @@ impl SettingsWindow {
             self.translation.consent_reveal = 0;
             return;
         };
-        // Wait for the previous scroll step to appear in the painted bounds.
+        // A scroll step is dispatched a frame later, so bounds that did not
+        // move yet are not the end: stop once they stayed put for a few frames
+        // (the page reached its end).
         if self.translation.consent_seen == Some(bounds) {
-            self.translation.consent_reveal = 0;
+            self.translation.reveal_stalled += 1;
+            if self.translation.reveal_stalled >= REVEAL_STALLED_FRAMES {
+                self.translation.consent_reveal = 0;
+                return;
+            }
+            self.translation.consent_reveal = self.translation.consent_reveal.saturating_sub(1);
+            if self.translation.consent_reveal > 0 {
+                Self::another_frame(window, cx);
+            }
             return;
         }
+        self.translation.reveal_stalled = 0;
         // A question taller than the page shows its end, where the buttons are.
         let room = (view.size.height - px(16.)).max(px(0.));
         let target = if self.translation.consent.is_some() && bounds.size.height > room {
@@ -330,6 +362,7 @@ impl SettingsWindow {
         rows[slot(consent.model)] = None;
         self.translation.row_bounds.set(rows);
         self.translation.consent_seen = None;
+        self.translation.reveal_stalled = 0;
         self.translation.consent_reveal = CONSENT_REVEAL_FRAMES;
         self.translation.reveal_waiting_for_bounds = true;
         if consent.switch {
@@ -908,13 +941,12 @@ impl SettingsWindow {
         let failed = matches!(entry.state, Model::Failed(_));
         let partial = entry.partial;
         let row_bounds = self.translation.row_bounds.clone();
-        let row_code = code.clone();
+        let row_code = code;
         div()
             .debug_selector(move || format!("translation-model-row-{row_code}"))
             .relative()
             .child(
                 canvas(move |bounds, _, _| bounds, {
-                    let row_bounds = row_bounds;
                     move |_, bounds, _, _| {
                         let mut rows = row_bounds.get();
                         rows[slot(model)] = Some(bounds);
