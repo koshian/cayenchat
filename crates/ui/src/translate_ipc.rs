@@ -102,6 +102,10 @@ impl ChatWindow {
         if cfg!(test) {
             return;
         }
+        // Sets the Kit up while the app is idle, so the system's reduced-motion
+        // answer has arrived when the window first opens and a text from
+        // outside already shows its effects (#1218).
+        crate::settings_theme::ensure_kit(cx);
         match cayenchat_storage::translation_ipc_path() {
             Ok(path) => self.listen_translate_ipc(&path, cx),
             Err(error) => log::warn!("translation socket: {error}"),
