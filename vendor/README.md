@@ -33,7 +33,12 @@ Run the copies' own tests with `cargo test -p zed-xim` and
 `cargo test -p irc-proto` (CI does both on Linux).
 
 The `gpui-component` settings tests run with `scripts/test-gpui-component.sh`
-(a scratch copy; the crate is not a workspace member).
+(a scratch copy; the crate is not a workspace member). Its dependencies are
+pinned by `scripts/gpui-component-test.Cargo.lock` and the test runs with
+`--locked`, so a stale lock fails. After changing the crate's manifest or
+patches, or to update a dependency on purpose, run
+`UPDATE_LOCK=1 UPDATE_ARGS="-p <crate> --precise <version>" scripts/test-gpui-component.sh`
+and commit the new lock.
 
 The `irc` copy is not a workspace member (its examples and dev-dependencies
 are not vendored), so `cargo test -p irc` does not run here. To run its unit
