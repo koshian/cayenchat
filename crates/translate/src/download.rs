@@ -279,17 +279,30 @@ fn verify(
     .map_err(|error| match error {
         HashError::Cancelled => DownloadError::Cancelled,
         HashError::Io(error) => DownloadError::Io(error),
-    })?;
+        // Longer than the pinned file: the same as a different hash.
+        HashError::TooLong => DownloadError::Mismatch,
+    });
     drop(file);
+    let digest = match digest {
+        Ok(digest) => digest,
+        Err(DownloadError::Mismatch) => {
+            let _ = fs::remove_file(store.partial_path());
+            return Err(DownloadError::Mismatch);
+        }
+        Err(error) => return Err(error),
+    };
     if digest != store.spec().sha256 {
         let _ = fs::remove_file(store.partial_path());
         return Err(DownloadError::Mismatch);
     }
+    // A cancel that came with the last chunk must not complete the file.
+    if cancel.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
     // A finished file of the wrong size would make `rename` fail on Windows.
     let _ = fs::remove_file(store.path());
     fs::rename(store.partial_path(), store.path())?;
-    // The hash was just compared: the first load need not read the file again.
-    store.record_finished();
+    // No record is made here: the first load checks the file (#1205).
     Ok(())
 }
 
@@ -378,8 +391,6 @@ mod tests {
         })
         .unwrap();
         assert!(store.is_installed());
-        // The hash just compared is recorded, so the first load does not read it again.
-        assert!(store.record_path().exists());
         assert!(!store.partial_path().exists());
         assert_eq!(fs::read(store.path()).unwrap(), BODY);
         assert!(seen.iter().any(|p| p.phase == Phase::Verifying));

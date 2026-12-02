@@ -4638,19 +4638,29 @@ translation engine.
   worker gives a file to llama.cpp's GGUF parser, `ModelStore::verify` compares
   its SHA-256 with the `ModelSpec`'s (all four models), on the worker thread,
   with the cancel token looked at per 64 KiB chunk (deleting the model or
-  closing the translator cancels it). A mismatch is `Error::Engine` with a
-  message telling the user to remove the model in the settings and download it
-  again; the file is not loaded and not deleted. A good file is recorded in
-  `<file>.verified` (hash, size, mtime, ctime, device and inode on Unix; size,
-  mtime and creation time elsewhere) and trusted only while that identity is
-  unchanged, so an unchanged model is hashed once (the download writes the
-  record right after its own comparison; a file downloaded before #1205 is
-  hashed on its first load, no re-download). A missing, unreadable or
-  different record means "hash it". Accepted limits: the record is a cache, not
-  a defence against the same user, who can write it as well; and llama.cpp
-  opens the file again after the check, so a swap in that gap is not detected.
-  Not measured on a real model (tests use small synthetic files); hashing runs
-  at disk speed, a few seconds for the 0.8B and a few minutes for the 31B, once.
+  closing the translator cancels it, also right after the last chunk). A
+  mismatch (or a file longer than the spec) is `Error::ModelDamaged`
+  (`Reason::ModelDamaged`, code `model-damaged`), which the translation window,
+  the command line and the row text turn into "delete this model in the
+  translation settings and download it again"; the file is not loaded and not
+  deleted. A good file is recorded in `<file>.verified` (hash, size, mtime,
+  ctime, device and inode on Unix; size, mtime and creation time elsewhere) and
+  trusted only while that identity is unchanged, so an unchanged model is
+  hashed once. Timestamps are coarse: a file deleted and created again at once
+  can get the old inode and times, so a record is made only for a file whose
+  last change is more than 5 seconds old; a younger one is hashed again at the
+  next load. The download therefore writes no record (it still hashes the whole
+  partial file to its end, checks the cancel token before the rename, and a
+  file longer than the spec is a mismatch). The record is read only if it is a
+  regular file and at most 512 bytes, is written as a new file (never through a
+  link), and a record that cannot be removed does not stop the model's removal.
+  A file downloaded before #1205 is hashed on its first load, no re-download. A
+  missing, unreadable or different record means "hash it". Accepted limits: the
+  record is a cache, not a defence against the same user, who can write it as
+  well (and can replace a file and restore its times); and llama.cpp opens the
+  file again after the check, so a swap in that gap is not detected. Not
+  measured on a real model (tests use small synthetic files); hashing runs at
+  disk speed.
 - **Download stalls.** `ureq` 3.5 has `timeout_per_read`, so the download reads
   the body on the downloading thread with every socket read limited to 10
   seconds (headers and body). The cancel token is looked at between reads, so a

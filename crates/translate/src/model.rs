@@ -2,8 +2,9 @@
 //! The model file: which one, where it is kept and whether it is there.
 
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -14,11 +15,15 @@ const CHUNK: usize = 64 * 1024;
 pub(crate) enum HashError {
     Cancelled,
     Io(io::Error),
+    /// The file holds more than `total` bytes.
+    TooLong,
 }
 
-/// Lowercase hex SHA-256 of the next `total` bytes of `file` (it stops early
-/// at the end of the file). `progress` gets the bytes read so far after each
-/// chunk. `cancel` is looked at before each chunk.
+/// Lowercase hex SHA-256 of `file` from its start to its end, which must be
+/// `total` bytes (a shorter file gives the hash of what is there, which will
+/// not match; a longer one is [`HashError::TooLong`]). `progress` gets the
+/// bytes read so far after each chunk. `cancel` is looked at before each read,
+/// including the one that finds the end.
 pub(crate) fn hash(
     file: &mut File,
     total: u64,
@@ -28,14 +33,16 @@ pub(crate) fn hash(
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; CHUNK];
     let mut done = 0u64;
-    while done < total {
+    loop {
         if cancel.is_cancelled() {
             return Err(HashError::Cancelled);
         }
-        let want = buffer.len().min((total - done) as usize);
-        let read = file.read(&mut buffer[..want]).map_err(HashError::Io)?;
+        let read = file.read(&mut buffer).map_err(HashError::Io)?;
         if read == 0 {
             break;
+        }
+        if done + read as u64 > total {
+            return Err(HashError::TooLong);
         }
         hasher.update(&buffer[..read]);
         done += read as u64;
@@ -53,9 +60,9 @@ pub(crate) fn hash(
 /// a rewritten file with a restored modification time still moves), plus the
 /// device and inode on Unix.
 fn identity(meta: &fs::Metadata) -> String {
-    let nanos = |time: io::Result<std::time::SystemTime>| {
+    let nanos = |time: io::Result<SystemTime>| {
         time.ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos())
     };
     #[cfg(unix)]
@@ -81,6 +88,40 @@ fn identity(meta: &fs::Metadata) -> String {
         )
     }
 }
+
+/// How long a file must have been unchanged before a record of it is made.
+/// Timestamps are coarse (a filesystem may give a file deleted and created
+/// again at once the same inode and the same times), so a file changed less
+/// than this long ago could be swapped for another of its size without its
+/// identity moving. A record is made only for a file older than this; a
+/// younger one is hashed again at the next load.
+const SETTLED: Duration = Duration::from_secs(5);
+
+/// Whether the last change of the file (its modification time, and on Unix the
+/// change time, on Windows the creation time) is more than `age` ago. A time
+/// that cannot be read or lies in the future counts as "not settled".
+fn settled(meta: &fs::Metadata, age: Duration) -> bool {
+    let mut latest = meta.modified().ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let changed = u64::try_from(meta.ctime())
+            .ok()
+            .map(|secs| UNIX_EPOCH + Duration::new(secs, meta.ctime_nsec() as u32));
+        latest = latest.max(changed).filter(|_| changed.is_some());
+    }
+    #[cfg(not(unix))]
+    {
+        let created = meta.created().ok();
+        latest = latest.max(created).filter(|_| created.is_some());
+    }
+    latest
+        .and_then(|time| SystemTime::now().duration_since(time).ok())
+        .is_some_and(|since| since > age)
+}
+
+/// The most a record can be (a hash and an identity are about 100 bytes).
+const RECORD_LIMIT: u64 = 512;
 
 /// A downloadable GGUF file, pinned by repository commit so the URL always
 /// serves the bytes `sha256` describes.
@@ -194,6 +235,8 @@ impl ModelSpec {
 pub struct ModelStore {
     directory: PathBuf,
     spec: ModelSpec,
+    /// See [`SETTLED`]; only tests change it.
+    settled: Duration,
 }
 
 impl ModelStore {
@@ -210,6 +253,7 @@ impl ModelStore {
         Self {
             directory: directory.into(),
             spec,
+            settled: SETTLED,
         }
     }
 
@@ -266,6 +310,16 @@ impl ModelStore {
     /// Nothing is deleted on a mismatch; the user removes the file in the
     /// settings and downloads it again.
     pub fn verify(&self, cancel: &CancelToken) -> Result<(), Error> {
+        self.check(cancel)?;
+        // A cancel that came while the last chunk was hashed must not go on
+        // to load the model.
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn check(&self, cancel: &CancelToken) -> Result<(), Error> {
         let path = self.path();
         let meta = fs::metadata(&path)
             .ok()
@@ -289,7 +343,14 @@ impl ModelStore {
             hash(&mut file, self.spec.bytes, cancel, &mut |_| {}).map_err(|error| match error {
                 HashError::Cancelled => Error::Cancelled,
                 HashError::Io(error) => io_error(error),
-            })?;
+                // Longer than the spec: not the pinned file.
+                HashError::TooLong => Error::ModelDamaged,
+            });
+        let digest = match digest {
+            Ok(digest) => digest,
+            Err(Error::ModelDamaged) => return Err(self.damaged()),
+            Err(error) => return Err(error),
+        };
         let after = file.metadata().map_err(io_error)?;
         if identity(&after) != identity(&before) {
             return Err(Error::Engine(
@@ -297,40 +358,68 @@ impl ModelStore {
             ));
         }
         if digest != self.spec.sha256 {
-            let _ = fs::remove_file(self.record_path());
-            return Err(Error::Engine(format!(
-                "the model file {} does not match its official SHA-256 (it is damaged or was \
-                 replaced). It was not loaded and not deleted: remove the model in the \
-                 translation settings and download it again",
-                self.spec.file_name
-            )));
+            return Err(self.damaged());
         }
         self.write_record(&after);
         Ok(())
     }
 
+    /// The mismatch: drops the record, keeps the file, says why in the log.
+    fn damaged(&self) -> Error {
+        self.remove_record();
+        log::warn!(
+            "the model file {} does not match its official SHA-256; it was not loaded and not \
+             deleted",
+            self.spec.file_name
+        );
+        Error::ModelDamaged
+    }
+
+    /// Whether the record says this file state was verified. The record is
+    /// read only if it is a regular file, and at most [`RECORD_LIMIT`] bytes.
     fn recorded(&self, meta: &fs::Metadata) -> bool {
-        fs::read_to_string(self.record_path())
-            .is_ok_and(|text| text.trim_end() == self.record_line(meta))
+        let path = self.record_path();
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            return false;
+        }
+        let mut text = String::new();
+        File::open(&path)
+            .and_then(|file| file.take(RECORD_LIMIT).read_to_string(&mut text))
+            .is_ok()
+            && text.trim_end() == self.record_line(meta)
     }
 
     fn record_line(&self, meta: &fs::Metadata) -> String {
         format!("{} {}", self.spec.sha256, identity(meta))
     }
 
-    /// Records that the file as it is now matches the spec. Called with a hash
-    /// just computed (download, [`ModelStore::verify`]). Best effort: without
-    /// a record the file is hashed again next time.
-    pub(crate) fn write_record(&self, meta: &fs::Metadata) {
-        if let Err(error) = fs::write(self.record_path(), self.record_line(meta)) {
+    /// Records that the file in this state matches the spec; `meta` is of the
+    /// handle the hash was read through. Nothing is recorded for a file that
+    /// changed within [`SETTLED`] (its identity would not tell it from a
+    /// replacement made at once). Best effort: without a record the file is
+    /// hashed again next time. The record is made as a new file, never by
+    /// writing through a link or into whatever is at its path.
+    fn write_record(&self, meta: &fs::Metadata) {
+        if !settled(meta, self.settled) {
+            return;
+        }
+        let path = self.record_path();
+        self.remove_record();
+        let written = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(self.record_line(meta).as_bytes()));
+        if let Err(error) = written {
             log::debug!("could not record the verified model: {error}");
         }
     }
 
-    /// [`ModelStore::write_record`] for the finished file as it is on disk.
-    pub(crate) fn record_finished(&self) {
-        if let Ok(meta) = fs::metadata(self.path()) {
-            self.write_record(&meta);
+    /// Removes the record (a link is removed, not followed). Best effort.
+    fn remove_record(&self) {
+        let path = self.record_path();
+        if fs::remove_file(&path).is_err() && fs::symlink_metadata(&path).is_ok() {
+            log::debug!("could not remove {}", path.display());
         }
     }
 
@@ -342,7 +431,10 @@ impl ModelStore {
 
     /// Deletes the finished file and any partial one. Missing files are fine.
     pub fn remove(&self) -> io::Result<()> {
-        for path in [self.record_path(), self.path(), self.partial_path()] {
+        // The record first, and whatever it is or however it fails: the model
+        // itself must still be removable.
+        self.remove_record();
+        for path in [self.path(), self.partial_path()] {
             match fs::remove_file(path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -439,24 +531,37 @@ mod tests {
         store
     }
 
-    fn engine_message(result: Result<(), Error>) -> String {
-        match result {
-            Err(Error::Engine(message)) => message,
-            other => panic!("expected an engine error, got {other:?}"),
-        }
+    /// A store whose files count as settled at once, so a record is made.
+    fn settled_store_of(dir: &Path, model: ModelId, body: &[u8]) -> ModelStore {
+        let mut store = store_of(dir, model, body);
+        store.settled = Duration::ZERO;
+        store
+    }
+
+    fn damaged(result: Result<(), Error>) {
+        assert_eq!(result, Err(Error::ModelDamaged));
+    }
+
+    fn meta_of(store: &ModelStore) -> fs::Metadata {
+        fs::metadata(store.path()).unwrap()
     }
 
     #[test]
-    fn verify_accepts_the_right_file_and_records_it() {
+    fn verify_accepts_the_right_file_and_reuses_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = settled_store_of(dir.path(), ModelId::Plamo0_8b, BODY);
+        store.verify(&CancelToken::new()).unwrap();
+        assert!(store.record_path().exists());
+        assert!(store.recorded(&meta_of(&store)));
+        store.verify(&CancelToken::new()).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_changed_a_moment_ago_gets_no_record() {
         let dir = tempfile::tempdir().unwrap();
         let store = store_of(dir.path(), ModelId::Plamo0_8b, BODY);
         store.verify(&CancelToken::new()).unwrap();
-        assert!(store.record_path().exists());
-        // Unchanged: the record is enough, so even a cancelled token (which
-        // a hash would notice) passes.
-        let cancelled = CancelToken::new();
-        cancelled.cancel();
-        store.verify(&cancelled).unwrap();
+        assert!(!store.record_path().exists());
     }
 
     #[test]
@@ -464,24 +569,47 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut bad = BODY.to_vec();
         bad[0] ^= 1;
-        let store = store_of(dir.path(), ModelId::Plamo0_8b, &bad);
-        let message = engine_message(store.verify(&CancelToken::new()));
-        assert!(message.contains("download it again"), "{message}");
+        let store = settled_store_of(dir.path(), ModelId::Plamo0_8b, &bad);
+        damaged(store.verify(&CancelToken::new()));
         assert!(store.path().exists());
         assert!(!store.record_path().exists());
     }
 
     #[test]
+    fn a_same_size_replacement_is_found_even_when_everything_is_reused() {
+        // Verified, deleted and created again at once: the filesystem may give
+        // the new file the old inode and times. With a fresh file there is
+        // no record to trust, so this must never pass.
+        for _ in 0..200 {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store_of(dir.path(), ModelId::Plamo0_8b, BODY);
+            store.verify(&CancelToken::new()).unwrap();
+            let mut bad = BODY.to_vec();
+            bad[3] ^= 1;
+            fs::remove_file(store.path()).unwrap();
+            fs::write(store.path(), &bad).unwrap();
+            damaged(store.verify(&CancelToken::new()));
+        }
+    }
+
+    #[test]
     fn verify_hashes_again_after_the_file_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let store = store_of(dir.path(), ModelId::Plamo0_8b, BODY);
+        let store = settled_store_of(dir.path(), ModelId::Plamo0_8b, BODY);
         store.verify(&CancelToken::new()).unwrap();
         // Same size, different bytes: the record no longer fits the file.
         let mut bad = BODY.to_vec();
         bad[3] ^= 1;
-        fs::remove_file(store.path()).unwrap();
         fs::write(store.path(), &bad).unwrap();
-        engine_message(store.verify(&CancelToken::new()));
+        // The test store trusts a file at once, so give the rewrite a time of
+        // its own instead of waiting for the clock to tick.
+        File::options()
+            .write(true)
+            .open(store.path())
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        damaged(store.verify(&CancelToken::new()));
         assert!(!store.record_path().exists());
         // Restored: verified again and recorded.
         fs::write(store.path(), BODY).unwrap();
@@ -492,35 +620,93 @@ mod tests {
     #[test]
     fn a_record_of_another_hash_is_not_trusted() {
         let dir = tempfile::tempdir().unwrap();
-        let store = store_of(dir.path(), ModelId::Plamo0_8b, BODY);
+        let store = settled_store_of(dir.path(), ModelId::Plamo0_8b, BODY);
         store.verify(&CancelToken::new()).unwrap();
         let record = fs::read_to_string(store.record_path()).unwrap();
         let (_, identity) = record.split_once(' ').unwrap();
         let mut bad = BODY.to_vec();
         bad[0] ^= 1;
-        let other = store_of(dir.path(), ModelId::Plamo0_8b, &bad);
+        let other = settled_store_of(dir.path(), ModelId::Plamo0_8b, &bad);
         fs::write(
             other.record_path(),
             format!("{} {identity}", "0".repeat(64)),
         )
         .unwrap();
-        engine_message(other.verify(&CancelToken::new()));
+        damaged(other.verify(&CancelToken::new()));
         fs::write(other.record_path(), "garbage").unwrap();
-        engine_message(other.verify(&CancelToken::new()));
+        damaged(other.verify(&CancelToken::new()));
     }
 
     #[test]
     fn verify_state_is_kept_per_model() {
         let dir = tempfile::tempdir().unwrap();
-        let good = store_of(dir.path(), ModelId::Plamo0_8b, BODY);
+        let good = settled_store_of(dir.path(), ModelId::Plamo0_8b, BODY);
         let mut bad = BODY.to_vec();
         bad[0] ^= 1;
-        let broken = store_of(dir.path(), ModelId::Plamo2b, &bad);
+        let broken = settled_store_of(dir.path(), ModelId::Plamo2b, &bad);
         good.verify(&CancelToken::new()).unwrap();
-        engine_message(broken.verify(&CancelToken::new()));
+        damaged(broken.verify(&CancelToken::new()));
         assert_ne!(good.record_path(), broken.record_path());
         assert!(good.record_path().exists());
         good.verify(&CancelToken::new()).unwrap();
+    }
+
+    #[test]
+    fn an_oversized_record_is_not_read_and_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = settled_store_of(dir.path(), ModelId::Plamo0_8b, BODY);
+        fs::write(store.record_path(), vec![b'a'; 100_000]).unwrap();
+        store.verify(&CancelToken::new()).unwrap();
+        assert!(fs::metadata(store.record_path()).unwrap().len() <= RECORD_LIMIT);
+        assert!(store.recorded(&meta_of(&store)));
+    }
+
+    #[test]
+    fn a_record_that_is_a_directory_does_not_stop_verify_or_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = settled_store_of(dir.path(), ModelId::Plamo0_8b, BODY);
+        fs::create_dir(store.record_path()).unwrap();
+        store.verify(&CancelToken::new()).unwrap();
+        store.remove().unwrap();
+        assert!(!store.path().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_is_a_link_is_replaced_and_its_target_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = settled_store_of(dir.path(), ModelId::Plamo0_8b, BODY);
+        let target = dir.path().join("precious");
+        fs::write(&target, "keep me").unwrap();
+        std::os::unix::fs::symlink(&target, store.record_path()).unwrap();
+        store.verify(&CancelToken::new()).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep me");
+        assert!(store.recorded(&meta_of(&store)));
+    }
+
+    #[test]
+    fn hash_needs_the_exact_end_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        fs::write(&path, b"0123456789").unwrap();
+        let cancel = CancelToken::new();
+        let mut file = File::open(&path).unwrap();
+        assert!(matches!(
+            hash(&mut file, 9, &cancel, &mut |_| {}),
+            Err(HashError::TooLong)
+        ));
+        // Cancelled by the last progress report: the read that finds the end
+        // still looks at the token.
+        let mut file = File::open(&path).unwrap();
+        let canceller = cancel.clone();
+        assert!(matches!(
+            hash(&mut file, 10, &cancel, &mut |done| {
+                if done == 10 {
+                    canceller.cancel();
+                }
+            }),
+            Err(HashError::Cancelled)
+        ));
     }
 
     #[test]
