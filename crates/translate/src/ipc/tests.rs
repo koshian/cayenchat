@@ -789,6 +789,7 @@ mod server_limits {
         let handler = Arc::new(Echo(Mutex::default()));
         let (server, path) = open(directory.path(), handler.clone());
         let mut peer = connect(&path);
+        wait_counted(&path, 1);
         let started = Instant::now();
         let request = format!("{}hi", header(2));
         for byte in request.bytes() {
@@ -808,7 +809,9 @@ mod server_limits {
     fn a_peer_that_hangs_up_half_way_frees_its_slot() {
         let directory = tempdir().unwrap();
         let (server, path) = open(directory.path(), Arc::new(Slow(Duration::ZERO, 2)));
-        drop(half_request(&path));
+        let peer = half_request(&path);
+        wait_counted(&path, 1);
+        drop(peer);
         wait_free(&path);
         assert_eq!(translate(&path, &request("a")).unwrap(), "xx");
         drop(server);
