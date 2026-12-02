@@ -5254,4 +5254,7 @@ but `native-theme` had `default-features = false` since 0.5.7, so
   look on KDE; the highlight does not need it.
 - **Verification.** Linux build, clippy and tests. Accent changes on GNOME and
   KDE portals, macOS and Windows, and the settings window's look there, need a
-  person. Binary size and startup were not measured.
+  person. Linux release build of `cayenchat-ui` (clean target, `-j 6`),
+  master `3a74b205` against this change: binary 89,509,016 → 90,890,328
+  bytes (+1.4 MB, +1.5 %), build time 318 s → 318 s. Startup time and the
+  other targets were not measured.
