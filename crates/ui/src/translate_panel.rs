@@ -22,9 +22,13 @@ use crate::input::TextInput;
 use crate::localization::{Key, Localizer};
 use crate::os_text::WindowOsText;
 use crate::theme::Theme;
+use crate::translate_effect;
 use crate::translate_pair::{self, Host, Side, StatusKind, TranslatePair};
 use crate::translation::{self, Use};
 use crate::{ChatWindow, FocusNextField, FocusPreviousField};
+
+/// How much of the selection color the original's highlight starts with.
+const HIGHLIGHT_MIX: f32 = 0.3;
 
 /// Lines of text the two fields keep at the least.
 const MIN_ROWS: usize = 3;
@@ -58,6 +62,12 @@ impl Host for TranslatePanel {
             .ok()
             .flatten()
     }
+
+    fn animation_ms(&mut self, cx: &mut Context<Self>) -> u32 {
+        self.chat
+            .read_with(cx, |chat, _| chat.translation.animation_ms())
+            .unwrap_or(0)
+    }
 }
 
 impl TranslatePanel {
@@ -66,7 +76,11 @@ impl TranslatePanel {
         // Only a window that uses a model that went (it may have been changed
         // there from the settings'): the others keep what they wait for.
         if lost.contains(&self.pair.model) {
-            self.pair.stop();
+            self.pair.stop(cx);
+            // A mask would wait for a result that does not come.
+            self.pair
+                .translated
+                .update(cx, |translated, cx| translated.clear_overlay(cx));
             cx.notify();
         }
     }
@@ -108,7 +122,13 @@ impl TranslatePanel {
         window.focus(&order[at.map_or(0, |at| (at + step) % order.len())], cx);
     }
 
-    fn copy_translation(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn copy_translation(&mut self, cx: &mut Context<Self>) {
+        // While a translation is awaited (or the last one failed), what the
+        // field holds is the answer to an older original, with or without a
+        // mask drawn over it.
+        if !matches!(self.pair.progress, translate_pair::Progress::Idle) {
+            return;
+        }
         let text = self.pair.translated.read(cx).text().to_owned();
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -241,6 +261,22 @@ impl Render for TranslatePanel {
                 },
             )
         });
+        // A text that came from outside or was pasted lights up the original
+        // in the theme's selection color, which fades out. It is drawn over
+        // the field and takes no mouse events.
+        let highlight = self.pair.highlight.filter(|h| h.active()).map(|h| {
+            let accent: Hsla = crate::theme::current(cx).selected.into();
+            let id = ("translate-panel-highlight", h.serial);
+            div().id(id).absolute().inset_0().with_animation(
+                id,
+                Animation::new(h.duration),
+                move |d, delta| {
+                    d.bg(accent.opacity(
+                        HIGHLIGHT_MIX * translate_effect::highlight_strength(delta),
+                    ))
+                },
+            )
+        });
         let can_swap = translate_pair::swapped(self.pair.from, self.pair.into).is_some();
         let from_button = translate_pair::language_button(
             "translate-panel-from",
@@ -350,9 +386,11 @@ impl Render for TranslatePanel {
             )
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h(px(80.))
-                    .child(self.pair.source.clone()),
+                    .child(self.pair.source.clone())
+                    .children(highlight),
             )
             .child(
                 div()
@@ -414,6 +452,10 @@ impl ChatWindow {
         if !self.translation.enabled() {
             return;
         }
+        // The Kit reads the system's reduced-motion setting when it starts:
+        // when the window is first wanted, not only on opening the settings
+        // (#1188).
+        crate::settings_theme::ensure_kit(cx);
         // Loading a text asks this window for the translator, so with a text
         // the open window is reached after this update too.
         if text.is_none()

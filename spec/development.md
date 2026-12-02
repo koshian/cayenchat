@@ -1557,6 +1557,15 @@ In Settings, Experimental, "Shortcut" is the double copy until you record a key 
 
 Linux has no helper; bind a desktop shortcut to the commands above.
 
+Update effects of the translation window (#1188, D104): a text from outside
+lights up the original (the theme's selection color, held 500 ms, then faded over 500 ms; not for typing or a paste), and
+the translation field shows `*` for each grapheme of the original (white space
+kept) until the result is there, then is replaced by it grapheme by grapheme
+from the start. Settings > Experimental > "Translation animation: longest time
+(ms)" (default 600, 0 to 2000; the field's `+` and `-` step by 100) caps the replacement; 0 and the OS's
+reduced-motion setting turn them off. Tests: `cargo test -p cayenchat-ui
+translate` (the pure part is `translate_effect`).
+
 The tests (`cargo test -p cayenchat-translate ipc`, and in `cayenchat-ui` one
 filter at a time: `cargo test -p cayenchat-ui cli`, `... translate`,
 `... copy_helper`) run the socket and the command against a

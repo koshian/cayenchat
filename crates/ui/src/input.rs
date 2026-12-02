@@ -4,6 +4,7 @@
 // Changes: compact styling, scoped shortcuts, focus, single-line input and IME fixes.
 use crate::localization::Key;
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, ElementId,
@@ -221,9 +222,140 @@ pub struct TextInput {
     /// Links that arrived while composing; inserted once the composition ends,
     /// because inserting would end it.
     pending_links: Vec<String>,
+    /// What is drawn instead of the text for a moment (#1188). Never the
+    /// text: it is not in `content`, the undo history or the clipboard.
+    overlay: Option<Overlay>,
+    /// Copy and cut do nothing: the text is the answer to an older original
+    /// (the translation window sets it while a translation is awaited).
+    copy_locked: bool,
+}
+
+/// A text drawn in place of the field's own, for the translation window's
+/// update effect. It is tied to the text and selection the field had when it
+/// began: when either is changed by anything (typing, a click, a new text),
+/// the effect is over and the field's own text shows.
+struct Overlay {
+    /// The field's text when the effect began. A changed text ends it.
+    content: SharedString,
+    /// The selection then; a changed selection ends a replacement (a mask
+    /// keeps showing until the result comes).
+    selection: Range<usize>,
+    phase: OverlayPhase,
+}
+
+enum OverlayPhase {
+    /// The mask of the original, until the result is known.
+    Masked(SharedString),
+    /// The mask giving way to the field's text, from `started`.
+    Replacing {
+        mask: SharedString,
+        started: Instant,
+        duration: Duration,
+        total: usize,
+    },
 }
 
 impl TextInput {
+    /// Draws `mask` instead of the text until it is replaced or the text
+    /// changes. The text itself stays as it is.
+    pub(crate) fn show_mask(&mut self, mask: &str, cx: &mut Context<Self>) {
+        self.overlay = Some(Overlay {
+            content: self.content.clone(),
+            selection: self.selected_range.clone(),
+            phase: OverlayPhase::Masked(mask.to_owned().into()),
+        });
+        cx.notify();
+    }
+
+    /// The text was just set to the translation: draws the mask giving way
+    /// to it over `duration_ms` at the most. Ends the effect when there is no
+    /// mask (it was ended by an edit, or never began).
+    pub(crate) fn replace_mask(&mut self, max_ms: u32, cx: &mut Context<Self>) {
+        let Some(Overlay {
+            phase: OverlayPhase::Masked(mask),
+            ..
+        }) = self.overlay.take()
+        else {
+            return;
+        };
+        let total = crate::translate_effect::total(&mask, &self.content);
+        let duration = crate::translate_effect::replace_duration(max_ms, total);
+        if !duration.is_zero() {
+            self.overlay = Some(Overlay {
+                content: self.content.clone(),
+                selection: self.selected_range.clone(),
+                phase: OverlayPhase::Replacing {
+                    mask,
+                    started: Instant::now(),
+                    duration,
+                    total,
+                },
+            });
+        }
+        cx.notify();
+    }
+
+    /// Ends the effect: the field draws its own text.
+    pub(crate) fn clear_overlay(&mut self, cx: &mut Context<Self>) {
+        if self.overlay.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Whether the text is the answer to an older original, so copy and cut
+    /// must not take it (whatever is drawn over it).
+    #[cfg(test)]
+    pub(crate) fn copy_locked(&self) -> bool {
+        self.copy_locked
+    }
+
+    pub(crate) fn set_copy_locked(&mut self, locked: bool) {
+        self.copy_locked = locked;
+    }
+
+    /// What an effect draws now, if one is on.
+    #[cfg(test)]
+    pub(crate) fn overlay_text_for_test(&mut self) -> Option<String> {
+        self.overlay_frame(false).map(|(text, _)| text.to_string())
+    }
+
+    /// The text to draw in place of the field's own, and whether more frames
+    /// are due; `None` when there is none (and an effect that is over or was
+    /// ended by a change is dropped).
+    fn overlay_frame(&mut self, reduce_motion: bool) -> Option<(SharedString, bool)> {
+        let overlay = self.overlay.as_ref()?;
+        let changed = overlay.content != self.content
+            || (matches!(overlay.phase, OverlayPhase::Replacing { .. })
+                && overlay.selection != self.selected_range);
+        let frame = match &overlay.phase {
+            _ if changed => None,
+            OverlayPhase::Masked(mask) => Some((mask.clone(), false)),
+            OverlayPhase::Replacing {
+                mask,
+                started,
+                duration,
+                total,
+            } => {
+                let steps = if reduce_motion {
+                    *total
+                } else {
+                    crate::translate_effect::steps(started.elapsed(), *duration, *total)
+                };
+                (steps < *total).then(|| {
+                    (
+                        crate::translate_effect::frame(mask, &self.content, steps).into(),
+                        true,
+                    )
+                })
+            }
+        };
+        if frame.is_none() {
+            self.overlay = None;
+        }
+        // Nothing to draw (an empty mask) is the field's own text.
+        frame.filter(|(text, _)| !text.is_empty())
+    }
+
     pub fn is_composing(&self) -> bool {
         self.marked_range.is_some()
     }
@@ -840,7 +972,7 @@ impl TextInput {
     fn menu_entries(&self, labels: &MenuLabels) -> Vec<Vec<(MenuChoice, String, bool)>> {
         let selected = !self.selected_range.is_empty();
         // A secret never reaches the clipboard (see `copy`).
-        let may_copy = selected && !self.secret;
+        let may_copy = selected && !self.secret && !self.copy_locked;
         let mut groups = vec![
             vec![
                 (MenuChoice::Undo, labels.undo.clone(), !self.undo.is_empty()),
@@ -1009,14 +1141,14 @@ impl TextInput {
     // applications could read it; copy and cut do nothing, like the system
     // password fields.
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.secret && !self.selected_range.is_empty() {
+        if !self.secret && !self.copy_locked && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
         }
     }
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.secret && !self.selected_range.is_empty() {
+        if !self.secret && !self.copy_locked && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -1464,6 +1596,12 @@ struct PrepaintState {
     rects: Vec<PaintQuad>,
     scroll_y: Pixels,
     followed: Option<(usize, usize)>,
+    /// An effect's text is drawn: its layout is not the text's, so it is not
+    /// kept for mapping a position to an offset, and there is no caret.
+    overlay: bool,
+    /// With an effect, the layout of the field's own text: a click or a key
+    /// is handled against it, as the effect ends with that very event.
+    mapping: Option<WrappedText>,
 }
 
 impl IntoElement for TextElement {
@@ -1554,6 +1692,73 @@ impl TextElement {
             rects,
             scroll_y,
             followed: Some(followed),
+            overlay: false,
+            mapping: None,
+        }
+    }
+
+    /// The text of an effect (#1188) in place of the field's own: no caret and
+    /// no selection, and the view stays where it is.
+    fn prepaint_overlay(
+        &self,
+        text: SharedString,
+        run: TextRun,
+        font_size: Pixels,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> PrepaintState {
+        let input = self.input.read(cx);
+        let mut mapping = None;
+        let (wrapped, line, scroll_y) = if input.multiline {
+            let wrap_width = (bounds.size.width - px(2.)).max(px(1.));
+            let lines = window
+                .text_system()
+                .shape_text(
+                    text,
+                    font_size,
+                    std::slice::from_ref(&run),
+                    Some(wrap_width),
+                    None,
+                )
+                .unwrap_or_default();
+            let wrapped = WrappedText::new(lines, window.line_height());
+            let scroll_y = input
+                .scroll_y
+                .min((wrapped.height() - bounds.size.height).max(px(0.)))
+                .max(px(0.));
+            let own = window
+                .text_system()
+                .shape_text(
+                    input.content.clone(),
+                    font_size,
+                    &[TextRun {
+                        len: input.content.len(),
+                        ..run.clone()
+                    }],
+                    Some(wrap_width),
+                    None,
+                )
+                .unwrap_or_default();
+            mapping = Some(WrappedText::new(own, window.line_height()));
+            (Some(wrapped), None, scroll_y)
+        } else {
+            let line = window
+                .text_system()
+                .shape_line(text, font_size, &[run], None);
+            (None, Some(line), px(0.))
+        };
+        PrepaintState {
+            line,
+            cursor: None,
+            selection: None,
+            scroll_x: px(0.),
+            wrapped,
+            rects: Vec::new(),
+            scroll_y,
+            followed: input.followed,
+            overlay: true,
+            mapping,
         }
     }
 }
@@ -1596,11 +1801,31 @@ impl Element for TextElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        let reduce_motion = cx.reduce_motion();
+        let overlay = self
+            .input
+            .update(cx, |input, _| input.overlay_frame(reduce_motion));
         let input = self.input.read(cx);
         let content = input.content.clone();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let style = window.text_style();
+
+        if let Some((text, running)) = overlay {
+            if running {
+                window.request_animation_frame();
+            }
+            let run = TextRun {
+                len: text.len(),
+                font: style.font(),
+                color: style.color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let font_size = style.font_size.to_pixels(window.rem_size());
+            return self.prepaint_overlay(text, run, font_size, bounds, window, cx);
+        }
 
         let (display_text, text_color) = if content.is_empty() {
             (input.placeholder.clone(), input.palette(cx).placeholder)
@@ -1718,6 +1943,8 @@ impl Element for TextElement {
             rects: Vec::new(),
             scroll_y: px(0.),
             followed: None,
+            overlay: false,
+            mapping: None,
         }
     }
 
@@ -1766,8 +1993,9 @@ impl Element for TextElement {
             }
         });
 
+        let overlay = prepaint.overlay;
         self.input.update(cx, |input, _cx| {
-            input.last_layout = Some(line);
+            input.last_layout = (!overlay).then_some(line);
             input.last_bounds = Some(bounds);
             input.scroll_x = scroll_x;
         });
@@ -1797,9 +2025,14 @@ impl TextElement {
                 window.paint_quad(caret);
             }
         });
-        let (scroll_y, followed) = (prepaint.scroll_y, prepaint.followed);
+        let (scroll_y, followed, mapping) = (
+            prepaint.scroll_y,
+            prepaint.followed,
+            prepaint.mapping.take(),
+        );
+        let overlay = prepaint.overlay;
         self.input.update(cx, |input, _cx| {
-            input.wrapped = Some(wrapped);
+            input.wrapped = if overlay { mapping } else { Some(wrapped) };
             input.last_bounds = Some(bounds);
             input.scroll_y = scroll_y;
             input.followed = followed;
@@ -2006,6 +2239,8 @@ impl TextInput {
             menu: None,
             clipboard_read: None,
             pending_links: Vec::new(),
+            overlay: None,
+            copy_locked: false,
         }
     }
 

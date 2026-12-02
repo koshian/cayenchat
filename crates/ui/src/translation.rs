@@ -163,6 +163,8 @@ pub(crate) struct Translations {
     send_from: Language,
     send_into: Language,
     translator: Option<Arc<Translator>>,
+    /// The longest the translation window's update effects take (#1188).
+    animation_ms: u32,
     entries: HashMap<Key, Entry>,
     /// Oldest first, for the bound.
     order: VecDeque<Key>,
@@ -180,9 +182,18 @@ impl Translations {
             send_from: Language::Japanese,
             send_into: Language::English,
             translator: None,
+            animation_ms: cayenchat_storage::TRANSLATE_ANIMATION_DEFAULT_MS,
             entries: HashMap::new(),
             order: VecDeque::new(),
         }
+    }
+
+    pub(crate) fn animation_ms(&self) -> u32 {
+        self.animation_ms
+    }
+
+    pub(crate) fn set_animation_ms(&mut self, ms: u32) {
+        self.animation_ms = ms;
     }
 
     /// Whether the experimental translation is switched on, whether or not
@@ -494,6 +505,7 @@ impl ChatWindow {
             language(settings.translate_send_source),
             language(settings.translate_send_target),
         );
+        self.translation.set_animation_ms(settings.animation_ms());
         self.translation.set_models(
             model_id(settings.translation_model),
             settings.translate_send_model.map(model_id),

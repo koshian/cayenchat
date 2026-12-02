@@ -5142,3 +5142,69 @@ the user's own.
   tests (`CAYENCHAT_TRANSLATE_MODEL`, see `spec/development.md`). No
   speed, memory or accuracy of the larger models is promised.
 
+## D104 — Update effects of the translation window (#1188)
+
+**Status:** Accepted (experimental).
+
+A translation is so fast that a window that is open already shows a new
+original and translation without the eye noticing. The translation window
+(only it: not "translate and send", not the translation of received
+messages) makes the replacement visible without delaying anything.
+
+- **Original.** A text from outside (`cayenslate --panel`, copy twice) lights
+  up the original's field: the theme's selection color at 30 % over the field,
+  held for 500 ms, then faded out over 500 ms (`translate_pair::flash_source`,
+  drawn by the panel with `AnimationExt::with_animation` as an overlay that
+  takes no mouse events). The setting only turns it off (0), it does not
+  shorten it. Typing and pasting do not light it: the eye is on the window
+  already (the maintainer's try on a real screen).
+- **Translation.** From the start of a request the field draws a mask: one `*`
+  per grapheme of the request's text, white space (`char::is_whitespace`)
+  kept. The moment the result is known it is put into the field as always,
+  and what is drawn goes from the mask to it by graphemes from the start
+  (`translate_effect::frame`), linearly in the real elapsed time of each
+  frame, over `min(setting, max(200, 4 × graphemes))` ms. Nothing waits for
+  it: the request, the result and `Progress` are as before.
+- **Draw only.** The mask and the frames are `TextInput::overlay`, used by
+  `prepaint` only. They are not in `content`, the undo history, the
+  clipboard or a request. An effect ends by itself when the field's text
+  changes (and, for the replacement, its selection), so an edit, a paste or
+  a click shows the real text at once without hooks in the editing
+  actions. While an overlay draws, the field keeps the layout of its own
+  text for mapping a click or key to an offset (`wrapped`), so an edit lands
+  where the click was. While the mask stands (the result is not there), the
+  standalone window refuses "Copy translation" / "Copy and close" and locks
+  the field's own copy and cut (see Copy lock), so the older translation is
+  never taken for the new one; after the result the full translation can be
+  copied at any moment of the replacement.
+- **Failure, cancel, stop** clear the mask (`clear_effect`); a new request
+  replaces the old mask and an older request's result is dropped by its
+  `CancelToken` as before.
+- **Setting.** Experimental > Translation > "Translation animation: longest
+  time (ms)" (`experimental.translate_animation_ms`, default 600, 0 to 2000;
+  `Experimental::animation_ms` keeps a file's value in range).
+  0, or the OS's reduced-motion setting (`App::reduce_motion`), shows
+  everything at once as before. The highlight's color mix and time (30 %,
+  500 ms hold + 500 ms fade) are constants, not settings.
+
+- **Accent color.** The theme's selection color
+  (`crate::theme::current(cx).selected`); the OS's accent color is not used.
+  Reading it needs a native-theme OS backend feature, a dependency decision
+  that has an issue of its own. No separate color setting.
+- **Reduced motion.** Only the Kit's own reading of the system's setting
+  writes `App::reduce_motion` (`gpui_base::init`, which `gpui_component::init`
+  runs); the app has no reader of its own. Opening the translation window
+  starts it (`settings_theme::ensure_loaded` sets the Kit up as the settings
+  window does). On Linux the portal answers a moment later, so a request in
+  the first moments after that shows no effect; the translation itself
+  starts at once.
+- **Copy lock.** Only the standalone window's translation field is locked
+  while the pair is not idle (`TranslatePair::set_progress` sets
+  `TextInput::copy_locked` when `Host::lock_copy` is true, which only the
+  window's host says). The "translate and send" dialog behaves as before:
+  the field's text can be copied and cut at any time; its send button keeps
+  its own guard.
+- **Number field.** The Kit's number field is used as it is: a typed value
+  is accepted as typed and only kept in 0 to 2000 (`Experimental::animation_ms`);
+  the 100 ms step is the field's `+` and `-`.
+

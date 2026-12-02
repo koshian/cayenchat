@@ -15,7 +15,7 @@ use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
 use cayenchat_translate::{CancelToken, ModelId, engine_available};
 use futures_util::StreamExt;
 use gpui::{prelude::*, *};
-use gpui_component::setting::{SettingField, SettingItem};
+use gpui_component::setting::{NumberFieldOptions, SettingField, SettingItem};
 
 use crate::{
     SettingsWindow,
@@ -385,6 +385,7 @@ impl SettingsWindow {
         // The shortcut that opens the translation window from another app
         // shows once the translation is on.
         if on {
+            items.push(self.animation_item(this));
             items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_COPY_HELPER, this));
             if cfg!(any(target_os = "macos", target_os = "windows"))
                 && self.settings.values.experimental.copy_helper
@@ -417,6 +418,43 @@ impl SettingsWindow {
             |this, _, cx| this.command_row(cx),
         ));
         items
+    }
+
+    /// The longest time of the translation window's update effects (#1188).
+    fn animation_item(&self, this: &WeakEntity<Self>) -> SettingItem {
+        use cayenchat_storage::{TRANSLATE_ANIMATION_MAX_MS, TRANSLATE_ANIMATION_STEP_MS};
+        let i18n = &self.i18n;
+        let setter = this.clone();
+        SettingItem::new(
+            i18n.text(Key::TranslateAnimationMs),
+            SettingField::number_input(
+                NumberFieldOptions {
+                    min: 0.,
+                    max: f64::from(TRANSLATE_ANIMATION_MAX_MS),
+                    step: f64::from(TRANSLATE_ANIMATION_STEP_MS),
+                },
+                {
+                    // As typed (only kept in range): the field rewrites what
+                    // is being typed with whatever this returns, and what is
+                    // used (`Experimental::animation_ms`) is the same value.
+                    let ms = self
+                        .settings
+                        .values
+                        .experimental
+                        .translate_animation_ms
+                        .min(TRANSLATE_ANIMATION_MAX_MS);
+                    move |_| f64::from(ms)
+                },
+                move |value, cx| {
+                    let _ = setter.update(cx, |this, cx| {
+                        this.settings.values.experimental.translate_animation_ms =
+                            value.clamp(0., f64::from(TRANSLATE_ANIMATION_MAX_MS)) as u32;
+                        cx.notify();
+                    });
+                },
+            ),
+        )
+        .description(i18n.text(Key::TranslateAnimationMsHint))
     }
 
     /// The `cayenslate` link: where it is, and the button that fits it.

@@ -2279,6 +2279,11 @@ pub struct Experimental {
     /// key that cannot be used reads as the default. Files without it read as
     /// `None`.
     pub copy_helper_key: Option<String>,
+    /// The longest the translation window's update effects take, in
+    /// milliseconds (#1188): the original's highlight and the translation's
+    /// character-by-character replacement. 0 turns them off. Read as
+    /// [`Experimental::animation_ms`], which keeps it in range.
+    pub translate_animation_ms: u32,
     /// The model that translates received messages, and the one the two
     /// uses below follow when they have none of their own (#1189). Files
     /// without it read as the 0.8B, which is what they used before. Like
@@ -2290,6 +2295,20 @@ pub struct Experimental {
     /// The model the translation window starts with; `None` follows
     /// `translation_model`.
     pub translate_panel_model: Option<TranslationModel>,
+}
+
+/// The default and the limits of [`Experimental::translate_animation_ms`].
+pub const TRANSLATE_ANIMATION_DEFAULT_MS: u32 = 600;
+pub const TRANSLATE_ANIMATION_MAX_MS: u32 = 2000;
+pub const TRANSLATE_ANIMATION_STEP_MS: u32 = 100;
+
+impl Experimental {
+    /// The animation time in range; a file may hold anything. The step only
+    /// belongs to the field's `+` and `-`: a value typed in is kept as it is,
+    /// so what the field shows, what is saved and what is used are one.
+    pub fn animation_ms(&self) -> u32 {
+        self.translate_animation_ms.min(TRANSLATE_ANIMATION_MAX_MS)
+    }
 }
 
 impl Default for Experimental {
@@ -2304,6 +2323,7 @@ impl Default for Experimental {
             translate_send_target: TranslationTarget::English,
             copy_helper: false,
             copy_helper_key: None,
+            translate_animation_ms: TRANSLATE_ANIMATION_DEFAULT_MS,
             translation_model: TranslationModel::default(),
             translate_send_model: None,
             translate_panel_model: None,
@@ -3982,6 +4002,24 @@ mod tests {
     }
 
     #[test]
+    fn translate_animation_time_defaults_and_stays_in_range() {
+        assert_eq!(Experimental::default().animation_ms(), 600);
+        let at = |ms| Experimental {
+            translate_animation_ms: ms,
+            ..Default::default()
+        };
+        assert_eq!(at(0).animation_ms(), 0);
+        assert_eq!(at(150).animation_ms(), 150);
+        assert_eq!(at(2000).animation_ms(), 2000);
+        assert_eq!(at(u32::MAX).animation_ms(), 2000);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(&path, r#"{"version":15}"#).unwrap();
+        let loaded = load_from(&path).unwrap().unwrap();
+        assert_eq!(loaded.experimental.animation_ms(), 600);
+    }
+
+    #[test]
     fn experimental_logging_defaults_off_and_survives_reload() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
@@ -3998,6 +4036,7 @@ mod tests {
             translate_send_target: TranslationTarget::Japanese,
             copy_helper: true,
             copy_helper_key: Some("ctrl-shift-t".into()),
+            translate_animation_ms: 1200,
             translation_model: TranslationModel::Plamo2b,
             translate_send_model: Some(TranslationModel::Plamo8b),
             translate_panel_model: None,
