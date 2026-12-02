@@ -5159,7 +5159,12 @@ the user's own.
   model in the model list: name, file size, state, progress, and download,
   cancel, delete, retry, each model independent (separate file, partial file
   and hash check). Downloads always start from the license text with the
-  model's size, never from selecting a model; a model a use is set to that is
+  model's size, never from selecting a model. The license question opens
+  right below the row of the model it is for (#1217; the same place for the
+  row's button, the notice's button and the switch), only one at a time, and
+  the page does not scroll to it. It fades in and folds away on acceptance or
+  cancellation, unless the system asks for less motion. A model a use is set
+  to that is
   not downloaded gets a notice with a "Download…" button instead. The
   default model can be chosen with the switch on or off. Turning the switch on
   needs the default model (the license question), but failing, cancelling or

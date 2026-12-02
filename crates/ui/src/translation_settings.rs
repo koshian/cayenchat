@@ -8,7 +8,10 @@
 //! leaves the switch and the other models alone: only the uses of that model
 //! wait for it, and the default model can always be chosen again (#1189).
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
 
 use cayenchat_translate::download::{self, DownloadError, Phase, Progress};
 use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
@@ -24,6 +27,9 @@ use crate::{
     settings_theme,
     translation::{model_id, model_key},
 };
+
+/// How long the question takes to fade in and to fold away.
+const CONSENT_FADE_MS: u64 = 150;
 
 /// What a model is doing.
 pub(crate) enum Model {
@@ -59,6 +65,13 @@ pub(crate) struct Consent {
 pub(crate) struct TranslationSettings {
     entries: [Entry; 4],
     pub(crate) consent: Option<Consent>,
+    /// Where the question was last painted (below its model's row): its
+    /// height is what folds away when it is declined (#1217).
+    consent_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// A declined question while it folds away: its model and its height.
+    /// It cannot be answered any more.
+    consent_closing: Option<(Consent, Pixels, u64)>,
+    consent_close_generation: u64,
     /// The last change of the `cayenslate` link failed (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) command_failed: bool,
@@ -80,6 +93,9 @@ impl TranslationSettings {
                 partial: store(model).is_some_and(|store| store.partial_bytes() > 0),
             }),
             consent: None,
+            consent_bounds: Rc::default(),
+            consent_closing: None,
+            consent_close_generation: 0,
             command_failed: false,
         }
     }
@@ -156,16 +172,72 @@ impl SettingsWindow {
         } else if self.translation.entry(default).installed {
             self.set_translation(true, cx);
         } else {
-            self.translation.consent = Some(Consent {
-                model: default,
-                switch: true,
-            });
-            cx.notify();
+            self.show_consent(
+                Consent {
+                    model: default,
+                    switch: true,
+                },
+                cx,
+            );
+        }
+    }
+
+    /// Opens the question below its model's row (only one is open). The page
+    /// does not scroll to it.
+    fn show_consent(&mut self, consent: Consent, cx: &mut Context<Self>) {
+        self.translation.consent = Some(consent);
+        self.translation.consent_closing = None;
+        self.translation.consent_bounds.set(None);
+        cx.notify();
+    }
+
+    /// Declines the question: it folds away (at once when the system asks
+    /// for less motion) and cannot be answered while it does.
+    fn decline_translation_license(&mut self, cx: &mut Context<Self>) {
+        let Some(consent) = self.translation.consent.take() else {
+            return;
+        };
+        self.fold_translation_license(consent, cx);
+        cx.notify();
+    }
+
+    fn fold_translation_license(&mut self, consent: Consent, cx: &mut Context<Self>) {
+        let height = self.translation.consent_bounds.get().map(|b| b.size.height);
+        if let Some(height) = height.filter(|_| !cx.reduce_motion()) {
+            self.translation.consent_close_generation =
+                self.translation.consent_close_generation.wrapping_add(1);
+            let generation = self.translation.consent_close_generation;
+            self.translation.consent_closing = Some((consent, height, generation));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(CONSENT_FADE_MS))
+                    .await;
+                this.update(cx, |this, cx| {
+                    if this
+                        .translation
+                        .consent_closing
+                        .is_some_and(|(_, _, current)| current == generation)
+                    {
+                        this.translation.consent_closing = None;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
         }
     }
 
     fn accept_translation_license(&mut self, consent: Consent, cx: &mut Context<Self>) {
+        if !self
+            .translation
+            .consent
+            .is_some_and(|shown| shown.model == consent.model && shown.switch == consent.switch)
+        {
+            return;
+        }
         self.translation.consent = None;
+        self.fold_translation_license(consent, cx);
         if consent.switch {
             self.set_translation(true, cx);
         }
@@ -365,15 +437,6 @@ impl SettingsWindow {
         ])
         .description(i18n.text(Key::TranslationSwitchHint));
         let mut items = vec![switch];
-        if let Some(consent) = self.translation.consent {
-            // The Kit drops a row without keywords while searching; the
-            // license is found by the name of the model it is asked for, as
-            // the model's row (whose "Download" opened it) is (#1221).
-            items.push(
-                element_item(this, move |this, _, cx| this.license_panel(consent, cx))
-                    .keywords([model_name(i18n, consent.model)]),
-            );
-        }
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATION, this));
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATE_SEND, this));
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATE_PANEL, this));
@@ -414,6 +477,28 @@ impl SettingsWindow {
                 size_text(model.spec().bytes),
                 move |this, _, cx| this.model_row(model, cx),
             ));
+            // The question is asked right below the row of its model. The
+            // Kit drops a row without keywords while searching; it is found
+            // by the model's name, as the row is (#1221).
+            if let Some(consent) = self.translation.consent.filter(|c| c.model == model) {
+                items.push(
+                    element_item(this, move |this, _, cx| {
+                        this.license_panel(consent, None, true, cx)
+                    })
+                    .keywords([model_name(i18n, model)]),
+                );
+            } else if let Some((consent, height, generation)) = self
+                .translation
+                .consent_closing
+                .filter(|(c, _, _)| c.model == model)
+            {
+                items.push(
+                    element_item(this, move |this, _, cx| {
+                        this.license_panel(consent, Some((height, generation)), false, cx)
+                    })
+                    .keywords([model_name(i18n, model)]),
+                );
+            }
         }
         // The `cayenslate` link (#1179): macOS only, the other systems get
         // it from the package or a batch file.
@@ -581,16 +666,24 @@ impl SettingsWindow {
     /// Shows the license before a model's download (explicit consent; the
     /// same text for every size).
     fn ask_model_license(&mut self, model: ModelId, cx: &mut Context<Self>) {
-        self.translation.consent = Some(Consent {
-            model,
-            switch: false,
-        });
-        cx.notify();
+        self.show_consent(
+            Consent {
+                model,
+                switch: false,
+            },
+            cx,
+        );
     }
 
     /// The license shown before a download: what it says that matters here,
     /// and the full text of the publisher.
-    fn license_panel(&mut self, consent: Consent, cx: &mut Context<Self>) -> AnyElement {
+    fn license_panel(
+        &mut self,
+        consent: Consent,
+        closing: Option<(Pixels, u64)>,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = settings_theme::palette(cx);
         let i18n = &self.i18n;
         let spec = consent.model.spec();
@@ -600,14 +693,27 @@ impl SettingsWindow {
         } else {
             LICENSE_URL_EN
         };
-        div()
+        let bounds = self.translation.consent_bounds.clone();
+        let panel = div()
             .id("translation-license")
+            .relative()
             .flex()
             .flex_col()
             .gap_2()
             .p_2()
             .border_1()
             .border_color(theme.separator)
+            // Reports where the question is painted, for the scroll to it.
+            .when(active, |panel| {
+                panel.child(
+                    canvas(move |bounds, _, _| bounds, {
+                        let slot = bounds;
+                        move |_, bounds, _, _| slot.set(Some(bounds))
+                    })
+                    .absolute()
+                    .size_full(),
+                )
+            })
             .child(
                 div()
                     .font_weight(FontWeight::BOLD)
@@ -631,7 +737,9 @@ impl SettingsWindow {
             .child(
                 settings_theme::button("translation-license-open", false, cx)
                     .child(i18n.text(Key::TranslationLicenseOpen))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(url))),
+                    .when(active, |button| {
+                        button.on_click(cx.listener(move |_, _, _, cx| cx.open_url(url)))
+                    }),
             )
             .child(
                 div()
@@ -641,21 +749,46 @@ impl SettingsWindow {
                         settings_theme::button("translation-license-accept", true, cx)
                             .debug_selector(|| "translation-license-accept".into())
                             .child(i18n.text(Key::TranslationLicenseAccept))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.accept_translation_license(consent, cx)
-                            })),
+                            .when(active, |button| {
+                                button.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.accept_translation_license(consent, cx)
+                                }))
+                            }),
                     )
                     .child(
                         settings_theme::button("translation-license-decline", false, cx)
                             .debug_selector(|| "translation-license-decline".into())
                             .child(i18n.text(Key::TranslationLicenseDecline))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.translation.consent = None;
-                                cx.notify();
-                            })),
+                            .when(active, |button| {
+                                button.on_click(cx.listener(|this, _, _, cx| {
+                                    this.decline_translation_license(cx)
+                                }))
+                            }),
                     ),
-            )
-            .into_any_element()
+            );
+        // It folds away on cancellation and fades in on opening, unless the
+        // system asks for less motion.
+        if cx.reduce_motion() {
+            return panel.into_any_element();
+        }
+        if let Some((height, generation)) = closing {
+            panel
+                .overflow_hidden()
+                .with_animation(
+                    ("translation-license-close", generation),
+                    Animation::new(Duration::from_millis(CONSENT_FADE_MS)),
+                    move |panel, delta| panel.h(height * (1. - delta)).opacity(1. - delta),
+                )
+                .into_any_element()
+        } else {
+            panel
+                .with_animation(
+                    ("translation-license-open", slot(consent.model)),
+                    Animation::new(Duration::from_millis(CONSENT_FADE_MS)),
+                    |panel, delta| panel.opacity(delta),
+                )
+                .into_any_element()
+        }
     }
 
     /// One model's state and the buttons that fit it.
@@ -804,6 +937,81 @@ mod tests {
         form.read_with(cx, |form, _| {
             assert!(form.translation.consent.is_none());
             assert!(form.settings.values.experimental.translation);
+        });
+    }
+
+    #[gpui::test]
+    fn the_question_opens_below_its_model_and_moves_to_another(cx: &mut TestAppContext) {
+        use crate::settings_window::SettingsTab;
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        if !super::engine_available() {
+            return;
+        }
+        form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
+        cx.run_until_parked();
+        crate::support::scroll_settings_to(cx, "translation-model-download-31b");
+        let button = cx.debug_bounds("translation-model-download-31b").unwrap();
+        form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo31b, cx));
+        cx.run_until_parked();
+        // Right below the button of that model, and only one.
+        let accept = cx.debug_bounds("translation-license-accept").unwrap();
+        assert!(accept.top() > button.bottom());
+        // Another model's button moves the question.
+        form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo2b, cx));
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.translation.consent.unwrap().model, ModelId::Plamo2b);
+        });
+        crate::support::scroll_settings_to(cx, "translation-license-accept");
+        let button = cx.debug_bounds("translation-model-download-2b").unwrap();
+        let accept = cx.debug_bounds("translation-license-accept").unwrap();
+        assert!(accept.top() > button.bottom());
+    }
+
+    #[gpui::test]
+    fn cancelling_closes_the_license_without_starting_a_download(cx: &mut TestAppContext) {
+        use crate::settings_window::SettingsTab;
+        use gpui::Modifiers;
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        if !super::engine_available() {
+            return;
+        }
+        form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
+        cx.run_until_parked();
+        form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo2b, cx));
+        cx.run_until_parked();
+        crate::support::scroll_settings_to(cx, "translation-license-decline");
+        let decline = cx.debug_bounds("translation-license-decline").unwrap();
+        cx.simulate_click(decline.center(), Modifiers::default());
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            assert!(form.translation.consent.is_none());
+            assert!(matches!(
+                form.translation.entry(ModelId::Plamo2b).state,
+                Model::Idle
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn accepting_starts_the_download_of_that_models_row_only(cx: &mut TestAppContext) {
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        form.update(cx, |form, cx| {
+            form.ask_model_license(ModelId::Plamo2b, cx);
+            let consent = form.translation.consent.expect("asked");
+            form.accept_translation_license(consent, cx);
+            // Cancelled before the worker runs: it stops at its first check,
+            // so no request is sent and no file is written.
+            match &form.translation.entry(ModelId::Plamo2b).state {
+                Model::Downloading { cancel, .. } => cancel.cancel(),
+                _ => panic!("the accepted model is downloading"),
+            }
+        });
+        form.read_with(cx, |form, _| {
+            assert!(form.translation.consent.is_none());
+            for model in ModelId::ALL.into_iter().filter(|m| *m != ModelId::Plamo2b) {
+                assert!(matches!(form.translation.entry(model).state, Model::Idle));
+            }
         });
     }
 
