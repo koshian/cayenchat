@@ -648,3 +648,210 @@ mod deadline {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
+
+/// The server's side against peers that are slow or silent (#1207). Each test
+/// waits until the server has counted the connection, then for the slot to be
+/// given back, and checks that this took about the deadline (so the slot was
+/// not simply free to begin with) and that a request is served afterwards.
+/// Run on Unix and in the Windows CI, where `CancelIoEx` and
+/// `DisconnectNamedPipe` have to end a blocked read and `FlushFileBuffers`.
+mod server_limits {
+    use super::*;
+
+    const SHORT: Limits = Limits {
+        receive: Duration::from_millis(300),
+        send: Duration::from_millis(300),
+    };
+
+    /// The least a deadline of `SHORT` may take to show, with some slack for
+    /// the clock and for the peer's own start.
+    const AT_LEAST: Duration = Duration::from_millis(200);
+
+    /// Waits for no longer than this for the server to count or free a slot.
+    const WAIT: Duration = Duration::from_secs(10);
+
+    struct Slow(Duration, usize);
+
+    impl Handler for Slow {
+        fn handle(&self, _: Command, _: &Peer) -> Result<String, Reason> {
+            thread::sleep(self.0);
+            Ok("x".repeat(self.1))
+        }
+    }
+
+    /// A large answer to the first request, a small one to the rest.
+    struct FirstLarge(std::sync::atomic::AtomicBool, usize);
+
+    impl Handler for FirstLarge {
+        fn handle(&self, _: Command, _: &Peer) -> Result<String, Reason> {
+            let first = !self.0.swap(true, Ordering::SeqCst);
+            Ok("x".repeat(if first { self.1 } else { 2 }))
+        }
+    }
+
+    fn open(directory: &Path, handler: Arc<dyn Handler>) -> (Server, std::path::PathBuf) {
+        let path = endpoint(directory);
+        let server = Server::start_unless(&path, handler, RELEASE_WAIT, || false, SHORT).unwrap();
+        (server, path)
+    }
+
+    fn connect(path: &Path) -> Box<dyn Duplex> {
+        platform::connect(path, Instant::now() + Duration::from_secs(60)).unwrap()
+    }
+
+    /// Connections the server at `path` is still serving.
+    fn served(path: &Path) -> usize {
+        let active = PREVIOUS.lock().unwrap().get(path).cloned().unwrap();
+        active.state.lock().unwrap().connections
+    }
+
+    /// Until the server has counted `n` connections.
+    fn wait_counted(path: &Path, n: usize) {
+        let limit = Instant::now() + WAIT;
+        while served(path) < n && Instant::now() < limit {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(served(path), n, "the connections were not counted");
+    }
+
+    /// Until every slot is given back; says when that was.
+    fn wait_free(path: &Path) -> Instant {
+        let limit = Instant::now() + WAIT;
+        while served(path) > 0 && Instant::now() < limit {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(served(path), 0, "connection slots were not given back");
+        Instant::now()
+    }
+
+    fn header(length: usize) -> String {
+        format!("{PROTOCOL} translate - - - {length}\n")
+    }
+
+    /// What the server sent before it ended the connection (it has ended it
+    /// when this is called).
+    fn rest(peer: &mut Box<dyn Duplex>) -> Vec<u8> {
+        let mut rest = Vec::new();
+        let _ = peer.read_to_end(&mut rest);
+        rest
+    }
+
+    #[test]
+    fn a_silent_peer_is_ended_and_its_slot_given_back() {
+        let directory = tempdir().unwrap();
+        let (server, path) = open(directory.path(), Arc::new(Slow(Duration::ZERO, 2)));
+        let started = Instant::now();
+        let mut peers: Vec<_> = (0..MAX_CONNECTIONS).map(|_| connect(&path)).collect();
+        wait_counted(&path, MAX_CONNECTIONS);
+        let freed = wait_free(&path);
+        assert!(
+            freed - started >= AT_LEAST,
+            "freed after {:?}",
+            freed - started
+        );
+        for peer in &mut peers {
+            assert!(rest(peer).is_empty());
+        }
+        assert_eq!(translate(&path, &request("a")).unwrap(), "xx");
+        drop(server);
+    }
+
+    /// The header is in time; the body is awaited past the deadline: the
+    /// deadline covers the whole request, not the header.
+    #[test]
+    fn a_body_that_does_not_come_is_ended_at_the_deadline() {
+        let directory = tempdir().unwrap();
+        let handler = Arc::new(Echo(Mutex::default()));
+        let (server, path) = open(directory.path(), handler.clone());
+        let mut peer = connect(&path);
+        let started = Instant::now();
+        peer.write_all(header(2).as_bytes()).unwrap();
+        peer.flush().unwrap();
+        wait_counted(&path, 1);
+        let freed = wait_free(&path);
+        assert!(
+            freed - started >= AT_LEAST,
+            "freed after {:?}",
+            freed - started
+        );
+        // The late body is never served.
+        let _ = peer.write_all(b"hi");
+        assert!(rest(&mut peer).is_empty());
+        assert!(handler.0.lock().unwrap().is_empty());
+        assert_eq!(translate(&path, &request("a")).unwrap(), "A");
+        drop(server);
+    }
+
+    /// Every byte is a read that succeeds, yet the whole request is late.
+    #[test]
+    fn a_request_that_trickles_in_is_ended_at_the_total_deadline() {
+        let directory = tempdir().unwrap();
+        let handler = Arc::new(Echo(Mutex::default()));
+        let (server, path) = open(directory.path(), handler.clone());
+        let mut peer = connect(&path);
+        wait_counted(&path, 1);
+        let started = Instant::now();
+        let request = format!("{}hi", header(2));
+        for byte in request.bytes() {
+            if peer.write_all(&[byte]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        wait_free(&path);
+        assert!(rest(&mut peer).is_empty());
+        assert!(handler.0.lock().unwrap().is_empty());
+        drop(server);
+    }
+
+    #[test]
+    fn a_peer_that_hangs_up_half_way_frees_its_slot() {
+        let directory = tempdir().unwrap();
+        let (server, path) = open(directory.path(), Arc::new(Slow(Duration::ZERO, 2)));
+        let peer = half_request(&path);
+        wait_counted(&path, 1);
+        drop(peer);
+        wait_free(&path);
+        assert_eq!(translate(&path, &request("a")).unwrap(), "xx");
+        drop(server);
+    }
+
+    /// The answer is not read. Unix: larger than the socket buffers, so the
+    /// write blocks. Windows: a small answer is buffered, and the flush waits
+    /// until the client has read it.
+    #[test]
+    fn a_peer_that_does_not_read_the_answer_is_ended() {
+        let directory = tempdir().unwrap();
+        let size = if cfg!(unix) { 16 * 1024 * 1024 } else { 2 };
+        let (server, path) = open(
+            directory.path(),
+            Arc::new(FirstLarge(Default::default(), size)),
+        );
+        let mut peer = connect(&path);
+        peer.write_all(format!("{}hi", header(2)).as_bytes())
+            .unwrap();
+        peer.flush().unwrap();
+        let sent = Instant::now();
+        wait_counted(&path, 1);
+        let freed = wait_free(&path);
+        assert!(freed - sent >= AT_LEAST, "freed after {:?}", freed - sent);
+        drop(peer);
+        assert_eq!(translate(&path, &request("a")).unwrap(), "xx");
+        drop(server);
+    }
+
+    #[test]
+    fn a_slow_but_honest_translation_is_not_cut() {
+        let directory = tempdir().unwrap();
+        // Longer than both limits together.
+        let (server, path) = open(
+            directory.path(),
+            Arc::new(Slow(Duration::from_millis(900), 2)),
+        );
+        let started = Instant::now();
+        assert_eq!(translate(&path, &request("a")).unwrap(), "xx");
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        drop(server);
+    }
+}
