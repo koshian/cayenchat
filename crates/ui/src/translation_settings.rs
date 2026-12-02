@@ -994,6 +994,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn accepting_starts_the_download_of_that_models_row_only(cx: &mut TestAppContext) {
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        form.update(cx, |form, cx| {
+            form.ask_model_license(ModelId::Plamo2b, cx);
+            let consent = form.translation.consent.expect("asked");
+            form.accept_translation_license(consent, cx);
+            // Cancelled before the worker runs: it stops at its first check,
+            // so no request is sent and no file is written.
+            match &form.translation.entry(ModelId::Plamo2b).state {
+                Model::Downloading { cancel, .. } => cancel.cancel(),
+                _ => panic!("the accepted model is downloading"),
+            }
+        });
+        form.read_with(cx, |form, _| {
+            assert!(form.translation.consent.is_none());
+            for model in ModelId::ALL.into_iter().filter(|m| *m != ModelId::Plamo2b) {
+                assert!(matches!(form.translation.entry(model).state, Model::Idle));
+            }
+        });
+    }
+
+    #[gpui::test]
     fn a_model_a_use_is_set_to_and_that_is_missing_is_named_once(cx: &mut TestAppContext) {
         let (form, cx) = open(cx, M::Plamo0_8b, Some(M::Plamo2b), Some(M::Plamo2b), true);
         form.read_with(cx, |form, _| {
