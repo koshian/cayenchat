@@ -5216,12 +5216,12 @@ but `native-theme` had `default-features = false` since 0.5.7, so
 `SystemTheme::from_system()` returned preset values. `crates/ui` now enables
 `native-theme`'s `linux-portal`, `macos` and `windows` features (not `native`).
 
-- **Dependencies.** Cargo.lock gains no crate: `ashpd` 0.13, `zbus`,
-  `async-io`, `objc2*`, `block2`, `windows` and `windows-version` were already
-  in the build through GPUI. `linux-kde` is enabled too (review of the first
-  version): without it `native-theme` 0.7.1 picks no reader on KDE and never
-  asks the portal for the accent. It adds `configparser` (MIT OR
-  LGPL-3.0-or-later; the MIT side is within `deny.toml`). Other licenses are
+- **Dependencies.** Cargo.lock gains one crate, `configparser`, and `native-theme`'s
+  dependency edges onto crates already built (`ashpd` 0.13, `zbus`,
+  `async-io`, `objc2*`, `block2`, `windows`, `windows-version`, through GPUI).
+  `linux-kde` is enabled too (review of the first version): without it
+  `native-theme` 0.7.1 picks no KDE reader. `configparser` is MIT OR
+  LGPL-3.0-or-later (the MIT side is within `deny.toml`). Other licenses are
   those of the crates already built.
 - **Reach.** The settings window and dialogs draw with the OS's colors and
   fonts (D019's intent), through `settings_theme`; the app's own chat palette
@@ -5229,18 +5229,26 @@ but `native-theme` had `default-features = false` since 0.5.7, so
   is `Some`.
 - **Translation highlight.** The original's highlight uses
   `settings_theme::accent` (the OS accent color, at the same 30 % mix) and
-  falls back to the theme's selection color while the native theme is not
-  loaded, its reading failed, or the OS reported no accent. The resolved
-  theme fills in the preset's accent when the reader found none, so
-  `finish` keeps the accent apart (`NativeSettingsTheme::accent`): the OS
-  mode's accent, only when it differs from the preset's. It is used whether
-  the app is pinned light or dark (the OS reports one mode's accent; the
-  other variant is the preset's). `ensure_kit` starts a background read each
-  time the translation window is wanted (one at a time), so an accent changed
-  while the app runs shows from the next request on; the first highlight
-  after start may still use the selection color. The read never runs on the
-  UI thread (macOS aside, as before). An accent equal to the preset's is
-  indistinguishable from none and also takes the selection color.
+  falls back to the theme's selection color when none was reported (not read
+  yet, no portal, unset, a failed read). The resolved native theme fills in
+  the preset's accent when the reader found none, and a reported accent equal
+  to the preset's (GNOME's default blue) looks the same, so it cannot tell
+  "reported" from "not"; the highlight does not use it.
+  - *Linux and FreeBSD:* the portal's `org.freedesktop.appearance
+    accent-color` is read with `desktop::watch`'s other settings (a value
+    outside 0..=1 is "unset") and re-read on its change signal, so no read is
+    started per request and a highlight takes the accent known when it
+    starts. It does not depend on the desktop reader of `native-theme`, so
+    KDE and GNOME behave alike, and on the app's light or dark pin.
+  - *macOS and Windows:* `ensure_kit` starts a background read of the native
+    theme each time the window is wanted (one at a time; macOS reads on the
+    main thread as before); the accent is the OS mode's, kept apart in
+    `NativeSettingsTheme::accent` (a failed read is an `Err`, not a preset
+    value). A highlight that starts before the read ends uses the accent read
+    before it, so a change made while the app runs shows from the next
+    request (accepted).
+- **Dependencies, `linux-kde`.** It stays enabled for the settings window's
+  look on KDE; the highlight does not need it.
 - **Verification.** Linux build, clippy and tests. Accent changes on GNOME and
   KDE portals, macOS and Windows, and the settings window's look there, need a
   person. Binary size and startup were not measured.

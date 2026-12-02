@@ -80,9 +80,23 @@ pub struct DesktopSettings {
     pub title_font: Option<String>,
     /// Whether the GTK key theme is `Emacs`, for draft editing keys.
     pub emacs_keys: bool,
+    /// The accent color (sRGB bytes) the portal reports, `None` where it
+    /// reports none (unset, no portal). Kept here, not read from the resolved
+    /// native theme, which fills in the preset's accent. #1202
+    pub accent: Option<[u8; 3]>,
 }
 
 impl Global for DesktopSettings {}
+
+/// The portal's `accent-color` as bytes. The portal states "unset" with a
+/// component outside 0..=1 (this also drops `NaN`).
+#[cfg_attr(not(unix_desktop), allow(dead_code))]
+fn accent_bytes(red: f64, green: f64, blue: f64) -> Option<[u8; 3]> {
+    let all = [red, green, blue];
+    all.iter()
+        .all(|c| (0.0..=1.0).contains(c))
+        .then(|| all.map(|c| (c * 255.0).round() as u8))
+}
 
 /// Extracts the family from a Pango font description such as
 /// `Adwaita Sans 11` or `Cantarell Bold 11`.
@@ -166,13 +180,16 @@ pub fn watch(cx: &mut App) {
 
 #[cfg(unix_desktop)]
 mod portal {
-    use super::{ButtonLayout, DesktopSettings, DoubleClick, font_family, settings_ini_emacs};
+    use super::{
+        ButtonLayout, DesktopSettings, DoubleClick, accent_bytes, font_family, settings_ini_emacs,
+    };
     use ashpd::desktop::settings::Settings;
     use futures_util::StreamExt;
     use gpui::App;
 
     const WM: &str = "org.gnome.desktop.wm.preferences";
     const INTERFACE: &str = "org.gnome.desktop.interface";
+    const APPEARANCE: &str = "org.freedesktop.appearance";
 
     async fn read(settings: &Settings<'_>) -> DesktopSettings {
         let string =
@@ -192,6 +209,11 @@ mod portal {
             emacs_keys: string(INTERFACE, "gtk-key-theme")
                 .await
                 .map_or_else(settings_ini_emacs, |theme| theme == "Emacs"),
+            accent: settings
+                .accent_color()
+                .await
+                .ok()
+                .and_then(|c| accent_bytes(c.red(), c.green(), c.blue())),
         }
     }
 
@@ -231,6 +253,7 @@ mod portal {
                         "button-layout" | "action-double-click-titlebar"
                     ),
                     INTERFACE => matches!(change.key(), "font-name" | "gtk-key-theme"),
+                    APPEARANCE => change.key() == "accent-color",
                     _ => false,
                 };
                 if relevant && !apply(read(&settings).await, cx) {
@@ -245,6 +268,22 @@ mod portal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portal_accent_out_of_range_is_unset_and_the_presets_blue_is_kept() {
+        // GNOME's default blue is a real report, not "unset".
+        assert_eq!(
+            accent_bytes(
+                0x35 as f64 / 255.0,
+                0x84 as f64 / 255.0,
+                0xe4 as f64 / 255.0
+            ),
+            Some([0x35, 0x84, 0xe4])
+        );
+        assert_eq!(accent_bytes(-1.0, -1.0, -1.0), None);
+        assert_eq!(accent_bytes(0.5, 1.5, 0.5), None);
+        assert_eq!(accent_bytes(f64::NAN, 0.0, 0.0), None);
+    }
 
     #[test]
     fn parses_gnome_button_layouts_and_font_descriptions() {
