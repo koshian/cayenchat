@@ -164,8 +164,9 @@ struct ReduceMotionAnswered;
 impl Global for ReduceMotionAnswered {}
 
 /// Sets the Kit up if nothing has yet, for the translation window (#1188): the
-/// Kit reads the system's reduced-motion setting into `App::reduce_motion`
-/// when it starts (`gpui_base::init`), and that is the only writer of the
+/// when it starts (`gpui_base::init`); on Linux the app reads it too (below),
+/// and both write the flag. The settings window does the same on opening
+/// (`sync_kit`).
 /// flag. The settings window does the same on opening (`sync_kit`).
 pub fn ensure_kit(cx: &mut App) {
     if !cx.has_global::<KitOpened>() {
@@ -200,7 +201,7 @@ pub fn ensure_kit(cx: &mut App) {
 #[cfg(target_os = "linux")]
 fn watch_reduce_motion_answer(cx: &mut App) {
     use ashpd::desktop::settings::Settings;
-    use futures_util::StreamExt as _;
+    use futures_util::{FutureExt as _, StreamExt as _};
     if cfg!(test) {
         return;
     }
@@ -209,20 +210,31 @@ fn watch_reduce_motion_answer(cx: &mut App) {
     cx.spawn(async move |cx| {
         // The portal's value: 1 asks for reduced motion, 0 states no wish.
         let settings = Settings::new().await.ok();
-        let current = match &settings {
+        // Follow the signal before reading, so a change that lands during the
+        // read is not overwritten by the older value the read returns.
+        let mut changes = match &settings {
+            Some(settings) => settings
+                .receive_setting_changed_with_args::<u32>(NAMESPACE, KEY)
+                .await
+                .ok(),
+            None => None,
+        };
+        let mut current = match &settings {
             Some(settings) => settings.read::<u32>(NAMESPACE, KEY).await.ok(),
             None => None,
         };
+        if let Some(changes) = changes.as_mut() {
+            while let Some(Some(Ok(newer))) = changes.next().now_or_never() {
+                current = Some(newer);
+            }
+        }
         cx.update(|cx| {
             if let Some(current) = current {
                 cx.set_reduce_motion(current == 1);
             }
             cx.set_global(ReduceMotionAnswered);
         });
-        let mut changes = settings?
-            .receive_setting_changed_with_args::<u32>(NAMESPACE, KEY)
-            .await
-            .ok()?;
+        let mut changes = changes?;
         while let Some(Ok(preference)) = changes.next().await {
             cx.update(|cx| cx.set_reduce_motion(preference == 1));
         }
@@ -241,7 +253,9 @@ pub fn when_reduce_motion_settled<H: 'static>(
     if !reduce_motion_settled(cx) && cx.has_global::<KitOpened>() {
         return Some(cx.observe_global::<ReduceMotionAnswered>(then));
     }
-    let _ = then;
+    // Elsewhere nothing is awaited.
+    #[cfg(not(target_os = "linux"))]
+    let _ = (cx, then);
     None
 }
 

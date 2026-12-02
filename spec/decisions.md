@@ -5247,9 +5247,9 @@ messages) makes the replacement visible without delaying anything.
 - **Accent color.** The OS accent color (`settings_theme::accent`, D105),
   or the theme's selection color (`crate::theme::current(cx).selected`) when
   it is not available. No separate color setting.
-- **Reduced motion.** Only the Kit's own reading of the system's setting
-  writes `App::reduce_motion` (`gpui_base::init`, which `gpui_component::init`
-  runs). The Kit is set up as the settings window does
+- **Reduced motion.** The Kit's own reading of the system's setting writes
+  `App::reduce_motion` (`gpui_base::init`, which `gpui_component::init`
+  runs); on Linux the app's reading below writes it too. The Kit is set up as the settings window does
   (`settings_theme::ensure_kit`) when the translation is switched on (with the
   socket, `sync_translate_ipc`; #1218) and whenever the window is wanted.
   No effect shows before the setting has been read
@@ -5259,8 +5259,10 @@ messages) makes the replacement visible without delaying anything.
   made while the app runs; on Linux the portal answers over D-Bus, and the
   app reads the setting itself, once, and writes `App::reduce_motion` and
   the fact that the answer is in (success or not) from that one answer,
-  instead of guessing a time; it then follows the portal's change signal (the
-  Kit's own reading may land before or after, with the same value). A text
+  instead of guessing a time; it follows the portal's change signal from before the read, so a change
+  during the read wins over the read's older value (a change that lands
+  between the Kit's subscription and the app's is an accepted limitation;
+  the Kit's own reading may land before or after, with the same value). A text
   from outside that arrives before the answer (a few milliseconds after the
   switch-on) is translated at once; its effects (highlight, mask, or the
   replacement when the result is already in) start when the answer comes
