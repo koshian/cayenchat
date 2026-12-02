@@ -269,7 +269,26 @@ impl Drop for Translator {
     }
 }
 
+/// Dropped when the worker thread ends, also by an unwind that got past the
+/// recovery in [`translate`]: the queue is closed and the waiting requests are
+/// told, so none is accepted or kept waiting with nobody to run it.
+struct Exit<'a>(&'a Shared);
+
+impl Drop for Exit<'_> {
+    fn drop(&mut self) {
+        let mut queue = self.0.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.closed = true;
+        queue.running = None;
+        let waiting: Vec<_> = queue.jobs.drain(..).collect();
+        drop(queue);
+        for job in waiting {
+            (job.done)(Err(Error::Engine("the engine stopped unexpectedly".into())));
+        }
+    }
+}
+
 fn run(shared: &Shared, loader: Loader, idle: Duration, slot: &'static Slot) {
+    let _exit = Exit(shared);
     let mut backend: Option<Loaded> = None;
     loop {
         let (job, released) = {
@@ -343,9 +362,13 @@ fn translate(
         if job.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        // A panic while loading is an error for this request too; `slot` is
+        // dropped by the unwind, so the place is free and nothing is kept.
+        let loaded = catch_unwind(AssertUnwindSafe(|| loader(model)))
+            .unwrap_or_else(|_| Err(Error::Engine("the engine stopped unexpectedly".into())))?;
         *backend = Some(Loaded {
             model,
-            backend: loader(model)?,
+            backend: loaded,
             _slot: slot,
         });
     }
@@ -516,6 +539,50 @@ mod tests {
         ));
         assert_eq!(ask(&translator, "ok").recv().unwrap(), Ok("en>ok".into()));
         assert_eq!(loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_panic_while_loading_is_an_error_and_the_next_request_loads() {
+        let loads = Arc::new(AtomicUsize::new(0));
+        let loader: Loader = {
+            let loads = loads.clone();
+            Box::new(move |_| {
+                if loads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("load failed badly");
+                }
+                Ok(Box::new(Echo { gate: None }))
+            })
+        };
+        let translator = Translator::with_loader(loader, IDLE_UNLOAD);
+        assert!(matches!(
+            ask(&translator, "first").recv().unwrap(),
+            Err(Error::Engine(_))
+        ));
+        // The single place was given back, or this would wait for ever.
+        assert_eq!(ask(&translator, "ok").recv().unwrap(), Ok("en>ok".into()));
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_worker_that_dies_tells_the_waiting_requests_and_refuses_new_ones() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let translator =
+            Translator::with_loader(echo(Arc::default(), Some(gate.clone())), IDLE_UNLOAD);
+        // Its notification panics, which ends the worker thread.
+        let (started_tx, started_rx) = mpsc::channel();
+        translator
+            .submit(request("die"), CancelToken::new(), move |_| {
+                let _ = started_tx.send(());
+                panic!("done callback failed");
+            })
+            .unwrap();
+        let waiting = ask(&translator, "wait");
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        started_rx.recv().unwrap();
+        assert!(matches!(waiting.recv().unwrap(), Err(Error::Engine(_))));
+        let refused = translator.submit(request("late"), CancelToken::new(), |_| {});
+        assert!(refused.is_err());
     }
 
     #[test]
