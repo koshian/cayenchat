@@ -117,6 +117,11 @@ pub(crate) struct TranslatePair {
     /// The original was replaced from outside or by a paste (#1188).
     pub highlight: Option<Highlight>,
     highlights: usize,
+    /// The effects of a text from outside that came before the system's
+    /// reduced-motion setting was read (#1218): they start when it is, if
+    /// the request is still the one shown. The text is the original then.
+    /// Dropping it ends the wait.
+    late_effects: Option<(Subscription, String)>,
     /// The language list that is open, with the entry it points at.
     picker: Option<(Side, usize)>,
     picker_scroll: ScrollHandle,
@@ -172,6 +177,7 @@ impl TranslatePair {
             error: None,
             highlight: None,
             highlights: 0,
+            late_effects: None,
             picker: None,
             picker_scroll: ScrollHandle::new(),
             multiline,
@@ -187,6 +193,7 @@ impl TranslatePair {
 
     /// Cancels the running translation, if any.
     pub(crate) fn cancel_running(&mut self) {
+        self.late_effects = None;
         if let Progress::Running(token) = &self.progress {
             token.cancel();
         }
@@ -529,6 +536,7 @@ fn finished<H: Host>(
             };
             pair.set_progress(progress, cx);
             // No mask is left behind; the field shows what it held.
+            pair.late_effects = None;
             clear_effect(pair, cx);
             cx.notify();
         }
@@ -566,6 +574,58 @@ pub(crate) fn load<H: Host>(
     pair.seen_source = pair.source.read(cx).text().to_owned();
     flash_source(host, cx);
     run(host, cx);
+    await_late_effects(host, cx);
+}
+
+/// A text from outside that came before the reduced-motion setting was read
+/// shows its effects when it is, if nothing has replaced it since: no later
+/// request (`run` drops the wait), no edit of either field, no failure.
+fn await_late_effects<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    let Some(pair) = host.pair() else {
+        return;
+    };
+    let Some(subscription) = crate::settings_theme::when_reduce_motion_settled(cx, |host, cx| {
+        let Some(pair) = host.pair() else {
+            return;
+        };
+        let Some((_, armed)) = pair.late_effects.take() else {
+            return;
+        };
+        if pair.manual || pair.seen_source != armed || matches!(pair.progress, Progress::Failed(_))
+        {
+            return;
+        }
+        start_late_effects(host, cx);
+    }) else {
+        return;
+    };
+    let armed = pair.seen_source.clone();
+    pair.late_effects = Some((subscription, armed));
+}
+
+/// The effects `load` could not show: the highlight, and the mask over the
+/// request still running or, when its result is in, the replacement of it.
+pub(crate) fn start_late_effects<H: Host>(host: &mut H, cx: &mut Context<H>) {
+    let animation_ms = effect_ms(host, cx);
+    if animation_ms == 0 {
+        return;
+    }
+    flash_source(host, cx);
+    let Some(pair) = host.pair() else {
+        return;
+    };
+    let text = pair.request_text(pair.source.read(cx).text());
+    if text.trim().is_empty() || pair.from.is_some() && pair.from == pair.into {
+        return;
+    }
+    let running = matches!(pair.progress, Progress::Running(_));
+    let mask = translate_effect::mask(&text);
+    pair.translated.update(cx, |translated, cx| {
+        translated.show_mask(&mask, cx);
+        if !running {
+            translated.replace_mask(animation_ms, cx);
+        }
+    });
 }
 
 /// Ends the wait of an automatic update and translates now (Enter in the

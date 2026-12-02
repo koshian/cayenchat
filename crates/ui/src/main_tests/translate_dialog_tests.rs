@@ -1698,3 +1698,45 @@ fn losing_a_model_ends_only_the_requests_that_use_it(cx: &mut TestAppContext) {
         assert!(!chat.translation.usable(ModelId::Plamo2b));
     });
 }
+
+/// A text from outside that came before the reduced-motion setting was read
+/// gets its effects when it is (#1218): the highlight and, with the request
+/// running or done, the mask or its replacement.
+#[gpui::test]
+fn late_effects_show_the_highlight_and_the_mask_over_the_request(cx: &mut TestAppContext) {
+    for finished in [false, true] {
+        let (chat, cx, _, panel) = open_panel(cx);
+        set_animation(&chat, 600, cx);
+        let (_, translated) = panel_inputs(panel, cx);
+        // Loaded while the answer was not in: no effect.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        panel
+            .update(cx, |panel, _, cx| {
+                translate_pair::load(
+                    panel,
+                    "ab c",
+                    None,
+                    Some(Language::English),
+                    ModelId::default(),
+                    cx,
+                )
+            })
+            .unwrap();
+        if finished {
+            settle_panel(panel, cx);
+        }
+        assert_eq!(overlay_of(&translated, cx), None);
+        // The answer came: not reduced.
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        panel
+            .update(cx, |panel, _, cx| {
+                translate_pair::start_late_effects(panel, cx)
+            })
+            .unwrap();
+        let highlighted = panel
+            .read_with(cx, |panel, _| panel.pair_for_test().highlight.is_some())
+            .unwrap();
+        assert!(highlighted);
+        assert!(overlay_of(&translated, cx).is_some_and(|text| text.contains('*')));
+    }
+}

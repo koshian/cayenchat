@@ -5257,10 +5257,15 @@ messages) makes the replacement visible without delaying anything.
   synchronous, and `ensure_kit` reads it again each time the window is wanted
   (`gpui_base::apply_system_reduce_motion`), since nothing follows a change
   made while the app runs; on Linux the portal answers over D-Bus, and the
-  app asks the same question once (after the Kit's) only to learn that the
-  answer is in, success or not, instead of guessing a time. A text from
-  outside that arrives before the answer (a few milliseconds after the
-  switch-on) shows no effect; the translation itself starts at once.
+  app reads the setting itself, once, and writes `App::reduce_motion` and
+  the fact that the answer is in (success or not) from that one answer,
+  instead of guessing a time; it then follows the portal's change signal (the
+  Kit's own reading may land before or after, with the same value). A text
+  from outside that arrives before the answer (a few milliseconds after the
+  switch-on) is translated at once; its effects (highlight, mask, or the
+  replacement when the result is already in) start when the answer comes
+  (`translate_pair::await_late_effects`), unless a later request, an edit of
+  either field, a failure or a cancel has replaced that request meanwhile.
 - **Copy lock.** Only the standalone window's translation field is locked
   while the pair is not idle (`TranslatePair::set_progress` sets
   `TextInput::copy_locked` when `Host::lock_copy` is true, which only the
