@@ -20,9 +20,11 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
+
+pub mod leftovers;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -77,7 +79,7 @@ impl<'de> Deserialize<'de> for Secret {
 
 /// Stable logical name of a secret. Built from internal profile/provider IDs,
 /// never from nicknames, hostnames or display labels.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SecretKey {
     /// IRC `PASS` for a server profile.
     ServerPassword { profile: String },
@@ -289,16 +291,23 @@ impl Copied {
         self.keys.len()
     }
 
-    /// Deletes the originals from `from` and returns how many could not be
-    /// deleted. A leftover original must not fail the switch (the new store
-    /// is already committed), but the caller has to tell the user, since a
-    /// plaintext original may remain. Error values are dropped, never shown.
+    /// Every key that was copied.
+    pub fn keys(&self) -> &[SecretKey] {
+        &self.keys
+    }
+
+    /// Deletes the originals from `from` and returns the keys whose original
+    /// could not be deleted. A leftover original must not fail the switch (the
+    /// new store is already committed), but the caller has to tell the user
+    /// and keep a record of them (`leftovers`, #1208), since a plaintext
+    /// original may remain. Error values are dropped, never shown.
     #[must_use]
-    pub fn remove_originals(&self, from: &CredentialStore) -> usize {
+    pub fn remove_originals(&self, from: &CredentialStore) -> Vec<SecretKey> {
         self.keys
             .iter()
             .filter(|key| from.delete(key).is_err())
-            .count()
+            .cloned()
+            .collect()
     }
 
     /// Deletes the copies from `to` after a switch was abandoned, so no secret
@@ -792,7 +801,7 @@ impl CredentialBackend for LocalFileBackend {
 pub struct MemoryBackend {
     kind: CredentialBackendKind,
     unavailable: bool,
-    fail_deletes: bool,
+    fail_deletes: AtomicBool,
     secrets: Mutex<BTreeMap<String, String>>,
 }
 
@@ -801,7 +810,7 @@ impl MemoryBackend {
         Self {
             kind,
             unavailable: false,
-            fail_deletes: false,
+            fail_deletes: AtomicBool::new(false),
             secrets: Mutex::new(BTreeMap::new()),
         }
     }
@@ -816,9 +825,14 @@ impl MemoryBackend {
     /// Reads and writes work but every delete fails.
     pub fn failing_deletes(kind: CredentialBackendKind) -> Self {
         Self {
-            fail_deletes: true,
+            fail_deletes: AtomicBool::new(true),
             ..Self::new(kind)
         }
+    }
+
+    /// Makes deletes fail or work again (a store that recovers).
+    pub fn set_failing_deletes(&self, failing: bool) {
+        self.fail_deletes.store(failing, Ordering::SeqCst);
     }
 
     fn check(&self) -> Result<(), CredentialError> {
@@ -854,7 +868,7 @@ impl CredentialBackend for MemoryBackend {
 
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
         self.check()?;
-        if self.fail_deletes {
+        if self.fail_deletes.load(Ordering::SeqCst) {
             return Err(CredentialError::Access("test delete failure".into()));
         }
         let mut secrets = self.secrets.lock().unwrap_or_else(|e| e.into_inner());
@@ -940,7 +954,7 @@ mod tests {
         system.set(&keys[2], &Secret::new("token")).unwrap();
         let copied = copy_secrets(&system, &local, &keys).unwrap();
         // The switch is committed (settings saved) before the originals go.
-        assert_eq!(copied.remove_originals(&system), 0);
+        assert!(copied.remove_originals(&system).is_empty());
         assert_eq!(copied.count(), 2);
         assert!(!copied.source_unavailable);
         assert!(system.get(&keys[0]).unwrap().is_none());
@@ -967,7 +981,7 @@ mod tests {
         // Committed: the original goes, the copy stays.
         let copied = copy_secrets(&system, &local, std::slice::from_ref(&key)).unwrap();
         assert_eq!(copied.count(), 1);
-        assert_eq!(copied.remove_originals(&system), 0);
+        assert!(copied.remove_originals(&system).is_empty());
         assert!(system.get(&key).unwrap().is_none());
         assert!(local.get(&key).unwrap().is_some());
     }
@@ -1048,7 +1062,7 @@ mod tests {
         ));
         let local = memory(CredentialBackendKind::LocalFile);
         let copied = copy_secrets(&broken, &local, &[key]).unwrap();
-        assert_eq!(copied.remove_originals(&broken), 0);
+        assert!(copied.remove_originals(&broken).is_empty());
         assert!(copied.source_unavailable);
         assert_eq!(copied.count(), 0);
     }

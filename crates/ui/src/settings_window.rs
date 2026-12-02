@@ -1288,6 +1288,9 @@ pub(crate) struct SettingsWindow {
     pub(crate) i18n: Localizer,
     /// Result of probing the system credential store; `None` while checking.
     pub(crate) system_store: Option<Result<(), String>>,
+    /// Originals a switch of the credential backend could not delete, as the
+    /// record file says (#1208); an error when it cannot be read.
+    pub(crate) leftovers: Result<cayenchat_storage::credentials::leftovers::Leftovers, String>,
     /// Access token being entered to connect an image hosting account.
     pub(crate) upload_token: Entity<TextInput>,
     pub(crate) upload_connected: bool,
@@ -1592,6 +1595,7 @@ impl SettingsWindow {
             font_selects: Default::default(),
             i18n,
             system_store: None,
+            leftovers: settings_file::load_leftovers(),
             upload_token,
             upload_connected: false,
             upload_token_open: false,
