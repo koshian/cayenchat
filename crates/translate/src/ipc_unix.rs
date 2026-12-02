@@ -27,6 +27,42 @@ impl Duplex for UnixStream {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }))
     }
+
+    fn probe(&self) -> Option<super::Probe> {
+        // Only used while the stream is served, which keeps the descriptor open.
+        let fd = self.as_raw_fd();
+        Some(Box::new(move || peer_closed(fd)))
+    }
+}
+
+/// Whether the other end is closed: the descriptor is readable and a peek finds
+/// the end of the stream, or it reports a hang-up or an error.
+fn peer_closed(fd: libc::c_int) -> bool {
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd that lives through the call.
+    let ready = unsafe { libc::poll(&mut poll, 1, 0) };
+    if ready <= 0 {
+        return false;
+    }
+    if poll.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return true;
+    }
+    let mut byte = 0u8;
+    // SAFETY: a one byte buffer that lives through the call; MSG_PEEK leaves
+    // the data in place.
+    let read = unsafe {
+        libc::recv(
+            fd,
+            (&mut byte as *mut u8).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    read == 0
 }
 
 pub(super) struct Listener {
