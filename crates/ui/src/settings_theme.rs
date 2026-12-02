@@ -164,10 +164,10 @@ struct ReduceMotionAnswered;
 impl Global for ReduceMotionAnswered {}
 
 /// Sets the Kit up if nothing has yet, for the translation window (#1188): the
+/// Kit reads the system's reduced-motion setting into `App::reduce_motion`
 /// when it starts (`gpui_base::init`); on Linux the app reads it too (below),
 /// and both write the flag. The settings window does the same on opening
 /// (`sync_kit`).
-/// flag. The settings window does the same on opening (`sync_kit`).
 pub fn ensure_kit(cx: &mut App) {
     if !cx.has_global::<KitOpened>() {
         cx.set_global(KitOpened);
