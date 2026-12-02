@@ -73,6 +73,15 @@ pub(crate) struct TranslationSettings {
     consent_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     consent_reveal: u8,
     consent_seen: Option<Bounds<Pixels>>,
+    reveal_waiting_for_bounds: bool,
+    /// Where each model's row was last painted, and the row that the page is
+    /// to show after its question was accepted (its progress is there).
+    row_bounds: Rc<Cell<[Option<Bounds<Pixels>>; 4]>>,
+    reveal_row: Option<ModelId>,
+    /// A declined question while it folds away: its model and its height.
+    /// It cannot be answered any more.
+    consent_closing: Option<(Consent, Pixels, u64)>,
+    consent_close_generation: u64,
     /// The last change of the `cayenslate` link failed (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) command_failed: bool,
@@ -97,6 +106,11 @@ impl TranslationSettings {
             consent_bounds: Rc::default(),
             consent_reveal: 0,
             consent_seen: None,
+            reveal_waiting_for_bounds: false,
+            row_bounds: Rc::default(),
+            reveal_row: None,
+            consent_closing: None,
+            consent_close_generation: 0,
             command_failed: false,
         }
     }
@@ -187,10 +201,51 @@ impl SettingsWindow {
     /// the page scroll to it.
     fn show_consent(&mut self, consent: Consent, cx: &mut Context<Self>) {
         self.translation.consent = Some(consent);
+        self.translation.consent_closing = None;
+        self.translation.reveal_row = None;
         self.translation.consent_bounds.set(None);
         self.translation.consent_seen = None;
         self.translation.consent_reveal = CONSENT_REVEAL_FRAMES;
+        self.translation.reveal_waiting_for_bounds = true;
         cx.notify();
+    }
+
+    /// Declines the question: it folds away (at once when the system asks
+    /// for less motion) and cannot be answered while it does.
+    fn decline_translation_license(&mut self, cx: &mut Context<Self>) {
+        let Some(consent) = self.translation.consent.take() else {
+            return;
+        };
+        self.fold_translation_license(consent, cx);
+        cx.notify();
+    }
+
+    fn fold_translation_license(&mut self, consent: Consent, cx: &mut Context<Self>) {
+        self.translation.consent_reveal = 0;
+        let height = self.translation.consent_bounds.get().map(|b| b.size.height);
+        if let Some(height) = height.filter(|_| !cx.reduce_motion()) {
+            self.translation.consent_close_generation =
+                self.translation.consent_close_generation.wrapping_add(1);
+            let generation = self.translation.consent_close_generation;
+            self.translation.consent_closing = Some((consent, height, generation));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(CONSENT_FADE_MS))
+                    .await;
+                this.update(cx, |this, cx| {
+                    if this
+                        .translation
+                        .consent_closing
+                        .is_some_and(|(_, _, current)| current == generation)
+                    {
+                        this.translation.consent_closing = None;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
     }
 
     /// While the question is new, scrolls the page by the least that shows
@@ -202,41 +257,81 @@ impl SettingsWindow {
         if self.translation.consent_reveal == 0 {
             return;
         }
-        if self.translation.consent.is_none() {
+        // The question; after it was accepted, the row of its model.
+        let bounds = match (self.translation.consent, self.translation.reveal_row) {
+            (Some(_), _) => self.translation.consent_bounds.get(),
+            (None, Some(model)) => self.translation.row_bounds.get()[slot(model)],
+            (None, None) => {
+                self.translation.consent_reveal = 0;
+                return;
+            }
+        };
+        let Some(bounds) = bounds else {
+            if self.translation.reveal_waiting_for_bounds {
+                self.translation.reveal_waiting_for_bounds = false;
+                Self::another_frame(window, cx);
+            } else {
+                self.translation.consent_reveal = 0;
+            }
+            return;
+        };
+        self.translation.reveal_waiting_for_bounds = false;
+        let Some(view) = self.kit_page_view() else {
+            self.translation.consent_reveal = 0;
+            return;
+        };
+        // Wait for the previous scroll step to appear in the painted bounds.
+        if self.translation.consent_seen == Some(bounds) {
+            self.translation.consent_reveal = 0;
+            return;
+        }
+        // A question taller than the page shows its end, where the buttons are.
+        let room = (view.size.height - px(16.)).max(px(0.));
+        let target = if self.translation.consent.is_some() && bounds.size.height > room {
+            Bounds::new(
+                point(bounds.origin.x, bounds.bottom() - room),
+                size(bounds.size.width, room),
+            )
+        } else {
+            bounds
+        };
+        let delta = crate::focus_reveal::delta_to_reveal(view, target);
+        if delta == px(0.) {
             self.translation.consent_reveal = 0;
             return;
         }
         self.translation.consent_reveal -= 1;
-        let more = self.translation.consent_reveal > 0;
-        // Notifying while drawing does not schedule another frame.
-        let mut again = more;
-        if let Some(bounds) = self.translation.consent_bounds.get()
-            && self.translation.consent_seen != Some(bounds)
-            && let Some(view) = self.kit_page_view()
-        {
-            // A step is waited for until the page shows it (the same bounds
-            // again: the page cannot scroll any further, or has not painted).
+        if self.translation.consent_reveal > 0 {
             self.translation.consent_seen = Some(bounds);
-            let delta = crate::focus_reveal::delta_to_reveal(view, bounds);
-            if delta == px(0.) {
-                self.translation.consent_reveal = 0;
-                again = false;
+            let step = if cx.reduce_motion() || delta.abs() <= px(8.) {
+                delta
             } else {
-                let step = if cx.reduce_motion() || delta.abs() <= px(8.) {
-                    delta
-                } else {
-                    delta * 0.3
-                };
-                Self::scroll_kit_page(view, step, window, cx);
-            }
-        }
-        if again {
+                delta * 0.3
+            };
+            Self::scroll_kit_page(view, step, window, cx);
             Self::another_frame(window, cx);
         }
     }
 
     fn accept_translation_license(&mut self, consent: Consent, cx: &mut Context<Self>) {
+        if !self
+            .translation
+            .consent
+            .is_some_and(|shown| shown.model == consent.model && shown.switch == consent.switch)
+        {
+            return;
+        }
         self.translation.consent = None;
+        self.fold_translation_license(consent, cx);
+        // The page then shows the progress of that row, not what the folded
+        // question leaves below it.
+        self.translation.reveal_row = Some(consent.model);
+        let mut rows = self.translation.row_bounds.get();
+        rows[slot(consent.model)] = None;
+        self.translation.row_bounds.set(rows);
+        self.translation.consent_seen = None;
+        self.translation.consent_reveal = CONSENT_REVEAL_FRAMES;
+        self.translation.reveal_waiting_for_bounds = true;
         if consent.switch {
             self.set_translation(true, cx);
         }
@@ -476,7 +571,15 @@ impl SettingsWindow {
             // The question is asked right below the row of its model.
             if let Some(consent) = self.translation.consent.filter(|c| c.model == model) {
                 items.push(element_item(this, move |this, _, cx| {
-                    this.license_panel(consent, cx)
+                    this.license_panel(consent, None, true, cx)
+                }));
+            } else if let Some((consent, height, generation)) = self
+                .translation
+                .consent_closing
+                .filter(|(c, _, _)| c.model == model)
+            {
+                items.push(element_item(this, move |this, _, cx| {
+                    this.license_panel(consent, Some((height, generation)), false, cx)
                 }));
             }
         }
@@ -657,7 +760,13 @@ impl SettingsWindow {
 
     /// The license shown before a download: what it says that matters here,
     /// and the full text of the publisher.
-    fn license_panel(&mut self, consent: Consent, cx: &mut Context<Self>) -> AnyElement {
+    fn license_panel(
+        &mut self,
+        consent: Consent,
+        closing: Option<(Pixels, u64)>,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = settings_theme::palette(cx);
         let i18n = &self.i18n;
         let spec = consent.model.spec();
@@ -678,14 +787,16 @@ impl SettingsWindow {
             .border_1()
             .border_color(theme.separator)
             // Reports where the question is painted, for the scroll to it.
-            .child(
-                canvas(move |bounds, _, _| bounds, {
-                    let slot = bounds;
-                    move |_, bounds, _, _| slot.set(Some(bounds))
-                })
-                .absolute()
-                .size_full(),
-            )
+            .when(active, |panel| {
+                panel.child(
+                    canvas(move |bounds, _, _| bounds, {
+                        let slot = bounds;
+                        move |_, bounds, _, _| slot.set(Some(bounds))
+                    })
+                    .absolute()
+                    .size_full(),
+                )
+            })
             .child(
                 div()
                     .font_weight(FontWeight::BOLD)
@@ -709,7 +820,9 @@ impl SettingsWindow {
             .child(
                 settings_theme::button("translation-license-open", false, cx)
                     .child(i18n.text(Key::TranslationLicenseOpen))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(url))),
+                    .when(active, |button| {
+                        button.on_click(cx.listener(move |_, _, _, cx| cx.open_url(url)))
+                    }),
             )
             .child(
                 div()
@@ -719,31 +832,46 @@ impl SettingsWindow {
                         settings_theme::button("translation-license-accept", true, cx)
                             .debug_selector(|| "translation-license-accept".into())
                             .child(i18n.text(Key::TranslationLicenseAccept))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.accept_translation_license(consent, cx)
-                            })),
+                            .when(active, |button| {
+                                button.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.accept_translation_license(consent, cx)
+                                }))
+                            }),
                     )
                     .child(
                         settings_theme::button("translation-license-decline", false, cx)
                             .debug_selector(|| "translation-license-decline".into())
                             .child(i18n.text(Key::TranslationLicenseDecline))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.translation.consent = None;
-                                cx.notify();
-                            })),
+                            .when(active, |button| {
+                                button.on_click(cx.listener(|this, _, _, cx| {
+                                    this.decline_translation_license(cx)
+                                }))
+                            }),
                     ),
             );
-        // It fades in, unless the system asks for less motion.
+        // It folds away on cancellation and fades in on opening, unless the
+        // system asks for less motion.
         if cx.reduce_motion() {
             return panel.into_any_element();
         }
-        panel
-            .with_animation(
-                ("translation-license-open", slot(consent.model)),
-                Animation::new(Duration::from_millis(CONSENT_FADE_MS)),
-                |panel, delta| panel.opacity(delta),
-            )
-            .into_any_element()
+        if let Some((height, generation)) = closing {
+            panel
+                .overflow_hidden()
+                .with_animation(
+                    ("translation-license-close", generation),
+                    Animation::new(Duration::from_millis(CONSENT_FADE_MS)),
+                    move |panel, delta| panel.h(height * (1. - delta)).opacity(1. - delta),
+                )
+                .into_any_element()
+        } else {
+            panel
+                .with_animation(
+                    ("translation-license-open", slot(consent.model)),
+                    Animation::new(Duration::from_millis(CONSENT_FADE_MS)),
+                    |panel, delta| panel.opacity(delta),
+                )
+                .into_any_element()
+        }
     }
 
     /// One model's state and the buttons that fit it.
@@ -779,7 +907,23 @@ impl SettingsWindow {
         let installed = entry.installed;
         let failed = matches!(entry.state, Model::Failed(_));
         let partial = entry.partial;
+        let row_bounds = self.translation.row_bounds.clone();
+        let row_code = code.clone();
         div()
+            .debug_selector(move || format!("translation-model-row-{row_code}"))
+            .relative()
+            .child(
+                canvas(move |bounds, _, _| bounds, {
+                    let row_bounds = row_bounds;
+                    move |_, bounds, _, _| {
+                        let mut rows = row_bounds.get();
+                        rows[slot(model)] = Some(bounds);
+                        row_bounds.set(rows);
+                    }
+                })
+                .absolute()
+                .size_full(),
+            )
             .flex()
             .flex_wrap()
             .items_center()
@@ -915,8 +1059,10 @@ mod tests {
         }
         // Right below the button of that model, and shown whole.
         let accept = cx.debug_bounds("translation-license-accept").unwrap();
+        let decline = cx.debug_bounds("translation-license-decline").unwrap();
         assert!(accept.top() > button.bottom());
         assert!(accept.bottom() <= size.height, "{accept:?} in {size:?}");
+        assert!(decline.bottom() <= size.height, "{decline:?} in {size:?}");
         // Another model's button moves the question; there is only one.
         form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo2b, cx));
         cx.run_until_parked();
@@ -924,6 +1070,35 @@ mod tests {
             assert_eq!(form.translation.consent.unwrap().model, ModelId::Plamo2b);
         });
         crate::support::scroll_settings_to(cx, "translation-license-accept");
+    }
+
+    #[gpui::test]
+    fn cancelling_folds_the_license_without_starting_a_download(cx: &mut TestAppContext) {
+        use crate::settings_window::SettingsTab;
+        use gpui::Modifiers;
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        if !super::engine_available() {
+            return;
+        }
+        form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
+        cx.run_until_parked();
+        crate::support::scroll_settings_to(cx, "translation-model-download-31b");
+        form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo31b, cx));
+        cx.run_until_parked();
+        for _ in 0..super::CONSENT_REVEAL_FRAMES {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        let decline = cx.debug_bounds("translation-license-decline").unwrap();
+        cx.simulate_click(decline.center(), Modifiers::default());
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            assert!(form.translation.consent.is_none());
+            assert!(matches!(
+                form.translation.entry(ModelId::Plamo31b).state,
+                Model::Idle
+            ));
+        });
     }
 
     #[gpui::test]

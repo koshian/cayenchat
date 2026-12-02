@@ -5162,10 +5162,13 @@ the user's own.
   model's size, never from selecting a model. The license question opens
   right below the row of the model it is for (#1217; the same place for the
   row's button, the notice's button and the switch), only one at a time, and
-  the page scrolls by the least that shows all of it (a part of the way each
-  frame, at once with reduced motion; not at all when it is in view). It
-  fades in, unless the system asks for less motion; closing it is not
-  animated. A model a use is set to that is
+  the page scrolls by the least that shows all of it, except when the question
+  is taller than the page, when it prioritizes the license link and answer
+  buttons (a part of the way each frame, at once with reduced motion; not at
+  all when the target is in view). After acceptance the page keeps the model's
+  progress row in view. It fades in and folds away on acceptance or
+  cancellation, unless the system asks for less motion. A model a use is set
+  to that is
   not downloaded gets a notice with a "Download…" button instead. The
   default model can be chosen with the switch on or off. Turning the switch on
   needs the default model (the license question), but failing, cancelling or
