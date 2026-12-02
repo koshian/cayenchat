@@ -182,9 +182,13 @@ fn fetch(
     if have > 0 {
         request = request.header("Range", format!("bytes={have}-"));
     }
-    let response = request
-        .call()
-        .map_err(|error| DownloadError::Network(error.to_string()))?;
+    let response = request.call();
+    // A cancel that came while waiting for the server wins over what the
+    // server (or a proxy) answered, an error included.
+    if cancel.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
+    let response = response.map_err(|error| DownloadError::Network(error.to_string()))?;
     let status = response.status().as_u16();
     let resumed = match status {
         206 => true,
@@ -534,6 +538,31 @@ mod tests {
         );
         assert!(!store.is_installed());
         assert_eq!(fs::read(store.partial_path()).unwrap(), &BODY[..5]);
+    }
+
+    #[test]
+    fn a_cancel_while_waiting_wins_over_a_late_connection_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/model.gguf", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(600));
+            // A proxy refusing late, like a 502 to CONNECT.
+            let _ = stream.write_all(b"garbage\r\n\r\n");
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        let cancel = CancelToken::new();
+        let canceller = cancel.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            canceller.cancel();
+        });
+        let result = download_from(&url, false, &store, &cancel, &mut |_| {});
+        assert!(
+            matches!(result, Err(DownloadError::Cancelled)),
+            "{result:?}"
+        );
     }
 
     /// Answers the first request only after `delay`, with the whole body.

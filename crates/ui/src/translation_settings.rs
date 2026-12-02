@@ -565,7 +565,7 @@ impl SettingsWindow {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(div().text_color(theme.warning).child(text))
+            .child(div().min_w_0().text_color(theme.warning).child(text))
             .child(
                 settings_theme::button(
                     format!("translation-model-notice-{}", model.code()),
@@ -696,7 +696,7 @@ impl SettingsWindow {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(div().text_color(color).child(status))
+            .child(div().min_w_0().text_color(color).child(status))
             .when(downloading, |d| {
                 d.child(
                     settings_theme::button(format!("translation-model-cancel-{code}"), false, cx)
