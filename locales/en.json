@@ -1186,6 +1186,7 @@
   "translation_error_no_model": "The translation model is not downloaded.",
   "translation_error_unavailable": "This build has no translation engine.",
   "translation_error_engine": "The translation failed. If the model could not be loaded (for example, not enough memory), choose a smaller model.",
+  "translation_error_model_damaged": "The translation model file does not match the official file (it is damaged or was replaced), so it was not loaded. Delete this model in the translation settings and download it again.",
   "translate_send_key": "Translate and send with",
   "translate_send_key_cmd_ctrl_enter": "Cmd+Ctrl+Enter",
   "translate_send_key_hint": "Off by default. The chosen key opens a dialog with the draft as the original and its translation, made on this computer. Nothing is sent until you press Send.",

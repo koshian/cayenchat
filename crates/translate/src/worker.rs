@@ -24,7 +24,7 @@ pub(crate) trait Backend {
     fn translate(&mut self, request: &Request, cancel: &CancelToken) -> Result<String, Error>;
 }
 
-type Loader = Box<dyn Fn(ModelId) -> Result<Box<dyn Backend>, Error> + Send>;
+type Loader = Box<dyn Fn(ModelId, &CancelToken) -> Result<Box<dyn Backend>, Error> + Send>;
 type Done = Box<dyn FnOnce(Result<String, Error>) + Send>;
 
 struct Job {
@@ -108,11 +108,15 @@ impl Translator {
         let directory = directory.into();
         let loader: Loader = {
             let directory = directory.clone();
-            Box::new(move |model| {
+            Box::new(move |model, cancel| {
                 // Before the file is opened: a model the machine cannot hold
                 // is refused without loading anything.
                 crate::memory::check(model)?;
-                crate::engine_loader(&ModelStore::for_model(&directory, model).path())
+                // The size alone is not enough (#1205): the content must be
+                // the pinned file's before llama.cpp's GGUF parser sees it.
+                let store = ModelStore::for_model(&directory, model);
+                store.verify(cancel)?;
+                crate::engine_loader(&store.path())
             })
         };
         Self::build(Some(directory), loader, IDLE_UNLOAD, &SLOT)
@@ -134,7 +138,7 @@ impl Translator {
             }
         }
         let translate = Arc::new(translate);
-        let loader: Loader = Box::new(move |_| Ok(Box::new(Function(translate.clone()))));
+        let loader: Loader = Box::new(move |_, _| Ok(Box::new(Function(translate.clone()))));
         Self::build(None, loader, IDLE_UNLOAD, Box::leak(Box::new(Slot::new())))
     }
 
@@ -383,7 +387,7 @@ fn translate(
         // A panic while loading is an error for this request too. `slot` is
         // outside the caught closure: the `?` below returns early and drops
         // it, so the place is free and nothing is kept.
-        let loaded = catch_unwind(AssertUnwindSafe(|| loader(model)))
+        let loaded = catch_unwind(AssertUnwindSafe(|| loader(model, &job.cancel)))
             .unwrap_or_else(|_| Err(Error::Engine("the engine stopped unexpectedly".into())))?;
         *backend = Some(Loaded {
             model,
@@ -454,7 +458,7 @@ mod tests {
     }
 
     fn echo(loads: Arc<AtomicUsize>, gate: Option<Arc<(Mutex<bool>, Condvar)>>) -> Loader {
-        Box::new(move |_| {
+        Box::new(move |_, _| {
             loads.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(Echo { gate: gate.clone() }))
         })
@@ -565,7 +569,7 @@ mod tests {
         let loads = Arc::new(AtomicUsize::new(0));
         let loader: Loader = {
             let loads = loads.clone();
-            Box::new(move |_| {
+            Box::new(move |_, _| {
                 if loads.fetch_add(1, Ordering::SeqCst) == 0 {
                     panic!("load failed badly");
                 }
@@ -690,7 +694,7 @@ mod tests {
     }
 
     fn named(memory: Arc<Memory>, fail: Option<ModelId>) -> Loader {
-        Box::new(move |model| {
+        Box::new(move |model, _| {
             if fail == Some(model) {
                 return Err(Error::Engine("out of memory".into()));
             }
@@ -817,8 +821,8 @@ mod tests {
         let loader: Loader = {
             let (memory, gate) = (memory.clone(), gate.clone());
             let inner = named(memory.clone(), None);
-            Box::new(move |model| {
-                let backend = inner(model)?;
+            Box::new(move |model, cancel| {
+                let backend = inner(model, cancel)?;
                 drop(backend);
                 // `named` counted one live model; hand out a gated one that
                 // counts the same way.
