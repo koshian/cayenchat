@@ -20,7 +20,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cayenchat_model::display;
-use cayenchat_translate::{CancelToken, Error, Language, MAX_INPUT_BYTES, Request, Translator};
+use cayenchat_translate::{
+    CancelToken, Error, Language, MAX_INPUT_BYTES, ModelId, Request, Translator,
+};
 use gpui::{prelude::*, *};
 
 use crate::dialog;
@@ -66,6 +68,9 @@ pub(crate) struct TranslatePair {
     /// `None`: Japanese and English switch (Japanese into English and the
     /// reverse), which is for those two languages only.
     pub into: Option<Language>,
+    /// The model the requests name (#1189). Starts as the setting of the
+    /// use the pair is for; a change here is this pair's only.
+    pub model: ModelId,
     pub source: Entity<TextInput>,
     pub translated: Entity<TextInput>,
     /// The texts last seen in the fields, to tell a change of text from a
@@ -105,8 +110,8 @@ impl TranslatePair {
     pub(crate) fn new<H: Host>(
         source: Entity<TextInput>,
         translated: Entity<TextInput>,
-        from: Option<Language>,
-        into: Option<Language>,
+        (from, into): (Option<Language>, Option<Language>),
+        model: ModelId,
         multiline: bool,
         paste_now: bool,
         cx: &mut Context<H>,
@@ -120,6 +125,7 @@ impl TranslatePair {
         Self {
             from,
             into,
+            model,
             source,
             translated,
             seen_source,
@@ -323,7 +329,7 @@ pub(crate) fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
     pair.cancel_running();
     pair.error = None;
     let text = pair.request_text(pair.source.read(cx).text());
-    let (from, into) = (pair.from, pair.into);
+    let (from, into, model) = (pair.from, pair.into, pair.model);
     let token = CancelToken::new();
     if text.len() > MAX_INPUT_BYTES {
         // Over the limit however it would be handled: never copied over.
@@ -347,6 +353,7 @@ pub(crate) fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
         text,
         source: from,
         target: into,
+        model: Some(model),
     };
     let submitted = translator.submit(request, token.clone(), move |result| {
         let _ = done.send(result);
@@ -413,13 +420,14 @@ fn finished<H: Host>(
 }
 
 /// Puts a text that came from outside (#1179, `cayenslate --panel`) into the
-/// original with its languages and translates it now, replacing whatever the
-/// fields held.
+/// original with its languages and model and translates it now, replacing
+/// whatever the fields held.
 pub(crate) fn load<H: Host>(
     host: &mut H,
     text: &str,
     from: Option<Language>,
     into: Option<Language>,
+    model: ModelId,
     cx: &mut Context<H>,
 ) {
     let Some(pair) = host.pair() else {
@@ -427,6 +435,7 @@ pub(crate) fn load<H: Host>(
     };
     pair.from = from;
     pair.into = into;
+    pair.model = model;
     pair.manual = false;
     pair.delay = None;
     // What another program sends is not trusted to display: control
@@ -482,6 +491,21 @@ pub(crate) fn set_language<H: Host>(
             }
         }
     }
+    pair.picker = None;
+    again(host, cx);
+}
+
+/// A new model: the translation is made again with it, like a change of
+/// language (an explicit request, so a hand-edited translation is replaced).
+/// Nothing but this pair changes.
+pub(crate) fn set_model<H: Host>(host: &mut H, model: ModelId, cx: &mut Context<H>) {
+    let Some(pair) = host.pair() else {
+        return;
+    };
+    if pair.model == model {
+        return;
+    }
+    pair.model = model;
     pair.picker = None;
     again(host, cx);
 }

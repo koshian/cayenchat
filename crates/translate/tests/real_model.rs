@@ -16,13 +16,21 @@ use std::time::Instant;
 
 use cayenchat_translate::download::download;
 use cayenchat_translate::model::ModelStore;
-use cayenchat_translate::{CancelToken, Language, Request, Translator};
+use cayenchat_translate::{CancelToken, Language, ModelId, Request, Translator};
+
+/// The model of `CAYENCHAT_TRANSLATE_MODEL` (`0.8b`, `2b`, `8b` or `31b`;
+/// `0.8b` when not set), which the tests translate with.
+fn model() -> ModelId {
+    std::env::var("CAYENCHAT_TRANSLATE_MODEL").map_or(ModelId::default(), |code| {
+        ModelId::from_code(&code).expect("CAYENCHAT_TRANSLATE_MODEL")
+    })
+}
 
 /// The store of `CAYENCHAT_TRANSLATE_DIR`, with the model downloaded when it
 /// is not there yet, so no test depends on another having run first.
 fn installed_store() -> ModelStore {
     let directory = std::env::var_os("CAYENCHAT_TRANSLATE_DIR").expect("CAYENCHAT_TRANSLATE_DIR");
-    let store = ModelStore::new(directory);
+    let store = ModelStore::for_model(directory, model());
     if !store.is_installed() {
         download(&store, &CancelToken::new(), &mut |_| {}).unwrap();
     }
@@ -40,6 +48,7 @@ fn translate_once(
                 text: text.into(),
                 source: None,
                 target: Some(Language::Japanese),
+                model: Some(model()),
             },
             CancelToken::new(),
             move |result| {
@@ -57,7 +66,7 @@ fn translate_once(
 fn a_new_translator_right_after_dropping_the_old_one_works() {
     let store = installed_store();
     for _ in 0..3 {
-        let translator = Translator::new(store.clone());
+        let translator = Translator::new(store.directory());
         translate_once(&translator, "ok").unwrap();
         drop(translator);
     }
@@ -66,7 +75,7 @@ fn a_new_translator_right_after_dropping_the_old_one_works() {
 #[test]
 #[ignore = "downloads and runs the real model"]
 fn translates_short_chat_lines() {
-    let translator = Translator::new(installed_store());
+    let translator = Translator::new(installed_store().directory());
     let cases = [
         ("it's out, check the changelog", Language::Japanese),
         ("今日のリリースどうなった?", Language::English),
@@ -88,6 +97,7 @@ fn translates_short_chat_lines() {
                     text: text.into(),
                     source: None,
                     target: Some(target),
+                    model: Some(model()),
                 },
                 CancelToken::new(),
                 move |result| {
@@ -120,7 +130,7 @@ fn rss_mib() -> u64 {
 #[test]
 #[ignore = "runs the real model"]
 fn memory_before_during_and_after() {
-    let translator = Translator::new(installed_store());
+    let translator = Translator::new(installed_store().directory());
     println!("before: {} MiB", rss_mib());
     translate_once(&translator, "ok").unwrap();
     println!("loaded: {} MiB", rss_mib());
@@ -131,7 +141,7 @@ fn memory_before_during_and_after() {
 #[test]
 #[ignore = "runs the real model"]
 fn switches_between_japanese_and_english() {
-    let translator = Translator::new(installed_store());
+    let translator = Translator::new(installed_store().directory());
     let ask = |text: &str| {
         let (tx, rx) = mpsc::channel();
         translator
@@ -140,6 +150,7 @@ fn switches_between_japanese_and_english() {
                     text: text.into(),
                     source: None,
                     target: None,
+                    model: Some(model()),
                 },
                 CancelToken::new(),
                 move |result| {

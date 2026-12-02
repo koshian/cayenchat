@@ -9,13 +9,15 @@
 //! with a header line, then the bytes it announces:
 //!
 //! ```text
-//! cayenchat-translate/1 <translate|panel> <source|-> <target|-> <bytes>\n<text>
+//! cayenchat-translate/2 <translate|panel> <source|-> <target|-> <model|-> <bytes>\n<text>
 //! ok <bytes>\n<text>
 //! err <reason> <bytes>\n<message>
 //! ```
 //!
-//! `-` is the model's own omission (detect, Japanese/English switching). The
-//! text is UTF-8 and at most [`MAX_INPUT_BYTES`]; a header or length over the
+//! `-` is the omission: for a language the model's own (detect,
+//! Japanese/English switching), for the model the one the app's settings name
+//! for the operation (the default model for `translate`, the translation
+//! window's for `panel`). A model is `0.8b`, `2b`, `8b` or `31b`. The text is UTF-8 and at most [`MAX_INPUT_BYTES`]; a header or length over the
 //! limits is refused before the body is read. The server only calls a
 //! [`Handler`]; what the handler may do (and whether the translation is on)
 //! is decided there, so nothing here loads the model or reads settings.
@@ -29,7 +31,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::{Error, Language, MAX_INPUT_BYTES, Request};
+use crate::{Error, Language, MAX_INPUT_BYTES, ModelId, Request};
 
 #[cfg(unix)]
 #[path = "ipc_unix.rs"]
@@ -225,7 +227,7 @@ struct Served {
     _count: Count,
 }
 
-const PROTOCOL: &str = "cayenchat-translate/1";
+const PROTOCOL: &str = "cayenchat-translate/2";
 
 /// Longest header line, in bytes.
 const MAX_HEADER: usize = 128;
@@ -295,7 +297,9 @@ impl Reason {
             Reason::Busy => "too many translations are waiting",
             Reason::BadInput => "the text is empty or too long to translate",
             Reason::Cancelled => "the translation was cancelled",
-            Reason::Engine => "the translation failed",
+            Reason::Engine => {
+                "the translation failed (if the model could not be loaded, for example for lack of memory, choose a smaller one)"
+            }
         }
     }
 }
@@ -586,6 +590,14 @@ fn language_field(field: &str) -> Result<Option<Language>, ()> {
     }
 }
 
+fn model_field(field: &str) -> Result<Option<ModelId>, ()> {
+    if field == "-" {
+        Ok(None)
+    } else {
+        ModelId::from_code(field).map(Some).ok_or(())
+    }
+}
+
 fn read_header(stream: &mut impl Read) -> io::Result<String> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
@@ -622,12 +634,13 @@ fn serve(
 ) -> io::Result<()> {
     let header = read_header(stream)?;
     let fields: Vec<&str> = header.split(' ').collect();
-    let [protocol, operation, source, target, length] = fields[..] else {
+    let [protocol, operation, source, target, model, length] = fields[..] else {
         return write_err(stream, Reason::BadInput);
     };
-    let (Ok(source), Ok(target), Ok(length)) = (
+    let (Ok(source), Ok(target), Ok(model), Ok(length)) = (
         language_field(source),
         language_field(target),
+        model_field(model),
         length.parse::<usize>(),
     ) else {
         return write_err(stream, Reason::BadInput);
@@ -644,6 +657,7 @@ fn serve(
         text,
         source,
         target,
+        model,
     };
     let command = match operation {
         "translate" => Command::Translate(request),
@@ -819,9 +833,10 @@ fn exchange(
 ) -> Result<String, ClientError> {
     let code = |language: Option<Language>| language.map_or("-", Language::code);
     let mut message = format!(
-        "{PROTOCOL} {operation} {} {} {}\n",
+        "{PROTOCOL} {operation} {} {} {} {}\n",
         code(request.source),
         code(request.target),
+        request.model.map_or("-", ModelId::code),
         request.text.len()
     )
     .into_bytes();

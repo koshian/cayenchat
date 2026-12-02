@@ -3,10 +3,10 @@ use super::{ChatWindow, ShortcutPrefs, apply_shortcuts};
 use crate::translate_dialog::{AUTO_UPDATE_DELAY, Progress};
 use crate::translate_pair::{self, Side};
 use cayenchat_storage::{NoticeKey, SendKey, Settings, TranslateSendKey};
-use cayenchat_translate::{Error, Language, Translator};
+use cayenchat_translate::{Error, Language, ModelId, Translator};
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn settings(send_key: SendKey, notice_key: NoticeKey, translate: TranslateSendKey) -> Settings {
@@ -25,6 +25,16 @@ fn open_chat(
     cx: &mut TestAppContext,
     settings: Settings,
     calls: Arc<AtomicUsize>,
+) -> (Entity<ChatWindow>, &mut VisualTestContext) {
+    open_chat_recording(cx, settings, calls, Arc::default())
+}
+
+/// Like [`open_chat`], and every request's model is pushed to `models`.
+fn open_chat_recording(
+    cx: &mut TestAppContext,
+    settings: Settings,
+    calls: Arc<AtomicUsize>,
+    models: Arc<Mutex<Vec<Option<ModelId>>>>,
 ) -> (Entity<ChatWindow>, &mut VisualTestContext) {
     cx.update(|cx| {
         crate::secrets::install_memory(cx);
@@ -45,6 +55,7 @@ fn open_chat(
         chat.translation
             .use_translator(Translator::from_fn(move |request, cancel| {
                 calls.fetch_add(1, Ordering::SeqCst);
+                models.lock().unwrap().push(request.model);
                 if cancel.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
@@ -769,6 +780,7 @@ fn ipc_request(text: &str) -> cayenchat_translate::Request {
         text: text.into(),
         source: Some(Language::Japanese),
         target: Some(Language::English),
+        model: None,
     }
 }
 
@@ -1087,4 +1099,214 @@ fn copy_and_close_copies_the_translation_as_edited(cx: &mut TestAppContext) {
         Some("en:一つ目 NEW".to_owned())
     );
     assert!(panel.update(cx, |_, _, _| ()).is_err());
+}
+
+fn model_settings(
+    default: cayenchat_storage::TranslationModel,
+    send: Option<cayenchat_storage::TranslationModel>,
+    panel: Option<cayenchat_storage::TranslationModel>,
+) -> Settings {
+    let mut settings = settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::AltEnter);
+    settings.experimental.translation_model = default;
+    settings.experimental.translate_send_model = send;
+    settings.experimental.translate_panel_model = panel;
+    settings
+}
+
+fn recorded(models: &Arc<Mutex<Vec<Option<ModelId>>>>) -> Vec<Option<ModelId>> {
+    models.lock().unwrap().clone()
+}
+
+#[gpui::test]
+fn each_use_asks_for_the_model_of_its_own_setting(cx: &mut TestAppContext) {
+    use cayenchat_storage::TranslationModel as M;
+    use cayenchat_translate::ipc::Command;
+    let models = Arc::default();
+    let settings = model_settings(M::Plamo0_8b, None, Some(M::Plamo8b));
+    let experimental = settings.experimental.clone();
+    let (chat, cx) = open_chat_recording(cx, settings, Arc::default(), Arc::clone(&models));
+    chat.update(cx, |chat, _| {
+        chat.translation.force_ready();
+        chat.translation.set_models(
+            crate::translation::model_id(experimental.translation_model),
+            experimental
+                .translate_send_model
+                .map(crate::translation::model_id),
+            experimental
+                .translate_panel_model
+                .map(crate::translation::model_id),
+        );
+    });
+    // Translate and send follows the default model: the 0.8B.
+    press(cx, "alt-enter");
+    settle(&chat, cx);
+    assert_eq!(recorded(&models), [Some(ModelId::Plamo0_8b)]);
+    // The window follows its own setting: the 8B, also for a text from
+    // another program that names no model (the copy helper's, cayenslate
+    // --panel).
+    ipc_answer(&chat, Command::Panel(ipc_request("外から")), cx).unwrap();
+    let panel = chat.read_with(cx, |chat, _| chat.translate_panel).unwrap();
+    settle_panel(panel, cx);
+    assert_eq!(
+        recorded(&models),
+        [Some(ModelId::Plamo0_8b), Some(ModelId::Plamo8b)]
+    );
+    // A command that names a model gets it, whatever the settings say.
+    let mut named = ipc_request("named");
+    named.model = Some(ModelId::Plamo2b);
+    assert_eq!(
+        ipc_answer(&chat, Command::Translate(named), cx).as_deref(),
+        Ok("en:named")
+    );
+    // And one that does not gets the default model.
+    ipc_answer(&chat, Command::Translate(ipc_request("plain")), cx).unwrap();
+    assert_eq!(
+        recorded(&models)[2..],
+        [Some(ModelId::Plamo2b), Some(ModelId::Plamo0_8b)]
+    );
+}
+
+#[gpui::test]
+fn the_window_changes_its_model_alone_and_translates_again(cx: &mut TestAppContext) {
+    use cayenchat_storage::TranslationModel as M;
+    use cayenchat_translate::ipc::Command;
+    let models = Arc::default();
+    let settings = model_settings(M::Plamo0_8b, None, Some(M::Plamo2b));
+    let experimental = settings.experimental.clone();
+    let (chat, cx) = open_chat_recording(cx, settings, Arc::default(), Arc::clone(&models));
+    chat.update(cx, |chat, _| {
+        chat.translation.force_ready();
+        chat.translation.set_models(
+            crate::translation::model_id(experimental.translation_model),
+            experimental
+                .translate_send_model
+                .map(crate::translation::model_id),
+            experimental
+                .translate_panel_model
+                .map(crate::translation::model_id),
+        );
+    });
+    ipc_answer(&chat, Command::Panel(ipc_request("本文")), cx).unwrap();
+    let panel = chat.read_with(cx, |chat, _| chat.translate_panel).unwrap();
+    settle_panel(panel, cx);
+    panel
+        .update(cx, |panel, _, cx| {
+            // A hand-edited translation is replaced by an explicit change,
+            // like a change of language.
+            panel.set_model_for_test(ModelId::Plamo8b, cx)
+        })
+        .unwrap();
+    settle_panel(panel, cx);
+    assert_eq!(
+        recorded(&models),
+        [Some(ModelId::Plamo2b), Some(ModelId::Plamo8b)]
+    );
+    // The settings and the other uses keep theirs.
+    chat.read_with(cx, |chat, _| {
+        use crate::translation::Use;
+        assert_eq!(chat.translation.model_for(Use::Panel), ModelId::Plamo2b);
+        assert_eq!(chat.translation.model_for(Use::Send), ModelId::Plamo0_8b);
+        assert_eq!(
+            chat.translation.model_for(Use::Received),
+            ModelId::Plamo0_8b
+        );
+    });
+    // Another text from outside starts from the settings again.
+    ipc_answer(&chat, Command::Panel(ipc_request("次")), cx).unwrap();
+    settle_panel(panel, cx);
+    assert_eq!(recorded(&models).last(), Some(&Some(ModelId::Plamo2b)));
+}
+
+#[gpui::test]
+fn a_model_that_is_not_downloaded_is_refused_not_replaced(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::{Command, Reason};
+    let models = Arc::default();
+    let (chat, cx) = open_chat_recording(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        Arc::default(),
+        Arc::clone(&models),
+    );
+    // Only the 0.8B is there.
+    chat.update(cx, |chat, _| {
+        chat.translation
+            .force_installed([ModelId::Plamo0_8b].into_iter().collect());
+    });
+    let mut asked = ipc_request("x");
+    asked.model = Some(ModelId::Plamo31b);
+    for command in [
+        Command::Translate(asked.clone()),
+        Command::Panel(asked.clone()),
+    ] {
+        // (A build without an engine says so instead.)
+        let reason = if cayenchat_translate::engine_available() {
+            Reason::NoModel
+        } else {
+            Reason::Unavailable
+        };
+        assert_eq!(ipc_answer(&chat, command, cx), Err(reason));
+    }
+    assert!(recorded(&models).is_empty());
+    assert_eq!(
+        ipc_answer(&chat, Command::Translate(ipc_request("ok")), cx).as_deref(),
+        Ok("en:ok")
+    );
+}
+
+#[gpui::test]
+fn losing_a_model_ends_only_the_requests_that_use_it(cx: &mut TestAppContext) {
+    use cayenchat_translate::{CancelToken, Error, Request, Translator};
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        Arc::default(),
+    );
+    chat.update(cx, |chat, _| {
+        // A 2B request runs (until it is cancelled) and a 0.8B one waits.
+        chat.translation
+            .use_translator(Translator::from_fn(|request, cancel| {
+                while request.model == Some(ModelId::Plamo2b) && !cancel.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                Ok(format!("done:{}", request.text))
+            }));
+        let translator = chat.translation.translator(|| None).expect("set above");
+        let ask = |text: &str, model| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let request = Request {
+                text: text.into(),
+                source: None,
+                target: Some(Language::English),
+                model: Some(model),
+            };
+            let door = CancelToken::new();
+            translator
+                .submit(request, door.child(), move |result| {
+                    let _ = tx.send(result);
+                })
+                .unwrap();
+            (rx, door)
+        };
+        let (running, door) = ask("a", ModelId::Plamo2b);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (waiting, _) = ask("b", ModelId::Plamo0_8b);
+        let (waiting_2b, _) = ask("c", ModelId::Plamo2b);
+        assert!(chat.translation.ready());
+        // The 2B goes while the default is still there: its requests end,
+        // the one of the 0.8B is answered, the translator stays, and the
+        // connection door the running one came through is not closed.
+        let mut left: std::collections::HashSet<_> = ModelId::ALL.into_iter().collect();
+        left.remove(&ModelId::Plamo2b);
+        assert_eq!(chat.translation.set_installed(left), [ModelId::Plamo2b]);
+        assert_eq!(running.recv().unwrap(), Err(Error::Cancelled));
+        assert_eq!(waiting_2b.recv().unwrap(), Err(Error::Cancelled));
+        assert_eq!(waiting.recv().unwrap(), Ok("done:b".into()));
+        assert!(!door.is_cancelled());
+        assert!(chat.translation.has_translator());
+        assert!(chat.translation.ready());
+        assert!(!chat.translation.usable(ModelId::Plamo2b));
+    });
 }

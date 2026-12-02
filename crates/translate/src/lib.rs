@@ -8,12 +8,14 @@
 //! - [`prompt`]: the PFML3 prompt as segments, so the engine can map special
 //!   tokens to ids and tokenize the user's text *without* special-token
 //!   parsing (a `<|plamo:msg|>` inside a chat line cannot reshape the prompt).
-//! - [`model`] and [`download`]: the one model file the app uses, where it is
+//! - [`model`] and [`download`]: the model files the app uses (four sizes, one
+//!   chosen per use, #1189), where each is
 //!   kept, and a resumable, SHA-256 checked download of it. The model is never
 //!   bundled.
-//! - [`Translator`]: a background worker that owns the model, loads it when it
-//!   is first needed, releases it after a while without use, and runs one
-//!   request at a time. A request names its source and target language and can
+//! - [`Translator`]: a background worker that owns the model, loads the one a
+//!   request names when it is first needed (a request for another model
+//!   releases the loaded one first, so one model is in memory at a time),
+//!   releases it after a while without use, and runs one request at a time. A request names its source and target language and can
 //!   be cancelled at any moment (the second pull request, "translate and
 //!   send", uses both).
 //!
@@ -26,6 +28,7 @@ pub mod model;
 pub mod prompt;
 
 mod entities;
+mod memory;
 mod worker;
 
 #[cfg(feature = "llama")]
@@ -36,6 +39,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+pub use model::ModelId;
 pub use worker::Translator;
 
 /// Longest text one request may translate, in bytes. An IRC line is at most a
@@ -195,11 +199,15 @@ mod locale_tests {
 /// switching (Japanese into English and the reverse); that is meant for
 /// Japanese and English only, so a text in another language needs a target,
 /// and it cannot be combined with a `source` (the request is `BadInput`).
+///
+/// A `model` of `None` is the caller's to resolve (the settings of the use
+/// it belongs to, #1189); the [`Translator`] reads it as the default model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub text: String,
     pub source: Option<Language>,
     pub target: Option<Language>,
+    pub model: Option<ModelId>,
 }
 
 /// What can go wrong with a request. The messages are for logs; the UI shows
@@ -240,26 +248,40 @@ pub const fn engine_available() -> bool {
     cfg!(feature = "llama")
 }
 
-/// Cancels one request, from any thread. Cloning shares the flag.
+/// Cancels one request, from any thread. Cloning shares the flag. A
+/// [`child`](Self::child) is cancelled by its own flag or its parent's, so
+/// the worker can stop one request (its model was removed) without closing
+/// what the parent stands for (an IPC connection door, #1189).
 #[derive(Clone, Debug, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+    parent: Option<Box<CancelToken>>,
+}
 
 impl CancelToken {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// A token of its own that is also cancelled when `self` is.
+    pub fn child(&self) -> Self {
+        Self {
+            flag: Arc::default(),
+            parent: Some(Box::new(self.clone())),
+        }
+    }
+
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.flag.store(true, Ordering::Relaxed);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.flag.load(Ordering::Relaxed) || self.parent.as_ref().is_some_and(|p| p.is_cancelled())
     }
 
     /// Whether both are the same token (or a clone of it).
     pub fn same(&self, other: &CancelToken) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.flag, &other.flag)
     }
 }
 

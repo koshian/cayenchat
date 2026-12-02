@@ -14,14 +14,16 @@
 
 use std::sync::Arc;
 
-use cayenchat_translate::{Request, Translator};
+use cayenchat_translate::{ModelId, Request, Translator};
 use gpui::{prelude::*, *};
 
 use crate::dialog;
 use crate::input::TextInput;
 use crate::localization::{Key, Localizer};
 use crate::os_text::WindowOsText;
+use crate::theme::Theme;
 use crate::translate_pair::{self, Host, Side, StatusKind, TranslatePair};
+use crate::translation::{self, Use};
 use crate::{ChatWindow, FocusNextField, FocusPreviousField};
 
 /// Lines of text the two fields keep at the least.
@@ -33,6 +35,9 @@ pub(crate) struct TranslatePanel {
     i18n: Localizer,
     from_button: FocusHandle,
     into_button: FocusHandle,
+    model_button: FocusHandle,
+    /// The list of models is open.
+    model_open: bool,
     swap: FocusHandle,
     again: FocusHandle,
     copy: FocusHandle,
@@ -47,7 +52,8 @@ impl Host for TranslatePanel {
     fn translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>> {
         self.chat
             .update(cx, |chat, _| {
-                chat.translation.translator(ChatWindow::translation_store)
+                chat.translation
+                    .translator(ChatWindow::translation_directory)
             })
             .ok()
             .flatten()
@@ -56,14 +62,24 @@ impl Host for TranslatePanel {
 
 impl TranslatePanel {
     /// Cancels what is on its way (the model went away).
-    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
-        self.pair.stop();
-        cx.notify();
+    pub(crate) fn stop(&mut self, lost: &[ModelId], cx: &mut Context<Self>) {
+        // Only a window that uses a model that went (it may have been changed
+        // there from the settings'): the others keep what they wait for.
+        if lost.contains(&self.pair.model) {
+            self.pair.stop();
+            cx.notify();
+        }
     }
 
     pub(crate) fn set_localizer(&mut self, i18n: Localizer, cx: &mut Context<Self>) {
         self.i18n = i18n;
         cx.notify();
+    }
+
+    /// What a pick in the model list does.
+    #[cfg(test)]
+    pub(crate) fn set_model_for_test(&mut self, model: ModelId, cx: &mut Context<Self>) {
+        translate_pair::set_model(self, model, cx);
     }
 
     #[cfg(test)]
@@ -77,6 +93,7 @@ impl TranslatePanel {
             self.from_button.clone(),
             self.pair.source.focus_handle(cx),
             self.into_button.clone(),
+            self.model_button.clone(),
             self.swap.clone(),
             self.pair.translated.focus_handle(cx),
             self.again.clone(),
@@ -85,6 +102,7 @@ impl TranslatePanel {
         ];
         // An open language list would cover the field focus moves to.
         translate_pair::close_picker(self, cx);
+        self.model_open = false;
         let step = if forward { 1 } else { order.len() - 1 };
         let at = order.iter().position(|handle| handle.is_focused(window));
         window.focus(&order[at.map_or(0, |at| (at + step) % order.len())], cx);
@@ -120,9 +138,10 @@ impl TranslatePanel {
     /// Whether the app can translate now, and if not why: the model is not
     /// downloaded, or this build has no engine.
     fn missing(&self, cx: &App) -> Option<Key> {
+        let model = self.pair.model;
         let ready = self
             .chat
-            .read_with(cx, |chat, _| chat.translation.ready())
+            .read_with(cx, |chat, _| chat.translation.usable(model))
             .unwrap_or(false);
         if ready {
             None
@@ -131,6 +150,80 @@ impl TranslatePanel {
         } else {
             Some(Key::TranslationErrorUnavailable)
         }
+    }
+}
+
+impl TranslatePanel {
+    /// The model of this window's translations (#1189): the button names it,
+    /// and its list changes it for this window only (the settings are not
+    /// written) and translates again. A model that is not downloaded is
+    /// listed but cannot be taken.
+    fn model_button(&mut self, i18n: &Localizer, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let button = dialog::cancel_button(
+            "translate-panel-model",
+            format!(
+                "{}: {} ▾",
+                i18n.text(Key::TranslatePanelModel),
+                i18n.text(translation::model_key(self.pair.model))
+            ),
+            &self.model_button,
+            theme,
+            |this: &mut Self, _, cx| {
+                translate_pair::close_picker(this, cx);
+                this.model_open = !this.model_open;
+                cx.notify();
+            },
+            cx,
+        );
+        let list = self.model_open.then(|| {
+            let mut rows = div()
+                .id("translate-panel-model-list")
+                .debug_selector(|| "translate-panel-model-list".into())
+                .absolute()
+                .top(px(30.))
+                .left_0()
+                .w(px(240.))
+                .occlude()
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.border)
+                .shadow_md()
+                .flex()
+                .flex_col();
+            for (index, model) in ModelId::ALL.into_iter().enumerate() {
+                let installed = self
+                    .chat
+                    .read_with(cx, |chat, _| chat.translation.is_installed(model))
+                    .unwrap_or(false);
+                let hover = theme.hover_strong;
+                let mut text = format!(
+                    "PLaMo 3 Translate {}",
+                    i18n.text(translation::model_key(model))
+                );
+                if !installed {
+                    text = format!("{text} ({})", i18n.text(Key::TranslatePanelModelMissing));
+                }
+                rows = rows.child(
+                    div()
+                        .id(("translate-panel-model", index))
+                        .px_2()
+                        .py_0p5()
+                        .when(model == self.pair.model, |row| row.bg(theme.selected))
+                        .when(installed, |row| {
+                            row.cursor_pointer()
+                                .hover(move |row| row.bg(hover))
+                                .on_click(cx.listener(move |this: &mut Self, _, _, cx| {
+                                    this.model_open = false;
+                                    translate_pair::set_model(this, model, cx);
+                                }))
+                        })
+                        .when(!installed, |row| row.opacity(0.5))
+                        .child(text),
+                );
+            }
+            deferred(rows).with_priority(1)
+        });
+        div().relative().child(button).children(list)
     }
 }
 
@@ -167,6 +260,7 @@ impl Render for TranslatePanel {
             &theme,
             cx,
         );
+        let model_button = self.model_button(&i18n, &theme, cx);
         let swap = dialog::cancel_button(
             "translate-panel-swap",
             format!("⇅ {}", i18n.text(Key::TranslatePanelSwap)),
@@ -220,6 +314,9 @@ impl Render for TranslatePanel {
                     || (key == "escape" && translate_pair::close_picker(this, cx))
                 {
                     cx.stop_propagation();
+                } else if key == "escape" && std::mem::take(&mut this.model_open) {
+                    cx.notify();
+                    cx.stop_propagation();
                 }
             }))
             .size_full()
@@ -265,6 +362,7 @@ impl Render for TranslatePanel {
                     .gap_2()
                     .child(i18n.text(Key::TranslateDialogTranslation))
                     .child(into_button)
+                    .child(model_button)
                     .when_some(status, |d, (status, color)| {
                         d.child(
                             div()
@@ -364,7 +462,25 @@ impl TranslatePanel {
 
     /// Replaces the original with a text from outside and translates it.
     fn load(&mut self, request: &Request, cx: &mut Context<Self>) {
-        translate_pair::load(self, &request.text, request.source, request.target, cx);
+        // The model the sender names, else the settings' (the window's own
+        // earlier change is not carried over to a text from outside).
+        let model = request.model.unwrap_or_else(|| self.settings_model(cx));
+        self.model_open = false;
+        translate_pair::load(
+            self,
+            &request.text,
+            request.source,
+            request.target,
+            model,
+            cx,
+        );
+    }
+
+    /// The model the settings name for the translation window.
+    fn settings_model(&self, cx: &App) -> ModelId {
+        self.chat
+            .read_with(cx, |chat, _| chat.translation.model_for(Use::Panel))
+            .unwrap_or_default()
     }
 }
 
@@ -406,11 +522,14 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, text: Option<Reque
                     // Detected source, into the user's locale (the window's
                     // own defaults, apart from the other translations'
                     // settings).
+                    let model = chat
+                        .read_with(cx, |chat, _| chat.translation.model_for(Use::Panel))
+                        .unwrap_or_default();
                     let pair = TranslatePair::new(
                         source,
                         translated,
-                        None,
-                        Some(translate_pair::system_language()),
+                        (None, Some(translate_pair::system_language())),
+                        model,
                         true,
                         true,
                         cx,
@@ -421,6 +540,8 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, text: Option<Reque
                         i18n,
                         from_button: cx.focus_handle().tab_stop(true),
                         into_button: cx.focus_handle().tab_stop(true),
+                        model_button: cx.focus_handle().tab_stop(true),
+                        model_open: false,
                         swap: cx.focus_handle().tab_stop(true),
                         again: cx.focus_handle().tab_stop(true),
                         copy: cx.focus_handle().tab_stop(true),
@@ -468,15 +589,15 @@ impl ChatWindow {
         }
     }
 
-    /// The model went away: nothing in the window may still be waiting for
-    /// it.
-    pub(crate) fn stop_translate_panel(&mut self, cx: &mut Context<Self>) {
+    /// A model went away: nothing in a window that uses it may still be
+    /// waiting for it.
+    pub(crate) fn stop_translate_panel(&mut self, lost: &[ModelId], cx: &mut Context<Self>) {
         for handle in self
             .translate_panel
             .into_iter()
             .chain(self.translate_panels_aside.clone())
         {
-            let _ = handle.update(cx, |panel, _, cx| panel.stop(cx));
+            let _ = handle.update(cx, |panel, _, cx| panel.stop(lost, cx));
         }
     }
 

@@ -84,6 +84,7 @@ fn stdin_to_stdout_with_the_settings_languages() {
             text: "こんにちは".into(),
             source: Some(Language::Japanese),
             target: Some(Language::English),
+            model: None,
         })]
     );
 }
@@ -114,10 +115,54 @@ fn options_name_the_languages() {
                 text: "text".into(),
                 source,
                 target: Some(target),
+                model: None,
             })],
             "{list:?}"
         );
     }
+}
+
+#[test]
+fn the_model_option_names_the_model_for_both_operations() {
+    let socket = socket(Ok("x".into()), true);
+    for (list, model) in [
+        (&["--model", "2b"][..], ModelId::Plamo2b),
+        (&["-m", "31B"], ModelId::Plamo31b),
+        (&["--model=8b", "--panel"], ModelId::Plamo8b),
+        (&["--panel", "-m", "0.8b"], ModelId::Plamo0_8b),
+    ] {
+        socket.fake.seen.lock().unwrap().clear();
+        let (status, _, err) = invoke(list, &socket, b"text");
+        assert_eq!(status, 0, "{list:?}: {err}");
+        let seen = socket.fake.seen.lock().unwrap().clone();
+        let [Command::Translate(request) | Command::Panel(request)] = &seen[..] else {
+            panic!("{list:?}: {seen:?}");
+        };
+        assert_eq!(request.model, Some(model), "{list:?}");
+        assert_eq!(
+            matches!(seen[0], Command::Panel(_)),
+            list.contains(&"--panel")
+        );
+    }
+}
+
+#[test]
+fn an_unknown_model_is_a_usage_error_and_sends_nothing() {
+    let socket = socket(Ok("x".into()), true);
+    for list in [&["--model", "4b"][..], &["--model"], &["-m", ""]] {
+        let (status, out, err) = invoke(list, &socket, b"text");
+        assert_eq!((status, out.as_str()), (2, ""), "{list:?}");
+        assert!(err.contains("model"), "{err}");
+    }
+    assert!(socket.fake.seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_model_that_is_not_downloaded_is_an_error_not_another_model() {
+    let socket = socket(Err(Reason::NoModel), true);
+    let (status, out, err) = invoke(&["--model", "8b"], &socket, b"text");
+    assert_eq!((status, out.as_str()), (1, ""));
+    assert!(err.contains("model is not downloaded"), "{err}");
 }
 
 #[test]
@@ -131,6 +176,7 @@ fn panel_prints_nothing_and_asks_for_the_window() {
             text: "a\nb".into(),
             source: Some(Language::Japanese),
             target: Some(Language::English),
+            model: None,
         })]
     );
 }
