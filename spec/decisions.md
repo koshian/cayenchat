@@ -4832,7 +4832,10 @@ stays in the app (D098); the command and any helper only hand text over.
   connection (header line, then bytes; the format is in the module's
   documentation). `storage::translation_ipc_path` names it:
   `$XDG_RUNTIME_DIR` or the data directory, `/CayenChat/ipc/translate.sock`
-  (the test build's directory in a test build), and
+  (the test build's directory in a test build; when that path would be longer
+  than 100 bytes, which does not fit a socket address (`SUN_LEN`),
+  `/tmp/CayenChat-<uid>/translate.sock`, a directory held to the same owner
+  checks, #1196), and
   `\\.\pipe\CayenChat-translate` on Windows, to which the transport appends
   `-<the user's SID>`. Never TCP, never the network.
 - **Owner only.** The socket's directory is made mode 0700 and must belong to
@@ -4860,6 +4863,11 @@ stays in the app (D098); the command and any helper only hand text over.
   queued or being translated, carries the door's own cancel token, which is
   cancelled, so nothing it took is carried out after the translation is
   switched off, not even once it is switched on again (that opens a new door).
+  A command also carries a token of its own connection: a client that closes
+  its end before the answer (the transport's `Peer::is_gone`: a peek at the
+  socket, `PeekNamedPipe` on Windows; the client sends nothing after its
+  request) cancels it, so the request is dropped from the queue or stopped in
+  the worker (#1198).
   Stopping and opening again are ordered in `cayenchat_translate::ipc`:
   `Server::start` first waits (at most 5 seconds; aborted connections end within
   moments) until the accept thread and the connections of the previous server

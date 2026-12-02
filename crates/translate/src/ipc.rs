@@ -79,9 +79,30 @@ pub(crate) trait Duplex: Read + Write + Send {
     fn aborter(&self) -> Option<Aborter> {
         None
     }
+
+    /// Tells whether the peer closed its end, for as long as this connection
+    /// is served. `None` when the transport cannot tell.
+    fn probe(&self) -> Option<Probe> {
+        None
+    }
 }
 
 pub(crate) type Aborter = Box<dyn Fn() + Send + Sync>;
+pub(crate) type Probe = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// The client of a command being answered. A client sends nothing after its
+/// request, so a connection that is closed is a client that has gone and no
+/// longer wants the answer.
+pub struct Peer {
+    probe: Option<Probe>,
+}
+
+impl Peer {
+    /// Whether the client closed the connection. Cheap, does not block.
+    pub fn is_gone(&self) -> bool {
+        self.probe.as_ref().is_some_and(|probe| probe())
+    }
+}
 
 /// The connections of one server that are being served, so closing the server
 /// can end them instead of leaving them to a peer's pace.
@@ -304,9 +325,10 @@ impl fmt::Display for Reason {
 
 /// Answers the commands of the connections. Called on the connection's own
 /// thread, which waits for the answer; the result of a [`Command::Panel`] is
-/// the empty string.
+/// the empty string. `peer` tells when the client has gone, so the work for it
+/// can be dropped.
 pub trait Handler: Send + Sync + 'static {
-    fn handle(&self, command: Command) -> Result<String, Reason>;
+    fn handle(&self, command: Command, peer: &Peer) -> Result<String, Reason>;
 }
 
 /// A running door. Dropping it closes it and removes its socket.
@@ -522,6 +544,7 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
         };
         // From here the slot and the count are given back, whatever happens.
         let aborter = stream.aborter();
+        let probe = stream.probe();
         let mut slot = Slot {
             id: 0,
             connections: connections.clone(),
@@ -549,7 +572,7 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
                 // The whole struct moves in (a closure would take only the
                 // stream field, and the slot would be given back at once).
                 let mut served = served;
-                let _ = serve(&mut served.stream, handler.as_ref(), &stop);
+                let _ = serve(&mut served.stream, probe, handler.as_ref(), &stop);
                 let _ = served.stream.finish();
             });
         if spawned.is_err() {
@@ -605,6 +628,7 @@ fn write_err(stream: &mut impl Write, reason: Reason) -> io::Result<()> {
 /// Reads one request, asks the handler and writes the answer.
 fn serve(
     stream: &mut (impl Read + Write),
+    probe: Option<Probe>,
     handler: &dyn Handler,
     stop: &AtomicBool,
 ) -> io::Result<()> {
@@ -644,7 +668,7 @@ fn serve(
     if stop.load(Ordering::SeqCst) {
         return write_err(stream, Reason::Disabled);
     }
-    match handler.handle(command) {
+    match handler.handle(command, &Peer { probe }) {
         Ok(text) => {
             write!(stream, "ok {}\n{text}", text.len())?;
             stream.flush()

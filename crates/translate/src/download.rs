@@ -10,6 +10,9 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::thread;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -96,6 +99,12 @@ fn download_from(
     if store.is_installed() {
         return Ok(());
     }
+    // One writer per partial file: a call that comes while an earlier one
+    // (cancelled, but still waiting for the server) is running waits for it.
+    let _writer = WriterGuard::acquire(store.partial_path(), cancel)?;
+    if store.is_installed() {
+        return Ok(());
+    }
     fs::create_dir_all(store.directory())?;
     let partial = store.partial_path();
     let mut have = store.partial_bytes();
@@ -112,6 +121,42 @@ fn download_from(
         ));
     }
     verify(store, cancel, progress)
+}
+
+/// The partial files being written by this process. The window that started a
+/// download only cancels it on close and does not wait, so a download started
+/// right after may find the old one still waiting for the server.
+static WRITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Holds the right to write one partial file until dropped.
+struct WriterGuard(PathBuf);
+
+impl WriterGuard {
+    /// Waits for the current writer of `path` to finish; gives up with
+    /// `Cancelled` when `cancel` is set meanwhile. The old writer ends within
+    /// `READ_TIMEOUT` of its own cancel.
+    fn acquire(path: PathBuf, cancel: &CancelToken) -> Result<Self, DownloadError> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(DownloadError::Cancelled);
+            }
+            {
+                let mut writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+                if !writing.contains(&path) {
+                    writing.push(path.clone());
+                    return Ok(WriterGuard(path));
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        let mut writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        writing.retain(|path| *path != self.0);
+    }
 }
 
 /// Appends the bytes from `have` on to the partial file; returns its new size.
@@ -157,6 +202,11 @@ fn fetch(
     };
     if !resumed {
         have = 0;
+    }
+    // Before the file is touched: a cancel that came while waiting for the
+    // response must not truncate or extend the partial file.
+    if cancel.is_cancelled() {
+        return Err(DownloadError::Cancelled);
     }
     let mut file = if resumed {
         OpenOptions::new().append(true).open(store.partial_path())?
@@ -448,6 +498,83 @@ mod tests {
         );
         assert!(!store.is_installed());
         assert_eq!(fs::read(store.partial_path()).unwrap(), &BODY[..5]);
+    }
+
+    /// Answers the first request only after `delay`, with the whole body.
+    fn serve_late(delay: Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/model.gguf", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                thread::sleep(delay);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    BODY.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(BODY);
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_new_download_waits_for_a_cancelled_one_that_still_waits_for_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = sha256(BODY);
+        let late = serve_late(Duration::from_millis(600));
+        let (fast, _) = serve(true);
+        let old_done = Arc::new(AtomicUsize::new(0));
+
+        let old_cancel = CancelToken::new();
+        let old = {
+            let (store, cancel, done) =
+                (store(dir.path(), sha), old_cancel.clone(), old_done.clone());
+            thread::spawn(move || {
+                let result = download_from(&late, false, &store, &cancel, &mut |_| {});
+                done.store(1, Ordering::SeqCst);
+                result
+            })
+        };
+        thread::sleep(Duration::from_millis(150));
+        // The window closes: the old download is cancelled, not awaited.
+        old_cancel.cancel();
+
+        let store = store(dir.path(), sha);
+        let mut old_was_done_at_first_progress = None;
+        download_from(&fast, false, &store, &CancelToken::new(), &mut |_| {
+            old_was_done_at_first_progress.get_or_insert(old_done.load(Ordering::SeqCst) == 1);
+        })
+        .unwrap();
+        assert_eq!(old_was_done_at_first_progress, Some(true));
+        assert!(matches!(old.join().unwrap(), Err(DownloadError::Cancelled)));
+        assert_eq!(fs::read(store.path()).unwrap(), BODY);
+    }
+
+    #[test]
+    fn a_cancelled_download_does_not_touch_the_partial_file_after_a_late_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        fs::write(store.partial_path(), &BODY[..8]).unwrap();
+        let url = serve_late(Duration::from_millis(400));
+        let cancel = CancelToken::new();
+        let canceller = cancel.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            canceller.cancel();
+        });
+        let result = download_from(&url, false, &store, &cancel, &mut |_| {});
+        assert!(matches!(result, Err(DownloadError::Cancelled)));
+        assert_eq!(fs::read(store.partial_path()).unwrap(), &BODY[..8]);
     }
 
     #[test]

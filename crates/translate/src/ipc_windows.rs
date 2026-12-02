@@ -33,13 +33,13 @@ use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-    PIPE_WAIT,
+    PIPE_WAIT, PeekNamedPipe,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-use super::{Aborter, Duplex};
+use super::{Aborter, Duplex, Probe};
 
 /// How long a client waits for the server to make its next pipe instance.
 const BUSY_WAIT: Duration = Duration::from_secs(3);
@@ -61,6 +61,22 @@ impl Duplex for File {
         Some(Box::new(move || unsafe {
             CancelIoEx(handle as HANDLE, ptr::null());
             DisconnectNamedPipe(handle as HANDLE);
+        }))
+    }
+
+    fn probe(&self) -> Option<Probe> {
+        // Only used while the pipe is served, which keeps the handle open.
+        let handle = self.as_raw_handle() as usize;
+        // A pipe whose client has closed fails to be peeked (broken pipe).
+        Some(Box::new(move || unsafe {
+            PeekNamedPipe(
+                handle as HANDLE,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ) == 0
         }))
     }
 }
