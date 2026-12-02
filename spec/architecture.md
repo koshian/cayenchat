@@ -149,7 +149,9 @@ Protocols with native media must not route through it.
 
 Local translation of messages (#1162, D098), without GPUI or IRC types
 (MPL-2.0): the PFML3 prompt as segments (`prompt`), the model file and its
-store (`model`), a resumable SHA-256 checked download (`download`), and
+store (`model`), a resumable SHA-256 checked download (`download`; one writer
+per partial file in the process: a download started while a cancelled one is
+still waiting for the server waits for it, #1195), and
 `Translator`, one background thread with a bounded queue that loads the model
 for the first request and drops it when idle. The llama.cpp engine is behind
 the `llama` feature (the `ui` crate's `translation` feature); without it
@@ -161,7 +163,7 @@ model card, and carry a `CancelToken`. The `ui` crate keeps what is shown
 Experimental tab rows; `translate_pair.rs`: the original/translation fields
 and language lists that "translate and send" and the translation window share;
 `translate_dialog.rs`; `translate_panel.rs`: View > Translation Panel, #1171;
-`translate_effect.rs`: the mask and frames of its update effects, #1188, D103).
+`translate_effect.rs`: the mask and frames of its update effects, #1188, D104).
 The `ipc` module is the local door for other programs of the same user (#1179,
 D102): a Unix socket or Windows named pipe reachable by the owner only, one
 request and one answer per connection, a `Handler` trait that the `ui` crate

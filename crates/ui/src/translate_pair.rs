@@ -20,7 +20,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cayenchat_model::display;
-use cayenchat_translate::{CancelToken, Error, Language, MAX_INPUT_BYTES, Request, Translator};
+use cayenchat_translate::{
+    CancelToken, Error, Language, MAX_INPUT_BYTES, ModelId, Request, Translator,
+};
 use gpui::{prelude::*, *};
 
 use crate::dialog;
@@ -89,6 +91,9 @@ pub(crate) struct TranslatePair {
     /// `None`: Japanese and English switch (Japanese into English and the
     /// reverse), which is for those two languages only.
     pub into: Option<Language>,
+    /// The model the requests name (#1189). Starts as the setting of the
+    /// use the pair is for; a change here is this pair's only.
+    pub model: ModelId,
     pub source: Entity<TextInput>,
     pub translated: Entity<TextInput>,
     /// The texts last seen in the fields, to tell a change of text from a
@@ -109,10 +114,12 @@ pub(crate) struct TranslatePair {
     picker_scroll: ScrollHandle,
     /// Several lines are kept; otherwise everything is one line of text.
     multiline: bool,
-    /// A paste is translated at once. Only the translation window does this;
-    /// in "translate and send" a paste waits like typing, so Enter right
-    /// after it still only brings the translation forward.
-    paste_now: bool,
+    /// The translation window itself (not "translate and send"): a paste is
+    /// translated at once (in the dialog it waits like typing, so Enter right
+    /// after it still only brings the translation forward), and the
+    /// translation field's copy and cut are locked while it holds no answer
+    /// to the original (#1188). The dialog's field stays as before.
+    standalone: bool,
     _subscriptions: [Subscription; 3],
 }
 
@@ -131,10 +138,10 @@ impl TranslatePair {
     pub(crate) fn new<H: Host>(
         source: Entity<TextInput>,
         translated: Entity<TextInput>,
-        from: Option<Language>,
-        into: Option<Language>,
+        (from, into): (Option<Language>, Option<Language>),
+        model: ModelId,
         multiline: bool,
-        paste_now: bool,
+        standalone: bool,
         cx: &mut Context<H>,
     ) -> Self {
         let subscriptions = [
@@ -146,6 +153,7 @@ impl TranslatePair {
         Self {
             from,
             into,
+            model,
             source,
             translated,
             seen_source,
@@ -159,7 +167,7 @@ impl TranslatePair {
             picker: None,
             picker_scroll: ScrollHandle::new(),
             multiline,
-            paste_now,
+            standalone,
             _subscriptions: subscriptions,
         }
     }
@@ -176,11 +184,11 @@ impl TranslatePair {
         }
     }
 
-    /// Sets the progress and, with it, whether the translation field may be
-    /// copied from: not while it holds the answer to an older original
-    /// (awaited or failed), whether or not a mask is drawn over it.
+    /// Sets the progress and, in the translation window, with it whether the
+    /// translation field may be copied from: not while it holds the answer to
+    /// an older original (awaited or failed), whether or not a mask is drawn.
     pub(crate) fn set_progress(&mut self, progress: Progress, cx: &mut App) {
-        let locked = !matches!(progress, Progress::Idle);
+        let locked = self.standalone && !matches!(progress, Progress::Idle);
         self.progress = progress;
         self.translated
             .update(cx, |translated, _| translated.set_copy_locked(locked));
@@ -308,7 +316,7 @@ fn pasted<H: Host>(host: &mut H, cx: &mut Context<H>) {
     let Some(pair) = host.pair() else {
         return;
     };
-    if !pair.paste_now || pair.source.read(cx).is_composing() {
+    if !pair.standalone || pair.source.read(cx).is_composing() {
         return;
     }
     // Whether the field's change was seen already or not, it is now: the
@@ -373,7 +381,7 @@ pub(crate) fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
     pair.cancel_running();
     pair.error = None;
     let text = pair.request_text(pair.source.read(cx).text());
-    let (from, into) = (pair.from, pair.into);
+    let (from, into, model) = (pair.from, pair.into, pair.model);
     let token = CancelToken::new();
     if text.len() > MAX_INPUT_BYTES {
         // Over the limit however it would be handled: never copied over.
@@ -407,6 +415,7 @@ pub(crate) fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
         text,
         source: from,
         target: into,
+        model: Some(model),
     };
     let submitted = translator.submit(request, token.clone(), move |result| {
         let _ = done.send(result);
@@ -429,7 +438,7 @@ pub(crate) fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
 /// The longest the update effects take now: 0 when the host asks for none or
 /// the system asks for less motion (or has not yet said).
 fn effect_ms<H: Host>(host: &mut H, cx: &mut Context<H>) -> u32 {
-    if cx.reduce_motion() || !crate::settings_theme::accessibility_known(cx) {
+    if cx.reduce_motion() || !crate::settings_theme::reduce_motion_settled(cx) {
         0
     } else {
         host.animation_ms(cx)
@@ -518,13 +527,14 @@ fn finished<H: Host>(
 }
 
 /// Puts a text that came from outside (#1179, `cayenslate --panel`) into the
-/// original with its languages and translates it now, replacing whatever the
-/// fields held.
+/// original with its languages and model and translates it now, replacing
+/// whatever the fields held.
 pub(crate) fn load<H: Host>(
     host: &mut H,
     text: &str,
     from: Option<Language>,
     into: Option<Language>,
+    model: ModelId,
     cx: &mut Context<H>,
 ) {
     let Some(pair) = host.pair() else {
@@ -532,6 +542,7 @@ pub(crate) fn load<H: Host>(
     };
     pair.from = from;
     pair.into = into;
+    pair.model = model;
     pair.manual = false;
     pair.delay = None;
     // What another program sends is not trusted to display: control
@@ -588,6 +599,21 @@ pub(crate) fn set_language<H: Host>(
             }
         }
     }
+    pair.picker = None;
+    again(host, cx);
+}
+
+/// A new model: the translation is made again with it, like a change of
+/// language (an explicit request, so a hand-edited translation is replaced).
+/// Nothing but this pair changes.
+pub(crate) fn set_model<H: Host>(host: &mut H, model: ModelId, cx: &mut Context<H>) {
+    let Some(pair) = host.pair() else {
+        return;
+    };
+    if pair.model == model {
+        return;
+    }
+    pair.model = model;
     pair.picker = None;
     again(host, cx);
 }

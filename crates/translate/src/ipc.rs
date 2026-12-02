@@ -9,13 +9,15 @@
 //! with a header line, then the bytes it announces:
 //!
 //! ```text
-//! cayenchat-translate/1 <translate|panel> <source|-> <target|-> <bytes>\n<text>
+//! cayenchat-translate/2 <translate|panel> <source|-> <target|-> <model|-> <bytes>\n<text>
 //! ok <bytes>\n<text>
 //! err <reason> <bytes>\n<message>
 //! ```
 //!
-//! `-` is the model's own omission (detect, Japanese/English switching). The
-//! text is UTF-8 and at most [`MAX_INPUT_BYTES`]; a header or length over the
+//! `-` is the omission: for a language the model's own (detect,
+//! Japanese/English switching), for the model the one the app's settings name
+//! for the operation (the default model for `translate`, the translation
+//! window's for `panel`). A model is `0.8b`, `2b`, `8b` or `31b`. The text is UTF-8 and at most [`MAX_INPUT_BYTES`]; a header or length over the
 //! limits is refused before the body is read. The server only calls a
 //! [`Handler`]; what the handler may do (and whether the translation is on)
 //! is decided there, so nothing here loads the model or reads settings.
@@ -27,9 +29,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::{Error, Language, MAX_INPUT_BYTES, Request};
+use crate::{Error, Language, MAX_INPUT_BYTES, ModelId, Request};
 
 #[cfg(unix)]
 #[path = "ipc_unix.rs"]
@@ -58,7 +60,7 @@ mod platform {
         }
     }
 
-    pub(super) fn connect(_: &Path) -> io::Result<Box<dyn Duplex>> {
+    pub(super) fn connect(_: &Path, _: Instant) -> io::Result<Box<dyn Duplex>> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 }
@@ -204,7 +206,7 @@ struct Served {
     _count: Count,
 }
 
-const PROTOCOL: &str = "cayenchat-translate/1";
+const PROTOCOL: &str = "cayenchat-translate/2";
 
 /// Longest header line, in bytes.
 const MAX_HEADER: usize = 128;
@@ -274,7 +276,9 @@ impl Reason {
             Reason::Busy => "too many translations are waiting",
             Reason::BadInput => "the text is empty or too long to translate",
             Reason::Cancelled => "the translation was cancelled",
-            Reason::Engine => "the translation failed",
+            Reason::Engine => {
+                "the translation failed (if the model could not be loaded, for example for lack of memory, choose a smaller one)"
+            }
         }
     }
 }
@@ -563,6 +567,14 @@ fn language_field(field: &str) -> Result<Option<Language>, ()> {
     }
 }
 
+fn model_field(field: &str) -> Result<Option<ModelId>, ()> {
+    if field == "-" {
+        Ok(None)
+    } else {
+        ModelId::from_code(field).map(Some).ok_or(())
+    }
+}
+
 fn read_header(stream: &mut impl Read) -> io::Result<String> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
@@ -598,12 +610,13 @@ fn serve(
 ) -> io::Result<()> {
     let header = read_header(stream)?;
     let fields: Vec<&str> = header.split(' ').collect();
-    let [protocol, operation, source, target, length] = fields[..] else {
+    let [protocol, operation, source, target, model, length] = fields[..] else {
         return write_err(stream, Reason::BadInput);
     };
-    let (Ok(source), Ok(target), Ok(length)) = (
+    let (Ok(source), Ok(target), Ok(model), Ok(length)) = (
         language_field(source),
         language_field(target),
+        model_field(model),
         length.parse::<usize>(),
     ) else {
         return write_err(stream, Reason::BadInput);
@@ -620,6 +633,7 @@ fn serve(
         text,
         source,
         target,
+        model,
     };
     let command = match operation {
         "translate" => Command::Translate(request),
@@ -648,6 +662,8 @@ pub enum ClientError {
     Refused(Reason),
     /// The connection broke or the answer was not understood.
     Io(io::Error),
+    /// CayenChat did not answer within the deadline (#1190).
+    TimedOut(Duration),
 }
 
 impl fmt::Display for ClientError {
@@ -658,6 +674,11 @@ impl fmt::Display for ClientError {
             ),
             ClientError::Refused(reason) => reason.fmt(f),
             ClientError::Io(error) => write!(f, "could not talk to CayenChat: {error}"),
+            ClientError::TimedOut(limit) => write!(
+                f,
+                "CayenChat did not answer within {} minutes",
+                limit.as_secs().div_ceil(60)
+            ),
         }
     }
 }
@@ -674,30 +695,137 @@ pub fn open_panel(path: &Path, request: &Request) -> Result<(), ClientError> {
     call(path, "panel", request).map(|_| ())
 }
 
+/// The longest a caller waits for the whole call, from the connection to the
+/// last byte of the answer. It is one deadline for everything, so an answer
+/// that trickles in does not extend it. The worst honest wait is a first
+/// load of the model plus the running translation and the [`crate::MAX_QUEUED`]
+/// ones ahead, each at most [`crate::MAX_OUTPUT_TOKENS`] tokens: on a slow
+/// CPU, assumed to take about 30 seconds each, so some five minutes, and a large model (#1189)
+/// loads for a minute or more. Ten minutes covers that with room and still
+/// ends a call whose answer never comes.
+pub const CALL_DEADLINE: Duration = Duration::from_secs(10 * 60);
+
+/// How often a connection past its deadline is aborted again.
+const ABORT_REPEAT: Duration = Duration::from_millis(50);
+
+/// Aborts a connection when the deadline passes, and keeps aborting until
+/// it is dropped. Dropping it stops the watch and waits for its thread, so
+/// the abort can never reach a handle that is closed (declare it after the
+/// stream: it is dropped first).
+struct Watchdog {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    fired: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Watchdog {
+    fn start(stream: &dyn Duplex, limit: Duration) -> io::Result<Self> {
+        let abort = stream
+            .aborter()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))?;
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = fired.clone();
+        let thread = thread::Builder::new()
+            .name("translate-ipc-deadline".into())
+            .spawn(move || {
+                // A message or a closed channel means the call has ended.
+                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(limit)
+                {
+                    flag.store(true, Ordering::SeqCst);
+                    // An abort reaches only the I/O that is pending (a
+                    // pipe's `CancelIoEx`), so a read that starts after it
+                    // would wait again: repeat until the call has ended.
+                    loop {
+                        abort();
+                        if !matches!(
+                            stopped.recv_timeout(ABORT_REPEAT),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop: Some(stop),
+            fired,
+            thread: Some(thread),
+        })
+    }
+
+    fn fired(&self) -> bool {
+        self.fired.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 fn call(path: &Path, operation: &str, request: &Request) -> Result<String, ClientError> {
-    let mut stream = platform::connect(path).map_err(|error| match error.kind() {
+    call_within(path, operation, request, CALL_DEADLINE)
+}
+
+fn call_within(
+    path: &Path,
+    operation: &str,
+    request: &Request,
+    limit: Duration,
+) -> Result<String, ClientError> {
+    // One deadline, fixed before anything is waited for.
+    let deadline = Instant::now() + limit;
+    let mut stream = platform::connect(path, deadline).map_err(|error| match error.kind() {
         // Nobody listens (a left-over socket refuses). Anything else (no
         // permission, a peer that is not ours) is a failure of its own.
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
             ClientError::NotRunning(error)
         }
+        // The connection was not made in time (a full backlog).
+        io::ErrorKind::TimedOut => ClientError::TimedOut(limit),
         _ => ClientError::Io(error),
     })?;
+    // Declared after the stream: dropped (and ended) before it closes.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let watchdog = Watchdog::start(stream.as_ref(), remaining).map_err(ClientError::Io)?;
+    let result = exchange(stream.as_mut(), operation, request);
+    // An abort by the deadline shows up as a failed read; say what it was.
+    if watchdog.fired() && !matches!(result, Ok(_) | Err(ClientError::Refused(_))) {
+        return Err(ClientError::TimedOut(limit));
+    }
+    result
+}
+
+/// Sends the request and reads the answer.
+fn exchange(
+    mut stream: &mut dyn Duplex,
+    operation: &str,
+    request: &Request,
+) -> Result<String, ClientError> {
     let code = |language: Option<Language>| language.map_or("-", Language::code);
     let mut message = format!(
-        "{PROTOCOL} {operation} {} {} {}\n",
+        "{PROTOCOL} {operation} {} {} {} {}\n",
         code(request.source),
         code(request.target),
+        request.model.map_or("-", ModelId::code),
         request.text.len()
     )
     .into_bytes();
     message.extend_from_slice(request.text.as_bytes());
-    stream
-        .write_all(&message)
-        .and_then(|()| stream.flush())
-        .map_err(ClientError::Io)?;
+    // A server that refuses at once (`busy`) may close before the request is
+    // written: the answer it left is still read, and the write error is the
+    // fallback when there is none.
+    let sent = stream.write_all(&message).and_then(|()| stream.flush());
     let invalid = |what: &str| ClientError::Io(io::Error::new(io::ErrorKind::InvalidData, what));
-    let header = read_header(&mut stream).map_err(ClientError::Io)?;
+    let header = match (read_header(&mut stream), sent) {
+        (Ok(header), _) => header,
+        (Err(_), Err(error)) | (Err(error), Ok(())) => return Err(ClientError::Io(error)),
+    };
     let fields: Vec<&str> = header.split(' ').collect();
     let (reason, length) = match fields[..] {
         ["ok", length] => (None, length),

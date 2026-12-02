@@ -4832,7 +4832,10 @@ stays in the app (D098); the command and any helper only hand text over.
   connection (header line, then bytes; the format is in the module's
   documentation). `storage::translation_ipc_path` names it:
   `$XDG_RUNTIME_DIR` or the data directory, `/CayenChat/ipc/translate.sock`
-  (the test build's directory in a test build), and
+  (the test build's directory in a test build; when that path would be longer
+  than 100 bytes, which does not fit a socket address (`SUN_LEN`),
+  `/tmp/CayenChat-<uid>/translate.sock`, a directory held to the same owner
+  checks, #1196), and
   `\\.\pipe\CayenChat-translate` on Windows, to which the transport appends
   `-<the user's SID>`. Never TCP, never the network.
 - **Owner only.** The socket's directory is made mode 0700 and must belong to
@@ -4894,6 +4897,26 @@ stays in the app (D098); the command and any helper only hand text over.
   before STDOUT: the model's answer may follow a hostile text, so escape
   sequences, formatting codes and bidirectional controls are removed; line
   breaks stay and nothing is cut.
+- **Deadline (#1190).** The client waits at most `ipc::CALL_DEADLINE` (10
+  minutes) for a whole call, `--panel` included, on Unix and Windows alike. A
+  watchdog thread aborts the connection (the server's own `aborter`: shutdown
+  on Unix, `CancelIoEx` on a pipe) when the time is up, so one deadline covers
+  the connection to the last byte and an answer that trickles in does not
+  extend it; the call then fails with "CayenChat did not answer within 10
+  minutes" on STDERR, exit 1, nothing on STDOUT. The deadline is fixed before
+  the connection is made: on Unix the connect itself is non-blocking and waits
+  no longer than it (a full backlog), and on Windows the wait for a free pipe
+  instance is cut to it. After it passes, the watchdog repeats the abort every
+  50 ms until the call ends, because a pipe's `CancelIoEx` reaches only the I/O
+  that is pending and a read started later (the body after the header) would
+  wait again. The figure is the honest worst case: a first load of the model
+  plus the running translation and 8 queued ones, each at most 768 tokens
+  (assumed about 30 s each on a slow CPU, so some five minutes), and a large model (#1189) loading for a minute or more. A client
+  that gives up leaves the translation it asked for in the app's queue (bounded
+  at 8, one at a time); it is not cancelled by the disconnect. A server that
+  closes at once (`busy`) before the request is written is still read for its
+  answer. Not reproduced on macOS hardware: the cause of the reported silence
+  is open; the deadline guarantees the command ends.
 - **Panel.** A text from outside replaces the original as one undoable edit
   (what was typed can be brought back) and goes through the window's display
   gate (`shown_lines`: controls, formatting codes and bidi controls). A window
@@ -5018,7 +5041,103 @@ stays in the app (D098); the command and any helper only hand text over.
   clipboard; X11 is not worth the special cases); `cayenslate --panel` with the
   user's own shortcut (`spec/development.md`).
 
-## D103 — Update effects of the translation window (#1188)
+## D103 — Four model sizes, one model per use (#1189)
+
+**Status:** Accepted (experimental). Extends D098, D099, D100 and D102.
+
+PLaMo 3 Translate is offered in the four sizes of the publisher's GGUF
+repositories, all Q4_K_M: 0.8B (the default, and the file already on disk),
+2B, 8B and 31B. Each is a `ModelSpec` with its repository commit, file name,
+byte count and SHA-256 read from the repository (`model.rs`; 2B 1,807,203,040
+bytes, 8B 5,280,445,728, 31B 19,526,593,952). The `LICENSE/en` and `LICENSE/ja`
+files of the four repositories have the same SHA-256 at the pinned commits, so
+one consent text serves all of them. No quantization choice and no model of
+the user's own.
+
+- **A model per use.** `experimental.translation_model` (default 0.8B) is the
+  model of received messages and of every use that names none;
+  `translate_send_model` and `translate_panel_model` are `None` (follow the
+  default) or a size. Files without them run the 0.8B as before. They are
+  files of this machine, so a settings import leaves them alone like
+  `translation`. `Request.model` carries the choice: `None` is the caller's to
+  resolve (the app does it from these settings) and the worker reads it as the
+  0.8B.
+- **One translator, one model in memory.** The single worker thread, its queue
+  of 8, the cancellation and the 300 s idle release stay. The worker loads the
+  model a request names; a request for another model drops the loaded one
+  first and then loads. So two uses with the same model share the loaded one,
+  a 31B is never in memory beside an 8B, and a failed load (out of memory)
+  leaves nothing half loaded and the next request for another model works.
+  Cost, accepted: uses with different models that alternate reload each time
+  (about a second for the 0.8B, longer for the large ones). No cache of
+  several models was built; where memory allows, that is a later choice. Sizes
+  shown in the settings are file sizes, not the memory needed: the 31B needs
+  far more memory than its file, and nothing here measures or limits that, so
+  the settings text warns that larger models need much more and are slower.
+- **Stale results.** Unchanged: a result is applied only to the entry or pair
+  that still waits for that very request (its cancel token), so a request made
+  with the old model cannot overwrite the result of the new one. Losing a
+  model file (deleting it in the settings) is per model: the settings window
+  first calls `Translator::release(model)`, which cancels the requests that
+  wait for that model or run with it (whoever made them: received messages,
+  the dialog, the window, the socket; an IPC request has a child of its
+  connection's door token, so the door stays open) and has the worker drop
+  the model if loaded (`release` returns at once and the worker drops the
+  model when its running request has stopped, so the file removal that
+  follows can still meet a loaded model; on Windows that may fail, tracked
+  in #1201). Requests for other
+  models and the translations already shown stay. The window and the dialog
+  stop only if the model they themselves use (the window's may differ from
+  the settings') is the lost one. A process-wide slot lets only one worker
+  hold a loaded model, so a translator dropped while its last request still
+  runs cannot be loaded beside by the next one. Which models are there is kept per model; a use is ready when its own
+  model is (received messages need the default; "translate and send" and the
+  window their own).
+- **Settings.** Select rows for the default model, the model of "translate and
+  send" and of the window ("use the default model" or a size). One row per
+  model in the model list: name, file size, state, progress, and download,
+  cancel, delete, retry, each model independent (separate file, partial file
+  and hash check). Downloads always start from the license text with the
+  model's size, never from selecting a model; a model a use is set to that is
+  not downloaded gets a notice with a "Download…" button instead. The
+  default model can be chosen with the switch on or off. Turning the switch on
+  needs the default model (the license question), but failing, cancelling or
+  deleting any model, the default included, leaves the switch and the other
+  models alone; only the uses of that model wait for it, and the notice offers
+  its download again. A failed row offers "retry", and a row with a partial file
+  (interrupted or failed) offers "delete" to clear it.
+- **Memory.** Before a model is opened the worker refuses one whose estimate
+  (0.8B 1 GiB, 2B 3 GiB, 8B 9 GiB, each above what loading added when seen:
+  0.8 / 2.9 / 8.4 GiB; the 31B, not measured, file + half + 1 GiB) is more than the memory free now (Linux `MemAvailable`, Windows available
+  physical memory; macOS and the BSDs only know the physical total), with an
+  engine error whose text tells to choose a smaller model. It is a guard
+  against paging the machine, not a promise; unknown memory allows the load.
+- **Window.** A "Model" button in the translation window lists the sizes (the
+  ones not downloaded are listed but cannot be taken). Taking one translates
+  again with it, like a change of language (an explicit request, so a
+  hand-edited translation is replaced); it changes that window only and writes
+  no setting. A text that comes from outside (the double copy, the key,
+  `cayenslate --panel`) starts from the window's setting unless it names a
+  model.
+- **Socket and command.** The header of D102 is now
+  `cayenchat-translate/2 <op> <source> <target> <model> <bytes>`; the model is
+  `0.8b|2b|8b|31b` or `-` for the settings' (the default for `translate`, the
+  window's for `panel`). `cayenslate --model` sets it for both operations. A
+  named model that is not downloaded gets `no-model`, never another model;
+  stdout, stderr and the exit codes are otherwise those of D102. The command
+  stays socket-only as in D102: with no running CayenChat it exits 1 with no
+  output. A standalone path that loads the model itself is part of the design
+  study #1192, which also says how `--model` follows there.
+- **Checked.** Hash, size, revision and license of all four from the
+  repositories on 2026-12-02. The real 2B was downloaded (hash checked), loaded
+  and translated with on Linux x86-64, CPU, release build: the four tests of
+  `real_model` passed, 2.9 GiB resident once loaded, 0.5–2.3 s per chat line.
+  The 8B and 31B were not run (the test machine had 15 GB of memory, 6 free)
+  and macOS and Windows were not tried; they are not part of the ordinary
+  tests (`CAYENCHAT_TRANSLATE_MODEL`, see `spec/development.md`). No
+  speed, memory or accuracy of the larger models is promised.
+
+## D104 — Update effects of the translation window (#1188)
 
 **Status:** Accepted (experimental).
 
@@ -5028,9 +5147,8 @@ original and translation without the eye noticing. The translation window
 messages) makes the replacement visible without delaying anything.
 
 - **Original.** A text from outside (`cayenslate --panel`, copy twice) and an
-  explicit paste into the window light up the original's field: the system's
-  accent color (`settings_theme::primary_color`, else the theme's selected
-  color) at 30 % over the field, fading out over at most 500 ms
+  explicit paste into the window light up the original's field: the theme's
+  selection color at 30 % over the field, fading out over at most 500 ms
   (`translate_pair::flash_source`, drawn by the panel with
   `AnimationExt::with_animation` as an overlay that takes no mouse events).
   Typing does not.
@@ -5046,43 +5164,41 @@ messages) makes the replacement visible without delaying anything.
   clipboard or a request. An effect ends by itself when the field's text
   changes (and, for the replacement, its selection), so an edit, a paste or
   a click shows the real text at once without hooks in the editing
-  actions. While an overlay draws, the field keeps no layout for mapping a
-  position to an offset (a click lands at 0) and draws no caret. While the
-  mask stands (the result is not there), the field's own copy and cut do
-  nothing and "Copy translation" / "Copy and close" refuse, so the older
-  translation is never taken for the new one; after the result the full
-  translation can be copied at any moment of the replacement.
+  actions. While an overlay draws, the field keeps the layout of its own
+  text for mapping a click or key to an offset (`wrapped`), so an edit lands
+  where the click was. While the mask stands (the result is not there), the
+  standalone window refuses "Copy translation" / "Copy and close" and locks
+  the field's own copy and cut (see Copy lock), so the older translation is
+  never taken for the new one; after the result the full translation can be
+  copied at any moment of the replacement.
 - **Failure, cancel, stop** clear the mask (`clear_effect`); a new request
   replaces the old mask and an older request's result is dropped by its
   `CancelToken` as before.
 - **Setting.** Experimental > Translation > "Translation animation: longest
-  time (ms)" (`experimental.translate_animation_ms`, default 600, 0 to 2000,
-  steps of 100; `Experimental::animation_ms` keeps a file's value in range).
+  time (ms)" (`experimental.translate_animation_ms`, default 600, 0 to 2000;
+  `Experimental::animation_ms` keeps a file's value in range).
   0, or the OS's reduced-motion setting (`App::reduce_motion`), shows
   everything at once as before. The highlight's color mix and time (30 %,
   500 ms) are constants, not settings; adjust after trying on real screens.
-- **Accepted limit.** The OS's accent color is read through the native-theme
-  layer as the primary button color; where it has none, the theme's
-  selection color stands in. No separate color setting. The build enables no
-  native-theme OS backend feature, so on Linux without one the preset's color
-  is what is read; turning a backend on is a dependency decision of its own.
-- **Review round 1.** The copy of the translation (and "Copy and close") is
-  refused whenever the pair is not idle, so it does not depend on the mask
-  being drawn (0 ms, reduced motion). The system theme (reduced motion and
-  accent color) is read when the window is first wanted, not only on opening
-  the settings; a request that comes before the read ends uses the effects.
-  While an effect is drawn the field keeps the layout of its own text for
-  clicks and keys. A paste lights up the original even when the translation
-  was edited by hand (which is still kept). The setting's number field shows
-  the stored value as typed; the 100 ms step is applied where it is used.
-- **Review round 2.** Copy and cut in the translation field itself are
-  locked by the pair's progress (`TranslatePair::set_progress` sets
-  `TextInput::copy_locked`: one decision for the field, its menu and the
-  buttons), not by the mask. The OS's reduced-motion setting is read apart
-  from the theme (`settings_theme::load_accessibility`, at window opening);
-  until it is known no effect is shown (the translation starts at once). The
-  accent color is the OS's only where the build has an OS backend; without
-  one (this build) the theme's selection color is used
-  (`settings_theme::accent_color`). The number field keeps a typed value
-  (no rounding to the step, which the field's `+` and `-` use), so shown,
-  saved and used values agree.
+
+- **Accent color.** The theme's selection color
+  (`crate::theme::current(cx).selected`); the OS's accent color is not used.
+  Reading it needs a native-theme OS backend feature, a dependency decision
+  that has an issue of its own. No separate color setting.
+- **Reduced motion.** Only the Kit's own reading of the system's setting
+  writes `App::reduce_motion` (`gpui_base::init`, which `gpui_component::init`
+  runs); the app has no reader of its own. Opening the translation window
+  starts it (`settings_theme::ensure_loaded` sets the Kit up as the settings
+  window does). On Linux the portal answers a moment later, so a request in
+  the first moments after that shows no effect; the translation itself
+  starts at once.
+- **Copy lock.** Only the standalone window's translation field is locked
+  while the pair is not idle (`TranslatePair::set_progress` sets
+  `TextInput::copy_locked` when `Host::lock_copy` is true, which only the
+  window's host says). The "translate and send" dialog behaves as before:
+  the field's text can be copied and cut at any time; its send button keeps
+  its own guard.
+- **Number field.** The Kit's number field is used as it is: a typed value
+  is accepted as typed and only kept in 0 to 2000 (`Experimental::animation_ms`);
+  the 100 ms step is the field's `+` and `-`.
+

@@ -170,6 +170,8 @@ fn open_panel(text: String) {
         text,
         source: None,
         target: Some(system_language()),
+        // The app applies the translation window's model of the settings.
+        model: None,
     };
     let _ = ipc::open_panel(&path, &request);
 }

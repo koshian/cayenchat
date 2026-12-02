@@ -119,6 +119,7 @@ mod tests {
             text: text.into(),
             source,
             target: Some(Language::Japanese),
+            model: None,
         }
     }
 
@@ -143,6 +144,7 @@ mod tests {
             text: "a\nb".into(),
             source: None,
             target: None,
+            model: None,
         };
         assert_eq!(
             render(&segments(&asked).unwrap()),

@@ -1478,9 +1478,11 @@ CAYENCHAT_TRANSLATE_DIR=$PWD/target/tmp/models \
   --test real_model -- --ignored --nocapture --test-threads=1
 ```
 
-It downloads the model on the first run (573,126,848 bytes), prints the
-translations and the time of each, and the resident memory before and after
-the model is loaded. This is also how to tell whether a crates.io release of
+It downloads the model on the first run (573,126,848 bytes for the default
+0.8B), prints the translations and the time of each, and the resident memory
+before and after the model is loaded. `CAYENCHAT_TRANSLATE_MODEL=2b` (or `8b`,
+`31b`) runs the same tests with another size (#1189); the files are 1.8, 5.3 and
+19.5 GB, so check the disk and the memory first (D103). This is also how to tell whether a crates.io release of
 `llama-cpp-2` can replace the git commit (D098). For the GUI, build with the
 feature, turn the switch on in Settings → Experimental and accept the license;
 the model goes to `<data directory>/CayenChat/models` (`models` in a test
@@ -1499,13 +1501,18 @@ echo "こんにちは" | cayenslate                  # Japanese into English (th
 echo "Hello"      | cayenslate --from en --to ja
 echo "Hello"      | cayenslate --from auto --to ja   # the language of the text is detected
 echo "Hello"      | cayenslate --panel          # opens it in the translation window, prints nothing
+echo "Hello"      | cayenslate --model 8b       # with the 8B instead of the settings' model
 ```
 
 It reads standard input to the end (at most 2000 bytes of UTF-8) and writes
 the translation and a line break to standard output. `--from` and `--to` take
 the codes of the model card (`ja`, `en`, `zh-hans`, ...; `--from auto` detects).
-When CayenChat is not running, its translation is off or the model is missing,
-it says so on standard error and exits with 1 (2 for a wrong command line).
+`--model 0.8b|2b|8b|31b` names the model (#1189, D103); left out, the app's
+settings decide (the default model, and with `--panel` the translation
+window's). A named model that is not downloaded is an error (never another
+model in its place). When CayenChat is not running, its translation is off or
+the model is missing, it says so on standard error and exits with 1 (2 for a
+wrong command line, an unknown model included).
 
 - **Linux:** the Debian package makes `/usr/bin/cayenslate`. With another
   package, `ln -s cayenchat /usr/local/bin/cayenslate`. A shortcut for the
@@ -1550,12 +1557,12 @@ In Settings, Experimental, "Shortcut" is the double copy until you record a key 
 
 Linux has no helper; bind a desktop shortcut to the commands above.
 
-Update effects of the translation window (#1188, D103): a text from outside or
-a paste lights up the original (the system accent color, about 500 ms), and
+Update effects of the translation window (#1188, D104): a text from outside or
+a paste lights up the original (the theme's selection color, about 500 ms), and
 the translation field shows `*` for each grapheme of the original (white space
 kept) until the result is there, then is replaced by it grapheme by grapheme
 from the start. Settings > Experimental > "Translation animation: longest time
-(ms)" (default 600, 0 to 2000 in steps of 100) caps both; 0 and the OS's
+(ms)" (default 600, 0 to 2000; the field's `+` and `-` step by 100) caps both; 0 and the OS's
 reduced-motion setting turn them off. Tests: `cargo test -p cayenchat-ui
 translate` (the pure part is `translate_effect`).
 

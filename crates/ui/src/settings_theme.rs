@@ -148,80 +148,58 @@ pub fn refresh(cx: &mut App) {
     }
 }
 
-/// Reads the system theme once if nothing has yet, for what is drawn outside
-/// the settings (the translation window's accent color and the OS's reduced
-/// motion setting, #1188). A later change of appearance reloads it as before.
-pub fn ensure_loaded(cx: &mut App) {
-    if !cx.has_global::<NativeSettingsTheme>() {
-        refresh(cx);
+/// When the Kit was first set up for the translation window.
+struct KitOpened(std::time::Instant);
+impl Global for KitOpened {}
+
+/// How long the system's reduced-motion answer is given to arrive (on Linux
+/// the portal answers over D-Bus a moment after the Kit starts).
+const REDUCE_MOTION_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Sets the Kit up if nothing has yet, for the translation window (#1188): the
+/// Kit reads the system's reduced-motion setting into `App::reduce_motion`
+/// when it starts (`gpui_base::init`), and that is the only writer of the
+/// flag. The settings window does the same on opening (`sync_kit`).
+pub fn ensure_kit(cx: &mut App) {
+    if !cx.has_global::<KitOpened>() {
+        cx.set_global(KitOpened(std::time::Instant::now()));
     }
-    load_accessibility(cx);
+    sync_kit(cx);
 }
 
-/// Whether the system's accessibility settings were read yet.
-#[derive(Default)]
-struct Accessibility {
-    known: bool,
-}
-impl Global for Accessibility {}
-
-/// Reads the OS's reduced-motion setting once, apart from the theme (the
-/// theme read may fail or come from a build without an OS backend, and the
-/// setting must not depend on it). Until it is known `known` is false.
-fn load_accessibility(cx: &mut App) {
-    // The tests install the settings themselves (see `refresh`).
-    if cfg!(test) || cx.has_global::<Accessibility>() {
-        return;
-    }
-    cx.set_global(Accessibility::default());
-    #[cfg(target_os = "windows")]
-    crate::process_mta::keep();
-    let read = cx.background_spawn(async { native_theme::AccessibilityPreferences::from_system() });
-    cx.spawn(async move |cx| {
-        let preferences = read.await;
-        cx.update(|cx| {
-            cx.set_reduce_motion(preferences.reduce_motion);
-            cx.global_mut::<Accessibility>().known = true;
-        });
-    })
-    .detach();
-}
-
-/// Whether the reduced-motion setting of the system is known, so an effect
-/// may be shown (before that the answer would be a guess).
-pub fn accessibility_known(cx: &App) -> bool {
-    cfg!(test) || cx.try_global::<Accessibility>().is_some_and(|a| a.known)
+/// Whether the Kit had time to read the system's reduced-motion setting, so
+/// an effect may be shown (before that the answer would be a guess).
+pub fn reduce_motion_settled(cx: &App) -> bool {
+    cfg!(test)
+        || cx
+            .try_global::<KitOpened>()
+            .is_some_and(|opened| opened.0.elapsed() >= REDUCE_MOTION_WAIT)
 }
 
 fn finish(result: native_theme::Result<SystemTheme>, cx: &mut App) {
-    let variants = match result {
-        Ok(system) => {
-            // What the system asks for, for every animation of the app.
-            cx.set_reduce_motion(system.accessibility.reduce_motion);
-            Some([
-                Variant::new(
-                    system.light,
-                    &system.name,
-                    false,
-                    system.accessibility.reduce_transparency,
-                ),
-                Variant::new(
-                    system.dark,
-                    &system.name,
-                    true,
-                    system.accessibility.reduce_transparency,
-                ),
-            ])
-        }
+    let cache = cx.global_mut::<NativeSettingsTheme>();
+    cache.loading = false;
+    cache.generation = cache.generation.wrapping_add(1);
+    cache.variants = match result {
+        Ok(system) => Some([
+            Variant::new(
+                system.light,
+                &system.name,
+                false,
+                system.accessibility.reduce_transparency,
+            ),
+            Variant::new(
+                system.dark,
+                &system.name,
+                true,
+                system.accessibility.reduce_transparency,
+            ),
+        ]),
         Err(error) => {
             log::warn!("Could not load native settings theme; using app colors: {error}");
             None
         }
     };
-    let cache = cx.global_mut::<NativeSettingsTheme>();
-    cache.loading = false;
-    cache.generation = cache.generation.wrapping_add(1);
-    cache.variants = variants;
     cx.refresh_windows();
 }
 
@@ -272,19 +250,6 @@ pub fn input_palette(cx: &App) -> crate::theme::Theme {
         palette.text_selection = color(native.input.selection_background);
     }
     palette
-}
-
-/// The system's accent color, or the app theme's selection color where the
-/// system gives none. `native-theme` is built without its OS backends (see
-/// `Cargo.toml`), so what `current` holds there is a preset, not the
-/// system's: it is not taken for the accent.
-pub fn accent_color(cx: &App) -> Hsla {
-    const OS_COLORS: bool = false;
-    if OS_COLORS {
-        primary_color(cx)
-    } else {
-        crate::theme::current(cx).selected.into()
-    }
 }
 
 /// The fill of a primary button, for controls that should look as active.
