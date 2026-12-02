@@ -1699,44 +1699,36 @@ fn losing_a_model_ends_only_the_requests_that_use_it(cx: &mut TestAppContext) {
     });
 }
 
-/// A text from outside that came before the reduced-motion setting was read
-/// gets its effects when it is (#1218): the highlight and, with the request
-/// running or done, the mask or its replacement.
+/// A text from outside that opens the window for the first time shows its
+/// effects when the system and the setting allow them, without waiting for
+/// anything (#1218): only `App::reduce_motion` and the longest time decide.
 #[gpui::test]
-fn late_effects_show_the_highlight_and_the_mask_over_the_request(cx: &mut TestAppContext) {
-    for finished in [false, true] {
-        let (chat, cx, _, panel) = open_panel(cx);
-        set_animation(&chat, 600, cx);
+fn the_first_window_of_a_text_from_outside_shows_effects_unless_off(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::Command;
+    for (ms, reduce_motion, shown) in [(600, false, true), (600, true, false), (0, false, false)] {
+        let (chat, cx) = open_chat(
+            cx,
+            settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        set_animation(&chat, ms, cx);
+        cx.update(|_, cx| cx.set_reduce_motion(reduce_motion));
+        assert!(chat.read_with(cx, |chat, _| chat.translate_panel.is_none()));
+        ipc_answer(&chat, Command::Panel(ipc_request("first")), cx).unwrap();
+        let panel = chat
+            .read_with(cx, |chat, _| chat.translate_panel)
+            .expect("the window opens");
         let (_, translated) = panel_inputs(panel, cx);
-        // Loaded while the answer was not in: no effect.
-        cx.update(|_, cx| cx.set_reduce_motion(true));
-        panel
-            .update(cx, |panel, _, cx| {
-                translate_pair::load(
-                    panel,
-                    "ab c",
-                    None,
-                    Some(Language::English),
-                    ModelId::default(),
-                    cx,
-                )
-            })
-            .unwrap();
-        if finished {
-            settle_panel(panel, cx);
-        }
-        assert_eq!(overlay_of(&translated, cx), None);
-        // The answer came: not reduced.
-        cx.update(|_, cx| cx.set_reduce_motion(false));
-        panel
-            .update(cx, |panel, _, cx| {
-                translate_pair::start_late_effects(panel, cx)
-            })
-            .unwrap();
-        let highlighted = panel
+        let lit = panel
             .read_with(cx, |panel, _| panel.pair_for_test().highlight.is_some())
             .unwrap();
-        assert!(highlighted);
-        assert!(overlay_of(&translated, cx).is_some_and(|text| text.contains('*')));
+        assert_eq!(lit, shown, "highlight (ms {ms}, reduce {reduce_motion})");
+        assert_eq!(
+            overlay_of(&translated, cx).is_some(),
+            shown,
+            "mask (ms {ms}, reduce {reduce_motion})"
+        );
+        settle_panel(panel, cx);
+        assert_eq!(text_of(&translated, cx), "en:first");
     }
 }

@@ -1051,7 +1051,6 @@ dependencies = [
  "embed-resource",
  "futures-channel",
  "futures-util",
- "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",

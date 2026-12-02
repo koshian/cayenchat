@@ -5247,27 +5247,21 @@ messages) makes the replacement visible without delaying anything.
 - **Accent color.** The OS accent color (`settings_theme::accent`, D105),
   or the theme's selection color (`crate::theme::current(cx).selected`) when
   it is not available. No separate color setting.
-- **Reduced motion.** The Kit's own reading of the system's setting writes
-  `App::reduce_motion` (`gpui_base::init`, which `gpui_component::init`
-  runs); on Linux the app's reading below writes it too. The Kit is set up as the settings window does
-  (`settings_theme::ensure_kit`) when the translation is switched on (with the
-  socket, `sync_translate_ipc`; #1218) and whenever the window is wanted.
-  No effect shows before the setting has been read
-  (`settings_theme::reduce_motion_settled`): on macOS and Windows the read is
-  synchronous, and `ensure_kit` reads it again each time the window is wanted
-  (`gpui_base::apply_system_reduce_motion`), since nothing follows a change
-  made while the app runs; on Linux the portal answers over D-Bus, and the
-  app reads the setting itself, once, and writes `App::reduce_motion` and
-  the fact that the answer is in (success or not) from that one answer,
-  instead of guessing a time; it follows the portal's change signal from before the read, so a change
-  during the read wins over the read's older value (a change that lands
-  between the Kit's subscription and the app's is an accepted limitation;
-  the Kit's own reading may land before or after, with the same value). A text
-  from outside that arrives before the answer (a few milliseconds after the
-  switch-on) is translated at once; its effects (highlight, mask, or the
-  replacement when the result is already in) start when the answer comes
-  (`translate_pair::await_late_effects`), unless a later request, an edit of
-  either field, a failure or a cancel has replaced that request meanwhile.
+- **Reduced motion.** Only the Kit's own reading of the system's setting
+  writes `App::reduce_motion` (`gpui_base::init`, which `gpui_component::init`
+  runs); the app has no reader of its own. Opening the translation window
+  starts it (`settings_theme::ensure_kit` sets the Kit up as the settings
+  window does). Whether an effect shows is decided only by
+  `App::reduce_motion` and the longest time when it starts; nothing waits
+  for the setting to be read and no effect is held back (#1218; this
+  withdraws #1191's "no effect until the setting is read"). On macOS and
+  Windows the Kit reads it on the spot, so the first window already has the
+  right value. On Linux the portal answers over D-Bus a moment later: an
+  effect that starts before the answer shows with the default (no
+  reduction), so someone who has reduced motion on may see the effects once
+  when the window is first opened just after the app starts. The translation,
+  the result and Copy are not affected. Order races between the Kit's
+  answers and later signals are the Kit's matter, not handled here.
 - **Copy lock.** Only the standalone window's translation field is locked
   while the pair is not idle (`TranslatePair::set_progress` sets
   `TextInput::copy_locked` when `Host::lock_copy` is true, which only the

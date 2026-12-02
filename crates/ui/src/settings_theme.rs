@@ -153,33 +153,11 @@ pub fn refresh(cx: &mut App) {
     }
 }
 
-/// Marks that the Kit was set up for the translation window.
-struct KitOpened;
-impl Global for KitOpened {}
-
-/// Set once the portal has answered (or failed to) about reduced motion.
-#[cfg(target_os = "linux")]
-struct ReduceMotionAnswered;
-#[cfg(target_os = "linux")]
-impl Global for ReduceMotionAnswered {}
-
 /// Sets the Kit up if nothing has yet, for the translation window (#1188): the
 /// Kit reads the system's reduced-motion setting into `App::reduce_motion`
-/// when it starts (`gpui_base::init`); on Linux the app reads it too (below),
-/// and both write the flag. The settings window does the same on opening
-/// (`sync_kit`).
+/// when it starts (`gpui_base::init`), and that is the only writer of the
+/// flag. The settings window does the same on opening (`sync_kit`).
 pub fn ensure_kit(cx: &mut App) {
-    if !cx.has_global::<KitOpened>() {
-        cx.set_global(KitOpened);
-        #[cfg(target_os = "linux")]
-        watch_reduce_motion_answer(cx);
-    }
-    // macOS and Windows read the setting synchronously but never follow it,
-    // so read it again each time the window is wanted (#1218).
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    if !cfg!(test) {
-        gpui_base::apply_system_reduce_motion(cx);
-    }
     sync_kit(cx);
     // Where the portal is the source of the accent (`desktop`, kept current by
     // its change signal), nothing is read here. Elsewhere the native theme is
@@ -190,89 +168,6 @@ pub fn ensure_kit(cx: &mut App) {
     if !cx.has_global::<NativeSettingsTheme>() {
         refresh(cx);
     }
-}
-
-/// On Linux the portal answers over D-Bus a moment after the Kit starts, and
-/// the Kit gives no sign of it. So the app reads the setting itself, once,
-/// and writes the value and the fact that it is in from the same answer
-/// (success or not), so no time is guessed and the two cannot disagree. It
-/// then follows the portal's change signal; the Kit's own reading may land
-/// before or after, with the same value, and never overrides the app's.
-#[cfg(target_os = "linux")]
-fn watch_reduce_motion_answer(cx: &mut App) {
-    use ashpd::desktop::settings::Settings;
-    use futures_util::{FutureExt as _, StreamExt as _};
-    if cfg!(test) {
-        return;
-    }
-    const NAMESPACE: &str = "org.freedesktop.appearance";
-    const KEY: &str = "reduced-motion";
-    cx.spawn(async move |cx| {
-        // The portal's value: 1 asks for reduced motion, 0 states no wish.
-        let settings = Settings::new().await.ok();
-        // Follow the signal before reading, so a change that lands during the
-        // read is not overwritten by the older value the read returns.
-        let mut changes = match &settings {
-            Some(settings) => settings
-                .receive_setting_changed_with_args::<u32>(NAMESPACE, KEY)
-                .await
-                .ok(),
-            None => None,
-        };
-        let mut current = match &settings {
-            Some(settings) => settings.read::<u32>(NAMESPACE, KEY).await.ok(),
-            None => None,
-        };
-        if let Some(changes) = changes.as_mut() {
-            while let Some(Some(Ok(newer))) = changes.next().now_or_never() {
-                current = Some(newer);
-            }
-        }
-        cx.update(|cx| {
-            if let Some(current) = current {
-                cx.set_reduce_motion(current == 1);
-            }
-            cx.set_global(ReduceMotionAnswered);
-        });
-        let mut changes = changes?;
-        while let Some(Ok(preference)) = changes.next().await {
-            cx.update(|cx| cx.set_reduce_motion(preference == 1));
-        }
-        Some(())
-    })
-    .detach();
-}
-
-/// Calls `then` once the reduced-motion setting has been read, if it has not
-/// been yet (#1218); `None` when it has (or never will be).
-pub fn when_reduce_motion_settled<H: 'static>(
-    cx: &mut Context<H>,
-    then: impl Fn(&mut H, &mut Context<H>) + 'static,
-) -> Option<Subscription> {
-    #[cfg(target_os = "linux")]
-    if !reduce_motion_settled(cx) && cx.has_global::<KitOpened>() {
-        return Some(cx.observe_global::<ReduceMotionAnswered>(then));
-    }
-    // Elsewhere nothing is awaited.
-    #[cfg(not(target_os = "linux"))]
-    let _ = (cx, then);
-    None
-}
-
-/// Whether the system's reduced-motion setting has been read, so an effect may
-/// be shown (before that the answer would be a guess). Elsewhere the setting
-/// is read at once or never.
-pub fn reduce_motion_settled(cx: &App) -> bool {
-    if cfg!(test) {
-        return true;
-    }
-    if !cx.has_global::<KitOpened>() {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    return cx.has_global::<ReduceMotionAnswered>();
-    #[cfg(not(target_os = "linux"))]
-    true
 }
 
 fn finish(result: native_theme::Result<SystemTheme>, cx: &mut App) {
