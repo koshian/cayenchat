@@ -5187,10 +5187,9 @@ messages) makes the replacement visible without delaying anything.
   everything at once as before. The highlight's color mix and time (30 %,
   500 ms hold + 500 ms fade) are constants, not settings.
 
-- **Accent color.** The theme's selection color
-  (`crate::theme::current(cx).selected`); the OS's accent color is not used.
-  Reading it needs a native-theme OS backend feature, a dependency decision
-  that has an issue of its own. No separate color setting.
+- **Accent color.** The OS accent color (`settings_theme::accent`, D105),
+  or the theme's selection color (`crate::theme::current(cx).selected`) when
+  it is not available. No separate color setting.
 - **Reduced motion.** Only the Kit's own reading of the system's setting
   writes `App::reduce_motion` (`gpui_base::init`, which `gpui_component::init`
   runs); the app has no reader of its own. Opening the translation window
@@ -5208,3 +5207,32 @@ messages) makes the replacement visible without delaying anything.
   is accepted as typed and only kept in 0 to 2000 (`Experimental::animation_ms`);
   the 100 ms step is the field's `+` and `-`.
 
+
+## D105 — native-theme reads the OS: portal, macOS and Windows backends (#1202)
+
+2026-12-02. D019 meant the settings window to take the OS's colors and fonts,
+but `native-theme` had `default-features = false` since 0.5.7, so
+`SystemTheme::from_system()` returned preset values. `crates/ui` now enables
+`native-theme`'s `linux-portal`, `macos` and `windows` features (not `native`).
+
+- **Dependencies.** Cargo.lock gains no crate: `ashpd` 0.13, `zbus`,
+  `async-io`, `objc2*`, `block2`, `windows` and `windows-version` were already
+  in the build through GPUI. `linux-kde` is left out because it alone adds
+  `configparser`; KDE Plasma 6 is expected to answer the portal's
+  `org.freedesktop.appearance`. Add `linux-kde` if a KDE check shows the
+  accent missing. Licenses are those of the crates already built.
+- **Reach.** The settings window and dialogs draw with the OS's colors and
+  fonts (D019's intent), through `settings_theme`; the app's own chat palette
+  is untouched, and the Kit is still only used where `settings_theme::current`
+  is `Some`.
+- **Translation highlight.** The original's highlight uses
+  `settings_theme::accent` (the OS accent color, at the same 30 % mix) and
+  falls back to the theme's selection color while the native theme is not
+  loaded or its reading failed. `ensure_kit` starts the one background read
+  when the translation window is first wanted, so the first highlight may
+  still use the selection color. The read never runs on the UI thread
+  (macOS aside, as before). If a platform cannot give an accent, the resolved
+  theme holds the preset's accent, which is used instead.
+- **Verification.** Linux build, clippy and tests. Accent changes on GNOME and
+  KDE portals, macOS and Windows, and the settings window's look there, need a
+  person. Binary size and startup were not measured.

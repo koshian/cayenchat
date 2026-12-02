@@ -165,6 +165,15 @@ pub fn ensure_kit(cx: &mut App) {
         cx.set_global(KitOpened(std::time::Instant::now()));
     }
     sync_kit(cx);
+    // The highlight takes the system's accent color, so read the native theme
+    // once, in the background (a later change of the light or dark mode
+    // re-reads it, see `theme::apply`).
+    if cx
+        .try_global::<NativeSettingsTheme>()
+        .is_none_or(|cache| cache.variants.is_none() && cache.generation == 0)
+    {
+        refresh(cx);
+    }
 }
 
 /// Whether the Kit had time to read the system's reduced-motion setting, so
@@ -213,6 +222,12 @@ fn variant(cx: &App) -> Option<&Variant> {
 
 pub fn current(cx: &App) -> Option<&ResolvedTheme> {
     variant(cx).map(|v| &v.resolved)
+}
+
+/// The system's accent color for the current light or dark variant, once the
+/// native theme is loaded (`None` before that, or when reading it failed).
+pub fn accent(cx: &App) -> Option<Hsla> {
+    current(cx).map(|theme| color(theme.defaults.accent_color).into())
 }
 
 pub fn color(value: native_theme_gpui::Rgba) -> Rgba {

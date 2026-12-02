@@ -265,7 +265,8 @@ impl Render for TranslatePanel {
         // in the theme's selection color, which fades out. It is drawn over
         // the field and takes no mouse events.
         let highlight = self.pair.highlight.filter(|h| h.active()).map(|h| {
-            let accent: Hsla = crate::theme::current(cx).selected.into();
+            let accent: Hsla = crate::settings_theme::accent(cx)
+                .unwrap_or_else(|| crate::theme::current(cx).selected.into());
             let id = ("translate-panel-highlight", h.serial);
             div().id(id).absolute().inset_0().with_animation(
                 id,
