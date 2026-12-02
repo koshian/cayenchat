@@ -5151,12 +5151,13 @@ original and translation without the eye noticing. The translation window
 (only it: not "translate and send", not the translation of received
 messages) makes the replacement visible without delaying anything.
 
-- **Original.** A text from outside (`cayenslate --panel`, copy twice) and an
-  explicit paste into the window light up the original's field: the theme's
-  selection color at 30 % over the field, fading out over at most 500 ms
-  (`translate_pair::flash_source`, drawn by the panel with
-  `AnimationExt::with_animation` as an overlay that takes no mouse events).
-  Typing does not.
+- **Original.** A text from outside (`cayenslate --panel`, copy twice) lights
+  up the original's field: the theme's selection color at 30 % over the field,
+  held for 500 ms, then faded out over 500 ms (`translate_pair::flash_source`,
+  drawn by the panel with `AnimationExt::with_animation` as an overlay that
+  takes no mouse events). The setting only turns it off (0), it does not
+  shorten it. Typing and pasting do not light it: the eye is on the window
+  already (the maintainer's try on a real screen).
 - **Translation.** From the start of a request the field draws a mask: one `*`
   per grapheme of the request's text, white space (`char::is_whitespace`)
   kept. The moment the result is known it is put into the field as always,
@@ -5184,7 +5185,7 @@ messages) makes the replacement visible without delaying anything.
   `Experimental::animation_ms` keeps a file's value in range).
   0, or the OS's reduced-motion setting (`App::reduce_motion`), shows
   everything at once as before. The highlight's color mix and time (30 %,
-  500 ms) are constants, not settings; adjust after trying on real screens.
+  500 ms hold + 500 ms fade) are constants, not settings.
 
 - **Accent color.** The theme's selection color
   (`crate::theme::current(cx).selected`); the OS's accent color is not used.

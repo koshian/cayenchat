@@ -22,6 +22,7 @@ use crate::input::TextInput;
 use crate::localization::{Key, Localizer};
 use crate::os_text::WindowOsText;
 use crate::theme::Theme;
+use crate::translate_effect;
 use crate::translate_pair::{self, Host, Side, StatusKind, TranslatePair};
 use crate::translation::{self, Use};
 use crate::{ChatWindow, FocusNextField, FocusPreviousField};
@@ -269,7 +270,11 @@ impl Render for TranslatePanel {
             div().id(id).absolute().inset_0().with_animation(
                 id,
                 Animation::new(h.duration),
-                move |d, delta| d.bg(accent.opacity(HIGHLIGHT_MIX * (1. - delta).powi(2))),
+                move |d, delta| {
+                    d.bg(accent.opacity(
+                        HIGHLIGHT_MIX * translate_effect::highlight_strength(delta),
+                    ))
+                },
             )
         });
         let can_swap = translate_pair::swapped(self.pair.from, self.pair.into).is_some();

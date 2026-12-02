@@ -1347,7 +1347,7 @@ fn the_dialogs_translation_field_can_be_copied_and_cut_while_it_awaits_an_answer
 }
 
 #[gpui::test]
-fn a_paste_lights_up_the_original_even_when_the_translation_was_edited(cx: &mut TestAppContext) {
+fn a_paste_does_not_light_up_the_original(cx: &mut TestAppContext) {
     let (chat, cx, _, panel) = open_panel(cx);
     set_animation(&chat, 600, cx);
     let (source, translated) = panel_inputs(panel, cx);
@@ -1357,19 +1357,15 @@ fn a_paste_lights_up_the_original_even_when_the_translation_was_edited(cx: &mut 
     settle_panel(panel, cx);
     translated.update(cx, |input, cx| input.set_text("Manual draft", cx));
     cx.run_until_parked();
-    let serial = |panel: Panel, cx: &mut VisualTestContext| {
-        panel
-            .read_with(cx, |panel, _| {
-                panel.pair_for_test().highlight.map(|h| h.serial)
-            })
-            .unwrap()
-    };
-    let before = serial(panel, cx);
     source.update_in(cx, |input, window, cx| {
         input.insert_pasted("two", window, cx)
     });
     settle_panel(panel, cx);
-    assert!(serial(panel, cx) > before);
+    panel
+        .read_with(cx, |panel, _| {
+            assert!(panel.pair_for_test().highlight.is_none())
+        })
+        .unwrap();
     assert_eq!(text_of(&translated, cx), "Manual draft", "still protected");
 }
 
@@ -1440,7 +1436,7 @@ fn editing_the_translation_ends_the_effect_and_keeps_the_text(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn only_a_text_from_outside_or_a_paste_lights_up_the_original(cx: &mut TestAppContext) {
+fn only_a_text_from_outside_lights_up_the_original(cx: &mut TestAppContext) {
     let (chat, cx, _, panel) = open_panel(cx);
     set_animation(&chat, 600, cx);
     let (source, _) = panel_inputs(panel, cx);
@@ -1456,12 +1452,12 @@ fn only_a_text_from_outside_or_a_paste_lights_up_the_original(cx: &mut TestAppCo
     cx.executor().advance_clock(AUTO_UPDATE_DELAY * 2);
     settle_panel(panel, cx);
     assert_eq!(highlight(panel, cx), None);
-    // A paste does.
+    // A paste does not.
     source.update_in(cx, |input, window, cx| input.insert_pasted("p", window, cx));
     settle_panel(panel, cx);
-    let first = highlight(panel, cx);
-    assert!(first.is_some());
-    // The same text from outside again does, as a new one.
+    assert_eq!(highlight(panel, cx), None);
+    let first = None;
+    // A text from outside does, and again as a new one.
     let request = cayenchat_translate::Request {
         text: "same".into(),
         source: None,

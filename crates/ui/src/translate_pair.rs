@@ -323,8 +323,7 @@ fn pasted<H: Host>(host: &mut H, cx: &mut Context<H>) {
     // late notification must not start a wait that cancels this request.
     pair.seen_source = pair.source.read(cx).text().to_owned();
     pair.delay = None;
-    // The paste is shown whether or not it is translated.
-    flash_source(host, cx);
+    // No highlight: the eye is on the window already.
     let Some(pair) = host.pair() else {
         return;
     };
@@ -451,7 +450,7 @@ fn clear_effect<H: 'static>(pair: &TranslatePair, cx: &mut Context<H>) {
         .update(cx, |translated, cx| translated.clear_overlay(cx));
 }
 
-/// Highlights the original (#1188): a text came from outside, or was pasted.
+/// Highlights the original (#1188): a text came from outside.
 fn flash_source<H: Host>(host: &mut H, cx: &mut Context<H>) {
     let duration = translate_effect::highlight_duration(effect_ms(host, cx));
     let Some(pair) = host.pair() else {

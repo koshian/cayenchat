@@ -13,8 +13,10 @@ use std::time::Duration;
 
 use unicode_segmentation::UnicodeSegmentation;
 
-/// The longest the original's highlight lasts, whatever the setting.
-const HIGHLIGHT_MS: u32 = 500;
+/// How long the original's highlight stays at full strength.
+const HIGHLIGHT_HOLD_MS: u32 = 500;
+/// How long it then takes to fade out.
+const HIGHLIGHT_FADE_MS: u32 = 500;
 /// The shortest the replacement lasts (before the setting caps it).
 const REPLACE_MIN_MS: u32 = 200;
 /// Milliseconds the replacement takes for each grapheme.
@@ -45,9 +47,23 @@ pub(crate) fn replace_duration(max_ms: u32, graphemes: usize) -> Duration {
     Duration::from_millis(u64::from(wanted.min(max_ms)))
 }
 
-/// How long the original's highlight lasts at most `max_ms`.
+/// How long the original's highlight lasts: held, then faded out. The setting
+/// only turns it off (0); it does not shorten it, or it could not be seen.
 pub(crate) fn highlight_duration(max_ms: u32) -> Duration {
-    Duration::from_millis(u64::from(HIGHLIGHT_MS.min(max_ms)))
+    if max_ms == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(u64::from(HIGHLIGHT_HOLD_MS + HIGHLIGHT_FADE_MS))
+}
+
+/// The highlight's strength at `delta` (0 to 1) of its duration: 1 while held,
+/// then falling to 0.
+pub(crate) fn highlight_strength(delta: f32) -> f32 {
+    let hold = HIGHLIGHT_HOLD_MS as f32 / (HIGHLIGHT_HOLD_MS + HIGHLIGHT_FADE_MS) as f32;
+    if delta <= hold {
+        return 1.;
+    }
+    (1. - (delta - hold) / (1. - hold)).clamp(0., 1.)
 }
 
 /// How many graphemes are replaced after `elapsed` of `duration`, of `total`.
@@ -106,9 +122,13 @@ mod tests {
         assert_eq!(replace_duration(2000, 1000), ms(2000));
         assert_eq!(replace_duration(0, 10), ms(0));
         assert_eq!(replace_duration(2000, usize::MAX), ms(2000));
-        assert_eq!(highlight_duration(600), ms(500));
-        assert_eq!(highlight_duration(300), ms(300));
+        assert_eq!(highlight_duration(600), ms(1000));
+        assert_eq!(highlight_duration(100), ms(1000));
         assert_eq!(highlight_duration(0), ms(0));
+        assert_eq!(highlight_strength(0.), 1.);
+        assert_eq!(highlight_strength(0.5), 1.);
+        assert!((highlight_strength(0.75) - 0.5).abs() < 1e-6);
+        assert_eq!(highlight_strength(1.), 0.);
     }
 
     #[test]
