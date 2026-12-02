@@ -648,3 +648,122 @@ mod deadline {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
+
+/// The server's side against peers that are slow or silent (#1207). Verified
+/// on Unix only; the Windows transport shares the logic through `Watchdog`
+/// but is not run here.
+#[cfg(unix)]
+mod server_limits {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    const SHORT: Limits = Limits {
+        receive: Duration::from_millis(300),
+        send: Duration::from_millis(300),
+    };
+
+    struct Slow(Duration, usize);
+
+    impl Handler for Slow {
+        fn handle(&self, _: Command, _: &Peer) -> Result<String, Reason> {
+            thread::sleep(self.0);
+            Ok("x".repeat(self.1))
+        }
+    }
+
+    fn open(directory: &Path, handler: impl Handler) -> (Server, std::path::PathBuf) {
+        let path = endpoint(directory);
+        let server =
+            Server::start_unless(&path, Arc::new(handler), RELEASE_WAIT, || false, SHORT).unwrap();
+        (server, path)
+    }
+
+    /// Connections the server at `path` is still serving.
+    fn served(path: &Path) -> usize {
+        let active = PREVIOUS.lock().unwrap().get(path).cloned().unwrap();
+        active.state.lock().unwrap().connections
+    }
+
+    fn wait_until_free(path: &Path) {
+        let limit = Instant::now() + Duration::from_secs(5);
+        while served(path) > 0 && Instant::now() < limit {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(served(path), 0, "connection slots were not given back");
+    }
+
+    #[test]
+    fn a_silent_peer_is_ended_and_its_slot_given_back() {
+        let directory = tempdir().unwrap();
+        let (server, path) = open(directory.path(), Slow(Duration::ZERO, 2));
+        let mut peers: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| UnixStream::connect(&path).unwrap())
+            .collect();
+        wait_until_free(&path);
+        // The server closed them.
+        for peer in &mut peers {
+            let mut rest = Vec::new();
+            let _ = peer.read_to_end(&mut rest);
+            assert!(rest.is_empty());
+        }
+        assert_eq!(translate(&path, &request("a")).unwrap(), "xx");
+        drop(server);
+    }
+
+    #[test]
+    fn a_request_that_trickles_in_is_ended_at_the_total_deadline() {
+        let directory = tempdir().unwrap();
+        let (server, path) = open(directory.path(), Slow(Duration::ZERO, 2));
+        let mut peer = UnixStream::connect(&path).unwrap();
+        let started = Instant::now();
+        let header = format!("{PROTOCOL} translate - - - 2\nhi");
+        // Every byte is a successful read, yet the whole request is late.
+        for byte in header.bytes() {
+            if peer.write_all(&[byte]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        let mut answer = Vec::new();
+        let _ = peer.read_to_end(&mut answer);
+        assert!(answer.is_empty(), "{:?}", String::from_utf8_lossy(&answer));
+        wait_until_free(&path);
+        drop(server);
+    }
+
+    #[test]
+    fn a_peer_that_hangs_up_half_way_frees_its_slot() {
+        let directory = tempdir().unwrap();
+        let (server, path) = open(directory.path(), Slow(Duration::ZERO, 2));
+        drop(half_request(&path));
+        wait_until_free(&path);
+        drop(server);
+    }
+
+    #[test]
+    fn a_peer_that_does_not_read_the_answer_is_ended() {
+        let directory = tempdir().unwrap();
+        // Far more than the socket buffers hold.
+        let (server, path) = open(directory.path(), Slow(Duration::ZERO, 16 * 1024 * 1024));
+        let mut peer = UnixStream::connect(&path).unwrap();
+        peer.write_all(format!("{PROTOCOL} translate - - - 2\nhi").as_bytes())
+            .unwrap();
+        // The answer is never read.
+        wait_until_free(&path);
+        assert_eq!(served(&path), 0);
+        drop(peer);
+        drop(server);
+    }
+
+    #[test]
+    fn a_slow_but_honest_translation_is_not_cut() {
+        let directory = tempdir().unwrap();
+        // Longer than both limits together.
+        let (server, path) = open(directory.path(), Slow(Duration::from_millis(900), 2));
+        let started = Instant::now();
+        assert_eq!(translate(&path, &request("a")).unwrap(), "xx");
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        drop(server);
+    }
+}

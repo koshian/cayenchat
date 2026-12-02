@@ -236,6 +236,28 @@ const MAX_HEADER: usize = 128;
 /// within it.
 const MAX_ANSWER: usize = 64 * 1024;
 
+/// How long a served connection may take (#1207). They bound only what the
+/// peer controls; the handler's own time (inference) has no limit here.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    /// From the accept to the last byte of the request, in total: a read that
+    /// succeeds does not extend it. A request is at most
+    /// `MAX_HEADER + MAX_INPUT_BYTES` (about 2 KB) that a local client writes
+    /// in one go, so 30 seconds is generous even for a machine under load.
+    receive: Duration,
+    /// For the answer and the end of the connection (on Windows the flush
+    /// waits until the client has read it). An answer is at most
+    /// `MAX_ANSWER` and fits the buffers of the socket or pipe.
+    send: Duration,
+}
+
+impl Limits {
+    const DEFAULT: Self = Self {
+        receive: Duration::from_secs(30),
+        send: Duration::from_secs(10),
+    };
+}
+
 /// Connections served at once. A further one is answered `busy` at once.
 pub const MAX_CONNECTIONS: usize = crate::MAX_QUEUED;
 
@@ -354,6 +376,7 @@ struct Shared {
     active: Arc<Active>,
     connections: Arc<Mutex<Connections>>,
     handler: Arc<dyn Handler>,
+    limits: Limits,
 }
 
 impl Server {
@@ -364,7 +387,7 @@ impl Server {
     }
 
     fn start_waiting(path: &Path, handler: Arc<dyn Handler>, wait: Duration) -> io::Result<Self> {
-        Self::start_unless(path, handler, wait, || false)
+        Self::start_unless(path, handler, wait, || false, Limits::DEFAULT)
     }
 
     /// Like `start`, but does not bind when `cancelled` says so once the
@@ -374,6 +397,7 @@ impl Server {
         handler: Arc<dyn Handler>,
         wait: Duration,
         cancelled: impl Fn() -> bool,
+        limits: Limits,
     ) -> io::Result<Self> {
         let previous = PREVIOUS
             .lock()
@@ -405,6 +429,7 @@ impl Server {
             active,
             connections: Arc::default(),
             handler,
+            limits,
         };
         let (stop, connections) = (shared.stop.clone(), shared.connections.clone());
         let thread = {
@@ -451,7 +476,7 @@ impl Listening {
                 let is_closed = || *flag.0.lock().unwrap_or_else(|e| e.into_inner());
                 let server = {
                     let _opening = OPENING.lock().unwrap_or_else(|e| e.into_inner());
-                    Server::start_unless(&path, handler, RELEASE_WAIT, is_closed)
+                    Server::start_unless(&path, handler, RELEASE_WAIT, is_closed, Limits::DEFAULT)
                 };
                 let server = match server {
                     Ok(server) => server,
@@ -521,6 +546,7 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
         active,
         connections,
         handler,
+        limits,
     } = shared;
     loop {
         let accepted = listener.accept();
@@ -539,6 +565,8 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
             }
         };
         let Some(count) = active.enter() else {
+            // A few bytes into an empty buffer, and under the socket's write
+            // timeout on Unix: it does not wait for the peer (#1207).
             let _ = write_err(&mut stream, Reason::Busy);
             continue;
         };
@@ -560,7 +588,7 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
                 table.aborters.insert(slot.id, aborter);
             }
         }
-        let (handler, stop) = (handler.clone(), stop.clone());
+        let (handler, stop, limits) = (handler.clone(), stop.clone(), *limits);
         let served = Served {
             _slot: slot,
             stream,
@@ -572,8 +600,13 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
                 // The whole struct moves in (a closure would take only the
                 // stream field, and the slot would be given back at once).
                 let mut served = served;
-                let _ = serve(&mut served.stream, probe, handler.as_ref(), &stop);
-                let _ = served.stream.finish();
+                let _ = serve(
+                    served.stream.as_mut(),
+                    probe,
+                    handler.as_ref(),
+                    &stop,
+                    limits,
+                );
             });
         if spawned.is_err() {
             // The closure (and the slot it holds) is gone with the error.
@@ -625,17 +658,13 @@ fn write_err(stream: &mut impl Write, reason: Reason) -> io::Result<()> {
     stream.flush()
 }
 
-/// Reads one request, asks the handler and writes the answer.
-fn serve(
-    stream: &mut (impl Read + Write),
-    probe: Option<Probe>,
-    handler: &dyn Handler,
-    stop: &AtomicBool,
-) -> io::Result<()> {
+/// Reads the request: the command, or the reason it is refused. The caller
+/// bounds the time this takes.
+fn read_command(stream: &mut impl Read) -> io::Result<Result<Command, Reason>> {
     let header = read_header(stream)?;
     let fields: Vec<&str> = header.split(' ').collect();
     let [protocol, operation, source, target, model, length] = fields[..] else {
-        return write_err(stream, Reason::BadInput);
+        return Ok(Err(Reason::BadInput));
     };
     let (Ok(source), Ok(target), Ok(model), Ok(length)) = (
         language_field(source),
@@ -643,15 +672,15 @@ fn serve(
         model_field(model),
         length.parse::<usize>(),
     ) else {
-        return write_err(stream, Reason::BadInput);
+        return Ok(Err(Reason::BadInput));
     };
     if protocol != PROTOCOL || length == 0 || length > MAX_INPUT_BYTES {
-        return write_err(stream, Reason::BadInput);
+        return Ok(Err(Reason::BadInput));
     }
     let mut body = vec![0u8; length];
     stream.read_exact(&mut body)?;
     let Ok(text) = String::from_utf8(body) else {
-        return write_err(stream, Reason::BadInput);
+        return Ok(Err(Reason::BadInput));
     };
     let request = Request {
         text,
@@ -659,22 +688,50 @@ fn serve(
         target,
         model,
     };
-    let command = match operation {
-        "translate" => Command::Translate(request),
-        "panel" => Command::Panel(request),
-        _ => return write_err(stream, Reason::BadInput),
+    Ok(match operation {
+        "translate" => Ok(Command::Translate(request)),
+        "panel" => Ok(Command::Panel(request)),
+        _ => Err(Reason::BadInput),
+    })
+}
+
+/// Reads one request, asks the handler and writes the answer. Three phases
+/// with limits of their own (#1207): receiving the request (header and body
+/// together, one deadline that no single read extends), the handler (no
+/// limit here: a large model may take long, and the client going away ends
+/// it through the probe) and sending the answer, with the end of the
+/// connection. A phase that runs out aborts the connection, which fails its
+/// blocked read or write, so the thread returns and gives its slot back.
+fn serve(
+    stream: &mut dyn Duplex,
+    probe: Option<Probe>,
+    handler: &dyn Handler,
+    stop: &AtomicBool,
+    limits: Limits,
+) -> io::Result<()> {
+    let watchdog = Watchdog::start(stream, limits.receive)?;
+    let read = read_command(&mut &mut *stream);
+    // Ended before the result is looked at: `expired` is then final.
+    let expired = watchdog.end();
+    let command = read?;
+    if expired {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let answer = match command {
+        // The server was closed while the request came in: it is not served.
+        Ok(_) if stop.load(Ordering::SeqCst) => Err(Reason::Disabled),
+        Ok(command) => handler.handle(command, &Peer { probe }),
+        Err(reason) => Err(reason),
     };
-    // The server was closed while the request came in: it is not served.
-    if stop.load(Ordering::SeqCst) {
-        return write_err(stream, Reason::Disabled);
+    let watchdog = Watchdog::start(stream, limits.send)?;
+    let sent = match answer {
+        Ok(text) => write!(stream, "ok {}\n{text}", text.len()).and_then(|()| stream.flush()),
+        Err(reason) => write_err(&mut &mut *stream, reason),
     }
-    match handler.handle(command, &Peer { probe }) {
-        Ok(text) => {
-            write!(stream, "ok {}\n{text}", text.len())?;
-            stream.flush()
-        }
-        Err(reason) => write_err(stream, reason),
-    }
+    // Written out, so the peer can read the answer before the close.
+    .and_then(|()| stream.finish());
+    watchdog.end();
+    sent
 }
 
 /// Why a call failed on the caller's side.
@@ -780,6 +837,14 @@ impl Watchdog {
 
     fn fired(&self) -> bool {
         self.fired.load(Ordering::SeqCst)
+    }
+
+    /// Stops the watch, waits for its thread and tells whether the deadline
+    /// had passed (and the connection was aborted).
+    fn end(self) -> bool {
+        let fired = self.fired.clone();
+        drop(self);
+        fired.load(Ordering::SeqCst)
     }
 }
 

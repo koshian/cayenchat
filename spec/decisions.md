@@ -4922,6 +4922,26 @@ stays in the app (D098); the command and any helper only hand text over.
   closes at once (`busy`) before the request is written is still read for its
   answer. Not reproduced on macOS hardware: the cause of the reported silence
   is open; the deadline guarantees the command ends.
+- **Server deadlines (#1207).** A served connection has a limit per phase,
+  none of them extended by a read or write that succeeds. Receiving the
+  request (header and body together) takes at most 30 s from the accept: the
+  request is under 2.2 KB and a local client writes it at once, so the figure
+  only has to survive a loaded machine. The handler has no limit here (a large
+  model may take minutes; the client's 10 minutes and its going away, seen
+  through the probe, end it). Sending the answer, the flush and the end of the
+  connection (on Windows the flush waits until the client has read) take at
+  most 10 s; the answer is at most 64 KB. Each of the two runs under its own
+  `Watchdog` (the client's, reused), which aborts the connection through its
+  `aborter` and repeats until the phase ends, so the blocked read, write or
+  `FlushFileBuffers` fails, the thread returns and the slot, the count and the
+  stream are given back. A request that completes only after its deadline
+  fired is dropped unserved. The per-I/O socket timeouts on Unix stay as a
+  second guard. The `busy` answer written on the accept thread is a few bytes
+  into an empty buffer and, on Unix, under the write timeout. Tested on Unix
+  with a silent peer, a trickling request, a hang-up half way, a peer that
+  never reads the answer and a slow honest translation; the Windows path
+  (`CancelIoEx` and `DisconnectNamedPipe` ending a blocked read and flush) is
+  built from the same code but was not run.
 - **Panel.** A text from outside replaces the original as one undoable edit
   (what was typed can be brought back) and goes through the window's display
   gate (`shown_lines`: controls, formatting codes and bidi controls). A window
