@@ -96,9 +96,19 @@ pub struct Translator {
     /// The directory the model files are in; `None` for a translator that
     /// has no files (`from_fn`).
     directory: Option<PathBuf>,
-    // Taken by the thread when it starts.
-    loader: Mutex<Option<(Loader, Duration)>>,
+    // Taken by the thread when it starts, so a thread that could not be
+    // spawned leaves it here for the next request.
+    loader: Arc<Mutex<Option<(Loader, Duration)>>>,
     slot: &'static Slot,
+    /// Starts the thread; the system's, except in a test that makes it fail.
+    spawn: fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+}
+
+fn spawn_thread(body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    thread::Builder::new()
+        .name("translate".into())
+        .spawn(body)
+        .map(drop)
 }
 
 impl Translator {
@@ -155,8 +165,9 @@ impl Translator {
                 wake: Condvar::new(),
             }),
             directory,
-            loader: Mutex::new(Some((loader, idle))),
+            loader: Arc::new(Mutex::new(Some((loader, idle)))),
             slot,
+            spawn: spawn_thread,
         }
     }
 
@@ -233,12 +244,13 @@ impl Translator {
         });
         if !queue.started {
             queue.started = true;
-            let (loader, idle) = self.loader.lock().unwrap().take().expect("started once");
             let shared = self.shared.clone();
+            let loader = self.loader.clone();
             let slot = self.slot;
-            let spawned = thread::Builder::new()
-                .name("translate".into())
-                .spawn(move || run(&shared, loader, idle, slot));
+            let spawned = (self.spawn)(Box::new(move || {
+                let (loader, idle) = loader.lock().unwrap().take().expect("started once");
+                run(&shared, loader, idle, slot);
+            }));
             if spawned.is_err() {
                 queue.started = false;
                 queue.jobs.pop_back();
@@ -426,6 +438,18 @@ mod tests {
             })
             .unwrap();
         rx
+    }
+
+    #[test]
+    fn a_failed_thread_start_is_an_error_and_can_be_retried() {
+        let mut translator = Translator::with_loader(echo(Arc::default(), None), IDLE_UNLOAD);
+        translator.spawn = |_| Err(std::io::Error::other("no thread"));
+        for _ in 0..2 {
+            let result = translator.submit(request("a"), CancelToken::default(), |_| {});
+            assert!(matches!(result, Err(Error::Engine(_))));
+        }
+        translator.spawn = spawn_thread;
+        assert_eq!(ask(&translator, "b").recv().unwrap(), Ok("en>b".into()));
     }
 
     #[test]
