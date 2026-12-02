@@ -747,6 +747,7 @@
   "credential_leftovers_warning": "移した資格情報 {count} 件が、以前の保存先（{location}）に残っている可能性があります。まだ削除されていません: {names}",
   "credential_leftovers_manual": "「削除を再試行」で削除できます。現在の保存先に同じ値がある項目だけを削除し、切り替え後に変更・削除された項目は残します。そのような項目は以前の保存先で手動で削除してから、「削除を再試行」を押すと警告が消えます。",
   "credential_leftovers_where_system": "OS の資格情報ストア",
+  "credential_leftovers_where_file": "平文のローカル資格情報ファイル（{path}）",
   "credential_leftovers_unreadable": "以前の保存先に残った資格情報の記録を読めませんでした（{detail}）。以前の保存先に資格情報が残っている可能性があります。そのファイルを修正または削除してから、この画面を開き直してください。",
   "credential_leftovers_retry": "削除を再試行",
   "credential_leftovers_cleared": "以前の保存先に残っていた資格情報を削除しました。",

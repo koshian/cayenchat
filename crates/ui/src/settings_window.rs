@@ -1646,7 +1646,6 @@ impl SettingsWindow {
         window.focus(&this.nav_focus, cx);
         this.refresh_autostart(cx);
         this.probe_system_store(cx);
-        this.refresh_leftovers();
         this.refresh_upload_account(cx);
         this
     }

@@ -2319,7 +2319,7 @@ leaves a superset, which a retry trims. An entry for the store still in use
 is inert, so a crash before the choice was saved shows nothing. While the
 record has an entry for a store that is not in use, the Credentials tab shows
 a warning that names the location (the file's path for the local file,
-plaintext), the key names, and a "Retry deletion" button, after a restart
+plaintext, said in the text), the key names (each through `shown_line`, cut to 60 characters), and a "Retry deletion" button, after a restart
 and every time the window opens. A retry (a store job, so it cannot race a
 switch) deletes an original only when the store in use holds a secret of the
 same key and value; one that was changed, removed or re-created since the

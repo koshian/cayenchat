@@ -379,9 +379,17 @@ impl SettingsWindow {
                         CredentialBackendKind::System => {
                             self.i18n.text(Key::CredentialLeftoversWhereSystem)
                         }
-                        CredentialBackendKind::LocalFile => secrets::local_path_text(),
+                        CredentialBackendKind::LocalFile => {
+                            self.i18n.credential_leftovers_where_file(&shown_name(
+                                &secrets::local_path_text(),
+                            ))
+                        }
                     };
-                    let names: Vec<_> = keys.iter().take(10).map(SecretKey::name).collect();
+                    let names: Vec<_> = keys
+                        .iter()
+                        .take(10)
+                        .map(|key| shown_name(&key.name()))
+                        .collect();
                     let more = if keys.len() > names.len() { " …" } else { "" };
                     self.i18n.credential_leftovers_warning(
                         &keys.len().to_string(),
@@ -833,12 +841,28 @@ impl SettingsWindow {
     }
 }
 
+/// A key name or path as shown: names come from the record file and from
+/// imported channel names, so they pass the display gate and are cut short.
+fn shown_name(text: &str) -> String {
+    cayenchat_model::display::shown_line(text, Some(60))
+}
+
 /// The setup instructions of an upload provider, by its id. A provider added
 /// to `cayenchat_upload` needs its text added here and to the catalogs.
 fn image_setup_text(i18n: &crate::localization::Localizer, id: &str) -> String {
     match id {
         "imgbb" => i18n.text(Key::ImageSetupImgbb),
         _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod shown_name_tests {
+    #[test]
+    fn names_are_neutralized_and_cut_short() {
+        let shown = super::shown_name("#chan\u{202E}gnp\n.exe");
+        assert!(!shown.contains('\u{202E}') && !shown.contains('\n'));
+        assert!(super::shown_name(&"a".repeat(500)).chars().count() <= 61);
     }
 }
 

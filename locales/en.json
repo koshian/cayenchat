@@ -747,6 +747,7 @@
   "credential_leftovers_warning": "{count} credential(s) that were moved may still be stored in the previous location ({location}). They are not deleted yet: {names}",
   "credential_leftovers_manual": "Press Retry deletion to delete them. Each one is deleted only if the current location holds the same value; one that was changed or removed since the switch is kept. Delete such an item yourself in the previous location, then press Retry deletion to clear the warning.",
   "credential_leftovers_where_system": "the operating system credential store",
+  "credential_leftovers_where_file": "the local credentials file, which is plaintext ({path})",
   "credential_leftovers_unreadable": "The record of credentials left in the previous location could not be read ({detail}). Credentials may remain there. Fix or delete that file, then reopen this window.",
   "credential_leftovers_retry": "Retry deletion",
   "credential_leftovers_cleared": "The credentials left in the previous location were deleted.",
