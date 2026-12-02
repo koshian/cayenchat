@@ -8,7 +8,10 @@
 //! leaves the switch and the other models alone: only the uses of that model
 //! wait for it, and the default model can always be chosen again (#1189).
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
 
 use cayenchat_translate::download::{self, DownloadError, Phase, Progress};
 use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
@@ -24,6 +27,12 @@ use crate::{
     settings_theme,
     translation::{model_id, model_key},
 };
+
+/// Frames the page may take to scroll to a question that was just opened.
+const CONSENT_REVEAL_FRAMES: u8 = 40;
+
+/// How long the question takes to fade in.
+const CONSENT_FADE_MS: u64 = 150;
 
 /// What a model is doing.
 pub(crate) enum Model {
@@ -59,6 +68,11 @@ pub(crate) struct Consent {
 pub(crate) struct TranslationSettings {
     entries: [Entry; 4],
     pub(crate) consent: Option<Consent>,
+    /// Where the question was last painted (below its model's row), and the
+    /// frames still allowed to scroll it into view (#1217).
+    consent_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    consent_reveal: u8,
+    consent_seen: Option<Bounds<Pixels>>,
     /// The last change of the `cayenslate` link failed (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) command_failed: bool,
@@ -80,6 +94,9 @@ impl TranslationSettings {
                 partial: store(model).is_some_and(|store| store.partial_bytes() > 0),
             }),
             consent: None,
+            consent_bounds: Rc::default(),
+            consent_reveal: 0,
+            consent_seen: None,
             command_failed: false,
         }
     }
@@ -156,11 +173,65 @@ impl SettingsWindow {
         } else if self.translation.entry(default).installed {
             self.set_translation(true, cx);
         } else {
-            self.translation.consent = Some(Consent {
-                model: default,
-                switch: true,
-            });
-            cx.notify();
+            self.show_consent(
+                Consent {
+                    model: default,
+                    switch: true,
+                },
+                cx,
+            );
+        }
+    }
+
+    /// Opens the question below its model's row (only one is open) and has
+    /// the page scroll to it.
+    fn show_consent(&mut self, consent: Consent, cx: &mut Context<Self>) {
+        self.translation.consent = Some(consent);
+        self.translation.consent_bounds.set(None);
+        self.translation.consent_seen = None;
+        self.translation.consent_reveal = CONSENT_REVEAL_FRAMES;
+        cx.notify();
+    }
+
+    /// While the question is new, scrolls the page by the least that shows
+    /// all of it, a part of the way each frame (at once when the system asks
+    /// for less motion). The page paints the whole group, so the question
+    /// has bounds as soon as it is drawn; a question already in view does
+    /// not scroll the page.
+    pub(crate) fn reveal_consent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.translation.consent_reveal == 0 {
+            return;
+        }
+        if self.translation.consent.is_none() {
+            self.translation.consent_reveal = 0;
+            return;
+        }
+        self.translation.consent_reveal -= 1;
+        let more = self.translation.consent_reveal > 0;
+        // Notifying while drawing does not schedule another frame.
+        let mut again = more;
+        if let Some(bounds) = self.translation.consent_bounds.get()
+            && self.translation.consent_seen != Some(bounds)
+            && let Some(view) = self.kit_page_view()
+        {
+            // A step is waited for until the page shows it (the same bounds
+            // again: the page cannot scroll any further, or has not painted).
+            self.translation.consent_seen = Some(bounds);
+            let delta = crate::focus_reveal::delta_to_reveal(view, bounds);
+            if delta == px(0.) {
+                self.translation.consent_reveal = 0;
+                again = false;
+            } else {
+                let step = if cx.reduce_motion() || delta.abs() <= px(8.) {
+                    delta
+                } else {
+                    delta * 0.3
+                };
+                Self::scroll_kit_page(view, step, window, cx);
+            }
+        }
+        if again {
+            Self::another_frame(window, cx);
         }
     }
 
@@ -365,11 +436,6 @@ impl SettingsWindow {
         ])
         .description(i18n.text(Key::TranslationSwitchHint));
         let mut items = vec![switch];
-        if let Some(consent) = self.translation.consent {
-            items.push(element_item(this, move |this, _, cx| {
-                this.license_panel(consent, cx)
-            }));
-        }
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATION, this));
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATE_SEND, this));
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATE_PANEL, this));
@@ -407,6 +473,12 @@ impl SettingsWindow {
                 size_text(model.spec().bytes),
                 move |this, _, cx| this.model_row(model, cx),
             ));
+            // The question is asked right below the row of its model.
+            if let Some(consent) = self.translation.consent.filter(|c| c.model == model) {
+                items.push(element_item(this, move |this, _, cx| {
+                    this.license_panel(consent, cx)
+                }));
+            }
         }
         // The `cayenslate` link (#1179): macOS only, the other systems get
         // it from the package or a batch file.
@@ -574,11 +646,13 @@ impl SettingsWindow {
     /// Shows the license before a model's download (explicit consent; the
     /// same text for every size).
     fn ask_model_license(&mut self, model: ModelId, cx: &mut Context<Self>) {
-        self.translation.consent = Some(Consent {
-            model,
-            switch: false,
-        });
-        cx.notify();
+        self.show_consent(
+            Consent {
+                model,
+                switch: false,
+            },
+            cx,
+        );
     }
 
     /// The license shown before a download: what it says that matters here,
@@ -593,14 +667,25 @@ impl SettingsWindow {
         } else {
             LICENSE_URL_EN
         };
-        div()
+        let bounds = self.translation.consent_bounds.clone();
+        let panel = div()
             .id("translation-license")
+            .relative()
             .flex()
             .flex_col()
             .gap_2()
             .p_2()
             .border_1()
             .border_color(theme.separator)
+            // Reports where the question is painted, for the scroll to it.
+            .child(
+                canvas(move |bounds, _, _| bounds, {
+                    let slot = bounds;
+                    move |_, bounds, _, _| slot.set(Some(bounds))
+                })
+                .absolute()
+                .size_full(),
+            )
             .child(
                 div()
                     .font_weight(FontWeight::BOLD)
@@ -647,6 +732,16 @@ impl SettingsWindow {
                                 cx.notify();
                             })),
                     ),
+            );
+        // It fades in, unless the system asks for less motion.
+        if cx.reduce_motion() {
+            return panel.into_any_element();
+        }
+        panel
+            .with_animation(
+                ("translation-license-open", slot(consent.model)),
+                Animation::new(Duration::from_millis(CONSENT_FADE_MS)),
+                |panel, delta| panel.opacity(delta),
             )
             .into_any_element()
     }
@@ -798,6 +893,37 @@ mod tests {
             assert!(form.translation.consent.is_none());
             assert!(form.settings.values.experimental.translation);
         });
+    }
+
+    #[gpui::test]
+    fn the_question_opens_below_its_model_and_scrolls_into_view(cx: &mut TestAppContext) {
+        use crate::settings_window::SettingsTab;
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        if !super::engine_available() {
+            return;
+        }
+        form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
+        cx.run_until_parked();
+        let size = cx.update(|window, _| window.viewport_size());
+        crate::support::scroll_settings_to(cx, "translation-model-download-31b");
+        let button = cx.debug_bounds("translation-model-download-31b").unwrap();
+        form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo31b, cx));
+        cx.run_until_parked();
+        for _ in 0..super::CONSENT_REVEAL_FRAMES {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        // Right below the button of that model, and shown whole.
+        let accept = cx.debug_bounds("translation-license-accept").unwrap();
+        assert!(accept.top() > button.bottom());
+        assert!(accept.bottom() <= size.height, "{accept:?} in {size:?}");
+        // Another model's button moves the question; there is only one.
+        form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo2b, cx));
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.translation.consent.unwrap().model, ModelId::Plamo2b);
+        });
+        crate::support::scroll_settings_to(cx, "translation-license-accept");
     }
 
     #[gpui::test]

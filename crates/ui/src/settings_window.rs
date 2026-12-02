@@ -3785,7 +3785,7 @@ impl SettingsWindow {
     }
 
     /// Asks for one more frame, which `reveal_focused` finds as it draws.
-    fn another_frame(window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn another_frame(window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity();
         window.on_next_frame(move |_, cx| cx.notify(this.entity_id()));
     }
@@ -3861,6 +3861,14 @@ impl SettingsWindow {
         }
     }
 
+    /// The part of the Kit's page that shows its rows.
+    pub(crate) fn kit_page_view(&self) -> Option<Bounds<Pixels>> {
+        let mut view = self.kit_bounds?;
+        view.origin.y += KIT_PAGE_HEADER;
+        view.size.height = (view.size.height - KIT_PAGE_HEADER).max(px(0.));
+        Some(view)
+    }
+
     /// One step of `reveal_focused` on a Kit page: scrolls by what shows
     /// `target`, or, while the field is not painted, by most of a view
     /// towards where Tab is going.
@@ -3870,12 +3878,10 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(mut view) = self.kit_bounds else {
+        let Some(view) = self.kit_page_view() else {
             self.reveal_focus = 0;
             return;
         };
-        view.origin.y += KIT_PAGE_HEADER;
-        view.size.height = (view.size.height - KIT_PAGE_HEADER).max(px(0.));
         let delta = match target {
             Some(target) if self.tab_wrapped_to_sidebar(target) => {
                 self.undo_tab_wrap(view, window, cx);
@@ -3899,7 +3905,7 @@ impl SettingsWindow {
 
     /// Scrolls the Kit's page (shown in `view`) by `delta` through the wheel
     /// event it listens to.
-    fn scroll_kit_page(
+    pub(crate) fn scroll_kit_page(
         view: Bounds<Pixels>,
         delta: Pixels,
         window: &mut Window,
@@ -4434,6 +4440,7 @@ impl SettingsWindow {
         let settings = self.kit_settings(cx);
         let auto_join = self.render_auto_join_dialog(cx);
         self.reveal_focused(window, cx);
+        self.reveal_consent(window, cx);
         div()
             .id("settings-screen")
             .track_focus(&self.nav_focus)
