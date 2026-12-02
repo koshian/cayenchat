@@ -5261,7 +5261,11 @@ messages) makes the replacement visible without delaying anything.
   reduction), so someone who has reduced motion on may see the effects once
   when the window is first opened just after the app starts. The translation,
   the result and Copy are not affected. Order races between the Kit's
-  answers and later signals are the Kit's matter, not handled here.
+  answers and later signals are the Kit's matter, not handled here. The Kit
+  reads the setting only when it is set up and the pinned `gpui-base` does
+  not follow changes on macOS and Windows, so if the settings window set it
+  up first, a change of the system's setting made afterwards shows from the
+  next start (the same as before #1218; accepted, no re-read is added).
 - **Copy lock.** Only the standalone window's translation field is locked
   while the pair is not idle (`TranslatePair::set_progress` sets
   `TextInput::copy_locked` when `Host::lock_copy` is true, which only the
