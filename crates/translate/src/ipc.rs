@@ -281,6 +281,8 @@ pub enum Reason {
     BadInput,
     Cancelled,
     Engine,
+    /// The model file is damaged or was replaced (#1205).
+    ModelDamaged,
 }
 
 impl Reason {
@@ -293,6 +295,7 @@ impl Reason {
             Reason::BadInput => "bad-input",
             Reason::Cancelled => "cancelled",
             Reason::Engine => "engine",
+            Reason::ModelDamaged => "model-damaged",
         }
     }
 
@@ -305,6 +308,7 @@ impl Reason {
             Reason::BadInput,
             Reason::Cancelled,
             Reason::Engine,
+            Reason::ModelDamaged,
         ]
         .into_iter()
         .find(|reason| reason.code() == code)
@@ -319,6 +323,9 @@ impl Reason {
             Reason::Busy => "too many translations are waiting",
             Reason::BadInput => "the text is empty or too long to translate",
             Reason::Cancelled => "the translation was cancelled",
+            Reason::ModelDamaged => {
+                "the translation model file does not match the official file (it is damaged or was replaced) and was not loaded; delete it in the translation settings of CayenChat and download it again"
+            }
             Reason::Engine => {
                 "the translation failed (if the model could not be loaded, for example for lack of memory, choose a smaller one)"
             }
@@ -335,6 +342,7 @@ impl From<&Error> for Reason {
             Error::BadInput => Reason::BadInput,
             Error::Cancelled => Reason::Cancelled,
             Error::Engine(_) => Reason::Engine,
+            Error::ModelDamaged => Reason::ModelDamaged,
         }
     }
 }

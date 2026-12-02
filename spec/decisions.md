@@ -4633,6 +4633,36 @@ translation engine.
   dropped and made again (the switch off and on) therefore never meets a
   backend the earlier worker still holds. The old worker may still be
   finishing its request, so two models can briefly be in memory together.
+- **Verified again before every load (#1205).** `ModelStore::is_installed`
+  only looks at existence and size (cheap, used by the UI thread). Before the
+  worker gives a file to llama.cpp's GGUF parser, `ModelStore::verify` compares
+  its SHA-256 with the `ModelSpec`'s (all four models), on the worker thread,
+  with the cancel token looked at per 64 KiB chunk (deleting the model or
+  closing the translator cancels it, also right after the last chunk). A
+  mismatch (or a file longer than the spec) is `Error::ModelDamaged`
+  (`Reason::ModelDamaged`, code `model-damaged`), which the translation window,
+  the command line and the row text turn into "delete this model in the
+  translation settings and download it again"; the file is not loaded and not
+  deleted. **No record of a check is kept (round 3 of review).** An earlier
+  version kept `<file>.verified` (hash and file identity) to skip the hash of
+  an unchanged file, but file metadata cannot prove the content is unchanged: a
+  same-size write through a shared mapping, or a replacement that reuses the
+  inode and times, passed it, and each fix (a 5 second age rule, limits on the
+  record's size and kind) left another hole. The mechanism was removed instead:
+  the worker hashes the file each time it opens the model (the loaded model is
+  kept by the worker, so this is once per load, not per translation). Cost: a
+  full read of the file at each load (the 31B is about 19.5 GB; hashing runs at
+  disk speed, not measured on a real model, tests use small synthetic files). A
+  file downloaded before #1205 needs no re-download. The download hashes the
+  whole partial file to its end, checks the cancel token before the end is
+  looked for and before the rename, and a file longer than the spec is a
+  mismatch. The metadata of the open handle (size, mtime, on Unix ctime) is
+  compared before and after the hash and only to refuse a write seen during
+  it; nothing of it is kept. Accepted limits: a write during the hash that
+  leaves these unchanged (a mapped write on some systems, a clock too coarse)
+  is not seen, and llama.cpp opens the file again after the check, so a swap
+  in that gap is not detected (the same user, or a process running as them,
+  can do that anyway).
 - **Download stalls.** `ureq` 3.5 has `timeout_per_read`, so the download reads
   the body on the downloading thread with every socket read limited to 10
   seconds (headers and body). The cancel token is looked at between reads, so a

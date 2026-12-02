@@ -15,10 +15,8 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
-
 use crate::CancelToken;
-use crate::model::ModelStore;
+use crate::model::{HashError, ModelStore};
 
 /// What the download is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,20 +264,8 @@ fn verify(
 ) -> Result<(), DownloadError> {
     let total = store.spec().bytes;
     let mut file = File::open(store.partial_path())?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; CHUNK];
-    let mut done = 0u64;
     let mut last_report = u64::MAX;
-    loop {
-        if cancel.is_cancelled() {
-            return Err(DownloadError::Cancelled);
-        }
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        done += read as u64;
+    let digest = crate::model::hash(&mut file, total, cancel, &mut |done| {
         let percent = done * 100 / total;
         if percent != last_report {
             last_report = percent;
@@ -289,20 +275,34 @@ fn verify(
                 total,
             });
         }
-    }
+    })
+    .map_err(|error| match error {
+        HashError::Cancelled => DownloadError::Cancelled,
+        HashError::Io(error) => DownloadError::Io(error),
+        // Longer than the pinned file: the same as a different hash.
+        HashError::TooLong => DownloadError::Mismatch,
+    });
     drop(file);
-    let digest: String = hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let digest = match digest {
+        Ok(digest) => digest,
+        Err(DownloadError::Mismatch) => {
+            let _ = fs::remove_file(store.partial_path());
+            return Err(DownloadError::Mismatch);
+        }
+        Err(error) => return Err(error),
+    };
     if digest != store.spec().sha256 {
         let _ = fs::remove_file(store.partial_path());
         return Err(DownloadError::Mismatch);
     }
+    // A cancel that came with the last chunk must not complete the file.
+    if cancel.is_cancelled() {
+        return Err(DownloadError::Cancelled);
+    }
     // A finished file of the wrong size would make `rename` fail on Windows.
     let _ = fs::remove_file(store.path());
     fs::rename(store.partial_path(), store.path())?;
+    // Nothing of this check is kept: every load hashes the file again (#1205).
     Ok(())
 }
 
@@ -314,6 +314,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
     use std::time::Instant;
+
+    use sha2::{Digest, Sha256};
 
     use super::*;
     use crate::model::{ModelSpec, PLAMO_3_TRANSLATE_0_8B};
@@ -423,6 +425,40 @@ mod tests {
         assert!(matches!(result, Err(DownloadError::Mismatch)));
         assert!(!store.path().exists());
         assert!(!store.partial_path().exists());
+    }
+
+    #[test]
+    fn a_byte_appended_at_the_last_progress_report_is_a_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        let (url, _) = serve(true);
+        let partial = store.partial_path();
+        let result = download_from(&url, false, &store, &CancelToken::new(), &mut |p| {
+            if p.phase == Phase::Verifying && p.done == p.total {
+                use std::io::Write;
+                let mut file = fs::OpenOptions::new().append(true).open(&partial).unwrap();
+                file.write_all(b"x").unwrap();
+            }
+        });
+        assert!(matches!(result, Err(DownloadError::Mismatch)));
+        assert!(!store.path().exists());
+    }
+
+    #[test]
+    fn a_cancel_at_the_last_progress_report_makes_no_finished_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        let (url, _) = serve(true);
+        let cancel = CancelToken::new();
+        let canceller = cancel.clone();
+        let result = download_from(&url, false, &store, &cancel, &mut |p| {
+            if p.phase == Phase::Verifying && p.done == p.total {
+                canceller.cancel();
+            }
+        });
+        assert!(matches!(result, Err(DownloadError::Cancelled)));
+        assert!(!store.path().exists());
+        assert!(store.partial_path().exists());
     }
 
     #[test]
