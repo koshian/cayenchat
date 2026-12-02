@@ -1558,7 +1558,7 @@ In Settings, Experimental, "Shortcut" is the double copy until you record a key 
 Linux has no helper; bind a desktop shortcut to the commands above.
 
 Update effects of the translation window (#1188, D104): a text from outside
-lights up the original (the theme's selection color, held 500 ms, then faded over 500 ms; not for typing or a paste), and
+lights up the original (the OS accent color at 30 %, or the theme's selection color where none is available, D105; its color is the one when it started; held 500 ms, then faded over 500 ms; not for typing or a paste), and
 the translation field shows `*` for each grapheme of the original (white space
 kept) until the result is there, then is replaced by it grapheme by grapheme
 from the start. Settings > Experimental > "Translation animation: longest time

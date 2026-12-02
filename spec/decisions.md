@@ -5242,8 +5242,10 @@ but `native-theme` had `default-features = false` since 0.5.7, so
     is missed until the next change signal or a restart.
   - *macOS and Windows:* no read per request. `ensure_kit` reads the native
     theme once if nothing has (background; macOS on the main thread as
-    before); later reads are the existing ones (appearance change, opening
-    settings). The accent is the OS mode's resolved accent
+    before); later reads are the existing ones: opening settings, and an
+    appearance change (`theme::apply` re-reads when the app's palette
+    changed and a valid theme is cached; a fixed light or dark app mode does
+    not change with the OS, so it does not re-read then). The accent is the OS mode's resolved accent
     (`NativeSettingsTheme::accent`), `None` after a failed read (`Err`) or
     before a first one. Accepted: the resolved value can be the preset's
     where the reader found none (e.g. a failed AppKit sRGB conversion), and a
