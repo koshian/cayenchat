@@ -2302,7 +2302,34 @@ old store refuses to delete some originals (`Copied::remove_originals` returns
 the count), nothing is rolled back and the new copies stay, but the settings
 window shows a distinct warning that credentials may remain in the previous
 location (plaintext for the local file), without the secret or the error
-detail (CREDN-1); there is no retry queue. Removing a profile deletes its channel keys too.
+detail (CREDN-1).
+
+**Originals left behind (#1208).** The warning above is not only a message:
+before the choice is saved, the switch writes the keys it copied to
+`credential-leftovers.json` beside the credential file
+(`credentials::leftovers::Leftovers`, `0600`, replaced whole and flushed). The
+record holds key names only (internal profile IDs, provider IDs, channel
+names), never a value, hash or part of one, and is a file of its own so that a
+whole-file settings save, an import or an export neither erases nor copies it.
+Only the store thread writes it. If it cannot be read (an error, never "empty")
+or written, the switch stops before anything is committed and removes its
+copies. After the deletion, what was deleted is dropped from the record and the
+store now in use is forgotten (what it holds is live); a crash in between
+leaves a superset, which a retry trims. An entry for the store still in use
+is inert, so a crash before the choice was saved shows nothing. While the
+record has an entry for a store that is not in use, the Credentials tab shows
+a warning that names the location (the file's path for the local file,
+plaintext), the key names, and a "Retry deletion" button, after a restart
+and every time the window opens. A retry (a store job, so it cannot race a
+switch) deletes an original only when the store in use holds a secret of the
+same key and value; one that was changed, removed or re-created since the
+switch, or any read that fails, is kept and reported, with the text telling the
+person to delete it by hand in the previous location and retry to clear the
+warning (an entry already gone is dropped). Nothing is deleted by key name
+alone. Switching back to the old store forgets its entry. An unreadable record
+shows a warning instead of silence. Not covered: a switch whose old store could
+not be read at all records nothing (it never knew the keys), and there is no
+startup notice outside the settings window. Removing a profile deletes its channel keys too.
 Startup
 does not migrate plaintext passwords; settings versions that could contain
 them are rejected by the reader (D014). The settings form never shows saved

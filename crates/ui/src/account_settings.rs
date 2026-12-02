@@ -73,7 +73,31 @@ pub(crate) fn move_secrets(
     keys.extend(all_secret_keys(saved.as_ref().unwrap_or(form)));
     keys.sort();
     keys.dedup();
+    // The record of originals that earlier switches could not delete must be
+    // readable: a switch rewrites it, and one that could not be read would be
+    // lost. Nothing is committed yet, so a failure here just stops.
+    let before = settings_file::load_leftovers().map_err(|error| {
+        MoveError::Settings(
+            credentials::leftovers::path()
+                .map(|path| format!("{error} ({})", path.display()))
+                .unwrap_or(error),
+        )
+    })?;
     let copied = credentials::copy_secrets(from, to, &keys)?;
+    // The originals are recorded before the choice is, so that a crash or a
+    // failure between the choice and the end of the deletion cannot leave
+    // them unknown (#1208). While the old store is still the one the file
+    // names, its record is not shown as a leftover. If the record cannot be
+    // written the switch does not happen.
+    let mut record = before.clone();
+    record.add(from.kind(), copied.keys());
+    let committed = record.clone();
+    if record != before
+        && let Err(error) = settings_file::save_leftovers(&record)
+    {
+        copied.remove_copies(to);
+        return Err(MoveError::Settings(error));
+    }
     // The copy can take long (a permission dialog per secret), so the file
     // is read only now, and changed in one step that sets nothing but the
     // backend: a setting another window saved during the copy is kept, and
@@ -89,17 +113,53 @@ pub(crate) fn move_secrets(
             .is_ok_and(|file| file.is_none_or(|file| file.credential_backend != kind));
         if unchanged {
             copied.remove_copies(to);
+            // The originals are intact and in use: nothing is left over.
+            if record != before {
+                let _ = settings_file::save_leftovers(&before);
+            }
         }
         return Err(MoveError::Settings(error));
     }
     // The choice is saved: whatever happens to the originals, the new store
     // stays (no rollback, no deletion of the copies).
-    let left_behind = copied.remove_originals(from);
+    let left = copied.remove_originals(from);
+    // The new store is in use now, so what is recorded for it is live, and
+    // only the originals that could not be deleted stay recorded. If this
+    // write fails the record written above, a superset, stays; a retry
+    // finds the deleted ones gone and drops them.
+    let mut record = committed.clone();
+    record.forget(kind);
+    record.remove(from.kind(), copied.keys());
+    record.add(from.kind(), &left);
+    if record != committed {
+        let _ = settings_file::save_leftovers(&record);
+    }
     Ok(Moved {
         source_unavailable: copied.source_unavailable,
         count: copied.count(),
-        left_behind,
+        left_behind: left.len(),
     })
+}
+
+/// Runs on the store thread: deletes the recorded originals of every store in
+/// `olds` that is not the store in use (`live`) and that can be shown to hold
+/// a copy of what `live` holds, and records what remains. Returns how many
+/// were deleted and how many remain.
+pub(crate) fn retry_originals(
+    olds: &[cayenchat_storage::CredentialStore],
+    live: &cayenchat_storage::CredentialStore,
+) -> Result<(usize, usize), String> {
+    let mut record = settings_file::load_leftovers()?;
+    let mut removed = 0;
+    for old in olds {
+        removed += record.retry(old, live).removed;
+    }
+    settings_file::save_leftovers(&record)?;
+    let remaining = record
+        .pending(live.kind())
+        .map(|(_, keys)| keys.len())
+        .sum();
+    Ok((removed, remaining))
 }
 
 impl SettingsWindow {
@@ -226,6 +286,7 @@ impl SettingsWindow {
         moved: Result<Moved, MoveError>,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_leftovers();
         let Moved {
             source_unavailable,
             count,
@@ -261,6 +322,102 @@ impl SettingsWindow {
         });
         cx.notify();
         self.refresh_upload_account(cx);
+    }
+
+    /// Reads the record of leftover originals again (#1208).
+    pub(crate) fn refresh_leftovers(&mut self) {
+        self.leftovers = settings_file::load_leftovers();
+    }
+
+    /// Tries to delete the originals a switch left in the previous store. The
+    /// job runs on the store thread, where the store in use is known without
+    /// a race with a switch, and deletes only what `Leftovers::retry` can show
+    /// to be a copy of what is in use.
+    pub(crate) fn retry_leftovers(&mut self, cx: &mut Context<Self>) {
+        if self.store_busy() {
+            return;
+        }
+        let olds: Vec<_> = [
+            CredentialBackendKind::System,
+            CredentialBackendKind::LocalFile,
+        ]
+        .into_iter()
+        .map(|kind| secrets::open(kind, cx))
+        .collect();
+        self.store_wait(cx);
+        let retrying = secrets::run(cx, move |live| retry_originals(&olds, live));
+        cx.spawn(async move |this, cx| {
+            let result = retrying.await.unwrap_or_else(|| Err("stopped".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.store_done(cx);
+                this.refresh_leftovers();
+                this.feedback = Some(match result {
+                    Ok((_, 0)) => this.i18n.text(Key::CredentialLeftoversCleared),
+                    Ok((removed, remaining)) => this
+                        .i18n
+                        .credential_leftovers_kept(&removed.to_string(), &remaining.to_string()),
+                    Err(error) => error,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The warning about originals still in a store that is no longer in
+    /// use, with the button that tries to delete them. It stays until the
+    /// record is empty, so a restart or a reopened window shows it again.
+    fn render_leftovers(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let theme = settings_theme::palette(cx);
+        let live = secrets::store(cx).kind();
+        let lines = match &self.leftovers {
+            Err(detail) => vec![self.i18n.credential_leftovers_unreadable(detail)],
+            Ok(record) => record
+                .pending(live)
+                .map(|(kind, keys)| {
+                    let location = match kind {
+                        CredentialBackendKind::System => {
+                            self.i18n.text(Key::CredentialLeftoversWhereSystem)
+                        }
+                        CredentialBackendKind::LocalFile => secrets::local_path_text(),
+                    };
+                    let names: Vec<_> = keys.iter().take(10).map(SecretKey::name).collect();
+                    let more = if keys.len() > names.len() { " …" } else { "" };
+                    self.i18n.credential_leftovers_warning(
+                        &keys.len().to_string(),
+                        &location,
+                        &format!("{}{more}", names.join(", ")),
+                    )
+                })
+                .collect(),
+        };
+        if lines.is_empty() {
+            return None;
+        }
+        let retry = self.leftovers.is_ok().then(|| {
+            settings_theme::button("credential-leftovers-retry", false, cx)
+                .child(self.i18n.text(Key::CredentialLeftoversRetry))
+                .on_click(cx.listener(|this, _, _, cx| this.retry_leftovers(cx)))
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(
+                    lines
+                        .into_iter()
+                        .map(|line| div().text_color(theme.warning).child(line)),
+                )
+                .when(retry.is_some(), |d| {
+                    d.child(
+                        div()
+                            .text_color(theme.text_secondary)
+                            .child(self.i18n.text(Key::CredentialLeftoversManual)),
+                    )
+                })
+                .children(retry),
+        )
     }
 
     /// The Credentials tab: where secrets are kept, a dropdown whose choice
@@ -346,6 +503,7 @@ impl SettingsWindow {
                 .when_some(this.status_message(), |d, feedback| {
                     d.child(div().text_color(theme.warning).child(feedback))
                 })
+                .children(this.render_leftovers(cx))
                 .into_any_element()
         });
         SettingPage::new(title).group(group(
