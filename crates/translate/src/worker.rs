@@ -288,11 +288,20 @@ impl Drop for Exit<'_> {
         // This may run during an unwind: a callback that panics must not
         // panic again (which aborts) or keep the others from being told.
         for job in waiting {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                (job.done)(Err(Error::Engine("the engine stopped unexpectedly".into())));
-            }));
+            isolate(|| (job.done)(Err(Error::Engine("the engine stopped unexpectedly".into()))));
         }
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(released)));
+        isolate(|| drop(released));
+    }
+}
+
+/// Runs `f` so that neither its panic nor the `Drop` of the panic value can
+/// unwind out: during an unwind that would abort the process.
+fn isolate(f: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(f))
+        && let Err(again) = catch_unwind(AssertUnwindSafe(|| drop(payload)))
+    {
+        // Dropping it again could panic once more; leaking it is safe.
+        std::mem::forget(again);
     }
 }
 
@@ -589,10 +598,19 @@ mod tests {
         let waiting = ask(&translator, "wait");
         *gate.0.lock().unwrap() = true;
         gate.1.notify_all();
-        started_rx.recv().unwrap();
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(matches!(waiting.recv().unwrap(), Err(Error::Engine(_))));
         let refused = translator.submit(request("late"), CancelToken::new(), |_| {});
         assert!(refused.is_err());
+    }
+
+    /// A panic value whose own drop panics.
+    struct Bomb;
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("panic value dropped");
+        }
     }
 
     #[test]
@@ -610,7 +628,7 @@ mod tests {
         // The first waiting callback panics too; the last must still be told.
         translator
             .submit(request("bad"), CancelToken::new(), |_| {
-                panic!("waiting callback failed")
+                std::panic::panic_any(Bomb)
             })
             .unwrap();
         let last = ask(&translator, "last");
@@ -621,7 +639,7 @@ mod tests {
         });
         *gate.0.lock().unwrap() = true;
         gate.1.notify_all();
-        started_rx.recv().unwrap();
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(matches!(
             last.recv_timeout(Duration::from_secs(10)).unwrap(),
             Err(Error::Engine(_))
