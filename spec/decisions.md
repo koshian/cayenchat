@@ -4656,9 +4656,13 @@ translation engine.
   file downloaded before #1205 needs no re-download. The download hashes the
   whole partial file to its end, checks the cancel token before the end is
   looked for and before the rename, and a file longer than the spec is a
-  mismatch. Accepted limits: llama.cpp opens the file again after the check, so
-  a swap in that gap is not detected (the same user, or a process running as
-  them, can do that anyway).
+  mismatch. The metadata of the open handle (size, mtime, on Unix ctime) is
+  compared before and after the hash and only to refuse a write seen during
+  it; nothing of it is kept. Accepted limits: a write during the hash that
+  leaves these unchanged (a mapped write on some systems, a clock too coarse)
+  is not seen, and llama.cpp opens the file again after the check, so a swap
+  in that gap is not detected (the same user, or a process running as them,
+  can do that anyway).
 - **Download stalls.** `ureq` 3.5 has `timeout_per_read`, so the download reads
   the body on the downloading thread with every socket read limited to 10
   seconds (headers and body). The cancel token is looked at between reads, so a

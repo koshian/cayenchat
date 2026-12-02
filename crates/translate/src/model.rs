@@ -54,6 +54,32 @@ pub(crate) fn hash(
         .collect())
 }
 
+/// What an open file's metadata says about its content: size, modification
+/// time and, on Unix, change time. Equal before and after a read means no
+/// write was seen during it.
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    fn of(file: &File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            changed: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.ctime(), meta.ctime_nsec())
+            },
+        })
+    }
+}
+
 /// A downloadable GGUF file, pinned by repository commit so the URL always
 /// serves the bytes `sha256` describes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,6 +256,16 @@ impl ModelStore {
     /// Nothing is deleted on a mismatch; the user removes the file in the
     /// settings and downloads it again.
     pub fn verify(&self, cancel: &CancelToken) -> Result<(), Error> {
+        self.verify_with(cancel, &mut |_| {})
+    }
+
+    /// [`verify`](Self::verify) with a hook after each chunk (tests change
+    /// the file from it).
+    fn verify_with(
+        &self,
+        cancel: &CancelToken,
+        on_chunk: &mut dyn FnMut(u64),
+    ) -> Result<(), Error> {
         let io_error =
             |error: io::Error| Error::Engine(format!("could not read the model: {error}"));
         let path = self.path();
@@ -237,14 +273,18 @@ impl ModelStore {
             return Err(Error::NoModel);
         }
         let mut file = File::open(&path).map_err(io_error)?;
-        let digest = match hash(&mut file, self.spec.bytes, cancel, &mut |_| {}) {
+        // The state of the handle being read, compared after the hash: a
+        // write while it was read (same size or not) is refused. This sees
+        // only changes made during the hash, not a later swap.
+        let before = Stamp::of(&file).map_err(io_error)?;
+        let digest = match hash(&mut file, self.spec.bytes, cancel, on_chunk) {
             Ok(digest) => digest,
             Err(HashError::Cancelled) => return Err(Error::Cancelled),
             Err(HashError::Io(error)) => return Err(io_error(error)),
             // Longer than the spec: not the pinned file.
             Err(HashError::TooLong) => return Err(self.damaged()),
         };
-        if digest != self.spec.sha256 {
+        if digest != self.spec.sha256 || Stamp::of(&file).map_err(io_error)? != before {
             return Err(self.damaged());
         }
         // A cancel that came while the last chunk was hashed must not go on
@@ -406,14 +446,51 @@ mod tests {
             let modified = fs::metadata(store.path()).unwrap().modified().unwrap();
             let mut bad = BODY.to_vec();
             bad[3] ^= 1;
-            let file = File::options().write(true).open(store.path()).unwrap();
-            (&file).write_all(&bad).unwrap();
-            file.set_modified(modified).unwrap();
+            {
+                let mut file = File::options().write(true).open(store.path()).unwrap();
+                file.write_all(&bad).unwrap();
+                file.set_modified(modified).unwrap();
+                // Closed before the delete: Windows keeps a deleted file
+                // that is still open, and refuses the same name meanwhile.
+            }
             damaged(store.verify(&CancelToken::new()));
             fs::remove_file(store.path()).unwrap();
             fs::write(store.path(), &bad).unwrap();
             damaged(store.verify(&CancelToken::new()));
         }
+    }
+
+    #[test]
+    fn a_write_during_the_hash_is_refused() {
+        // Two chunks and a bit; the first byte is changed after the first
+        // chunk was read, so the digest still matches what was read.
+        let body = vec![7u8; CHUNK * 2 + 5];
+        let dir = tempfile::tempdir().unwrap();
+        let spec = ModelSpec {
+            bytes: body.len() as u64,
+            sha256: digest(&body),
+            ..ModelId::Plamo0_8b.spec()
+        };
+        let store = ModelStore::with_spec(dir.path(), spec);
+        fs::write(store.path(), &body).unwrap();
+        // An old mtime, so the write below is seen even on a coarse clock.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        File::options()
+            .write(true)
+            .open(store.path())
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let mut changed = false;
+        let result = store.verify_with(&CancelToken::new(), &mut |_| {
+            if !changed {
+                changed = true;
+                let mut file = File::options().write(true).open(store.path()).unwrap();
+                file.write_all(&[8]).unwrap();
+            }
+        });
+        damaged(result);
+        assert!(store.path().exists());
     }
 
     #[test]
