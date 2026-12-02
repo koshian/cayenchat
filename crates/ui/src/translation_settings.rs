@@ -366,9 +366,13 @@ impl SettingsWindow {
         .description(i18n.text(Key::TranslationSwitchHint));
         let mut items = vec![switch];
         if let Some(consent) = self.translation.consent {
-            items.push(element_item(this, move |this, _, cx| {
-                this.license_panel(consent, cx)
-            }));
+            // The Kit drops a row without keywords while searching; the
+            // license is found by the name of the model it is asked for, as
+            // the model's row (whose "Download" opened it) is (#1221).
+            items.push(
+                element_item(this, move |this, _, cx| this.license_panel(consent, cx))
+                    .keywords([model_name(i18n, consent.model)]),
+            );
         }
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATION, this));
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATE_SEND, this));
@@ -377,9 +381,12 @@ impl SettingsWindow {
         // here, with the way to get it.
         if on {
             for model in self.missing_selected_models() {
-                items.push(element_item(this, move |this, _, cx| {
-                    this.missing_model_notice(model, cx)
-                }));
+                items.push(
+                    element_item(this, move |this, _, cx| {
+                        this.missing_model_notice(model, cx)
+                    })
+                    .keywords([model_name(i18n, model)]),
+                );
             }
         }
         // The shortcut that opens the translation window from another app
