@@ -76,7 +76,15 @@ pub(crate) struct Highlight {
     /// A new one for each highlight, so the view restarts its fade.
     pub serial: usize,
     pub duration: Duration,
+    /// The color it was started with (the OS accent, else the selection
+    /// color), kept for the whole fade even if the accent changes meanwhile.
+    pub color: Hsla,
     started: Instant,
+}
+
+/// The color a highlight starting now takes (#1202).
+fn highlight_color(cx: &App) -> Hsla {
+    crate::settings_theme::accent(cx).unwrap_or_else(|| crate::theme::current(cx).selected.into())
 }
 
 impl Highlight {
@@ -453,6 +461,7 @@ fn clear_effect<H: 'static>(pair: &TranslatePair, cx: &mut Context<H>) {
 /// Highlights the original (#1188): a text came from outside.
 fn flash_source<H: Host>(host: &mut H, cx: &mut Context<H>) {
     let duration = translate_effect::highlight_duration(effect_ms(host, cx));
+    let color = highlight_color(cx);
     let Some(pair) = host.pair() else {
         return;
     };
@@ -462,6 +471,7 @@ fn flash_source<H: Host>(host: &mut H, cx: &mut Context<H>) {
         pair.highlight = Some(Highlight {
             serial: pair.highlights,
             duration,
+            color,
             started: Instant::now(),
         });
     }

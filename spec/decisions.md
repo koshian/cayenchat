@@ -5208,7 +5208,8 @@ original and translation without the eye noticing. The translation window
 messages) makes the replacement visible without delaying anything.
 
 - **Original.** A text from outside (`cayenslate --panel`, copy twice) lights
-  up the original's field: the theme's selection color at 30 % over the field,
+  up the original's field: the OS accent color (D105; the theme's selection
+  color when the OS reported none) at 30 % over the field,
   held for 500 ms, then faded out over 500 ms (`translate_pair::flash_source`,
   drawn by the panel with `AnimationExt::with_animation` as an overlay that
   takes no mouse events). The setting only turns it off (0), it does not
@@ -5243,10 +5244,9 @@ messages) makes the replacement visible without delaying anything.
   everything at once as before. The highlight's color mix and time (30 %,
   500 ms hold + 500 ms fade) are constants, not settings.
 
-- **Accent color.** The theme's selection color
-  (`crate::theme::current(cx).selected`); the OS's accent color is not used.
-  Reading it needs a native-theme OS backend feature, a dependency decision
-  that has an issue of its own. No separate color setting.
+- **Accent color.** The OS accent color (`settings_theme::accent`, D105),
+  or the theme's selection color (`crate::theme::current(cx).selected`) when
+  it is not available. No separate color setting.
 - **Reduced motion.** Only the Kit's own reading of the system's setting
   writes `App::reduce_motion` (`gpui_base::init`, which `gpui_component::init`
   runs); the app has no reader of its own. Opening the translation window
@@ -5264,3 +5264,53 @@ messages) makes the replacement visible without delaying anything.
   is accepted as typed and only kept in 0 to 2000 (`Experimental::animation_ms`);
   the 100 ms step is the field's `+` and `-`.
 
+
+## D105 — native-theme reads the OS: portal, macOS and Windows backends (#1202)
+
+2026-12-02. D019 meant the settings window to take the OS's colors and fonts,
+but `native-theme` had `default-features = false` since 0.5.7, so
+`SystemTheme::from_system()` returned preset values. `crates/ui` now enables
+`native-theme`'s `linux-portal`, `macos` and `windows` features (not `native`).
+
+- **Dependencies.** Cargo.lock gains one crate, `configparser`, and `native-theme`'s
+  dependency edges onto crates already built (`ashpd` 0.13, `zbus`,
+  `async-io`, `objc2*`, `block2`, `windows`, `windows-version`, through GPUI).
+  `linux-kde` is enabled too (review of the first version): without it
+  `native-theme` 0.7.1 picks no KDE reader. `configparser` is MIT OR
+  LGPL-3.0-or-later (the MIT side is within `deny.toml`). Other licenses are
+  those of the crates already built.
+- **Reach.** The settings window and dialogs draw with the OS's colors and
+  fonts (D019's intent), through `settings_theme`; the app's own chat palette
+  is untouched, and the Kit is still only used where `settings_theme::current`
+  is `Some`.
+- **Translation highlight.** The original's highlight uses
+  `settings_theme::accent` (the OS accent color, at the same 30 % mix) and
+  falls back to the theme's selection color when none is available (not read
+  yet, no portal, unset, a failed read). The color is taken when the highlight
+  starts and kept for its whole fade (`Highlight::color`); a change meanwhile
+  shows from the next highlight.
+  - *Linux and FreeBSD:* the portal's `org.freedesktop.appearance
+    accent-color` is read with `desktop::watch`'s other settings (a value
+    outside 0..=1 is "unset") and re-read on its change signal, so no read is
+    started per request. It does not depend on the desktop reader of
+    `native-theme`, so KDE and GNOME behave alike, and on the app's light or
+    dark pin. Accepted: a change between the first read and the subscription
+    is missed until the next change signal or a restart.
+  - *macOS and Windows:* no read per request. `ensure_kit` reads the native
+    theme once if nothing has (background; macOS on the main thread as
+    before); later reads are the existing ones: opening settings, and an
+    appearance change (`theme::apply` re-reads when the app's palette
+    changed and a valid theme is cached; a fixed light or dark app mode does
+    not change with the OS, so it does not re-read then). The accent is the OS mode's resolved accent
+    (`NativeSettingsTheme::accent`), `None` after a failed read (`Err`) or
+    before a first one. Accepted: the resolved value can be the preset's
+    where the reader found none (e.g. a failed AppKit sRGB conversion), and a
+    change of the accent alone shows from the next of those reads.
+- **Dependencies, `linux-kde`.** It stays enabled for the settings window's
+  look on KDE; the highlight does not need it.
+- **Verification.** Linux build, clippy and tests. Accent changes on GNOME and
+  KDE portals, macOS and Windows, and the settings window's look there, need a
+  person. Linux release build of `cayenchat-ui` (clean target, `-j 6`),
+  master `3a74b205` against this change: binary 89,509,016 → 90,890,328
+  bytes (+1.4 MB, +1.5 %), build time 318 s → 318 s. Startup time and the
+  other targets were not measured.

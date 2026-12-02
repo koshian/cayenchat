@@ -1321,6 +1321,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "configparser"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "031ad3d167622974ed636505ae4556267ed4aa2aea0464122fa6bc9698a32825"
+
+[[package]]
 name = "console_error_panic_hook"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4693,15 +4699,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "922a87cb3f0697154e2224a6973e67a9a72bbf34e5c76b3fde559b69698c4593"
 dependencies = [
  "arc-swap",
+ "ashpd 0.13.13",
+ "async-io",
  "async-trait",
+ "block2 0.6.2",
+ "configparser",
  "inventory",
  "native-theme-derive",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
  "pollster 1.0.3",
  "resvg 0.48.1",
  "serde",
  "serde_with",
  "toml 1.1.6+spec-1.1.0",
  "unicase",
+ "windows 0.62.2",
+ "windows-version",
+ "zbus",
 ]
 
 [[package]]

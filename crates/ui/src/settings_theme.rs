@@ -22,6 +22,11 @@ pub fn label_column() -> Div {
 #[derive(Default)]
 struct NativeSettingsTheme {
     variants: Option<[Variant; 2]>,
+    /// The accent color of the OS's own light or dark mode from the last
+    /// read; `None` when it was not read or failed. #1202
+    /// Where the portal gives the accent (`desktop`), it is not kept here.
+    #[cfg(not(unix_desktop))]
+    accent: Option<native_theme_gpui::Rgba>,
     loading: bool,
     /// Bumped each time the cache is replaced, so the Kit theme follows it.
     generation: u32,
@@ -165,6 +170,15 @@ pub fn ensure_kit(cx: &mut App) {
         cx.set_global(KitOpened(std::time::Instant::now()));
     }
     sync_kit(cx);
+    // Where the portal is the source of the accent (`desktop`, kept current by
+    // its change signal), nothing is read here. Elsewhere the native theme is
+    // read once if nothing has read it yet; later reads are the existing ones
+    // (appearance change, opening settings), so a change of the accent alone
+    // shows from the next of those (D105).
+    #[cfg(not(unix_desktop))]
+    if !cx.has_global::<NativeSettingsTheme>() {
+        refresh(cx);
+    }
 }
 
 /// Whether the Kit had time to read the system's reduced-motion setting, so
@@ -180,6 +194,16 @@ fn finish(result: native_theme::Result<SystemTheme>, cx: &mut App) {
     let cache = cx.global_mut::<NativeSettingsTheme>();
     cache.loading = false;
     cache.generation = cache.generation.wrapping_add(1);
+    #[cfg(not(unix_desktop))]
+    {
+        // The OS mode's accent as resolved; a failed read (`Err`) leaves none.
+        // The resolved value may be the preset's where the reader found none
+        // (accepted, D105).
+        cache.accent = result
+            .as_ref()
+            .ok()
+            .map(|system| system.pick(system.mode).defaults.accent_color);
+    }
     cache.variants = match result {
         Ok(system) => Some([
             Variant::new(
@@ -213,6 +237,24 @@ fn variant(cx: &App) -> Option<&Variant> {
 
 pub fn current(cx: &App) -> Option<&ResolvedTheme> {
     variant(cx).map(|v| &v.resolved)
+}
+
+/// The accent color the OS reported, whether the app is light or dark. `None`
+/// before it is known or when reading it failed: use the theme's selection
+/// color then. On Linux and FreeBSD it is the portal's (`desktop`, which
+/// follows its change signal, `None` when unset); elsewhere the native theme's
+/// as last read, which may hold the preset's accent where the reader found none.
+pub fn accent(cx: &App) -> Option<Hsla> {
+    #[cfg(unix_desktop)]
+    {
+        let [r, g, b] = crate::desktop::current(cx).accent?;
+        Some(color(native_theme_gpui::Rgba::rgb(r, g, b)).into())
+    }
+    #[cfg(not(unix_desktop))]
+    {
+        let accent = cx.try_global::<NativeSettingsTheme>()?.accent?;
+        Some(color(accent).into())
+    }
 }
 
 pub fn color(value: native_theme_gpui::Rgba) -> Rgba {
@@ -452,9 +494,53 @@ mod tests {
                 .unwrap();
                 Variant { resolved, mapped }
             })),
+            #[cfg(not(unix_desktop))]
+            accent: None,
             loading: false,
             generation: 0,
         }
+    }
+
+    #[cfg(unix_desktop)]
+    #[gpui::test]
+    fn accent_is_the_portals_in_either_app_mode_and_none_when_unset(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(preset("adwaita"));
+            cx.set_global(crate::desktop::DesktopSettings::default());
+            cx.set_global(app_theme(false));
+            // The preset alone is no reported accent.
+            assert!(super::accent(cx).is_none());
+            // Adwaita's own blue, when the portal reports it, is used, in the
+            // app's mode whichever it is.
+            cx.global_mut::<crate::desktop::DesktopSettings>().accent = Some([0x35, 0x84, 0xe4]);
+            let blue = native_theme_gpui::Rgba::rgb(0x35, 0x84, 0xe4);
+            for dark in [false, true] {
+                cx.set_global(app_theme(dark));
+                assert_eq!(super::accent(cx), Some(color(blue).into()));
+            }
+        });
+    }
+
+    #[cfg(not(unix_desktop))]
+    #[gpui::test]
+    fn accent_is_the_reported_one_in_either_app_mode_and_none_otherwise(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let red = native_theme_gpui::Rgba::rgb(200, 30, 30);
+            cx.set_global(preset("adwaita"));
+            cx.set_global(app_theme(false));
+            assert!(super::accent(cx).is_none());
+            cx.global_mut::<NativeSettingsTheme>().accent = Some(red);
+            for dark in [false, true] {
+                cx.set_global(app_theme(dark));
+                assert_eq!(super::accent(cx), Some(color(red).into()));
+            }
+            // A failed read drops it.
+            finish(
+                Err(native_theme_gpui::Error::PlatformUnsupported { platform: "test" }),
+                cx,
+            );
+            assert!(super::accent(cx).is_none());
+        });
     }
 
     #[gpui::test]

@@ -1482,6 +1482,58 @@ fn only_a_text_from_outside_lights_up_the_original(cx: &mut TestAppContext) {
     assert!(highlight(panel, cx) > first);
 }
 
+/// The color the panel draws the original's highlight with (#1202): the one
+/// kept when it started, whatever the accent is later.
+#[cfg(unix_desktop)]
+#[gpui::test]
+fn a_highlight_keeps_the_accent_it_started_with(cx: &mut TestAppContext) {
+    let (chat, cx, _, panel) = open_panel(cx);
+    set_animation(&chat, 600, cx);
+    let accent = |rgb: [u8; 3], cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            cx.set_global(crate::desktop::DesktopSettings {
+                accent: Some(rgb),
+                ..Default::default()
+            })
+        })
+    };
+    let drawn = |cx: &mut VisualTestContext| {
+        panel
+            .read_with(cx, |panel, _| {
+                panel.pair_for_test().highlight.map(|h| h.color)
+            })
+            .unwrap()
+            .expect("the original is lit")
+    };
+    let from_outside = |cx: &mut VisualTestContext| {
+        panel
+            .update(cx, |panel, _, cx| {
+                translate_pair::load(
+                    panel,
+                    "same",
+                    None,
+                    Some(Language::English),
+                    ModelId::default(),
+                    cx,
+                )
+            })
+            .unwrap();
+    };
+    let color = |r, g, b| -> gpui::Hsla {
+        crate::settings_theme::color(native_theme_gpui::Rgba::rgb(r, g, b)).into()
+    };
+    accent([200, 30, 30], cx);
+    from_outside(cx);
+    assert_eq!(drawn(cx), color(200, 30, 30));
+    // The accent turns green while it is lit: the same highlight stays red.
+    accent([30, 200, 30], cx);
+    cx.run_until_parked();
+    assert_eq!(drawn(cx), color(200, 30, 30));
+    // The next one is green.
+    from_outside(cx);
+    assert_eq!(drawn(cx), color(30, 200, 30));
+}
+
 #[gpui::test]
 fn the_systems_reduced_motion_setting_skips_the_effects(cx: &mut TestAppContext) {
     let (chat, cx, _, panel) = open_panel(cx);
