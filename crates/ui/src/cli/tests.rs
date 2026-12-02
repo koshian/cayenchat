@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
-use cayenchat_translate::ipc::{Command, Handler, Reason, Server};
+use cayenchat_translate::ipc::{Command, Handler, Peer, Reason, Server};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -19,7 +19,7 @@ struct Fake {
 }
 
 impl Handler for Fake {
-    fn handle(&self, command: Command) -> Result<String, Reason> {
+    fn handle(&self, command: Command, _: &Peer) -> Result<String, Reason> {
         self.seen.lock().unwrap().push(command);
         self.answer.clone()
     }
