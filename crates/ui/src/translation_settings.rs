@@ -286,10 +286,31 @@ impl SettingsWindow {
             return;
         }
         // What uses the model stops and the loaded one is dropped first, so
-        // the file is not in use when it goes (#1189).
-        let _ = self
-            .owner
-            .update(cx, |owner, _, _| owner.translation.release(model));
+        // the file is not in use when it goes (#1189). The thread drops it
+        // later, and Windows cannot delete a mapped file, so the file goes
+        // once the thread says it is done (#1201).
+        let (released_tx, released_rx) = futures_channel::oneshot::channel::<()>();
+        let _ = self.owner.update(cx, |owner, _, _| {
+            owner.translation.release_then(model, move || {
+                let _ = released_tx.send(());
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            // An Err means the thread ended without answering: the model is gone too.
+            let _ = released_rx.await;
+            let _ = this.update(cx, |this, cx| this.remove_released_model(model, cx));
+        })
+        .detach();
+    }
+
+    fn remove_released_model(&mut self, model: ModelId, cx: &mut Context<Self>) {
+        // A download started while the release was pending owns the files.
+        if matches!(
+            self.translation.entry(model).state,
+            Model::Downloading { .. }
+        ) {
+            return;
+        }
         if let Some(store) = store(model)
             && let Err(error) = store.remove()
         {
