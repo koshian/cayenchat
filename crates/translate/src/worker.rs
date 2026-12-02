@@ -24,7 +24,7 @@ pub(crate) trait Backend {
     fn translate(&mut self, request: &Request, cancel: &CancelToken) -> Result<String, Error>;
 }
 
-type Loader = Box<dyn Fn(ModelId) -> Result<Box<dyn Backend>, Error> + Send>;
+type Loader = Box<dyn Fn(ModelId, &CancelToken) -> Result<Box<dyn Backend>, Error> + Send>;
 type Done = Box<dyn FnOnce(Result<String, Error>) + Send>;
 
 struct Job {
@@ -96,9 +96,19 @@ pub struct Translator {
     /// The directory the model files are in; `None` for a translator that
     /// has no files (`from_fn`).
     directory: Option<PathBuf>,
-    // Taken by the thread when it starts.
-    loader: Mutex<Option<(Loader, Duration)>>,
+    // Taken by the thread when it starts, so a thread that could not be
+    // spawned leaves it here for the next request.
+    loader: Arc<Mutex<Option<(Loader, Duration)>>>,
     slot: &'static Slot,
+    /// Starts the thread; the system's, except in a test that makes it fail.
+    spawn: fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+}
+
+fn spawn_thread(body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    thread::Builder::new()
+        .name("translate".into())
+        .spawn(body)
+        .map(drop)
 }
 
 impl Translator {
@@ -108,11 +118,15 @@ impl Translator {
         let directory = directory.into();
         let loader: Loader = {
             let directory = directory.clone();
-            Box::new(move |model| {
+            Box::new(move |model, cancel| {
                 // Before the file is opened: a model the machine cannot hold
                 // is refused without loading anything.
                 crate::memory::check(model)?;
-                crate::engine_loader(&ModelStore::for_model(&directory, model).path())
+                // The size alone is not enough (#1205): the content must be
+                // the pinned file's before llama.cpp's GGUF parser sees it.
+                let store = ModelStore::for_model(&directory, model);
+                store.verify(cancel)?;
+                crate::engine_loader(&store.path())
             })
         };
         Self::build(Some(directory), loader, IDLE_UNLOAD, &SLOT)
@@ -134,7 +148,7 @@ impl Translator {
             }
         }
         let translate = Arc::new(translate);
-        let loader: Loader = Box::new(move |_| Ok(Box::new(Function(translate.clone()))));
+        let loader: Loader = Box::new(move |_, _| Ok(Box::new(Function(translate.clone()))));
         Self::build(None, loader, IDLE_UNLOAD, Box::leak(Box::new(Slot::new())))
     }
 
@@ -155,8 +169,9 @@ impl Translator {
                 wake: Condvar::new(),
             }),
             directory,
-            loader: Mutex::new(Some((loader, idle))),
+            loader: Arc::new(Mutex::new(Some((loader, idle)))),
             slot,
+            spawn: spawn_thread,
         }
     }
 
@@ -233,12 +248,13 @@ impl Translator {
         });
         if !queue.started {
             queue.started = true;
-            let (loader, idle) = self.loader.lock().unwrap().take().expect("started once");
             let shared = self.shared.clone();
+            let loader = self.loader.clone();
             let slot = self.slot;
-            let spawned = thread::Builder::new()
-                .name("translate".into())
-                .spawn(move || run(&shared, loader, idle, slot));
+            let spawned = (self.spawn)(Box::new(move || {
+                let (loader, idle) = loader.lock().unwrap().take().expect("started once");
+                run(&shared, loader, idle, slot);
+            }));
             if spawned.is_err() {
                 queue.started = false;
                 queue.jobs.pop_back();
@@ -269,7 +285,44 @@ impl Drop for Translator {
     }
 }
 
+/// Dropped when the worker thread ends, also by an unwind that got past the
+/// recovery in [`translate`]: the queue is closed and the waiting requests are
+/// told, so none is accepted or kept waiting with nobody to run it.
+struct Exit<'a>(&'a Shared);
+
+impl Drop for Exit<'_> {
+    fn drop(&mut self) {
+        let mut queue = self.0.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.closed = true;
+        queue.running = None;
+        let waiting: Vec<_> = queue.jobs.drain(..).collect();
+        // The model is already dropped (`run` declares it after this guard), so
+        // the callbacks of `release_then` are let go: their receivers see the
+        // end instead of waiting for ever.
+        let released = std::mem::take(&mut queue.release);
+        drop(queue);
+        // This may run during an unwind: a callback that panics must not
+        // panic again (which aborts) or keep the others from being told.
+        for job in waiting {
+            isolate(|| (job.done)(Err(Error::Engine("the engine stopped unexpectedly".into()))));
+        }
+        isolate(|| drop(released));
+    }
+}
+
+/// Runs `f` so that neither its panic nor the `Drop` of the panic value can
+/// unwind out: during an unwind that would abort the process.
+fn isolate(f: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(f))
+        && let Err(again) = catch_unwind(AssertUnwindSafe(|| drop(payload)))
+    {
+        // Dropping it again could panic once more; leaking it is safe.
+        std::mem::forget(again);
+    }
+}
+
 fn run(shared: &Shared, loader: Loader, idle: Duration, slot: &'static Slot) {
+    let _exit = Exit(shared);
     let mut backend: Option<Loaded> = None;
     loop {
         let (job, released) = {
@@ -343,9 +396,14 @@ fn translate(
         if job.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        // A panic while loading is an error for this request too. `slot` is
+        // outside the caught closure: the `?` below returns early and drops
+        // it, so the place is free and nothing is kept.
+        let loaded = catch_unwind(AssertUnwindSafe(|| loader(model, &job.cancel)))
+            .unwrap_or_else(|_| Err(Error::Engine("the engine stopped unexpectedly".into())))?;
         *backend = Some(Loaded {
             model,
-            backend: loader(model)?,
+            backend: loaded,
             _slot: slot,
         });
     }
@@ -412,7 +470,7 @@ mod tests {
     }
 
     fn echo(loads: Arc<AtomicUsize>, gate: Option<Arc<(Mutex<bool>, Condvar)>>) -> Loader {
-        Box::new(move |_| {
+        Box::new(move |_, _| {
             loads.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(Echo { gate: gate.clone() }))
         })
@@ -426,6 +484,18 @@ mod tests {
             })
             .unwrap();
         rx
+    }
+
+    #[test]
+    fn a_failed_thread_start_is_an_error_and_can_be_retried() {
+        let mut translator = Translator::with_loader(echo(Arc::default(), None), IDLE_UNLOAD);
+        translator.spawn = |_| Err(std::io::Error::other("no thread"));
+        for _ in 0..2 {
+            let result = translator.submit(request("a"), CancelToken::default(), |_| {});
+            assert!(matches!(result, Err(Error::Engine(_))));
+        }
+        translator.spawn = spawn_thread;
+        assert_eq!(ask(&translator, "b").recv().unwrap(), Ok("en>b".into()));
     }
 
     #[test]
@@ -519,6 +589,97 @@ mod tests {
     }
 
     #[test]
+    fn a_panic_while_loading_is_an_error_and_the_next_request_loads() {
+        let loads = Arc::new(AtomicUsize::new(0));
+        let loader: Loader = {
+            let loads = loads.clone();
+            Box::new(move |_, _| {
+                if loads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("load failed badly");
+                }
+                Ok(Box::new(Echo { gate: None }))
+            })
+        };
+        let translator = Translator::with_loader(loader, IDLE_UNLOAD);
+        assert!(matches!(
+            ask(&translator, "first").recv().unwrap(),
+            Err(Error::Engine(_))
+        ));
+        // The single place was given back, or this would wait for ever.
+        assert_eq!(ask(&translator, "ok").recv().unwrap(), Ok("en>ok".into()));
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_worker_that_dies_tells_the_waiting_requests_and_refuses_new_ones() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let translator =
+            Translator::with_loader(echo(Arc::default(), Some(gate.clone())), IDLE_UNLOAD);
+        // Its notification panics, which ends the worker thread.
+        let (started_tx, started_rx) = mpsc::channel();
+        translator
+            .submit(request("die"), CancelToken::new(), move |_| {
+                let _ = started_tx.send(());
+                panic!("done callback failed");
+            })
+            .unwrap();
+        let waiting = ask(&translator, "wait");
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(waiting.recv().unwrap(), Err(Error::Engine(_))));
+        let refused = translator.submit(request("late"), CancelToken::new(), |_| {});
+        assert!(refused.is_err());
+    }
+
+    /// A panic value whose own drop panics.
+    struct Bomb;
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            panic!("panic value dropped");
+        }
+    }
+
+    #[test]
+    fn a_dying_worker_survives_panicking_callbacks_and_ends_release_waits() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let translator =
+            Translator::with_loader(echo(Arc::default(), Some(gate.clone())), IDLE_UNLOAD);
+        let (started_tx, started_rx) = mpsc::channel();
+        translator
+            .submit(request("die"), CancelToken::new(), move |_| {
+                let _ = started_tx.send(());
+                panic!("done callback failed");
+            })
+            .unwrap();
+        // The first waiting callback panics too; the last must still be told.
+        translator
+            .submit(request("bad"), CancelToken::new(), |_| {
+                std::panic::panic_any(Bomb)
+            })
+            .unwrap();
+        let last = ask(&translator, "last");
+        let (released_tx, released_rx) = mpsc::channel::<()>();
+        // Another model than the requests', so none of them is cancelled.
+        translator.release_then(ModelId::Plamo8b, move || {
+            let _keep = released_tx;
+        });
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(
+            last.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Err(Error::Engine(_))
+        ));
+        // The sender is dropped uncalled: disconnected, not a timeout.
+        assert_eq!(
+            released_rx.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
     fn dropping_tells_the_waiting_requests() {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let translator =
@@ -557,7 +718,7 @@ mod tests {
     }
 
     fn named(memory: Arc<Memory>, fail: Option<ModelId>) -> Loader {
-        Box::new(move |model| {
+        Box::new(move |model, _| {
             if fail == Some(model) {
                 return Err(Error::Engine("out of memory".into()));
             }
@@ -684,8 +845,8 @@ mod tests {
         let loader: Loader = {
             let (memory, gate) = (memory.clone(), gate.clone());
             let inner = named(memory.clone(), None);
-            Box::new(move |model| {
-                let backend = inner(model)?;
+            Box::new(move |model, cancel| {
+                let backend = inner(model, cancel)?;
                 drop(backend);
                 // `named` counted one live model; hand out a gated one that
                 // counts the same way.
