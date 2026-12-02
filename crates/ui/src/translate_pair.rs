@@ -443,9 +443,9 @@ pub(crate) fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
 }
 
 /// The longest the update effects take now: 0 when the host asks for none or
-/// the system asks for less motion (or has not yet said).
+/// the system asks for less motion.
 fn effect_ms<H: Host>(host: &mut H, cx: &mut Context<H>) -> u32 {
-    if cx.reduce_motion() || !crate::settings_theme::reduce_motion_settled(cx) {
+    if cx.reduce_motion() {
         0
     } else {
         host.animation_ms(cx)

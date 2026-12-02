@@ -5255,10 +5255,22 @@ messages) makes the replacement visible without delaying anything.
 - **Reduced motion.** Only the Kit's own reading of the system's setting
   writes `App::reduce_motion` (`gpui_base::init`, which `gpui_component::init`
   runs); the app has no reader of its own. Opening the translation window
-  starts it (`settings_theme::ensure_loaded` sets the Kit up as the settings
-  window does). On Linux the portal answers a moment later, so a request in
-  the first moments after that shows no effect; the translation itself
-  starts at once.
+  starts it (`settings_theme::ensure_kit` sets the Kit up as the settings
+  window does). Whether an effect shows is decided only by
+  `App::reduce_motion` and the longest time when it starts; nothing waits
+  for the setting to be read and no effect is held back (#1218; this
+  withdraws #1191's "no effect until the setting is read"). On macOS and
+  Windows the Kit reads it on the spot, so the first window already has the
+  right value. On Linux the portal answers over D-Bus a moment later: an
+  effect that starts before the answer shows with the default (no
+  reduction), so someone who has reduced motion on may see the effects once
+  when the window is first opened just after the app starts. The translation,
+  the result and Copy are not affected. Order races between the Kit's
+  answers and later signals are the Kit's matter, not handled here. The Kit
+  reads the setting only when it is set up and the pinned `gpui-base` does
+  not follow changes on macOS and Windows, so if the settings window set it
+  up first, a change of the system's setting made afterwards shows from the
+  next start (the same as before #1218; accepted, no re-read is added).
 - **Copy lock.** Only the standalone window's translation field is locked
   while the pair is not idle (`TranslatePair::set_progress` sets
   `TextInput::copy_locked` when `Host::lock_copy` is true, which only the

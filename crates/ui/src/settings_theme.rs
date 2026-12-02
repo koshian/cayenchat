@@ -153,22 +153,11 @@ pub fn refresh(cx: &mut App) {
     }
 }
 
-/// When the Kit was first set up for the translation window.
-struct KitOpened(std::time::Instant);
-impl Global for KitOpened {}
-
-/// How long the system's reduced-motion answer is given to arrive (on Linux
-/// the portal answers over D-Bus a moment after the Kit starts).
-const REDUCE_MOTION_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
-
 /// Sets the Kit up if nothing has yet, for the translation window (#1188): the
 /// Kit reads the system's reduced-motion setting into `App::reduce_motion`
 /// when it starts (`gpui_base::init`), and that is the only writer of the
 /// flag. The settings window does the same on opening (`sync_kit`).
 pub fn ensure_kit(cx: &mut App) {
-    if !cx.has_global::<KitOpened>() {
-        cx.set_global(KitOpened(std::time::Instant::now()));
-    }
     sync_kit(cx);
     // Where the portal is the source of the accent (`desktop`, kept current by
     // its change signal), nothing is read here. Elsewhere the native theme is
@@ -179,15 +168,6 @@ pub fn ensure_kit(cx: &mut App) {
     if !cx.has_global::<NativeSettingsTheme>() {
         refresh(cx);
     }
-}
-
-/// Whether the Kit had time to read the system's reduced-motion setting, so
-/// an effect may be shown (before that the answer would be a guess).
-pub fn reduce_motion_settled(cx: &App) -> bool {
-    cfg!(test)
-        || cx
-            .try_global::<KitOpened>()
-            .is_some_and(|opened| opened.0.elapsed() >= REDUCE_MOTION_WAIT)
 }
 
 fn finish(result: native_theme::Result<SystemTheme>, cx: &mut App) {
