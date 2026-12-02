@@ -4643,24 +4643,22 @@ translation engine.
   (`Reason::ModelDamaged`, code `model-damaged`), which the translation window,
   the command line and the row text turn into "delete this model in the
   translation settings and download it again"; the file is not loaded and not
-  deleted. A good file is recorded in `<file>.verified` (hash, size, mtime,
-  ctime, device and inode on Unix; size, mtime and creation time elsewhere) and
-  trusted only while that identity is unchanged, so an unchanged model is
-  hashed once. Timestamps are coarse: a file deleted and created again at once
-  can get the old inode and times, so a record is made only for a file whose
-  last change is more than 5 seconds old; a younger one is hashed again at the
-  next load. The download therefore writes no record (it still hashes the whole
-  partial file to its end, checks the cancel token before the rename, and a
-  file longer than the spec is a mismatch). The record is read only if it is a
-  regular file and at most 512 bytes, is written as a new file (never through a
-  link), and a record that cannot be removed does not stop the model's removal.
-  A file downloaded before #1205 is hashed on its first load, no re-download. A
-  missing, unreadable or different record means "hash it". Accepted limits: the
-  record is a cache, not a defence against the same user, who can write it as
-  well (and can replace a file and restore its times); and llama.cpp opens the
-  file again after the check, so a swap in that gap is not detected. Not
-  measured on a real model (tests use small synthetic files); hashing runs at
-  disk speed.
+  deleted. **No record of a check is kept (round 3 of review).** An earlier
+  version kept `<file>.verified` (hash and file identity) to skip the hash of
+  an unchanged file, but file metadata cannot prove the content is unchanged: a
+  same-size write through a shared mapping, or a replacement that reuses the
+  inode and times, passed it, and each fix (a 5 second age rule, limits on the
+  record's size and kind) left another hole. The mechanism was removed instead:
+  the worker hashes the file each time it opens the model (the loaded model is
+  kept by the worker, so this is once per load, not per translation). Cost: a
+  full read of the file at each load (the 31B is about 19.5 GB; hashing runs at
+  disk speed, not measured on a real model, tests use small synthetic files). A
+  file downloaded before #1205 needs no re-download. The download hashes the
+  whole partial file to its end, checks the cancel token before the end is
+  looked for and before the rename, and a file longer than the spec is a
+  mismatch. Accepted limits: llama.cpp opens the file again after the check, so
+  a swap in that gap is not detected (the same user, or a process running as
+  them, can do that anyway).
 - **Download stalls.** `ureq` 3.5 has `timeout_per_read`, so the download reads
   the body on the downloading thread with every socket read limited to 10
   seconds (headers and body). The cancel token is looked at between reads, so a

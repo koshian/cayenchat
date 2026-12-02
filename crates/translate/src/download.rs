@@ -302,7 +302,7 @@ fn verify(
     // A finished file of the wrong size would make `rename` fail on Windows.
     let _ = fs::remove_file(store.path());
     fs::rename(store.partial_path(), store.path())?;
-    // No record is made here: the first load checks the file (#1205).
+    // Nothing of this check is kept: every load hashes the file again (#1205).
     Ok(())
 }
 
@@ -425,6 +425,40 @@ mod tests {
         assert!(matches!(result, Err(DownloadError::Mismatch)));
         assert!(!store.path().exists());
         assert!(!store.partial_path().exists());
+    }
+
+    #[test]
+    fn a_byte_appended_at_the_last_progress_report_is_a_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        let (url, _) = serve(true);
+        let partial = store.partial_path();
+        let result = download_from(&url, false, &store, &CancelToken::new(), &mut |p| {
+            if p.phase == Phase::Verifying && p.done == p.total {
+                use std::io::Write;
+                let mut file = fs::OpenOptions::new().append(true).open(&partial).unwrap();
+                file.write_all(b"x").unwrap();
+            }
+        });
+        assert!(matches!(result, Err(DownloadError::Mismatch)));
+        assert!(!store.path().exists());
+    }
+
+    #[test]
+    fn a_cancel_at_the_last_progress_report_makes_no_finished_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        let (url, _) = serve(true);
+        let cancel = CancelToken::new();
+        let canceller = cancel.clone();
+        let result = download_from(&url, false, &store, &cancel, &mut |p| {
+            if p.phase == Phase::Verifying && p.done == p.total {
+                canceller.cancel();
+            }
+        });
+        assert!(matches!(result, Err(DownloadError::Cancelled)));
+        assert!(!store.path().exists());
+        assert!(store.partial_path().exists());
     }
 
     #[test]
