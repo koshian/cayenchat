@@ -153,13 +153,15 @@ pub fn refresh(cx: &mut App) {
     }
 }
 
-/// When the Kit was first set up for the translation window.
-struct KitOpened(std::time::Instant);
+/// Marks that the Kit was set up for the translation window.
+struct KitOpened;
 impl Global for KitOpened {}
 
-/// How long the system's reduced-motion answer is given to arrive (on Linux
-/// the portal answers over D-Bus a moment after the Kit starts).
-const REDUCE_MOTION_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
+/// Set once the portal has answered (or failed to) about reduced motion.
+#[cfg(target_os = "linux")]
+struct ReduceMotionAnswered;
+#[cfg(target_os = "linux")]
+impl Global for ReduceMotionAnswered {}
 
 /// Sets the Kit up if nothing has yet, for the translation window (#1188): the
 /// Kit reads the system's reduced-motion setting into `App::reduce_motion`
@@ -167,7 +169,15 @@ const REDUCE_MOTION_WAIT: std::time::Duration = std::time::Duration::from_millis
 /// flag. The settings window does the same on opening (`sync_kit`).
 pub fn ensure_kit(cx: &mut App) {
     if !cx.has_global::<KitOpened>() {
-        cx.set_global(KitOpened(std::time::Instant::now()));
+        cx.set_global(KitOpened);
+        #[cfg(target_os = "linux")]
+        watch_reduce_motion_answer(cx);
+    }
+    // macOS and Windows read the setting synchronously but never follow it,
+    // so read it again each time the window is wanted (#1218).
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if !cfg!(test) {
+        gpui_base::apply_system_reduce_motion(cx);
     }
     sync_kit(cx);
     // Where the portal is the source of the accent (`desktop`, kept current by
@@ -181,13 +191,40 @@ pub fn ensure_kit(cx: &mut App) {
     }
 }
 
-/// Whether the Kit had time to read the system's reduced-motion setting, so
-/// an effect may be shown (before that the answer would be a guess).
+/// On Linux the portal answers over D-Bus a moment after the Kit starts, and
+/// the Kit gives no sign of it. Ask the same question once, only to learn
+/// that the answer is in (success or not), so no time is guessed. It is asked
+/// after the Kit's own query, on the same bus.
+#[cfg(target_os = "linux")]
+fn watch_reduce_motion_answer(cx: &mut App) {
+    if cfg!(test) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        if let Ok(settings) = ashpd::desktop::settings::Settings::new().await {
+            let _ = settings
+                .read::<u32>("org.freedesktop.appearance", "reduced-motion")
+                .await;
+        }
+        cx.update(|cx| cx.set_global(ReduceMotionAnswered));
+    })
+    .detach();
+}
+
+/// Whether the system's reduced-motion setting has been read, so an effect may
+/// be shown (before that the answer would be a guess). Elsewhere the setting
+/// is read at once or never.
 pub fn reduce_motion_settled(cx: &App) -> bool {
-    cfg!(test)
-        || cx
-            .try_global::<KitOpened>()
-            .is_some_and(|opened| opened.0.elapsed() >= REDUCE_MOTION_WAIT)
+    if cfg!(test) {
+        return true;
+    }
+    if !cx.has_global::<KitOpened>() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    return cx.has_global::<ReduceMotionAnswered>();
+    #[cfg(not(target_os = "linux"))]
+    true
 }
 
 fn finish(result: native_theme::Result<SystemTheme>, cx: &mut App) {

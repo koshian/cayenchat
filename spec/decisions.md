@@ -5249,13 +5249,18 @@ messages) makes the replacement visible without delaying anything.
   it is not available. No separate color setting.
 - **Reduced motion.** Only the Kit's own reading of the system's setting
   writes `App::reduce_motion` (`gpui_base::init`, which `gpui_component::init`
-  runs); the app has no reader of its own. The Kit is set up as the settings
-  window does (`settings_theme::ensure_kit`) when the translation is switched
-  on (with the socket, `sync_translate_ipc`; #1218), not only when the window
-  opens: on Linux the portal answers a moment later, and a text from outside
-  that opens the window for the first time (copy twice) came inside that
-  moment, so neither effect showed. A request in the first second after the
-  switch-on still shows no effect; the translation itself starts at once.
+  runs). The Kit is set up as the settings window does
+  (`settings_theme::ensure_kit`) when the translation is switched on (with the
+  socket, `sync_translate_ipc`; #1218) and whenever the window is wanted.
+  No effect shows before the setting has been read
+  (`settings_theme::reduce_motion_settled`): on macOS and Windows the read is
+  synchronous, and `ensure_kit` reads it again each time the window is wanted
+  (`gpui_base::apply_system_reduce_motion`), since nothing follows a change
+  made while the app runs; on Linux the portal answers over D-Bus, and the
+  app asks the same question once (after the Kit's) only to learn that the
+  answer is in, success or not, instead of guessing a time. A text from
+  outside that arrives before the answer (a few milliseconds after the
+  switch-on) shows no effect; the translation itself starts at once.
 - **Copy lock.** Only the standalone window's translation field is locked
   while the pair is not idle (`TranslatePair::set_progress` sets
   `TextInput::copy_locked` when `Host::lock_copy` is true, which only the
