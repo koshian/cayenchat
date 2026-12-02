@@ -22,9 +22,8 @@ pub fn label_column() -> Div {
 #[derive(Default)]
 struct NativeSettingsTheme {
     variants: Option<[Variant; 2]>,
-    /// The accent color the OS reported for its own light or dark mode, apart
-    /// from `variants` (which fill in the preset's accent when the OS gives
-    /// none): `None` when it was not read, so callers can tell. #1202
+    /// The accent color of the OS's own light or dark mode from the last
+    /// read; `None` when it was not read or failed. #1202
     /// Where the portal gives the accent (`desktop`), it is not kept here.
     #[cfg(not(unix_desktop))]
     accent: Option<native_theme_gpui::Rgba>,
@@ -172,13 +171,14 @@ pub fn ensure_kit(cx: &mut App) {
     }
     sync_kit(cx);
     // Where the portal is the source of the accent (`desktop`, kept current by
-    // its change signal), nothing is read here. Elsewhere read the native theme
-    // in the background each time the window is wanted: the accent can change
-    // while the app runs, and no watcher is kept for it. A read already under
-    // way is not started twice, and a highlight that starts before it ends
-    // uses the accent read before.
+    // its change signal), nothing is read here. Elsewhere the native theme is
+    // read once if nothing has read it yet; later reads are the existing ones
+    // (appearance change, opening settings), so a change of the accent alone
+    // shows from the next of those (D105).
     #[cfg(not(unix_desktop))]
-    refresh(cx);
+    if !cx.has_global::<NativeSettingsTheme>() {
+        refresh(cx);
+    }
 }
 
 /// Whether the Kit had time to read the system's reduced-motion setting, so
@@ -196,12 +196,13 @@ fn finish(result: native_theme::Result<SystemTheme>, cx: &mut App) {
     cache.generation = cache.generation.wrapping_add(1);
     #[cfg(not(unix_desktop))]
     {
-        // macOS and Windows have no preset fill-in for a failed read (that is
-        // an `Err`), so what the OS mode reports is what the OS reported.
+        // The OS mode's accent as resolved; a failed read (`Err`) leaves none.
+        // The resolved value may be the preset's where the reader found none
+        // (accepted, D105).
         cache.accent = result
             .as_ref()
             .ok()
-            .and_then(|system| system.pick(system.mode).defaults.accent_color);
+            .map(|system| system.pick(system.mode).defaults.accent_color);
     }
     cache.variants = match result {
         Ok(system) => Some([
@@ -239,10 +240,10 @@ pub fn current(cx: &App) -> Option<&ResolvedTheme> {
 }
 
 /// The accent color the OS reported, whether the app is light or dark. `None`
-/// before it is known, when reading it failed, or when the OS reported none
-/// (the preset's accent is not returned): use the theme's selection color then.
-/// On Linux and FreeBSD it is the portal's (`desktop`, which follows its change
-/// signal); elsewhere the native theme's.
+/// before it is known or when reading it failed: use the theme's selection
+/// color then. On Linux and FreeBSD it is the portal's (`desktop`, which
+/// follows its change signal, `None` when unset); elsewhere the native theme's
+/// as last read, which may hold the preset's accent where the reader found none.
 pub fn accent(cx: &App) -> Option<Hsla> {
     #[cfg(unix_desktop)]
     {

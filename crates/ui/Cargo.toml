@@ -56,8 +56,9 @@ gpui_platform.workspace = true
 # the connector needs gpui-component 0.9.1 and gpui-pre 0.3.12 (#1081).
 native-theme-gpui = { version = "=0.7.1", default-features = false, features = ["svg-rasterize"] }
 # Read the OS accent colors, fonts and accessibility settings (D019, #1202):
-# the portal on Linux, AppKit on macOS, the registry/WinRT on Windows. KDE's
-# reader (`linux-kde`) is needed for the portal's accent on Plasma; it adds
+# the portal on Linux, AppKit on macOS, the registry/WinRT on Windows. The
+# translation highlight reads the portal's accent itself (`desktop`); KDE's
+# reader (`linux-kde`) is for the settings window's look on Plasma, and adds
 # `configparser` (MIT OR LGPL-3.0-or-later).
 native-theme = { version = "=0.7.1", default-features = false, features = ["linux-kde", "linux-portal", "macos", "windows"] }
 native-theme-derive = "=0.7.1"

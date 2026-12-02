@@ -76,7 +76,15 @@ pub(crate) struct Highlight {
     /// A new one for each highlight, so the view restarts its fade.
     pub serial: usize,
     pub duration: Duration,
+    /// The color it was started with (the OS accent, else the selection
+    /// color), kept for the whole fade even if the accent changes meanwhile.
+    pub color: Hsla,
     started: Instant,
+}
+
+/// The color a highlight starting now takes (#1202).
+fn highlight_color(cx: &App) -> Hsla {
+    crate::settings_theme::accent(cx).unwrap_or_else(|| crate::theme::current(cx).selected.into())
 }
 
 impl Highlight {
@@ -453,6 +461,7 @@ fn clear_effect<H: 'static>(pair: &TranslatePair, cx: &mut Context<H>) {
 /// Highlights the original (#1188): a text came from outside.
 fn flash_source<H: Host>(host: &mut H, cx: &mut Context<H>) {
     let duration = translate_effect::highlight_duration(effect_ms(host, cx));
+    let color = highlight_color(cx);
     let Some(pair) = host.pair() else {
         return;
     };
@@ -462,6 +471,7 @@ fn flash_source<H: Host>(host: &mut H, cx: &mut Context<H>) {
         pair.highlight = Some(Highlight {
             serial: pair.highlights,
             duration,
+            color,
             started: Instant::now(),
         });
     }
@@ -879,6 +889,37 @@ mod tests {
         Side, choice_at, choices, index_of, language_key, one_plain_line, shown_lines, swapped,
     };
     use cayenchat_translate::Language;
+
+    #[cfg(unix_desktop)]
+    #[gpui::test]
+    fn a_highlight_keeps_its_starting_color(cx: &mut gpui::TestAppContext) {
+        use super::{Highlight, highlight_color};
+        use std::time::{Duration, Instant};
+        cx.update(|cx| {
+            cx.set_global(crate::theme::Theme::new(
+                cayenchat_storage::ThemeMode::Light,
+                gpui::WindowAppearance::Light,
+                &cayenchat_storage::Appearance::default(),
+            ));
+            cx.set_global(crate::desktop::DesktopSettings::default());
+            let start = |cx: &gpui::App| Highlight {
+                serial: 1,
+                duration: Duration::from_secs(1),
+                color: highlight_color(cx),
+                started: Instant::now(),
+            };
+            cx.global_mut::<crate::desktop::DesktopSettings>().accent = Some([200, 30, 30]);
+            let first = start(cx);
+            // The accent changes while it fades: it keeps the old color, the
+            // next one takes the new.
+            cx.global_mut::<crate::desktop::DesktopSettings>().accent = Some([30, 200, 30]);
+            let second = start(cx);
+            let red = crate::settings_theme::color(native_theme_gpui::Rgba::rgb(200, 30, 30));
+            assert_eq!(first.color, red.into());
+            assert_ne!(first.color, second.color);
+            assert_eq!(second.color, highlight_color(cx));
+        });
+    }
 
     #[test]
     fn every_language_has_a_name_in_both_catalogs() {

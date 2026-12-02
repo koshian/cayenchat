@@ -5229,24 +5229,25 @@ but `native-theme` had `default-features = false` since 0.5.7, so
   is `Some`.
 - **Translation highlight.** The original's highlight uses
   `settings_theme::accent` (the OS accent color, at the same 30 % mix) and
-  falls back to the theme's selection color when none was reported (not read
-  yet, no portal, unset, a failed read). The resolved native theme fills in
-  the preset's accent when the reader found none, and a reported accent equal
-  to the preset's (GNOME's default blue) looks the same, so it cannot tell
-  "reported" from "not"; the highlight does not use it.
+  falls back to the theme's selection color when none is available (not read
+  yet, no portal, unset, a failed read). The color is taken when the highlight
+  starts and kept for its whole fade (`Highlight::color`); a change meanwhile
+  shows from the next highlight.
   - *Linux and FreeBSD:* the portal's `org.freedesktop.appearance
     accent-color` is read with `desktop::watch`'s other settings (a value
     outside 0..=1 is "unset") and re-read on its change signal, so no read is
-    started per request and a highlight takes the accent known when it
-    starts. It does not depend on the desktop reader of `native-theme`, so
-    KDE and GNOME behave alike, and on the app's light or dark pin.
-  - *macOS and Windows:* `ensure_kit` starts a background read of the native
-    theme each time the window is wanted (one at a time; macOS reads on the
-    main thread as before); the accent is the OS mode's, kept apart in
-    `NativeSettingsTheme::accent` (a failed read is an `Err`, not a preset
-    value). A highlight that starts before the read ends uses the accent read
-    before it, so a change made while the app runs shows from the next
-    request (accepted).
+    started per request. It does not depend on the desktop reader of
+    `native-theme`, so KDE and GNOME behave alike, and on the app's light or
+    dark pin. Accepted: a change between the first read and the subscription
+    is missed until the next change signal or a restart.
+  - *macOS and Windows:* no read per request. `ensure_kit` reads the native
+    theme once if nothing has (background; macOS on the main thread as
+    before); later reads are the existing ones (appearance change, opening
+    settings). The accent is the OS mode's resolved accent
+    (`NativeSettingsTheme::accent`), `None` after a failed read (`Err`) or
+    before a first one. Accepted: the resolved value can be the preset's
+    where the reader found none (e.g. a failed AppKit sRGB conversion), and a
+    change of the accent alone shows from the next of those reads.
 - **Dependencies, `linux-kde`.** It stays enabled for the settings window's
   look on KDE; the highlight does not need it.
 - **Verification.** Linux build, clippy and tests. Accent changes on GNOME and
