@@ -280,10 +280,19 @@ impl Drop for Exit<'_> {
         queue.closed = true;
         queue.running = None;
         let waiting: Vec<_> = queue.jobs.drain(..).collect();
+        // The model is already dropped (`run` declares it after this guard), so
+        // the callbacks of `release_then` are let go: their receivers see the
+        // end instead of waiting for ever.
+        let released = std::mem::take(&mut queue.release);
         drop(queue);
+        // This may run during an unwind: a callback that panics must not
+        // panic again (which aborts) or keep the others from being told.
         for job in waiting {
-            (job.done)(Err(Error::Engine("the engine stopped unexpectedly".into())));
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                (job.done)(Err(Error::Engine("the engine stopped unexpectedly".into())));
+            }));
         }
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(released)));
     }
 }
 
@@ -362,8 +371,9 @@ fn translate(
         if job.cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        // A panic while loading is an error for this request too; `slot` is
-        // dropped by the unwind, so the place is free and nothing is kept.
+        // A panic while loading is an error for this request too. `slot` is
+        // outside the caught closure: the `?` below returns early and drops
+        // it, so the place is free and nothing is kept.
         let loaded = catch_unwind(AssertUnwindSafe(|| loader(model)))
             .unwrap_or_else(|_| Err(Error::Engine("the engine stopped unexpectedly".into())))?;
         *backend = Some(Loaded {
@@ -583,6 +593,44 @@ mod tests {
         assert!(matches!(waiting.recv().unwrap(), Err(Error::Engine(_))));
         let refused = translator.submit(request("late"), CancelToken::new(), |_| {});
         assert!(refused.is_err());
+    }
+
+    #[test]
+    fn a_dying_worker_survives_panicking_callbacks_and_ends_release_waits() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let translator =
+            Translator::with_loader(echo(Arc::default(), Some(gate.clone())), IDLE_UNLOAD);
+        let (started_tx, started_rx) = mpsc::channel();
+        translator
+            .submit(request("die"), CancelToken::new(), move |_| {
+                let _ = started_tx.send(());
+                panic!("done callback failed");
+            })
+            .unwrap();
+        // The first waiting callback panics too; the last must still be told.
+        translator
+            .submit(request("bad"), CancelToken::new(), |_| {
+                panic!("waiting callback failed")
+            })
+            .unwrap();
+        let last = ask(&translator, "last");
+        let (released_tx, released_rx) = mpsc::channel::<()>();
+        // Another model than the requests', so none of them is cancelled.
+        translator.release_then(ModelId::Plamo8b, move || {
+            let _keep = released_tx;
+        });
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        started_rx.recv().unwrap();
+        assert!(matches!(
+            last.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Err(Error::Engine(_))
+        ));
+        // The sender is dropped uncalled: disconnected, not a timeout.
+        assert_eq!(
+            released_rx.recv_timeout(Duration::from_secs(10)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     #[test]
