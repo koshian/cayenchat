@@ -308,9 +308,12 @@ impl Translations {
 
     /// The model of `model`'s file is about to go: stops what uses it before
     /// the file is removed.
-    pub(crate) fn release(&self, model: ModelId) {
-        if let Some(translator) = &self.translator {
-            translator.release(model);
+    /// `done` is called once the model is dropped, at once when there is
+    /// nothing to wait for (#1201).
+    pub(crate) fn release_then(&self, model: ModelId, done: impl FnOnce() + Send + 'static) {
+        match &self.translator {
+            Some(translator) => translator.release_then(model, done),
+            None => done(),
         }
     }
 

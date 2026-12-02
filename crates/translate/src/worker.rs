@@ -41,7 +41,8 @@ struct Queue {
     /// The model and the token of the request the thread is running.
     running: Option<(ModelId, CancelToken)>,
     /// Models whose files are going away: the thread drops them if loaded.
-    release: Vec<ModelId>,
+    /// Each with what to call once the thread has let go of it.
+    release: Vec<(ModelId, Box<dyn FnOnce() + Send>)>,
 }
 
 /// The one place in memory for a model, for the whole process. A worker that
@@ -164,6 +165,15 @@ impl Translator {
     /// removed. Requests for other models are not touched. Returns at once;
     /// the worker drops the model when the running request has stopped.
     pub fn release(&self, model: ModelId) {
+        self.release_then(model, || {});
+    }
+
+    /// Like [`Translator::release`], and `done` is called on the worker
+    /// thread once the model is dropped, which is when its file can be
+    /// removed on Windows (#1201). It is called at once when nothing can hold
+    /// the model (no thread started, or the translator closed); it is dropped
+    /// uncalled if the thread ends first, which also means the model is gone.
+    pub fn release_then(&self, model: ModelId, done: impl FnOnce() + Send + 'static) {
         let mut queue = self.shared.queue.lock().unwrap();
         let (waiting, kept): (Vec<_>, Vec<_>) = queue
             .jobs
@@ -175,8 +185,13 @@ impl Translator {
         {
             token.cancel();
         }
-        queue.release.push(model);
-        drop(queue);
+        if !queue.started || queue.closed {
+            drop(queue);
+            done();
+        } else {
+            queue.release.push((model, Box::new(done)));
+            drop(queue);
+        }
         self.shared.wake.notify_one();
         for job in waiting {
             (job.done)(Err(Error::Cancelled));
@@ -284,9 +299,12 @@ fn run(shared: &Shared, loader: Loader, idle: Duration, slot: &'static Slot) {
         };
         if backend
             .as_ref()
-            .is_some_and(|loaded| released.contains(&loaded.model))
+            .is_some_and(|loaded| released.iter().any(|(model, _)| *model == loaded.model))
         {
             backend = None;
+        }
+        for (_, done) in released {
+            done();
         }
         let Some(job) = job else { continue };
         let result = if job.cancel.is_cancelled() {
@@ -719,6 +737,24 @@ mod tests {
         translator.release(ModelId::Plamo31b);
         assert_eq!(ask_model(&translator, "c", None), Ok("0.8b>c".into()));
         assert_eq!(memory.loaded.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn release_then_calls_back_after_the_model_is_dropped() {
+        let memory = memory();
+        let translator = Translator::with_loader(named(memory.clone(), None), IDLE_UNLOAD);
+        // Nothing started: nothing to wait for.
+        let (tx, rx) = mpsc::channel();
+        let first = tx.clone();
+        translator.release_then(ModelId::Plamo0_8b, move || first.send(0).unwrap());
+        assert_eq!(rx.recv().unwrap(), 0);
+        assert_eq!(ask_model(&translator, "a", None), Ok("0.8b>a".into()));
+        assert_eq!(memory.live.load(Ordering::SeqCst), 1);
+        let live = memory.clone();
+        translator.release_then(ModelId::Plamo0_8b, move || {
+            tx.send(live.live.load(Ordering::SeqCst)).unwrap();
+        });
+        assert_eq!(rx.recv().unwrap(), 0);
     }
 
     #[test]
