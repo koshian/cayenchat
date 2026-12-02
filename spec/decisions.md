@@ -5152,7 +5152,8 @@ original and translation without the eye noticing. The translation window
 messages) makes the replacement visible without delaying anything.
 
 - **Original.** A text from outside (`cayenslate --panel`, copy twice) lights
-  up the original's field: the theme's selection color at 30 % over the field,
+  up the original's field: the OS accent color (D105; the theme's selection
+  color when the OS reported none) at 30 % over the field,
   held for 500 ms, then faded out over 500 ms (`translate_pair::flash_source`,
   drawn by the panel with `AnimationExt::with_animation` as an overlay that
   takes no mouse events). The setting only turns it off (0), it does not
@@ -5217,10 +5218,11 @@ but `native-theme` had `default-features = false` since 0.5.7, so
 
 - **Dependencies.** Cargo.lock gains no crate: `ashpd` 0.13, `zbus`,
   `async-io`, `objc2*`, `block2`, `windows` and `windows-version` were already
-  in the build through GPUI. `linux-kde` is left out because it alone adds
-  `configparser`; KDE Plasma 6 is expected to answer the portal's
-  `org.freedesktop.appearance`. Add `linux-kde` if a KDE check shows the
-  accent missing. Licenses are those of the crates already built.
+  in the build through GPUI. `linux-kde` is enabled too (review of the first
+  version): without it `native-theme` 0.7.1 picks no reader on KDE and never
+  asks the portal for the accent. It adds `configparser` (MIT OR
+  LGPL-3.0-or-later; the MIT side is within `deny.toml`). Other licenses are
+  those of the crates already built.
 - **Reach.** The settings window and dialogs draw with the OS's colors and
   fonts (D019's intent), through `settings_theme`; the app's own chat palette
   is untouched, and the Kit is still only used where `settings_theme::current`
@@ -5228,11 +5230,17 @@ but `native-theme` had `default-features = false` since 0.5.7, so
 - **Translation highlight.** The original's highlight uses
   `settings_theme::accent` (the OS accent color, at the same 30 % mix) and
   falls back to the theme's selection color while the native theme is not
-  loaded or its reading failed. `ensure_kit` starts the one background read
-  when the translation window is first wanted, so the first highlight may
-  still use the selection color. The read never runs on the UI thread
-  (macOS aside, as before). If a platform cannot give an accent, the resolved
-  theme holds the preset's accent, which is used instead.
+  loaded, its reading failed, or the OS reported no accent. The resolved
+  theme fills in the preset's accent when the reader found none, so
+  `finish` keeps the accent apart (`NativeSettingsTheme::accent`): the OS
+  mode's accent, only when it differs from the preset's. It is used whether
+  the app is pinned light or dark (the OS reports one mode's accent; the
+  other variant is the preset's). `ensure_kit` starts a background read each
+  time the translation window is wanted (one at a time), so an accent changed
+  while the app runs shows from the next request on; the first highlight
+  after start may still use the selection color. The read never runs on the
+  UI thread (macOS aside, as before). An accent equal to the preset's is
+  indistinguishable from none and also takes the selection color.
 - **Verification.** Linux build, clippy and tests. Accent changes on GNOME and
   KDE portals, macOS and Windows, and the settings window's look there, need a
   person. Binary size and startup were not measured.

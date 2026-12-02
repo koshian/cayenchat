@@ -22,6 +22,10 @@ pub fn label_column() -> Div {
 #[derive(Default)]
 struct NativeSettingsTheme {
     variants: Option<[Variant; 2]>,
+    /// The accent color the OS reported for its own light or dark mode, apart
+    /// from `variants` (which fill in the preset's accent when the OS gives
+    /// none): `None` when it was not read, so callers can tell. #1202
+    accent: Option<native_theme_gpui::Rgba>,
     loading: bool,
     /// Bumped each time the cache is replaced, so the Kit theme follows it.
     generation: u32,
@@ -166,14 +170,35 @@ pub fn ensure_kit(cx: &mut App) {
     }
     sync_kit(cx);
     // The highlight takes the system's accent color, so read the native theme
-    // once, in the background (a later change of the light or dark mode
-    // re-reads it, see `theme::apply`).
-    if cx
-        .try_global::<NativeSettingsTheme>()
-        .is_none_or(|cache| cache.variants.is_none() && cache.generation == 0)
-    {
-        refresh(cx);
-    }
+    // in the background each time the window is wanted: the accent can change
+    // while the app runs, and no watcher is kept for it. A read already under
+    // way is not started twice.
+    refresh(cx);
+}
+
+/// `os`, the accent the OS reported, unless it is only the preset's own (the
+/// reader found none, or the user chose the same color): then nothing was
+/// read that the theme does not hold anyway.
+fn reported_accent(
+    os: native_theme_gpui::Rgba,
+    preset: Option<native_theme_gpui::Rgba>,
+) -> Option<native_theme_gpui::Rgba> {
+    (preset != Some(os)).then_some(os)
+}
+
+/// The accent the OS reported for the mode it is in, whatever mode the app is
+/// pinned to.
+fn system_accent(system: &SystemTheme) -> Option<native_theme_gpui::Rgba> {
+    let os = system.pick(system.mode).defaults.accent_color;
+    let preset = native_theme::Theme::preset(&system.preset)
+        .ok()
+        .and_then(|theme| {
+            theme
+                .pick_variant(system.mode)
+                .ok()
+                .and_then(|v| v.defaults.accent_color)
+        });
+    reported_accent(os, preset)
 }
 
 /// Whether the Kit had time to read the system's reduced-motion setting, so
@@ -189,6 +214,7 @@ fn finish(result: native_theme::Result<SystemTheme>, cx: &mut App) {
     let cache = cx.global_mut::<NativeSettingsTheme>();
     cache.loading = false;
     cache.generation = cache.generation.wrapping_add(1);
+    cache.accent = result.as_ref().ok().and_then(system_accent);
     cache.variants = match result {
         Ok(system) => Some([
             Variant::new(
@@ -224,10 +250,13 @@ pub fn current(cx: &App) -> Option<&ResolvedTheme> {
     variant(cx).map(|v| &v.resolved)
 }
 
-/// The system's accent color for the current light or dark variant, once the
-/// native theme is loaded (`None` before that, or when reading it failed).
+/// The accent color the OS reported, whether the app is light or dark. `None`
+/// before the native theme is loaded, when reading it failed, or when the OS
+/// reported none (the preset's accent is not returned): use the theme's
+/// selection color then.
 pub fn accent(cx: &App) -> Option<Hsla> {
-    current(cx).map(|theme| color(theme.defaults.accent_color).into())
+    let accent = cx.try_global::<NativeSettingsTheme>()?.accent?;
+    Some(color(accent).into())
 }
 
 pub fn color(value: native_theme_gpui::Rgba) -> Rgba {
@@ -467,9 +496,42 @@ mod tests {
                 .unwrap();
                 Variant { resolved, mapped }
             })),
+            accent: None,
             loading: false,
             generation: 0,
         }
+    }
+
+    #[test]
+    fn only_an_accent_that_differs_from_the_presets_counts_as_read() {
+        let red = native_theme_gpui::Rgba::rgb(200, 30, 30);
+        let blue = native_theme_gpui::Rgba::rgb(30, 30, 200);
+        assert_eq!(super::reported_accent(red, Some(blue)), Some(red));
+        assert_eq!(super::reported_accent(red, None), Some(red));
+        assert_eq!(super::reported_accent(blue, Some(blue)), None);
+    }
+
+    #[gpui::test]
+    fn accent_is_the_reported_one_in_either_app_mode_and_none_otherwise(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let red = native_theme_gpui::Rgba::rgb(200, 30, 30);
+            // Preset variants alone carry no reported accent.
+            cx.set_global(preset("adwaita"));
+            cx.set_global(app_theme(false));
+            assert!(super::accent(cx).is_none());
+            // A reported one is used when the app's mode differs from the OS's.
+            cx.global_mut::<NativeSettingsTheme>().accent = Some(red);
+            for dark in [false, true] {
+                cx.set_global(app_theme(dark));
+                assert_eq!(super::accent(cx), Some(color(red).into()));
+            }
+            // A failed read drops it.
+            finish(
+                Err(native_theme_gpui::Error::PlatformUnsupported { platform: "test" }),
+                cx,
+            );
+            assert!(super::accent(cx).is_none());
+        });
     }
 
     #[gpui::test]

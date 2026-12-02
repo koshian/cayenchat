@@ -262,7 +262,8 @@ impl Render for TranslatePanel {
             )
         });
         // A text that came from outside or was pasted lights up the original
-        // in the theme's selection color, which fades out. It is drawn over
+        // in the OS accent color (the theme's selection color when the OS
+        // reported none), which fades out. It is drawn over
         // the field and takes no mouse events.
         let highlight = self.pair.highlight.filter(|h| h.active()).map(|h| {
             let accent: Hsla = crate::settings_theme::accent(cx)
