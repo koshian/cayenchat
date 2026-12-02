@@ -4923,25 +4923,31 @@ stays in the app (D098); the command and any helper only hand text over.
   answer. Not reproduced on macOS hardware: the cause of the reported silence
   is open; the deadline guarantees the command ends.
 - **Server deadlines (#1207).** A served connection has a limit per phase,
-  none of them extended by a read or write that succeeds. Receiving the
-  request (header and body together) takes at most 30 s from the accept: the
-  request is under 2.2 KB and a local client writes it at once, so the figure
-  only has to survive a loaded machine. The handler has no limit here (a large
-  model may take minutes; the client's 10 minutes and its going away, seen
-  through the probe, end it). Sending the answer, the flush and the end of the
-  connection (on Windows the flush waits until the client has read) take at
-  most 10 s; the answer is at most 64 KB. Each of the two runs under its own
+  none of them extended by a read or write that succeeds. Each is an absolute
+  time fixed by the code that knows when the phase begins, so the start-up of
+  a thread or of the watch counts against it: receiving the request (header
+  and body together) ends 30 s after the accept (fixed in the accept loop);
+  sending the answer, the flush and the end of the connection end 10 s after
+  the handler returned. The request is under 2.2 KB and a local client writes
+  it at once, so 30 s only has to survive a loaded machine; a normal answer
+  is small (the client accepts at most 64 KB) and is buffered by the socket
+  or pipe, so 10 s is for a peer that does not read it. The handler has no
+  limit here (a large model may take minutes; the client's 10 minutes and its
+  going away, seen through the probe, end it). Each phase runs under its own
   `Watchdog` (the client's, reused), which aborts the connection through its
   `aborter` and repeats until the phase ends, so the blocked read, write or
-  `FlushFileBuffers` fails, the thread returns and the slot, the count and the
-  stream are given back. A request that completes only after its deadline
-  fired is dropped unserved. The per-I/O socket timeouts on Unix stay as a
-  second guard. The `busy` answer written on the accept thread is a few bytes
-  into an empty buffer and, on Unix, under the write timeout. Tested on Unix
-  with a silent peer, a trickling request, a hang-up half way, a peer that
-  never reads the answer and a slow honest translation; the Windows path
-  (`CancelIoEx` and `DisconnectNamedPipe` ending a blocked read and flush) is
-  built from the same code but was not run.
+  `FlushFileBuffers` (on Windows it waits until the client has read the
+  answer) fails, the thread returns and the slot, the count and the stream
+  are given back. A request that completes after its deadline is dropped
+  unserved, whether or not the watch had aborted it yet. The per-I/O socket
+  timeouts on Unix stay as a second guard. The `busy` answer written on the
+  accept thread is a few bytes into an empty buffer and, on Unix, under the
+  write timeout. Tested with a silent peer, a body that does not come after a
+  timely header, a trickling request, a hang-up half way, a peer that never
+  reads the answer and a slow honest translation. Each test waits until the
+  connection is counted and checks that the slot came back after about the
+  deadline. They run on Unix locally and on Windows in CI (not run on a
+  Windows machine by hand).
 - **Panel.** A text from outside replaces the original as one undoable edit
   (what was typed can be brought back) and goes through the window's display
   gate (`shown_lines`: controls, formatting codes and bidi controls). A window

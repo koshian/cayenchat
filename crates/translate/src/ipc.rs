@@ -553,6 +553,9 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
         if stop.load(Ordering::SeqCst) {
             return;
         }
+        // The receive deadline starts here, before a thread is spawned or a
+        // watch is started, so their start-up time counts against it.
+        let received_by = Instant::now() + limits.receive;
         let mut stream = match accepted {
             Ok(stream) => stream,
             // A slice of waiting is over (Unix): look at the stop flag again.
@@ -605,7 +608,8 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
                     probe,
                     handler.as_ref(),
                     &stop,
-                    limits,
+                    received_by,
+                    limits.send,
                 );
             });
         if spawned.is_err() {
@@ -707,11 +711,14 @@ fn serve(
     probe: Option<Probe>,
     handler: &dyn Handler,
     stop: &AtomicBool,
-    limits: Limits,
+    received_by: Instant,
+    send_within: Duration,
 ) -> io::Result<()> {
-    let watchdog = Watchdog::start(stream, limits.receive)?;
+    let watchdog = Watchdog::start(stream, received_by)?;
     let read = read_command(&mut &mut *stream);
-    // Ended before the result is looked at: `expired` is then final.
+    // Ended before the result is looked at: `expired` is then final. A
+    // request that finished after the deadline counts as expired even when
+    // the watch did not get to abort it.
     let expired = watchdog.end();
     let command = read?;
     if expired {
@@ -723,7 +730,8 @@ fn serve(
         Ok(command) => handler.handle(command, &Peer { probe }),
         Err(reason) => Err(reason),
     };
-    let watchdog = Watchdog::start(stream, limits.send)?;
+    // Fixed when the answer is ready, before the watch is started.
+    let watchdog = Watchdog::start(stream, Instant::now() + send_within)?;
     let sent = match answer {
         Ok(text) => write!(stream, "ok {}\n{text}", text.len()).and_then(|()| stream.flush()),
         Err(reason) => write_err(&mut &mut *stream, reason),
@@ -796,11 +804,14 @@ const ABORT_REPEAT: Duration = Duration::from_millis(50);
 struct Watchdog {
     stop: Option<std::sync::mpsc::Sender<()>>,
     fired: Arc<AtomicBool>,
+    deadline: Instant,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Watchdog {
-    fn start(stream: &dyn Duplex, limit: Duration) -> io::Result<Self> {
+    /// Watches until `deadline`, an absolute time fixed by the caller, so the
+    /// time this takes to start is part of it.
+    fn start(stream: &dyn Duplex, deadline: Instant) -> io::Result<Self> {
         let abort = stream
             .aborter()
             .ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))?;
@@ -811,7 +822,8 @@ impl Watchdog {
             .name("translate-ipc-deadline".into())
             .spawn(move || {
                 // A message or a closed channel means the call has ended.
-                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(limit)
+                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 {
                     flag.store(true, Ordering::SeqCst);
                     // An abort reaches only the I/O that is pending (a
@@ -831,6 +843,7 @@ impl Watchdog {
         Ok(Self {
             stop: Some(stop),
             fired,
+            deadline,
             thread: Some(thread),
         })
     }
@@ -840,11 +853,12 @@ impl Watchdog {
     }
 
     /// Stops the watch, waits for its thread and tells whether the deadline
-    /// had passed (and the connection was aborted).
+    /// had passed: the connection was aborted, or the work finished only
+    /// after the deadline, before the watch acted on it.
     fn end(self) -> bool {
-        let fired = self.fired.clone();
+        let (fired, deadline) = (self.fired.clone(), self.deadline);
         drop(self);
-        fired.load(Ordering::SeqCst)
+        fired.load(Ordering::SeqCst) || Instant::now() >= deadline
     }
 }
 
@@ -880,8 +894,7 @@ fn call_within(
         _ => ClientError::Io(error),
     })?;
     // Declared after the stream: dropped (and ended) before it closes.
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let watchdog = Watchdog::start(stream.as_ref(), remaining).map_err(ClientError::Io)?;
+    let watchdog = Watchdog::start(stream.as_ref(), deadline).map_err(ClientError::Io)?;
     let result = exchange(stream.as_mut(), operation, request);
     // An abort by the deadline shows up as a failed read; say what it was.
     if watchdog.fired() && !matches!(result, Ok(_) | Err(ClientError::Refused(_))) {
