@@ -783,9 +783,13 @@ mod server_limits {
         drop(server);
     }
 
-    /// Every byte is a read that succeeds, yet the whole request is late.
+    /// Every byte is a read that succeeds, yet the whole request is late: the
+    /// connection is cut near the deadline, while the request is still being
+    /// sent. Dropping the request once it has all been read is not enough.
     #[test]
     fn a_request_that_trickles_in_is_ended_at_the_total_deadline() {
+        // The deadline, with a second for a loaded machine.
+        let at_most = SHORT.receive + Duration::from_secs(1);
         let directory = tempdir().unwrap();
         let handler = Arc::new(Echo(Mutex::default()));
         let (server, path) = open(directory.path(), handler.clone());
@@ -793,15 +797,23 @@ mod server_limits {
         let started = Instant::now();
         let mut peer = connect(&path);
         wait_counted(&path, 1);
-        let request = format!("{}hi", header(2));
+        // At this pace sending all of it takes over 5 seconds.
+        let request = format!("{}{}", header(100), "x".repeat(100));
+        let mut sent = 0;
         for byte in request.bytes() {
-            if peer.write_all(&[byte]).is_err() {
+            if served(&path) == 0 || peer.write_all(&[byte]).is_err() {
                 break;
             }
+            sent += 1;
             thread::sleep(Duration::from_millis(40));
         }
-        assert!(started.elapsed() >= Duration::from_millis(300));
-        wait_free(&path);
+        let freed = wait_free(&path);
+        assert!(sent < request.len(), "the whole request was sent");
+        let after = freed - started;
+        assert!(
+            after >= SHORT.receive && after <= at_most,
+            "freed after {after:?}"
+        );
         assert!(rest(&mut peer).is_empty());
         assert!(handler.0.lock().unwrap().is_empty());
         drop(server);
