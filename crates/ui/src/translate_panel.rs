@@ -437,6 +437,19 @@ impl Render for TranslatePanel {
 }
 
 impl ChatWindow {
+    /// The model a text from outside that names none is translated with: the
+    /// selection of the window it goes into, else (a new window is opened)
+    /// the settings'. Which window that is follows [`raise`].
+    pub(crate) fn translate_panel_model(&self, cx: &App) -> ModelId {
+        self.translate_panel
+            .and_then(|handle| handle.read(cx).ok())
+            .filter(|panel| !panel.holds_user_work(cx))
+            .map_or_else(
+                || self.translation.model_for(Use::Panel),
+                |panel| panel.pair.model,
+            )
+    }
+
     /// Opens the translation window, or raises the open one. Only while the
     /// experimental translation is on.
     pub(crate) fn open_translate_panel(&mut self, cx: &mut Context<Self>) {
@@ -505,9 +518,9 @@ impl TranslatePanel {
 
     /// Replaces the original with a text from outside and translates it.
     fn load(&mut self, request: &Request, cx: &mut Context<Self>) {
-        // The model the sender names, else the settings' (the window's own
-        // earlier change is not carried over to a text from outside).
-        let model = request.model.unwrap_or_else(|| self.settings_model(cx));
+        // The model the sender names, else the one selected in this window
+        // (a new window starts with the settings').
+        let model = request.model.unwrap_or(self.pair.model);
         self.model_open = false;
         translate_pair::load(
             self,
@@ -517,13 +530,6 @@ impl TranslatePanel {
             model,
             cx,
         );
-    }
-
-    /// The model the settings name for the translation window.
-    fn settings_model(&self, cx: &App) -> ModelId {
-        self.chat
-            .read_with(cx, |chat, _| chat.translation.model_for(Use::Panel))
-            .unwrap_or_default()
     }
 }
 

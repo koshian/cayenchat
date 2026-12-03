@@ -51,8 +51,8 @@ struct Options {
     /// `Some(None)` is `--from auto`.
     from: Option<Option<Language>>,
     to: Option<Language>,
-    /// `None`: CayenChat's setting for what is asked (the default model, or
-    /// with `--panel` the translation window's).
+    /// `None`: CayenChat chooses (the default model of its settings, or with
+    /// `--panel` the one of the translation window).
     model: Option<ModelId>,
     panel: bool,
 }
@@ -81,7 +81,8 @@ setting (Japanese into English by default). Use --from auto to have the
 language of the text detected.
 
 Without --model the translation uses the default model of CayenChat's
-settings, and with --panel the model of the translation window.
+settings. With --panel it uses the model selected in the open translation
+window; a new window starts with the window's model of the settings.
 ";
 
 fn language(code: &str) -> Result<Language, String> {

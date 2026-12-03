@@ -15,9 +15,11 @@
 //! ```
 //!
 //! `-` is the omission: for a language the model's own (detect,
-//! Japanese/English switching), for the model the one the app's settings name
-//! for the operation (the default model for `translate`, the translation
-//! window's for `panel`). A model is `0.8b`, `2b`, `8b` or `31b`. The text is UTF-8 and at most [`MAX_INPUT_BYTES`]; a header or length over the
+//! Japanese/English switching), for the model the app's choice (the default
+//! model of its settings for `translate`; for `panel` the one selected in the
+//! open translation window, or the settings' for a new window). A model is
+//! `0.8b`, `2b`, `8b` or `31b`. The text is UTF-8 and at most
+//! [`MAX_INPUT_BYTES`]; a header or length over the
 //! limits is refused before the body is read. The server only calls a
 //! [`Handler`]; what the handler may do (and whether the translation is on)
 //! is decided there, so nothing here loads the model or reads settings.
