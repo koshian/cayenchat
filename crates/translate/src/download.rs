@@ -90,26 +90,33 @@ pub struct Verified {
 
 impl Verified {
     /// Renames the partial file to the model file, unless `cancel` is set.
-    /// Only changes directory entries, so it is cheap enough for the UI
-    /// thread.
+    /// Only reads and changes directory entries, so it is cheap enough for
+    /// the UI thread.
+    ///
+    /// Another process sharing the directory may have named the file since it
+    /// was verified here. A model file that is there is kept, and nothing is
+    /// removed before the rename (which replaces a file of the wrong size),
+    /// so a failure loses nothing.
     pub fn install(self, cancel: &CancelToken) -> Result<(), DownloadError> {
         if cancel.is_cancelled() {
             return Err(DownloadError::Cancelled);
         }
-        if self.pending.is_none() {
-            return if self.store.is_installed() {
-                Ok(())
-            } else {
-                Err(io::Error::from(io::ErrorKind::NotFound).into())
-            };
+        if self.store.is_installed() {
+            return Ok(());
         }
-        // A finished file of the wrong size would make `rename` fail on
-        // Windows.
-        let _ = fs::remove_file(self.store.path());
-        fs::rename(self.store.partial_path(), self.store.path())?;
+        if self.pending.is_none() {
+            return Err(io::Error::from(io::ErrorKind::NotFound).into());
+        }
         // Nothing of the check is kept: every load hashes the file again
         // (#1205).
-        Ok(())
+        fs::rename(self.store.partial_path(), self.store.path()).or_else(|error| {
+            // Named by another process just now.
+            if self.store.is_installed() {
+                Ok(())
+            } else {
+                Err(error.into())
+            }
+        })
     }
 }
 
@@ -488,6 +495,48 @@ mod tests {
         ));
         assert!(store.is_installed());
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    /// A verified download of `BODY` that is not yet installed.
+    fn pending(store: &ModelStore) -> Verified {
+        let (url, _) = serve(true);
+        download_from(&url, false, store, &CancelToken::new(), &mut |_| {}).unwrap()
+    }
+
+    #[test]
+    fn a_late_install_keeps_a_file_that_was_named_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        let verified = pending(&store);
+        // Another process, which this one's writer guard does not stop,
+        // verifies the same partial file and names it first.
+        fs::rename(store.partial_path(), store.path()).unwrap();
+        verified.install(&CancelToken::new()).unwrap();
+        assert_eq!(fs::read(store.path()).unwrap(), BODY);
+    }
+
+    #[test]
+    fn an_install_replaces_a_file_of_the_wrong_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        let verified = pending(&store);
+        fs::write(store.path(), b"short").unwrap();
+        verified.install(&CancelToken::new()).unwrap();
+        assert_eq!(fs::read(store.path()).unwrap(), BODY);
+    }
+
+    #[test]
+    fn a_failed_rename_removes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        let verified = pending(&store);
+        fs::remove_file(store.partial_path()).unwrap();
+        fs::write(store.path(), b"short").unwrap();
+        assert!(matches!(
+            verified.install(&CancelToken::new()),
+            Err(DownloadError::Io(_))
+        ));
+        assert_eq!(fs::read(store.path()).unwrap(), b"short");
     }
 
     #[test]
