@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cayenchat_translate::ipc::{Command, Handler, Listening, Peer, Reason};
 use cayenchat_translate::{CancelToken, Error, Request};
@@ -35,9 +35,36 @@ pub(crate) struct Job {
     pub(crate) cancel: CancelToken,
 }
 
+/// The shortest time between two `panel` requests that are carried out. A
+/// request inside it is answered `busy` and does nothing: the panel is raised
+/// and its original replaced only that often, however often a runaway script
+/// asks (#1227). `translate` requests are not limited.
+const PANEL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// When the last `panel` request was carried out on one door.
+#[derive(Default)]
+struct PanelLimit {
+    last: Option<Instant>,
+}
+
+impl PanelLimit {
+    /// Whether a request at `now` is carried out (and, if so, counts).
+    fn allow(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < PANEL_INTERVAL)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
 /// An open door: the listener, and the token its commands carry.
 pub(crate) struct TranslateIpc {
     door: CancelToken,
+    panel: PanelLimit,
     _listening: Listening,
 }
 
@@ -121,6 +148,7 @@ impl ChatWindow {
         let listening = Listening::open(path, Arc::new(bridge));
         self.translate_ipc = Some(TranslateIpc {
             door,
+            panel: PanelLimit::default(),
             _listening: listening,
         });
         self.serve_translate_ipc(receiver, cx);
@@ -178,6 +206,14 @@ impl ChatWindow {
         };
         match purpose {
             Use::Panel => {
+                // Only a request that would be carried out counts, so one the
+                // checks above turned away does not start the interval.
+                if let Some(ipc) = &mut self.translate_ipc
+                    && !ipc.panel.allow(Instant::now())
+                {
+                    let _ = answer.send(Err(Reason::Busy));
+                    return;
+                }
                 self.open_translate_panel_with(Some(request), cx);
                 let _ = answer.send(Ok(String::new()));
             }
@@ -203,5 +239,25 @@ impl ChatWindow {
         if let Err(error) = submitted {
             let _ = answer.send(Err(Reason::from(&error)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Named imports: `super::*` would bring in `gpui::test`, which shadows
+    // the `#[test]` attribute.
+    use super::{Duration, Instant, PANEL_INTERVAL, PanelLimit};
+
+    #[test]
+    fn repeated_panel_requests_are_limited() {
+        let start = Instant::now();
+        let mut limit = PanelLimit::default();
+        assert!(limit.allow(start));
+        // A burst inside the interval is turned away, and does not push the
+        // next allowed time further out.
+        assert!(!limit.allow(start + Duration::from_millis(1)));
+        assert!(!limit.allow(start + PANEL_INTERVAL - Duration::from_millis(1)));
+        assert!(limit.allow(start + PANEL_INTERVAL));
+        assert!(!limit.allow(start + PANEL_INTERVAL + Duration::from_millis(1)));
     }
 }

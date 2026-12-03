@@ -1001,6 +1001,59 @@ fn a_program_translates_through_the_real_socket_and_closing_it_removes_it(cx: &m
     ));
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn a_second_panel_request_through_the_socket_within_the_interval_is_refused(
+    cx: &mut TestAppContext,
+) {
+    use cayenchat_translate::ipc::{ClientError, Reason};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        calls.clone(),
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("ipc").join("translate.sock");
+    chat.update(cx, |chat, cx| chat.listen_translate_ipc(&path, cx));
+    for _ in 0..1000 {
+        if path.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Both requests go back to back, well inside the interval.
+    let client = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let first = cayenchat_translate::ipc::open_panel(&path, &ipc_request("一つ目"));
+            let second = cayenchat_translate::ipc::open_panel(&path, &ipc_request("二つ目"));
+            (first, second)
+        })
+    };
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if client.is_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (first, second) = client.join().unwrap();
+    first.unwrap();
+    assert!(matches!(second, Err(ClientError::Refused(Reason::Busy))));
+    let panel = chat
+        .read_with(cx, |chat, _| chat.translate_panel)
+        .expect("the first request opened the window");
+    settle_panel(panel, cx);
+    let (source, _) = panel_inputs(panel, cx);
+    assert_eq!(
+        source.read_with(cx, |input, _| input.text().to_owned()),
+        "一つ目"
+    );
+    // Only the first text was translated.
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
 #[gpui::test]
 fn a_command_of_a_closed_door_is_not_carried_out(cx: &mut TestAppContext) {
     use cayenchat_translate::ipc::{Command, Reason};

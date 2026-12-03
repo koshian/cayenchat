@@ -4984,6 +4984,15 @@ stays in the app (D098); the command and any helper only hand text over.
   that holds a translation edited by hand, or text still being composed,
   is not reused: a new window opens for the text and the old one stays (it is
   closed with the others when the switch goes off).
+- **Panel rate limit (maintainer's decision, #1227).** The door cannot tell the
+  helper from another process of the same user, so a runaway script could raise
+  the app and replace the original again and again. A `panel` request within
+  500 ms of the last one carried out on that door is answered `busy` and does
+  nothing; the interval is kept per door, so a new door starts clean, and a
+  request turned away by the checks before it does not start the interval.
+  Raising the window is unchanged (only the rate is limited, not the
+  behaviour), and `translate` requests are not limited: any command of the same
+  user can use resources, so limiting only translation would be no boundary.
 - **The window's defaults (maintainer's test, #1179).** The window starts
   with the source detected and the target the OS locale's language (English
   when the locale is not one the model has); a text from the helper comes with
