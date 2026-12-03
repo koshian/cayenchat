@@ -170,7 +170,9 @@ updates. Locally:
 RustSec does not list every advisory: GitHub-only ones (GHSA, such as
 grid's GHSA-38c5-483c-4qqp) are absent, and unmaintained or unsound
 transitive crates pass on purpose. The weekly "OSV advisories" workflow
-(`.github/workflows/osv.yml`, also runnable by hand) scans `Cargo.lock`
+(`.github/workflows/osv.yml`, also runnable by hand) scans `Cargo.lock` and
+`scripts/gpui-component-test.Cargo.lock` (the scratch tests of
+`vendor/gpui-component`, `scripts/test-gpui-component.sh`, #1245)
 against OSV, which includes GHSA (it also scanned a separate GPUI 0.2.2
 workspace lock file until `vendor/gpui` was removed, #1144). It is not a pull request check, so a
 finding in a transitive GPUI dependency does not block unrelated changes. When
@@ -182,6 +184,17 @@ OSV job runs, also check their upstreams' releases and security advisories and
 compare with `vendor/README.md`. The packaging
 workflow installs a pinned cargo-deb version, since it writes the published
 `.deb`.
+
+The report names the lock file of each finding. First tell the two apart: a
+crate version listed for `Cargo.lock` is a dependency of the application
+(handle it as above, even if the scratch lock has it too); one listed only for
+`scripts/gpui-component-test.Cargo.lock` is not distributed and is exposed only
+while a developer runs the scratch tests by hand. For the latter, update the
+lock through its usual path,
+`UPDATE_LOCK=1 UPDATE_ARGS="-p crate@old --precise x.y.z" scripts/test-gpui-component.sh`
+(naming the version, since the lock may hold several; a bare re-resolve can pick
+releases that need a newer rustc), and commit the new lock. If no update can
+remove it, record the finding and why it is accepted in the issue.
 
 OSV triage of 2026-11-18 (#1062; run on the lock files of #1059, 36 packages,
 39 reports: 22 in `Cargo.lock` and 17 in `vendor/gpui/Cargo.lock`, the GPUI
