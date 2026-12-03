@@ -278,6 +278,8 @@ pub enum Reason {
     NoModel,
     Unavailable,
     Busy,
+    /// Asked again too soon (the `panel` interval, #1230): retry after a moment.
+    RateLimited,
     BadInput,
     Cancelled,
     Engine,
@@ -292,6 +294,7 @@ impl Reason {
             Reason::NoModel => "no-model",
             Reason::Unavailable => "unavailable",
             Reason::Busy => "busy",
+            Reason::RateLimited => "rate-limited",
             Reason::BadInput => "bad-input",
             Reason::Cancelled => "cancelled",
             Reason::Engine => "engine",
@@ -305,6 +308,7 @@ impl Reason {
             Reason::NoModel,
             Reason::Unavailable,
             Reason::Busy,
+            Reason::RateLimited,
             Reason::BadInput,
             Reason::Cancelled,
             Reason::Engine,
@@ -321,6 +325,7 @@ impl Reason {
             Reason::NoModel => "the translation model is not downloaded",
             Reason::Unavailable => "this CayenChat build has no translation engine",
             Reason::Busy => "too many translations are waiting",
+            Reason::RateLimited => "requests came too fast; wait a moment and try again",
             Reason::BadInput => "the text is empty or too long to translate",
             Reason::Cancelled => "the translation was cancelled",
             Reason::ModelDamaged => {
