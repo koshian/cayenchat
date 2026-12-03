@@ -5385,6 +5385,12 @@ looked dead. Extends D098 and D103.
   setup only). An earlier version renamed in the background and passed a
   result that outlived its window on to another window; counting the models
   afterwards went wrong with two such results or a quit (review of #1233).
+- **Naming never removes a model file.** Processes that share the model
+  directory do not lock each other, so another one may name the same model
+  between the check here and this step. A model file that is there is then
+  kept and counts as the result; otherwise the partial file is renamed over
+  whatever has the name, with nothing removed first, so a failed rename loses
+  nothing (review of #1233).
 - **Older settings** lack the field. A start with a model installed records the
   setup and changes nothing else. On with no model stays on. Off with no model cannot be told apart from never used
   (every file saved since D098 holds `translation: false` by default), so it
