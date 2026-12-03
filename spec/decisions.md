@@ -5313,7 +5313,7 @@ but `native-theme` had `default-features = false` since 0.5.7, so
 - **Reach.** The settings window and dialogs draw with the OS's colors and
   fonts (D019's intent), through `settings_theme`; the app's own chat palette
   is untouched, and the Kit is still only used where `settings_theme::current`
-  is `Some`.
+  is `Some`. (D107: dialogs with a checkbox or a rule set the Kit up too.)
 - **Translation highlight.** The original's highlight uses
   `settings_theme::accent` (the OS accent color, at the same 30 % mix) and
   falls back to the theme's selection color when none is available (not read
@@ -5332,7 +5332,8 @@ but `native-theme` had `default-features = false` since 0.5.7, so
     before); later reads are the existing ones: opening settings, and an
     appearance change (`theme::apply` re-reads when the app's palette
     changed and a valid theme is cached; a fixed light or dark app mode does
-    not change with the OS, so it does not re-read then). The accent is the OS mode's resolved accent
+    not change with the OS, so it does not re-read then; D107: `ensure_kit`'s
+    first read now runs on Linux too). The accent is the OS mode's resolved accent
     (`NativeSettingsTheme::accent`), `None` after a failed read (`Err`) or
     before a first one. Accepted: the resolved value can be the preset's
     where the reader found none (e.g. a failed AppKit sRGB conversion), and a
@@ -5402,3 +5403,50 @@ looked dead. Extends D098 and D103.
   counts as never set up and the first download turns the translation on; this
   also covers someone who switched off and removed every model, in the app or
   outside it, before the update.
+
+## D107 — Switches, checkboxes, sliders and separators are native-theme widgets (#1237)
+
+2026-12-03. A switch that is off looked disabled with the Kit's switch under
+the mapped theme, and the checkbox and slider were CayenChat drawings.
+`native-theme-gpui` 0.7.1 (D094) has widgets that draw these from the OS's
+resolved theme, so its `widgets` feature is on (no new dependency).
+
+- **Replaced.** Every Kit switch of the settings window
+  (`settings_theme::switch_field`, one `SettingField::render`), the checkboxes
+  of the settings window and the dialogs (`settings_theme::checkbox`), the
+  sliders of the settings window and the channel settings (`ui::slider`) and
+  the rules between stacked questions (`settings_theme::separator`). There was
+  no radio button, progress bar or tab bar of ours to replace. Dropdowns,
+  number inputs and text fields stay the Kit's.
+- **Relation to D019 and D094.** D019 mapped the OS's checkbox states onto a
+  CayenChat drawing and left keyboard focus and a widget migration out. D094
+  brought a connector with its own widgets; this uses them for these four
+  parts, so D019's checkbox mapping is gone. D019's other settings geometry
+  (buttons, input fields) stays.
+- **No look of our own.** CayenChat sets no color, size or radius on these
+  widgets. A problem of their look or operation is an upstream matter.
+- **Fallback.** Without a native theme (not read yet, or the read failed) the
+  widgets draw gpui-component's controls, so they need the Kit set up:
+  `settings_theme::ensure_kit` does it, also from a chat window dialog. It now
+  reads the native theme once on every platform if nothing has (D105 had this
+  for macOS and Windows), deferred to after the frame. The first frame of such
+  a dialog can therefore be the fallback. A theme read failing after a success
+  leaves the widgets on the last native theme.
+- **Added around the widgets, because neither they nor the Kit have it.**
+  - Slider (`ui::slider`): Page Up and Page Down (ten steps); for the
+    fallback, which takes no keyboard focus, a focus stop with the arrows,
+    Home and End; and moving the focus to a slider by a handle of ours, for
+    the channel settings' own Tab order (the widget keeps its focus handle to
+    itself). The wrapper leaves 8 px on each side, so the fallback's thumb is
+    not cut; a press there only focuses.
+  - Checkbox rows keep their own focus handle, click and label text (the
+    widget takes no handle of ours), and the box inside is no tab stop.
+- **Known upstream gaps (0.7.1), not worked around.**
+  - Pressing the slider's thumb itself gives no keyboard focus (pressing the
+    track does).
+  - The `adwaita` preset states no checkbox corner radius, so the 20 px box
+    takes the general 9 px and looks nearly round, like a radio button.
+- **Verification.** Tests draw the controls under four presets and without a
+  native theme. Linux/Xvfb: light and dark, Tab, Space and the slider keys.
+  macOS and Windows presets drawn on Linux compare drawings only; the real
+  systems, and following an OS theme change there, need a person.

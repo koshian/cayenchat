@@ -2589,7 +2589,9 @@ use. Limits are in D023 and `performance.md`.
 
 `ui::settings_theme` caches light/dark native OS theme variants and their
 `native-theme-gpui` mappings (D019). Settings renderers use its palette and
-button/checkbox helpers. `TextInput::new_settings_field` opts settings fields
+button helpers; switches, checkboxes, sliders and rules are
+`native-theme-gpui`'s widgets (`switch_field`, `checkbox`, `separator`,
+`ui::slider`; D107). `TextInput::new_settings_field` opts settings fields
 into the native font, fill, border/focus, placeholder and selection styling;
 chat drafts and other prompts retain their original styling and editing code.
 The app's saved theme mode remains authoritative. OS reads happen outside
@@ -2624,7 +2626,7 @@ unchanged (D021); secret values and screens with their own behaviour
 declared and stay separate widgets. Rows use the existing settings palette and
 `TextInput`. `settings_items::kit_items` is the thin adapter to
 `gpui-component::setting`: it converts a table into Kit `SettingItem`s (a switch
-becomes `SettingField::switch`, a text item wraps its `TextInput` in
+becomes `settings_theme::switch_field`, a text item wraps its `TextInput` in
 `SettingField::render`, a note becomes the description of the item above, an
 unmet condition becomes `disabled`, a slider is drawn by a caller-supplied
 control inside the Kit row, a `hint_key` becomes the description) and is covered
@@ -2659,9 +2661,8 @@ declares its theme mode row (`APPEARANCE_THEME`) and alternate rows switch
 slider (`ui::slider`: pointer, drag and keys): its range, a suffix, a reset
 button when wanted, and how the value is read and written. The five pane
 opacities, the background blur strength and the two log line heights are
-sliders; each keeps its painted track and keyboard focus in
-`SettingsWindow::sliders`, keyed by item id, and is drawn by `slider_control`
-inside a Kit row. The color pairs, fonts and wallpaper are Kit rows holding
+sliders, drawn by `slider_control` inside a Kit row; `ui::slider` keeps each
+one's state with its element, keyed by id (D107). The color pairs, fonts and wallpaper are Kit rows holding
 their own controls.
 
 ### Settings window on the GPUI Kit (#622)
@@ -2676,8 +2677,9 @@ only `&mut App`, so a setter reaches the window through a `WeakEntity` and does
 what the former control did: it changes the form, and the existing autosave
 validates and stores it. Saving, validation and secrets are unchanged.
 
-Parts the Kit has, and which are used as they are: `SettingField::switch`
-(toggles), `dropdown` (a choice of a few values: the color scheme, the theme
+Switches, checkboxes, sliders and rules are `native-theme-gpui`'s widgets,
+used as they are and drawn inside Kit rows with `SettingField::render` (D107).
+Parts the Kit has, and which are used as they are: `dropdown` (a choice of a few values: the color scheme, the theme
 being edited), `number_input` (font sizes). Kit-only look and behaviour is
 accepted; none of these is imitated by a CayenChat widget. The font name is
 the Kit's searchable `Select` (`font_select`), one dropdown per font: the
@@ -2693,14 +2695,13 @@ magnifier of the search field, the carets and checks of selects) from
 `gpui-kit-assets` (Apache-2.0, already a dependency of `gpui-component`, pinned
 alike). The application's `AssetSource` (`toolbar::Icons`) returns CayenChat's
 icons first and then the Kit's; a Kit part whose icon is missing draws an empty
-box, so check the assets before blaming the part. Only the settings window uses
-Kit parts, so no other screen lacked icons.
+box, so check the assets before blaming the part. The source is the
+application's, so the widgets in dialogs (D107) get the icons too.
 
 Parts the Kit lacks, drawn inside a Kit row with `SettingField::render`
 (`field_item`: the Kit draws name and description, the control is ours) or
 `SettingItem::render` (`element_item`): the color swatches with the
-light/dark columns and the picker, the sliders (`ui::slider`, via
-`settings_items::kit_items`), the theme library buttons, the wallpaper miniature and its controls and
+light/dark columns and the picker, the theme library buttons, the wallpaper miniature and its controls and
 the rest of the list below. No tab is left outside the Kit: every tab is a
 `SettingPage` (the old `render_items`, `panel` and `tab_heading` are gone).
 
@@ -2711,7 +2712,7 @@ on this list; add to it only with a reason):
 | --- | --- | --- |
 | `TextInput` (`input.rs`) | declared text items (Notifications, Application), password / token / key rows, the avatar URL | secret fields are masked and go through `storage::credentials`; the URL field pastes images itself; validation is at the sink |
 | Kit `Input` via `text_item` | Connection text fields | the input is drawn by `text_item`, not `SettingField::input` (see Connection below) |
-| `ui::slider` (`slider_control`) | opacities, blur strength, log line heights | the Kit has no slider |
+| `ui::slider` around `native-theme-gpui`'s slider | opacities, blur strength, log line heights, channel settings | adds only the Page keys, keys for the fallback and focus by our handle (D107) |
 | color swatch, light/dark columns, picker (`color_picker.rs`) | Appearance | no color field in the Kit |
 | wallpaper miniature and controls | Appearance | no counterpart |
 | theme library buttons (`settings_theme.rs`) | Appearance | actions, not values |
