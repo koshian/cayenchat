@@ -2590,7 +2590,9 @@ use. Limits are in D023 and `performance.md`.
 
 `ui::settings_theme` caches light/dark native OS theme variants and their
 `native-theme-gpui` mappings (D019). Settings renderers use its palette and
-button helpers; switches, checkboxes, sliders and rules are
+button helpers; the palette's `surface` is the native surface color flattened
+over the window background, since dialogs and lists float on it and a preset's
+may be translucent (Windows 11, #1241). Switches, checkboxes, sliders and rules are
 `native-theme-gpui`'s widgets (`switch_field`, `checkbox`, `separator`,
 `ui::slider`; D107). `TextInput::new_settings_field` opts settings fields
 into the native font, fill, border/focus, placeholder and selection styling;
