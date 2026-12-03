@@ -462,6 +462,52 @@ fn a_464_asks_for_the_server_password_and_does_not_retry(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn clicking_remembering_keeps_the_password_field_focused(cx: &mut TestAppContext) {
+    let (chat, _store, cx) = open_chat(cx);
+    chat.update(cx, |chat, cx| {
+        chat.handle_events(
+            NET,
+            vec![Event::Refused(PASSWORD_REFUSED.into())],
+            Worker::Running,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    let save = cx
+        .debug_bounds("credential-prompt-save-0-0")
+        .expect("server password save row is drawn");
+    cx.simulate_click(save.center(), gpui::Modifiers::none());
+    cx.simulate_keystrokes("dummy");
+
+    chat.update(cx, |chat, cx| {
+        let prompt = &chat.credential_prompts[0];
+        assert!(prompt.server.as_ref().unwrap().remember);
+        assert_eq!(
+            prompt.server.as_ref().unwrap().input.read(cx).text(),
+            "dummy"
+        );
+        assert!(
+            prompt
+                .sasl
+                .as_ref()
+                .unwrap()
+                .input
+                .read(cx)
+                .text()
+                .is_empty()
+        );
+        assert!(
+            chat.inputs[&chat.state.selection()]
+                .read(cx)
+                .text()
+                .is_empty(),
+            "password text must not enter the chat draft"
+        );
+    });
+}
+
+#[gpui::test]
 fn a_464_after_sending_a_password_says_it_seems_wrong(cx: &mut TestAppContext) {
     let (chat, _store, cx) = open_chat(cx);
     chat.update(cx, |chat, cx| {
