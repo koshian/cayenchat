@@ -5,12 +5,12 @@
 
 use crate::localization::Key;
 use gpui::{prelude::*, *};
-use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
+use gpui_component::setting::{SettingGroup, SettingItem, SettingPage};
 
 use crate::{
     SettingsTab, SettingsWindow, diagnostics, settings_items,
     settings_kit::{EnglishSearch as _, element_item, field_item, footer_item, group, page},
-    settings_theme,
+    settings_theme::{self, switch_field},
 };
 
 impl SettingsWindow {
@@ -89,12 +89,9 @@ impl SettingsWindow {
         let toggle_target = this.clone();
         let switch = SettingItem::new(
             i18n.text(Key::DebugLogging),
-            SettingField::switch(
-                move |_| enabled,
-                move |_, cx| {
-                    let _ = toggle_target.update(cx, |this, cx| this.toggle_debug_logging(cx));
-                },
-            ),
+            switch_field(i18n.text(Key::DebugLogging), enabled, move |_, cx| {
+                let _ = toggle_target.update(cx, |this, cx| this.toggle_debug_logging(cx));
+            }),
         )
         .english(&[
             &i18n.text(Key::DebugLogging),

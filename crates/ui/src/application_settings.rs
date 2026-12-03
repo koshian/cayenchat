@@ -12,7 +12,7 @@ use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPa
 use crate::{
     ExportSettings, ImportSettings, SettingsTab, SettingsWindow, autostart, settings_items,
     settings_kit::{EnglishSearch as _, element_item, field_item, group, page},
-    settings_theme,
+    settings_theme::{self, switch_field},
 };
 
 /// The languages in the order of the dropdown; its values are the indexes.
@@ -176,12 +176,9 @@ impl SettingsWindow {
         let this = this.clone();
         SettingItem::new(
             self.i18n.text(Key::Autostart),
-            SettingField::switch(
-                move |_| checked,
-                move |_, cx| {
-                    let _ = this.update(cx, |this, cx| this.toggle_autostart(cx));
-                },
-            ),
+            switch_field(self.i18n.text(Key::Autostart), checked, move |_, cx| {
+                let _ = this.update(cx, |this, cx| this.toggle_autostart(cx));
+            }),
         )
         .english(&[
             &self.i18n.text(Key::Autostart),

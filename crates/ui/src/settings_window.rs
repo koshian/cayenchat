@@ -1268,9 +1268,6 @@ pub(crate) struct SettingsWindow {
     tab_wrap: Option<TabWrap>,
     /// Imported themes and the state of the theme actions (#962).
     pub(crate) themes: crate::theme_settings::ThemeUi,
-    /// Painted track and keyboard focus of the declared sliders (opacity,
-    /// line height, blur strength).
-    pub(crate) sliders: Vec<crate::settings_items::SliderState>,
     /// Whether this window's platform can blur what lies behind it, read
     /// from the window on each render (#1018).
     pub(crate) blur_supported: bool,
@@ -1587,7 +1584,6 @@ impl SettingsWindow {
             reveal_forward: true,
             tab_wrap: None,
             themes: crate::theme_settings::ThemeUi::new(crate::theme::current(cx).dark, cx),
-            sliders: crate::settings_items::SliderState::all(cx),
             blur_supported: true,
             blur_radius_supported: false,
             color_picker: None,
@@ -3560,7 +3556,12 @@ impl SettingsWindow {
                         div()
                             .id(("auto-join-enabled", index))
                             .cursor_pointer()
-                            .child(settings_theme::checkbox(row.enabled, true, cx))
+                            .child(settings_theme::checkbox(
+                                ("auto-join-box", index),
+                                auto_join_box_label(&self.i18n, row.name.read(cx).text()),
+                                row.enabled,
+                                cx,
+                            ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.edit_auto_join(
                                     |rows| rows[index].enabled = !rows[index].enabled,
@@ -4533,6 +4534,13 @@ impl Render for SettingsWindow {
     }
 }
 
+/// The accessible name of an auto-join row's box. The channel name comes from
+/// the field or a settings file, so it goes through the one-line gate.
+fn auto_join_box_label(i18n: &Localizer, channel: &str) -> String {
+    const NAME_LIMIT: usize = 100;
+    i18n.auto_join_enabled_label(&display::shown_line(channel, Some(NAME_LIMIT)))
+}
+
 /// The auto-join line: up to five names, then an ellipsis. Names can come
 /// from an imported settings file, so each is neutralized on its own to keep
 /// the boundaries between names readable.
@@ -4571,6 +4579,17 @@ mod join_summary_tests {
         assert_eq!(join_summary(&names(&["#a", "#b"]), String::new()), "#a, #b");
         let many = names(&["#1", "#2", "#3", "#4", "#5", "#6"]);
         assert_eq!(join_summary(&many, String::new()), "#1, #2, #3, #4, #5, …");
+    }
+
+    #[test]
+    fn a_boxs_accessible_name_is_neutralized_and_bounded() {
+        let i18n = crate::localization::Localizer::new(cayenchat_storage::Language::English);
+        assert_eq!(
+            super::auto_join_box_label(&i18n, "#a\u{202E}b"),
+            "Join #a\u{200B}b automatically"
+        );
+        let long = super::auto_join_box_label(&i18n, &"x".repeat(10_000));
+        assert!(long.chars().count() < 130, "{long}");
     }
 }
 

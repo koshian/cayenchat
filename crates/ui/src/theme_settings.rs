@@ -30,7 +30,7 @@ use crate::{
     image_upload::{acceptable_attachment, read_in_background},
     input::TextInput,
     settings_kit::{EnglishSearch as _, element_item, field_item},
-    settings_theme,
+    settings_theme::{self, switch_field},
     wallpaper_crop::CropState,
 };
 
@@ -58,16 +58,6 @@ pub(crate) struct WallpaperUi {
     /// (`channel_look::Wallpaper`: size limit, decode gate, released when an
     /// area has none).
     preview: channel_look::Wallpapers,
-    /// The sliders of the selected area's strength, blur, brightness and
-    /// saturation.
-    strength_track: crate::slider::TrackBounds,
-    strength_focus: FocusHandle,
-    blur_track: crate::slider::TrackBounds,
-    blur_focus: FocusHandle,
-    brightness_track: crate::slider::TrackBounds,
-    brightness_focus: FocusHandle,
-    saturation_track: crate::slider::TrackBounds,
-    saturation_focus: FocusHandle,
     /// Whether the details (range editor, fit) of the selected area are open.
     detail: bool,
     /// The image whose range is being chosen, and the side and area it was
@@ -140,14 +130,6 @@ impl ThemeUi {
                 status: None,
                 task: None,
                 preview: channel_look::Wallpapers::default(),
-                strength_track: Default::default(),
-                strength_focus: cx.focus_handle().tab_stop(true),
-                blur_track: Default::default(),
-                blur_focus: cx.focus_handle().tab_stop(true),
-                brightness_track: Default::default(),
-                brightness_focus: cx.focus_handle().tab_stop(true),
-                saturation_track: Default::default(),
-                saturation_focus: cx.focus_handle().tab_stop(true),
                 detail: false,
                 crop: CropState::new(),
                 crop_target: (dark, WallpaperRegion::ChannelLog),
@@ -922,7 +904,7 @@ impl SettingsWindow {
         let mut items = vec![
             SettingItem::new(
                 self.i18n.text(Key::WallpaperShared),
-                SettingField::switch(move |_| split, {
+                switch_field(self.i18n.text(Key::WallpaperShared), split, {
                     let this = this.clone();
                     move |_, cx| {
                         let _ = this.update(cx, |this, cx| this.wallpaper_set_shared(cx));
@@ -1195,20 +1177,13 @@ impl SettingsWindow {
                         })),
                 )
             });
-        let primary = settings_theme::primary_color(cx);
-        let colors = crate::slider::SliderColors {
-            track: palette.border,
-            fill: primary.into(),
-            knob: palette.surface,
-            ring: primary.into(),
-        };
         let strength = 100 - wallpaper.opacity_percent(dark);
         let blur = wallpaper.blur_tenths();
         let max_brightness = i32::from(cayenchat_storage::MAX_WALLPAPER_BRIGHTNESS);
         let brightness = i32::from(wallpaper.brightness_value(dark));
         let saturation = wallpaper.saturation_percent(dark);
         let sliders = wallpaper.path.is_some().then(|| {
-            let row = |label: String, slider: Stateful<Div>| {
+            let row = |label: String, slider: crate::slider::ValueSlider| {
                 div()
                     .ml(settings_theme::LABEL_INDENT)
                     .flex()
@@ -1217,55 +1192,53 @@ impl SettingsWindow {
                     .child(div().w(px(230.)).flex_shrink_0().child(label))
                     .child(div().w(px(220.)).flex_shrink_0().child(slider))
             };
-            let ui = &self.themes.wallpaper;
+            let strength_label = self.i18n.wallpaper_strength(&strength.to_string());
+            let blur_label = self
+                .i18n
+                .wallpaper_blur(&format!("{}.{}", blur / 10, blur % 10));
+            let brightness_label = self.i18n.wallpaper_brightness(&format!("{brightness:+}"));
+            let saturation_label = self.i18n.wallpaper_saturation(&saturation.to_string());
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(row(
-                    self.i18n.wallpaper_strength(&strength.to_string()),
+                    strength_label.clone(),
                     crate::slider::slider(
                         "wallpaper-strength",
+                        strength_label,
                         u32::from(strength),
                         100,
-                        &ui.strength_track,
-                        &ui.strength_focus,
-                        colors,
                         cx,
-                        move |this, value, _, cx| {
+                        move |this: &mut Self, value, cx| {
                             let WallpaperUi { dark, region, .. } = this.themes.wallpaper;
                             this.wallpaper_set_strength(dark, region, value as u8, cx)
                         },
                     ),
                 ))
                 .child(row(
-                    self.i18n
-                        .wallpaper_blur(&format!("{}.{}", blur / 10, blur % 10)),
+                    blur_label.clone(),
                     crate::slider::slider(
                         "wallpaper-blur",
+                        blur_label,
                         u32::from(blur),
                         u32::from(cayenchat_storage::MAX_WALLPAPER_BLUR),
-                        &ui.blur_track,
-                        &ui.blur_focus,
-                        colors,
                         cx,
-                        move |this, value, _, cx| {
+                        move |this: &mut Self, value, cx| {
                             let WallpaperUi { dark, region, .. } = this.themes.wallpaper;
                             this.wallpaper_set_blur(dark, region, value as u8, cx)
                         },
                     ),
                 ))
                 .child(row(
-                    self.i18n.wallpaper_brightness(&format!("{brightness:+}")),
+                    brightness_label.clone(),
                     crate::slider::slider(
                         "wallpaper-brightness",
+                        brightness_label,
                         (brightness + max_brightness) as u32,
                         (2 * max_brightness) as u32,
-                        &ui.brightness_track,
-                        &ui.brightness_focus,
-                        colors,
                         cx,
-                        move |this, value, _, cx| {
+                        move |this: &mut Self, value, cx| {
                             let WallpaperUi { dark, region, .. } = this.themes.wallpaper;
                             let brightness = value as i32 - max_brightness;
                             this.wallpaper_set_brightness(dark, region, brightness, cx)
@@ -1273,16 +1246,14 @@ impl SettingsWindow {
                     ),
                 ))
                 .child(row(
-                    self.i18n.wallpaper_saturation(&saturation.to_string()),
+                    saturation_label.clone(),
                     crate::slider::slider(
                         "wallpaper-saturation",
+                        saturation_label,
                         u32::from(saturation),
                         u32::from(cayenchat_storage::MAX_WALLPAPER_SATURATION),
-                        &ui.saturation_track,
-                        &ui.saturation_focus,
-                        colors,
                         cx,
-                        move |this, value, _, cx| {
+                        move |this: &mut Self, value, cx| {
                             let WallpaperUi { dark, region, .. } = this.themes.wallpaper;
                             this.wallpaper_set_saturation(dark, region, value as u8, cx)
                         },
@@ -1293,7 +1264,7 @@ impl SettingsWindow {
         // the same as the channel settings offer.
         let detail = self.themes.wallpaper.detail.then(|| {
             let ui = &self.themes.wallpaper;
-            let ring: Rgba = primary.into();
+            let ring: Rgba = settings_theme::primary_color(cx).into();
             let current_fit = wallpaper.fit.unwrap_or_default();
             let mut fits = div().flex().flex_wrap().gap_1();
             for (index, (fit, key)) in FIT_CHOICES.into_iter().enumerate() {

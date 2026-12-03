@@ -32,7 +32,7 @@ use crate::{
     SettingsWindow,
     input::TextInput,
     settings_items::{self, Control, Item},
-    settings_theme,
+    settings_theme::{self, switch_field},
     settings_window::{FontTarget, SettingsTab},
 };
 
@@ -690,15 +690,12 @@ impl SettingsWindow {
         let this = this.clone();
         SettingItem::new(
             self.i18n.text(Key::BackgroundBlur),
-            SettingField::switch(
-                move |_| on,
-                move |value, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.settings.values.appearance.background_blur = value;
-                        cx.notify();
-                    });
-                },
-            ),
+            switch_field(self.i18n.text(Key::BackgroundBlur), on, move |value, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.settings.values.appearance.background_blur = value;
+                    cx.notify();
+                });
+            }),
         )
         .english(&[&self.i18n.text(Key::BackgroundBlur), &self.i18n.text(hint)])
         .description(self.i18n.text(hint))
@@ -711,15 +708,12 @@ impl SettingsWindow {
         let this = this.clone();
         SettingItem::new(
             self.i18n.text(Key::SplitFonts),
-            SettingField::switch(
-                move |_| on,
-                move |value, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.settings.set_split_fonts(value, cx);
-                        cx.notify();
-                    });
-                },
-            ),
+            switch_field(self.i18n.text(Key::SplitFonts), on, move |value, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.settings.set_split_fonts(value, cx);
+                    cx.notify();
+                });
+            }),
         )
         .english(&[
             &self.i18n.text(Key::SplitFonts),

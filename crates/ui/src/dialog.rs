@@ -150,18 +150,22 @@ pub(crate) fn check_row(
     cx: &mut Context<ChatWindow>,
 ) -> Stateful<Div> {
     let text = theme.text;
-    div()
-        .id(id)
+    crate::settings_theme::checkbox_row(div().id(id), focus)
         .debug_selector(|| id.into())
-        .track_focus(focus)
         .flex()
+        .items_center()
         .gap_2()
         .px_1()
         .border_1()
         .border_color(theme.surface)
         .focus(move |s| s.border_color(text))
         .cursor_pointer()
-        .child(crate::settings_theme::checkbox(checked, true, cx))
+        .child(crate::settings_theme::checkbox(
+            SharedString::from(format!("{id}-box")),
+            label.clone(),
+            checked,
+            cx,
+        ))
         .child(label)
         // GPUI also calls on_click for Enter and Space on a focused element.
         .on_click(cx.listener(move |this, _, window, cx| on_toggle(this, window, cx)))

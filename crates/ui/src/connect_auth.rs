@@ -1048,7 +1048,12 @@ impl ChatWindow {
                             .items_center()
                             .gap_2()
                             .cursor_pointer()
-                            .child(settings_theme::checkbox(remember, true, cx))
+                            .child(settings_theme::checkbox(
+                                ("credential-prompt-box", index * 2 + slot),
+                                self.i18n.text(Key::CredentialPromptSave),
+                                remember,
+                                cx,
+                            ))
                             .child(self.i18n.text(Key::CredentialPromptSave))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(prompt) = this
@@ -1069,9 +1074,7 @@ impl ChatWindow {
                     );
             }
             dialog = dialog
-                .when(index > 0, |d| {
-                    d.child(div().border_t_1().border_color(theme.separator))
-                })
+                .when(index > 0, |d| d.child(settings_theme::separator(cx)))
                 .child(
                     div()
                         .flex()

@@ -69,3 +69,30 @@ pub(crate) fn scroll_settings_to(cx: &mut gpui::VisualTestContext, id: &'static 
     }
     panic!("{id} is not reached by scrolling");
 }
+
+/// A key press as the platform delivers it: key-down, then key-up (which is
+/// what GPUI turns into a keyboard click).
+pub(crate) fn press_and_release(cx: &mut gpui::VisualTestContext, key: &str) {
+    // The key-up listener exists only on the element focused at paint time.
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    cx.simulate_keystrokes(key);
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse_with_os(key, crate::shortcuts::HOST_OS).unwrap(),
+    });
+    cx.run_until_parked();
+}
+
+/// Clicks the box at the left of the checkbox row with the debug selector
+/// `row`, not its label.
+pub(crate) fn click_checkbox_box(cx: &mut gpui::VisualTestContext, row: &'static str) {
+    cx.run_until_parked();
+    let row = cx.debug_bounds(row).expect("the row is drawn");
+    let at = gpui::point(row.left() + gpui::px(12.), row.center().y);
+    if let Some(drawn) = cx.debug_bounds("native-checkbox-row") {
+        assert!(drawn.contains(&at), "{drawn:?} {at:?}");
+    }
+    cx.simulate_click(at, gpui::Modifiers::default());
+    cx.run_until_parked();
+}

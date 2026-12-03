@@ -1033,9 +1033,7 @@ impl ChatWindow {
             let (submit_channel, cancel_channel, toggle_channel) =
                 (channel.clone(), channel.clone(), channel);
             dialog = dialog
-                .when(index > 0, |d| {
-                    d.child(div().border_t_1().border_color(theme.separator))
-                })
+                .when(index > 0, |d| d.child(settings_theme::separator(cx)))
                 .child(
                     div()
                         .flex()
@@ -1054,7 +1052,12 @@ impl ChatWindow {
                                 .items_center()
                                 .gap_2()
                                 .cursor_pointer()
-                                .child(settings_theme::checkbox(remember, true, cx))
+                                .child(settings_theme::checkbox(
+                                    ("key-prompt-box", index),
+                                    self.i18n.text(Key::KeyPromptRemember),
+                                    remember,
+                                    cx,
+                                ))
                                 .child(self.i18n.text(Key::KeyPromptRemember))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(prompt) = this.key_prompts.iter_mut().find(|p| {

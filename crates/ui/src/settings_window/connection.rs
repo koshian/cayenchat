@@ -2,7 +2,8 @@
 //! The Connection tab as Kit groups (#622): the server, how to sign in, who
 //! you are, the messages, the character encoding, what happens on connect
 //! and the avatars. Each row has a name and a one-sentence description; the
-//! switches and dropdowns are the Kit's. What the Kit has no part for (the
+//! switches are `widgets::Switch` (#1237), the dropdowns the Kit's. What the
+//! Kit has no part for (the
 //! password and key controls, the auto-join summary, the
 //! avatar section and the Cancel/Save buttons) sits in a Kit row
 //! through `SettingField::render` / `SettingItem::render`. Saving,
@@ -18,6 +19,7 @@ use gpui_component::{
 
 use super::*;
 use crate::settings_kit::{EnglishSearch as _, element_item, field_item, group, page};
+use crate::settings_theme::switch_field;
 
 /// Value of the dropdown entry that adds a server.
 const ADD_SERVER: &str = "\u{1}add";
@@ -222,17 +224,14 @@ impl SettingsWindow {
         let target = this.clone();
         SettingItem::new(
             self.i18n.text(key),
-            SettingField::switch(
-                move |_| on,
-                move |value, cx| {
-                    let _ = target.update(cx, |this, cx| {
-                        if let Some(profile) = this.settings.values.selected_profile_mut() {
-                            set(profile, value);
-                        }
-                        cx.notify();
-                    });
-                },
-            ),
+            switch_field(self.i18n.text(key), on, move |value, cx| {
+                let _ = target.update(cx, |this, cx| {
+                    if let Some(profile) = this.settings.values.selected_profile_mut() {
+                        set(profile, value);
+                    }
+                    cx.notify();
+                });
+            }),
         )
         .english(&[&self.i18n.text(key), &self.i18n.text(desc)])
         .description(self.i18n.text(desc))
@@ -250,12 +249,9 @@ impl SettingsWindow {
         let target = this.clone();
         SettingItem::new(
             self.i18n.text(key),
-            SettingField::switch(
-                move |_| on,
-                move |_, cx| {
-                    let _ = target.update(cx, toggle);
-                },
-            ),
+            switch_field(self.i18n.text(key), on, move |_, cx| {
+                let _ = target.update(cx, toggle);
+            }),
         )
         .english(&[&self.i18n.text(key), &self.i18n.text(desc)])
         .description(self.i18n.text(desc))
@@ -452,11 +448,9 @@ impl SettingsWindow {
             items.push(
                 SettingItem::new(
                     i18n.text(Key::PlaintextPass),
-                    SettingField::switch(
-                        {
-                            let on = profile.allow_plaintext_pass;
-                            move |_| on
-                        },
+                    switch_field(
+                        i18n.text(Key::PlaintextPass),
+                        profile.allow_plaintext_pass,
                         move |_, cx| {
                             // Turning it on asks first, which needs the window.
                             let target = target.clone();
@@ -699,15 +693,12 @@ impl SettingsWindow {
             // App-wide, so outside what belongs to this server alone.
             SettingItem::new(
                 self.i18n.text(Key::ReiwaMode),
-                SettingField::switch(
-                    move |_| reiwa,
-                    move |value, cx| {
-                        let _ = target.update(cx, |this, cx| {
-                            this.settings.values.appearance.reiwa_mode = value;
-                            cx.notify();
-                        });
-                    },
-                ),
+                switch_field(self.i18n.text(Key::ReiwaMode), reiwa, move |value, cx| {
+                    let _ = target.update(cx, |this, cx| {
+                        this.settings.values.appearance.reiwa_mode = value;
+                        cx.notify();
+                    });
+                }),
             )
             .english(&[
                 &self.i18n.text(Key::ReiwaMode),
@@ -834,8 +825,9 @@ impl SettingsWindow {
                     .gap_2()
                     .cursor_pointer()
                     .child(settings_theme::checkbox(
+                        ("credential-remember-box", slot),
+                        self.i18n.text(Key::CredentialRemember),
                         self.settings.remember(which),
-                        true,
                         cx,
                     ))
                     .child(self.i18n.text(Key::CredentialRemember))

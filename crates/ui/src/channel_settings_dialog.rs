@@ -35,7 +35,7 @@ use crate::{
     os_text::WindowOsText,
     scrollbar, settings_file, settings_theme,
     settings_window::settings_field,
-    slider::{self, SliderColors, TrackBounds},
+    slider,
 };
 
 /// Tallest the open encoding list gets before it scrolls.
@@ -264,10 +264,6 @@ struct LookFields {
     /// The channel's own fit, also an explicit `Cover`; `None` follows the
     /// standard wallpaper's.
     fit: Option<WallpaperFit>,
-    blur_track: TrackBounds,
-    brightness_track: TrackBounds,
-    saturation_track: TrackBounds,
-    opacity_track: TrackBounds,
     wallpaper_choice: WallpaperChoice,
 }
 
@@ -333,10 +329,6 @@ impl LookFields {
             alternate: field(color(look.alternate), cx),
             text: field(color(look.text), cx),
             wallpaper: field(look.wallpaper.unwrap_or_default(), cx),
-            blur_track: TrackBounds::default(),
-            brightness_track: TrackBounds::default(),
-            saturation_track: TrackBounds::default(),
-            opacity_track: TrackBounds::default(),
         }
     }
 
@@ -484,6 +476,15 @@ impl Controls {
             fit: std::array::from_fn(|_| handle()),
             reset: handle(),
         }
+    }
+
+    fn sliders(&self) -> [&FocusHandle; 4] {
+        [
+            &self.blur,
+            &self.brightness,
+            &self.saturation,
+            &self.opacity,
+        ]
     }
 
     /// The controls in Tab order, each with the body child to scroll into
@@ -1005,13 +1006,18 @@ impl ChannelSettingsView {
         let order = self.controls.tab_order(&self.look, self.crop.is_open(), cx);
         let len = order.len();
         let step = if forward { 1 } else { len - 1 };
+        // A native slider's own handle lies inside the one listed here.
         let at = order
             .iter()
-            .position(|(handle, _)| handle.is_focused(window));
+            .position(|(handle, _)| handle.contains_focused(window, cx));
         let (handle, scroll_to) = &order[at.map_or(0, |at| (at + step) % len)];
         // An open list belongs to its selector.
         self.open_list = None;
-        window.focus(handle, cx);
+        if self.controls.sliders().contains(&handle) {
+            slider::focus(handle, window, cx);
+        } else {
+            window.focus(handle, cx);
+        }
         if let Some(child) = *scroll_to {
             self.body_scroll.scroll_to_item(child);
         }
@@ -1137,22 +1143,28 @@ impl Render for ChannelSettingsView {
             .i18n
             .channel_settings_server(&display::neutralize_bidi(&self.server));
 
-        let auto_join = div()
-            .id("channel-settings-auto-join")
-            .debug_selector(|| "channel-settings-auto-join".into())
-            .track_focus(&self.controls.auto_join)
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_1()
-            .rounded(px(4.))
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .focus(move |style| style.border_color(ring))
-            .cursor_pointer()
-            .child(settings_theme::checkbox(self.choices.enabled, true, cx))
-            .child(self.i18n.text(Key::ChannelSettingsAutoJoin))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_enabled(cx)));
+        let auto_join = settings_theme::checkbox_row(
+            div().id("channel-settings-auto-join"),
+            &self.controls.auto_join,
+        )
+        .debug_selector(|| "channel-settings-auto-join".into())
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_1()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .focus(move |style| style.border_color(ring))
+        .cursor_pointer()
+        .child(settings_theme::checkbox(
+            "channel-settings-auto-join-box",
+            self.i18n.text(Key::ChannelSettingsAutoJoin),
+            self.choices.enabled,
+            cx,
+        ))
+        .child(self.i18n.text(Key::ChannelSettingsAutoJoin))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_enabled(cx)));
 
         let mut modes = div().flex().flex_wrap().gap_1();
         let inherit = (None, Key::ChannelSettingsInherit);
@@ -1211,79 +1223,68 @@ impl Render for ChannelSettingsView {
             );
         }
         let fit = Self::field(self.i18n.text(Key::ChannelLookFit), &palette).child(fits);
-        let colors = SliderColors {
-            track: palette.border,
-            fill: ring,
-            knob: palette.surface,
-            ring,
-        };
         let (shown_blur, shown_opacity) = self.shown_strengths(cx);
         let (shown_brightness, shown_saturation) = self.shown_tone(cx);
         let max_brightness = i32::from(MAX_WALLPAPER_BRIGHTNESS);
-        let blur = Self::field(
-            self.i18n
-                .wallpaper_blur(&format!("{}.{}", shown_blur / 10, shown_blur % 10)),
-            &palette,
-        )
-        .child(slider::slider(
-            "channel-look-blur",
-            u32::from(shown_blur),
-            u32::from(MAX_WALLPAPER_BLUR),
-            &self.look.blur_track,
-            &self.controls.blur,
-            colors,
-            cx,
-            |this, value, _, cx| this.set_blur_value(value, cx),
-        ));
-        let brightness = Self::field(
-            self.i18n
-                .wallpaper_brightness(&format!("{shown_brightness:+}")),
-            &palette,
-        )
-        .child(slider::slider(
-            "channel-look-brightness",
-            (i32::from(shown_brightness) + max_brightness) as u32,
-            (2 * max_brightness) as u32,
-            &self.look.brightness_track,
-            &self.controls.brightness,
-            colors,
-            cx,
-            move |this, value, _, cx| {
-                this.set_brightness((value as i32 - max_brightness) as i8, cx)
-            },
-        ));
-        let saturation = Self::field(
-            self.i18n
-                .wallpaper_saturation(&shown_saturation.to_string()),
-            &palette,
-        )
-        .child(slider::slider(
-            "channel-look-saturation",
-            u32::from(shown_saturation),
-            u32::from(MAX_WALLPAPER_SATURATION),
-            &self.look.saturation_track,
-            &self.controls.saturation,
-            colors,
-            cx,
-            |this, value, _, cx| this.set_saturation(value, cx),
-        ));
+        let label = self
+            .i18n
+            .wallpaper_blur(&format!("{}.{}", shown_blur / 10, shown_blur % 10));
+        let blur = Self::field(label.clone(), &palette).child(
+            slider::slider(
+                "channel-look-blur",
+                label,
+                u32::from(shown_blur),
+                u32::from(MAX_WALLPAPER_BLUR),
+                cx,
+                |this, value, cx| this.set_blur_value(value, cx),
+            )
+            .track_focus(&self.controls.blur),
+        );
+        let label = self
+            .i18n
+            .wallpaper_brightness(&format!("{shown_brightness:+}"));
+        let brightness = Self::field(label.clone(), &palette).child(
+            slider::slider(
+                "channel-look-brightness",
+                label,
+                (i32::from(shown_brightness) + max_brightness) as u32,
+                (2 * max_brightness) as u32,
+                cx,
+                move |this, value, cx| {
+                    this.set_brightness((value as i32 - max_brightness) as i8, cx)
+                },
+            )
+            .track_focus(&self.controls.brightness),
+        );
+        let label = self
+            .i18n
+            .wallpaper_saturation(&shown_saturation.to_string());
+        let saturation = Self::field(label.clone(), &palette).child(
+            slider::slider(
+                "channel-look-saturation",
+                label,
+                u32::from(shown_saturation),
+                u32::from(MAX_WALLPAPER_SATURATION),
+                cx,
+                |this, value, cx| this.set_saturation(value, cx),
+            )
+            .track_focus(&self.controls.saturation),
+        );
         // The same "strength" as the Appearance tab: the share of the picture,
         // the rest of the background color's opacity.
         let strength = 100 - shown_opacity.min(100);
-        let opacity = Self::field(
-            self.i18n.wallpaper_strength(&strength.to_string()),
-            &palette,
-        )
-        .child(slider::slider(
-            "channel-look-opacity",
-            u32::from(strength),
-            100,
-            &self.look.opacity_track,
-            &self.controls.opacity,
-            colors,
-            cx,
-            |this, value, _, cx| this.set_opacity(100 - value.min(100), cx),
-        ));
+        let label = self.i18n.wallpaper_strength(&strength.to_string());
+        let opacity = Self::field(label.clone(), &palette).child(
+            slider::slider(
+                "channel-look-opacity",
+                label,
+                u32::from(strength),
+                100,
+                cx,
+                |this, value, cx| this.set_opacity(100 - value.min(100), cx),
+            )
+            .track_focus(&self.controls.opacity),
+        );
         let look = div()
             .id("channel-look")
             .debug_selector(|| "channel-look".into())
