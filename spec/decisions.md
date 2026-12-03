@@ -4977,7 +4977,9 @@ stays in the app (D098); the command and any helper only hand text over.
   timely header, a trickling request, a hang-up half way, a peer that never
   reads the answer and a slow honest translation. Each test waits until the
   connection is counted and checks that the slot came back after about the
-  deadline. They run on Unix locally and on Windows in CI (not run on a
+  deadline. The trickling request also has an upper bound (#1251): the slot
+  comes back within a second after the deadline, before the request has all
+  been sent. They run on Unix locally and on Windows in CI (not run on a
   Windows machine by hand).
 - **Panel.** A text from outside replaces the original as one undoable edit
   (what was typed can be brought back) and goes through the window's display
