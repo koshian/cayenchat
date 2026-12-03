@@ -763,8 +763,9 @@ mod server_limits {
         let directory = tempdir().unwrap();
         let handler = Arc::new(Echo(Mutex::default()));
         let (server, path) = open(directory.path(), handler.clone());
-        let mut peer = connect(&path);
+        // Before `connect`: the server's deadline starts at its accept.
         let started = Instant::now();
+        let mut peer = connect(&path);
         peer.write_all(header(2).as_bytes()).unwrap();
         peer.flush().unwrap();
         wait_counted(&path, 1);
@@ -841,14 +842,20 @@ mod server_limits {
             directory.path(),
             Arc::new(FirstLarge(Default::default(), size)),
         );
+        // Before `connect`: the server may be writing the answer before this
+        // thread runs again after sending the request.
+        let started = Instant::now();
         let mut peer = connect(&path);
         peer.write_all(format!("{}hi", header(2)).as_bytes())
             .unwrap();
         peer.flush().unwrap();
-        let sent = Instant::now();
         wait_counted(&path, 1);
         let freed = wait_free(&path);
-        assert!(freed - sent >= AT_LEAST, "freed after {:?}", freed - sent);
+        assert!(
+            freed - started >= AT_LEAST,
+            "freed after {:?}",
+            freed - started
+        );
         drop(peer);
         assert_eq!(translate(&path, &request("a")).unwrap(), "xx");
         drop(server);
