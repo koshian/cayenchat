@@ -255,7 +255,9 @@ pub fn palette(cx: &App) -> crate::theme::Theme {
         let defaults = &variant.resolved.defaults;
         let mapped = &variant.mapped;
         palette.window = mapped.background.into();
-        palette.surface = color(defaults.surface_color);
+        // Dialogs and lists float on this fill, and Windows 11's is a
+        // translucent card color: flatten it over the window (#1241).
+        palette.surface = palette.window.blend(color(defaults.surface_color));
         palette.text = mapped.foreground.into();
         palette.text_secondary = mapped.muted_foreground.into();
         palette.text_muted = color(defaults.disabled_text_color);
@@ -581,6 +583,21 @@ pub(crate) mod tests {
             assert!(current(cx).is_none());
             assert_eq!(palette(cx), crate::theme::current(cx));
             assert!(!cx.global::<NativeSettingsTheme>().loading);
+        });
+    }
+
+    /// Dialogs and lists are filled with `surface`, so what is under them
+    /// must not show through. #1241
+    #[gpui::test]
+    fn settings_surface_is_opaque_in_every_platform_preset(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            for name in PRESETS {
+                cx.set_global(preset(name));
+                for dark in [false, true] {
+                    cx.set_global(app_theme(dark));
+                    assert_eq!(palette(cx).surface.a, 1., "{name} dark={dark}");
+                }
+            }
         });
     }
 
