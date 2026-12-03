@@ -5370,18 +5370,23 @@ looked dead. Extends D098 and D103.
   needs its model, D103; the translation window, the socket and the copy
   helper keep their contracts).
 - **Files changed outside the settings window.** The window reads which model
-  files are there again when the Experimental tab is shown and when it is
-  activated, and tells the chat window; a model being downloaded is left to
+  files are there again when the Experimental tab is shown, when it is
+  activated and when a download is verified, and tells the chat window; a model being downloaded is left to
   its download. Files are not watched.
-- **A download that outlives its window.** Closing the settings window cancels
-  its downloads, but one whose file was already verified still succeeds. Its
-  result goes to the settings window opened since, else the chat window saves
-  it. If the app quits in that moment the result is lost: the next start finds
-  the model and records the setup, with the switch and default unchanged.
+- **A file gets its name where its result is applied.** The background download
+  ends with a verified `<file>.part` (`download::Verified`). The settings
+  window, in one step on the UI thread, reads which other models are there,
+  renames the file and saves the default and the switch. So a model lost while
+  another was downloaded does not count, and of two downloads finishing
+  together only the one applied first finds no model. A window closed, or the
+  app quit, before that step leaves the partial file and the settings as they
+  were; "download" on the row then only verifies it again. Not covered: the
+  process dying between the rename and the save (the next start records the
+  setup only). An earlier version renamed in the background and passed a
+  result that outlived its window on to another window; counting the models
+  afterwards went wrong with two such results or a quit (review of #1233).
 - **Older settings** lack the field. A start with a model installed records the
-  setup and changes nothing else. It is checked only at startup, because a
-  file that appears later may be a download that has not reported yet. On with
-  no model stays on. Off with no model cannot be told apart from never used
+  setup and changes nothing else. On with no model stays on. Off with no model cannot be told apart from never used
   (every file saved since D098 holds `translation: false` by default), so it
   counts as never set up and the first download turns the translation on; this
   also covers someone who switched off and removed every model, in the app or
