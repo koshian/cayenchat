@@ -424,13 +424,19 @@ impl ChatWindow {
             .debug_selector(|| "paste-dialog-notice".into())
             .track_focus(&prompt.notice_box)
             .flex()
+            .items_center()
             .gap_2()
             .px_1()
             .border_1()
             .border_color(theme.surface)
             .focus(move |s| s.border_color(text_color))
             .cursor_pointer()
-            .child(settings_theme::checkbox(prompt.notice, true, cx))
+            .child(settings_theme::checkbox(
+                "paste-dialog-notice-box",
+                self.i18n.text(Key::PasteDialogNotice),
+                prompt.notice,
+                cx,
+            ))
             .child(self.i18n.text(Key::PasteDialogNotice))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {

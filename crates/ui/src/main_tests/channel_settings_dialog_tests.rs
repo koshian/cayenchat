@@ -190,15 +190,18 @@ fn a_look_edit_does_not_rewind_a_charset_changed_after_the_window_opened(cx: &mu
 fn a_second_request_raises_the_open_window(cx: &mut TestAppContext) {
     let (chat, app, cx, file) = new_chat(cx, "#a");
     let (_view, _wcx) = open_channel_window(&chat, &app, "#a", cx);
-    chat.update_in(cx, |chat, window, cx| {
-        let id = chat.saved.selected_profile().unwrap().id.clone();
-        chat.open_channel_settings_window(&id, "#A", CaseMapping::default(), window, cx);
-    });
+    // From the chat window, like `open_channel_window`.
+    let open = |cx: &mut VisualTestContext, channel: &str| {
+        cx.update(|window, cx| {
+            chat.update(cx, |chat, cx| {
+                let id = chat.saved.selected_profile().unwrap().id.clone();
+                chat.open_channel_settings_window(&id, channel, CaseMapping::default(), window, cx);
+            })
+        });
+    };
+    open(cx, "#A");
     assert_eq!(open_windows(&chat, cx), 1);
-    chat.update_in(cx, |chat, window, cx| {
-        let id = chat.saved.selected_profile().unwrap().id.clone();
-        chat.open_channel_settings_window(&id, "#b", CaseMapping::default(), window, cx);
-    });
+    open(cx, "#b");
     assert_eq!(open_windows(&chat, cx), 2);
     drop(file);
 }
@@ -879,9 +882,9 @@ fn slider_row(cx: &mut VisualTestContext, selector: &'static str) -> (f32, f32, 
     (left, right, f32::from(bounds.center().y))
 }
 
-/// Border (1) plus padding (`KNOB / 2 + 2`) of a slider element, before its
-/// track starts.
-const SLIDER_INSET: f32 = 10.;
+/// Border (1) plus padding (7) of a slider element, before the library's
+/// slider, and so its track, starts.
+const SLIDER_INSET: f32 = 8.;
 
 #[gpui::test]
 fn inherited_sliders_show_the_standard_values_and_a_real_drag_makes_them_the_channels_own(
@@ -919,7 +922,7 @@ fn inherited_sliders_show_the_standard_values_and_a_real_drag_makes_them_the_cha
     // are in the window.
     slider_row(wcx, "channel-look-opacity");
     let (left, right, y) = slider_row(wcx, "channel-look-blur");
-    let at = point(px(right - 1.), px(y));
+    let at = point(px(right - SLIDER_INSET - 1.), px(y));
     wcx.simulate_mouse_move(at, None, none);
     wcx.simulate_mouse_down(at, MouseButton::Left, none);
     wcx.simulate_mouse_up(at, MouseButton::Left, none);
@@ -932,7 +935,7 @@ fn inherited_sliders_show_the_standard_values_and_a_real_drag_makes_them_the_cha
     assert_eq!(own(&view, wcx), (None, None));
 
     // Dragging the blur knob from 3.0 to the left end saves a blur of 0.
-    let start = point(px(right - 1.), px(y));
+    let start = point(px(right - SLIDER_INSET - 1.), px(y));
     wcx.simulate_mouse_move(start, None, none);
     wcx.simulate_mouse_down(start, MouseButton::Left, none);
     for x in [(left + right) / 2., left + 1.] {
@@ -942,7 +945,7 @@ fn inherited_sliders_show_the_standard_values_and_a_real_drag_makes_them_the_cha
     // A press on the right end of the opacity slider is a strength of 100,
     // an opacity of 0.
     let (_, o_right, o_y) = slider_row(wcx, "channel-look-opacity");
-    let at = point(px(o_right - 1.), px(o_y));
+    let at = point(px(o_right - SLIDER_INSET - 1.), px(o_y));
     wcx.simulate_mouse_move(at, None, none);
     wcx.simulate_mouse_down(at, MouseButton::Left, none);
     wcx.simulate_mouse_up(at, MouseButton::Left, none);

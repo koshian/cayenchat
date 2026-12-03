@@ -31,7 +31,7 @@ use crate::{
     SettingsWindow,
     localization::Key,
     settings_kit::{EnglishSearch as _, element_item, field_item},
-    settings_theme,
+    settings_theme::{self, switch_field},
     translation::{model_id, model_key, model_setting, models_on_disk},
 };
 
@@ -562,12 +562,9 @@ impl SettingsWindow {
         let toggle = this.clone();
         let switch = SettingItem::new(
             i18n.text(Key::TranslationSwitch),
-            SettingField::switch(
-                move |_| on,
-                move |_, cx| {
-                    let _ = toggle.update(cx, |this, cx| this.toggle_translation(cx));
-                },
-            ),
+            switch_field(i18n.text(Key::TranslationSwitch), on, move |_, cx| {
+                let _ = toggle.update(cx, |this, cx| this.toggle_translation(cx));
+            }),
         )
         .english(&[
             &i18n.text(Key::TranslationSwitch),

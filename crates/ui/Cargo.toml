@@ -54,7 +54,7 @@ image = { version = "0.25", default-features = false }
 gpui_platform.workspace = true
 # Pin the connector AND its core together, and the transitive macro crate too:
 # the connector needs gpui-component 0.9.1 and gpui-pre 0.3.12 (#1081).
-native-theme-gpui = { version = "=0.7.1", default-features = false, features = ["svg-rasterize"] }
+native-theme-gpui = { version = "=0.7.1", default-features = false, features = ["svg-rasterize", "widgets"] }
 # Read the OS accent colors, fonts and accessibility settings (D019, #1202):
 # the portal on Linux, AppKit on macOS, the registry/WinRT on Windows. The
 # translation highlight reads the portal's accent itself (`desktop`); KDE's

@@ -1268,9 +1268,6 @@ pub(crate) struct SettingsWindow {
     tab_wrap: Option<TabWrap>,
     /// Imported themes and the state of the theme actions (#962).
     pub(crate) themes: crate::theme_settings::ThemeUi,
-    /// Painted track and keyboard focus of the declared sliders (opacity,
-    /// line height, blur strength).
-    pub(crate) sliders: Vec<crate::settings_items::SliderState>,
     /// Whether this window's platform can blur what lies behind it, read
     /// from the window on each render (#1018).
     pub(crate) blur_supported: bool,
@@ -1587,7 +1584,6 @@ impl SettingsWindow {
             reveal_forward: true,
             tab_wrap: None,
             themes: crate::theme_settings::ThemeUi::new(crate::theme::current(cx).dark, cx),
-            sliders: crate::settings_items::SliderState::all(cx),
             blur_supported: true,
             blur_radius_supported: false,
             color_picker: None,
@@ -3560,7 +3556,12 @@ impl SettingsWindow {
                         div()
                             .id(("auto-join-enabled", index))
                             .cursor_pointer()
-                            .child(settings_theme::checkbox(row.enabled, true, cx))
+                            .child(settings_theme::checkbox(
+                                ("auto-join-box", index),
+                                row.name.read(cx).text().to_owned(),
+                                row.enabled,
+                                cx,
+                            ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.edit_auto_join(
                                     |rows| rows[index].enabled = !rows[index].enabled,

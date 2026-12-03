@@ -31,31 +31,6 @@ const SLIDER_WIDTH: f32 = 130.;
 /// Width of a text field inside a Kit row.
 pub(crate) const TEXT_FIELD_WIDTH: f32 = 200.;
 
-/// What a declared slider needs between renders: where its track was last
-/// painted (to turn the pointer position into a value) and its keyboard
-/// focus. Keyed by the item id.
-pub(crate) struct SliderState {
-    id: &'static str,
-    track: crate::slider::TrackBounds,
-    focus: FocusHandle,
-}
-
-impl SliderState {
-    /// The state of every declared slider.
-    pub(crate) fn all(cx: &mut App) -> Vec<Self> {
-        TABLES
-            .iter()
-            .flat_map(|table| table.iter())
-            .filter(|item| matches!(item.control, Control::Slider { .. }))
-            .map(|item| Self {
-                id: item.id,
-                track: Default::default(),
-                focus: cx.focus_handle().tab_stop(true),
-            })
-            .collect()
-    }
-}
-
 /// How an item reads and writes its value.
 pub(crate) enum Control {
     /// A checkbox row.
@@ -1003,29 +978,18 @@ impl SettingsWindow {
         else {
             return div().into_any_element();
         };
-        let Some(state) = self.sliders.iter().find(|state| state.id == item.id) else {
-            return div().into_any_element();
-        };
         let theme = settings_theme::palette(cx);
         let (min, max, set) = (*min, *max, *set);
         let value = get(&self.settings.values).clamp(min, max);
-        let primary = settings_theme::primary_color(cx);
-        let colors = crate::slider::SliderColors {
-            track: theme.border,
-            fill: primary.into(),
-            knob: theme.surface,
-            ring: primary.into(),
-        };
         let slider = crate::slider::slider(
             item.id,
+            self.i18n.text(item.label_key),
             value - min,
             max - min,
-            &state.track,
-            &state.focus,
-            colors,
             cx,
-            move |this, new, _, _| set(&mut this.settings.values, min + new),
-        );
+            move |this: &mut Self, new, _| set(&mut this.settings.values, min + new),
+        )
+        .disabled(!item.enabled(&self.settings.values));
         let reset = reset.map(|(label_key, default)| {
             div()
                 .id((ElementId::from(item.id), "reset"))
@@ -1069,14 +1033,13 @@ pub(crate) type SliderHandler = std::rc::Rc<dyn Fn(&'static Item, &mut App) -> A
 /// adapter to `gpui-component::setting`), each with the gray description
 /// its `hint_key` names.
 ///
-/// A switch becomes `SettingField::switch`, a text item wraps the existing
-/// `TextInput` (found by `field`; an item without one is skipped) in
+/// A switch becomes [`settings_theme::switch_field`], a text item wraps the
+/// existing `TextInput` (found by `field`; an item without one is skipped) in
 /// `SettingField::render`, and a note becomes the description of the item
-/// above it. `on_toggle` receives the item and the new value when the Kit
-/// switch is flipped, `on_choose` the item and option index when a choice
-/// (a dropdown) changes. The Kit has no slider, so `slider` draws the
-/// shared slider (pointer and key behaviour of [`crate::slider`]) for a
-/// declared one.
+/// above it. `on_toggle` receives the item and the new value when the switch
+/// is flipped, `on_choose` the item and option index when a choice
+/// (a dropdown) changes. The Kit has no row for a slider, so `slider` draws
+/// the shared one ([`crate::slider`]) for a declared one.
 pub(crate) fn kit_items(
     table: &'static [Item],
     values: &Settings,
@@ -1111,8 +1074,9 @@ pub(crate) fn kit_items(
                 out.push(hint(
                     SettingItem::new(
                         i18n.text(item.label_key),
-                        SettingField::switch(
-                            move |_| checked,
+                        settings_theme::switch_field(
+                            i18n.text(item.label_key),
+                            checked,
                             move |on, cx| on_toggle(item, on, cx),
                         ),
                     )

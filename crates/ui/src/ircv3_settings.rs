@@ -36,7 +36,7 @@ use crate::{
     session::PeerAvatarConnection,
     settings_items::TEXT_FIELD_WIDTH,
     settings_kit::{EnglishSearch as _, element_item, field_item, group, page},
-    settings_theme,
+    settings_theme::{self, switch_field},
     tooltip::TextTooltip,
 };
 
@@ -227,17 +227,14 @@ impl SettingsWindow {
             items.push(
                 SettingItem::new(
                     i18n.text(feature.label_key),
-                    SettingField::switch(
-                        move |_| on,
-                        move |_, cx| {
-                            let _ = target.update(cx, |this, cx| {
-                                if let Some(profile) = this.settings.values.selected_profile_mut() {
-                                    toggle_feature(profile, toggle);
-                                    cx.notify();
-                                }
-                            });
-                        },
-                    ),
+                    switch_field(i18n.text(feature.label_key), on, move |_, cx| {
+                        let _ = target.update(cx, |this, cx| {
+                            if let Some(profile) = this.settings.values.selected_profile_mut() {
+                                toggle_feature(profile, toggle);
+                                cx.notify();
+                            }
+                        });
+                    }),
                 )
                 .english(&[&i18n.text(feature.label_key), &i18n.text(feature.hint_key)])
                 .description(i18n.text(feature.hint_key)),

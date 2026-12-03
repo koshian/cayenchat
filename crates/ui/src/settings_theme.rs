@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! A narrow native-theme-gpui adapter for existing settings controls.
+//! A narrow native-theme-gpui adapter for the settings window and dialogs.
 //!
-//! Pin the last GPUI 0.2.2 connector (0.5.7). Use its mapped colors and raw
-//! per-widget metrics without replacing the IME-aware text input.
+//! Switches, checkboxes and separators are the connector's `widgets` (D107);
+//! buttons, tooltips and the IME-aware text input take its mapped colors and
+//! raw per-widget metrics.
+
+use std::rc::Rc;
 
 use gpui::{prelude::*, *};
+use gpui_component::setting::SettingField;
 use native_theme::AccessibilityPreferences;
-use native_theme_gpui::{ResolvedTheme, SystemTheme};
+use native_theme_gpui::{
+    ResolvedTheme, SystemTheme,
+    widgets::{Checkbox, Separator, Switch},
+};
 
 /// Width of the label column of a settings row.
 pub const LABEL_WIDTH: Pixels = px(150.);
@@ -153,20 +160,19 @@ pub fn refresh(cx: &mut App) {
     }
 }
 
-/// Sets the Kit up if nothing has yet, for the translation window (#1188): the
-/// Kit reads the system's reduced-motion setting into `App::reduce_motion`
-/// when it starts (`gpui_base::init`), and that is the only writer of the
-/// flag. The settings window does the same on opening (`sync_kit`).
+/// Sets the Kit up if nothing has yet, for the translation window (#1188) and
+/// the questions in the chat window (#1237): the Kit reads the system's
+/// reduced-motion setting into `App::reduce_motion` when it starts
+/// (`gpui_base::init`), and that is the only writer of the flag. The settings
+/// window does the same on opening (`sync_kit`).
 pub fn ensure_kit(cx: &mut App) {
     sync_kit(cx);
-    // Where the portal is the source of the accent (`desktop`, kept current by
-    // its change signal), nothing is read here. Elsewhere the native theme is
-    // read once if nothing has read it yet; later reads are the existing ones
-    // (appearance change, opening settings), so a change of the accent alone
-    // shows from the next of those (D105).
-    #[cfg(not(unix_desktop))]
+    // The native theme is read once if nothing has read it yet, after the
+    // caller's update (it may be drawing a frame). Later reads are the existing
+    // ones (appearance change, opening settings), so a change of the accent
+    // alone shows from the next of those (D105).
     if !cx.has_global::<NativeSettingsTheme>() {
-        refresh(cx);
+        cx.defer(refresh);
     }
 }
 
@@ -396,46 +402,48 @@ pub fn tooltip(text: SharedString, cx: &App) -> Div {
         .child(text)
 }
 
-pub fn checkbox(checked: bool, enabled: bool, cx: &App) -> Div {
-    let fallback = crate::theme::current(cx);
-    let mut indicator = div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .size(px(16.))
-        .text_size(px(13.))
-        .line_height(px(14.))
-        .border_1()
-        .border_color(fallback.border)
-        .bg(if checked {
-            fallback.selected
-        } else {
-            fallback.surface
-        })
-        .text_color(fallback.text);
-    if let Some(native) = current(cx) {
-        let c = &native.checkbox;
-        indicator = indicator
-            .size(px(c.indicator_width.max(14.)))
-            .rounded(px(c.border.corner_radius))
-            .border(px(c.border.line_width))
-            .border_color(color(if checked {
-                c.checked_background
-            } else {
-                c.unchecked_border_color.unwrap_or(c.border.color)
-            }))
-            .bg(color(if checked {
-                c.checked_background
-            } else {
-                c.unchecked_background.unwrap_or(c.background_color)
-            }))
-            .text_color(color(c.indicator_color))
-            .when(!enabled, |d| d.opacity(c.disabled_opacity));
-    } else if !enabled {
-        indicator = indicator.opacity(0.5);
-    }
-    indicator.when(checked, |d| d.child("✓"))
+/// The switch of a Kit settings row, drawn by the library in the OS's look
+/// (#1237) where the Kit's own `SettingField::switch` has fixed sizes. `title`
+/// is the row's, the switch's accessible name; the row says whether it is
+/// disabled.
+pub fn switch_field(
+    title: impl Into<SharedString>,
+    on: bool,
+    set: impl Fn(bool, &mut App) + 'static,
+) -> SettingField<SharedString> {
+    let title = title.into();
+    let set = Rc::new(set);
+    SettingField::render(move |options, _, _| {
+        let set = set.clone();
+        Switch::new("switch")
+            .accessibility_label(title.clone())
+            .checked(on)
+            .disabled(options.is_disabled())
+            .on_change(move |next, _, cx| set(*next, cx))
+    })
+}
+
+/// The box of a checkbox row, drawn by the library in the OS's look. The row
+/// around it takes the click and the keyboard focus and shows `label`, so the
+/// box is no tab stop of its own. Sets the Kit up first: the questions in the
+/// chat window can be the first thing that needs it.
+pub fn checkbox(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    checked: bool,
+    cx: &mut App,
+) -> Checkbox {
+    ensure_kit(cx);
+    Checkbox::new(id)
+        .accessibility_label(label)
+        .checked(checked)
+        .tab_stop(false)
+}
+
+/// A line between the parts of a dialog, in the OS's look.
+pub fn separator(cx: &mut App) -> Separator {
+    ensure_kit(cx);
+    Separator::horizontal()
 }
 
 #[cfg(test)]
@@ -447,9 +455,14 @@ mod tests {
     use crate::input::TextInput;
     use cayenchat_storage::{Appearance, ThemeMode};
     use gpui::{
-        Context, Entity, Focusable, Modifiers, Render, TestAppContext, Window, WindowAppearance,
-        div, prelude::*,
+        Context, Entity, Focusable, Modifiers, Render, TestAppContext, VisualTestContext, Window,
+        WindowAppearance, div, prelude::*,
     };
+    use gpui_component::setting::{SettingGroup, SettingItem, SettingPage, Settings};
+    use native_theme_gpui::widgets::SwitchLook;
+    use std::{cell::Cell, rc::Rc};
+
+    const PRESETS: [&str; 4] = ["macos-tahoe", "windows-11", "adwaita", "kde-breeze"];
 
     fn app_theme(dark: bool) -> crate::theme::Theme {
         crate::theme::Theme::new(
@@ -575,9 +588,9 @@ mod tests {
                             })),
                     )
                     .child(button("secondary", false, cx).child("Cancel キャンセル"))
-                    .child(checkbox(true, true, cx))
-                    .child(checkbox(false, true, cx))
-                    .child(checkbox(true, false, cx))
+                    .child(checkbox("on", "On", true, cx))
+                    .child(checkbox("off", "Off", false, cx))
+                    .child(super::separator(cx))
                     .child(self.input.clone())
             }
         }
@@ -591,8 +604,13 @@ mod tests {
             Controls { input, clicks: 0 }
         });
         cx.simulate_input("irc.example.org");
-        for name in ["macos-tahoe", "windows-11", "adwaita", "kde-breeze"] {
-            cx.update(|_, cx| cx.set_global(preset(name)));
+        for (generation, name) in PRESETS.into_iter().enumerate() {
+            cx.update(|_, cx| {
+                // A new generation, so the Kit theme follows the preset.
+                let mut theme = preset(name);
+                theme.generation = generation as u32 + 1;
+                cx.set_global(theme);
+            });
             for dark in [false, true] {
                 cx.update(|_, cx| {
                     cx.set_global(app_theme(dark));
@@ -608,5 +626,107 @@ mod tests {
             }
         }
         assert_eq!(view.read_with(cx, |view, _| view.clicks), 8);
+    }
+
+    /// The four states of a switch look different in every preset and mode, so
+    /// that an off switch that can be flipped does not pass for a disabled one.
+    #[test]
+    fn the_four_switch_states_differ_in_every_preset() {
+        for name in PRESETS {
+            for dark in [false, true] {
+                let (_, resolved) = native_theme_gpui::from_preset(
+                    name,
+                    dark,
+                    &native_theme::AccessibilityPreferences::DEFAULT,
+                )
+                .unwrap();
+                let ground = color(resolved.defaults.background_color).into();
+                let looks = [(false, false), (false, true), (true, false), (true, true)].map(
+                    |(checked, disabled)| {
+                        let look = SwitchLook::of(&resolved, checked, disabled)
+                            .expect("a preset's lengths are finite")
+                            .faded_over(ground);
+                        (
+                            look.thumb_left(checked),
+                            look.track,
+                            look.track_border,
+                            look.thumb_color,
+                        )
+                    },
+                );
+                for (at, look) in looks.iter().enumerate() {
+                    assert!(!looks[at + 1..].contains(look), "{name} dark={dark}");
+                }
+            }
+        }
+    }
+
+    /// A row's switch flips by the pointer and by Space, and a disabled row's
+    /// by neither, both drawn from a native theme and as the Kit's fallback.
+    #[gpui::test]
+    fn a_disabled_row_switch_takes_neither_pointer_nor_key(cx: &mut TestAppContext) {
+        struct Row {
+            disabled: bool,
+            flips: Rc<Cell<usize>>,
+        }
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                super::sync_kit(cx);
+                let flips = self.flips.clone();
+                let field = super::switch_field("Row", false, move |_, _| {
+                    flips.set(flips.get() + 1);
+                });
+                div().size_full().child(
+                    Settings::new("switches").page(
+                        SettingPage::new("Page").group(
+                            SettingGroup::new()
+                                .item(SettingItem::new("Row", field).disabled(self.disabled)),
+                        ),
+                    ),
+                )
+            }
+        }
+        for native in [false, true] {
+            for disabled in [false, true] {
+                let flips = Rc::new(Cell::new(0));
+                cx.update(|cx| {
+                    cx.set_global(app_theme(false));
+                    if native {
+                        let mut theme = preset("adwaita");
+                        theme.generation = 1;
+                        cx.set_global(theme);
+                    }
+                });
+                let (_, cx) = cx.add_window_view({
+                    let flips = flips.clone();
+                    move |_, _| Row { disabled, flips }
+                });
+                cx.run_until_parked();
+                // Every tab stop of the page, the switch among them if it is one.
+                for _ in 0..8 {
+                    cx.update(|window, cx| window.focus_next(cx));
+                    cx.run_until_parked();
+                    press(cx, "space");
+                }
+                let by_key = flips.get();
+                assert_eq!(by_key > 0, !disabled, "native={native}");
+                if native {
+                    let track = cx.debug_bounds("native-switch-track").expect("drawn");
+                    cx.simulate_click(track.center(), Modifiers::default());
+                    cx.run_until_parked();
+                    assert_eq!(flips.get() > by_key, !disabled);
+                }
+            }
+        }
+    }
+
+    fn press(cx: &mut VisualTestContext, key: &'static str) {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
     }
 }
