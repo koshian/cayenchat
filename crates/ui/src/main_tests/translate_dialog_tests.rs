@@ -1655,10 +1655,124 @@ fn the_window_changes_its_model_alone_and_translates_again(cx: &mut TestAppConte
             ModelId::Plamo0_8b
         );
     });
-    // Another text from outside starts from the settings again.
-    ipc_answer(&chat, Command::Panel(ipc_request("次")), cx).unwrap();
+    // Texts from outside that name no model keep the window's selection
+    // (#1235).
+    for text in ["次", "その次"] {
+        ipc_answer(&chat, Command::Panel(ipc_request(text)), cx).unwrap();
+        settle_panel(panel, cx);
+        assert_eq!(recorded(&models).last(), Some(&Some(ModelId::Plamo8b)));
+    }
+    // One that names a model gets it, and it is then the window's selection.
+    let mut named = ipc_request("指定");
+    named.model = Some(ModelId::Plamo0_8b);
+    for request in [named, ipc_request("指定の後")] {
+        ipc_answer(&chat, Command::Panel(request), cx).unwrap();
+        settle_panel(panel, cx);
+        assert_eq!(recorded(&models).last(), Some(&Some(ModelId::Plamo0_8b)));
+    }
+    chat.read_with(cx, |chat, _| {
+        assert_eq!(chat.translate_panel, Some(panel));
+        assert_eq!(
+            chat.translation.model_for(crate::translation::Use::Panel),
+            ModelId::Plamo2b
+        );
+    });
+}
+
+#[gpui::test]
+fn a_text_from_outside_is_checked_against_the_model_it_is_translated_with(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::{Command, Reason};
+    let models = Arc::default();
+    let (chat, cx) = open_chat_recording(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        Arc::default(),
+        Arc::clone(&models),
+    );
+    chat.update(cx, |chat, _| {
+        chat.translation
+            .set_models(ModelId::Plamo0_8b, None, Some(ModelId::Plamo2b));
+    });
+    // (A build without an engine says so instead.)
+    let missing = if cayenchat_translate::engine_available() {
+        Reason::NoModel
+    } else {
+        Reason::Unavailable
+    };
+    ipc_answer(&chat, Command::Panel(ipc_request("一つ目")), cx).unwrap();
+    let panel = chat.read_with(cx, |chat, _| chat.translate_panel).unwrap();
     settle_panel(panel, cx);
+    panel
+        .update(cx, |panel, _, cx| {
+            panel.set_model_for_test(ModelId::Plamo8b, cx)
+        })
+        .unwrap();
+    settle_panel(panel, cx);
+
+    // The settings' model is not there, the window's is: accepted.
+    chat.update(cx, |chat, _| {
+        chat.translation
+            .force_installed([ModelId::Plamo8b].into_iter().collect());
+    });
+    ipc_answer(&chat, Command::Panel(ipc_request("二つ目")), cx).unwrap();
+    settle_panel(panel, cx);
+    assert_eq!(recorded(&models).last(), Some(&Some(ModelId::Plamo8b)));
+
+    // An edited translation sends the next text to a new window, which would
+    // start with the settings' model: refused, and nothing changes.
+    let (source, translated) = panel_inputs(panel, cx);
+    translated.update(cx, |input, cx| input.set_text("Corrected", cx));
+    cx.run_until_parked();
+    let asked = recorded(&models).len();
+    assert_eq!(
+        ipc_answer(&chat, Command::Panel(ipc_request("三つ目")), cx),
+        Err(missing)
+    );
+    chat.read_with(cx, |chat, _| assert_eq!(chat.translate_panel, Some(panel)));
+    assert_eq!(recorded(&models).len(), asked);
+
+    // With it there, the new window takes it; the edited one keeps its own.
+    chat.update(cx, |chat, _| {
+        chat.translation
+            .force_installed([ModelId::Plamo2b, ModelId::Plamo8b].into_iter().collect());
+    });
+    ipc_answer(&chat, Command::Panel(ipc_request("四つ目")), cx).unwrap();
+    let second = chat.read_with(cx, |chat, _| chat.translate_panel).unwrap();
+    assert_ne!(second, panel);
+    settle_panel(second, cx);
     assert_eq!(recorded(&models).last(), Some(&Some(ModelId::Plamo2b)));
+    assert_eq!(text_of(&source, cx), "二つ目");
+    assert_eq!(text_of(&translated, cx), "Corrected");
+    panel
+        .read_with(cx, |panel, _| {
+            assert_eq!(panel.pair_for_test().model, ModelId::Plamo8b)
+        })
+        .unwrap();
+
+    // The window's selection is gone: refused, never another model.
+    second
+        .update(cx, |panel, _, cx| {
+            panel.set_model_for_test(ModelId::Plamo8b, cx)
+        })
+        .unwrap();
+    settle_panel(second, cx);
+    chat.update(cx, |chat, _| {
+        chat.translation
+            .force_installed([ModelId::Plamo2b].into_iter().collect());
+    });
+    let asked = recorded(&models).len();
+    assert_eq!(
+        ipc_answer(&chat, Command::Panel(ipc_request("五つ目")), cx),
+        Err(missing)
+    );
+    let (source, _) = panel_inputs(second, cx);
+    assert_eq!(text_of(&source, cx), "四つ目");
+    assert_eq!(recorded(&models).len(), asked);
+    second
+        .read_with(cx, |panel, _| {
+            assert_eq!(panel.pair_for_test().model, ModelId::Plamo8b)
+        })
+        .unwrap();
 }
 
 #[gpui::test]

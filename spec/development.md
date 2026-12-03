@@ -1507,9 +1507,10 @@ echo "Hello"      | cayenslate --model 8b       # with the 8B instead of the set
 It reads standard input to the end (at most 2000 bytes of UTF-8) and writes
 the translation and a line break to standard output. `--from` and `--to` take
 the codes of the model card (`ja`, `en`, `zh-hans`, ...; `--from auto` detects).
-`--model 0.8b|2b|8b|31b` names the model (#1189, D103); left out, the app's
-settings decide (the default model, and with `--panel` the translation
-window's). A named model that is not downloaded is an error (never another
+`--model 0.8b|2b|8b|31b` names the model (#1189, D103); left out, the app
+uses the default model of its settings, and with `--panel` the model selected
+in the open translation window (a new window starts with the settings' model
+for it, #1235). A named model that is not downloaded is an error (never another
 model in its place). When CayenChat is not running, its translation is off or
 the model is missing, it says so on standard error and exits with 1 (2 for a
 wrong command line, an unknown model included).

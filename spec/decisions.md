@@ -5193,13 +5193,18 @@ the user's own.
   again with it, like a change of language (an explicit request, so a
   hand-edited translation is replaced); it changes that window only and writes
   no setting. A text that comes from outside (the double copy, the key,
-  `cayenslate --panel`) starts from the window's setting unless it names a
-  model.
+  `cayenslate --panel`) that names no model keeps the model selected in the
+  window it goes into, until that window closes (#1235); a new window (none
+  open, or the open one holds a hand edit or text being composed) starts from
+  the window's setting. One that names a model gets it, and it becomes the
+  window's selection. The check for a downloaded model is on the model so
+  chosen, not on the setting.
 - **Socket and command.** The header of D102 is now
   `cayenchat-translate/2 <op> <source> <target> <model> <bytes>`; the model is
-  `0.8b|2b|8b|31b` or `-` for the settings' (the default for `translate`, the
-  window's for `panel`). `cayenslate --model` sets it for both operations. A
-  named model that is not downloaded gets `no-model`, never another model;
+  `0.8b|2b|8b|31b` or `-` for the app's choice (the default of the settings
+  for `translate`; as above for `panel`). `cayenslate --model` sets it for both
+  operations. A named model that is not downloaded gets `no-model`, never
+  another model;
   stdout, stderr and the exit codes are otherwise those of D102. The command
   stays socket-only as in D102: with no running CayenChat it exits 1 with no
   output. A standalone path that loads the model itself is part of the design

@@ -179,16 +179,18 @@ impl ChatWindow {
             let _ = answer.send(Err(Reason::Disabled));
             return;
         }
-        // The model the request names, else the settings' for what it asks
-        // for (the default model; the translation window's). One that is not
-        // downloaded is an error, never another model in its place (#1189).
+        // The model the request names, else for `panel` the one of the window
+        // the text goes into and for `translate` the default of the settings.
+        // One that is not downloaded is an error, never another model in its
+        // place (#1189).
         let (purpose, request) = match command {
             Command::Panel(request) => (Use::Panel, request),
             Command::Translate(request) => (Use::Received, request),
         };
-        let model = request
-            .model
-            .unwrap_or_else(|| self.translation.model_for(purpose));
+        let model = request.model.unwrap_or_else(|| match purpose {
+            Use::Panel => self.translate_panel_model(cx),
+            _ => self.translation.model_for(purpose),
+        });
         if !self.translation.usable(model) {
             let reason = if !self.translation.enabled() {
                 Reason::Disabled
@@ -200,10 +202,6 @@ impl ChatWindow {
             let _ = answer.send(Err(reason));
             return;
         }
-        let request = Request {
-            model: Some(model),
-            ..request
-        };
         match purpose {
             Use::Panel => {
                 // Only a request that would be carried out counts, so one the
@@ -214,10 +212,18 @@ impl ChatWindow {
                     let _ = answer.send(Err(Reason::RateLimited));
                     return;
                 }
+                // The window gets the request as it came: whether it names a
+                // model decides if the window's selection changes (#1235).
                 self.open_translate_panel_with(Some(request), cx);
                 let _ = answer.send(Ok(String::new()));
             }
-            _ => self.translate_for_ipc(request, cancel, answer),
+            _ => {
+                let request = Request {
+                    model: Some(model),
+                    ..request
+                };
+                self.translate_for_ipc(request, cancel, answer);
+            }
         }
     }
 
