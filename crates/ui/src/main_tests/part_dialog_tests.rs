@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{ChatWindow, Worker};
+use crate::support::{click_checkbox_box, press_and_release};
 use cayenchat_irc_core::Event;
 use cayenchat_model::NetworkId;
 use gpui::TestAppContext;
@@ -196,6 +197,21 @@ fn the_reason_is_typed_tabbed_and_sent_literally(cx: &mut TestAppContext) {
             )
         })
     };
+    // A press on the box itself takes the focus from Cancel, so Space then
+    // toggles the box and neither cancels nor leaves.
+    open(cx);
+    let dont_ask = |cx: &mut gpui::VisualTestContext| {
+        chat.read_with(cx, |chat, _| {
+            chat.part_prompt.as_ref().expect("still asking").dont_ask
+        })
+    };
+    click_checkbox_box(cx, "part-dialog-dont-ask");
+    assert!(dont_ask(cx));
+    press_and_release(cx, "space");
+    assert!(!dont_ask(cx));
+    chat.update_in(cx, |chat, window, cx| chat.close_part_prompt(window, cx));
+    cx.run_until_parked();
+
     open(cx);
     // Focus starts on Cancel; Shift+Tab passes the "Don't ask again" box to
     // the field, where typing works.

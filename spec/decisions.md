@@ -5439,13 +5439,22 @@ resolved theme, so its `widgets` feature is on (no new dependency).
     the channel settings' own Tab order (the widget keeps its focus handle to
     itself). The wrapper leaves 8 px on each side, so the fallback's thumb is
     not cut; a press there only focuses.
+  - A press anywhere on a slider focuses it, taken on the way down: the
+    thumb swallows the press, and the arrows would keep moving the slider
+    that had the focus. An arrow, Home or End with a modifier is stopped
+    before the widget, which would step on it.
   - Checkbox rows keep their own focus handle, click and label text (the
-    widget takes no handle of ours), and the box inside is no tab stop.
-- **Known upstream gaps (0.7.1), not worked around.**
-  - Pressing the slider's thumb itself gives no keyboard focus (pressing the
-    track does).
-  - The `adwaita` preset states no checkbox corner radius, so the 20 px box
-    takes the general 9 px and looks nearly round, like a radio button.
+    widget takes no handle of ours), and the box inside is no tab stop. A row
+    with a handle takes the focus on a press itself
+    (`settings_theme::checkbox_row`), since the box keeps a press on itself
+    from moving it. Rows without one (the auto-join list, the channel key and
+    password questions) leave the focus where it is on a press on the box.
+- **Accessible names** from a channel name (the auto-join list's boxes) go
+  through `display::shown_line` with a limit.
+- **Known upstream gaps (0.7.1).** The slider's thumb press and modified keys
+  above belong upstream. Not worked around: the `adwaita` preset states no
+  checkbox corner radius, so the 20 px box takes the general 9 px and looks
+  nearly round, like a radio button.
 - **Verification.** Tests draw the controls under four presets and without a
   native theme. Linux/Xvfb: light and dark, Tab, Space and the slider keys.
   macOS and Windows presets drawn on Linux compare drawings only; the real

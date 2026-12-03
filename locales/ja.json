@@ -174,6 +174,7 @@
   "auto_join_move_up": "↑",
   "auto_join_move_down": "↓",
   "auto_join_delete": "削除",
+  "auto_join_enabled_label": "{channel} に自動参加する",
   "connect_on_startup": "アプリ起動時に自動接続する",
   "autostart": "ログイン時に CayenChat を起動",
   "autostart_disabled_by_user": "システムの自動起動設定で無効にされています。スイッチをオンにすると再び有効にします。",

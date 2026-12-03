@@ -18,7 +18,7 @@ use gpui::{prelude::*, *};
 
 use crate::{
     ChatWindow, FocusNextField, FocusPreviousField, button_order, dialog, input::TextInput,
-    notices, settings_theme, theme,
+    notices, theme,
 };
 
 const BOX_WIDTH: Pixels = px(520.);
@@ -128,6 +128,11 @@ impl PastePrompt {
     #[cfg(test)]
     pub(crate) fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notice(&self) -> bool {
+        self.notice
     }
 
     /// Every input of the dialog, for the composition check.
@@ -418,33 +423,15 @@ impl ChatWindow {
             |this, _, cx| this.remove_empty_paste_lines(cx),
             cx,
         );
-        let text_color = theme.text;
-        let notice = div()
-            .id("paste-dialog-notice")
-            .debug_selector(|| "paste-dialog-notice".into())
-            .track_focus(&prompt.notice_box)
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_1()
-            .border_1()
-            .border_color(theme.surface)
-            .focus(move |s| s.border_color(text_color))
-            .cursor_pointer()
-            .child(settings_theme::checkbox(
-                "paste-dialog-notice-box",
-                self.i18n.text(Key::PasteDialogNotice),
-                prompt.notice,
-                cx,
-            ))
-            .child(self.i18n.text(Key::PasteDialogNotice))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    this.toggle_paste_notice(cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_paste_notice(cx)));
+        let notice = dialog::check_row(
+            "paste-dialog-notice",
+            self.i18n.text(Key::PasteDialogNotice),
+            prompt.notice,
+            &prompt.notice_box,
+            &theme,
+            |this, _, cx| this.toggle_paste_notice(cx),
+            cx,
+        );
         Some(
             dialog::overlay("paste-dialog", &theme)
                 // Only the keys handled here are consumed; typing reaches the fields.

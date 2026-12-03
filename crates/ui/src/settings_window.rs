@@ -3558,7 +3558,7 @@ impl SettingsWindow {
                             .cursor_pointer()
                             .child(settings_theme::checkbox(
                                 ("auto-join-box", index),
-                                row.name.read(cx).text().to_owned(),
+                                auto_join_box_label(&self.i18n, row.name.read(cx).text()),
                                 row.enabled,
                                 cx,
                             ))
@@ -4534,6 +4534,13 @@ impl Render for SettingsWindow {
     }
 }
 
+/// The accessible name of an auto-join row's box. The channel name comes from
+/// the field or a settings file, so it goes through the one-line gate.
+fn auto_join_box_label(i18n: &Localizer, channel: &str) -> String {
+    const NAME_LIMIT: usize = 100;
+    i18n.auto_join_enabled_label(&display::shown_line(channel, Some(NAME_LIMIT)))
+}
+
 /// The auto-join line: up to five names, then an ellipsis. Names can come
 /// from an imported settings file, so each is neutralized on its own to keep
 /// the boundaries between names readable.
@@ -4572,6 +4579,17 @@ mod join_summary_tests {
         assert_eq!(join_summary(&names(&["#a", "#b"]), String::new()), "#a, #b");
         let many = names(&["#1", "#2", "#3", "#4", "#5", "#6"]);
         assert_eq!(join_summary(&many, String::new()), "#1, #2, #3, #4, #5, …");
+    }
+
+    #[test]
+    fn a_boxs_accessible_name_is_neutralized_and_bounded() {
+        let i18n = crate::localization::Localizer::new(cayenchat_storage::Language::English);
+        assert_eq!(
+            super::auto_join_box_label(&i18n, "#a\u{202E}b"),
+            "Join #a\u{200B}b automatically"
+        );
+        let long = super::auto_join_box_label(&i18n, &"x".repeat(10_000));
+        assert!(long.chars().count() < 130, "{long}");
     }
 }
 

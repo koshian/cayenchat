@@ -1143,27 +1143,28 @@ impl Render for ChannelSettingsView {
             .i18n
             .channel_settings_server(&display::neutralize_bidi(&self.server));
 
-        let auto_join = div()
-            .id("channel-settings-auto-join")
-            .debug_selector(|| "channel-settings-auto-join".into())
-            .track_focus(&self.controls.auto_join)
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_1()
-            .rounded(px(4.))
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .focus(move |style| style.border_color(ring))
-            .cursor_pointer()
-            .child(settings_theme::checkbox(
-                "channel-settings-auto-join-box",
-                self.i18n.text(Key::ChannelSettingsAutoJoin),
-                self.choices.enabled,
-                cx,
-            ))
-            .child(self.i18n.text(Key::ChannelSettingsAutoJoin))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_enabled(cx)));
+        let auto_join = settings_theme::checkbox_row(
+            div().id("channel-settings-auto-join"),
+            &self.controls.auto_join,
+        )
+        .debug_selector(|| "channel-settings-auto-join".into())
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_1()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .focus(move |style| style.border_color(ring))
+        .cursor_pointer()
+        .child(settings_theme::checkbox(
+            "channel-settings-auto-join-box",
+            self.i18n.text(Key::ChannelSettingsAutoJoin),
+            self.choices.enabled,
+            cx,
+        ))
+        .child(self.i18n.text(Key::ChannelSettingsAutoJoin))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_enabled(cx)));
 
         let mut modes = div().flex().flex_wrap().gap_1();
         let inherit = (None, Key::ChannelSettingsInherit);

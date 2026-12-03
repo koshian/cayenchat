@@ -4,6 +4,7 @@
 use super::ChatWindow;
 use crate::channel_settings_dialog::ChannelSettingsView;
 use crate::localization::Key;
+use crate::support::{click_checkbox_box, press_and_release as press};
 use cayenchat_model::names::CaseMapping;
 use cayenchat_storage::{
     CharRefMode, DEFAULT_WALLPAPER_BLUR, TextEncoding, WallpaperFit, WallpaperRegion,
@@ -358,19 +359,6 @@ fn a_failed_save_keeps_the_window_open_with_the_reason(cx: &mut TestAppContext) 
     assert_eq!(on_file.servers[0].channels, "#a");
     assert!(on_file.servers[0].channel_charsets.is_empty());
     drop(file);
-}
-
-/// A key press as the platform delivers it: key-down, then key-up (which is
-/// what GPUI turns into a keyboard click).
-fn press(cx: &mut VisualTestContext, key: &str) {
-    // The key-up listener exists only on the element focused at paint time.
-    cx.update(|window, cx| {
-        let _ = window.draw(cx);
-    });
-    cx.simulate_keystrokes(key);
-    cx.simulate_event(gpui::KeyUpEvent {
-        keystroke: gpui::Keystroke::parse_with_os(key, crate::shortcuts::HOST_OS).unwrap(),
-    });
 }
 
 /// Tab, as the platform delivers it: the focus change shows after a draw.
@@ -1016,4 +1004,18 @@ fn an_inherited_fit_is_shown_and_an_explicit_cover_overrides_it(cx: &mut TestApp
         assert_eq!(look.wallpaper_fit, Some(WallpaperFit::Cover));
     });
     drop(file);
+}
+
+#[gpui::test]
+fn space_after_a_click_on_the_auto_join_box_toggles_it(cx: &mut TestAppContext) {
+    let (_app, view, _file, cx) = open_window_for_b(cx);
+    // Move the focus elsewhere first: Space there would open the list.
+    tab(cx);
+    click_checkbox_box(cx, "channel-settings-auto-join");
+    view.read_with(cx, |view, _| assert!(view.choices.enabled));
+    press(cx, "space");
+    view.read_with(cx, |view, _| {
+        assert!(!view.choices.enabled);
+        assert!(view.open_list.is_none());
+    });
 }

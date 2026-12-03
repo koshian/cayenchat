@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::ChatWindow;
+use crate::support::{click_checkbox_box, press_and_release};
 use gpui::{ClipboardItem, Context, TestAppContext, Window};
 
 fn install_globals(cx: &mut TestAppContext, confirm: bool) {
@@ -129,4 +130,35 @@ fn too_many_lines_cannot_be_sent(cx: &mut TestAppContext) {
         let error = chat.paste_prompt.as_ref().unwrap().error().unwrap();
         assert!(error.contains("100") && error.contains("101"), "{error}");
     });
+}
+
+/// The question opens on Send. After a press on the checkbox's own box, Space
+/// is the box's row's, drawn natively or as the fallback: it sends nothing.
+#[gpui::test]
+fn space_after_a_click_on_the_box_toggles_it_and_sends_nothing(cx: &mut TestAppContext) {
+    for native in [false, true] {
+        install_globals(cx, true);
+        if native {
+            cx.update(crate::settings_theme::tests::use_native_preset);
+        }
+        let mut settings = crate::settings_with_channels("#a");
+        settings.confirm_multiline_paste = true;
+        let (chat, cx) =
+            cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
+        chat.update_in(cx, paste_lines);
+        cx.run_until_parked();
+        let state = |cx: &mut gpui::VisualTestContext| {
+            chat.read_with(cx, |chat, _| {
+                let prompt = chat.paste_prompt.as_ref().expect("the question stays");
+                // Sending while offline would leave the reason here.
+                assert_eq!(prompt.error(), None);
+                prompt.notice()
+            })
+        };
+        click_checkbox_box(cx, "paste-dialog-notice");
+        assert!(state(cx), "native={native}");
+        press_and_release(cx, "space");
+        assert!(!state(cx), "native={native}");
+        assert_eq!(cx.debug_bounds("native-checkbox-row").is_some(), native);
+    }
 }

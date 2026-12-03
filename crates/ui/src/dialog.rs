@@ -150,10 +150,8 @@ pub(crate) fn check_row(
     cx: &mut Context<ChatWindow>,
 ) -> Stateful<Div> {
     let text = theme.text;
-    div()
-        .id(id)
+    crate::settings_theme::checkbox_row(div().id(id), focus)
         .debug_selector(|| id.into())
-        .track_focus(focus)
         .flex()
         .items_center()
         .gap_2()

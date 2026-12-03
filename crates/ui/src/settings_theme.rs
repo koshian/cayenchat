@@ -423,6 +423,19 @@ pub fn switch_field(
     })
 }
 
+/// Makes a checkbox row reachable with `focus`, by Tab and by a press anywhere
+/// on it. The press is taken here because the box keeps one on itself from
+/// moving the focus, and Space would then go to whatever had it before.
+pub fn checkbox_row(row: Stateful<Div>, focus: &FocusHandle) -> Stateful<Div> {
+    let pressed = focus.clone();
+    row.track_focus(focus)
+        .capture_any_mouse_down(move |event, window, cx| {
+            if event.button == MouseButton::Left {
+                window.focus(&pressed, cx);
+            }
+        })
+}
+
 /// The box of a checkbox row, drawn by the library in the OS's look. The row
 /// around it takes the click and the keyboard focus and shows `label`, so the
 /// box is no tab stop of its own. Sets the Kit up first: the questions in the
@@ -447,7 +460,7 @@ pub fn separator(cx: &mut App) -> Separator {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         NativeSettingsTheme, Variant, button, checkbox, color, current, finish, input_palette,
         palette,
@@ -492,6 +505,14 @@ mod tests {
             loading: false,
             generation: 0,
         }
+    }
+
+    /// Draws from the Adwaita preset from the next frame on.
+    pub(crate) fn use_native_preset(cx: &mut gpui::App) {
+        let mut theme = preset("adwaita");
+        // Not the generation of the Kit's fallback, so the Kit follows.
+        theme.generation = 1;
+        cx.set_global(theme);
     }
 
     #[cfg(unix_desktop)]
