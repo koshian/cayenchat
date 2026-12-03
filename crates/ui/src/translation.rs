@@ -190,19 +190,6 @@ pub(crate) fn put_test_model(model: ModelId, there: bool) {
     });
 }
 
-/// `model` has just been downloaded and verified. When no model could be used
-/// before it, it becomes the default (the chosen one is not there), and on the
-/// first setup ever the switch goes on (#1232).
-pub(crate) fn adopt_model(experimental: &mut Experimental, model: ModelId, none_before: bool) {
-    if none_before {
-        experimental.translation_model = model_setting(model);
-        if !experimental.translation_set_up {
-            experimental.translation = true;
-        }
-    }
-    experimental.translation_set_up = true;
-}
-
 /// The short name of a model: its size.
 pub(crate) fn model_key(model: ModelId) -> TextKey {
     match model {
@@ -634,9 +621,8 @@ impl ChatWindow {
     /// Run once at startup: a model that is already there means the first
     /// setup is over, also for settings saved before that was recorded, so
     /// their off stays off even if the model is later lost without this app
-    /// seeing it go (#1232). Not run later: a file that appears while the app
-    /// runs may be a download that has not reported yet. Settings that were
-    /// never saved hold no choice to keep.
+    /// seeing it go (#1232). Settings that were never saved hold no choice to
+    /// keep.
     pub(crate) fn note_earlier_translation_setup(&mut self, cx: &mut Context<Self>) {
         if self.saved.experimental.translation_set_up || models_on_disk().is_empty() {
             return;
@@ -648,24 +634,6 @@ impl ChatWindow {
             );
             self.saved.experimental.translation_set_up = true;
         }
-    }
-
-    /// Records a download that was verified after the settings window that
-    /// started it had gone, with no other settings window to take it: the
-    /// file is complete, so it counts like any other.
-    pub(crate) fn save_obtained_model(&mut self, model: ModelId, cx: &mut Context<Self>) {
-        let none_before = models_on_disk().iter().all(|&other| other == model);
-        let mut experimental = self.saved.experimental.clone();
-        self.save_view_setting(
-            |settings| {
-                adopt_model(&mut settings.experimental, model, none_before);
-                experimental = settings.experimental.clone();
-            },
-            cx,
-        );
-        self.saved.experimental = experimental.clone();
-        self.apply_translation_settings(&experimental, cx);
-        cx.notify();
     }
 
     /// Redraws the rows of `keys`: the row's height changed, so the one the

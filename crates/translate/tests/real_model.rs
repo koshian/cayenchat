@@ -32,7 +32,10 @@ fn installed_store() -> ModelStore {
     let directory = std::env::var_os("CAYENCHAT_TRANSLATE_DIR").expect("CAYENCHAT_TRANSLATE_DIR");
     let store = ModelStore::for_model(directory, model());
     if !store.is_installed() {
-        download(&store, &CancelToken::new(), &mut |_| {}).unwrap();
+        let cancel = CancelToken::new();
+        download(&store, &cancel, &mut |_| {})
+            .and_then(|verified| verified.install(&cancel))
+            .unwrap();
     }
     store
 }
