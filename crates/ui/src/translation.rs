@@ -142,6 +142,16 @@ pub(crate) fn model_id(model: TranslationModel) -> ModelId {
     }
 }
 
+/// The model of the translation crate as the settings file names it.
+pub(crate) fn model_setting(model: ModelId) -> TranslationModel {
+    match model {
+        ModelId::Plamo0_8b => TranslationModel::Plamo0_8b,
+        ModelId::Plamo2b => TranslationModel::Plamo2b,
+        ModelId::Plamo8b => TranslationModel::Plamo8b,
+        ModelId::Plamo31b => TranslationModel::Plamo31b,
+    }
+}
+
 /// The short name of a model: its size.
 pub(crate) fn model_key(model: ModelId) -> TextKey {
     match model {

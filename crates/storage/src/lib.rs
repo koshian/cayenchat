@@ -2257,10 +2257,17 @@ pub struct Experimental {
     /// (display only; the text itself is never changed). Off by default.
     pub auto_phrase: bool,
     /// Translate a received message on request with a local model (#1162).
-    /// Off by default; turning it on asks to accept the model's license and
-    /// download it. Belongs to this machine (the model is here), so a
-    /// settings import leaves it alone.
+    /// Off by default; the first model obtained turns it on (see
+    /// `translation_set_up`), and after that only the user changes it. It is
+    /// kept while no model is there. Belongs to this machine (the model is
+    /// here), so a settings import leaves it alone.
     pub translation: bool,
+    /// The first setup of the translation is over: a model has been obtained
+    /// or removed, or the user has used the switch (#1232). Until then, the
+    /// first model obtained turns `translation` on; afterwards an off stays
+    /// off. Files without it read as `false`. Like `translation`, a settings
+    /// import leaves it alone.
+    pub translation_set_up: bool,
     /// The language a received message is translated into.
     pub translation_target: TranslationTarget,
     /// The language the "translate and send" dialog opens with as the
@@ -2318,6 +2325,7 @@ impl Default for Experimental {
             stderr_file: None,
             auto_phrase: false,
             translation: false,
+            translation_set_up: false,
             translation_target: TranslationTarget::default(),
             translate_send_source: TranslationTarget::Japanese,
             translate_send_target: TranslationTarget::English,
@@ -4031,6 +4039,7 @@ mod tests {
             stderr_file: Some(directory.path().join("日本語 debug.log")),
             auto_phrase: true,
             translation: true,
+            translation_set_up: true,
             translation_target: TranslationTarget::English,
             translate_send_source: TranslationTarget::English,
             translate_send_target: TranslationTarget::Japanese,
@@ -5565,6 +5574,8 @@ mod tests {
         assert_eq!(experimental.translation_model, TranslationModel::Plamo0_8b);
         assert_eq!(experimental.translate_send_model, None);
         assert_eq!(experimental.translate_panel_model, None);
+        // Nor was the end of the first setup recorded (#1232).
+        assert!(!experimental.translation_set_up);
         settings.experimental.translation_model = TranslationModel::Plamo8b;
         settings.experimental.translate_send_model = Some(TranslationModel::Plamo2b);
         settings.experimental.translate_panel_model = Some(TranslationModel::Plamo31b);
