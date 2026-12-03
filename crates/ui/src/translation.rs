@@ -19,6 +19,7 @@ use std::sync::Arc;
 use cayenchat_app::Selection;
 use cayenchat_model::{ConversationId, display};
 use cayenchat_storage::{Experimental, TranslationModel, TranslationTarget};
+#[cfg(not(test))]
 use cayenchat_translate::model::ModelStore;
 use cayenchat_translate::{CancelToken, Error, Language, ModelId, Request, Translator};
 use gpui::{prelude::*, *};
@@ -140,6 +141,53 @@ pub(crate) fn model_id(model: TranslationModel) -> ModelId {
         TranslationModel::Plamo8b => ModelId::Plamo8b,
         TranslationModel::Plamo31b => ModelId::Plamo31b,
     }
+}
+
+/// The model of the translation crate as the settings file names it.
+pub(crate) fn model_setting(model: ModelId) -> TranslationModel {
+    match model {
+        ModelId::Plamo0_8b => TranslationModel::Plamo0_8b,
+        ModelId::Plamo2b => TranslationModel::Plamo2b,
+        ModelId::Plamo8b => TranslationModel::Plamo8b,
+        ModelId::Plamo31b => TranslationModel::Plamo31b,
+    }
+}
+
+/// The models whose file is there (name and size only, cheap enough for the
+/// UI thread).
+#[cfg(not(test))]
+pub(crate) fn models_on_disk() -> HashSet<ModelId> {
+    let Ok(directory) = cayenchat_storage::translation_model_directory() else {
+        return HashSet::new();
+    };
+    ModelId::ALL
+        .into_iter()
+        .filter(|&model| ModelStore::for_model(&directory, model).is_installed())
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MODELS: std::cell::RefCell<HashSet<ModelId>> = Default::default();
+}
+
+/// A test never looks at the user's models: these are the ones "on disk" for
+/// the running test.
+#[cfg(test)]
+pub(crate) fn models_on_disk() -> HashSet<ModelId> {
+    TEST_MODELS.with_borrow(Clone::clone)
+}
+
+/// Puts the file of `model` there, or takes it away, for the running test.
+#[cfg(test)]
+pub(crate) fn put_test_model(model: ModelId, there: bool) {
+    TEST_MODELS.with_borrow_mut(|models| {
+        if there {
+            models.insert(model);
+        } else {
+            models.remove(&model);
+        }
+    });
 }
 
 /// The short name of a model: its size.
@@ -562,16 +610,30 @@ impl ChatWindow {
 
     fn refresh_translation_model(&mut self) -> Vec<ModelId> {
         // A build without an engine has no model that counts as there.
-        let installed = Self::translation_directory()
-            .filter(|_| cayenchat_translate::engine_available())
-            .map(|directory| {
-                ModelId::ALL
-                    .into_iter()
-                    .filter(|&model| ModelStore::for_model(&directory, model).is_installed())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let installed = if cayenchat_translate::engine_available() {
+            models_on_disk()
+        } else {
+            HashSet::new()
+        };
         self.translation.set_installed(installed)
+    }
+
+    /// Run once at startup: a model that is already there means the first
+    /// setup is over, also for settings saved before that was recorded, so
+    /// their off stays off even if the model is later lost without this app
+    /// seeing it go (#1232). Settings that were never saved hold no choice to
+    /// keep.
+    pub(crate) fn note_earlier_translation_setup(&mut self, cx: &mut Context<Self>) {
+        if self.saved.experimental.translation_set_up || models_on_disk().is_empty() {
+            return;
+        }
+        if matches!(crate::settings_file::load(), Ok(Some(_))) {
+            self.save_view_setting(
+                |settings| settings.experimental.translation_set_up = true,
+                cx,
+            );
+            self.saved.experimental.translation_set_up = true;
+        }
     }
 
     /// Redraws the rows of `keys`: the row's height changed, so the one the

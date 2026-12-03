@@ -1484,9 +1484,12 @@ before and after the model is loaded. `CAYENCHAT_TRANSLATE_MODEL=2b` (or `8b`,
 `31b`) runs the same tests with another size (#1189); the files are 1.8, 5.3 and
 19.5 GB, so check the disk and the memory first (D103). This is also how to tell whether a crates.io release of
 `llama-cpp-2` can replace the git commit (D098). For the GUI, build with the
-feature, turn the switch on in Settings → Experimental and accept the license;
-the model goes to `<data directory>/CayenChat/models` (`models` in a test
-build's directory).
+feature, download a model from its row in Settings → Experimental and accept
+the license (the first one turns the translation on, D106); the model goes to
+`<data directory>/CayenChat/models` (`models` in a test build's directory).
+To look at the settings with a model without downloading one, a sparse file of
+the model's name and exact size there counts as installed (it fails the hash
+check when loaded).
 
 ### Translating from other programs: `cayenslate` (experimental, #1179, D102)
 
@@ -1540,7 +1543,7 @@ wrong command line, an unknown model included).
 
 #### Copy twice (macOS and Windows)
 
-Settings > Experimental > "Translate when copying twice" (shown once the translation is on; off by default;
+Settings > Experimental > "Translate when copying twice" (shown once there is a model; off by default;
 needs the translation on) keeps a small helper running while CayenChat runs.
 Select text in another app and copy it twice in a row (Cmd/Ctrl+C, C within
 half a second): the translation window opens with the text, already translated

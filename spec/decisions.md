@@ -4588,8 +4588,9 @@ translation engine.
   PLaMo 3 Translate GGUF (check with the ignored test `real_model`); then the
   `git`/`rev` in the workspace `Cargo.toml` becomes a `version`, `allow-git`
   is removed from `deny.toml`, and this decision is marked superseded.
-- **Model and license.** The model is never bundled. Turning the switch on
-  without it shows a summary of the PLaMo Community License (with a link to the
+- **Model and license.** The model is never bundled. Asking for it (from its
+  row in the model list; until D106 also by turning the switch on) shows a
+  summary of the PLaMo Community License (with a link to the
   full text) and downloads the file from the publisher's Hugging Face
   repository, pinned to a repository commit, only after "accept". The download
   uses `ureq` (as `media` and `upload`), HTTPS only, resumes from
@@ -5003,7 +5004,8 @@ stays in the app (D098); the command and any helper only hand text over.
   are one row under the translation. Opening or raising the window activates
   the app and the window, so a text from another program is noticed. The
   menu item and the title are "Translation Panel". The helper's switch is shown
-  in the settings once the translation is on.
+  in the settings once there is a model, and can be changed while the
+  translation is on (D106).
 - **Distribution.** The Linux package's postinst makes a `cayenslate` link
   next to `cayenchat` only where nothing is (a file, directory or another
   link there is left alone); on macOS the Experimental tab makes and removes
@@ -5170,18 +5172,15 @@ the user's own.
   cancel, delete, retry, each model independent (separate file, partial file
   and hash check). Downloads always start from the license text with the
   model's size, never from selecting a model. The license question opens
-  right below the row of the model it is for (#1217; the same place for the
-  row's button, the notice's button and the switch), only one at a time, and
+  right below the row of the model it is for (#1217), only one at a time, and
   the page does not scroll to it. It fades in and folds away on acceptance or
   cancellation, unless the system asks for less motion. A model a use is set
-  to that is
-  not downloaded gets a notice with a "Download…" button instead. The
-  default model can be chosen with the switch on or off. Turning the switch on
-  needs the default model (the license question), but failing, cancelling or
-  deleting any model, the default included, leaves the switch and the other
-  models alone; only the uses of that model wait for it, and the notice offers
-  its download again. A failed row offers "retry", and a row with a partial file
-  (interrupted or failed) offers "delete" to clear it.
+  to that is not downloaded gets a notice (how the switch, the notice and the
+  default model behave around downloads is D106). The default model can be
+  chosen with the switch on or off. Failing, cancelling or deleting any model,
+  the default included, leaves the switch and the other models alone; only the
+  uses of that model wait for it. A failed row offers "retry", and a row with a
+  partial file (interrupted or failed) offers "delete" to clear it.
 - **Memory.** Before a model is opened the worker refuses one whose estimate
   (0.8B 1 GiB, 2B 3 GiB, 8B 9 GiB, each above what loading added when seen:
   0.8 / 2.9 / 8.4 GiB; the 31B, not measured, file + half + 1 GiB) is more than the memory free now (Linux `MemAvailable`, Windows available
@@ -5341,3 +5340,60 @@ but `native-theme` had `default-features = false` since 0.5.7, so
   master `3a74b205` against this change: binary 89,509,016 → 90,890,328
   bytes (+1.4 MB, +1.5 %), build time 318 s → 318 s. Startup time and the
   other targets were not measured.
+
+## D106 — Getting a model is the first setup, apart from the switch (#1232)
+
+2026-12-03. The switch used to double as "download the default model", which
+opened the license far from the switch, below a model's row, so the switch
+looked dead. Extends D098 and D103.
+
+- **No model.** While no model is installed, the translation group shows only
+  "download at least one model", the model list and its hint. The switch, the
+  uses' settings, the copy helper rows and the macOS command row are hidden.
+- **With a model.** Everything is shown, whether the switch is on or off. The
+  switch only turns the translation on or off: it asks nothing, starts no
+  download and stops none (closing the settings window still stops them).
+- **Downloads** start from a model's row only. The notice about a chosen model
+  that is missing has no button; it points to the list or another choice.
+- **The first model.** When a download is verified and no model was installed
+  before it, that model becomes the default (the chosen one is not there). On
+  the first setup ever it also turns the switch on. Any size will do; the 0.8B
+  is not required. A download that fails or is cancelled changes
+  nothing. While another model is installed, a new one changes neither the
+  default nor the switch, even if the default is missing.
+- **"First setup ever"** is `experimental.translation_set_up` (a machine
+  setting like `translation`): set by a verified download, by a model found at
+  startup, by the removal or loss of an installed model and by the switch.
+  "Restore Defaults" turns the switch off and keeps it. So an off stays off
+  through restarts, removing every model and downloading again; the saved
+  on/off also stays while no model is there (nothing translates then: each use
+  needs its model, D103; the translation window, the socket and the copy
+  helper keep their contracts).
+- **Files changed outside the settings window.** The window reads which model
+  files are there again when the Experimental tab is shown, when it is
+  activated and when a download is verified, and tells the chat window; a model being downloaded is left to
+  its download. Files are not watched.
+- **A file gets its name where its result is applied.** The background download
+  ends with a verified `<file>.part` (`download::Verified`). The settings
+  window, in one step on the UI thread, reads which other models are there,
+  renames the file and saves the default and the switch. So a model lost while
+  another was downloaded does not count, and of two downloads finishing
+  together only the one applied first finds no model. A window closed, or the
+  app quit, before that step leaves the partial file and the settings as they
+  were; "download" on the row then only verifies it again. Not covered: the
+  process dying between the rename and the save (the next start records the
+  setup only). An earlier version renamed in the background and passed a
+  result that outlived its window on to another window; counting the models
+  afterwards went wrong with two such results or a quit (review of #1233).
+- **Naming never removes a model file.** Processes that share the model
+  directory do not lock each other, so another one may name the same model
+  between the check here and this step. A model file that is there is then
+  kept and counts as the result; otherwise the partial file is renamed over
+  whatever has the name, with nothing removed first, so a failed rename loses
+  nothing (review of #1233).
+- **Older settings** lack the field. A start with a model installed records the
+  setup and changes nothing else. On with no model stays on. Off with no model cannot be told apart from never used
+  (every file saved since D098 holds `translation: false` by default), so it
+  counts as never set up and the first download turns the translation on; this
+  also covers someone who switched off and removed every model, in the app or
+  outside it, before the update.

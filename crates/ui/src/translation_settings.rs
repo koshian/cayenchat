@@ -2,11 +2,18 @@
 //! The translation rows of the Experimental tab (#1162): the switch, the
 //! PLaMo Community License, and the model's download and removal.
 //!
-//! Turning the switch on with no model asks first: the license is shown and
-//! only "accept" starts the download from the publisher. The switch is on
-//! while the model is being fetched. Cancelling, failing or removing a model
-//! leaves the switch and the other models alone: only the uses of that model
-//! wait for it, and the default model can always be chosen again (#1189).
+//! Getting a model is the first setup, apart from the switch (#1232): with no
+//! model only the list is shown, and a download starts from a model's row,
+//! after "accept" on the license shown there. The first model obtained
+//! becomes the default and, on the first setup ever, turns the switch on.
+//! Cancelling, failing or removing a model leaves the switch and the other
+//! models alone: only the uses of that model wait for it, and the default
+//! model can always be chosen again (#1189).
+//!
+//! Which files are there is read again when the tab is shown, when the window
+//! is activated and when a download is verified. A downloaded file gets its
+//! name only where its result is applied to the settings, so a window closed
+//! (or the app quit) before that leaves the partial file and changes nothing.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -25,11 +32,15 @@ use crate::{
     localization::Key,
     settings_kit::{EnglishSearch as _, element_item, field_item},
     settings_theme,
-    translation::{model_id, model_key},
+    translation::{model_id, model_key, model_setting, models_on_disk},
 };
 
 /// How long the question takes to fade in and to fold away.
 const CONSENT_FADE_MS: u64 = 150;
+
+/// Gives a verified download its file name ([`download::Verified::install`]);
+/// boxed so that tests can stand in for one.
+type Install = Box<dyn FnOnce(&CancelToken) -> Result<(), DownloadError>>;
 
 /// What a model is doing.
 pub(crate) enum Model {
@@ -53,24 +64,16 @@ pub(crate) struct Entry {
     partial: bool,
 }
 
-/// The license is shown for one model and waits for the answer.
-#[derive(Clone, Copy)]
-pub(crate) struct Consent {
-    pub(crate) model: ModelId,
-    /// The question came from the switch (accepting turns it on) rather than
-    /// from a model's own button.
-    switch: bool,
-}
-
 pub(crate) struct TranslationSettings {
     entries: [Entry; 4],
-    pub(crate) consent: Option<Consent>,
+    /// The model whose license is shown and waits for the answer.
+    pub(crate) consent: Option<ModelId>,
     /// Where the question was last painted (below its model's row): its
     /// height is what folds away when it is declined (#1217).
     consent_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// A declined question while it folds away: its model and its height.
     /// It cannot be answered any more.
-    consent_closing: Option<(Consent, Pixels, u64)>,
+    consent_closing: Option<(ModelId, Pixels, u64)>,
     consent_close_generation: u64,
     /// The last change of the `cayenslate` link failed (macOS).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -86,10 +89,11 @@ fn slot(model: ModelId) -> usize {
 
 impl TranslationSettings {
     pub(crate) fn new() -> Self {
+        let on_disk = models_on_disk();
         Self {
             entries: ModelId::ALL.map(|model| Entry {
                 state: Model::Idle,
-                installed: store(model).is_some_and(|store| store.is_installed()),
+                installed: on_disk.contains(&model),
                 partial: store(model).is_some_and(|store| store.partial_bytes() > 0),
             }),
             consent: None,
@@ -106,6 +110,10 @@ impl TranslationSettings {
 
     fn entry_mut(&mut self, model: ModelId) -> &mut Entry {
         &mut self.entries[slot(model)]
+    }
+
+    fn any_installed(&self) -> bool {
+        self.entries.iter().any(|entry| entry.installed)
     }
 
     fn cancel_downloads(&self) {
@@ -149,43 +157,79 @@ fn model_name(i18n: &crate::localization::Localizer, model: ModelId) -> String {
 }
 
 impl SettingsWindow {
-    /// Saves the switch and tells the chat window.
-    fn set_translation(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.settings.values.experimental.translation = on;
+    /// Saves a change of the translation settings and tells the chat window.
+    fn save_translation(&mut self, cx: &mut Context<Self>) {
         self.feedback = None;
         self.autosave_now(None, cx);
         cx.notify();
     }
 
-    /// The model that translates received messages, which the switch needs.
-    fn default_translation_model(&self) -> ModelId {
-        model_id(self.settings.values.experimental.translation_model)
+    /// The switch only says whether to translate: it starts no download and
+    /// stops none.
+    pub(crate) fn toggle_translation(&mut self, cx: &mut Context<Self>) {
+        let experimental = &mut self.settings.values.experimental;
+        experimental.translation = !experimental.translation;
+        experimental.translation_set_up = true;
+        self.save_translation(cx);
     }
 
-    pub(crate) fn toggle_translation(&mut self, cx: &mut Context<Self>) {
-        let default = self.default_translation_model();
-        if self.settings.values.experimental.translation {
-            // Off stops the downloads in progress too.
-            self.translation.cancel_downloads();
-            self.translation.consent = None;
-            self.set_translation(false, cx);
-        } else if self.translation.entry(default).installed {
-            self.set_translation(true, cx);
-        } else {
-            self.show_consent(
-                Consent {
-                    model: default,
-                    switch: true,
-                },
-                cx,
-            );
+    /// The file of `model` has just been downloaded, verified and named. When
+    /// no model could be used before it, it becomes the default (the chosen
+    /// one is not there), and on the first setup ever the switch goes on
+    /// (#1232).
+    fn model_obtained(&mut self, model: ModelId, none_before: bool, cx: &mut Context<Self>) {
+        self.translation.entry_mut(model).installed = true;
+        let experimental = &mut self.settings.values.experimental;
+        if none_before {
+            experimental.translation_model = model_setting(model);
+            if !experimental.translation_set_up {
+                experimental.translation = true;
+            }
+        }
+        experimental.translation_set_up = true;
+        self.save_translation(cx);
+        let _ = self
+            .owner
+            .update(cx, |owner, _, cx| owner.translation_model_changed(cx));
+        cx.notify();
+    }
+
+    /// Reads again which model files are there: they can be lost or added
+    /// outside this window. A model being downloaded is left to its download.
+    pub(crate) fn sync_translation_models(&mut self, cx: &mut Context<Self>) {
+        let on_disk = models_on_disk();
+        let mut appeared = false;
+        for model in ModelId::ALL {
+            let entry = self.translation.entry_mut(model);
+            let there = on_disk.contains(&model);
+            if matches!(entry.state, Model::Downloading { .. }) || entry.installed == there {
+                continue;
+            }
+            if there {
+                entry.installed = true;
+                entry.state = Model::Idle;
+                appeared = true;
+            } else {
+                self.model_removed(model, cx);
+            }
+            self.translation.entry_mut(model).partial =
+                store(model).is_some_and(|store| store.partial_bytes() > 0);
+            cx.notify();
+        }
+        if appeared {
+            // The window may be in the middle of being drawn for its tab.
+            let owner = self.owner;
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |owner, _, cx| owner.translation_model_changed(cx));
+            });
         }
     }
 
-    /// Opens the question below its model's row (only one is open). The page
+    /// Shows the license below the model's row before its download (explicit
+    /// consent; the same text for every size). Only one is open, and the page
     /// does not scroll to it.
-    fn show_consent(&mut self, consent: Consent, cx: &mut Context<Self>) {
-        self.translation.consent = Some(consent);
+    fn ask_model_license(&mut self, model: ModelId, cx: &mut Context<Self>) {
+        self.translation.consent = Some(model);
         self.translation.consent_closing = None;
         self.translation.consent_bounds.set(None);
         cx.notify();
@@ -201,7 +245,7 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn fold_translation_license(&mut self, consent: Consent, cx: &mut Context<Self>) {
+    fn fold_translation_license(&mut self, consent: ModelId, cx: &mut Context<Self>) {
         let height = self.translation.consent_bounds.get().map(|b| b.size.height);
         if let Some(height) = height.filter(|_| !cx.reduce_motion()) {
             self.translation.consent_close_generation =
@@ -228,20 +272,13 @@ impl SettingsWindow {
         }
     }
 
-    fn accept_translation_license(&mut self, consent: Consent, cx: &mut Context<Self>) {
-        if !self
-            .translation
-            .consent
-            .is_some_and(|shown| shown.model == consent.model && shown.switch == consent.switch)
-        {
+    fn accept_translation_license(&mut self, model: ModelId, cx: &mut Context<Self>) {
+        if self.translation.consent != Some(model) {
             return;
         }
         self.translation.consent = None;
-        self.fold_translation_license(consent, cx);
-        if consent.switch {
-            self.set_translation(true, cx);
-        }
-        self.start_model_download(consent.model, cx);
+        self.fold_translation_license(model, cx);
+        self.start_model_download(model, cx);
     }
 
     fn start_model_download(&mut self, model: ModelId, cx: &mut Context<Self>) {
@@ -269,11 +306,16 @@ impl SettingsWindow {
         cx.notify();
         let (progress_tx, mut progress_rx) = futures_channel::mpsc::unbounded();
         let token = cancel.clone();
-        let work = cx.background_executor().spawn(async move {
+        let download = cx.background_executor().spawn(async move {
             download::download(&store, &token, &mut |progress| {
                 let _ = progress_tx.unbounded_send(progress);
             })
         });
+        let work = async move {
+            download
+                .await
+                .map(|verified| Box::new(move |cancel: &_| verified.install(cancel)) as Install)
+        };
         let progress_for = cancel.clone();
         cx.spawn(async move |this, cx| {
             // Ends when the download returns and drops its sender.
@@ -296,11 +338,22 @@ impl SettingsWindow {
             }
         })
         .detach();
-        let finished = cancel.clone();
+        self.follow_download(model, cancel, work, cx);
+    }
+
+    /// Applies the result of a download. With this window gone, a verified
+    /// file is dropped without its name.
+    fn follow_download(
+        &mut self,
+        model: ModelId,
+        token: CancelToken,
+        work: impl Future<Output = Result<Install, DownloadError>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.model_download_finished(model, &finished, result, cx)
+                this.model_download_finished(model, &token, result, cx)
             });
         })
         .detach();
@@ -310,7 +363,7 @@ impl SettingsWindow {
         &mut self,
         model: ModelId,
         token: &CancelToken,
-        result: Result<(), DownloadError>,
+        result: Result<Install, DownloadError>,
         cx: &mut Context<Self>,
     ) {
         // A download that was cancelled and started again is not this one.
@@ -321,11 +374,19 @@ impl SettingsWindow {
         if !current {
             return;
         }
+        let result = result.and_then(|install| {
+            // Which other models can be used now, before this one gets its
+            // name: they can have been lost while it was downloaded.
+            self.sync_translation_models(cx);
+            let none_before = !self.translation.any_installed();
+            install(token)?;
+            Ok(none_before)
+        });
         match result {
-            Ok(()) => {
-                let entry = self.translation.entry_mut(model);
-                entry.state = Model::Idle;
-                entry.installed = true;
+            Ok(none_before) => {
+                self.translation.entry_mut(model).state = Model::Idle;
+                self.model_obtained(model, none_before, cx);
+                return;
             }
             Err(DownloadError::Cancelled) => {
                 // What was fetched stays and is continued, or deleted.
@@ -398,9 +459,16 @@ impl SettingsWindow {
     /// The file of `model` is gone.
     fn model_removed(&mut self, model: ModelId, cx: &mut Context<Self>) {
         let entry = self.translation.entry_mut(model);
+        let was_installed = entry.installed;
         entry.installed = false;
         entry.partial = false;
         entry.state = Model::Idle;
+        // A model was here, so the setup is over even for settings saved
+        // before this was recorded: getting one again keeps the switch.
+        if was_installed && !self.settings.values.experimental.translation_set_up {
+            self.settings.values.experimental.translation_set_up = true;
+            self.save_translation(cx);
+        }
         // Only the uses of this model stop (the chat window sees to it); the
         // switch, the other models and the choices stay as they are.
         let _ = self
@@ -420,6 +488,76 @@ impl SettingsWindow {
                     .into_any_element()
             })];
         }
+        // With no model, only the list and what to do with it (#1232).
+        let set_up = self.translation.any_installed();
+        let mut items = if set_up {
+            self.use_items(this)
+        } else {
+            vec![
+                element_item(this, |this, _, _| {
+                    div()
+                        .debug_selector(|| "translation-needs-model".into())
+                        .child(this.i18n.text(Key::TranslationNeedsModel))
+                        .into_any_element()
+                })
+                .keywords([i18n.text(Key::TranslationSwitch)]),
+            ]
+        };
+        // The models, one row each: file size, state and what can be done.
+        items.push(element_item(this, |this, _, cx| {
+            div()
+                .text_color(settings_theme::palette(cx).text_secondary)
+                .child(this.i18n.text(Key::TranslationModelHint))
+                .into_any_element()
+        }));
+        for model in ModelId::ALL {
+            items.push(field_item(
+                this,
+                model_name(i18n, model),
+                size_text(model.spec().bytes),
+                move |this, _, cx| this.model_row(model, cx),
+            ));
+            // The question is asked right below the row of its model. The
+            // Kit drops a row without keywords while searching; it is found
+            // by the model's name, as the row is (#1221).
+            if self.translation.consent == Some(model) {
+                items.push(
+                    element_item(this, move |this, _, cx| {
+                        this.license_panel(model, None, true, cx)
+                    })
+                    .keywords([model_name(i18n, model)]),
+                );
+            } else if let Some((_, height, generation)) = self
+                .translation
+                .consent_closing
+                .filter(|(closing, _, _)| *closing == model)
+            {
+                items.push(
+                    element_item(this, move |this, _, cx| {
+                        this.license_panel(model, Some((height, generation)), false, cx)
+                    })
+                    .keywords([model_name(i18n, model)]),
+                );
+            }
+        }
+        // The `cayenslate` link (#1179): macOS only, the other systems get
+        // it from the package or a batch file.
+        #[cfg(target_os = "macos")]
+        if set_up {
+            items.push(field_item(
+                this,
+                i18n.text(Key::TranslationCommand),
+                i18n.text(Key::TranslationCommandHint),
+                |this, _, cx| this.command_row(cx),
+            ));
+        }
+        items
+    }
+
+    /// The switch and the settings of the uses, shown once there is a model,
+    /// whether the switch is on or off.
+    fn use_items(&self, this: &WeakEntity<Self>) -> Vec<SettingItem> {
+        let i18n = &self.i18n;
         let on = self.settings.values.experimental.translation;
         let toggle = this.clone();
         let switch = SettingItem::new(
@@ -441,7 +579,7 @@ impl SettingsWindow {
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATE_SEND, this));
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATE_PANEL, this));
         // A model a use is set to and that is not downloaded: said right
-        // here, with the way to get it.
+        // here.
         if on {
             for model in self.missing_selected_models() {
                 items.push(
@@ -452,63 +590,14 @@ impl SettingsWindow {
                 );
             }
         }
-        // The shortcut that opens the translation window from another app
-        // shows once the translation is on.
-        if on {
-            items.push(self.animation_item(this));
-            items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_COPY_HELPER, this));
-            if cfg!(any(target_os = "macos", target_os = "windows"))
-                && self.settings.values.experimental.copy_helper
-            {
-                items.push(self.copy_key_item(this));
-            }
+        items.push(self.animation_item(this));
+        // The shortcut that opens the translation window from another app.
+        items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_COPY_HELPER, this));
+        if cfg!(any(target_os = "macos", target_os = "windows"))
+            && self.settings.values.experimental.copy_helper
+        {
+            items.push(self.copy_key_item(this));
         }
-        // The models, one row each: file size, state and what can be done.
-        items.push(element_item(this, |this, _, cx| {
-            div()
-                .text_color(settings_theme::palette(cx).text_secondary)
-                .child(this.i18n.text(Key::TranslationModelHint))
-                .into_any_element()
-        }));
-        for model in ModelId::ALL {
-            items.push(field_item(
-                this,
-                model_name(i18n, model),
-                size_text(model.spec().bytes),
-                move |this, _, cx| this.model_row(model, cx),
-            ));
-            // The question is asked right below the row of its model. The
-            // Kit drops a row without keywords while searching; it is found
-            // by the model's name, as the row is (#1221).
-            if let Some(consent) = self.translation.consent.filter(|c| c.model == model) {
-                items.push(
-                    element_item(this, move |this, _, cx| {
-                        this.license_panel(consent, None, true, cx)
-                    })
-                    .keywords([model_name(i18n, model)]),
-                );
-            } else if let Some((consent, height, generation)) = self
-                .translation
-                .consent_closing
-                .filter(|(c, _, _)| c.model == model)
-            {
-                items.push(
-                    element_item(this, move |this, _, cx| {
-                        this.license_panel(consent, Some((height, generation)), false, cx)
-                    })
-                    .keywords([model_name(i18n, model)]),
-                );
-            }
-        }
-        // The `cayenslate` link (#1179): macOS only, the other systems get
-        // it from the package or a batch file.
-        #[cfg(target_os = "macos")]
-        items.push(field_item(
-            this,
-            i18n.text(Key::TranslationCommand),
-            i18n.text(Key::TranslationCommandHint),
-            |this, _, cx| this.command_row(cx),
-        ));
         items
     }
 
@@ -636,8 +725,8 @@ impl SettingsWindow {
         missing
     }
 
-    /// "This model is chosen but not downloaded", and the button that leads
-    /// to its license and download. Nothing is downloaded before that.
+    /// "This model is chosen but not downloaded". It is obtained from its row
+    /// in the list, where the license is shown, or another one is chosen.
     fn missing_model_notice(&mut self, model: ModelId, cx: &mut Context<Self>) -> AnyElement {
         let theme = settings_theme::palette(cx);
         let i18n = &self.i18n;
@@ -646,47 +735,24 @@ impl SettingsWindow {
             &size_text(model.spec().bytes),
         );
         div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(div().min_w_0().text_color(theme.warning).child(text))
-            .child(
-                settings_theme::button(
-                    format!("translation-model-notice-{}", model.code()),
-                    false,
-                    cx,
-                )
-                .child(i18n.text(Key::TranslationModelDownload))
-                .on_click(cx.listener(move |this, _, _, cx| this.ask_model_license(model, cx))),
-            )
+            .min_w_0()
+            .text_color(theme.warning)
+            .child(text)
             .into_any_element()
-    }
-
-    /// Shows the license before a model's download (explicit consent; the
-    /// same text for every size).
-    fn ask_model_license(&mut self, model: ModelId, cx: &mut Context<Self>) {
-        self.show_consent(
-            Consent {
-                model,
-                switch: false,
-            },
-            cx,
-        );
     }
 
     /// The license shown before a download: what it says that matters here,
     /// and the full text of the publisher.
     fn license_panel(
         &mut self,
-        consent: Consent,
+        model: ModelId,
         closing: Option<(Pixels, u64)>,
         active: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = settings_theme::palette(cx);
         let i18n = &self.i18n;
-        let spec = consent.model.spec();
+        let spec = model.spec();
         let size = size_text(spec.bytes);
         let url = if i18n.text(Key::TranslationLicenseLang) == "ja" {
             LICENSE_URL_JA
@@ -719,11 +785,7 @@ impl SettingsWindow {
                     .font_weight(FontWeight::BOLD)
                     .child(i18n.text(Key::TranslationLicenseTitle)),
             )
-            .child(i18n.translation_license_intro(
-                &model_name(i18n, consent.model),
-                &size,
-                spec.repo,
-            ))
+            .child(i18n.translation_license_intro(&model_name(i18n, model), &size, spec.repo))
             .children(
                 [
                     Key::TranslationLicensePointUse,
@@ -751,7 +813,7 @@ impl SettingsWindow {
                             .child(i18n.text(Key::TranslationLicenseAccept))
                             .when(active, |button| {
                                 button.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.accept_translation_license(consent, cx)
+                                    this.accept_translation_license(model, cx)
                                 }))
                             }),
                     )
@@ -783,7 +845,7 @@ impl SettingsWindow {
         } else {
             panel
                 .with_animation(
-                    ("translation-license-open", slot(consent.model)),
+                    ("translation-license-open", slot(model)),
                     Animation::new(Duration::from_millis(CONSENT_FADE_MS)),
                     |panel, delta| panel.opacity(delta),
                 )
@@ -881,10 +943,12 @@ impl SettingsWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{Consent, Model, ModelId};
-    use crate::SettingsWindow;
+    use super::{Install, Model, ModelId};
+    use crate::{SettingsWindow, settings_file::TestFile, translation::put_test_model};
     use cayenchat_storage::TranslationModel as M;
-    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use cayenchat_translate::CancelToken;
+    use cayenchat_translate::download::{DownloadError, Phase, Progress};
+    use gpui::{Context, Entity, TestAppContext, VisualTestContext};
 
     fn open(
         cx: &mut TestAppContext,
@@ -899,6 +963,8 @@ mod tests {
         settings.experimental.translation_model = default;
         settings.experimental.translate_send_model = send;
         settings.experimental.translate_panel_model = panel;
+        // Only the 0.8B is on this test's disk.
+        put_test_model(ModelId::Plamo0_8b, true);
         let owner = cx.add_window({
             let settings = settings.clone();
             move |window, cx| crate::ChatWindow::with_settings(settings, None, window, cx)
@@ -906,38 +972,289 @@ mod tests {
         let (form, vcx) = cx
             .add_window_view(|window, cx| SettingsWindow::new(owner, settings.clone(), window, cx));
         vcx.run_until_parked();
-        // Whatever the machine has: only the 0.8B is there.
-        form.update(vcx, |form, _| {
-            for model in ModelId::ALL {
-                form.translation.entry_mut(model).installed = model == ModelId::Plamo0_8b;
-            }
-        });
         (form, vcx)
     }
 
+    /// Settings that never had a model: the first setup is still to come.
+    fn open_without_models(
+        cx: &mut TestAppContext,
+        default: M,
+        on: bool,
+    ) -> (Entity<SettingsWindow>, &mut VisualTestContext) {
+        let (form, cx) = open(cx, default, None, None, on);
+        put_test_model(ModelId::Plamo0_8b, false);
+        form.update(cx, |form, _| {
+            form.translation.entry_mut(ModelId::Plamo0_8b).installed = false;
+        });
+        (form, cx)
+    }
+
+    fn downloading(form: &mut SettingsWindow, model: ModelId) -> cayenchat_translate::CancelToken {
+        let token = CancelToken::new();
+        form.translation.entry_mut(model).state = Model::Downloading {
+            progress: Progress {
+                phase: Phase::Downloading,
+                done: 1,
+                total: 2,
+            },
+            cancel: token.clone(),
+        };
+        token
+    }
+
+    /// Stands in for a verified download: naming it puts the file there.
+    fn verified(model: ModelId) -> Install {
+        Box::new(move |_| {
+            put_test_model(model, true);
+            Ok(())
+        })
+    }
+
+    fn finish(
+        form: &mut SettingsWindow,
+        model: ModelId,
+        result: Result<(), DownloadError>,
+        cx: &mut Context<SettingsWindow>,
+    ) {
+        let token = downloading(form, model);
+        form.model_download_finished(model, &token, result.map(|()| verified(model)), cx);
+    }
+
+    /// Takes the file of `model` away and tells the form.
+    fn remove(form: &mut SettingsWindow, model: ModelId, cx: &mut Context<SettingsWindow>) {
+        put_test_model(model, false);
+        form.model_removed(model, cx);
+    }
+
     #[gpui::test]
-    fn the_switch_asks_for_the_license_of_the_default_model(cx: &mut TestAppContext) {
-        let (form, cx) = open(cx, M::Plamo8b, None, None, false);
-        form.update(cx, |form, cx| form.toggle_translation(cx));
-        form.read_with(cx, |form, _| {
-            let Some(Consent { model, switch }) = form.translation.consent else {
-                panic!("the license is shown");
-            };
-            assert_eq!((model, switch), (ModelId::Plamo8b, true));
-            // Nothing is downloaded or switched on before the answer.
-            assert!(!form.settings.values.experimental.translation);
-            assert!(matches!(
-                form.translation.entry(ModelId::Plamo8b).state,
-                Model::Idle
-            ));
-        });
-        // With the 0.8B as the default the switch needs no question.
+    fn a_model_lost_or_added_outside_the_window_is_seen_when_the_tab_is_shown(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::settings_window::SettingsTab;
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
-        form.update(cx, |form, cx| form.toggle_translation(cx));
-        form.read_with(cx, |form, _| {
-            assert!(form.translation.consent.is_none());
-            assert!(form.settings.values.experimental.translation);
+        form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
+        put_test_model(ModelId::Plamo0_8b, false);
+        form.update(cx, |form, cx| {
+            form.show_tab(SettingsTab::Experimental, cx);
+            assert!(!form.translation.any_installed());
+            // It was there, so the off is kept for the next one.
+            assert!(form.settings.values.experimental.translation_set_up);
+            finish(form, ModelId::Plamo2b, Ok(()), cx);
+            assert_eq!(choice(form), (false, M::Plamo2b));
         });
+        put_test_model(ModelId::Plamo8b, true);
+        form.update(cx, |form, cx| {
+            let token = downloading(form, ModelId::Plamo31b);
+            put_test_model(ModelId::Plamo31b, true);
+            form.sync_translation_models(cx);
+            assert!(form.translation.entry(ModelId::Plamo8b).installed);
+            // The download under way reports for itself.
+            assert!(!form.translation.entry(ModelId::Plamo31b).installed);
+            assert!(!token.is_cancelled());
+        });
+    }
+
+    #[gpui::test]
+    fn a_model_found_at_startup_ends_the_first_setup_of_older_settings(cx: &mut TestAppContext) {
+        crate::support::install_test_globals(cx);
+        let settings = crate::settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let start = |cx: &mut TestAppContext| {
+            let settings = settings.clone();
+            cx.add_window(move |window, cx| {
+                crate::ChatWindow::with_settings(settings, None, window, cx)
+            });
+            crate::settings_file::load().unwrap().unwrap().experimental
+        };
+        assert!(!start(cx).translation_set_up);
+        put_test_model(ModelId::Plamo2b, true);
+        let experimental = start(cx);
+        assert!(experimental.translation_set_up && !experimental.translation);
+    }
+
+    /// The file is verified, then the settings window goes (also on a quit)
+    /// before the result arrives.
+    #[gpui::test]
+    fn a_download_verified_after_the_window_closed_is_not_installed(cx: &mut TestAppContext) {
+        crate::support::install_test_globals(cx);
+        let settings = crate::settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let owner = cx.add_window({
+            let settings = settings.clone();
+            move |window, cx| crate::ChatWindow::with_settings(settings, None, window, cx)
+        });
+        let window =
+            cx.add_window(move |window, cx| SettingsWindow::new(owner, settings, window, cx));
+        cx.run_until_parked();
+        let (send, result) = futures_channel::oneshot::channel::<()>();
+        window
+            .update(cx, |form, window, cx| {
+                let token = downloading(form, ModelId::Plamo2b);
+                let work = async move {
+                    result.await.expect("sent");
+                    Ok(verified(ModelId::Plamo2b))
+                };
+                form.follow_download(ModelId::Plamo2b, token, work, cx);
+                window.remove_window();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        send.send(()).expect("still followed");
+        cx.run_until_parked();
+        assert!(crate::translation::models_on_disk().is_empty());
+        let saved = crate::settings_file::load().unwrap().unwrap().experimental;
+        assert!(!saved.translation && !saved.translation_set_up);
+    }
+
+    #[gpui::test]
+    fn a_model_lost_during_a_download_leaves_the_new_one_the_default(cx: &mut TestAppContext) {
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        form.update(cx, |form, cx| {
+            let token = downloading(form, ModelId::Plamo2b);
+            // Nothing has told the window yet.
+            put_test_model(ModelId::Plamo0_8b, false);
+            form.model_download_finished(
+                ModelId::Plamo2b,
+                &token,
+                Ok(verified(ModelId::Plamo2b)),
+                cx,
+            );
+            assert!(!form.translation.entry(ModelId::Plamo0_8b).installed);
+            assert_eq!(choice(form), (false, M::Plamo2b));
+        });
+    }
+
+    #[gpui::test]
+    fn of_two_first_downloads_the_one_applied_first_is_adopted(cx: &mut TestAppContext) {
+        let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
+        form.update(cx, |form, cx| {
+            let first = downloading(form, ModelId::Plamo8b);
+            let second = downloading(form, ModelId::Plamo2b);
+            // Both are verified; neither is there before its result is applied.
+            let (a, b) = (verified(ModelId::Plamo8b), verified(ModelId::Plamo2b));
+            form.model_download_finished(ModelId::Plamo8b, &first, Ok(a), cx);
+            form.model_download_finished(ModelId::Plamo2b, &second, Ok(b), cx);
+            assert_eq!(choice(form), (true, M::Plamo8b));
+        });
+    }
+
+    fn choice(form: &SettingsWindow) -> (bool, M) {
+        let experimental = &form.settings.values.experimental;
+        (experimental.translation, experimental.translation_model)
+    }
+
+    #[gpui::test]
+    fn the_first_model_obtained_becomes_the_default_and_turns_the_switch_on(
+        cx: &mut TestAppContext,
+    ) {
+        let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
+        form.update(cx, |form, cx| {
+            // A failure or a cancellation changes nothing.
+            finish(form, ModelId::Plamo8b, Err(DownloadError::Mismatch), cx);
+            finish(form, ModelId::Plamo2b, Err(DownloadError::Cancelled), cx);
+            assert_eq!(choice(form), (false, M::Plamo0_8b));
+            assert!(!form.settings.values.experimental.translation_set_up);
+            assert!(!form.translation.any_installed());
+            finish(form, ModelId::Plamo8b, Ok(()), cx);
+            assert_eq!(choice(form), (true, M::Plamo8b));
+            // A second model changes neither.
+            finish(form, ModelId::Plamo2b, Ok(()), cx);
+            assert_eq!(choice(form), (true, M::Plamo8b));
+            // Nor does it after the user switched off.
+            form.toggle_translation(cx);
+            finish(form, ModelId::Plamo31b, Ok(()), cx);
+            assert_eq!(choice(form), (false, M::Plamo8b));
+        });
+    }
+
+    #[gpui::test]
+    fn an_off_stays_off_when_a_model_is_obtained_again(cx: &mut TestAppContext) {
+        let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
+        form.update(cx, |form, cx| {
+            finish(form, ModelId::Plamo8b, Ok(()), cx);
+            form.toggle_translation(cx);
+            remove(form, ModelId::Plamo8b, cx);
+            // The default is gone with the rest: the obtained one replaces it.
+            finish(form, ModelId::Plamo2b, Ok(()), cx);
+            assert_eq!(choice(form), (false, M::Plamo2b));
+        });
+        // A default that is not there stays chosen while another model works.
+        form.update(cx, |form, cx| {
+            form.settings.values.experimental.translation_model = M::Plamo31b;
+            finish(form, ModelId::Plamo8b, Ok(()), cx);
+            assert_eq!(choice(form), (false, M::Plamo31b));
+        });
+    }
+
+    #[gpui::test]
+    fn settings_saved_before_the_first_setup_was_recorded_keep_their_switch(
+        cx: &mut TestAppContext,
+    ) {
+        // Off with a model there: removing it records that there was one.
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        form.update(cx, |form, cx| {
+            remove(form, ModelId::Plamo0_8b, cx);
+            finish(form, ModelId::Plamo0_8b, Ok(()), cx);
+            assert_eq!(choice(form), (false, M::Plamo0_8b));
+        });
+        // On with no model: it stays on, and the obtained model serves it.
+        let (form, cx) = open_without_models(cx, M::Plamo8b, true);
+        form.update(cx, |form, cx| {
+            finish(form, ModelId::Plamo0_8b, Ok(()), cx);
+            assert_eq!(choice(form), (true, M::Plamo0_8b));
+        });
+        // Deleting only the partial file of a failed download records nothing.
+        let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
+        form.update(cx, |form, cx| {
+            finish(form, ModelId::Plamo2b, Err(DownloadError::Mismatch), cx);
+            form.model_removed(ModelId::Plamo2b, cx);
+            finish(form, ModelId::Plamo2b, Ok(()), cx);
+            assert_eq!(choice(form), (true, M::Plamo2b));
+        });
+    }
+
+    #[gpui::test]
+    fn the_switch_neither_asks_nor_stops_a_download(cx: &mut TestAppContext) {
+        // The default is not there but another model is.
+        let (form, cx) = open(cx, M::Plamo8b, None, None, false);
+        form.update(cx, |form, cx| {
+            let token = downloading(form, ModelId::Plamo8b);
+            form.toggle_translation(cx);
+            assert!(form.settings.values.experimental.translation);
+            form.toggle_translation(cx);
+            assert!(!form.settings.values.experimental.translation);
+            assert!(form.translation.consent.is_none());
+            assert!(!token.is_cancelled());
+        });
+    }
+
+    #[gpui::test]
+    fn the_other_settings_are_shown_only_with_a_model(cx: &mut TestAppContext) {
+        use crate::settings_window::SettingsTab;
+        let (form, cx) = open_without_models(cx, M::Plamo0_8b, true);
+        if !super::engine_available() {
+            return;
+        }
+        form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
+        cx.run_until_parked();
+        let rows = |form: &Entity<SettingsWindow>, cx: &mut VisualTestContext| {
+            let weak = form.downgrade();
+            form.read_with(cx, |form, _| form.translation_items(&weak).len())
+        };
+        // The guidance, the hint on the models and their four rows.
+        let without = 6;
+        assert_eq!(rows(&form, cx), without);
+        crate::support::scroll_settings_to(cx, "translation-needs-model");
+        form.update(cx, |form, cx| finish(form, ModelId::Plamo2b, Ok(()), cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("translation-needs-model").is_none());
+        // Off keeps them shown.
+        let on = rows(&form, cx);
+        assert!(on > without);
+        form.update(cx, |form, cx| form.toggle_translation(cx));
+        let missing = form.read_with(cx, |form, _| form.missing_selected_models().len());
+        assert_eq!(missing, 0);
+        assert_eq!(rows(&form, cx), on);
     }
 
     #[gpui::test]
@@ -960,7 +1277,7 @@ mod tests {
         form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo2b, cx));
         cx.run_until_parked();
         form.read_with(cx, |form, _| {
-            assert_eq!(form.translation.consent.unwrap().model, ModelId::Plamo2b);
+            assert_eq!(form.translation.consent, Some(ModelId::Plamo2b));
         });
         crate::support::scroll_settings_to(cx, "translation-license-accept");
         let button = cx.debug_bounds("translation-model-download-2b").unwrap();
@@ -1026,11 +1343,6 @@ mod tests {
         form.read_with(cx, |form, _| {
             assert_eq!(form.missing_selected_models(), [ModelId::Plamo31b]);
         });
-        form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo31b, cx));
-        form.read_with(cx, |form, _| {
-            let consent = form.translation.consent.expect("asked");
-            assert_eq!((consent.model, consent.switch), (ModelId::Plamo31b, false));
-        });
     }
 
     #[gpui::test]
@@ -1059,26 +1371,10 @@ mod tests {
     fn a_failed_or_cancelled_download_keeps_its_partial_file_to_retry_or_delete(
         cx: &mut TestAppContext,
     ) {
-        use cayenchat_translate::CancelToken;
-        use cayenchat_translate::download::DownloadError;
         // The switch is off: the model's own button still works.
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
         form.update(cx, |form, cx| {
-            let token = CancelToken::new();
-            form.translation.entry_mut(ModelId::Plamo8b).state = Model::Downloading {
-                progress: cayenchat_translate::download::Progress {
-                    phase: cayenchat_translate::download::Phase::Downloading,
-                    done: 1,
-                    total: 2,
-                },
-                cancel: token.clone(),
-            };
-            form.model_download_finished(
-                ModelId::Plamo8b,
-                &token,
-                Err(DownloadError::Cancelled),
-                cx,
-            );
+            finish(form, ModelId::Plamo8b, Err(DownloadError::Cancelled), cx);
         });
         form.read_with(cx, |form, _| {
             let entry = form.translation.entry(ModelId::Plamo8b);

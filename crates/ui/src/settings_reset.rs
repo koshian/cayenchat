@@ -4,10 +4,19 @@
 //! they all have their default values.
 
 use crate::localization::Key;
-use cayenchat_storage::{Appearance, Ircv3Preferences, Settings};
+use cayenchat_storage::{Appearance, Experimental, Ircv3Preferences, Settings};
 use gpui::{prelude::*, *};
 
 use crate::{SettingsTab, SettingsWindow, os_text::WindowOsText, settings_theme};
+
+/// The Experimental tab's defaults. That the translation's first setup is
+/// over is not something the tab shows, so it stays (#1232).
+fn experimental_defaults(current: &Settings) -> Experimental {
+    Experimental {
+        translation_set_up: current.experimental.translation_set_up,
+        ..Experimental::default()
+    }
+}
 
 impl SettingsWindow {
     /// Whether everything `tab` shows already has its default value. The
@@ -74,7 +83,7 @@ impl SettingsWindow {
             SettingsTab::ImageUpload => {
                 current.image_upload.provider == defaults.image_upload.provider
             }
-            SettingsTab::Experimental => current.experimental == defaults.experimental,
+            SettingsTab::Experimental => current.experimental == experimental_defaults(&current),
         }
     }
 
@@ -163,7 +172,7 @@ impl SettingsWindow {
             }
             SettingsTab::ImageUpload => self.select_upload_provider(None, cx),
             SettingsTab::Experimental => {
-                self.settings.values.experimental = defaults.experimental;
+                self.settings.values.experimental = experimental_defaults(&self.settings.values);
                 self.autosave_now(None, cx);
             }
         }
@@ -345,6 +354,25 @@ mod tests {
         form.read_with(cx, |form, cx| {
             let saved = form.settings.snapshot(cx).unwrap();
             assert_eq!(saved.notifications.exclude_keywords, ["cat", "dog"]);
+        });
+    }
+
+    /// The end of the translation's first setup is not shown on the tab, so a
+    /// reset keeps it and it does not make the tab differ from its defaults.
+    #[gpui::test]
+    fn resetting_experimental_keeps_that_translation_was_set_up(cx: &mut gpui::TestAppContext) {
+        let (form, cx) = form(SettingsTab::Experimental, cx);
+        form.update(cx, |form, _| {
+            form.settings.values.experimental.translation_set_up = true;
+        });
+        form.read_with(cx, |form, cx| {
+            assert!(form.tab_is_default(SettingsTab::Experimental, cx));
+        });
+        form.update_in(cx, |form, window, cx| {
+            form.settings.values.experimental.translation = true;
+            form.reset_tab(SettingsTab::Experimental, window, cx);
+            assert!(!form.settings.values.experimental.translation);
+            assert!(form.settings.values.experimental.translation_set_up);
         });
     }
 

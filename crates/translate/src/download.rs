@@ -74,15 +74,61 @@ const READ_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_secs(10)
 };
 
+/// A download whose file is whole and verified but still has its partial name,
+/// so nothing counts it as there. [`Verified::install`] gives it the final
+/// name: call it where the result is acted on, so that the file appears
+/// together with what follows from it (#1232). Dropped instead, the partial
+/// file stays and the next download verifies it again.
+#[derive(Debug)]
+#[must_use]
+pub struct Verified {
+    store: ModelStore,
+    /// Keeps other downloads off the partial file; `None` when the finished
+    /// file was there already.
+    pending: Option<WriterGuard>,
+}
+
+impl Verified {
+    /// Renames the partial file to the model file, unless `cancel` is set.
+    /// Only reads and changes directory entries, so it is cheap enough for
+    /// the UI thread.
+    ///
+    /// Another process sharing the directory may have named the file since it
+    /// was verified here. A model file that is there is kept, and nothing is
+    /// removed before the rename (which replaces a file of the wrong size),
+    /// so a failure loses nothing.
+    pub fn install(self, cancel: &CancelToken) -> Result<(), DownloadError> {
+        if cancel.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
+        if self.store.is_installed() {
+            return Ok(());
+        }
+        if self.pending.is_none() {
+            return Err(io::Error::from(io::ErrorKind::NotFound).into());
+        }
+        // Nothing of the check is kept: every load hashes the file again
+        // (#1205).
+        fs::rename(self.store.partial_path(), self.store.path()).or_else(|error| {
+            // Named by another process just now.
+            if self.store.is_installed() {
+                Ok(())
+            } else {
+                Err(error.into())
+            }
+        })
+    }
+}
+
 /// Downloads the model of `store` from the publisher (Hugging Face, over
-/// HTTPS only), resuming a partial file. Blocks; run it on a background
-/// thread. `progress` is called after each chunk, at most about once per
-/// percent.
+/// HTTPS only), resuming a partial file, and verifies it; the file gets its
+/// name from [`Verified::install`]. Blocks; run it on a background thread.
+/// `progress` is called after each chunk, at most about once per percent.
 pub fn download(
     store: &ModelStore,
     cancel: &CancelToken,
     progress: &mut dyn FnMut(Progress),
-) -> Result<(), DownloadError> {
+) -> Result<Verified, DownloadError> {
     download_from(&store.spec().url(), true, store, cancel, progress)
 }
 
@@ -92,16 +138,21 @@ fn download_from(
     store: &ModelStore,
     cancel: &CancelToken,
     progress: &mut dyn FnMut(Progress),
-) -> Result<(), DownloadError> {
+) -> Result<Verified, DownloadError> {
     let total = store.spec().bytes;
+    let verified = |pending| Verified {
+        store: store.clone(),
+        pending,
+    };
     if store.is_installed() {
-        return Ok(());
+        return Ok(verified(None));
     }
     // One writer per partial file: a call that comes while an earlier one
-    // (cancelled, but still waiting for the server) is running waits for it.
-    let _writer = WriterGuard::acquire(store.partial_path(), cancel)?;
+    // (cancelled, but still waiting for the server) is running, or verified
+    // and not yet installed, waits for it.
+    let writer = WriterGuard::acquire(store.partial_path(), cancel)?;
     if store.is_installed() {
-        return Ok(());
+        return Ok(verified(None));
     }
     fs::create_dir_all(store.directory())?;
     let partial = store.partial_path();
@@ -118,7 +169,8 @@ fn download_from(
             "the server sent fewer bytes than expected".into(),
         ));
     }
-    verify(store, cancel, progress)
+    verify(store, cancel, progress)?;
+    Ok(verified(Some(writer)))
 }
 
 /// The partial files being written by this process. The window that started a
@@ -127,6 +179,7 @@ fn download_from(
 static WRITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Holds the right to write one partial file until dropped.
+#[derive(Debug)]
 struct WriterGuard(PathBuf);
 
 impl WriterGuard {
@@ -259,8 +312,7 @@ fn fetch(
     Ok(have)
 }
 
-/// Compares the partial file's SHA-256 and moves it to its final name; a
-/// mismatch deletes it.
+/// Compares the partial file's SHA-256; a mismatch deletes it.
 fn verify(
     store: &ModelStore,
     cancel: &CancelToken,
@@ -303,10 +355,6 @@ fn verify(
     if cancel.is_cancelled() {
         return Err(DownloadError::Cancelled);
     }
-    // A finished file of the wrong size would make `rename` fail on Windows.
-    let _ = fs::remove_file(store.path());
-    fs::rename(store.partial_path(), store.path())?;
-    // Nothing of this check is kept: every load hashes the file again (#1205).
     Ok(())
 }
 
@@ -390,10 +438,13 @@ mod tests {
         let store = store(dir.path(), sha256(BODY));
         let (url, _) = serve(true);
         let mut seen = Vec::new();
-        download_from(&url, false, &store, &CancelToken::new(), &mut |p| {
+        let verified = download_from(&url, false, &store, &CancelToken::new(), &mut |p| {
             seen.push(p)
         })
         .unwrap();
+        // Not there until it is installed.
+        assert!(!store.is_installed());
+        verified.install(&CancelToken::new()).unwrap();
         assert!(store.is_installed());
         assert!(!store.partial_path().exists());
         assert_eq!(fs::read(store.path()).unwrap(), BODY);
@@ -406,8 +457,86 @@ mod tests {
         let store = store(dir.path(), sha256(BODY));
         fs::write(store.partial_path(), &BODY[..8]).unwrap();
         let (url, _) = serve(true);
-        download_from(&url, false, &store, &CancelToken::new(), &mut |_| {}).unwrap();
+        install(download_from(
+            &url,
+            false,
+            &store,
+            &CancelToken::new(),
+            &mut |_| {},
+        ));
         assert_eq!(fs::read(store.path()).unwrap(), BODY);
+    }
+
+    fn install(result: Result<Verified, DownloadError>) {
+        result.unwrap().install(&CancelToken::new()).unwrap();
+    }
+
+    #[test]
+    fn a_verified_file_that_was_not_installed_is_installed_without_a_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        let (url, count) = serve(true);
+        let cancel = CancelToken::new();
+        let verified = download_from(&url, false, &store, &cancel, &mut |_| {}).unwrap();
+        // Cancelled after the check, before the name.
+        cancel.cancel();
+        assert!(matches!(
+            verified.install(&cancel),
+            Err(DownloadError::Cancelled)
+        ));
+        assert!(!store.path().exists());
+        assert_eq!(fs::read(store.partial_path()).unwrap(), BODY);
+        install(download_from(
+            &url,
+            false,
+            &store,
+            &CancelToken::new(),
+            &mut |_| {},
+        ));
+        assert!(store.is_installed());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    /// A verified download of `BODY` that is not yet installed.
+    fn pending(store: &ModelStore) -> Verified {
+        let (url, _) = serve(true);
+        download_from(&url, false, store, &CancelToken::new(), &mut |_| {}).unwrap()
+    }
+
+    #[test]
+    fn a_late_install_keeps_a_file_that_was_named_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        let verified = pending(&store);
+        // Another process, which this one's writer guard does not stop,
+        // verifies the same partial file and names it first.
+        fs::rename(store.partial_path(), store.path()).unwrap();
+        verified.install(&CancelToken::new()).unwrap();
+        assert_eq!(fs::read(store.path()).unwrap(), BODY);
+    }
+
+    #[test]
+    fn an_install_replaces_a_file_of_the_wrong_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        let verified = pending(&store);
+        fs::write(store.path(), b"short").unwrap();
+        verified.install(&CancelToken::new()).unwrap();
+        assert_eq!(fs::read(store.path()).unwrap(), BODY);
+    }
+
+    #[test]
+    fn a_failed_rename_removes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        let verified = pending(&store);
+        fs::remove_file(store.partial_path()).unwrap();
+        fs::write(store.path(), b"short").unwrap();
+        assert!(matches!(
+            verified.install(&CancelToken::new()),
+            Err(DownloadError::Io(_))
+        ));
+        assert_eq!(fs::read(store.path()).unwrap(), b"short");
     }
 
     #[test]
@@ -416,7 +545,13 @@ mod tests {
         let store = store(dir.path(), sha256(BODY));
         fs::write(store.partial_path(), b"stale").unwrap();
         let (url, _) = serve(false);
-        download_from(&url, false, &store, &CancelToken::new(), &mut |_| {}).unwrap();
+        install(download_from(
+            &url,
+            false,
+            &store,
+            &CancelToken::new(),
+            &mut |_| {},
+        ));
         assert_eq!(fs::read(store.path()).unwrap(), BODY);
     }
 
@@ -616,10 +751,15 @@ mod tests {
 
         let store = store(dir.path(), sha);
         let mut old_was_done_at_first_progress = None;
-        download_from(&fast, false, &store, &CancelToken::new(), &mut |_| {
-            old_was_done_at_first_progress.get_or_insert(old_done.load(Ordering::SeqCst) == 1);
-        })
-        .unwrap();
+        install(download_from(
+            &fast,
+            false,
+            &store,
+            &CancelToken::new(),
+            &mut |_| {
+                old_was_done_at_first_progress.get_or_insert(old_done.load(Ordering::SeqCst) == 1);
+            },
+        ));
         assert_eq!(old_was_done_at_first_progress, Some(true));
         assert!(matches!(old.join().unwrap(), Err(DownloadError::Cancelled)));
         assert_eq!(fs::read(store.path()).unwrap(), BODY);

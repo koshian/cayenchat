@@ -1544,6 +1544,7 @@ impl SettingsWindow {
             // back reads what changed (#147).
             if active {
                 this.reload_changed_settings(window, cx);
+                this.sync_translation_models(cx);
             } else {
                 this.autosave_now(None, cx);
             }
@@ -4364,6 +4365,10 @@ impl SettingsWindow {
             self.avatar_return = None;
         }
         self.tab = tab;
+        // A model file may have gone or come since the window read them.
+        if tab == SettingsTab::Experimental {
+            self.sync_translation_models(cx);
+        }
     }
 
     /// Reads the system's registration without blocking the window. Skipped

@@ -1272,6 +1272,7 @@ mod tests {
                 Key::TranslationSwitchHint,
                 Key::TranslationTargetHint,
                 Key::TranslationModelHint,
+                Key::TranslationNeedsModel,
                 Key::TranslationDefaultModel,
                 Key::TranslationDefaultModelHint,
                 Key::TranslateSendModel,
