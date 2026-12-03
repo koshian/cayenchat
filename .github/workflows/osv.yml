@@ -30,6 +30,8 @@ jobs:
       - name: Scan Cargo.lock files
         uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
         with:
+          # The scanner picks a parser by file name, so name it for the
+          # scratch lock ("parse-as:path").
           scan-args: |-
             --lockfile=Cargo.lock
-            --lockfile=scripts/gpui-component-test.Cargo.lock
+            --lockfile=Cargo.lock:scripts/gpui-component-test.Cargo.lock
