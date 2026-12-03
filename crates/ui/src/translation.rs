@@ -19,6 +19,7 @@ use std::sync::Arc;
 use cayenchat_app::Selection;
 use cayenchat_model::{ConversationId, display};
 use cayenchat_storage::{Experimental, TranslationModel, TranslationTarget};
+#[cfg(not(test))]
 use cayenchat_translate::model::ModelStore;
 use cayenchat_translate::{CancelToken, Error, Language, ModelId, Request, Translator};
 use gpui::{prelude::*, *};
@@ -150,6 +151,56 @@ pub(crate) fn model_setting(model: ModelId) -> TranslationModel {
         ModelId::Plamo8b => TranslationModel::Plamo8b,
         ModelId::Plamo31b => TranslationModel::Plamo31b,
     }
+}
+
+/// The models whose file is there (name and size only, cheap enough for the
+/// UI thread).
+#[cfg(not(test))]
+pub(crate) fn models_on_disk() -> HashSet<ModelId> {
+    let Ok(directory) = cayenchat_storage::translation_model_directory() else {
+        return HashSet::new();
+    };
+    ModelId::ALL
+        .into_iter()
+        .filter(|&model| ModelStore::for_model(&directory, model).is_installed())
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MODELS: std::cell::RefCell<HashSet<ModelId>> = Default::default();
+}
+
+/// A test never looks at the user's models: these are the ones "on disk" for
+/// the running test.
+#[cfg(test)]
+pub(crate) fn models_on_disk() -> HashSet<ModelId> {
+    TEST_MODELS.with_borrow(Clone::clone)
+}
+
+/// Puts the file of `model` there, or takes it away, for the running test.
+#[cfg(test)]
+pub(crate) fn put_test_model(model: ModelId, there: bool) {
+    TEST_MODELS.with_borrow_mut(|models| {
+        if there {
+            models.insert(model);
+        } else {
+            models.remove(&model);
+        }
+    });
+}
+
+/// `model` has just been downloaded and verified. When no model could be used
+/// before it, it becomes the default (the chosen one is not there), and on the
+/// first setup ever the switch goes on (#1232).
+pub(crate) fn adopt_model(experimental: &mut Experimental, model: ModelId, none_before: bool) {
+    if none_before {
+        experimental.translation_model = model_setting(model);
+        if !experimental.translation_set_up {
+            experimental.translation = true;
+        }
+    }
+    experimental.translation_set_up = true;
 }
 
 /// The short name of a model: its size.
@@ -572,16 +623,49 @@ impl ChatWindow {
 
     fn refresh_translation_model(&mut self) -> Vec<ModelId> {
         // A build without an engine has no model that counts as there.
-        let installed = Self::translation_directory()
-            .filter(|_| cayenchat_translate::engine_available())
-            .map(|directory| {
-                ModelId::ALL
-                    .into_iter()
-                    .filter(|&model| ModelStore::for_model(&directory, model).is_installed())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let installed = if cayenchat_translate::engine_available() {
+            models_on_disk()
+        } else {
+            HashSet::new()
+        };
         self.translation.set_installed(installed)
+    }
+
+    /// Run once at startup: a model that is already there means the first
+    /// setup is over, also for settings saved before that was recorded, so
+    /// their off stays off even if the model is later lost without this app
+    /// seeing it go (#1232). Not run later: a file that appears while the app
+    /// runs may be a download that has not reported yet. Settings that were
+    /// never saved hold no choice to keep.
+    pub(crate) fn note_earlier_translation_setup(&mut self, cx: &mut Context<Self>) {
+        if self.saved.experimental.translation_set_up || models_on_disk().is_empty() {
+            return;
+        }
+        if matches!(crate::settings_file::load(), Ok(Some(_))) {
+            self.save_view_setting(
+                |settings| settings.experimental.translation_set_up = true,
+                cx,
+            );
+            self.saved.experimental.translation_set_up = true;
+        }
+    }
+
+    /// Records a download that was verified after the settings window that
+    /// started it had gone, with no other settings window to take it: the
+    /// file is complete, so it counts like any other.
+    pub(crate) fn save_obtained_model(&mut self, model: ModelId, cx: &mut Context<Self>) {
+        let none_before = models_on_disk().iter().all(|&other| other == model);
+        let mut experimental = self.saved.experimental.clone();
+        self.save_view_setting(
+            |settings| {
+                adopt_model(&mut settings.experimental, model, none_before);
+                experimental = settings.experimental.clone();
+            },
+            cx,
+        );
+        self.saved.experimental = experimental.clone();
+        self.apply_translation_settings(&experimental, cx);
+        cx.notify();
     }
 
     /// Redraws the rows of `keys`: the row's height changed, so the one the

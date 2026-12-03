@@ -2262,11 +2262,11 @@ pub struct Experimental {
     /// kept while no model is there. Belongs to this machine (the model is
     /// here), so a settings import leaves it alone.
     pub translation: bool,
-    /// The first setup of the translation is over: a model has been obtained
-    /// or removed, or the user has used the switch (#1232). Until then, the
-    /// first model obtained turns `translation` on; afterwards an off stays
-    /// off. Files without it read as `false`. Like `translation`, a settings
-    /// import leaves it alone.
+    /// The first setup of the translation is over: a model has been obtained,
+    /// found at startup or lost, or the user has used the switch (#1232).
+    /// Until then, the first model obtained turns `translation` on;
+    /// afterwards an off stays off. Files without it read as `false`. Like
+    /// `translation`, a settings import leaves it alone.
     pub translation_set_up: bool,
     /// The language a received message is translated into.
     pub translation_target: TranslationTarget,

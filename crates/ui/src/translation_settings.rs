@@ -9,6 +9,10 @@
 //! Cancelling, failing or removing a model leaves the switch and the other
 //! models alone: only the uses of that model wait for it, and the default
 //! model can always be chosen again (#1189).
+//!
+//! Which files are there is read again when the tab is shown and when the
+//! window is activated. A download verified after its window has gone is
+//! still recorded.
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -23,11 +27,11 @@ use gpui::{prelude::*, *};
 use gpui_component::setting::{NumberFieldOptions, SettingField, SettingItem};
 
 use crate::{
-    SettingsWindow,
+    ChatWindow, SettingsWindow,
     localization::Key,
     settings_kit::{EnglishSearch as _, element_item, field_item},
     settings_theme,
-    translation::{model_id, model_key, model_setting},
+    translation::{adopt_model, model_id, model_key, models_on_disk},
 };
 
 /// How long the question takes to fade in and to fold away.
@@ -80,10 +84,11 @@ fn slot(model: ModelId) -> usize {
 
 impl TranslationSettings {
     pub(crate) fn new() -> Self {
+        let on_disk = models_on_disk();
         Self {
             entries: ModelId::ALL.map(|model| Entry {
                 state: Model::Idle,
-                installed: store(model).is_some_and(|store| store.is_installed()),
+                installed: on_disk.contains(&model),
                 partial: store(model).is_some_and(|store| store.partial_bytes() > 0),
             }),
             consent: None,
@@ -131,6 +136,23 @@ fn store(model: ModelId) -> Option<ModelStore> {
     directory().map(|directory| ModelStore::for_model(directory, model))
 }
 
+/// `model` was obtained by a settings window that is gone: the one opened
+/// since takes it into its form (its saves would otherwise put the older
+/// settings back); without one the chat window records it.
+fn obtained_after_close(owner: WindowHandle<ChatWindow>, model: ModelId, cx: &mut AsyncApp) {
+    let Ok(open) = owner.update(cx, |chat, _, _| chat.settings_window) else {
+        return;
+    };
+    // Outside the chat window's update: taking it saves, which reaches back.
+    if open.is_some_and(|form| {
+        form.update(cx, |form, _, cx| form.model_obtained(model, cx))
+            .is_ok()
+    }) {
+        return;
+    }
+    let _ = owner.update(cx, |chat, _, cx| chat.save_obtained_model(model, cx));
+}
+
 /// A file size as shown: megabytes, or gigabytes from 1 GB on (1 MB = 10^6
 /// bytes, as on the model's download page).
 fn size_text(bytes: u64) -> String {
@@ -163,19 +185,51 @@ impl SettingsWindow {
         self.save_translation(cx);
     }
 
-    /// `model` has just been downloaded and verified. When no model could be
-    /// used before it, it becomes the default (the chosen one is not there),
-    /// and on the first setup ever the switch goes on (#1232).
-    fn adopt_obtained_model(&mut self, model: ModelId, none_before: bool, cx: &mut Context<Self>) {
-        let experimental = &mut self.settings.values.experimental;
-        if none_before {
-            experimental.translation_model = model_setting(model);
-            if !experimental.translation_set_up {
-                experimental.translation = true;
-            }
-        }
-        experimental.translation_set_up = true;
+    /// `model` has just been downloaded and verified (see [`adopt_model`]).
+    fn model_obtained(&mut self, model: ModelId, cx: &mut Context<Self>) {
+        // A window opened while the file was being finished may already
+        // count `model` itself.
+        let none_before = !ModelId::ALL
+            .into_iter()
+            .any(|other| other != model && self.translation.entry(other).installed);
+        self.translation.entry_mut(model).installed = true;
+        adopt_model(&mut self.settings.values.experimental, model, none_before);
         self.save_translation(cx);
+        let _ = self
+            .owner
+            .update(cx, |owner, _, cx| owner.translation_model_changed(cx));
+        cx.notify();
+    }
+
+    /// Reads again which model files are there: they can be lost or added
+    /// outside this window. A model being downloaded is left to its download.
+    pub(crate) fn sync_translation_models(&mut self, cx: &mut Context<Self>) {
+        let on_disk = models_on_disk();
+        let mut appeared = false;
+        for model in ModelId::ALL {
+            let entry = self.translation.entry_mut(model);
+            let there = on_disk.contains(&model);
+            if matches!(entry.state, Model::Downloading { .. }) || entry.installed == there {
+                continue;
+            }
+            if there {
+                entry.installed = true;
+                entry.state = Model::Idle;
+                appeared = true;
+            } else {
+                self.model_removed(model, cx);
+            }
+            self.translation.entry_mut(model).partial =
+                store(model).is_some_and(|store| store.partial_bytes() > 0);
+            cx.notify();
+        }
+        if appeared {
+            // The window may be in the middle of being drawn for its tab.
+            let owner = self.owner;
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |owner, _, cx| owner.translation_model_changed(cx));
+            });
+        }
     }
 
     /// Shows the license below the model's row before its download (explicit
@@ -286,12 +340,29 @@ impl SettingsWindow {
             }
         })
         .detach();
-        let finished = cancel.clone();
+        self.follow_download(model, cancel, work, cx);
+    }
+
+    /// Applies the result of a download. Closing this window cancels it, but
+    /// one that had already verified the file succeeds all the same, so a
+    /// success is applied even when the window is gone.
+    fn follow_download(
+        &mut self,
+        model: ModelId,
+        token: CancelToken,
+        work: impl Future<Output = Result<(), DownloadError>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = self.owner;
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update(cx, |this, cx| {
-                this.model_download_finished(model, &finished, result, cx)
+            let obtained = result.is_ok();
+            let shown = this.update(cx, |this, cx| {
+                this.model_download_finished(model, &token, result, cx)
             });
+            if shown.is_err() && obtained {
+                obtained_after_close(owner, model, cx);
+            }
         })
         .detach();
     }
@@ -313,11 +384,9 @@ impl SettingsWindow {
         }
         match result {
             Ok(()) => {
-                let none_before = !self.translation.any_installed();
-                let entry = self.translation.entry_mut(model);
-                entry.state = Model::Idle;
-                entry.installed = true;
-                self.adopt_obtained_model(model, none_before, cx);
+                self.translation.entry_mut(model).state = Model::Idle;
+                self.model_obtained(model, cx);
+                return;
             }
             Err(DownloadError::Cancelled) => {
                 // What was fetched stays and is continued, or deleted.
@@ -875,7 +944,7 @@ impl SettingsWindow {
 #[cfg(test)]
 mod tests {
     use super::{Model, ModelId};
-    use crate::SettingsWindow;
+    use crate::{SettingsWindow, settings_file::TestFile, translation::put_test_model};
     use cayenchat_storage::TranslationModel as M;
     use cayenchat_translate::CancelToken;
     use cayenchat_translate::download::{DownloadError, Phase, Progress};
@@ -894,6 +963,8 @@ mod tests {
         settings.experimental.translation_model = default;
         settings.experimental.translate_send_model = send;
         settings.experimental.translate_panel_model = panel;
+        // Only the 0.8B is on this test's disk.
+        put_test_model(ModelId::Plamo0_8b, true);
         let owner = cx.add_window({
             let settings = settings.clone();
             move |window, cx| crate::ChatWindow::with_settings(settings, None, window, cx)
@@ -901,12 +972,6 @@ mod tests {
         let (form, vcx) = cx
             .add_window_view(|window, cx| SettingsWindow::new(owner, settings.clone(), window, cx));
         vcx.run_until_parked();
-        // Whatever the machine has: only the 0.8B is there.
-        form.update(vcx, |form, _| {
-            for model in ModelId::ALL {
-                form.translation.entry_mut(model).installed = model == ModelId::Plamo0_8b;
-            }
-        });
         (form, vcx)
     }
 
@@ -917,6 +982,7 @@ mod tests {
         on: bool,
     ) -> (Entity<SettingsWindow>, &mut VisualTestContext) {
         let (form, cx) = open(cx, default, None, None, on);
+        put_test_model(ModelId::Plamo0_8b, false);
         form.update(cx, |form, _| {
             form.translation.entry_mut(ModelId::Plamo0_8b).installed = false;
         });
@@ -943,7 +1009,122 @@ mod tests {
         cx: &mut Context<SettingsWindow>,
     ) {
         let token = downloading(form, model);
+        if result.is_ok() {
+            put_test_model(model, true);
+        }
         form.model_download_finished(model, &token, result, cx);
+    }
+
+    #[gpui::test]
+    fn a_model_lost_or_added_outside_the_window_is_seen_when_the_tab_is_shown(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::settings_window::SettingsTab;
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
+        put_test_model(ModelId::Plamo0_8b, false);
+        form.update(cx, |form, cx| {
+            form.show_tab(SettingsTab::Experimental, cx);
+            assert!(!form.translation.any_installed());
+            // It was there, so the off is kept for the next one.
+            assert!(form.settings.values.experimental.translation_set_up);
+            finish(form, ModelId::Plamo2b, Ok(()), cx);
+            assert_eq!(choice(form), (false, M::Plamo2b));
+        });
+        put_test_model(ModelId::Plamo8b, true);
+        form.update(cx, |form, cx| {
+            let token = downloading(form, ModelId::Plamo31b);
+            put_test_model(ModelId::Plamo31b, true);
+            form.sync_translation_models(cx);
+            assert!(form.translation.entry(ModelId::Plamo8b).installed);
+            // The download under way reports for itself.
+            assert!(!form.translation.entry(ModelId::Plamo31b).installed);
+            assert!(!token.is_cancelled());
+        });
+    }
+
+    #[gpui::test]
+    fn a_model_found_at_startup_ends_the_first_setup_of_older_settings(cx: &mut TestAppContext) {
+        crate::support::install_test_globals(cx);
+        let settings = crate::settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let start = |cx: &mut TestAppContext| {
+            let settings = settings.clone();
+            cx.add_window(move |window, cx| {
+                crate::ChatWindow::with_settings(settings, None, window, cx)
+            });
+            crate::settings_file::load().unwrap().unwrap().experimental
+        };
+        assert!(!start(cx).translation_set_up);
+        put_test_model(ModelId::Plamo2b, true);
+        let experimental = start(cx);
+        assert!(experimental.translation_set_up && !experimental.translation);
+    }
+
+    /// The file is verified, then the settings window goes before the result
+    /// arrives; `reopened` has another one opened in between.
+    fn obtained_after_the_window_closed(cx: &mut TestAppContext, reopened: bool) {
+        crate::support::install_test_globals(cx);
+        let settings = crate::settings_with_channels("#a");
+        let _file = TestFile::with(&settings);
+        let owner = cx.add_window({
+            let settings = settings.clone();
+            move |window, cx| crate::ChatWindow::with_settings(settings, None, window, cx)
+        });
+        let open_form = |cx: &mut TestAppContext| {
+            let settings = settings.clone();
+            cx.add_window(move |window, cx| SettingsWindow::new(owner, settings, window, cx))
+        };
+        let first = open_form(cx);
+        cx.run_until_parked();
+        let (verified, result) = futures_channel::oneshot::channel();
+        let token = first
+            .update(cx, |form, window, cx| {
+                let token = downloading(form, ModelId::Plamo2b);
+                let work = async move { result.await.expect("sent") };
+                form.follow_download(ModelId::Plamo2b, token.clone(), work, cx);
+                window.remove_window();
+                token
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(token.is_cancelled());
+        put_test_model(ModelId::Plamo2b, true);
+        let second = reopened.then(|| {
+            let second = open_form(cx);
+            owner
+                .update(cx, |chat, _, _| chat.settings_window = Some(second))
+                .unwrap();
+            cx.run_until_parked();
+            second
+        });
+        verified.send(Ok(())).expect("still followed");
+        cx.run_until_parked();
+        let saved = crate::settings_file::load().unwrap().unwrap().experimental;
+        assert!(saved.translation && saved.translation_set_up);
+        assert_eq!(saved.translation_model, M::Plamo2b);
+        owner
+            .update(cx, |chat, _, _| assert!(chat.translation.enabled()))
+            .unwrap();
+        if let Some(second) = second {
+            second
+                .update(cx, |form, _, _| {
+                    assert_eq!(choice(form), (true, M::Plamo2b));
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn a_download_verified_after_the_window_closed_is_recorded(cx: &mut TestAppContext) {
+        obtained_after_the_window_closed(cx, false);
+    }
+
+    #[gpui::test]
+    fn a_download_verified_after_the_window_closed_reaches_the_next_window(
+        cx: &mut TestAppContext,
+    ) {
+        obtained_after_the_window_closed(cx, true);
     }
 
     fn choice(form: &SettingsWindow) -> (bool, M) {

@@ -1848,6 +1848,7 @@ impl ChatWindow {
             latest_button_drawn: false,
         };
         this.update_title(window);
+        this.note_earlier_translation_setup(cx);
         this.apply_translation_settings(&this.saved.experimental.clone(), cx);
         cx.spawn(async move |this, cx| {
             let mut woken = log_woken;
