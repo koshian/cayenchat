@@ -1036,19 +1036,21 @@ impl ChatWindow {
                         .child(account.clone());
                 }
                 let remember = field.remember;
+                let input = field.input.clone();
                 fields = fields
                     .child(div().child(label))
                     .child(field.input.clone())
                     .child(
                         div()
                             .id(("credential-prompt-save", index * 2 + slot))
+                            .debug_selector(|| format!("credential-prompt-save-{index}-{slot}"))
                             .flex()
                             .items_center()
                             .gap_2()
                             .cursor_pointer()
                             .child(settings_theme::checkbox(remember, true, cx))
                             .child(self.i18n.text(Key::CredentialPromptSave))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(prompt) = this
                                     .credential_prompts
                                     .iter_mut()
@@ -1061,6 +1063,7 @@ impl ChatWindow {
                                 {
                                     field.remember = !field.remember;
                                 }
+                                window.focus(&input.focus_handle(cx), cx);
                                 cx.notify();
                             })),
                     );
