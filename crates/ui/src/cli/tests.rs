@@ -228,6 +228,7 @@ fn a_refusal_is_reported_not_swallowed() {
         (Reason::Disabled, "switched off"),
         (Reason::NoModel, "model"),
         (Reason::Busy, "waiting"),
+        (Reason::RateLimited, "try again"),
     ] {
         let socket = socket(Err(reason), true);
         let (status, out, err) = invoke(&[], &socket, b"text");

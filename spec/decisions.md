@@ -4987,8 +4987,9 @@ stays in the app (D098); the command and any helper only hand text over.
 - **Panel rate limit (maintainer's decision, #1227).** The door cannot tell the
   helper from another process of the same user, so a runaway script could raise
   the app and replace the original again and again. A `panel` request within
-  500 ms of the last one carried out on that door is answered `busy` and does
-  nothing; the interval is kept per door, so a new door starts clean, and a
+  500 ms of the last one carried out on that door is answered `rate-limited`
+  (`Reason::RateLimited`, "wait a moment and try again", not the queue-full
+  `busy`, #1230) and does nothing; the interval is kept per door, so a new door starts clean, and a
   request turned away by the checks before it does not start the interval.
   Raising the window is unchanged (only the rate is limited, not the
   behaviour), and `translate` requests are not limited: any command of the same

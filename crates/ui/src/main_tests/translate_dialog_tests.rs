@@ -1040,7 +1040,10 @@ fn a_second_panel_request_through_the_socket_within_the_interval_is_refused(
     }
     let (first, second) = client.join().unwrap();
     first.unwrap();
-    assert!(matches!(second, Err(ClientError::Refused(Reason::Busy))));
+    assert!(matches!(
+        second,
+        Err(ClientError::Refused(Reason::RateLimited))
+    ));
     let panel = chat
         .read_with(cx, |chat, _| chat.translate_panel)
         .expect("the first request opened the window");

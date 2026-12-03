@@ -36,7 +36,7 @@ pub(crate) struct Job {
 }
 
 /// The shortest time between two `panel` requests that are carried out. A
-/// request inside it is answered `busy` and does nothing: the panel is raised
+/// request inside it is answered `rate-limited` and does nothing: the panel is raised
 /// and its original replaced only that often, however often a runaway script
 /// asks (#1227). `translate` requests are not limited.
 const PANEL_INTERVAL: Duration = Duration::from_millis(500);
@@ -211,7 +211,7 @@ impl ChatWindow {
                 if let Some(ipc) = &mut self.translate_ipc
                     && !ipc.panel.allow(Instant::now())
                 {
-                    let _ = answer.send(Err(Reason::Busy));
+                    let _ = answer.send(Err(Reason::RateLimited));
                     return;
                 }
                 self.open_translate_panel_with(Some(request), cx);
