@@ -610,6 +610,11 @@ mod tests {
         assert_eq!(loads.load(Ordering::SeqCst), 2);
     }
 
+    /// For waits that cross a panic: printing a backtrace can take many
+    /// seconds on Windows, where symbol lookup is slow and serialized across
+    /// the whole test process. Only a failing test waits this long.
+    const PANIC_WAIT: Duration = Duration::from_secs(60);
+
     #[test]
     fn a_worker_that_dies_tells_the_waiting_requests_and_refuses_new_ones() {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
@@ -626,7 +631,7 @@ mod tests {
         let waiting = ask(&translator, "wait");
         *gate.0.lock().unwrap() = true;
         gate.1.notify_all();
-        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        started_rx.recv_timeout(PANIC_WAIT).unwrap();
         assert!(matches!(waiting.recv().unwrap(), Err(Error::Engine(_))));
         let refused = translator.submit(request("late"), CancelToken::new(), |_| {});
         assert!(refused.is_err());
@@ -667,14 +672,14 @@ mod tests {
         });
         *gate.0.lock().unwrap() = true;
         gate.1.notify_all();
-        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        started_rx.recv_timeout(PANIC_WAIT).unwrap();
         assert!(matches!(
-            last.recv_timeout(Duration::from_secs(10)).unwrap(),
+            last.recv_timeout(PANIC_WAIT).unwrap(),
             Err(Error::Engine(_))
         ));
         // The sender is dropped uncalled: disconnected, not a timeout.
         assert_eq!(
-            released_rx.recv_timeout(Duration::from_secs(10)),
+            released_rx.recv_timeout(PANIC_WAIT),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
     }
