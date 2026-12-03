@@ -5362,16 +5362,27 @@ looked dead. Extends D098 and D103.
   nothing. While another model is installed, a new one changes neither the
   default nor the switch, even if the default is missing.
 - **"First setup ever"** is `experimental.translation_set_up` (a machine
-  setting like `translation`): set by a verified download, by the removal of
-  an installed model and by the switch. "Restore Defaults" turns the switch
-  off and keeps it. So an off stays off through restarts, removing every model
-  and downloading again; the saved on/off also stays while no model is there
-  (nothing translates then: each use needs its model, D103; the translation
-  window, the socket and the copy helper keep their contracts).
-- **Older settings** lack the field. With a model installed, nothing changes
-  until it is removed, which records the setup. On with no model stays on.
-  Off with no model cannot be told apart from never used (every file saved
-  since D098 holds `translation: false` by default), so it counts as never set
-  up and the first download turns the translation on; this also covers someone
-  who switched off and removed every model before the update, or who deleted
-  the model files outside the app without having changed anything since.
+  setting like `translation`): set by a verified download, by a model found at
+  startup, by the removal or loss of an installed model and by the switch.
+  "Restore Defaults" turns the switch off and keeps it. So an off stays off
+  through restarts, removing every model and downloading again; the saved
+  on/off also stays while no model is there (nothing translates then: each use
+  needs its model, D103; the translation window, the socket and the copy
+  helper keep their contracts).
+- **Files changed outside the settings window.** The window reads which model
+  files are there again when the Experimental tab is shown and when it is
+  activated, and tells the chat window; a model being downloaded is left to
+  its download. Files are not watched.
+- **A download that outlives its window.** Closing the settings window cancels
+  its downloads, but one whose file was already verified still succeeds. Its
+  result goes to the settings window opened since, else the chat window saves
+  it. If the app quits in that moment the result is lost: the next start finds
+  the model and records the setup, with the switch and default unchanged.
+- **Older settings** lack the field. A start with a model installed records the
+  setup and changes nothing else. It is checked only at startup, because a
+  file that appears later may be a download that has not reported yet. On with
+  no model stays on. Off with no model cannot be told apart from never used
+  (every file saved since D098 holds `translation: false` by default), so it
+  counts as never set up and the first download turns the translation on; this
+  also covers someone who switched off and removed every model, in the app or
+  outside it, before the update.
