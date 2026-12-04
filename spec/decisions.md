@@ -207,7 +207,8 @@ JIS X 0201 katakana bytes (raw 0xA1-0xDF or designated 0x21-0x5F) read as kataka
 LimeChat sends them and nkf reads them (#919). SO and SI are consumed, an SI without SO too.
 Without SI the section runs to the end of the line, and an ESC ends it. Other bytes in the
 section pass through, where nkf drops them. The state after the section is the one before
-it. Only decoding is affected, not sending.
+it. Only decoding is affected, not sending. How the wave dash and similar characters are
+sent in the Japanese encodings is D108.
 
 Connection diagnostics report DNS, transport, and IRC registration stages plus
 directional, decoded IRC command/reply lines through core events. The chat window
@@ -1919,7 +1920,7 @@ with a Close button (`window.prompt`, `notices.rs`).
   nothing is cut or split.
 - Only the text of `PRIVMSG` / `NOTICE` (`send_message`, `send_private_message`,
   `/msg`, `/notice`) and the description in `/me` is converted. Each Unicode
-  scalar value ISO-2022-JP cannot hold becomes `&#<decimal>;` on its own, in
+  scalar value ISO-2022-JP cannot hold (as D108 writes it) becomes `&#<decimal>;` on its own, in
   order (ZWJ and variation selectors included; no normalisation). Other CTCP
   texts, nicknames, channel names and every other command are unchanged and
   keep the strict check. Credentials sent to services (`is_service_secret`:
@@ -5461,3 +5462,40 @@ resolved theme, so its `widgets` feature is on (no new dependency).
   native theme. Linux/Xvfb: light and dark, Tab, Space and the slider keys.
   macOS and Windows presets drawn on Linux compare drawings only; the real
   systems, and following an OS theme change there, need a person.
+
+## D108 — Japanese character code conversion, compared with nkf (#1253)
+
+**Status:** Accepted
+
+2026-12-04. `encoding_rs` follows the WHATWG tables, which map JIS X 0208 as
+CP932 does, so characters that Mac and Linux input methods type (U+301C 〜 above
+all) could not be written in ISO-2022-JP, Shift_JIS or EUC-JP, while nkf 2.1.5
+writes both the JIS and the CP932 character with one code.
+
+- **Sending.** Where CayenChat converts free text to one of those three
+  encodings (the connection's or a channel's; `PRIVMSG`/`NOTICE` text, `TOPIC`,
+  `PART`, `QUIT` and `KICK` reasons, `AWAY`, `SETNAME` and `USER` real names),
+  seven characters are first replaced with their CP932 counterparts, giving
+  nkf's default bytes: U+301C → U+FF5E, U+2016 → U+2225, U+2014 → U+2015,
+  U+00A2 → U+FFE0, U+00A3 → U+FFE1, U+00AC → U+FFE2, U+00A6 → U+FFE4. U+00A5 ¥
+  and U+203E ‾ are sent as ASCII 0x5C and 0x7E, never with `ESC ( J` (nkf
+  `--ms-ucs-map` with `-j` and `-s`; its `-e` writes the full-width codes, which
+  we do not follow). U+2212 already goes out as nkf writes it. Names (channels,
+  nicknames), keys and passwords outside message text are not replaced, so a
+  name is never sent as another character's bytes. Half-width katakana (D085)
+  and other encodings, UTF-8 included, are unchanged.
+- **One function.** The replacement and the judgement of what can be written are
+  `irc::proto::charsets::encode_text` (vendored `irc-proto`): the line codec
+  writes message text with it and D060's references are chosen with it, so what
+  is judged writable is written. An echo of a sent message is matched against
+  what the wire encoding reads back (`as_received`).
+- **Judging as ISO-2022-JP on a UTF-8 connection** (D073, `Iso2022Jp`): the
+  same judgement, so these characters get no reference, but the text is not
+  replaced. The proxy's table decides: glibc `iconv` and Perl `Encode` use the
+  JIS characters (U+301C passes, U+FF5E does not), so replacing would lose text.
+  A CP932-based proxy does not deliver U+301C, which is no worse than the
+  reference it got before.
+- **Receiving** is unchanged (`encoding_rs`: the CP932 characters), so one table
+  serves both directions and no new one is maintained.
+- **Tests.** nkf 2.1.5's output is written into a table test in `irc-proto`;
+  nkf is not a dependency.
