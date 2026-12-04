@@ -422,9 +422,16 @@ fn encode_body<'a>(
             let own = charsets.and_then(|charsets| charsets.encoder(&line[span.target.clone()]));
             if own.is_some() || connection.is_iso_2022_jp() {
                 let text_charset = own.unwrap_or(connection);
-                let (head, _, head_lost) = connection.encoding.encode(&line[..span.text]);
+                // Encoded up to the end of the target, so that ISO-2022-JP
+                // left in JIS Roman by a yen sign returns to ASCII inside
+                // the target, as in a JOIN of the same name. Encoded with
+                // the spaces after it, that escape would follow them and
+                // meet the one that begins the text: a decoding error.
+                let (head, _, head_lost) = connection.encoding.encode(&line[..span.target.end]);
                 let (text, text_lost) = encode_text(&line[span.text..], text_charset);
                 let mut bytes = head.into_owned();
+                // Only spaces, which every encoding here writes as they are.
+                bytes.extend_from_slice(&line.as_bytes()[span.target.end..span.text]);
                 bytes.extend_from_slice(&text);
                 let failed = if head_lost {
                     Some(connection.encoding)
@@ -646,6 +653,39 @@ mod tests {
         for line in ["TOPIC #\u{a5} :\u{1f352}\r\n", "MODE #\u{1f352} +k \u{a5}\r\n"] {
             let (_, lost) = encode_line(line, KEEP, None);
             assert_eq!(lost, Some(encoding_rs::ISO_2022_JP), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_target_in_roman_closes_before_the_space_after_it() {
+        // `#¥` as a JOIN writes it.
+        const TARGET: &[u8] = b"#\x1b(J\\\x1b(B";
+        let join = encode_line("JOIN #\u{a5}\r\n", KEEP, None).0;
+        assert_eq!(&*join, [b"JOIN ", TARGET, b"\r\n"].concat());
+        // Texts that begin with each escape sequence, and with none.
+        for text in [
+            "\u{65e5}\u{672c}\u{8a9e}",
+            "\u{ff71}",
+            "\u{a5}",
+            ":hello world",
+            ":\u{65e5}",
+        ] {
+            for spaces in [" ", "  "] {
+                let line = format!("PRIVMSG #\u{a5}{spaces}{text}\r\n");
+                let (bytes, lost) = encode_line(&line, KEEP, None);
+                assert_eq!(lost, None, "{line:?}");
+                let head = [b"PRIVMSG ", TARGET, spaces.as_bytes()].concat();
+                assert!(bytes.starts_with(&head), "{:?}: {:?}", line, bytes);
+                assert_eq!(decode_line(&bytes, KEEP.encoding, None), line);
+            }
+        }
+        // Still in Roman through the ASCII that follows the yen sign, and
+        // with the text in the target's own encoding.
+        let line = "NOTICE #\u{203e}a \u{65e5}\r\n";
+        for charsets in [None, Some(&Fixed as &dyn BodyCharsets)] {
+            let (bytes, _) = encode_line(line, KEEP, charsets);
+            assert!(bytes.starts_with(b"NOTICE #\x1b(J~a\x1b(B \x1b$B"));
+            assert_eq!(decode_line(&bytes, KEEP.encoding, None), line);
         }
     }
 
