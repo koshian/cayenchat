@@ -5489,8 +5489,10 @@ writes both the JIS and the CP932 character with one code.
   redacts it, now in `irc-proto` and re-exported by `irc-core`), and every
   CTCP request or reply except ACTION (a `PING` argument comes back as sent).
   The line codec decides this from the line itself, so typed, raw and
-  automatic lines follow one rule. A character that only a replacement could
-  write is refused there as before.
+  automatic lines follow one rule. Where a character only a replacement could
+  write is not replaced, the codec reports it as unwritable: irc-core checks the
+  lines a user sends beforehand and refuses them, as before; a line it does not
+  check (an automatic reply) goes out with a numeric character reference.
 - **One function.** The replacement and the judgement of what can be written are
   `irc::proto::charsets::encode_text` (vendored `irc-proto`): the line codec
   writes free message text with it and D060's references are chosen with it, so
