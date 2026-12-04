@@ -2388,7 +2388,11 @@ page. There is no re-decoding of lines already shown.
   command and the target keep the server's encoding, so channel identity,
   JOIN targets, `!` safe channels and `#がが` on ISO-2022-JP do not change.
   CTCP ACTION is part of the text. Other lines that carry text (TOPIC, PART,
-  KICK reasons, topic replies) use the server's encoding.
+  KICK reasons, topic replies) use the server's encoding. A sent line is
+  encoded in two parts, up to the end of the target and the text, with the
+  spaces between written as they are: an ISO-2022-JP target left in JIS Roman
+  (after `¥` or `‾`) so returns to ASCII before the space, as in its JOIN, and
+  no escape sequence meets the one that begins the text (#1255).
 - **Wire bytes are checked as sent.** The 512-byte and relayed-prefix (#330)
   checks and the unrepresentable-character check encode the line with the same
   function the codec uses, so they see the real bytes.
