@@ -39,6 +39,7 @@ pub use peer_avatar::shareable as shareable_avatar;
 pub use regain::OpRegainStatus;
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt,
     hash::{BuildHasher as _, Hasher as _},
@@ -55,6 +56,9 @@ use std::{
 use cayenchat_model::names::CaseMapping;
 use charsets::ChannelCharsets;
 use futures_util::StreamExt;
+/// Anything sent to these is hidden and keeps its characters; the line codec
+/// goes by the same list.
+pub use irc::proto::charsets::{is_credential_service, is_credential_target};
 use irc::{
     client::{
         ClientStream,
@@ -1617,23 +1621,6 @@ fn redacted_wire_line(message: &IrcMessage, full_tags: bool) -> String {
         }
         _ => tags::transcript_line(message, full_tags),
     }
-}
-
-/// Whether `target` is a service that takes passwords, by nickname, also as
-/// `nick@server` (`Q@CServe.quakenet.org`, `X@channels.undernet.org`).
-pub fn is_credential_service(target: &str) -> bool {
-    let name = target.split('@').next().unwrap_or(target);
-    matches!(
-        name.to_ascii_uppercase().as_str(),
-        "NICKSERV" | "CHANSERV" | "USERSERV" | "Q" | "X" | "AUTHSERV"
-    )
-}
-
-/// Whether anything sent to `targets` (a `,` separated list of recipients)
-/// is hidden: it is when any recipient is a credential service, whatever
-/// the text says.
-pub fn is_credential_target(targets: &str) -> bool {
-    targets.split(',').any(is_credential_service)
 }
 
 /// What our own message shows in its conversation: everything sent to
@@ -3588,7 +3575,9 @@ impl Worker {
             // written, which need not be what was typed (#1253).
             let echoed = encoder
                 .or_else(|| charsets::resolve(&self.wire_encoding).ok())
-                .map_or_else(|| text.clone(), |charset| as_received(&text, charset));
+                .map_or(Cow::Borrowed(text.as_str()), |charset| {
+                    as_received(&target, &text, charset)
+                });
             self.echoes.track(
                 local_id,
                 &target,

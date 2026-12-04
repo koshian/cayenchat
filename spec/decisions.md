@@ -3078,9 +3078,10 @@ message to ourselves is labeled only on the echo).
   it. Ordinary live lines remain eligible for matching.
 - **Confirmation** (`Event::OutgoingConfirmed`): the final text replaces the
   local one only when it changed and the local line is the text itself (not a
-  CTCP ACTION or a redacted service secret); msgid and time are stored and the
-  message goes into the duplicate filter, so later history repeating it is
-  dropped.
+  CTCP ACTION or a redacted service secret); a changed CTCP ACTION replaces
+  the local action text, an unchanged one leaves it (D108). msgid and time are
+  stored and the message goes into the duplicate filter, so later history
+  repeating it is dropped.
 - **Failure.** `Event::OutgoingFailed` (labeled error, `FAIL`, no answer in
   60 s, the capability withdrawn) or a connection that ends with the message
   pending sets `Message::delivery_failed` (drawn in the warning color) and,
@@ -5473,28 +5474,39 @@ all) could not be written in ISO-2022-JP, Shift_JIS or EUC-JP, while nkf 2.1.5
 writes both the JIS and the CP932 character with one code.
 
 - **Sending.** Where CayenChat converts free text to one of those three
-  encodings (the connection's or a channel's; `PRIVMSG`/`NOTICE` text, `TOPIC`,
-  `PART`, `QUIT` and `KICK` reasons, `AWAY`, `SETNAME` and `USER` real names),
-  seven characters are first replaced with their CP932 counterparts, giving
+  encodings (the connection's or a channel's; `PRIVMSG`/`NOTICE` text and the
+  description of a CTCP ACTION, `TOPIC`, `PART`, `QUIT` and `KICK` reasons,
+  `AWAY`, `SETNAME` and `USER` real names), seven characters are first replaced with their CP932 counterparts, giving
   nkf's default bytes: U+301C → U+FF5E, U+2016 → U+2225, U+2014 → U+2015,
   U+00A2 → U+FFE0, U+00A3 → U+FFE1, U+00AC → U+FFE2, U+00A6 → U+FFE4. U+00A5 ¥
   and U+203E ‾ are sent as ASCII 0x5C and 0x7E, never with `ESC ( J` (nkf
   `--ms-ucs-map` with `-j` and `-s`; its `-e` writes the full-width codes, which
-  we do not follow). U+2212 already goes out as nkf writes it. Names (channels,
-  nicknames), keys and passwords outside message text are not replaced, so a
-  name is never sent as another character's bytes. Half-width katakana (D085)
-  and other encodings, UTF-8 included, are unchanged.
+  we do not follow). U+2212 already goes out as nkf writes it. Half-width
+  katakana (D085) and other encodings, UTF-8 included, are unchanged.
+- **Not replaced.** What a program compares or reads back keeps its characters:
+  names (channels, nicknames), keys, passwords, everything sent to a
+  credential service (any recipient of a `,` list is one; the same list that
+  redacts it, now in `irc-proto` and re-exported by `irc-core`), and every
+  CTCP request or reply except ACTION (a `PING` argument comes back as sent).
+  The line codec decides this from the line itself, so typed, raw and
+  automatic lines follow one rule. A character that only a replacement could
+  write is refused there as before.
 - **One function.** The replacement and the judgement of what can be written are
   `irc::proto::charsets::encode_text` (vendored `irc-proto`): the line codec
-  writes message text with it and D060's references are chosen with it, so what
-  is judged writable is written. An echo of a sent message is matched against
-  what the wire encoding reads back (`as_received`).
+  writes free message text with it and D060's references are chosen with it, so
+  what is judged writable is written. Free text of other commands is replaced
+  first and the line encoded whole, so ISO-2022-JP never puts two escape
+  sequences together between a name and the text (message text, encoded apart
+  for per-channel encodings, still can: #1255).
+- **Echoes.** An echo of a sent message is matched against what the wire
+  encoding reads back (`as_received`). When it matches, the local line and the
+  conversation log keep the characters as typed, for `/me` too.
 - **Judging as ISO-2022-JP on a UTF-8 connection** (D073, `Iso2022Jp`): the
   same judgement, so these characters get no reference, but the text is not
   replaced. The proxy's table decides: glibc `iconv` and Perl `Encode` use the
   JIS characters (U+301C passes, U+FF5E does not), so replacing would lose text.
-  A CP932-based proxy does not deliver U+301C, which is no worse than the
-  reference it got before.
+  Before, U+301C went to the proxy as the ASCII reference `&#12316;`, which any
+  table passes; now a CP932-based proxy may drop it. Accepted.
 - **Receiving** is unchanged (`encoding_rs`: the CP932 characters), so one table
   serves both directions and no new one is maintained.
 - **Tests.** nkf 2.1.5's output is written into a table test in `irc-proto`;

@@ -8396,25 +8396,85 @@ fn an_echo_of_replaced_characters_confirms_the_message() {
             .unwrap();
         let mut lines = BufReader::new(socket.try_clone().unwrap());
         register_with(&mut socket, &mut lines, "echo-message", "NETWORK=t");
-        let sent = read_client_line(&mut lines);
-        assert_eq!(sent, "PRIVMSG #test \u{1b}$B!A\u{1b}(B\\");
-        socket
-            .write_all(format!("@msgid=e1 :alice!u@h {sent}\r\n").as_bytes())
-            .unwrap();
+        for want in [
+            "PRIVMSG #test \u{1b}$B!A\u{1b}(B\\",
+            "PRIVMSG #test :\u{1}ACTION \u{1b}$B!A\u{1b}(B\\\u{1}",
+        ] {
+            let sent = read_client_line(&mut lines);
+            assert_eq!(sent, want);
+            socket
+                .write_all(format!("@msgid=e1 :alice!u@h {sent}\r\n").as_bytes())
+                .unwrap();
+        }
         let _ = read_client_line(&mut lines);
     });
     let mut config = plain_config(port, sending_options());
     config.encoding = "ISO-2022-JP".into();
     let mut connection = Connection::connect(config).unwrap();
     wait_for(&mut connection, |e| matches!(e, Event::Joined { .. }));
-    connection.send_message("#test", "〜¥", false).unwrap();
-    let event = wait_for(&mut connection, |e| {
-        matches!(e, Event::OutgoingConfirmed { .. })
+    for line in ["〜¥", "/me 〜¥"] {
+        if line.starts_with('/') {
+            connection.send_command(line, Some("#test")).unwrap();
+        } else {
+            connection.send_message("#test", line, false).unwrap();
+        }
+        let event = wait_for(&mut connection, |e| {
+            matches!(e, Event::OutgoingConfirmed { .. })
+        });
+        // Nothing replaces the line as typed.
+        assert!(matches!(
+            event,
+            Event::OutgoingConfirmed { text: None, action: None, msgid: Some(ref id), .. }
+                if id == "e1"
+        ));
+    }
+    connection.disconnect().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn iso2022jp_passwords_and_ctcp_arguments_are_not_replaced() {
+    let (connection, mut queued) = queueing_connection("ISO-2022-JP", true, &[]);
+    // Refused as before, rather than sent as another character.
+    for line in [
+        "/msg NickServ IDENTIFY 〜",
+        "/notice bob,NickServ 〜",
+        "/ctcp bob PING 〜",
+        "/quote PRIVMSG NickServ :IDENTIFY 〜",
+    ] {
+        assert!(connection.send_command(line, None).is_err(), "{line}");
+    }
+    assert!(queued.try_recv().is_err());
+
+    // The automatic PING reply returns the bytes it was sent.
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), |mut io| {
+        register_with(&mut io.socket, &mut io.reader, "", "NETWORK=t");
+        // The encoder returns to ASCII at the end of its text.
+        let body = "\u{1}PING a\u{1b}(J\\~\u{1}\u{1b}(B";
+        io.socket
+            .write_all(format!(":bob!u@h PRIVMSG alice :{body}\r\n").as_bytes())
+            .unwrap();
+        assert_eq!(
+            read_client_line(&mut io.reader),
+            format!("NOTICE bob :{body}")
+        );
+        assert_eq!(
+            read_client_line(&mut io.reader),
+            "PRIVMSG NickServ :IDENTIFY a\u{1b}(J\\~\u{1b}(B"
+        );
+        let _ = read_client_line(&mut io.reader);
     });
-    assert!(matches!(
-        event,
-        Event::OutgoingConfirmed { text: None, msgid: Some(ref id), .. } if id == "e1"
-    ));
+    let mut config = plain_config(port, sending_options());
+    config.encoding = "ISO-2022-JP".into();
+    let mut connection = Connection::connect(config).unwrap();
+    wait_for(&mut connection, |e| matches!(e, Event::Joined { .. }));
+    wait_for(&mut connection, |e| matches!(e, Event::CtcpLine(_)));
+    connection
+        .send_command("/msg NickServ IDENTIFY a¥‾", None)
+        .unwrap();
+    wait_for(&mut connection, |e| {
+        matches!(e, Event::OutgoingAccepted { .. })
+    });
     connection.disconnect().unwrap();
     server.join().unwrap();
 }

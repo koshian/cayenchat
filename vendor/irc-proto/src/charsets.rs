@@ -8,11 +8,12 @@
 //! the target itself) keeps the connection's encoding, so a target means the
 //! same bytes whatever its text uses.
 //!
-//! Free text sent in ISO-2022-JP, Shift_JIS or EUC-JP (message text, topics,
-//! reasons, the away message, the real name) first has a few characters that
-//! `encoding_rs` cannot write replaced with their CP932 counterparts, so it
-//! goes out as nkf would send it (see [`encode_text`]). Names are never
-//! replaced, and neither is anything received.
+//! Free text sent in ISO-2022-JP, Shift_JIS or EUC-JP (message text and
+//! CTCP ACTION, topics, reasons, the away message, the real name) first has a
+//! few characters that `encoding_rs` cannot write replaced with their CP932
+//! counterparts, so it goes out as nkf would send it (see [`encode_text`]).
+//! Names, messages to credential services, other CTCP texts and anything
+//! received are never replaced.
 
 use std::{borrow::Cow, fmt, sync::Arc};
 
@@ -375,31 +376,28 @@ fn compat_text<'a>(text: &'a str, encoding: &'static Encoding) -> Cow<'a, str> {
         .into()
 }
 
-/// Encodes free text that is not a message's: [`compat_text`], then
-/// `encoding_rs`. The second value says whether a character was lost.
-fn encode_free_text(text: &str, encoding: &'static Encoding) -> (Vec<u8>, bool) {
-    let text = compat_text(text, encoding);
-    let (bytes, _, lost) = encoding.encode(&text);
-    (bytes.into_owned(), lost)
-}
-
-/// Encodes the text of a message in `charset`, and says whether a character
+/// Encodes free text of a message in `charset`, and says whether a character
 /// was lost. This is both how the text is written and the judgement of what
 /// can be written, so the two cannot differ. In the Japanese encodings the
-/// compatibility replacements come first; in ISO-2022-JP, each run of
-/// half-width katakana is then written as `ESC ( I`, one byte per character
-/// (`c - 0xFF61 + 0x21`), and `ESC ( B`; the rest goes through `encoding_rs`.
+/// compatibility replacements come first; then [`encode_exact`].
 pub fn encode_text(text: &str, charset: Charset) -> (Vec<u8>, bool) {
+    encode_exact(&compat_text(text, charset.encoding), charset)
+}
+
+/// Encodes `text` without replacing anything. In ISO-2022-JP, each run of
+/// half-width katakana is written as `ESC ( I`, one byte per character
+/// (`c - 0xFF61 + 0x21`), and `ESC ( B`; the rest goes through `encoding_rs`.
+fn encode_exact(text: &str, charset: Charset) -> (Vec<u8>, bool) {
     fn is_kana(ch: char) -> bool {
         ('\u{ff61}'..='\u{ff9f}').contains(&ch)
     }
     if !(charset.is_iso_2022_jp() && text.chars().any(is_kana)) {
-        return encode_free_text(text, charset.encoding);
+        let (bytes, _, lost) = charset.encoding.encode(text);
+        return (bytes.into_owned(), lost);
     }
-    let text = compat_text(text, charset.encoding);
     let mut bytes = Vec::with_capacity(text.len());
     let mut lost = false;
-    let mut rest: &str = &text;
+    let mut rest = text;
     while !rest.is_empty() {
         let kana = is_kana(rest.chars().next().unwrap_or_default());
         let end = rest.find(|ch| is_kana(ch) != kana).unwrap_or(rest.len());
@@ -426,10 +424,43 @@ pub fn encode_text(text: &str, charset: Charset) -> (Vec<u8>, bool) {
     (bytes, lost)
 }
 
-/// What a recipient who reads `charset` gets for the message text `text`: the
-/// form a server's echo of it has.
-pub fn as_received(text: &str, charset: Charset) -> String {
-    decode_bytes(charset.encoding, &encode_text(text, charset).0).into_owned()
+/// Whether `target` is a service that takes passwords, by nickname, also as
+/// `nick@server` (`Q@CServe.quakenet.org`, `X@channels.undernet.org`).
+pub fn is_credential_service(target: &str) -> bool {
+    let name = target.split('@').next().unwrap_or(target);
+    ["NICKSERV", "CHANSERV", "USERSERV", "Q", "X", "AUTHSERV"]
+        .iter()
+        .any(|service| name.eq_ignore_ascii_case(service))
+}
+
+/// Whether any recipient in `targets` (a `,` separated list) is a
+/// [credential service](is_credential_service).
+pub fn is_credential_target(targets: &str) -> bool {
+    targets.split(',').any(is_credential_service)
+}
+
+/// Encodes the text of a message to `targets`. Only what a person reads is
+/// free text, written with [`encode_text`]: a plain message or the
+/// description of a CTCP ACTION. What a program reads keeps its characters
+/// ([`encode_exact`]): anything sent to a credential service, and every other
+/// CTCP request or reply (a `PING` argument must come back as it was).
+fn encode_message(targets: &str, text: &str, charset: Charset) -> (Vec<u8>, bool) {
+    let ctcp = text.strip_prefix(':').unwrap_or(text).strip_prefix('\u{1}');
+    if is_credential_target(targets) || ctcp.is_some_and(|body| !body.starts_with("ACTION ")) {
+        encode_exact(text, charset)
+    } else {
+        encode_text(text, charset)
+    }
+}
+
+/// What a recipient who reads `charset` gets for the message `text` to
+/// `targets`: the form a server's echo of it has.
+pub fn as_received<'a>(targets: &str, text: &'a str, charset: Charset) -> Cow<'a, str> {
+    if charset.encoding == encoding_rs::UTF_8 {
+        return Cow::Borrowed(text);
+    }
+    let bytes = encode_message(targets, text, charset).0;
+    Cow::Owned(decode_bytes(charset.encoding, &bytes).into_owned())
 }
 
 /// Where the free text of a line other than a message begins: a topic, a
@@ -455,9 +486,10 @@ fn free_text_start(line: &[u8]) -> Option<usize> {
 /// Encodes a line to send, in the same split as [`decode_line`]. The second
 /// value is the encoding that could not represent a character, if any (it
 /// wrote a numeric character reference instead). Half-width katakana are kept
-/// only in the text of a `PRIVMSG` or `NOTICE`; the compatibility
-/// replacements of [`encode_text`] apply to that text and to the other free
-/// text of a line ([`free_text_start`]), never to names.
+/// only in the text of a `PRIVMSG` or `NOTICE`. The compatibility
+/// replacements of [`encode_text`] apply to that text when a person reads it
+/// ([`encode_message`]) and to the other free text of a line
+/// ([`free_text_start`]), never to names.
 pub fn encode_line<'a>(
     line: &'a str,
     connection: Charset,
@@ -488,41 +520,37 @@ fn encode_body<'a>(
     let japanese = is_japanese(connection.encoding);
     if japanese || charsets.is_some() {
         if let Some(span) = text_span(line.as_bytes()) {
-            let own = charsets.and_then(|charsets| charsets.encoder(&line[span.target.clone()]));
+            let target = &line[span.target.clone()];
+            let own = charsets.and_then(|charsets| charsets.encoder(target));
             if own.is_some() || japanese {
                 let text_charset = own.unwrap_or(connection);
-                let text = encode_text(&line[span.text..], text_charset);
-                return join_encoded(line, span.text, connection, text, text_charset);
+                let (head, _, head_lost) = connection.encoding.encode(&line[..span.text]);
+                let (text, text_lost) = encode_message(target, &line[span.text..], text_charset);
+                let mut bytes = head.into_owned();
+                bytes.extend_from_slice(&text);
+                let failed = if head_lost {
+                    Some(connection.encoding)
+                } else {
+                    text_lost.then_some(text_charset.encoding)
+                };
+                return (Cow::Owned(bytes), failed);
             }
-        } else if japanese {
-            if let Some(at) = free_text_start(line.as_bytes()) {
-                let text = encode_free_text(&line[at..], connection.encoding);
-                return join_encoded(line, at, connection, text, connection);
+        } else if let Some(at) = free_text_start(line.as_bytes()) {
+            // Replaced first and encoded as one line: encoded apart, a name
+            // ending in a yen sign and Japanese text would put two escape
+            // sequences together in ISO-2022-JP.
+            if let Cow::Owned(text) = compat_text(&line[at..], connection.encoding) {
+                let replaced = [&line[..at], &text].concat();
+                let (bytes, _, lost) = connection.encoding.encode(&replaced);
+                return (
+                    Cow::Owned(bytes.into_owned()),
+                    lost.then_some(connection.encoding),
+                );
             }
         }
     }
     let (bytes, _, lost) = connection.encoding.encode(line);
     (bytes, lost.then_some(connection.encoding))
-}
-
-/// The line up to `at` in the connection's encoding, followed by `text`, the
-/// rest of it already encoded in `text_charset`.
-fn join_encoded(
-    line: &str,
-    at: usize,
-    connection: Charset,
-    (text, text_lost): (Vec<u8>, bool),
-    text_charset: Charset,
-) -> (Cow<'static, [u8]>, Option<&'static Encoding>) {
-    let (head, _, head_lost) = connection.encoding.encode(&line[..at]);
-    let mut bytes = head.into_owned();
-    bytes.extend_from_slice(&text);
-    let failed = if head_lost {
-        Some(connection.encoding)
-    } else {
-        text_lost.then_some(text_charset.encoding)
-    };
-    (Cow::Owned(bytes), failed)
 }
 
 #[cfg(test)]
@@ -737,11 +765,67 @@ mod tests {
     }
 
     #[test]
-    fn what_a_recipient_gets_is_the_cp932_side() {
-        for charset in [KEEP, SJIS, EUC] {
-            assert_eq!(as_received("\u{301c}\u{a5}\u{203e}", charset), "\u{ff5e}\\~");
+    fn service_secrets_and_other_ctcp_texts_keep_their_characters() {
+        // The yen sign and the overline stay JIS Roman, as encoding_rs
+        // writes them.
+        for line in [
+            "PRIVMSG NickServ :IDENTIFY a\u{a5}\u{203e}\r\n",
+            "PRIVMSG bob,q@host.example :AUTH a\u{a5}\u{203e}\r\n",
+            "NOTICE NickServ a\u{a5}\u{203e}\r\n",
+            "PRIVMSG bob :\u{1}PING a\u{a5}\u{203e}\u{1}\r\n",
+            "NOTICE bob :\u{1}PING a\u{a5}\u{203e}\u{1}\r\n",
+        ] {
+            let (bytes, lost) = encode_line(line, KEEP, None);
+            assert_eq!(lost, None, "{line:?}");
+            let roman = &b"a\x1b(J\\~"[..];
+            assert!(
+                bytes.windows(roman.len()).any(|w| w == roman),
+                "{}",
+                line
+            );
+            assert_eq!(decode_line(&bytes, KEEP.encoding, None), line, "{line:?}");
         }
-        assert_eq!(as_received("\u{301c}", UTF8), "\u{301c}");
+        // What cannot be written without a replacement is still refused.
+        for line in [
+            "PRIVMSG NickServ :IDENTIFY \u{301c}\r\n",
+            "PRIVMSG bob :\u{1}PING \u{301c}\u{1}\r\n",
+        ] {
+            for connection in [KEEP, SJIS, EUC] {
+                let (_, lost) = encode_line(line, connection, None);
+                assert_eq!(lost, Some(connection.encoding), "{line:?}");
+            }
+        }
+        // The description of an action is read by a person.
+        let (bytes, lost) = encode_line("PRIVMSG #a :\u{1}ACTION \u{301c}\u{1}\r\n", SJIS, None);
+        assert_eq!(
+            (&*bytes, lost),
+            (&b"PRIVMSG #a :\x01ACTION \x81\x60\x01\r\n"[..], None)
+        );
+    }
+
+    #[test]
+    fn a_name_in_roman_before_japanese_free_text_decodes_cleanly() {
+        for line in [
+            "TOPIC #\u{a5} \u{65e5}\u{672c}\u{8a9e}\r\n",
+            "TOPIC #\u{a5} \u{301c}\r\n",
+            "PART #\u{203e} \u{65e5}\r\n",
+            "KICK #a \u{a5} \u{65e5}\r\n",
+        ] {
+            let (bytes, lost) = encode_line(line, KEEP, None);
+            assert_eq!(lost, None, "{line:?}");
+            let want = line.replace('\u{301c}', "\u{ff5e}");
+            assert_eq!(decode_line(&bytes, KEEP.encoding, None), want, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_recipient_gets_is_the_cp932_side() {
+        let text = "\u{301c}\u{a5}\u{203e}";
+        for charset in [KEEP, SJIS, EUC] {
+            assert_eq!(as_received("#a", text, charset), "\u{ff5e}\\~");
+        }
+        assert_eq!(as_received("#a", text, UTF8), text);
+        assert_eq!(as_received("NickServ", "\u{a5}", KEEP), "\u{a5}");
     }
 
     const JIS: &[u8] = b"\x1b$B$3$s$K$A$O\x1b(B";
