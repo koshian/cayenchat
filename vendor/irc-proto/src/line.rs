@@ -278,13 +278,14 @@ mod tests {
         use tokio_util::codec::Encoder;
         let mut codec = LineCodec::new("iso-2022-jp").unwrap();
         let mut dst = BytesMut::new();
+        // A line with no free text, so the yen sign is not replaced (#1253).
         codec
-            .encode("PRIVMSG #a :abc \u{a5}\r\n".into(), &mut dst)
+            .encode("ISON abc \u{a5}\r\n".into(), &mut dst)
             .unwrap();
         codec.encode("PONG :token\r\n".into(), &mut dst).unwrap();
         assert_eq!(
             &dst[..],
-            &b"PRIVMSG #a :abc \x1b(J\\\x1b(B\r\nPONG :token\r\n"[..]
+            &b"ISON abc \x1b(J\\\x1b(B\r\nPONG :token\r\n"[..]
         );
     }
 

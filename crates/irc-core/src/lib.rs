@@ -63,7 +63,7 @@ use irc::{
     },
     proto::{
         Command as IrcCommand, Message as IrcMessage, Prefix, Response,
-        charsets::{BodyCharsets, Charset, Fixed, encode_line},
+        charsets::{BodyCharsets, Charset, Fixed, as_received, encode_line},
         mode::{ChannelMode, Mode},
     },
 };
@@ -3584,11 +3584,16 @@ impl Worker {
         self.next_local_id += 1;
         let local_id = self.next_local_id;
         let label = if self.registered && self.negotiation.enabled(cap::ECHO_MESSAGE) {
+            // The echo comes back as the wire encoding reads what was
+            // written, which need not be what was typed (#1253).
+            let echoed = encoder
+                .or_else(|| charsets::resolve(&self.wire_encoding).ok())
+                .map_or_else(|| text.clone(), |charset| as_received(&text, charset));
             self.echoes.track(
                 local_id,
                 &target,
                 notice,
-                &text,
+                &echoed,
                 shown != text,
                 self.negotiation.enabled(cap::LABELED_RESPONSE),
             )

@@ -8364,3 +8364,57 @@ fn has_line_break_matches_the_codec_gate() {
     }
     assert!(!has_line_break("plain text"));
 }
+
+#[test]
+fn nkf_compatible_characters_get_no_reference_and_utf8_text_stays_as_typed() {
+    let text = "〜‖—−¢£¬¦¥‾";
+    // Sent in ISO-2022-JP here, or only judged as it for a proxy further on:
+    // none is referred to, and the text itself is not replaced.
+    for (encoding, mode) in [
+        ("ISO-2022-JP", CharRefMode::Auto),
+        ("UTF-8", CharRefMode::Iso2022Jp),
+    ] {
+        let (mut connection, mut queued) = queueing_connection(encoding, true, &[]);
+        connection.char_refs = mode;
+        connection.send_message("#t", text, false).unwrap();
+        assert_eq!(queued_texts(&mut queued), [(text.into(), text.into())]);
+    }
+    for encoding in ["Shift_JIS", "EUC-JP"] {
+        let (connection, _queued) = queueing_connection(encoding, false, &[]);
+        connection.send_message("#t", text, false).unwrap();
+    }
+}
+
+#[test]
+fn an_echo_of_replaced_characters_confirms_the_message() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut lines = BufReader::new(socket.try_clone().unwrap());
+        register_with(&mut socket, &mut lines, "echo-message", "NETWORK=t");
+        let sent = read_client_line(&mut lines);
+        assert_eq!(sent, "PRIVMSG #test \u{1b}$B!A\u{1b}(B\\");
+        socket
+            .write_all(format!("@msgid=e1 :alice!u@h {sent}\r\n").as_bytes())
+            .unwrap();
+        let _ = read_client_line(&mut lines);
+    });
+    let mut config = plain_config(port, sending_options());
+    config.encoding = "ISO-2022-JP".into();
+    let mut connection = Connection::connect(config).unwrap();
+    wait_for(&mut connection, |e| matches!(e, Event::Joined { .. }));
+    connection.send_message("#test", "〜¥", false).unwrap();
+    let event = wait_for(&mut connection, |e| {
+        matches!(e, Event::OutgoingConfirmed { .. })
+    });
+    assert!(matches!(
+        event,
+        Event::OutgoingConfirmed { text: None, msgid: Some(ref id), .. } if id == "e1"
+    ));
+    connection.disconnect().unwrap();
+    server.join().unwrap();
+}
