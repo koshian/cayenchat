@@ -814,6 +814,13 @@ of a `PRIVMSG`/`NOTICE` as `ESC ( I` runs instead of folding them to
 full-width (D083), so CayenChat's `ISO-2022-JP` is a variant, unlike WHATWG
 and Perl's `iso-2022-jp`. The charset travels with the channel's entry and
 with the pin of a queued line.
+ISO-2022-JP stays in JIS Roman after `¥` or `‾` through the ASCII that
+follows, so in a line other than a message with a text that holds one,
+`encode_line` encodes each word (and each item of a `,` list) in front of the
+trailing ` :` parameter on its own: a name in `TOPIC`, `MODE` and the like is
+the same bytes as in its `JOIN` (#1257). A message with a text is split the
+same way up to the end of its target, so each item of a `,` list of targets is
+too (#1259).
 With `ConnectionConfig::char_refs` (`ServerProfile::char_refs`, `Auto` by
 default, D060, D073) the text of a message sent in ISO-2022-JP (`Auto`), or in
 any encoding (`Iso2022Jp`, for a proxy that converts onwards), has the scalar

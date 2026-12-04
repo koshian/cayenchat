@@ -2389,7 +2389,12 @@ page. There is no re-decoding of lines already shown.
   command and the target keep the server's encoding, so channel identity,
   JOIN targets, `!` safe channels and `#がが` on ISO-2022-JP do not change.
   CTCP ACTION is part of the text. Other lines that carry text (TOPIC, PART,
-  KICK reasons, topic replies) use the server's encoding.
+  KICK reasons, topic replies) use the server's encoding. A sent line is
+  encoded in two parts, up to the end of the target and the text, with the
+  spaces (and the `:` that marks the text) between written as they are: an
+  ISO-2022-JP target left in JIS Roman (after `¥` or `‾`) so returns to ASCII
+  before the space, as in its JOIN, and no escape sequence meets the one that
+  begins the text (#1255).
 - **Wire bytes are checked as sent.** The 512-byte and relayed-prefix (#330)
   checks and the unrepresentable-character check encode the line with the same
   function the codec uses, so they see the real bytes.
@@ -5497,9 +5502,10 @@ writes both the JIS and the CP932 character with one code.
   `irc::proto::charsets::encode_text` (vendored `irc-proto`): the line codec
   writes free message text with it and D060's references are chosen with it, so
   what is judged writable is written. Free text of other commands is replaced
-  first and the line encoded whole, so ISO-2022-JP never puts two escape
-  sequences together between a name and the text (message text, encoded apart
-  for per-channel encodings, still can: #1255).
+  first and the line then encoded like any other command, and a message's text
+  is encoded after its target as D036 describes, so in ISO-2022-JP the names
+  stay the bytes of their JOIN and no two escape sequences meet between a name
+  and the text (#1255, #1257, #1259).
 - **Echoes.** An echo of a sent message is matched against what the wire
   encoding reads back (`as_received`). When it matches, the local line and the
   conversation log keep the characters as typed, for `/me` too.
