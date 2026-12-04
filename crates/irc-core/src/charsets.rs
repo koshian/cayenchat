@@ -16,7 +16,7 @@ use std::{
 
 use cayenchat_model::names::CaseMapping;
 use encoding_rs::Encoding;
-use irc::proto::charsets::{BodyCharsets, Charset, Pin};
+use irc::proto::charsets::{BodyCharsets, Charset, Pin, encode_text};
 
 use crate::valid_channel;
 
@@ -61,19 +61,20 @@ fn decode_side(label: &str) -> Result<&'static Encoding, String> {
     resolve(label).map(|charset| charset.encoding)
 }
 
-/// `text` with each character ISO-2022-JP cannot hold written as a decimal
-/// numeric character reference (`&#128512;`), one scalar value at a time and
-/// in order. Characters it can hold, and references already in the text, are
-/// left as they are.
+/// `text` with each character a message in ISO-2022-JP cannot hold written as
+/// a decimal numeric character reference (`&#128512;`), one scalar value at a
+/// time and in order. Characters it can hold, and references already in the
+/// text, are left as they are. What it can hold is what the line codec's own
+/// [`encode_text`] writes without loss.
 fn with_char_refs(text: &str) -> std::borrow::Cow<'_, str> {
-    let encoding = encoding_rs::ISO_2022_JP;
-    if !encoding.encode(text).2 {
+    let lost = |text: &str| encode_text(text, Charset::plain(encoding_rs::ISO_2022_JP)).1;
+    if !lost(text) {
         return text.into();
     }
     let mut converted = String::with_capacity(text.len() + 16);
     let mut buffer = [0; 4];
     for ch in text.chars() {
-        if encoding.encode(ch.encode_utf8(&mut buffer)).2 {
+        if lost(ch.encode_utf8(&mut buffer)) {
             converted.push_str(&format!("&#{};", u32::from(ch)));
         } else {
             converted.push(ch);
