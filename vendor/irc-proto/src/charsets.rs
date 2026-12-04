@@ -358,6 +358,34 @@ fn encode_text(text: &str, charset: Charset) -> (Cow<'_, [u8]>, bool) {
     (Cow::Owned(bytes), lost)
 }
 
+/// Encodes a line that is no message with a text. ISO-2022-JP stays in JIS
+/// Roman after a yen sign or an overline through the ASCII that follows, so in
+/// a line holding one, each name in front of the trailing parameter (a word, or
+/// an item of a `,` list) is encoded on its own: it returns to ASCII at its end
+/// and is the same bytes as in a JOIN of it (#1257). The trailing parameter is
+/// encoded as one.
+fn encode_command(line: &str, connection: Charset) -> (Cow<'_, [u8]>, bool) {
+    if !(connection.is_iso_2022_jp() && line.contains(['\u{a5}', '\u{203e}'])) {
+        let (bytes, _, lost) = connection.encoding.encode(line);
+        return (bytes, lost);
+    }
+    let mut bytes = Vec::with_capacity(line.len() + 16);
+    let mut lost = false;
+    let mut append = |text: &str, delimiter: &str| {
+        let (encoded, _, text_lost) = connection.encoding.encode(text);
+        bytes.extend_from_slice(&encoded);
+        bytes.extend_from_slice(delimiter.as_bytes());
+        lost |= text_lost;
+    };
+    let (names, trailing) = line.split_at(line.find(" :").unwrap_or(line.len()));
+    for part in names.split_inclusive([' ', ',']) {
+        let name = part.strip_suffix([' ', ',']).unwrap_or(part);
+        append(name, &part[name.len()..]);
+    }
+    append(trailing, "");
+    (Cow::Owned(bytes), lost)
+}
+
 /// Encodes a line to send, in the same split as [`decode_line`]. The second
 /// value is the encoding that could not represent a character, if any (it
 /// wrote a numeric character reference instead). Half-width katakana are kept
@@ -407,7 +435,7 @@ fn encode_body<'a>(
             }
         }
     }
-    let (bytes, _, lost) = connection.encoding.encode(line);
+    let (bytes, lost) = encode_command(line, connection);
     (bytes, lost.then_some(connection.encoding))
 }
 
@@ -581,6 +609,43 @@ mod tests {
             let (plain, _) = encode_line(&line, Charset::plain(encoding_rs::ISO_2022_JP), None);
             assert_eq!(keep(&format!("abc {text}")), &*plain, "{text:?}");
             assert!(plain.ends_with(tail), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_in_roman_is_the_same_bytes_in_every_command_as_in_its_join() {
+        // `#¥` as a JOIN writes it.
+        const NAME: &[u8] = b"#\x1b(J\\\x1b(B";
+        let join = encode_line("JOIN #\u{a5}\r\n", KEEP, None).0;
+        assert_eq!(&*join, [b"JOIN ", NAME, b"\r\n"].concat());
+        for (head, tail) in [
+            ("TOPIC ", " :text"),
+            ("TOPIC ", " text"),
+            ("MODE ", " +m"),
+            ("PART ", " :bye now"),
+            ("KICK ", " bob :reason"),
+            ("INVITE bob ", ""),
+            ("JOIN ", ",#a key"),
+            ("JOIN #a,", " key"),
+            ("@label=1 CHATHISTORY LATEST ", " * 50"),
+        ] {
+            let line = format!("{head}#\u{a5}{tail}\r\n");
+            let (bytes, lost) = encode_line(&line, KEEP, None);
+            assert_eq!(lost, None, "{line:?}");
+            let want = [head.as_bytes(), NAME, tail.as_bytes(), b"\r\n"].concat();
+            assert_eq!(&*bytes, want, "{line:?}");
+        }
+        // An overline, repeated spaces, and Japanese text after the name.
+        let line = "TOPIC  #\u{203e}a  :\u{65e5}\r\n";
+        let (bytes, _) = encode_line(line, KEEP, None);
+        assert_eq!(&*bytes, b"TOPIC  #\x1b(J~a\x1b(B  :\x1b$BF|\x1b(B\r\n");
+        // The trailing parameter is not split.
+        let (bytes, _) = encode_line("TOPIC #a :\u{a5} b,c \r\n", KEEP, None);
+        assert_eq!(&*bytes, b"TOPIC #a :\x1b(J\\ b,c \x1b(B\r\n");
+        // A character that cannot be written is still reported.
+        for line in ["TOPIC #\u{a5} :\u{1f352}\r\n", "MODE #\u{1f352} +k \u{a5}\r\n"] {
+            let (_, lost) = encode_line(line, KEEP, None);
+            assert_eq!(lost, Some(encoding_rs::ISO_2022_JP), "{line:?}");
         }
     }
 
