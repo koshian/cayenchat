@@ -358,9 +358,9 @@ fn encode_text(text: &str, charset: Charset) -> (Cow<'_, [u8]>, bool) {
     (Cow::Owned(bytes), lost)
 }
 
-/// Encodes a line that is no message with a text. ISO-2022-JP stays in JIS
-/// Roman after a yen sign or an overline through the ASCII that follows, so in
-/// a line holding one, each name in front of the trailing parameter (a word, or
+/// Encodes a line that is no message with a text, or such a message up to the
+/// end of its target. ISO-2022-JP stays in JIS Roman after a yen sign or an
+/// overline through the ASCII that follows, so where one is held, each name in front of the trailing parameter (a word, or
 /// an item of a `,` list) is encoded on its own: it returns to ASCII at its end
 /// and is the same bytes as in a JOIN of it (#1257). The trailing parameter is
 /// encoded as one.
@@ -424,10 +424,11 @@ fn encode_body<'a>(
                 let text_charset = own.unwrap_or(connection);
                 // Encoded up to the end of the target, so that ISO-2022-JP
                 // left in JIS Roman by a yen sign returns to ASCII inside
-                // the target, as in a JOIN of the same name. Encoded with
-                // the spaces after it, that escape would follow them and
-                // meet the one that begins the text: a decoding error.
-                let (head, _, head_lost) = connection.encoding.encode(&line[..span.target.end]);
+                // the target (inside each item of a `,` list), as in a JOIN
+                // of the same name. Encoded with the spaces after it, that
+                // escape would follow them and meet the one that begins the
+                // text: a decoding error.
+                let (head, head_lost) = encode_command(&line[..span.target.end], connection);
                 let (text, text_lost) = encode_text(&line[span.text..], text_charset);
                 let mut bytes = head.into_owned();
                 // Only spaces, which every encoding here writes as they are.
@@ -654,6 +655,37 @@ mod tests {
             let (_, lost) = encode_line(line, KEEP, None);
             assert_eq!(lost, Some(encoding_rs::ISO_2022_JP), "{line:?}");
         }
+    }
+
+    #[test]
+    fn each_target_of_a_message_to_a_list_is_the_same_bytes_as_in_its_join() {
+        // `#¥` as a JOIN writes it.
+        const NAME: &[u8] = b"#\x1b(J\\\x1b(B";
+        for command in ["PRIVMSG", "NOTICE", "@label=1 PRIVMSG"] {
+            for (before, after) in [("", ",#a"), ("#a,", ""), ("", ",#b,#a")] {
+                let line = format!("{command} {before}#\u{a5}{after} :\u{65e5}\r\n");
+                for charsets in [None, Some(&Fixed as &dyn BodyCharsets)] {
+                    let (bytes, lost) = encode_line(&line, KEEP, charsets);
+                    assert_eq!(lost, None, "{line:?}");
+                    let head = [
+                        format!("{command} {before}").as_bytes(),
+                        NAME,
+                        format!("{after} :").as_bytes(),
+                    ]
+                    .concat();
+                    assert_eq!(&*bytes, [&head[..], b"\x1b$BF|\x1b(B\r\n"].concat());
+                }
+            }
+        }
+        // Both items in Roman.
+        let (bytes, _) = encode_line("PRIVMSG #\u{a5},#\u{a5} :hi\r\n", KEEP, None);
+        assert_eq!(
+            &*bytes,
+            [b"PRIVMSG ", NAME, b",", NAME, b" :hi\r\n"].concat()
+        );
+        // A target that cannot be written is still reported.
+        let (_, lost) = encode_line("PRIVMSG #\u{a5},#\u{1f352} :hi\r\n", KEEP, None);
+        assert_eq!(lost, Some(encoding_rs::ISO_2022_JP));
     }
 
     #[test]
