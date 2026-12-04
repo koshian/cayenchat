@@ -184,8 +184,12 @@ impl Echoes {
                 // The final text replaces the local one only when it changed
                 // and the local line is the text itself.
                 (*text != pending.text && !pending.keep_text).then(|| text.clone()),
-                // An ACTION is shown as `* …`, so its own text goes apart.
-                action_text(text).map(str::to_owned),
+                // An ACTION is shown as `* …`, so its own text goes apart. An
+                // unchanged echo leaves the line as typed: it may read
+                // differently from what was written (D108).
+                action_text(text)
+                    .filter(|_| *text != pending.text)
+                    .map(str::to_owned),
                 tags::msgid(message).map(str::to_owned),
                 tags::server_time(message, true),
             ),
@@ -397,6 +401,27 @@ mod tests {
         assert!(matches!(
             events.as_slice(),
             [Event::OutgoingConfirmed { text: None, action: Some(action), .. }] if action == "dances"
+        ));
+    }
+
+    #[test]
+    fn an_unchanged_action_echo_leaves_the_local_line() {
+        let mut echoes = Echoes::default();
+        let label = echoes
+            .track(4, "#a", false, "\u{1}ACTION waves\u{1}", true, true)
+            .unwrap()
+            .unwrap();
+        let echo = format!("@label={label} :me!u@h PRIVMSG #a :\u{1}ACTION waves\u{1}");
+        let events = echoes
+            .observe(CaseMapping::Rfc1459, &line(&echo), "me", true)
+            .unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [Event::OutgoingConfirmed {
+                text: None,
+                action: None,
+                ..
+            }]
         ));
     }
 
