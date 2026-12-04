@@ -8399,6 +8399,8 @@ fn an_echo_of_replaced_characters_confirms_the_message() {
         for want in [
             "PRIVMSG #test \u{1b}$B!A\u{1b}(B\\",
             "PRIVMSG #test :\u{1}ACTION \u{1b}$B!A\u{1b}(B\\\u{1}",
+            // A message of its own `:` in front of SOH is not a CTCP.
+            "PRIVMSG #test ::\u{1}PING \u{1b}$B!A\u{1b}(B\\\u{1}",
         ] {
             let sent = read_client_line(&mut lines);
             assert_eq!(sent, want);
@@ -8412,7 +8414,7 @@ fn an_echo_of_replaced_characters_confirms_the_message() {
     config.encoding = "ISO-2022-JP".into();
     let mut connection = Connection::connect(config).unwrap();
     wait_for(&mut connection, |e| matches!(e, Event::Joined { .. }));
-    for line in ["〜¥", "/me 〜¥"] {
+    for line in ["〜¥", "/me 〜¥", ":\u{1}PING 〜¥\u{1}"] {
         if line.starts_with('/') {
             connection.send_command(line, Some("#test")).unwrap();
         } else {

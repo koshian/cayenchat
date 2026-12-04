@@ -439,13 +439,14 @@ pub fn is_credential_target(targets: &str) -> bool {
     targets.split(',').any(is_credential_service)
 }
 
-/// Encodes the text of a message to `targets`. Only what a person reads is
+/// Encodes the text of a message to `targets`: the parameter itself, without
+/// the `:` that may mark it in a line. Only what a person reads is
 /// free text, written with [`encode_text`]: a plain message or the
 /// description of a CTCP ACTION. What a program reads keeps its characters
 /// ([`encode_exact`]): anything sent to a credential service, and every other
 /// CTCP request or reply (a `PING` argument must come back as it was).
 fn encode_message(targets: &str, text: &str, charset: Charset) -> (Vec<u8>, bool) {
-    let ctcp = text.strip_prefix(':').unwrap_or(text).strip_prefix('\u{1}');
+    let ctcp = text.strip_prefix('\u{1}');
     if is_credential_target(targets) || ctcp.is_some_and(|body| !body.starts_with("ACTION ")) {
         encode_exact(text, charset)
     } else {
@@ -524,8 +525,11 @@ fn encode_body<'a>(
             let own = charsets.and_then(|charsets| charsets.encoder(target));
             if own.is_some() || japanese {
                 let text_charset = own.unwrap_or(connection);
-                let (head, _, head_lost) = connection.encoding.encode(&line[..span.text]);
-                let (text, text_lost) = encode_message(target, &line[span.text..], text_charset);
+                // The `:` is the line's, not the message's: only here is it
+                // taken off, so a text of its own `:` keeps it.
+                let start = span.text + usize::from(line[span.text..].starts_with(':'));
+                let (head, _, head_lost) = connection.encoding.encode(&line[..start]);
+                let (text, text_lost) = encode_message(target, &line[start..], text_charset);
                 let mut bytes = head.into_owned();
                 bytes.extend_from_slice(&text);
                 let failed = if head_lost {
@@ -816,6 +820,34 @@ mod tests {
             let want = line.replace('\u{301c}', "\u{ff5e}");
             assert_eq!(decode_line(&bytes, KEEP.encoding, None), want, "{line:?}");
         }
+    }
+
+    #[test]
+    fn a_sent_line_and_its_echo_judge_the_same_text() {
+        // With and without the `:` of the line, and texts that begin with
+        // one of their own in front of what would otherwise be a CTCP.
+        for text in [
+            "a\u{a5}\u{203e}",
+            "a \u{a5}",
+            ":\u{1}PING a\u{a5}\u{203e}\u{1}",
+            "::\u{a5}",
+            "\u{1}PING a\u{a5}\u{203e}\u{1}",
+            "\u{1}ACTION \u{301c}\u{a5}\u{1}",
+        ] {
+            let message = crate::Message::from(crate::Command::PRIVMSG("#a".into(), text.into()));
+            let line = message.to_string();
+            for charset in [KEEP, SJIS, EUC] {
+                let (bytes, _) = encode_line(&line, charset, None);
+                let echoed = as_received("#a", text, charset);
+                let sent = decode_line(&bytes, charset.encoding, None);
+                let want = line.replace(text, &echoed);
+                assert_eq!(sent, want, "{text:?}");
+            }
+        }
+        let plain = ":\u{1}PING \u{a5}\u{1}";
+        assert_eq!(as_received("#a", plain, KEEP), ":\u{1}PING \\\u{1}");
+        let ctcp = "\u{1}PING \u{a5}\u{1}";
+        assert_eq!(as_received("#a", ctcp, KEEP), ctcp);
     }
 
     #[test]
