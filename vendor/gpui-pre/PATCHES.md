@@ -178,14 +178,18 @@ ends a composition alone. Candidate for an upstream proposal.
 
 ## Hover state of an element without a hover style (#1261)
 
-`Interactivity::prepaint` (`src/elements/div.rs`) clears the stored hover state
-(`ElementHoverState::element` / `group`) of an element drawn without a hover /
-group hover style. Only the mouse listeners of those styles update it, and
-layout reads it to color the text. 0.3.12 kept the old `true`: an item of the
-settings sidebar that was hovered, selected (no hover style) and later
-deselected was drawn with the hover text color (white, unreadable in the light
-theme) on its normal background. `crates/ui/src/main_tests/hover_state_tests.rs`
-exercises it. A style that returns under a resting pointer colors the text from
-the next mouse move, as for an element that has just appeared. Zed's `main`
-(read 2026-12-05) has no such reset either. Candidate for an upstream proposal
-(#265).
+An element that has had a hover style keeps its stored hover state
+(`ElementHoverState::element`) current while the style is gone: it still gets a
+hitbox (`Interactivity::prepaint`) and its mouse move listener
+(`paint_mouse_listeners`, `src/elements/div.rs`), which then redraws nothing.
+Layout reads that state to color the text, while paint hit tests the pointer for
+the background. 0.3.12 registered the listener only with a hover style and so
+kept an old `true`: an item of the settings sidebar that was hovered, selected
+(no hover style) and later deselected was drawn with the hover text color
+(white, unreadable in the light theme) on its normal background. Forgetting the
+state instead is not enough: a style that returns under a resting pointer would
+then color only the background. `crates/ui/src/main_tests/hover_state_tests.rs`
+exercises both. The group hover state is unchanged (the listener needs the
+style's group name, and nothing here removes a group hover style that colors
+text). Zed's `main` (read 2026-12-05) also registers the listener only with a
+hover style. Candidate for an upstream proposal (#265).

@@ -2419,14 +2419,6 @@ impl Interactivity {
                             .hover_state
                             .get_or_insert_with(Default::default);
                     }
-                    // Without a hover style no mouse listener updates the
-                    // state, so forget it; layout would read it again when
-                    // the style returns (CayenChat #1261).
-                    if let Some(hover_state) = element_state.hover_state.as_ref() {
-                        let mut hover_state = hover_state.borrow_mut();
-                        hover_state.element &= self.hover_style.is_some();
-                        hover_state.group &= self.group_hover_style.is_some();
-                    }
                     if let Some(active_tooltip) = element_state.active_tooltip.as_ref() {
                         if self.tooltip_builder.is_some() {
                             self.tooltip_id = set_tooltip_on_window(active_tooltip, window);
@@ -2446,7 +2438,14 @@ impl Interactivity {
                     window.with_content_mask(
                         style.overflow_mask(bounds, window.rem_size()),
                         |window| {
-                            let hitbox = if self.should_insert_hitbox(&style, window, cx) {
+                            // A stored hover state needs a hitbox to stay current
+                            // while the hover style is gone (CayenChat #1261).
+                            let tracks_hover = element_state
+                                .as_ref()
+                                .is_some_and(|state| state.hover_state.is_some());
+                            let hitbox = if tracks_hover
+                                || self.should_insert_hitbox(&style, window, cx)
+                            {
                                 Some(window.insert_hitbox(bounds, self.hitbox_behavior))
                             } else {
                                 None
@@ -2915,17 +2914,20 @@ impl Interactivity {
             })
         }
 
+        // The stored hover state follows the pointer even while the element has
+        // no hover style: layout colors the text from it as soon as the style
+        // returns (CayenChat #1261).
+        let hover_state = element_state
+            .as_ref()
+            .and_then(|state| state.hover_state.as_ref())
+            .cloned();
         if self.hover_style.is_some()
+            || hover_state.is_some()
             || self.base_style.mouse_cursor.is_some()
             || cx.active_drag.is_some() && !self.drag_over_styles.is_empty()
         {
             let hitbox = hitbox.clone();
-            let hover_state = self.hover_style.as_ref().and_then(|_| {
-                element_state
-                    .as_ref()
-                    .and_then(|state| state.hover_state.as_ref())
-                    .cloned()
-            });
+            let has_hover_style = self.hover_style.is_some();
             let current_view = window.current_view();
 
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
@@ -2936,7 +2938,9 @@ impl Interactivity {
                 if phase == DispatchPhase::Capture && hovered != was_hovered {
                     if let Some(hover_state) = &hover_state {
                         hover_state.borrow_mut().element = hovered;
-                        cx.notify(current_view);
+                        if has_hover_style {
+                            cx.notify(current_view);
+                        }
                     }
                 }
             });
