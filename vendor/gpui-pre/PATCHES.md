@@ -152,6 +152,17 @@ rows before the scroll top, so `LogList::unfilled_from` could not find where a
 short log ends (the filler above it is drawn from there). Candidate for an
 upstream proposal.
 
+## Stored hover state during keyboard input (#1263)
+
+Layout and prepaint, which have no hitbox, read the stored hover and group hover
+state (`Interactivity::compute_style_internal`, `src/elements/div.rs`). They
+also ignore it during keyboard input, as `HitboxId::is_hovered` does for paint.
+In 0.3.12 only paint did, so a key press under a resting pointer removed the
+hover background but kept the hover text color (white on the light settings
+sidebar). The stored state is kept for the return to the mouse.
+`crates/ui/src/main_tests/keyboard_hover_tests.rs` exercises both. Candidate for
+an upstream proposal (#265).
+
 ## Bounds of the focused element (#622)
 
 `Window::focused_bounds()` returns the bounds the element holding the focus
@@ -187,10 +198,11 @@ the hover text color (white, unreadable in the light theme) on its normal
 background. `Interactivity::sync_returning_hover_style` (`src/elements/div.rs`)
 now forgets the state while the style is gone and, in the frame the style
 returns, sets it from the hit test and draws one more frame if the pointer is
-over the element. It ignores the last input's modality, as a click after a key
+over the element. It stores this whatever the last input was: layout and paint
+both suppress hover during keyboard input (#1263), and the click that ends it
 does not move the pointer. `crates/ui/src/main_tests/hover_state_tests.rs`
 exercises this. The group hover state is unchanged. An element whose hover style
-stays can still disagree with the pointer until it moves, when a key hides the
-highlight (#1263) or the layout shifts under it. Zed's `main` (read 2026-12-05)
+stays can still disagree with the pointer until it moves, when the layout shifts
+under it. Zed's `main` (read 2026-12-05)
 registers the listener only with a hover style and does not read the pointer
 again. Candidate for an upstream proposal (#265).
