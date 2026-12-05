@@ -12014,6 +12014,10 @@ mod field_traversal_tests;
 mod navigation_binding_tests;
 
 #[cfg(test)]
+#[path = "main_tests/keyboard_hover_tests.rs"]
+mod keyboard_hover_tests;
+
+#[cfg(test)]
 #[path = "main_tests/bidi_display_tests.rs"]
 mod bidi_display_tests;
 

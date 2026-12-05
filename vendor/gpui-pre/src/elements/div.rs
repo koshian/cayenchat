@@ -3501,12 +3501,16 @@ impl Interactivity {
         }
 
         if !cx.has_active_drag() {
+            // The stored hover state is suppressed during keyboard input like a
+            // hit test, so that layout agrees with paint (CayenChat #1263).
+            let stored_hover_applies =
+                !window.last_input_was_touch() && !window.last_input_was_keyboard();
             if let Some(group_hover) = self.group_hover_style.as_ref() {
                 let is_group_hovered =
                     if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, cx) {
                         !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
                     } else if let Some(element_state) = element_state.as_ref() {
-                        !window.last_input_was_touch()
+                        stored_hover_applies
                             && element_state
                                 .hover_state
                                 .as_ref()
@@ -3525,7 +3529,7 @@ impl Interactivity {
                 let is_hovered = if let Some(hitbox) = hitbox {
                     !window.last_input_was_touch() && hitbox.is_hovered(window)
                 } else if let Some(element_state) = element_state.as_ref() {
-                    !window.last_input_was_touch()
+                    stored_hover_applies
                         && element_state
                             .hover_state
                             .as_ref()
