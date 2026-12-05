@@ -1562,13 +1562,22 @@ needs the translation on) keeps a small helper running while CayenChat runs.
 Select text in another app and copy it twice in a row (Cmd/Ctrl+C, C within
 half a second): the translation window opens with the text, already translated
 (the language is detected and translated into the OS locale; the window opens in front). Nothing runs when CayenChat is not running
-and the helper starts nothing by itself. It watches the clipboard's change
-count, not the keyboard, so macOS asks for no accessibility permission. It
-never reads the clipboard for a single copy: only when the clipboard changed
-twice within half a second does it read the text once (so two different texts
-copied that fast open the window too), logs and keeps nothing, never looks at
-what a password manager marks as secret and passes on only that text. "Copy and close" in the window
-copies the translation and closes it.
+and the helper starts nothing by itself. On macOS it watches the clipboard's
+change count, not the keyboard, so no accessibility permission is asked for;
+two changes within half a second are the double copy. On Windows it counts a
+clipboard change only if Ctrl and C are down then, and needs C let go between
+the two (it looks at those two keys only, right after a copy; no hook), so
+copying from a menu or with Ctrl+Insert does not open the window (D102). It
+never reads the clipboard for a single copy: only at a double copy does it
+read the text once (so two different texts copied that fast open the window
+too), logs and keeps nothing, never looks at what a password manager marks as
+secret and passes on only that text. "Copy and close" in the window copies the
+translation and closes it.
+
+Check on Windows (#1271): in Notepad, single Ctrl+C presses two or more
+seconds apart and copies from the right-click menu open nothing; Ctrl+C twice
+within half a second, also with Ctrl held down throughout, opens the window
+with the selected text.
 
 In Settings, Experimental, "Shortcut" is the double copy until you record a key of your own (it opens the text on the clipboard when pressed once: copy first, then press it); "Restore default" goes back. Check on a Mac and on Windows that the key works from other apps, that a key another program holds does not break the app, and that changing it restarts the helper.
 
