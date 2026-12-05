@@ -5070,17 +5070,18 @@ stays in the app (D098); the command and any helper only hand text over.
   (no run loop drains one in the helper).
   **The 0.5 s is a guide, kept simple (maintainer's decision, #1179).** The
   promise is only that a single copy is never read. Two changes a little
-  further apart than 0.5 s may still count (the system's clock, the polling and
-  a stalled thread blur it), and the text read at a double copy is whatever is
-  on the clipboard then: the second copy's, or one that came right after. No
-  generation, count matching or re-check was added for this, as the text may
-  not be used beyond the limits above. Windows times each update message by
-  `GetMessageTime` (when it was posted, so a held-up thread keeps the gaps),
-  and measures the gap to the message before modulo the 32-bit counter
-  (`stamped_time`), so the counter wrapping is no jump. Its queue is bounded
-  (16): a change that does not fit is dropped. On macOS a poll that finds the
-  count moved by two or more reports two changes (the last two are enough),
-  each at the time of the poll.
+  further apart than 0.5 s may still count (the polling and a stalled thread
+  blur it), and the text read at a double copy is whatever is on the clipboard
+  then: the second copy's, or one that came right after. No generation, count
+  matching or re-check was added for this, as the text may not be used beyond
+  the limits above. Windows times each update message when it arrives at the
+  window procedure, on a thread that does nothing else (#1267:
+  `GetMessageTime`, used before, is the stamp of the last message taken from
+  the queue, and `WM_CLIPBOARDUPDATE` is documented as sent, so single copies
+  far apart could read as a double copy). Its queue is bounded (16): a change
+  that does not fit is dropped. On macOS a poll that finds the count moved by
+  two or more reports two changes (the last two are enough), each at the time
+  of the poll.
   The same language on both sides still opens the window (it shows the
   original as it is), and a test build's helper gets the app's
   `CAYENCHAT_TEST_DIR` so it finds the same settings and socket.
