@@ -5094,14 +5094,24 @@ stays in the app (D098); the command and any helper only hand text over.
   directory: the arrival time (ms since the helper started), the clipboard's
   sequence number, the owning program's file name (empty when unknown), the
   format numbers and registered format names, and whether `DoubleCopy` took it
-  as the second change (`dropped` when the full queue lost it). No format's
-  data is asked for, also when the copying program excluded the content from
-  monitoring. Listing the formats opens the clipboard once; if that fails the
-  line says so and nothing is retried. Names from other programs are written
-  escaped, a line lists at most 128 formats, and nothing is added to a file of
-  1 MiB or more. The measurement opens the clipboard right after a change, so
-  it may itself disturb a program that writes again at once. How the detection
-  changes is decided after the measurements.
+  as the second change (`dropped` when the helper's full queue lost it). No
+  format's data is asked for, also when the copying program excluded the
+  content from monitoring. At the message the clipboard is opened once and,
+  in that one hold, the owner's process, the sequence number (`sampled_seq`,
+  beside `seq` read on arrival) and the format numbers are taken; the two
+  numbers differ when it was written again in between, and then owner and
+  formats are of the later state. If it cannot be opened the line says so and
+  nothing is retried; the owner is asked without the hold. The program's and
+  formats' names are looked up and the file is written on a thread of its own
+  (a program that has ended by then has an empty name), so the message callback
+  and the detection's read never wait for the file; messages that found that
+  thread's queue (64) full are counted in a `lost=<count>` line. Names from
+  other programs are written escaped, a line lists at most 128 formats and says
+  `(truncated)` when there were more, and once the file is 1 MiB or more
+  nothing is added and the clipboard is no longer opened for it. The
+  measurement opens the clipboard right after a change, so it may itself
+  disturb a program that writes again at once. How the detection changes is
+  decided after the measurements.
   **Its own key (maintainer's decision, #1179).** The default stays the
   double copy. Settings also let the user record one key combination
   (`experimental.copy_helper_key`, in the form GPUI reports a key, shown only
