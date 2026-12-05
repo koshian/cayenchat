@@ -5101,7 +5101,8 @@ stays in the app (D098); the command and any helper only hand text over.
   beside `seq` read on arrival) and the format numbers are taken; the two
   numbers differ when it was written again in between, and then owner and
   formats are of the later state. If it cannot be opened the line says so and
-  nothing is retried; the owner is asked without the hold. The program's and
+  nothing is retried; it has no `sampled_seq`, and the owner, asked without
+  the hold, is written as `unheld_owner`, a hint tied to no number. The program's and
   formats' names are looked up and the file is written on a thread of its own
   (a program that has ended by then has an empty name), so the message callback
   and the detection's read never wait for the file; messages that found that

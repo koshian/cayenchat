@@ -1583,8 +1583,12 @@ content: times, sequence numbers, the owning program's file name, format
 numbers and names, and the detection's answer. `ms` counts from the helper's
 start and begins again when the helper is restarted. A line whose
 `sampled_seq` differs from `seq` was written again before it was sampled: its
-owner and formats are the later state's. `lost=<count>` means messages are
-missing near that line.
+owner and formats are the later state's. Equal numbers do not prove that
+nothing was written: with delayed rendering Windows advances the number only
+when the data is rendered. A `(not opened)` line has no `sampled_seq`, and its
+`unheld_owner` is only a hint: it was asked while others could write, so it is
+not known to be the owner at `seq` or at any other number. `lost=<count>` means
+messages are missing near that line.
 
 Update effects of the translation window (#1188, D104): a text from outside
 lights up the original (the OS accent color at 30 %, or the theme's selection color where none is available, D105; its color is the one when it started; held 500 ms, then faded over 500 ms; not for typing or a paste), and
