@@ -5,7 +5,6 @@
 //! changed twice within the interval, and then not if the copying program excluded it from
 //! monitoring (password managers do).
 
-use std::cell::Cell;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 #[cfg(feature = "test-build")]
@@ -24,15 +23,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageTime, GetMessageW, HWND_MESSAGE,
-    MSG, RegisterClassW, TranslateMessage, WM_CLIPBOARDUPDATE, WM_HOTKEY, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
+    RegisterClassW, TranslateMessage, WM_CLIPBOARDUPDATE, WM_HOTKEY, WNDCLASSW,
 };
 
 use cayenchat_translate::MAX_INPUT_BYTES;
 
 #[cfg(feature = "test-build")]
 use super::measure;
-use super::{Hotkey, Source, hotkey::windows_code, stamped_time};
+use super::{Hotkey, Source, hotkey::windows_code};
 
 const CF_UNICODETEXT: u32 = 13;
 
@@ -52,12 +51,6 @@ struct Change {
     /// key's press.
     #[cfg(feature = "test-build")]
     seen: Option<measure::Update>,
-}
-
-thread_local! {
-    /// The stamp (`GetMessageTime`) and time of the last change seen, which
-    /// the next stamp is measured from.
-    static LAST: Cell<Option<(u32, Instant)>> = const { Cell::new(None) };
 }
 
 pub(super) struct Clipboard {
@@ -84,17 +77,11 @@ fn wide(text: &str) -> Vec<u16> {
 unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if message == WM_CLIPBOARDUPDATE {
         if let Some(sender) = CHANGES.get() {
-            // Each change at the time it was posted (a thread held up still
-            // gets the gaps right); the content is not looked at.
-            // SAFETY: a plain call on the message being handled.
-            let posted = unsafe { GetMessageTime() } as u32;
-            let at = match LAST.get() {
-                Some(before) => stamped_time(before, posted),
-                None => Instant::now(),
-            };
-            LAST.set(Some((posted, at)));
+            // Each change at the time it arrives here; the content is not
+            // looked at. Not `GetMessageTime`: that is the stamp of the last
+            // message taken from the queue, which this one may not be (D102).
             let change = Change {
-                at,
+                at: Instant::now(),
                 #[cfg(feature = "test-build")]
                 seen: Some(measure::win32::update()),
             };

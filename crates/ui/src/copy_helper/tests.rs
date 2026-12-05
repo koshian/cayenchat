@@ -131,23 +131,6 @@ fn run_by_hand_the_helper_refuses_to_watch() {
     assert_eq!(super::main(&[]), 2);
 }
 
-#[test]
-fn stamps_are_measured_as_gaps_across_the_counter_wrapping() {
-    // The stamp counter wraps between the two changes: 700 ms apart, so no
-    // double copy, whichever side of the wrap they are on.
-    let start = Instant::now();
-    let first = u32::MAX - 100;
-    let second = first.wrapping_add(700);
-    assert!(second < first);
-    let mut detector = DoubleCopy::new();
-    assert!(!detector.changed(start));
-    assert!(!detector.changed(stamped_time((first, start), second)));
-    // 300 ms apart across the wrap is a double copy.
-    let mut detector = DoubleCopy::new();
-    assert!(!detector.changed(start));
-    assert!(detector.changed(stamped_time((first, start), first.wrapping_add(300))));
-}
-
 /// A hotkey that is pressed this many times.
 fn pressed(times: usize, text: Option<&str>) -> (Vec<String>, usize) {
     let start = Instant::now();
