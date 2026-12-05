@@ -186,3 +186,23 @@ on the field. Candidate for an upstream proposal.
 handler whether it holds marked (uncommitted IME) text. The GPUI Kit's inputs
 keep their state private, so the settings window uses it to leave an Escape that
 ends a composition alone. Candidate for an upstream proposal.
+
+## A returning hover style reads the pointer again (#1261)
+
+Layout colors the text from the stored hover state
+(`ElementHoverState::element`), while paint hit tests the pointer for the
+background. The state is updated by a mouse move listener that exists only with
+a hover style, so 0.3.12 kept an old `true`: an item of the settings sidebar
+that was hovered, selected (no hover style) and later deselected was drawn with
+the hover text color (white, unreadable in the light theme) on its normal
+background. `Interactivity::sync_returning_hover_style` (`src/elements/div.rs`)
+now forgets the state while the style is gone and, in the frame the style
+returns, sets it from the hit test and draws one more frame if the pointer is
+over the element. It stores this whatever the last input was: layout and paint
+both suppress hover during keyboard input (#1263), and the click that ends it
+does not move the pointer. `crates/ui/src/main_tests/hover_state_tests.rs`
+exercises this. The group hover state is unchanged. An element whose hover style
+stays can still disagree with the pointer until it moves, when the layout shifts
+under it. Zed's `main` (read 2026-12-05)
+registers the listener only with a hover style and does not read the pointer
+again. Candidate for an upstream proposal (#265).

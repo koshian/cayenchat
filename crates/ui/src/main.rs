@@ -11998,6 +11998,10 @@ mod participant_menu_tests;
 mod url_hover_tests;
 
 #[cfg(test)]
+#[path = "main_tests/hover_state_tests.rs"]
+mod hover_state_tests;
+
+#[cfg(test)]
 #[path = "main_tests/log_unit_tests.rs"]
 mod log_unit_tests;
 
