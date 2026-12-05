@@ -1702,3 +1702,30 @@ switch is on and the model is installed. Not measured: a real window (frame
 time, text shaping), macOS and Windows, and the translation running (the
 worker is a background thread; loading the 0.8B model takes about 1.4 s and
 about 0.9 GiB, see D098 and the PR for #1162).
+
+## Stored hover state after a wheel scroll (2026-12-05, #1265)
+
+Painting an element with a hover or group hover style now compares its stored
+hover state with the hit test (`vendor/gpui-pre/PATCHES.md`). When a scroll or
+a relayout has moved elements under a resting pointer, one more frame is drawn
+for layout to follow; otherwise nothing is requested, so this adds no frames
+at rest. The cost of a wheel notch that changes what is under the pointer is
+therefore up to one extra redraw of that view, as crossing a row with the
+mouse already is.
+
+Headless baseline (`perf_baseline::perf_baseline`), Linux 6.12 x86_64,
+release, three runs each in one session, in µs (medians). "Without" is
+`885db0e5` without the comparison; "with" is this change merged with `master`
+(`2dea3992`, #1261). The headless platform delivers no requested frames, so
+this shows the comparison's cost only.
+
+| Step | without | with |
+| --- | --- | --- |
+| Typing | 237 / 234 / 241 | 232 / 256 / 232 |
+| Channel switch | 1,627 / 1,595 / 1,602 | 1,604 / 1,599 / 1,617 |
+| Scroll 20 rows | 1,244 / 1,244 / 1,251 | 1,227 / 1,227 / 1,265 |
+| 256-event batch | 1,717 / 1,716 / 1,749 | 1,718 / 1,683 / 1,730 |
+| Resize | 2,063 / 2,087 / 2,019 | 2,032 / 2,043 / 2,023 |
+
+No difference beyond run-to-run noise (one slower typing run). Not measured: a
+real window while scrolling.
