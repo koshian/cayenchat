@@ -5054,9 +5054,11 @@ stays in the app (D098); the command and any helper only hand text over.
   program and on Windows' own features, so their number is not used and the
   cause was not pursued (#1269). A change counts as a copy only if Ctrl and C
   are both down when its message arrives (`GetAsyncKeyState`). After a first
-  one, the helper waits for C to be let go, looking every 10 ms for at most
-  500 ms; not let go in time starts over. A change with both down again after
-  that, within 500 ms of the first, is the double copy (`DoubleCtrlC` in
+  one, the helper waits for C to be let go, looking every 10 ms, however many
+  messages come in, until 500 ms after the first and not later; not let go in
+  time starts over. A change with both down that arrived after C was seen let
+  go (not one still queued from the first press), within 500 ms of the first,
+  is the double copy (`DoubleCtrlC` in
   `copy_helper/ctrl_c.rs`, which makes no Windows call and is tested on every
   system). So changes while C stays down never fire, and Ctrl may stay down
   between the two. No keyboard hook is set; of the keyboard only the state of

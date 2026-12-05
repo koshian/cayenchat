@@ -189,7 +189,7 @@ impl Source for Clipboard {
     }
 
     fn next_double_copy(&mut self) -> bool {
-        ctrl_c::next_double(&self.changes, keys)
+        ctrl_c::next_double(&self.changes, keys, Instant::now)
     }
 
     fn read(&mut self) -> Option<String> {

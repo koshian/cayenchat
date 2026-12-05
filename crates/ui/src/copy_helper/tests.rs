@@ -163,30 +163,92 @@ fn a_third_ctrl_c_starts_over() {
 }
 
 #[test]
-fn the_keys_are_looked_at_only_after_a_first_copy() {
-    // Copies from a menu never ask for the keys again.
-    let (sender, changes) = std::sync::mpsc::sync_channel(4);
-    sender.send((Instant::now(), keys(false, false))).unwrap();
-    sender.send((Instant::now(), keys(false, false))).unwrap();
-    drop(sender);
-    assert!(!next_double(&changes, || panic!("looked at the keys")));
+fn a_change_from_before_c_was_seen_let_go_is_not_the_second() {
+    let steps = [
+        (0, true, true, CHANGE),
+        (20, true, false, LOOK),
+        // Taken after the look, but it came while C was still down.
+        (12, true, true, CHANGE),
+        (20, true, true, CHANGE),
+        (100, true, true, CHANGE),
+    ];
+    assert_eq!(ctrl_c(&steps), [100]);
+}
 
-    // After a first one they are, until C is let go; the second then fires.
+#[test]
+fn the_keys_are_not_looked_at_without_a_first_copy_or_after_its_interval() {
+    let start = Instant::now();
+    // Copies from a menu never ask for the keys.
     let (sender, changes) = std::sync::mpsc::sync_channel(4);
-    sender.send((Instant::now(), keys(true, true))).unwrap();
+    sender.send((start, keys(false, false))).unwrap();
+    sender.send((start, keys(false, false))).unwrap();
+    drop(sender);
+    assert!(!next_double(
+        &changes,
+        || panic!("looked at the keys"),
+        || start
+    ));
+
+    // Nor does a first copy that is taken up only after its interval.
+    let (sender, changes) = std::sync::mpsc::sync_channel(4);
+    sender.send((start, keys(true, true))).unwrap();
+    drop(sender);
+    assert!(!next_double(
+        &changes,
+        || panic!("looked at the keys"),
+        || at(start, 600)
+    ));
+}
+
+/// Runs the Windows wait on a clock of its own, which moves 2 ms each time it
+/// is asked; each time a change comes in too, so that one is always there.
+/// Ctrl is down throughout and C when `c` says so. Whether it fired, and when
+/// the keys were looked at.
+fn waited(c: impl Fn(u64) -> bool) -> (bool, Vec<u64>) {
+    let start = Instant::now();
+    let now = std::cell::Cell::new(0);
+    // Room for all that come: none is dropped here.
+    let (sender, changes) = std::sync::mpsc::sync_channel(1024);
     let mut sender = Some(sender);
-    let mut looks = 0;
-    assert!(next_double(&changes, || {
-        looks += 1;
-        if looks < 3 {
-            return keys(true, true);
-        }
-        if let Some(sender) = sender.take() {
-            sender.send((Instant::now(), keys(true, true))).unwrap();
-        }
-        keys(true, false)
-    }));
-    assert_eq!(looks, 3);
+    let mut looks = Vec::new();
+    let fired = next_double(
+        &changes,
+        || {
+            looks.push(now.get());
+            keys(true, c(now.get()))
+        },
+        || {
+            let time = now.get() + 2;
+            now.set(time);
+            if time > 1000 {
+                // The changes are over.
+                sender = None;
+            }
+            if let Some(sender) = &sender {
+                sender
+                    .try_send((at(start, time), keys(true, c(time))))
+                    .unwrap();
+            }
+            at(start, time)
+        },
+    );
+    (fired, looks)
+}
+
+#[test]
+fn changes_that_keep_coming_do_not_put_off_the_looks() {
+    // C let go from 30 ms to 60 ms, and then pressed again.
+    let (fired, looks) = waited(|time| !(30..60).contains(&time));
+    assert!(fired);
+    assert!(looks.windows(2).all(|pair| pair[1] - pair[0] <= 16));
+    assert!(looks.iter().any(|time| (30..60).contains(time)));
+}
+
+#[test]
+fn changes_waiting_from_before_c_was_let_go_do_not_fire() {
+    let (fired, looks) = waited(|time| time < 30);
+    assert!(!fired);
+    assert!(!looks.is_empty());
 }
 
 /// A clipboard that records every read.
