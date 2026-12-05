@@ -163,6 +163,18 @@ sidebar). The stored state is kept for the return to the mouse.
 `crates/ui/src/main_tests/keyboard_hover_tests.rs` exercises both. Candidate for
 an upstream proposal (#265).
 
+## Stored hover state when elements move under a resting pointer (#1265)
+
+In 0.3.12 only a mouse move updated the stored hover and group hover state, so
+after a wheel scroll the row that had left the pointer kept the hover text
+color, and the row that had arrived had only the hover background.
+`Interactivity::sync_stored_hover` (`src/elements/div.rs`) compares the stored
+state with the hit test while painting and, only when they differ, stores the
+new one and requests one more frame for layout to use it. It assumes that no
+hover style moves its own element out from under the pointer, which would keep
+requesting frames. `crates/ui/src/main_tests/keyboard_hover_tests.rs` exercises
+it. Candidate for an upstream proposal (#265).
+
 ## Bounds of the focused element (#622)
 
 `Window::focused_bounds()` returns the bounds the element holding the focus

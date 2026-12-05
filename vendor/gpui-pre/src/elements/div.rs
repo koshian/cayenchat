@@ -2585,6 +2585,7 @@ impl Interactivity {
                 }
 
                 self.paint_hover_group_handler(window, cx);
+                self.sync_stored_hover(hitbox, element_state.as_ref(), window, cx);
 
                 if style.visibility == Visibility::Hidden {
                     return ((), element_state);
@@ -3384,6 +3385,51 @@ impl Interactivity {
                     cx.notify(current_view);
                 }
             });
+        }
+    }
+
+    /// Brings the stored hover state, which layout reads, up to the hit test
+    /// of the frame being painted, and asks for another frame if it was off:
+    /// a wheel scroll or a relayout moves elements under a resting pointer
+    /// without a mouse move to update it (CayenChat #1265). This assumes that
+    /// no hover style moves its own element out from under the pointer, which
+    /// would keep asking for frames.
+    fn sync_stored_hover(
+        &self,
+        hitbox: Option<&Hitbox>,
+        element_state: Option<&InteractiveElementState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // Layout ignores the stored state in these cases.
+        if cx.has_active_drag() || window.last_input_was_touch() || window.last_input_was_keyboard()
+        {
+            return;
+        }
+        let Some(hitbox) = hitbox else { return };
+        let Some(hover_state) = element_state.and_then(|state| state.hover_state.as_ref()) else {
+            return;
+        };
+
+        let element = self.hover_style.is_some() && hitbox.is_hovered(window);
+        let group = self
+            .group_hover_style
+            .as_ref()
+            .and_then(|group_hover| {
+                // The element's own group is not pushed yet at this point.
+                if self.group.as_ref() == Some(&group_hover.group) {
+                    Some(hitbox.id)
+                } else {
+                    GroupHitboxes::get(&group_hover.group, cx)
+                }
+            })
+            .is_some_and(|group_hitbox| group_hitbox.is_hovered(window));
+
+        let mut stored = hover_state.borrow_mut();
+        if stored.element != element || stored.group != group {
+            stored.element = element;
+            stored.group = group;
+            window.request_animation_frame();
         }
     }
 
