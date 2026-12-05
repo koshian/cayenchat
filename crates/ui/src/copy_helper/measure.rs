@@ -53,17 +53,21 @@ pub(super) struct Sample {
     pub(super) elapsed: Duration,
     /// The sequence number as the message arrived.
     pub(super) sequence: u32,
-    /// The sequence number after the owner was asked, with the clipboard held
-    /// if it could be opened. Different from `sequence`: it was written again
-    /// in between, and the owner and formats are of the later state.
-    pub(super) sampled_sequence: u32,
-    /// The owning process; 0 when unknown.
+    /// The owning process; 0 when unknown. Without `held` it was asked while
+    /// others could write, and belongs to no sequence number.
     pub(super) owner: u32,
-    /// `None` when the clipboard could not be opened to list them.
-    pub(super) formats: Option<Formats>,
+    /// `None` when the clipboard could not be opened.
+    pub(super) held: Option<Held>,
 }
 
-pub(super) struct Formats {
+/// What was seen with the clipboard held, so of one state of it, as the owner
+/// then is.
+pub(super) struct Held {
+    /// The sequence number in the hold. Different from [`Sample::sequence`]:
+    /// it was written again in between, and the owner and formats are of the
+    /// later state.
+    pub(super) sequence: u32,
+    /// The format numbers.
     pub(super) numbers: Vec<u32>,
     /// There were more than [`MAX_FORMATS`].
     pub(super) truncated: bool,
@@ -72,10 +76,8 @@ pub(super) struct Formats {
 /// Takes one sample: only numbers, and nothing that waits.
 pub(super) fn sample(probe: &mut impl Probe, elapsed: Duration) -> Sample {
     let sequence = probe.sequence();
-    let opened = probe.open();
-    let owner = probe.owner();
-    let sampled_sequence = probe.sequence();
-    let formats = opened.then(|| {
+    let (owner, held) = if probe.open() {
+        let (owner, held_sequence) = (probe.owner(), probe.sequence());
         let mut numbers = Vec::new();
         let mut format = probe.next_format(0);
         while format != 0 && numbers.len() < MAX_FORMATS {
@@ -83,17 +85,20 @@ pub(super) fn sample(probe: &mut impl Probe, elapsed: Duration) -> Sample {
             format = probe.next_format(format);
         }
         probe.close();
-        Formats {
+        let held = Held {
+            sequence: held_sequence,
             numbers,
             truncated: format != 0,
-        }
-    });
+        };
+        (owner, Some(held))
+    } else {
+        (probe.owner(), None)
+    };
     Sample {
         elapsed,
         sequence,
-        sampled_sequence,
         owner,
-        formats,
+        held,
     }
 }
 
@@ -113,9 +118,9 @@ pub(super) fn line(
         Some(false) => "false",
         None => "dropped",
     };
-    let formats = match &sample.formats {
-        Some(formats) => {
-            let listed: Vec<String> = formats
+    let (state, formats) = match &sample.held {
+        Some(held) => {
+            let listed: Vec<String> = held
                 .numbers
                 .iter()
                 .map(|&number| match name(number) {
@@ -123,20 +128,21 @@ pub(super) fn line(
                     None => number.to_string(),
                 })
                 .collect();
-            let more = if formats.truncated {
-                " (truncated)"
-            } else {
-                ""
-            };
-            format!("[{}]{more}", listed.join(", "))
+            let more = if held.truncated { " (truncated)" } else { "" };
+            (
+                format!("sampled_seq={} owner={owner:?}", held.sequence),
+                format!("[{}]{more}", listed.join(", ")),
+            )
         }
-        None => "[] (not opened)".to_owned(),
+        None => (
+            format!("unheld_owner={owner:?}"),
+            "[] (not opened)".to_owned(),
+        ),
     };
     format!(
-        "ms={} seq={} sampled_seq={} owner={owner:?} double={double} formats={formats}\n",
+        "ms={} seq={} {state} double={double} formats={formats}\n",
         sample.elapsed.as_millis(),
         sample.sequence,
-        sample.sampled_sequence,
     )
 }
 
@@ -348,12 +354,15 @@ mod tests {
     use super::super::{Source, watch};
     use super::*;
 
-    /// A clipboard that is written again at a chosen sequence read, unless it
-    /// is held.
+    /// A clipboard that is written again after a chosen call. It fails a test
+    /// that asks it without the hold for what has to be of one state: all but
+    /// the first sequence number, and the owner when it can be opened.
     struct Fake {
         sequence: u32,
+        sequence_reads: u32,
         busy: bool,
         write_after_first_read: bool,
+        write_after_owner: bool,
         formats: Vec<u32>,
         held: bool,
     }
@@ -362,8 +371,10 @@ mod tests {
         fn new(formats: Vec<u32>) -> Self {
             Self {
                 sequence: 57,
+                sequence_reads: 0,
                 busy: false,
                 write_after_first_read: false,
+                write_after_owner: false,
                 formats,
                 held: false,
             }
@@ -372,6 +383,11 @@ mod tests {
 
     impl Probe for Fake {
         fn sequence(&mut self) -> u32 {
+            self.sequence_reads += 1;
+            assert!(
+                self.sequence_reads == 1 || self.held,
+                "numbered without holding the clipboard"
+            );
             let now = self.sequence;
             if std::mem::take(&mut self.write_after_first_read) {
                 self.sequence += 1;
@@ -385,7 +401,15 @@ mod tests {
         }
 
         fn owner(&mut self) -> u32 {
-            self.sequence
+            assert!(
+                self.held || self.busy,
+                "owner asked without holding the clipboard"
+            );
+            let now = self.sequence;
+            if std::mem::take(&mut self.write_after_owner) {
+                self.sequence += 1;
+            }
+            now
         }
 
         fn next_format(&mut self, previous: u32) -> u32 {
@@ -428,18 +452,20 @@ mod tests {
         let mut clipboard = Fake::new(vec![13]);
         clipboard.write_after_first_read = true;
         let sample = taken(clipboard);
-        assert_eq!((sample.sequence, sample.sampled_sequence), (57, 58));
+        assert_eq!(sample.sequence, 57);
         // The owner is of the state the second number names.
+        assert_eq!(sample.held.unwrap().sequence, 58);
         assert_eq!(sample.owner, 58);
     }
 
     #[test]
-    fn a_closed_clipboard_and_a_dropped_message_are_said() {
+    fn an_unopened_clipboards_owner_is_tied_to_no_number() {
         let mut clipboard = Fake::new(vec![13]);
         clipboard.busy = true;
+        clipboard.write_after_owner = true;
         assert_eq!(
             described(&taken(clipboard), None),
-            "ms=1234 seq=57 sampled_seq=57 owner=\"notepad.exe\" double=dropped \
+            "ms=1234 seq=57 unheld_owner=\"notepad.exe\" double=dropped \
              formats=[] (not opened)\n"
         );
     }
