@@ -2438,14 +2438,7 @@ impl Interactivity {
                     window.with_content_mask(
                         style.overflow_mask(bounds, window.rem_size()),
                         |window| {
-                            // A stored hover state needs a hitbox to stay current
-                            // while the hover style is gone (CayenChat #1261).
-                            let tracks_hover = element_state
-                                .as_ref()
-                                .is_some_and(|state| state.hover_state.is_some());
-                            let hitbox = if tracks_hover
-                                || self.should_insert_hitbox(&style, window, cx)
-                            {
+                            let hitbox = if self.should_insert_hitbox(&style, window, cx) {
                                 Some(window.insert_hitbox(bounds, self.hitbox_behavior))
                             } else {
                                 None
@@ -2592,6 +2585,7 @@ impl Interactivity {
                 }
 
                 self.paint_hover_group_handler(window, cx);
+                self.sync_returning_hover_style(hitbox, element_state.as_mut(), window);
 
                 if style.visibility == Visibility::Hidden {
                     return ((), element_state);
@@ -2914,20 +2908,17 @@ impl Interactivity {
             })
         }
 
-        // The stored hover state follows the pointer even while the element has
-        // no hover style: layout colors the text from it as soon as the style
-        // returns (CayenChat #1261).
-        let hover_state = element_state
-            .as_ref()
-            .and_then(|state| state.hover_state.as_ref())
-            .cloned();
         if self.hover_style.is_some()
-            || hover_state.is_some()
             || self.base_style.mouse_cursor.is_some()
             || cx.active_drag.is_some() && !self.drag_over_styles.is_empty()
         {
             let hitbox = hitbox.clone();
-            let has_hover_style = self.hover_style.is_some();
+            let hover_state = self.hover_style.as_ref().and_then(|_| {
+                element_state
+                    .as_ref()
+                    .and_then(|state| state.hover_state.as_ref())
+                    .cloned()
+            });
             let current_view = window.current_view();
 
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
@@ -2938,9 +2929,7 @@ impl Interactivity {
                 if phase == DispatchPhase::Capture && hovered != was_hovered {
                     if let Some(hover_state) = &hover_state {
                         hover_state.borrow_mut().element = hovered;
-                        if has_hover_style {
-                            cx.notify(current_view);
-                        }
+                        cx.notify(current_view);
                     }
                 }
             });
@@ -3399,6 +3388,36 @@ impl Interactivity {
         }
     }
 
+    /// Layout colors text from the stored hover state, paint hit tests the
+    /// pointer for the background. Without a hover style nothing updates the
+    /// stored state, so the frame the style returns in takes it from the hit
+    /// test again and, if layout read it wrong, draws once more (CayenChat
+    /// #1261).
+    fn sync_returning_hover_style(
+        &self,
+        hitbox: Option<&Hitbox>,
+        element_state: Option<&mut InteractiveElementState>,
+        window: &mut Window,
+    ) {
+        let Some(element_state) = element_state else {
+            return;
+        };
+        let Some(hover_state) = element_state.hover_state.as_ref() else {
+            return;
+        };
+        if self.hover_style.is_none() {
+            hover_state.borrow_mut().element = false;
+            element_state.hover_style_removed = true;
+        } else if mem::take(&mut element_state.hover_style_removed)
+            // Whatever the last input was: a key only hides the highlight, and
+            // the click that ends this does not move the pointer.
+            && hitbox.is_some_and(|hitbox| hitbox.id.is_hovered_ignoring_last_input(window))
+        {
+            hover_state.borrow_mut().element = true;
+            window.request_animation_frame();
+        }
+    }
+
     fn paint_scroll_listener(
         &self,
         hitbox: &Hitbox,
@@ -3688,6 +3707,9 @@ pub struct InteractiveElementState {
     pub(crate) focus_handle: Option<FocusHandle>,
     pub(crate) clicked_state: Option<Rc<RefCell<ElementClickedState>>>,
     pub(crate) hover_state: Option<Rc<RefCell<ElementHoverState>>>,
+    /// The element was last painted without a hover style, so `hover_state`
+    /// has not followed the pointer.
+    hover_style_removed: bool,
     pub(crate) hover_listener_state: Option<Rc<RefCell<bool>>>,
     pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
     /// Set to the window's [`focus_generation`](crate::Window::focus_generation)

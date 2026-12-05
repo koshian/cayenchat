@@ -176,20 +176,21 @@ handler whether it holds marked (uncommitted IME) text. The GPUI Kit's inputs
 keep their state private, so the settings window uses it to leave an Escape that
 ends a composition alone. Candidate for an upstream proposal.
 
-## Hover state of an element without a hover style (#1261)
+## A returning hover style reads the pointer again (#1261)
 
-An element that has had a hover style keeps its stored hover state
-(`ElementHoverState::element`) current while the style is gone: it still gets a
-hitbox (`Interactivity::prepaint`) and its mouse move listener
-(`paint_mouse_listeners`, `src/elements/div.rs`), which then redraws nothing.
-Layout reads that state to color the text, while paint hit tests the pointer for
-the background. 0.3.12 registered the listener only with a hover style and so
-kept an old `true`: an item of the settings sidebar that was hovered, selected
-(no hover style) and later deselected was drawn with the hover text color
-(white, unreadable in the light theme) on its normal background. Forgetting the
-state instead is not enough: a style that returns under a resting pointer would
-then color only the background. `crates/ui/src/main_tests/hover_state_tests.rs`
-exercises both. The group hover state is unchanged (the listener needs the
-style's group name, and nothing here removes a group hover style that colors
-text). Zed's `main` (read 2026-12-05) also registers the listener only with a
-hover style. Candidate for an upstream proposal (#265).
+Layout colors the text from the stored hover state
+(`ElementHoverState::element`), while paint hit tests the pointer for the
+background. The state is updated by a mouse move listener that exists only with
+a hover style, so 0.3.12 kept an old `true`: an item of the settings sidebar
+that was hovered, selected (no hover style) and later deselected was drawn with
+the hover text color (white, unreadable in the light theme) on its normal
+background. `Interactivity::sync_returning_hover_style` (`src/elements/div.rs`)
+now forgets the state while the style is gone and, in the frame the style
+returns, sets it from the hit test and draws one more frame if the pointer is
+over the element. It ignores the last input's modality, as a click after a key
+does not move the pointer. `crates/ui/src/main_tests/hover_state_tests.rs`
+exercises this. The group hover state is unchanged. An element whose hover style
+stays can still disagree with the pointer until it moves, when a key hides the
+highlight (#1263) or the layout shifts under it. Zed's `main` (read 2026-12-05)
+registers the listener only with a hover style and does not read the pointer
+again. Candidate for an upstream proposal (#265).
