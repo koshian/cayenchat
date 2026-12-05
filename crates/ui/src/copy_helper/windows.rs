@@ -50,14 +50,14 @@ struct Change {
     /// What the measurement saw at an update message (#1269); `None` for a
     /// key's press.
     #[cfg(feature = "test-build")]
-    seen: Option<measure::Update>,
+    seen: Option<measure::Sample>,
 }
 
 pub(super) struct Clipboard {
     changes: Receiver<Change>,
     /// The measurement of the change last handed out, until it is judged.
     #[cfg(feature = "test-build")]
-    seen: Option<measure::Update>,
+    seen: Option<measure::Sample>,
 }
 
 impl Clipboard {
@@ -80,10 +80,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             // Each change at the time it arrives here; the content is not
             // looked at. Not `GetMessageTime`: that is the stamp of the last
             // message taken from the queue, which this one may not be (D102).
+            let at = Instant::now();
             let change = Change {
-                at: Instant::now(),
+                at,
                 #[cfg(feature = "test-build")]
-                seen: Some(measure::win32::update()),
+                seen: measure::win32::sample(at),
             };
             let _sent = sender.try_send(change);
             // A dropped change is measured too: the reader never judges it.
@@ -92,7 +93,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 seen: Some(seen), ..
             })) = _sent
             {
-                measure::win32::record(&seen, None);
+                measure::win32::record(seen, None);
             }
         }
         return 0;
@@ -221,7 +222,7 @@ impl Source for Clipboard {
     #[cfg(feature = "test-build")]
     fn judged(&mut self, double: bool) {
         if let Some(seen) = self.seen.take() {
-            measure::win32::record(&seen, Some(double));
+            measure::win32::record(seen, Some(double));
         }
     }
 
