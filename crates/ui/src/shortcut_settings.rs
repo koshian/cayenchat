@@ -184,10 +184,16 @@ impl SettingsWindow {
     /// app: the double copy until the user records a key, which is pressed
     /// once. Change records, Restore default goes back to the double copy.
     pub(crate) fn copy_key_item(&self, this: &WeakEntity<Self>) -> SettingItem {
+        // Windows' double copy is Ctrl+C itself (#1271).
+        let hint = if cfg!(target_os = "windows") {
+            Key::CopyKeyHintWindows
+        } else {
+            Key::CopyKeyHint
+        };
         field_item(
             this,
             self.i18n.text(Key::CopyKey),
-            self.i18n.text(Key::CopyKeyHint),
+            self.i18n.text(hint),
             |this, _, cx| this.copy_key_control(cx).into_any_element(),
         )
     }
@@ -222,7 +228,11 @@ impl SettingsWindow {
                         }
                         None => div().child(match key {
                             Some(key) => key_recorder::describe(key),
-                            None => self.i18n.text(Key::CopyKeyDefault),
+                            None => self.i18n.text(if cfg!(target_os = "windows") {
+                                Key::CopyKeyDefaultWindows
+                            } else {
+                                Key::CopyKeyDefault
+                            }),
                         }),
                     }),
             )
@@ -498,6 +508,9 @@ mod tests {
                 Key::CopyKey,
                 Key::CopyKeyHint,
                 Key::CopyKeyDefault,
+                Key::CopyKeyHintWindows,
+                Key::CopyKeyDefaultWindows,
+                Key::CopyHelperHintWindows,
                 Key::CopyKeyReset,
                 Key::CopyKeyUnsupported,
             ] {

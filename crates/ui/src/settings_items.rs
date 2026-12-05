@@ -715,7 +715,11 @@ pub(crate) const EXPERIMENTAL_COPY_HELPER: &[Item] = &[Item::toggle(
     |s| s.experimental.copy_helper,
     |s, on| s.experimental.copy_helper = on,
 )
-.hint(Key::CopyHelperHint)
+.hint(if cfg!(target_os = "windows") {
+    Key::CopyHelperHintWindows
+} else {
+    Key::CopyHelperHint
+})
 .only_if(cfg!(any(target_os = "macos", target_os = "windows")))
 .enabled_when(|s| s.experimental.translation)];
 
