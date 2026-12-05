@@ -163,18 +163,6 @@ sidebar). The stored state is kept for the return to the mouse.
 `crates/ui/src/main_tests/keyboard_hover_tests.rs` exercises both. Candidate for
 an upstream proposal (#265).
 
-## Stored hover state when elements move under a resting pointer (#1265)
-
-In 0.3.12 only a mouse move updated the stored hover and group hover state, so
-after a wheel scroll the row that had left the pointer kept the hover text
-color, and the row that had arrived had only the hover background.
-`Interactivity::sync_stored_hover` (`src/elements/div.rs`) compares the stored
-state with the hit test while painting and, only when they differ, stores the
-new one and requests one more frame for layout to use it. It assumes that no
-hover style moves its own element out from under the pointer, which would keep
-requesting frames. `crates/ui/src/main_tests/keyboard_hover_tests.rs` exercises
-it. Candidate for an upstream proposal (#265).
-
 ## Bounds of the focused element (#622)
 
 `Window::focused_bounds()` returns the bounds the element holding the focus
@@ -198,3 +186,24 @@ on the field. Candidate for an upstream proposal.
 handler whether it holds marked (uncommitted IME) text. The GPUI Kit's inputs
 keep their state private, so the settings window uses it to leave an Escape that
 ends a composition alone. Candidate for an upstream proposal.
+
+## Stored hover state follows the painted hit test (#1261, #1265)
+
+Layout colors the text from the stored hover and group hover state
+(`ElementHoverState`), while paint hit tests the pointer for the background. In
+0.3.12 only a mouse move listener updated the state, which exists only with a
+hover style, so the two parted without a mouse move, drawing the settings
+sidebar's white hover text on its normal light background: for an item that was
+hovered, selected (no hover style) and later deselected (#1261), and for the row
+a wheel scroll moved away from a resting pointer (#1265; the row that arrived
+had only the hover background). `Interactivity::sync_stored_hover`
+(`src/elements/div.rs`) now takes the state from the hit test while painting
+(not hovered without a hover style) and, only when it was different, requests
+one more frame for layout to use it. It stores this whatever the last input was:
+layout and paint both suppress hover during keyboard input (#1263), no frame is
+requested then, and the click that ends it does not move the pointer. It assumes
+that no hover style moves its own element out from under the pointer, which
+would keep requesting frames. `crates/ui/src/main_tests/hover_state_tests.rs`
+and `keyboard_hover_tests.rs` exercise this. Zed's `main` (read 2026-12-05)
+registers the listener only with a hover style and does not read the pointer
+again. Candidate for an upstream proposal (#265).

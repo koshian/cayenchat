@@ -3388,12 +3388,14 @@ impl Interactivity {
         }
     }
 
-    /// Brings the stored hover state, which layout reads, up to the hit test
-    /// of the frame being painted, and asks for another frame if it was off:
-    /// a wheel scroll or a relayout moves elements under a resting pointer
-    /// without a mouse move to update it (CayenChat #1265). This assumes that
-    /// no hover style moves its own element out from under the pointer, which
-    /// would keep asking for frames.
+    /// Layout colors text from the stored hover state, paint hit tests the
+    /// pointer for the background. A mouse move is not all that parts them: a
+    /// wheel scroll or a relayout moves elements under a resting pointer
+    /// (CayenChat #1265), and nothing updates the state of a hover style that
+    /// is gone (#1261). So paint takes the stored state from its hit test and,
+    /// if layout read it wrong, draws once more. This assumes that no hover
+    /// style moves its own element out from under the pointer, which would keep
+    /// asking for frames.
     fn sync_stored_hover(
         &self,
         hitbox: Option<&Hitbox>,
@@ -3401,35 +3403,40 @@ impl Interactivity {
         window: &mut Window,
         cx: &mut App,
     ) {
-        // Layout ignores the stored state in these cases.
-        if cx.has_active_drag() || window.last_input_was_touch() || window.last_input_was_keyboard()
-        {
-            return;
-        }
-        let Some(hitbox) = hitbox else { return };
         let Some(hover_state) = element_state.and_then(|state| state.hover_state.as_ref()) else {
             return;
         };
 
-        let element = self.hover_style.is_some() && hitbox.is_hovered(window);
+        // Whatever the last input was: a key only hides the highlight, and the
+        // click that ends this does not move the pointer.
+        let element = self.hover_style.is_some()
+            && hitbox.is_some_and(|hitbox| hitbox.id.is_hovered_ignoring_last_input(window));
         let group = self
             .group_hover_style
             .as_ref()
             .and_then(|group_hover| {
                 // The element's own group is not pushed yet at this point.
-                if self.group.as_ref() == Some(&group_hover.group) {
-                    Some(hitbox.id)
-                } else {
-                    GroupHitboxes::get(&group_hover.group, cx)
+                match hitbox {
+                    Some(hitbox) if self.group.as_ref() == Some(&group_hover.group) => {
+                        Some(hitbox.id)
+                    }
+                    _ => GroupHitboxes::get(&group_hover.group, cx),
                 }
             })
-            .is_some_and(|group_hitbox| group_hitbox.is_hovered(window));
+            .is_some_and(|group| group.is_hovered_ignoring_last_input(window));
 
         let mut stored = hover_state.borrow_mut();
         if stored.element != element || stored.group != group {
             stored.element = element;
             stored.group = group;
-            window.request_animation_frame();
+            // Layout ignores the stored state in the other cases, and the input
+            // that ends them redraws.
+            if !cx.has_active_drag()
+                && !window.last_input_was_touch()
+                && !window.last_input_was_keyboard()
+            {
+                window.request_animation_frame();
+            }
         }
     }
 

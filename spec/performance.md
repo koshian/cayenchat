@@ -1714,17 +1714,18 @@ therefore up to one extra redraw of that view, as crossing a row with the
 mouse already is.
 
 Headless baseline (`perf_baseline::perf_baseline`), Linux 6.12 x86_64,
-release, three runs each in one session, with and without the comparison, in
-µs (medians). The headless platform delivers no requested frames, so this
-shows the comparison's cost only.
+release, three runs each in one session, in µs (medians). "Without" is
+`885db0e5` without the comparison; "with" is this change merged with `master`
+(`2dea3992`, #1261). The headless platform delivers no requested frames, so
+this shows the comparison's cost only.
 
 | Step | without | with |
 | --- | --- | --- |
-| Typing | 237 / 234 / 241 | 232 / 233 / 228 |
-| Channel switch | 1,627 / 1,595 / 1,602 | 1,595 / 1,600 / 1,597 |
-| Scroll 20 rows | 1,244 / 1,244 / 1,251 | 1,238 / 1,250 / 1,234 |
-| 256-event batch | 1,717 / 1,716 / 1,749 | 1,711 / 1,705 / 1,705 |
-| Resize | 2,063 / 2,087 / 2,019 | 2,043 / 2,299 / 2,061 |
+| Typing | 237 / 234 / 241 | 232 / 256 / 232 |
+| Channel switch | 1,627 / 1,595 / 1,602 | 1,604 / 1,599 / 1,617 |
+| Scroll 20 rows | 1,244 / 1,244 / 1,251 | 1,227 / 1,227 / 1,265 |
+| 256-event batch | 1,717 / 1,716 / 1,749 | 1,718 / 1,683 / 1,730 |
+| Resize | 2,063 / 2,087 / 2,019 | 2,032 / 2,043 / 2,023 |
 
-No difference beyond run-to-run noise (one slower resize run). Not measured: a
+No difference beyond run-to-run noise (one slower typing run). Not measured: a
 real window while scrolling.
