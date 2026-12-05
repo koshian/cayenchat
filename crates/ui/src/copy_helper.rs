@@ -97,7 +97,8 @@ pub(crate) trait Source {
 }
 
 /// Tells a double copy from single ones: two changes of the clipboard within
-/// [`INTERVAL`] (about: the times are the system's and the polling's).
+/// [`INTERVAL`] (about: a time is when the helper saw the change, at Windows'
+/// update message or macOS's poll).
 #[derive(Default)]
 pub(crate) struct DoubleCopy {
     previous: Option<Instant>,
@@ -118,15 +119,6 @@ impl DoubleCopy {
         self.previous = if double { None } else { Some(at) };
         double
     }
-}
-
-/// The time of a message stamped `posted` (milliseconds of a 32-bit counter
-/// that wraps about every 49.7 days), given the stamp and time of the one
-/// before. The difference is taken modulo the counter's range, so a wrap
-/// between two messages is no jump.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub(crate) fn stamped_time(before: (u32, Instant), posted: u32) -> Instant {
-    before.1 + Duration::from_millis(u64::from(posted.wrapping_sub(before.0)))
 }
 
 /// Text the app would translate: not blank, and not over its limit.
