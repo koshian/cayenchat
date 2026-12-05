@@ -2419,6 +2419,14 @@ impl Interactivity {
                             .hover_state
                             .get_or_insert_with(Default::default);
                     }
+                    // Without a hover style no mouse listener updates the
+                    // state, so forget it; layout would read it again when
+                    // the style returns (CayenChat #1261).
+                    if let Some(hover_state) = element_state.hover_state.as_ref() {
+                        let mut hover_state = hover_state.borrow_mut();
+                        hover_state.element &= self.hover_style.is_some();
+                        hover_state.group &= self.group_hover_style.is_some();
+                    }
                     if let Some(active_tooltip) = element_state.active_tooltip.as_ref() {
                         if self.tooltip_builder.is_some() {
                             self.tooltip_id = set_tooltip_on_window(active_tooltip, window);
