@@ -152,6 +152,17 @@ rows before the scroll top, so `LogList::unfilled_from` could not find where a
 short log ends (the filler above it is drawn from there). Candidate for an
 upstream proposal.
 
+## Stored hover state during keyboard input (#1263)
+
+Layout and prepaint, which have no hitbox, read the stored hover and group hover
+state (`Interactivity::compute_style_internal`, `src/elements/div.rs`). They
+also ignore it during keyboard input, as `HitboxId::is_hovered` does for paint.
+In 0.3.12 only paint did, so a key press under a resting pointer removed the
+hover background but kept the hover text color (white on the light settings
+sidebar). The stored state is kept for the return to the mouse.
+`crates/ui/src/main_tests/keyboard_hover_tests.rs` exercises both. Candidate for
+an upstream proposal (#265).
+
 ## Bounds of the focused element (#622)
 
 `Window::focused_bounds()` returns the bounds the element holding the focus
