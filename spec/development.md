@@ -1574,6 +1574,15 @@ In Settings, Experimental, "Shortcut" is the double copy until you record a key 
 
 Linux has no helper; bind a desktop shortcut to the commands above.
 
+Measuring the double copy on Windows (#1269, D102): in an isolated test build
+(`test-build`), with the double copy on, each clipboard update message is a line
+of `clipboard-updates.log` in the test settings directory:
+`CAYENCHAT_TEST_DIR` when set, else the launch's own
+`%TEMP%\cayenchat-test-<process id>-<time>` folder. It holds no clipboard
+content: times, sequence numbers, the owning program's file name, format
+numbers and names, and the detection's answer. `ms` counts from the helper's
+start and begins again when the helper is restarted.
+
 Update effects of the translation window (#1188, D104): a text from outside
 lights up the original (the OS accent color at 30 %, or the theme's selection color where none is available, D105; its color is the one when it started; held 500 ms, then faded over 500 ms; not for typing or a paste), and
 the translation field shows `*` for each grapheme of the original (white space

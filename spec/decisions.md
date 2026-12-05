@@ -5088,6 +5088,20 @@ stays in the app (D098); the command and any helper only hand text over.
   The same language on both sides still opens the window (it shows the
   original as it is), and a test build's helper gets the app's
   `CAYENCHAT_TEST_DIR` so it finds the same settings and socket.
+  **Measuring Windows' update messages (#1269).** A Windows build with the
+  `test-build` feature, and no other build, appends one line for each
+  `WM_CLIPBOARDUPDATE` to `clipboard-updates.log` in the test build's
+  directory: the arrival time (ms since the helper started), the clipboard's
+  sequence number, the owning program's file name (empty when unknown), the
+  format numbers and registered format names, and whether `DoubleCopy` took it
+  as the second change (`dropped` when the full queue lost it). No format's
+  data is asked for, also when the copying program excluded the content from
+  monitoring. Listing the formats opens the clipboard once; if that fails the
+  line says so and nothing is retried. Names from other programs are written
+  escaped, a line lists at most 128 formats, and nothing is added to a file of
+  1 MiB or more. The measurement opens the clipboard right after a change, so
+  it may itself disturb a program that writes again at once. How the detection
+  changes is decided after the measurements.
   **Its own key (maintainer's decision, #1179).** The default stays the
   double copy. Settings also let the user record one key combination
   (`experimental.copy_helper_key`, in the form GPUI reports a key, shown only
