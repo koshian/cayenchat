@@ -8,6 +8,8 @@
 use std::cell::Cell;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
+#[cfg(feature = "test-build")]
+use std::sync::mpsc::TrySendError;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -28,6 +30,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use cayenchat_translate::MAX_INPUT_BYTES;
 
+#[cfg(feature = "test-build")]
+use super::measure;
 use super::{Hotkey, Source, hotkey::windows_code, stamped_time};
 
 const CF_UNICODETEXT: u32 = 13;
@@ -39,7 +43,16 @@ const QUEUE: usize = 16;
 
 /// The window procedure has no user data, and there is one watcher per
 /// process.
-static CHANGES: OnceLock<SyncSender<Instant>> = OnceLock::new();
+static CHANGES: OnceLock<SyncSender<Change>> = OnceLock::new();
+
+/// One report to the reader.
+struct Change {
+    at: Instant,
+    /// What the measurement saw at an update message (#1269); `None` for a
+    /// key's press.
+    #[cfg(feature = "test-build")]
+    seen: Option<measure::Update>,
+}
 
 thread_local! {
     /// The stamp (`GetMessageTime`) and time of the last change seen, which
@@ -48,7 +61,20 @@ thread_local! {
 }
 
 pub(super) struct Clipboard {
-    changes: Receiver<Instant>,
+    changes: Receiver<Change>,
+    /// The measurement of the change last handed out, until it is judged.
+    #[cfg(feature = "test-build")]
+    seen: Option<measure::Update>,
+}
+
+impl Clipboard {
+    fn new(changes: Receiver<Change>) -> Self {
+        Self {
+            changes,
+            #[cfg(feature = "test-build")]
+            seen: None,
+        }
+    }
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -67,7 +93,20 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 None => Instant::now(),
             };
             LAST.set(Some((posted, at)));
-            let _ = sender.try_send(at);
+            let change = Change {
+                at,
+                #[cfg(feature = "test-build")]
+                seen: Some(measure::win32::update()),
+            };
+            let _sent = sender.try_send(change);
+            // A dropped change is measured too: the reader never judges it.
+            #[cfg(feature = "test-build")]
+            if let Err(TrySendError::Full(Change {
+                seen: Some(seen), ..
+            })) = _sent
+            {
+                measure::win32::record(&seen, None);
+            }
         }
         return 0;
     }
@@ -75,6 +114,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
 }
 
 pub(super) fn source() -> Result<Clipboard, String> {
+    #[cfg(feature = "test-build")]
+    measure::win32::start();
     let (sender, changes) = sync_channel(QUEUE);
     CHANGES
         .set(sender)
@@ -130,7 +171,7 @@ pub(super) fn source() -> Result<Clipboard, String> {
     started
         .recv()
         .map_err(|_| "could not watch the clipboard".to_owned())??;
-    Ok(Clipboard { changes })
+    Ok(Clipboard::new(changes))
 }
 
 /// Waits for `key` pressed, anywhere: `RegisterHotKey` on a thread of its own
@@ -165,7 +206,11 @@ pub(super) fn hotkey_source(key: &Hotkey) -> Result<Clipboard, String> {
             let mut message: MSG = std::mem::zeroed();
             while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
                 if message.message == WM_HOTKEY {
-                    let _ = sender.try_send(Instant::now());
+                    let _ = sender.try_send(Change {
+                        at: Instant::now(),
+                        #[cfg(feature = "test-build")]
+                        seen: None,
+                    });
                 }
             }
         }
@@ -173,12 +218,24 @@ pub(super) fn hotkey_source(key: &Hotkey) -> Result<Clipboard, String> {
     started
         .recv()
         .map_err(|_| "could not register the key".to_owned())??;
-    Ok(Clipboard { changes })
+    Ok(Clipboard::new(changes))
 }
 
 impl Source for Clipboard {
     fn next_change(&mut self) -> Option<Instant> {
-        self.changes.recv().ok()
+        let change = self.changes.recv().ok()?;
+        #[cfg(feature = "test-build")]
+        {
+            self.seen = change.seen;
+        }
+        Some(change.at)
+    }
+
+    #[cfg(feature = "test-build")]
+    fn judged(&mut self, double: bool) {
+        if let Some(seen) = self.seen.take() {
+            measure::win32::record(&seen, Some(double));
+        }
     }
 
     fn read(&mut self) -> Option<String> {

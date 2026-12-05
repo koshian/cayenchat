@@ -52,11 +52,16 @@ struct Fake {
     changes: std::vec::IntoIter<Instant>,
     text: Option<String>,
     reads: usize,
+    judged: Vec<bool>,
 }
 
 impl Source for Fake {
     fn next_change(&mut self) -> Option<Instant> {
         self.changes.next()
+    }
+
+    fn judged(&mut self, double: bool) {
+        self.judged.push(double);
     }
 
     fn read(&mut self) -> Option<String> {
@@ -77,9 +82,16 @@ fn watched(millis: &[u64], text: Option<&str>) -> (Vec<String>, usize) {
             .into_iter(),
         text: text.map(str::to_owned),
         reads: 0,
+        judged: Vec::new(),
     };
     let mut fired = Vec::new();
     watch(&mut source, |text| fired.push(text));
+    // Each change is judged, in order.
+    assert_eq!(source.judged.len(), millis.len());
+    assert_eq!(
+        source.judged.iter().filter(|&&double| double).count(),
+        source.reads
+    );
     (fired, source.reads)
 }
 
@@ -143,6 +155,7 @@ fn pressed(times: usize, text: Option<&str>) -> (Vec<String>, usize) {
         changes: vec![start; times].into_iter(),
         text: text.map(str::to_owned),
         reads: 0,
+        judged: Vec::new(),
     };
     let mut fired = Vec::new();
     watch_key(&mut source, |text| fired.push(text));

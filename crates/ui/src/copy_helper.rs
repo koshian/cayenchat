@@ -16,7 +16,9 @@
 //! at (the detection uses only the count of changes). At the second change the
 //! text is read once, and only if it is within the app's limit and not marked
 //! secret by the copying program (password managers); it is passed on to the
-//! app and nothing else. Nothing is stored, logged or printed.
+//! app and nothing else. Nothing is stored, logged or printed. (A Windows test
+//! build also notes each update message in a file, with no content: `measure`,
+//! #1269.)
 //!
 //! With `--key` the helper does not watch the clipboard at all: it registers
 //! the key as a global hotkey (macOS `RegisterEventHotKey`, Windows
@@ -35,6 +37,9 @@ use crate::translate_pair::system_language;
 
 mod hotkey;
 pub(crate) use hotkey::Hotkey;
+
+#[cfg(any(test, all(target_os = "windows", feature = "test-build")))]
+mod measure;
 
 #[cfg(target_os = "macos")]
 #[path = "copy_helper/macos.rs"]
@@ -89,6 +94,10 @@ pub(crate) trait Source {
     /// the watching is over. Looks at no content.
     fn next_change(&mut self) -> Option<Instant>;
 
+    /// Told whether the change just reported completed a double copy. Only a
+    /// Windows test build's measurement listens (#1269).
+    fn judged(&mut self, _double: bool) {}
+
     /// The text on the clipboard now: `None` when there is none, when the
     /// program that copied it marked it as secret or when it is over the
     /// limit. Called only at a double copy; it may be the text of a copy that
@@ -139,9 +148,9 @@ fn usable(text: &str) -> bool {
 pub(crate) fn watch(source: &mut (impl Source + ?Sized), mut fire: impl FnMut(String)) {
     let mut detector = DoubleCopy::new();
     while let Some(at) = source.next_change() {
-        if detector.changed(at)
-            && let Some(text) = source.read().filter(|text| usable(text))
-        {
+        let double = detector.changed(at);
+        source.judged(double);
+        if double && let Some(text) = source.read().filter(|text| usable(text)) {
             fire(text);
         }
     }
