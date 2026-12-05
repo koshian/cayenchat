@@ -5075,13 +5075,16 @@ stays in the app (D098); the command and any helper only hand text over.
   then: the second copy's, or one that came right after. No generation, count
   matching or re-check was added for this, as the text may not be used beyond
   the limits above. Windows times each update message when it arrives at the
-  window procedure, on a thread that does nothing else (#1267:
-  `GetMessageTime`, used before, is the stamp of the last message taken from
-  the queue, and `WM_CLIPBOARDUPDATE` is documented as sent, so single copies
-  far apart could read as a double copy). Its queue is bounded (16): a change
-  that does not fit is dropped. On macOS a poll that finds the count moved by
-  two or more reports two changes (the last two are enough), each at the time
-  of the poll.
+  window procedure, on a thread that does nothing else (#1267), not by
+  `GetMessageTime`: that is the stamp of the last message taken from the
+  queue, and Microsoft's pages call `WM_CLIPBOARDUPDATE` both posted and sent.
+  The old timing was not why a single copy opened the window on a user's
+  Windows: it still did with this change, so the promise above is not yet kept
+  everywhere. More than one update message for one copy is the likely but
+  unmeasured explanation; #1269 measures it before the detection is decided
+  again. The Windows queue is bounded (16): a change that does not fit is
+  dropped. On macOS a poll that finds the count moved by two or more reports
+  two changes (the last two are enough), each at the time of the poll.
   The same language on both sides still opens the window (it shows the
   original as it is), and a test build's helper gets the app's
   `CAYENCHAT_TEST_DIR` so it finds the same settings and socket.

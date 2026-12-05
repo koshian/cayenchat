@@ -53,7 +53,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
         if let Some(sender) = CHANGES.get() {
             // Each change at the time it arrives here; the content is not
             // looked at. Not `GetMessageTime`: that is the stamp of the last
-            // message taken from the queue, which this one need not be.
+            // message taken from the queue, which this one may not be (D102).
             let _ = sender.try_send(Instant::now());
         }
         return 0;
