@@ -5550,17 +5550,23 @@ An image uploaded to a public host is readable by everyone who sees the link,
 so for a provider marked `ProviderInfo::public_image_host` (ImgBB) the request
 carries neither metadata nor the local file name. The gate is
 `upload::http::multipart`; it runs on the background executor with the upload.
-Nothing is re-encoded. A host meant to pass files on unchanged (a future
-FILEHOST) leaves the mark off.
+Only BMP is re-encoded, losslessly. A host meant to pass files on unchanged (a
+future FILEHOST) leaves the mark off. The aim is to keep what cameras and
+software record from leaving the computer; data someone hid on purpose in what
+is kept is not searched for.
 
 - JPEG, PNG, WebP: stripped (#1277, #1278). A JPEG keeps its Exif orientation,
   alone in a new segment (#1281).
 - GIF: stripped; it can carry XMP and comments, and is common enough that
-  refusing it would be a loss.
-- BMP: it has no metadata blocks, and a Windows clipboard image can arrive as
-  one, so it is sent, rebuilt from the parts its header describes. Run-length
-  encoded BMP is refused: finding where its data ends means decoding it, and it
-  is rare.
+  refusing it would be a loss. Its colour profile is dropped too (rare, and it
+  can run on past its own length). A GIF with a plain text block is refused:
+  the block is practically unused, and dropping it would move its graphic
+  control to the next image.
+- BMP: a Windows clipboard image can arrive as one, so refusing it is not an
+  option. Gaps, reserved fields and the colour profile can all hold data, and
+  copying only the safe parts meant checking each of them, so the pixels are
+  decoded (under the preview limits) and sent as a PNG. A colour profile is
+  lost, and a BMP over those limits is refused.
 - TIFF, HEIC/HEIF, AVIF: they can carry a location, and removing it means
   rewriting offsets inside the container, so they are refused with the advice
   to convert to JPEG or PNG. This includes iPhone photos dragged from macOS

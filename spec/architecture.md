@@ -155,22 +155,23 @@ and `XMP ` and clears their VP8X flags and fixes the RIFF size, keeping `ICCP`
 and animation chunks, and rejects a file without image data (an empty
 `VP8 `/`VP8L`, or an animation flag without `ANIM` of 6+ bytes and an `ANMF`)
 or with an `ANMF` frame whose sub-chunks do not fit or that holds `EXIF`/`XMP `;
-GIF keeps only a graphic control of its fixed size (any other size is an error),
-the loop count, written into a new extension, and the ICC profile, so comments,
-XMP and plain text go; BMP is rebuilt from its headers, masks, indexed colour
-table, pixel rows and embedded ICC profile, so nothing between or after them is
-copied, and is refused when it is run-length encoded, wraps a JPEG or PNG or
-names a profile file;
-data after EOI/IEND/the RIFF payload/the GIF trailer is dropped) and returns an
-error, never the original bytes, for a file whose structure cannot be read.
+GIF keeps only a graphic control of its fixed size (any other size is an error)
+and the loop count, written into a new extension, so comments, XMP and the
+colour profile go, and is refused when it has a plain text block;
+data after EOI/IEND/the RIFF payload/the GIF trailer is dropped. BMP is the one
+format that is decoded: `media::decode::bmp_to_png`, under the preview limits,
+writes its pixels alone to a PNG, which is sent as `image.png` (D109). A file
+that cannot be read is an error, never sent as the original bytes.
 TIFF, HEIC/HEIF and AVIF can carry a location and are not walked, so they are
 refused (D109). The purpose is that no metadata leaves the computer,
 not to validate images: for WebP, "cannot be read" means that chunk lengths and
 padding, at the top level and inside `ANMF`, do not add up to the end. Chunk
 order, still and animation chunks mixed in one file, and other faults that only
 affect decoding are not checked (#1278); the same standard applies to the other
-formats. Data hidden inside what is kept as image data (compressed pixel
-streams, row padding, colour profiles) is not searched for. The one exception to the removal is the JPEG Exif orientation (#1281):
+formats. This removes what cameras and software record, not data hidden on
+purpose in what is kept (pixel streams, the colour profiles of JPEG, PNG and
+WebP, reserved bits of kept blocks), which is not searched for.
+The one exception to the removal is the JPEG Exif orientation (#1281):
 if the first Exif segment says 2–8, a new APP1 holding only that value replaces
 it, so phone photos stay upright; no original Exif bytes are copied, and 1, an
 unreadable value or an incomplete IFD0 adds nothing. PNG and WebP orientation is
