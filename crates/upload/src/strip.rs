@@ -4,8 +4,9 @@
 //! The file is never decoded or re-encoded: the container is walked segment
 //! by segment (JPEG), chunk by chunk (PNG, WebP) or block by block (GIF), the
 //! parts that can carry personal data are left out and every other byte is
-//! copied as it was, so the pixels are identical. BMP has no metadata blocks;
-//! only what follows the image is dropped. Input that cannot be walked to its
+//! copied as it was, so the pixels are identical. BMP has no metadata blocks,
+//! so it is put together again from its headers, colour table, pixels and
+//! profile, leaving out anything between or after them. Input that cannot be walked to its
 //! end is an error; the original bytes are never handed back as a fallback.
 //! TIFF and HEIF/HEIC/AVIF can carry a location and are not walked here, so
 //! they are [`StripError::Unsupported`].
@@ -78,18 +79,50 @@ fn gif_sub_blocks_end(bytes: &[u8], mut pos: usize) -> Result<usize, StripError>
     }
 }
 
-/// Whether a GIF extension is copied. Only what display needs is kept: the
-/// graphic control, plain text (it is drawn), and the application extensions
-/// for looping and the ICC profile. Comments, XMP and every other application
-/// or unknown extension are dropped.
-fn gif_extension_kept(label: u8, blocks: &[u8]) -> bool {
-    match label {
-        0xF9 | 0x01 => true,
-        0xFF => [b"NETSCAPE2.0", b"ANIMEXTS1.0", b"ICCRGBG1012"]
-            .iter()
-            .any(|id| blocks.first() == Some(&11) && blocks.get(1..12) == Some(&id[..])),
-        _ => false,
+/// The loop count among the data sub-blocks of a looping extension.
+fn gif_loop_count(mut blocks: &[u8]) -> Option<[u8; 2]> {
+    while let Some((&length, rest)) = blocks.split_first() {
+        if length == 0 {
+            break;
+        }
+        let (block, rest) = rest.split_at_checked(length.into())?;
+        if let [1, low, high] = *block {
+            return Some([low, high]);
+        }
+        blocks = rest;
     }
+    None
+}
+
+/// Appends what display needs of the extension holding `blocks`: the graphic
+/// control, the loop count and the ICC profile. A looping extension is written
+/// anew with the count alone. Comments, XMP, plain text (viewers do not draw
+/// it) and every other application or unknown extension are dropped.
+fn gif_extension_out(out: &mut Vec<u8>, label: u8, blocks: &[u8]) -> Result<(), StripError> {
+    match (label, blocks) {
+        // One block of exactly four bytes, then the terminator.
+        (0xF9, [4, _, _, _, _, 0]) => {
+            out.extend_from_slice(&[0x21, label]);
+            out.extend_from_slice(blocks);
+        }
+        (0xF9, _) => return Err(StripError::Malformed("bad GIF graphic control")),
+        (0xFF, [11, rest @ ..]) => match rest.split_at_checked(11) {
+            Some((b"ICCRGBG1012", _)) => {
+                out.extend_from_slice(&[0x21, label]);
+                out.extend_from_slice(blocks);
+            }
+            Some((id @ (b"NETSCAPE2.0" | b"ANIMEXTS1.0"), data)) => {
+                if let Some([low, high]) = gif_loop_count(data) {
+                    out.extend_from_slice(&[0x21, label, 11]);
+                    out.extend_from_slice(id);
+                    out.extend_from_slice(&[3, 1, low, high, 0]);
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    Ok(())
 }
 
 fn strip_gif(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
@@ -102,7 +135,7 @@ fn strip_gif(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
     let mut out = Vec::with_capacity(bytes.len());
     out.extend_from_slice(&bytes[..pos]);
     loop {
-        let (end, kept) = match bytes.get(pos) {
+        pos = match bytes.get(pos) {
             Some(0x3B) => {
                 // Anything after the trailer is not part of the image.
                 out.push(0x3B);
@@ -114,32 +147,35 @@ fn strip_gif(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
                     .ok_or(StripError::Malformed("truncated GIF image descriptor"))?;
                 // Descriptor, local colour table, LZW minimum code size.
                 let data = pos + 10 + gif_color_table(packed) + 1;
-                (gif_sub_blocks_end(bytes, data)?, true)
+                let end = gif_sub_blocks_end(bytes, data)?;
+                let image = bytes
+                    .get(pos..end)
+                    .ok_or(StripError::Malformed("GIF block runs past the end"))?;
+                out.extend_from_slice(image);
+                end
             }
             Some(0x21) => {
                 let label = *bytes
                     .get(pos + 1)
                     .ok_or(StripError::Malformed("truncated GIF extension"))?;
                 let end = gif_sub_blocks_end(bytes, pos + 2)?;
-                let blocks = bytes.get(pos + 2..end).unwrap_or_default();
-                (end, gif_extension_kept(label, blocks))
+                let blocks = bytes
+                    .get(pos + 2..end)
+                    .ok_or(StripError::Malformed("GIF block runs past the end"))?;
+                gif_extension_out(&mut out, label, blocks)?;
+                end
             }
             Some(_) => return Err(StripError::Malformed("unexpected GIF block")),
             None => return Err(StripError::Malformed("GIF ends before the trailer")),
         };
-        let block = bytes
-            .get(pos..end)
-            .ok_or(StripError::Malformed("GIF block runs past the end"))?;
-        if kept {
-            out.extend_from_slice(block);
-        }
-        pos = end;
     }
 }
 
-/// Cuts a BMP after its pixel data (and, for a V5 header, its embedded colour
-/// profile), where anything else could be appended. A BMP wrapping a JPEG or
-/// PNG, or naming a colour profile by its file path, is refused.
+/// Rebuilds a BMP from its headers (with channel masks), colour table, pixel
+/// rows and, for a V5 header, embedded colour profile, so nothing between or
+/// after them is copied. Only uncompressed pixels have a size the header
+/// proves: run-length encoded data and a wrapped JPEG or PNG are refused, as is
+/// a colour profile named by its file path.
 fn strip_bmp(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
     const FILE_HEADER: usize = 14;
     const PROFILE_LINKED: u32 = u32::from_be_bytes(*b"LINK");
@@ -168,50 +204,72 @@ fn strip_bmp(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
     if headers > bytes.len() as u64 || offset < headers {
         return Err(truncated);
     }
-    let (width, height, depth, compression, stated) = if header == 12 {
+    let (width, height, depth, compression, colors) = if header == 12 {
         let (width, height) = (u16_at(18)?, u16_at(20)?);
         (width.into(), height.into(), u16_at(24)?, 0, 0)
     } else {
         // A negative height means the rows run top down.
         let width = u32_at(18)?.cast_signed().unsigned_abs();
         let height = u32_at(22)?.cast_signed().unsigned_abs();
-        (width, height, u16_at(28)?, u32_at(30)?, u32_at(34)?)
+        (width, height, u16_at(28)?, u32_at(30)?, u32_at(46)?)
     };
-    let pixels = match compression {
-        // Uncompressed, with or without channel masks: rows of 4-byte units.
-        0 | 3 | 6 => (u64::from(width) * u64::from(depth))
-            .div_ceil(32)
-            .checked_mul(4)
-            .and_then(|row| row.checked_mul(height.into())),
-        // Run-length encoded: only the header knows the size.
-        1 | 2 if stated != 0 => Some(stated.into()),
-        1 | 2 => return Err(StripError::Malformed("BMP image size is missing")),
+    // Channel masks follow a 40-byte header; later headers hold them.
+    let masks = match (header, compression) {
+        (40, 3) => 12,
+        (40, 6) => 16,
+        (_, 0 | 3 | 6) => 0,
         _ => return Err(StripError::Unsupported),
     };
-    let mut end = pixels
-        .and_then(|pixels| offset.checked_add(pixels))
-        .ok_or(StripError::Malformed("BMP image size out of range"))?;
+    // Only indexed pixels need the colour table; an optional one is left out.
+    let entries = match depth {
+        1 | 4 | 8 if colors == 0 => 1 << depth,
+        1 | 4 | 8 if colors <= 1 << depth => colors,
+        1 | 4 | 8 => return Err(StripError::Malformed("BMP colour table too large")),
+        16 | 24 | 32 => 0,
+        _ => return Err(StripError::Unsupported),
+    };
+    let entry = if header == 12 { 3 } else { 4 };
+    let table_end = headers + masks + u64::from(entries) * entry;
+    if offset < table_end {
+        return Err(truncated);
+    }
+    let part = |start: u64, length: u64| {
+        let end = start.checked_add(length)?;
+        bytes.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
+    };
+    let past_end = StripError::Malformed("BMP data runs past the end");
+    // Uncompressed rows are padded to 4-byte units.
+    let pixels = (u64::from(width) * u64::from(depth))
+        .div_ceil(32)
+        .checked_mul(4)
+        .and_then(|row| row.checked_mul(height.into()))
+        .and_then(|length| part(offset, length))
+        .ok_or(past_end)?;
+    let mut out = part(0, table_end).ok_or(past_end)?.to_vec();
+    out.extend_from_slice(pixels);
+    // Reserved words, then where the pixels now start.
+    out[6..10].fill(0);
+    let to_u32 = |value: usize| u32::try_from(value).map_err(|_| past_end);
+    out[10..14].copy_from_slice(&to_u32(table_end as usize)?.to_le_bytes());
+    if entries == 0 && header != 12 {
+        out[46..50].fill(0);
+    }
     if header == 124 {
         match u32_at(FILE_HEADER + 56)? {
             PROFILE_LINKED => return Err(StripError::Unsupported),
             PROFILE_EMBEDDED => {
                 let at = u64::from(u32_at(FILE_HEADER + 112)?);
                 let size = u64::from(u32_at(FILE_HEADER + 116)?);
-                end = end.max(FILE_HEADER as u64 + at + size);
+                let profile = part(FILE_HEADER as u64 + at, size).ok_or(past_end)?;
+                let moved = to_u32(out.len() - FILE_HEADER)?;
+                out[FILE_HEADER + 112..FILE_HEADER + 116].copy_from_slice(&moved.to_le_bytes());
+                out.extend_from_slice(profile);
             }
             _ => {}
         }
     }
-    let end = usize::try_from(end)
-        .ok()
-        .filter(|end| *end <= bytes.len())
-        .ok_or(StripError::Malformed("BMP data runs past the end"))?;
-    let mut out = bytes[..end].to_vec();
-    if end < bytes.len() {
-        // The file size field follows the cut.
-        let size = u32::try_from(end).map_err(|_| StripError::Malformed("BMP too large"))?;
-        out[2..6].copy_from_slice(&size.to_le_bytes());
-    }
+    let size = to_u32(out.len())?;
+    out[2..6].copy_from_slice(&size.to_le_bytes());
     Ok(out)
 }
 
@@ -1193,7 +1251,7 @@ mod tests {
     }
 
     #[test]
-    fn bmp_is_cut_after_its_image_and_wrapped_files_are_refused() {
+    fn bmp_loses_what_follows_its_image_and_wrapped_files_are_refused() {
         let plain = bmp();
         assert_eq!(strip_metadata(&plain).unwrap(), plain);
         let mut input = plain.clone();
@@ -1211,6 +1269,7 @@ mod tests {
         // A V5 header that names a profile file.
         let mut linked = b"BM".to_vec();
         linked.resize(14 + 124 + 4, 0);
+        linked[2] = 142;
         linked[10..14].copy_from_slice(&138u32.to_le_bytes());
         linked[14..18].copy_from_slice(&124u32.to_le_bytes());
         linked[18] = 1;
@@ -1223,6 +1282,94 @@ mod tests {
         let mut huge = plain.clone();
         huge[18..30].fill(0xFF);
         assert!(strip_metadata(&huge).is_err());
+    }
+
+    #[test]
+    fn gif_extensions_that_are_kept_carry_nothing_extra() {
+        let plain = gif();
+        let find = |needle: &[u8]| {
+            plain
+                .windows(needle.len())
+                .position(|window| window == needle)
+                .unwrap()
+        };
+        // A second sub-block before the terminator of a graphic control.
+        let control = find(&[0x21, 0xF9, 4]) + 7;
+        let mut stuffed = plain[..control].to_vec();
+        stuffed.push(GPS.len() as u8);
+        stuffed.extend_from_slice(GPS);
+        stuffed.extend_from_slice(&plain[control..]);
+        assert!(matches!(
+            strip_metadata(&stuffed),
+            Err(StripError::Malformed(_))
+        ));
+        // More sub-blocks after the loop count: the count alone is kept.
+        let looping = find(b"NETSCAPE2.0") + 11 + 4;
+        let mut stuffed = plain[..looping].to_vec();
+        stuffed.push(GPS.len() as u8);
+        stuffed.extend_from_slice(GPS);
+        stuffed.extend_from_slice(&plain[looping..]);
+        let out = strip_metadata(&stuffed).unwrap();
+        assert_eq!(out, plain);
+        assert_eq!(gif_frames(&out), gif_frames(&plain));
+        // A looping extension without a count, and plain text.
+        let mut input = plain[..plain.len() - 1].to_vec();
+        input.extend(gif_extension(0xFF, &[b"ANIMEXTS1.0", GPS]));
+        input.extend(gif_extension(0x01, &[&[0; 12], GPS]));
+        input.push(0x3B);
+        assert_eq!(strip_metadata(&input).unwrap(), plain);
+    }
+
+    #[test]
+    fn bmp_leaves_out_what_lies_between_its_parts() {
+        let put = |bytes: &mut [u8], at: usize, value: usize| {
+            bytes[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
+        };
+        // Reserved words, and a gap between the headers and the pixels.
+        let plain = bmp();
+        let offset = u32::from_le_bytes(plain[10..14].try_into().unwrap()) as usize;
+        let mut gap = plain[..offset].to_vec();
+        gap.extend_from_slice(GPS);
+        gap.extend_from_slice(&plain[offset..]);
+        gap[6..10].copy_from_slice(b"HOME");
+        put(&mut gap, 10, offset + GPS.len());
+        let size = gap.len();
+        put(&mut gap, 2, size);
+        assert_eq!(pixels(&gap), pixels(&plain));
+        assert_eq!(strip_metadata(&gap).unwrap(), plain);
+        // A V5 1×1 image with gaps before the pixels and before the profile.
+        let mut v5 = b"BM".to_vec();
+        v5.resize(14 + 124, 0);
+        put(&mut v5, 14, 124);
+        v5[18] = 1;
+        v5[22] = 1;
+        v5[28] = 32;
+        v5[70..74].copy_from_slice(b"DEBM");
+        let mut tidy = v5.clone();
+        v5.extend_from_slice(GPS);
+        let pixels_at = v5.len();
+        put(&mut v5, 10, pixels_at);
+        v5.extend_from_slice(&[1, 2, 3, 4]);
+        v5.extend_from_slice(GPS);
+        let profile_at = v5.len() - 14;
+        put(&mut v5, 126, profile_at);
+        put(&mut v5, 130, 3);
+        v5.extend_from_slice(b"icc");
+        tidy.extend_from_slice(&[1, 2, 3, 4]);
+        tidy.extend_from_slice(b"icc");
+        let size = tidy.len();
+        put(&mut tidy, 2, size);
+        put(&mut tidy, 10, 138);
+        put(&mut tidy, 126, 138 + 4 - 14);
+        put(&mut tidy, 130, 3);
+        assert_eq!(strip_metadata(&v5).unwrap(), tidy);
+        // Run-length data can go on after its end marker.
+        for compression in [1u32, 2] {
+            let mut rle = plain.clone();
+            rle[28] = 8;
+            rle[30..34].copy_from_slice(&compression.to_le_bytes());
+            assert_eq!(strip_metadata(&rle), Err(StripError::Unsupported));
+        }
     }
 
     #[test]
