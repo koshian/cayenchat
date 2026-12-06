@@ -129,6 +129,23 @@ mod tests {
     }
 
     #[test]
+    fn a_bmp_is_named_and_typed_as_the_png_that_is_sent() {
+        // One 24-bit pixel behind a 40-byte header.
+        let mut bmp = vec![0; 58];
+        bmp[..2].copy_from_slice(b"BM");
+        for (at, value) in [(2, 58), (10, 54), (14, 40), (18, 1), (22, 1)] {
+            bmp[at] = value;
+        }
+        bmp[26] = 1;
+        bmp[28] = 24;
+        let (_, body) = ImgBb::new(Secret::new("key"))
+            .form(&attachment("home.bmp", &bmp))
+            .unwrap();
+        let sent = b"filename=\"image.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG";
+        assert!(body.windows(sent.len()).any(|window| window == sent));
+    }
+
+    #[test]
     fn the_avatar_editors_picture_keeps_its_fixed_name() {
         let jpeg = b"\xff\xd8\xff\xda\x00\x02\x01\xff\xd9".to_vec();
         let avatar = Attachment::avatar(jpeg, AttachmentSource::Drop).unwrap();

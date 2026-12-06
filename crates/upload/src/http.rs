@@ -7,7 +7,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use cayenchat_model::{attachment::Attachment, display};
+use cayenchat_model::{
+    attachment::{Attachment, ImageFormat},
+    display,
+};
 
 use crate::{
     NETWORK_CONNECTION_FAILED, NETWORK_HOST_NOT_FOUND, NETWORK_OTHER, NETWORK_REPLY_TOO_LARGE,
@@ -79,16 +82,21 @@ pub(crate) fn multipart(
     file: &str,
     attachment: &Attachment,
 ) -> Result<(String, Vec<u8>), UploadError> {
-    let (filename, bytes) = if provider.public_image_host {
+    let (filename, format, bytes) = if provider.public_image_host {
+        let bytes = strip_metadata(&attachment.bytes)?;
+        // Of what is sent: stripping turns a BMP into a PNG.
+        let format = ImageFormat::sniff(&bytes).unwrap_or(attachment.format);
         // Chosen here, never taken from the attachment's name.
         let stem = if attachment.avatar { "avatar" } else { "image" };
         (
-            Cow::Owned(format!("{stem}.{}", attachment.format.extension())),
-            Cow::Owned(strip_metadata(&attachment.bytes)?),
+            Cow::Owned(format!("{stem}.{}", format.extension())),
+            format,
+            Cow::Owned(bytes),
         )
     } else {
         (
             Cow::Borrowed(attachment.name.as_str()),
+            attachment.format,
             Cow::Borrowed(&attachment.bytes[..]),
         )
     };
@@ -132,7 +140,7 @@ pub(crate) fn multipart(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
             quoted(file),
             quoted(&filename),
-            attachment.format.media_type()
+            format.media_type()
         )
         .as_bytes(),
     );
