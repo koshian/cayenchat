@@ -141,7 +141,11 @@ one for avatars). It does not upload and does not use `upload` (`upload` uses it
 IRC's external image hosting: the `ExternalUploader` trait, provider
 registry, provider implementations (ImgBB) and a fake for tests. Reply URLs
 must pass `media::policy::publishable_url` before they reach a draft
-(`checked_url`). It is not
+(`checked_url`). `strip::strip_metadata` (#1277) removes metadata from JPEG
+and PNG without re-encoding (JPEG keeps only JFIF, ICC and Adobe segments;
+PNG drops `eXIf`, `tEXt`, `iTXt`, `zTXt`, `tIME`; data after EOI/IEND is
+dropped) and returns an error, never the original bytes, for a file whose
+structure cannot be read. It is not yet called by the upload path. It is not
 part of the IRC wire implementation and must not depend on GPUI or `irc`.
 Protocols with native media must not route through it.
 

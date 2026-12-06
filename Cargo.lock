@@ -1087,6 +1087,7 @@ dependencies = [
  "cayenchat-media",
  "cayenchat-model",
  "cayenchat-storage",
+ "image",
  "serde_json",
  "ureq",
 ]

@@ -22,6 +22,7 @@ use cayenchat_storage::Secret;
 
 mod http;
 mod imgbb;
+pub mod strip;
 pub mod testing;
 
 /// Static description of a hosting provider.
