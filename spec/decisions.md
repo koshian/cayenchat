@@ -5038,19 +5038,43 @@ stays in the app (D098); the command and any helper only hand text over.
   second signing/packaging and has the settings to read the default languages;
   the process is still its own, so it loads no model, GPUI or credentials.
   It watches the clipboard's change (macOS `NSPasteboard.changeCount`, polled
-  every 50 ms; Windows `AddClipboardFormatListener`), never the keyboard, so
-  no accessibility or input-monitoring permission is asked for. Only the
-  *count* of changes decides: when the clipboard changes twice within 500 ms
-  (`DoubleCopy`, fed one timed event per change), the text on the clipboard
-  at that moment is read once and handed over with
-  `ipc::open_panel` and the "translate and send" languages. The third change
-  starts over. It says nothing when the app is not running or cannot
-  translate.
+  every 50 ms; Windows `AddClipboardFormatListener`) and needs no
+  accessibility or input-monitoring permission. How a double copy is told
+  differs by system (below); at one, the text on the clipboard at that moment
+  is read once and handed over with `ipc::open_panel` and the "translate and
+  send" languages. The third copy starts over. It says nothing when the app
+  is not running or cannot translate.
+  **macOS:** the keyboard is never looked at. Only the *count* of changes
+  decides: the clipboard changes twice within 500 ms (`DoubleCopy`, fed one
+  timed event per change). A poll that finds the count moved by two or more
+  reports two changes (the last two are enough), each at the time of the poll.
+  **Windows (maintainer's decision, #1271):** one copy can send several
+  update messages (right-click menu copies opened the window too, #1179;
+  timing them differently did not help, #1267), and how many depends on the
+  program and on Windows' own features, so their number is not used and the
+  cause was not pursued (#1269). A change counts as a copy only if Ctrl and C
+  are both down when its message arrives (`GetAsyncKeyState`). After a first
+  one, the helper waits for C to be let go, looking every 10 ms, however many
+  messages come in, until 500 ms after the first and not later; not let go in
+  time starts over. A change with both down that arrived after C was seen let
+  go (not one still queued from the first press), within 500 ms of the first,
+  is the double copy (`DoubleCtrlC` in
+  `copy_helper/ctrl_c.rs`, which makes no Windows call and is tested on every
+  system). So changes while C stays down never fire, and Ctrl may stay down
+  between the two. No keyboard hook is set; of the keyboard only the state of
+  Ctrl and C is looked at, right after a copy (at the message and during that
+  wait). The cost, accepted: copying twice from a context or Edit menu does
+  not open the window, nor does Ctrl+Insert or another program's copy key, nor
+  a copy whose message arrives only after the keys are up.
+  Not chosen: grouping messages by the clipboard's owner (depends on the
+  programs installed) and making the hotkey the Windows default. macOS keeps
+  the count: no false opening was reported there, and looking at keys may need
+  the input-monitoring permission.
   **What it reads (maintainer's decision, #1179):** a single copy is never
   read, and neither are two copies further apart: the helper does not look at
-  the clipboard's content unless the count says it changed twice within the
-  interval. Two *different* texts copied within 500 ms therefore also open the
-  window (a person hardly does that; telling them apart would need the first
+  the clipboard's content before a double copy. Two *different* texts copied
+  within 500 ms therefore also open the window (a person hardly does that;
+  telling them apart would need the first
   text, and so a read of every ordinary copy, which was refused). At a double
   copy the text is read once, from the state at the second change, and kept
   nowhere: it is passed on to the app and to nothing else, never stored,
@@ -5062,30 +5086,23 @@ stays in the app (D098); the command and any helper only hand text over.
   block's size and NUL before converting; macOS checks the length before
   converting); the system's own copy of the data (delayed rendering, the
   native string) is out of the helper's hands. On macOS the secret markers and
-  the text come from one snapshot of the items. Information that needs no content (such as which program
-  made the changes) may sharpen the decision later, but no new permission may
-  be asked for it. The helper starts only with `--exit-with-stdin`, that is,
+  the text come from one snapshot of the items. No new permission may be asked
+  for the detection. The helper starts only with `--exit-with-stdin`, that is,
   only as the child of an app whose setting allows it; run by hand it
   refuses. On macOS each look at the pasteboard is its own autorelease pool
   (no run loop drains one in the helper).
   **The 0.5 s is a guide, kept simple (maintainer's decision, #1179).** The
-  promise is only that a single copy is never read. Two changes a little
+  promise is only that a single copy is never read. Two copies a little
   further apart than 0.5 s may still count (the polling and a stalled thread
   blur it), and the text read at a double copy is whatever is on the clipboard
   then: the second copy's, or one that came right after. No generation, count
   matching or re-check was added for this, as the text may not be used beyond
-  the limits above. Windows times each update message when it arrives at the
-  window procedure, on a thread that does nothing else (#1267), not by
-  `GetMessageTime`: that is the stamp of the last message taken from the
-  queue, and Microsoft's pages call `WM_CLIPBOARDUPDATE` both posted and sent.
-  The old timing was not why a single copy opened the window on a user's
-  Windows: it still did with this change, so the promise above is not yet kept
-  everywhere. More than one update message for one copy is the likely but
-  unmeasured explanation; #1269 measures it before the detection is decided
-  again. The Windows queue is bounded (16): a change that does not fit is
-  dropped. On macOS a poll that finds the count moved by two or more reports
-  two changes (the last two are enough), each at the time of the poll.
-  The same language on both sides still opens the window (it shows the
+  the limits above. Windows times each update message, and looks at the keys,
+  when it arrives at the window procedure, on a thread that does nothing else
+  (#1267), not by `GetMessageTime`: that is the stamp of the last message
+  taken from the queue, and Microsoft's pages call `WM_CLIPBOARDUPDATE` both
+  posted and sent. The Windows queue is bounded (16): a change that does not
+  fit is dropped. The same language on both sides still opens the window (it shows the
   original as it is), and a test build's helper gets the app's
   `CAYENCHAT_TEST_DIR` so it finds the same settings and socket.
   **Its own key (maintainer's decision, #1179).** The default stays the

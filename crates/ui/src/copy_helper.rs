@@ -4,19 +4,25 @@
 //! `cayenchat copy-helper` is a small process of its own, started by the
 //! running app while the translation and the helper's switch are on. It
 //! watches the system clipboard for changes (macOS's change count, Windows'
-//! clipboard update message), never the keyboard, so no accessibility or
-//! input-monitoring permission is asked for. When the clipboard changes twice
-//! within [`INTERVAL`], it hands the text then on it to the running app over
-//! the translation socket, which opens the translation window with it. It
-//! loads no model and starts no window, and does nothing when the app is not
-//! running.
+//! clipboard update message). When it sees a double copy, it hands the text
+//! then on the clipboard to the running app over the translation socket, which
+//! opens the translation window with it. It loads no model and starts no
+//! window, and does nothing when the app is not running.
 //!
-//! What it reads: nothing, until the clipboard has changed twice within
-//! [`INTERVAL`]. A single copy, or two copies further apart, is never looked
-//! at (the detection uses only the count of changes). At the second change the
-//! text is read once, and only if it is within the app's limit and not marked
-//! secret by the copying program (password managers); it is passed on to the
-//! app and nothing else. Nothing is stored, logged or printed.
+//! A double copy is, on macOS, two changes of the clipboard within
+//! [`INTERVAL`]; the keyboard is never looked at. On Windows, where one copy
+//! can change the clipboard several times, it is Ctrl+C twice within
+//! [`INTERVAL`] (`copy_helper/ctrl_c.rs`): of the keyboard only the state of
+//! Ctrl and C is looked at, right after a copy (when the clipboard changes,
+//! and until C is let go, for at most [`INTERVAL`]). No keyboard hook is set
+//! and no other key is seen, and no accessibility or input-monitoring
+//! permission is asked for on either system.
+//!
+//! What it reads of the clipboard: nothing, until a double copy. A single
+//! copy, or two copies further apart, is never looked at. At the second copy
+//! the text is read once, and only if it is within the app's limit and not
+//! marked secret by the copying program (password managers); it is passed on
+//! to the app and nothing else. Nothing is stored, logged or printed.
 //!
 //! With `--key` the helper does not watch the clipboard at all: it registers
 //! the key as a global hotkey (macOS `RegisterEventHotKey`, Windows
@@ -35,6 +41,8 @@ use crate::translate_pair::system_language;
 
 mod hotkey;
 pub(crate) use hotkey::Hotkey;
+#[cfg(any(target_os = "windows", test))]
+mod ctrl_c;
 
 #[cfg(target_os = "macos")]
 #[path = "copy_helper/macos.rs"]
@@ -71,7 +79,7 @@ mod platform {
     }
 }
 
-/// How close two changes of the clipboard must be to count as a double copy.
+/// How close two copies must be to count as a double copy.
 pub const INTERVAL: Duration = Duration::from_millis(500);
 
 /// The argument that makes the helper end when its standard input does, which
@@ -89,6 +97,20 @@ pub(crate) trait Source {
     /// the watching is over. Looks at no content.
     fn next_change(&mut self) -> Option<Instant>;
 
+    /// Waits for the next double copy; false when the watching is over. Looks
+    /// at no content. Here [`DoubleCopy`] over the changes; Windows has its
+    /// own way.
+    fn next_double_copy(&mut self) -> bool {
+        // A double copy ends the sequence, so each wait starts afresh.
+        let mut detector = DoubleCopy::new();
+        while let Some(at) = self.next_change() {
+            if detector.changed(at) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The text on the clipboard now: `None` when there is none, when the
     /// program that copied it marked it as secret or when it is over the
     /// limit. Called only at a double copy; it may be the text of a copy that
@@ -96,9 +118,9 @@ pub(crate) trait Source {
     fn read(&mut self) -> Option<String>;
 }
 
-/// Tells a double copy from single ones: two changes of the clipboard within
-/// [`INTERVAL`] (about: a time is when the helper saw the change, at Windows'
-/// update message or macOS's poll).
+/// Tells a double copy from single ones by the changes alone (macOS): two
+/// changes of the clipboard within [`INTERVAL`] (about: a time is when the
+/// helper's poll saw the change).
 #[derive(Default)]
 pub(crate) struct DoubleCopy {
     previous: Option<Instant>,
@@ -129,11 +151,8 @@ fn usable(text: &str) -> bool {
 /// Watches `source` and calls `fire` with the text of each double copy. The
 /// text is read only then.
 pub(crate) fn watch(source: &mut (impl Source + ?Sized), mut fire: impl FnMut(String)) {
-    let mut detector = DoubleCopy::new();
-    while let Some(at) = source.next_change() {
-        if detector.changed(at)
-            && let Some(text) = source.read().filter(|text| usable(text))
-        {
+    while source.next_double_copy() {
+        if let Some(text) = source.read().filter(|text| usable(text)) {
             fire(text);
         }
     }

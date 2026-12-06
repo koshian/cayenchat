@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::ctrl_c::{DoubleCtrlC, Keys, next_double};
 use super::*;
 
 fn at(start: Instant, millis: u64) -> Instant {
@@ -45,6 +46,209 @@ fn a_third_change_starts_over() {
     assert!(detector.changed(at(start, 100)));
     assert!(!detector.changed(at(start, 200)));
     assert!(detector.changed(at(start, 300)));
+}
+
+/// Ctrl and C as given.
+fn keys(control: bool, c: bool) -> Keys {
+    Keys { control, c }
+}
+
+/// Feeds the Windows detector `(millis, control, c, change)`: a change of the
+/// clipboard, or a look at the keys. The times of the double copies.
+fn ctrl_c(steps: &[(u64, bool, bool, bool)]) -> Vec<u64> {
+    let start = Instant::now();
+    let mut detector = DoubleCtrlC::default();
+    let mut fired = Vec::new();
+    for &(millis, control, c, change) in steps {
+        if !change {
+            detector.looked(at(start, millis), keys(control, c));
+        } else if detector.changed(at(start, millis), keys(control, c)) {
+            fired.push(millis);
+        }
+    }
+    fired
+}
+
+const CHANGE: bool = true;
+const LOOK: bool = false;
+
+#[test]
+fn ctrl_c_twice_within_the_interval_fires() {
+    // Ctrl stays down; C is let go between the two.
+    let steps = [
+        (0, true, true, CHANGE),
+        (60, true, false, LOOK),
+        (500, true, true, CHANGE),
+    ];
+    assert_eq!(ctrl_c(&steps), [500]);
+    // Both let go between the two.
+    let steps = [
+        (0, true, true, CHANGE),
+        (60, false, false, LOOK),
+        (300, true, true, CHANGE),
+    ];
+    assert_eq!(ctrl_c(&steps), [300]);
+}
+
+#[test]
+fn the_changes_of_one_press_never_fire() {
+    let steps = [
+        (0, true, true, CHANGE),
+        (1, true, true, CHANGE),
+        (10, true, true, LOOK),
+        (20, true, true, CHANGE),
+        (60, true, false, LOOK),
+        // Late ones of the same copy, with C or both keys up.
+        (70, true, false, CHANGE),
+        (80, false, false, CHANGE),
+    ];
+    assert!(ctrl_c(&steps).is_empty());
+}
+
+#[test]
+fn a_copy_without_both_keys_is_not_counted() {
+    // From a menu: no keys, or only one of them.
+    for (control, c) in [(false, false), (true, false), (false, true)] {
+        let steps = [(0, control, c, CHANGE), (200, control, c, CHANGE)];
+        assert!(ctrl_c(&steps).is_empty());
+        // Nor is it the second copy after a Ctrl+C.
+        let steps = [
+            (0, true, true, CHANGE),
+            (60, false, false, LOOK),
+            (200, control, c, CHANGE),
+        ];
+        assert!(ctrl_c(&steps).is_empty());
+    }
+}
+
+#[test]
+fn ctrl_c_further_apart_does_not_fire_and_counts_as_a_first() {
+    let steps = [
+        (0, true, true, CHANGE),
+        (60, true, false, LOOK),
+        (501, true, true, CHANGE),
+        (560, true, false, LOOK),
+        (700, true, true, CHANGE),
+    ];
+    assert_eq!(ctrl_c(&steps), [700]);
+}
+
+#[test]
+fn c_held_past_the_interval_starts_over() {
+    let steps = [
+        (0, true, true, CHANGE),
+        (500, true, true, LOOK),
+        (510, true, true, LOOK),
+        // C let go only now: the copy at 0 is forgotten.
+        (520, true, false, LOOK),
+        (530, true, true, CHANGE),
+        (560, true, false, LOOK),
+        (600, true, true, CHANGE),
+    ];
+    assert_eq!(ctrl_c(&steps), [600]);
+}
+
+#[test]
+fn a_third_ctrl_c_starts_over() {
+    let steps = [
+        (0, true, true, CHANGE),
+        (30, true, false, LOOK),
+        (100, true, true, CHANGE),
+        (130, true, false, LOOK),
+        (200, true, true, CHANGE),
+        (230, true, false, LOOK),
+        (300, true, true, CHANGE),
+    ];
+    assert_eq!(ctrl_c(&steps), [100, 300]);
+}
+
+#[test]
+fn a_change_from_before_c_was_seen_let_go_is_not_the_second() {
+    let steps = [
+        (0, true, true, CHANGE),
+        (20, true, false, LOOK),
+        // Taken after the look, but it came while C was still down.
+        (12, true, true, CHANGE),
+        (20, true, true, CHANGE),
+        (100, true, true, CHANGE),
+    ];
+    assert_eq!(ctrl_c(&steps), [100]);
+}
+
+#[test]
+fn the_keys_are_not_looked_at_without_a_first_copy_or_after_its_interval() {
+    let start = Instant::now();
+    // Copies from a menu never ask for the keys.
+    let (sender, changes) = std::sync::mpsc::sync_channel(4);
+    sender.send((start, keys(false, false))).unwrap();
+    sender.send((start, keys(false, false))).unwrap();
+    drop(sender);
+    assert!(!next_double(
+        &changes,
+        || panic!("looked at the keys"),
+        || start
+    ));
+
+    // Nor does a first copy that is taken up only after its interval.
+    let (sender, changes) = std::sync::mpsc::sync_channel(4);
+    sender.send((start, keys(true, true))).unwrap();
+    drop(sender);
+    assert!(!next_double(
+        &changes,
+        || panic!("looked at the keys"),
+        || at(start, 600)
+    ));
+}
+
+/// Runs the Windows wait on a clock of its own, which moves 2 ms each time it
+/// is asked; each time a change comes in too, so that one is always there.
+/// Ctrl is down throughout and C when `c` says so. Whether it fired, and when
+/// the keys were looked at.
+fn waited(c: impl Fn(u64) -> bool) -> (bool, Vec<u64>) {
+    let start = Instant::now();
+    let now = std::cell::Cell::new(0);
+    // Room for all that come: none is dropped here.
+    let (sender, changes) = std::sync::mpsc::sync_channel(1024);
+    let mut sender = Some(sender);
+    let mut looks = Vec::new();
+    let fired = next_double(
+        &changes,
+        || {
+            looks.push(now.get());
+            keys(true, c(now.get()))
+        },
+        || {
+            let time = now.get() + 2;
+            now.set(time);
+            if time > 1000 {
+                // The changes are over.
+                sender = None;
+            }
+            if let Some(sender) = &sender {
+                sender
+                    .try_send((at(start, time), keys(true, c(time))))
+                    .unwrap();
+            }
+            at(start, time)
+        },
+    );
+    (fired, looks)
+}
+
+#[test]
+fn changes_that_keep_coming_do_not_put_off_the_looks() {
+    // C let go from 30 ms to 60 ms, and then pressed again.
+    let (fired, looks) = waited(|time| !(30..60).contains(&time));
+    assert!(fired);
+    assert!(looks.windows(2).all(|pair| pair[1] - pair[0] <= 16));
+    assert!(looks.iter().any(|time| (30..60).contains(time)));
+}
+
+#[test]
+fn changes_waiting_from_before_c_was_let_go_do_not_fire() {
+    let (fired, looks) = waited(|time| time < 30);
+    assert!(!fired);
+    assert!(!looks.is_empty());
 }
 
 /// A clipboard that records every read.

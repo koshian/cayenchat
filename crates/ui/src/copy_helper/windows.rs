@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The Windows clipboard: `WM_CLIPBOARDUPDATE`, sent to a hidden message-only
 //! window after `AddClipboardFormatListener`. The message says only that
-//! something was copied; no content is looked at until the clipboard has
-//! changed twice within the interval, and then not if the copying program excluded it from
-//! monitoring (password managers do).
+//! something was copied; whether it was by Ctrl+C is told by the state of
+//! those two keys (`GetAsyncKeyState`, no hook; `ctrl_c.rs`). No content is
+//! looked at until a double copy, and then not if the copying program excluded
+//! it from monitoring (password managers do).
 
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
@@ -18,7 +19,8 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
+    GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, VK_C,
+    VK_CONTROL,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
@@ -27,6 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use cayenchat_translate::MAX_INPUT_BYTES;
 
+use super::ctrl_c::{self, Keys};
 use super::{Hotkey, Source, hotkey::windows_code};
 
 const CF_UNICODETEXT: u32 = 13;
@@ -38,10 +41,26 @@ const QUEUE: usize = 16;
 
 /// The window procedure has no user data, and there is one watcher per
 /// process.
-static CHANGES: OnceLock<SyncSender<Instant>> = OnceLock::new();
+static CHANGES: OnceLock<SyncSender<(Instant, Keys)>> = OnceLock::new();
 
+/// The changes of the clipboard, each with its time and the keys then.
 pub(super) struct Clipboard {
-    changes: Receiver<Instant>,
+    changes: Receiver<(Instant, Keys)>,
+}
+
+/// The presses of the hotkey.
+pub(super) struct Presses {
+    presses: Receiver<Instant>,
+}
+
+/// Whether Ctrl and C are down now. The only keys that are looked at.
+fn keys() -> Keys {
+    // SAFETY: takes a key code and returns its state; the high bit is "down".
+    let down = |key: u16| unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
+    Keys {
+        control: down(VK_CONTROL),
+        c: down(VK_C),
+    }
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -51,10 +70,11 @@ fn wide(text: &str) -> Vec<u16> {
 unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if message == WM_CLIPBOARDUPDATE {
         if let Some(sender) = CHANGES.get() {
-            // Each change at the time it arrives here; the content is not
-            // looked at. Not `GetMessageTime`: that is the stamp of the last
-            // message taken from the queue, which this one may not be (D102).
-            let _ = sender.try_send(Instant::now());
+            // Each change with the time it arrives here and the keys then;
+            // the content is not looked at. Not `GetMessageTime`: that is the
+            // stamp of the last message taken from the queue, which this one
+            // may not be (D102).
+            let _ = sender.try_send((Instant::now(), keys()));
         }
         return 0;
     }
@@ -123,7 +143,7 @@ pub(super) fn source() -> Result<Clipboard, String> {
 /// Waits for `key` pressed, anywhere: `RegisterHotKey` on a thread of its own
 /// that has the message loop the press is posted to. It takes no permission,
 /// and sees no other key. The reports are the presses.
-pub(super) fn hotkey_source(key: &Hotkey) -> Result<Clipboard, String> {
+pub(super) fn hotkey_source(key: &Hotkey) -> Result<Presses, String> {
     let code = windows_code(&key.key).ok_or_else(|| "that key cannot be used".to_owned())?;
     let mut modifiers = MOD_NOREPEAT;
     for (held, flag) in [
@@ -136,7 +156,7 @@ pub(super) fn hotkey_source(key: &Hotkey) -> Result<Clipboard, String> {
             modifiers |= flag;
         }
     }
-    let (sender, changes) = sync_channel(QUEUE);
+    let (sender, presses) = sync_channel(QUEUE);
     let (ready, started) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         // SAFETY: plain Win32 calls on this thread, whose queue receives the
@@ -160,12 +180,26 @@ pub(super) fn hotkey_source(key: &Hotkey) -> Result<Clipboard, String> {
     started
         .recv()
         .map_err(|_| "could not register the key".to_owned())??;
-    Ok(Clipboard { changes })
+    Ok(Presses { presses })
 }
 
 impl Source for Clipboard {
     fn next_change(&mut self) -> Option<Instant> {
-        self.changes.recv().ok()
+        self.changes.recv().ok().map(|(at, _)| at)
+    }
+
+    fn next_double_copy(&mut self) -> bool {
+        ctrl_c::next_double(&self.changes, keys, Instant::now)
+    }
+
+    fn read(&mut self) -> Option<String> {
+        read()
+    }
+}
+
+impl Source for Presses {
+    fn next_change(&mut self) -> Option<Instant> {
+        self.presses.recv().ok()
     }
 
     fn read(&mut self) -> Option<String> {
