@@ -2,13 +2,16 @@
 //! HTTP pieces shared by providers: an agent with upload-appropriate limits,
 //! multipart encoding, and sanitized transport errors.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    borrow::Cow,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use cayenchat_model::{attachment::Attachment, display};
 
 use crate::{
     NETWORK_CONNECTION_FAILED, NETWORK_HOST_NOT_FOUND, NETWORK_OTHER, NETWORK_REPLY_TOO_LARGE,
-    NETWORK_TIMEOUT, UploadError,
+    NETWORK_TIMEOUT, ProviderInfo, UploadError, strip::strip_metadata,
 };
 
 /// Replies are small JSON documents; anything larger is not trusted.
@@ -65,18 +68,34 @@ fn network_error(error: &ureq::Error) -> String {
 /// Encodes text `fields` followed by the attachment as file field `file`.
 /// Returns the Content-Type header and the body. The boundary is chosen so it
 /// does not occur in the image data.
+///
+/// This is the gate for what leaves the computer: for a
+/// [`public_image_host`](ProviderInfo::public_image_host) the image goes
+/// without its metadata and as `image.<ext>`, or not at all.
 pub(crate) fn multipart(
+    provider: &ProviderInfo,
     fields: &[(&str, &str)],
     file: &str,
     attachment: &Attachment,
-) -> (String, Vec<u8>) {
+) -> Result<(String, Vec<u8>), UploadError> {
+    let (filename, bytes) = if provider.public_image_host {
+        (
+            Cow::Owned(format!("image.{}", attachment.format.extension())),
+            Cow::Owned(strip_metadata(&attachment.bytes)?),
+        )
+    } else {
+        (
+            Cow::Borrowed(attachment.name.as_str()),
+            Cow::Borrowed(&attachment.bytes[..]),
+        )
+    };
     let mut seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|time| time.as_nanos())
         .unwrap_or_default();
     let boundary = loop {
         let candidate = format!("----CayenChatBoundary{seed:032x}");
-        if !contains(&attachment.bytes, candidate.as_bytes()) {
+        if !contains(&bytes, candidate.as_bytes()) {
             break candidate;
         }
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -93,7 +112,7 @@ pub(crate) fn multipart(
             })
             .collect()
     };
-    let mut body = Vec::with_capacity(attachment.bytes.len() + 512);
+    let mut body = Vec::with_capacity(bytes.len() + 512);
     for (name, value) in fields {
         body.extend_from_slice(
             format!(
@@ -109,14 +128,14 @@ pub(crate) fn multipart(
         format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
             quoted(file),
-            quoted(&attachment.name),
+            quoted(&filename),
             attachment.format.media_type()
         )
         .as_bytes(),
     );
-    body.extend_from_slice(&attachment.bytes);
+    body.extend_from_slice(&bytes);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    (format!("multipart/form-data; boundary={boundary}"), body)
+    Ok((format!("multipart/form-data; boundary={boundary}"), body))
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -134,6 +153,7 @@ pub(crate) fn display_message(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::FAKE_PROVIDER;
     use cayenchat_model::attachment::AttachmentSource;
 
     #[test]
@@ -156,7 +176,10 @@ mod tests {
             AttachmentSource::Clipboard,
         )
         .unwrap();
-        let (content_type, body) = multipart(&[("key", "k1")], "image", &attachment);
+        // Not a public image host: the bytes and the name go as they are,
+        // even though these bytes could not be stripped.
+        let (content_type, body) =
+            multipart(&FAKE_PROVIDER, &[("key", "k1")], "image", &attachment).unwrap();
         let boundary = content_type
             .strip_prefix("multipart/form-data; boundary=")
             .unwrap();
@@ -164,7 +187,7 @@ mod tests {
         assert!(text.starts_with(&format!("--{boundary}\r\n")));
         assert!(text.contains("name=\"key\"\r\n\r\nk1\r\n"));
         assert!(text.contains("name=\"image\"; filename=\"a_b.png\""));
-        assert!(text.contains("Content-Type: image/png\r\n\r\n\u{fffd}PNG"));
+        assert!(text.contains("Content-Type: image/png\r\n\r\n\u{fffd}PNG\r\n\u{1a}\nDATA\r\n--"));
         assert!(text.ends_with(&format!("\r\n--{boundary}--\r\n")));
         assert_eq!(display_message("a\r\nb"), "a  b");
         assert_eq!(

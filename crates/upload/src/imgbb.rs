@@ -28,6 +28,7 @@ pub const INFO: ProviderInfo = ProviderInfo {
     // The API documents "up to 32 MB"; imgbb.com's configuration states
     // 32,000,000 bytes.
     max_bytes: 32_000_000,
+    public_image_host: true,
 };
 const ENDPOINT: &str = "https://api.imgbb.com/1/upload";
 /// ImgBB's error code for an invalid API key.
@@ -45,6 +46,11 @@ impl ImgBb {
             agent: http::agent(),
         }
     }
+
+    /// The request body for `attachment`.
+    fn form(&self, attachment: &Attachment) -> Result<(String, Vec<u8>), UploadError> {
+        http::multipart(&INFO, &[("key", self.key.expose())], "image", attachment)
+    }
 }
 
 impl ExternalUploader for ImgBb {
@@ -53,8 +59,7 @@ impl ExternalUploader for ImgBb {
     }
 
     fn upload(&self, attachment: &Attachment) -> Result<UploadedImage, UploadError> {
-        let form = http::multipart(&[("key", self.key.expose())], "image", attachment);
-        let (status, body) = http::post_form(&self.agent, ENDPOINT, form)?;
+        let (status, body) = http::post_form(&self.agent, ENDPOINT, self.form(attachment)?)?;
         interpret(status, &body)
     }
 }
@@ -100,6 +105,47 @@ fn interpret(status: u16, body: &str) -> Result<UploadedImage, UploadError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cayenchat_model::attachment::AttachmentSource;
+
+    fn attachment(name: &str, bytes: &[u8]) -> Attachment {
+        Attachment::image(Some(name), bytes.to_vec(), AttachmentSource::Drop).unwrap()
+    }
+
+    #[test]
+    fn the_request_carries_no_metadata_and_no_file_name() {
+        // SOI, Exif, a comment, a scan and EOI.
+        let jpeg = b"\xff\xd8\xff\xe1\x00\x0bExif\0\0GPS\
+            \xff\xfe\x00\x06home\xff\xda\x00\x02\x01\xff\xd9";
+        let (_, body) = ImgBb::new(Secret::new("key"))
+            .form(&attachment("IMG_20261205_home.jpg", jpeg))
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("name=\"image\"; filename=\"image.jpg\""));
+        for gone in ["Exif", "GPS", "home", "IMG_2026"] {
+            assert!(!text.contains(gone), "{gone}");
+        }
+        let sent = b"\xff\xd8\xff\xda\x00\x02\x01\xff\xd9\r\n--";
+        assert!(body.windows(sent.len()).any(|window| window == sent));
+    }
+
+    #[test]
+    fn files_that_cannot_be_cleaned_are_not_sent() {
+        // `upload` fails before the request, so this test stays offline.
+        let uploader = ImgBb::new(Secret::new("key"));
+        for (bytes, reason) in [
+            (
+                &b"\xff\xd8\xff\xe1\x00\x40Exif"[..],
+                crate::NOT_SENT_DAMAGED,
+            ),
+            (b"II*\0\x08\0\0\0GPS", crate::NOT_SENT_FORMAT),
+            (b"\0\0\0\x14ftypheic\0\0\0\0mif1", crate::NOT_SENT_FORMAT),
+        ] {
+            assert_eq!(
+                uploader.upload(&attachment("a", bytes)),
+                Err(UploadError::NotSent(reason.into()))
+            );
+        }
+    }
 
     #[test]
     fn replies_map_to_links_or_errors() {

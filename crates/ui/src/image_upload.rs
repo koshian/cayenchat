@@ -197,6 +197,7 @@ pub(crate) fn upload_in_background(
                 UploadError::Authentication => UploadFailure::Authentication,
                 UploadError::Rejected(reason) => UploadFailure::Rejected(reason),
                 UploadError::Network(reason) => UploadFailure::Network(reason),
+                UploadError::NotSent(reason) => UploadFailure::NotSent(reason),
             })
     })
 }
@@ -213,6 +214,7 @@ pub(crate) fn upload_failure_text(
             i18n.upload_failed_rejected(provider, &i18n.reason(error))
         }
         UploadFailure::Authentication => i18n.upload_reconnect_title(provider),
+        UploadFailure::NotSent(error) => i18n.upload_failed_not_sent(provider, &i18n.reason(error)),
     }
 }
 
@@ -926,6 +928,30 @@ mod tests {
         assert!(title.starts_with("Upload this image to ImgBB"), "{title}");
         cx.simulate_prompt_answer("Cancel");
         assert!(noted());
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn an_image_that_cannot_be_cleaned_is_reported_and_not_sent(cx: &mut TestAppContext) {
+        // The real ImgBB uploader: it refuses before any request is made.
+        let file = crate::settings_file::TestFile::with(&crate::settings_with_channels("#a"));
+        let (_, input, store, cx) = open_chat(cx, None, Some("imgbb"));
+        store
+            .set(&SecretKey::uploader_token("imgbb"), &Secret::new("token"))
+            .unwrap();
+        cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
+            ImageFormat::Tiff,
+            b"II*\0\x08\0\0\0".to_vec(),
+        )));
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Upload");
+        cx.run_until_parked();
+        let (_, detail) = cx.pending_prompt().expect("failure dialog");
+        assert!(detail.contains("not sent to ImgBB"), "{detail}");
+        assert!(detail.contains("convert it to JPEG or PNG"), "{detail}");
+        assert_eq!(draft(&input, cx), "");
+        cx.simulate_prompt_answer("Close");
         drop(file);
     }
 

@@ -59,6 +59,8 @@ pub enum UploadFailure {
     Authentication,
     Rejected(String),
     Network(String),
+    /// Nothing left the computer; the text says why.
+    NotSent(String),
 }
 
 /// The result of an upload the caller finished.

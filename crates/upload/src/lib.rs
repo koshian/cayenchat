@@ -36,6 +36,10 @@ pub struct ProviderInfo {
     pub setup_url: &'static str,
     /// Largest upload the provider accepts, in bytes.
     pub max_bytes: usize,
+    /// Whether the upload becomes an image anyone with the link can fetch.
+    /// Such a host gets no metadata and no file name: `http::multipart`
+    /// strips the image and names it `image.<ext>`, or sends nothing.
+    pub public_image_host: bool,
 }
 
 /// Providers available for selection.
@@ -70,6 +74,25 @@ pub enum UploadError {
     /// The request did not complete. The text is one of the `NETWORK_*`
     /// constants, which the UI replaces with its own translation.
     Network(String),
+    /// Nothing was sent because the metadata could not be removed. The text
+    /// is one of the `NOT_SENT_*` constants, which the UI translates.
+    NotSent(String),
+}
+
+pub const NOT_SENT_FORMAT: &str = "metadata such as the location cannot be removed from this image format; \
+     convert it to JPEG or PNG";
+pub const NOT_SENT_DAMAGED: &str = "the image file is damaged, so its metadata cannot be removed";
+
+impl From<strip::StripError> for UploadError {
+    fn from(error: strip::StripError) -> Self {
+        Self::NotSent(
+            match error {
+                strip::StripError::Unsupported => NOT_SENT_FORMAT,
+                strip::StripError::Malformed(_) => NOT_SENT_DAMAGED,
+            }
+            .into(),
+        )
+    }
 }
 
 pub const NETWORK_TIMEOUT: &str = "the request timed out";
@@ -83,7 +106,7 @@ impl fmt::Display for UploadError {
         match self {
             Self::Authentication => f.write_str("the account credential was not accepted"),
             Self::Rejected(reason) => f.write_str(reason),
-            Self::Network(reason) => f.write_str(reason),
+            Self::Network(reason) | Self::NotSent(reason) => f.write_str(reason),
         }
     }
 }

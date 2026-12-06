@@ -411,7 +411,8 @@ Rejected first providers:
   access tokens expire after a month and refreshing needs the client secret.
 
 Adding a provider: a module in `crates/upload` using the shared `http`
-helpers, an entry in `providers()` (ID, name, setup URL, size limit) and
+helpers, an entry in `providers()` (ID, name, setup URL, size limit, whether
+it is a public image host, D109) and
 `connect()`, and an `image_setup_<id>` locale string. HTTP uses `ureq` 3
 (blocking, rustls/ring, no redirects, 64 KiB reply limit) on GPUI's background
 executor.
@@ -5540,3 +5541,27 @@ writes both the JIS and the CP932 character with one code.
   serves both directions and no new one is maintained.
 - **Tests.** nkf 2.1.5's output is written into a table test in `irc-proto`;
   nkf is not a dependency.
+
+## D109 — Public image hosts get no metadata and no file name (#1279)
+
+**Status:** Accepted
+
+An image uploaded to a public host is readable by everyone who sees the link,
+so for a provider marked `ProviderInfo::public_image_host` (ImgBB) the request
+carries neither metadata nor the local file name. The gate is
+`upload::http::multipart`; it runs on the background executor with the upload.
+Nothing is re-encoded. A host meant to pass files on unchanged (a future
+FILEHOST) leaves the mark off.
+
+- JPEG, PNG, WebP: stripped (#1277, #1278).
+- GIF: stripped; it can carry XMP and comments, and is common enough that
+  refusing it would be a loss.
+- BMP: it has no metadata blocks, and a Windows clipboard image can arrive as
+  one, so it is sent, cut after the image.
+- TIFF, HEIC/HEIF, AVIF: they can carry a location, and removing it means
+  rewriting offsets inside the container, so they are refused with the advice
+  to convert to JPEG or PNG. This includes iPhone photos dragged from macOS
+  Photos in HEIC, and a clipboard that offers only TIFF.
+
+The avatar upload goes through the same gate: its re-encoded PNG is unchanged
+but is now named `image.png`.
