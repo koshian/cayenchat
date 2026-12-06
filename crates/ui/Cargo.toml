@@ -100,7 +100,7 @@ demo = ["cayenchat-storage/test-build", "preview-fixture"]
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 tempfile = "3"
 
 # The same systems as `cfg(unix_desktop)` in build.rs, which cannot be used here.

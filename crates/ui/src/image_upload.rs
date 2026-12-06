@@ -20,7 +20,7 @@ use cayenchat_upload::{ExternalUploader, UploadError};
 use gpui::{prelude::*, *};
 
 use crate::{
-    ChatWindow, SettingsTab, input,
+    ChatWindow, SettingsTab, heic, input,
     localization::Localizer,
     notices::{Notice, Origin},
     secrets, settings_file,
@@ -189,18 +189,35 @@ pub(crate) fn upload_in_background(
     job: UploadJob,
     cx: &App,
 ) -> Task<Result<String, UploadFailure>> {
-    cx.background_spawn(async move {
-        uploader
-            .upload(&job.attachment)
-            .map(|image| image.url)
-            .map_err(|error| match error {
-                UploadError::Authentication => UploadFailure::Authentication,
-                UploadError::Rejected(reason) => UploadFailure::Rejected(reason),
-                UploadError::Network(reason) => UploadFailure::Network(reason),
-                UploadError::NotSent(reason) => UploadFailure::NotSent(reason),
-                UploadError::TooLarge { limit } => UploadFailure::TooLarge { limit },
-            })
-    })
+    cx.background_spawn(async move { upload(&*uploader, job.attachment, heic::to_jpeg) })
+}
+
+/// Uploads `attachment`, blocking. A HEIC/HEIF picture bound for a public
+/// image host is converted to JPEG first (D109). One that cannot be converted
+/// goes on as it is, and the host's gate refuses it with the advice to convert
+/// it; the converted one passes the same gate as any JPEG.
+fn upload(
+    uploader: &dyn ExternalUploader,
+    mut attachment: Attachment,
+    to_jpeg: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> Result<String, UploadFailure> {
+    if uploader.provider().public_image_host
+        && matches!(attachment.format, ImageFormat::Heic | ImageFormat::Heif)
+        && let Some(jpeg) = to_jpeg(&attachment.bytes)
+    {
+        attachment.format = ImageFormat::Jpeg;
+        attachment.bytes = jpeg.into();
+    }
+    uploader
+        .upload(&attachment)
+        .map(|image| image.url)
+        .map_err(|error| match error {
+            UploadError::Authentication => UploadFailure::Authentication,
+            UploadError::Rejected(reason) => UploadFailure::Rejected(reason),
+            UploadError::Network(reason) => UploadFailure::Network(reason),
+            UploadError::NotSent(reason) => UploadFailure::NotSent(reason),
+            UploadError::TooLarge { limit } => UploadFailure::TooLarge { limit },
+        })
 }
 
 /// Text for a failed upload other than a rejected credential.
@@ -608,7 +625,7 @@ fn read_limited(path: &std::path::Path) -> Result<Vec<u8>, String> {
 mod tests {
     use std::sync::Arc;
 
-    use cayenchat_app::Selection;
+    use cayenchat_app::{Selection, attachments::UploadFailure};
     use cayenchat_storage::{
         CredentialBackendKind, CredentialStore, Secret, SecretKey, credentials::MemoryBackend,
     };
@@ -962,6 +979,84 @@ mod tests {
             b"II*\0\x08\0\0\0".to_vec(),
         )));
         cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Upload");
+        cx.run_until_parked();
+        let (_, detail) = cx.pending_prompt().expect("failure dialog");
+        assert!(detail.contains("not sent to ImgBB"), "{detail}");
+        assert!(detail.contains("convert it to JPEG or PNG"), "{detail}");
+        assert_eq!(draft(&input, cx), "");
+        cx.simulate_prompt_answer("Close");
+        drop(file);
+    }
+
+    /// Not a readable picture: only the brand that makes it a HEIC.
+    const HEIC: &[u8] = b"\0\0\0\x14ftypheic\0\0\0\0mif1";
+
+    fn heic_attachment() -> cayenchat_model::attachment::Attachment {
+        cayenchat_model::attachment::Attachment::image(
+            Some("IMG_0001.HEIC"),
+            HEIC.to_vec(),
+            cayenchat_model::attachment::AttachmentSource::Drop,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_converted_heic_goes_through_the_public_hosts_gate() {
+        // SOI, Exif, a scan and EOI.
+        let converted = b"\xff\xd8\xff\xe1\x00\x0bExif\0\0GPS\xff\xda\x00\x02\x01\xff\xd9";
+        let fake = FakeUploader::public_image_host(URL);
+        let result = super::upload(&fake, heic_attachment(), |bytes| {
+            assert_eq!(bytes, HEIC);
+            Some(converted.to_vec())
+        });
+        assert_eq!(result.as_deref(), Ok(URL));
+        let [body] = &fake.sent_bodies()[..] else {
+            panic!("one request");
+        };
+        let sent = b"filename=\"image.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n\
+            \xff\xd8\xff\xda\x00\x02\x01\xff\xd9\r\n--";
+        assert!(body.windows(sent.len()).any(|window| window == sent));
+    }
+
+    #[test]
+    fn a_heic_that_cannot_be_converted_is_not_sent() {
+        let fake = FakeUploader::public_image_host(URL);
+        let result = super::upload(&fake, heic_attachment(), |_| None);
+        assert_eq!(
+            result,
+            Err(UploadFailure::NotSent(
+                cayenchat_upload::NOT_SENT_FORMAT.into()
+            ))
+        );
+        assert!(fake.sent_bodies().is_empty());
+    }
+
+    #[test]
+    fn other_destinations_get_the_heic_itself() {
+        let fake = FakeUploader::succeeding(URL);
+        let result = super::upload(&fake, heic_attachment(), |_| panic!("not converted"));
+        assert_eq!(result.as_deref(), Ok(URL));
+        assert_eq!(fake.uploaded_names(), ["IMG_0001.HEIC"]);
+        assert_eq!(fake.uploaded_bytes(), [Arc::from(HEIC)]);
+    }
+
+    #[gpui::test]
+    fn an_unreadable_heic_gets_the_advice_to_convert_it(cx: &mut TestAppContext) {
+        // The real converter and the real ImgBB uploader, which refuses
+        // before any request is made.
+        let file = crate::settings_file::TestFile::with(&crate::settings_with_channels("#a"));
+        let directory = tempfile::tempdir().unwrap();
+        let photo = directory.path().join("photo.heic");
+        std::fs::write(&photo, HEIC).unwrap();
+        let (chat, input, store, cx) = open_chat(cx, None, Some("imgbb"));
+        store
+            .set(&SecretKey::uploader_token("imgbb"), &Secret::new("token"))
+            .unwrap();
+        chat.update_in(cx, |chat, window, cx| {
+            chat.drop_paths(std::slice::from_ref(&photo), None, window, cx)
+        });
         cx.run_until_parked();
         cx.simulate_prompt_answer("Upload");
         cx.run_until_parked();

@@ -49,6 +49,7 @@ mod disconnect_dialog;
 mod double_enter;
 mod experimental_settings;
 mod focus_reveal;
+mod heic;
 mod help_command;
 mod image_upload;
 mod input;
