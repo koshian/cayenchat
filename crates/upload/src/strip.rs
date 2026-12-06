@@ -6,10 +6,11 @@
 //! block (GIF), the parts that can carry personal data are left out and every
 //! other byte is copied as it was, so the pixels are identical. BMP has no
 //! compression worth keeping and many places to hold data besides the pixels,
-//! so it is decoded and comes back as a PNG. Input that cannot be read to its
-//! end is an error; the original bytes are never handed back as a fallback.
-//! TIFF and HEIF/HEIC/AVIF can carry a location and are not walked here, so
-//! they are [`StripError::Unsupported`].
+//! and a TIFF's tags (the location among them) cannot be removed without
+//! rewriting its offsets, so both are decoded and come back as a PNG. Input
+//! that cannot be read is an error; the original bytes are never handed back
+//! as a fallback. HEIF/HEIC/AVIF can carry a location and are not walked here,
+//! so they are [`StripError::Unsupported`].
 //!
 //! This removes what cameras and software record, not data someone hid on
 //! purpose inside what is kept.
@@ -43,14 +44,16 @@ impl std::error::Error for StripError {}
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
-/// Returns `bytes` without metadata. Supports JPEG, PNG, WebP, GIF and BMP;
-/// the result has the format of the input, except that a BMP comes back as a
-/// PNG.
+/// Returns `bytes` without metadata. Supports JPEG, PNG, WebP, GIF, BMP and
+/// TIFF; the result has the format of the input, except that a BMP or TIFF
+/// comes back as a PNG.
 pub fn strip_metadata(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         strip_gif(bytes)
     } else if bytes.starts_with(b"BM") {
         strip_bmp(bytes)
+    } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        strip_tiff(bytes)
     } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
         strip_webp(bytes)
     } else if bytes.starts_with(PNG_SIGNATURE) {
@@ -178,10 +181,17 @@ fn strip_gif(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
 /// A BMP's headers, reserved fields, gaps and colour profile can all hold
 /// data, so none of it is copied: the pixels alone are written to a PNG.
 fn strip_bmp(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
-    cayenchat_media::decode::bmp_to_png(bytes).map_err(|error| match error {
+    cayenchat_media::decode::to_png(bytes).map_err(|error| match error {
         LoadError::Unsupported | LoadError::TooLarge => StripError::Unsupported,
         _ => StripError::Malformed("the BMP cannot be decoded"),
     })
+}
+
+/// As for a BMP, the pixels alone are written to a PNG: those of the first
+/// page, turned as the Orientation tag says. Every failure (a compression or
+/// bit depth that cannot be decoded, a limit, damage) advises converting.
+fn strip_tiff(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
+    cayenchat_media::decode::to_png(bytes).map_err(|_| StripError::Unsupported)
 }
 
 /// Chunks dropped from a PNG: Exif, the three text kinds, and the
@@ -1250,6 +1260,138 @@ mod tests {
         assert_eq!(strip_metadata(&large), Err(StripError::Unsupported));
     }
 
+    /// The marks a [`tiff`] page carries besides its pixels.
+    const TIFF_MARKS: [&[u8]; 4] = [GPS, b"CameraOwner", b"<x:xmpmeta/>", b"icc-profile"];
+
+    /// A little-endian TIFF of uncompressed 8-bit pages, one strip each:
+    /// width, height, samples a pixel (1, 3 or 4), pixels. Every page has the
+    /// `orientation` and, in tags, the [`TIFF_MARKS`] and a GPS directory.
+    fn tiff(orientation: u32, pages: &[(u32, u32, u32, &[u8])]) -> Vec<u8> {
+        let mut out = b"II*\0\0\0\0\0".to_vec();
+        let mut link = 4;
+        for &(width, height, samples, pixels) in pages {
+            let mut put = |data: &[u8]| {
+                let at = out.len() as u32;
+                out.extend_from_slice(data);
+                out.resize(out.len().next_multiple_of(2), 0);
+                (data.len() as u32, at)
+            };
+            let strip = put(pixels);
+            let bits = put(&[8, 0].repeat(samples.max(3) as usize));
+            let [gps, owner, xmp, icc] = TIFF_MARKS.map(&mut put);
+            // GPSLatitudeRef "N", in a directory of its own.
+            let gps_ifd = put(b"\x01\0\x01\0\x02\0\x02\0\0\0N\0\0\0\0\0\0\0").1;
+            let (short, long, ascii, byte) = (3, 4, 2, 1);
+            let bits = if samples == 1 { 8 } else { bits.1 };
+            let photometric = if samples == 1 { 1 } else { 2 };
+            let mut entries = vec![
+                (256u16, long, 1, width),
+                (257, long, 1, height),
+                (258, short, samples, bits),
+                (259, short, 1, 1),
+                (262, short, 1, photometric),
+                (270, ascii, gps.0, gps.1),
+                (273, long, 1, strip.1),
+                (274, short, 1, orientation),
+                (277, short, 1, samples),
+                (278, long, 1, height),
+                (279, long, 1, strip.0),
+                (315, ascii, owner.0, owner.1),
+                (700, byte, xmp.0, xmp.1),
+            ];
+            if samples == 4 {
+                // Unassociated alpha.
+                entries.push((338, short, 1, 2));
+            }
+            entries.push((34675, byte, icc.0, icc.1));
+            entries.push((34853, long, 1, gps_ifd));
+            let ifd = out.len();
+            put_u32(&mut out, link, ifd);
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (tag, kind, count, value) in entries {
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&u16::to_le_bytes(kind));
+                out.extend_from_slice(&count.to_le_bytes());
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            link = out.len();
+            out.extend_from_slice(&[0; 4]);
+        }
+        out
+    }
+
+    #[test]
+    fn tiff_comes_back_as_an_upright_png_of_its_pixels_alone() {
+        // 3×2, to be turned 90° clockwise (orientation 6).
+        let stored: Vec<u8> = (1..=18).collect();
+        let input = tiff(6, &[(3, 2, 3, &stored)]);
+        for mark in TIFF_MARKS {
+            assert!(contains(&input, mark));
+        }
+        let out = strip_metadata(&input).unwrap();
+        assert!(out.starts_with(PNG_SIGNATURE));
+        let image = load_from_memory(&out).unwrap().to_rgb8();
+        assert_eq!(image.dimensions(), (2, 3));
+        let at = |x: u32, y: u32| &stored[((y * 3 + x) * 3) as usize..][..3];
+        for (x, y, pixel) in image.enumerate_pixels() {
+            assert_eq!(pixel.0, at(y, 1 - x));
+        }
+        for mark in TIFF_MARKS {
+            assert!(!contains(&out, mark));
+        }
+        for chunk in [b"eXIf", b"iCCP", b"tEXt", b"iTXt", b"zTXt"] {
+            assert!(!contains(&out, chunk));
+        }
+    }
+
+    #[test]
+    fn only_the_first_page_of_a_tiff_is_sent() {
+        let (first, second) = ([10; 12], [200; 48]);
+        let input = tiff(1, &[(2, 2, 3, &first), (4, 4, 3, &second)]);
+        let image = load_from_memory(&strip_metadata(&input).unwrap())
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(image.dimensions(), (2, 2));
+        assert_eq!(image.into_raw(), first);
+    }
+
+    #[test]
+    fn a_screen_sized_tiff_in_one_strip_is_converted() {
+        // 20 MB of pixels: the decoder's buffers do not count against them.
+        let pixels = vec![0; 2600 * 2600 * 3];
+        let out = strip_metadata(&tiff(1, &[(2600, 2600, 3, &pixels)])).unwrap();
+        assert!(out.starts_with(PNG_SIGNATURE));
+    }
+
+    #[test]
+    fn tiff_that_cannot_be_decoded_or_is_too_large_is_refused() {
+        let plain = tiff(1, &[(2, 2, 3, &[7; 12])]);
+        assert!(strip_metadata(&plain).is_ok());
+        let ifd = u32::from_le_bytes(plain[4..8].try_into().unwrap()) as usize;
+        // The value of the `index`th entry of the directory.
+        let value = |index: usize| ifd + 2 + index * 12 + 8;
+        let unsupported = |changes: &[(usize, usize)]| {
+            let mut input = plain.clone();
+            for &(index, new) in changes {
+                put_u32(&mut input, value(index), new);
+            }
+            assert_eq!(strip_metadata(&input), Err(StripError::Unsupported));
+        };
+        // An unknown compression, and a colour-mapped image.
+        unsupported(&[(3, 50000)]);
+        unsupported(&[(4, 3)]);
+        // Too many pixels or too long a side; then pixels within the count
+        // whose raster is over the budget (4000×4000 RGBA is 64 MB).
+        unsupported(&[(0, 8192), (1, 8192)]);
+        unsupported(&[(0, 100_000), (1, 1)]);
+        unsupported(&[(0, 4096), (1, 4097)]);
+        let large = tiff(1, &[(4000, 4000, 4, &[0; 16])]);
+        assert_eq!(strip_metadata(&large), Err(StripError::Unsupported));
+        for len in 0..plain.len() - 4 {
+            assert_eq!(strip_metadata(&plain[..len]), Err(StripError::Unsupported));
+        }
+    }
+
     #[test]
     fn gif_extensions_that_are_kept_carry_nothing_extra() {
         let plain = gif();
@@ -1316,6 +1458,7 @@ mod tests {
             assert!(strip_metadata(input).is_err());
         }
         for input in [
+            // A TIFF that ends before its directory cannot be converted.
             &b"II*\0\x08\0\0\0"[..],
             b"MM\0*\0\0\0\x08",
             b"\0\0\0\x14ftypheic\0\0\0\0mif1",

@@ -85,7 +85,7 @@ pub(crate) fn multipart(
 ) -> Result<(String, Vec<u8>), UploadError> {
     let (filename, format, bytes) = if provider.public_image_host {
         let bytes = strip_metadata(&attachment.bytes)?;
-        // Of what is sent: stripping turns a BMP into a PNG.
+        // Of what is sent: stripping turns a BMP or TIFF into a PNG.
         let format = ImageFormat::sniff(&bytes).unwrap_or(attachment.format);
         // Chosen here, never taken from the attachment's name.
         let stem = if attachment.avatar { "avatar" } else { "image" };
@@ -101,7 +101,7 @@ pub(crate) fn multipart(
             Cow::Borrowed(&attachment.bytes[..]),
         )
     };
-    // Of what is sent: a BMP within the limit can be a PNG over it.
+    // Of what is sent: an image within the limit can be a PNG over it.
     if bytes.len() > provider.max_bytes {
         return Err(UploadError::TooLarge {
             limit: provider.max_bytes,

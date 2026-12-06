@@ -305,10 +305,21 @@ pub(crate) fn reserve_source_image(
     decoder.set_limits(decoder_limits)
 }
 
-/// Writes the pixels of a BMP to a PNG, which carries nothing else of the
-/// file (`upload::strip`). Decodes under the preview limits.
-pub fn bmp_to_png(bytes: &[u8]) -> Result<Vec<u8>, LoadError> {
-    let limits = Limits::default();
+/// Writes the pixels of a BMP or TIFF to a PNG, which carries nothing else of
+/// the file (`upload::strip`). A TIFF's orientation is applied to the pixels,
+/// and only its first page is read.
+///
+/// The size and raster limits are those of previews. TIFF is decoded here,
+/// though previews refuse it (D018): these are the user's own files, as in
+/// avatar editing, so JPEG-compressed strips may expand outside the limits.
+pub fn to_png(bytes: &[u8]) -> Result<Vec<u8>, LoadError> {
+    let format = match Sniffed::sniff(bytes) {
+        Some(Sniffed::Bmp) => ImageFormat::Bmp,
+        Some(Sniffed::Tiff) => ImageFormat::Tiff,
+        Some(_) => return Err(LoadError::Unsupported),
+        None => return Err(LoadError::NotImage),
+    };
+    let mut limits = Limits::default();
     let _decoding = DECODE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -317,17 +328,26 @@ pub fn bmp_to_png(bytes: &[u8]) -> Result<Vec<u8>, LoadError> {
         image::ImageError::Unsupported(_) => LoadError::Unsupported,
         _ => LoadError::Malformed,
     };
-    let (mut decoder, copy_bytes) =
-        limited_decoder(bytes, ImageFormat::Bmp, &limits).map_err(failed)?;
+    let (mut decoder, copy_bytes) = limited_decoder(bytes, format, &limits).map_err(failed)?;
     let (width, height) = decoder.dimensions();
     if width == 0 || height == 0 {
         return Err(LoadError::Malformed);
     }
-    if u64::from(width) * u64::from(height) > limits.max_source_pixels {
+    if u64::from(width) * u64::from(height) > limits.max_source_pixels
+        || decoder.total_bytes() > limits.max_decode_bytes
+    {
         return Err(LoadError::TooLarge);
     }
+    if format == ImageFormat::Tiff {
+        // `tiff` fills a buffer of its own before the raster, and holds each
+        // strip's length (a whole raster when there is one strip) to what is
+        // left: without room for all three, screenshots would be refused.
+        limits.max_decode_bytes *= 3;
+    }
     reserve_source_image(&mut decoder, &limits, copy_bytes).map_err(failed)?;
-    let image = DynamicImage::from_decoder(decoder).map_err(failed)?;
+    let orientation = decoder.orientation().map_err(failed)?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(failed)?;
+    image.apply_orientation(orientation);
     let mut png = Cursor::new(Vec::new());
     image.write_to(&mut png, ImageFormat::Png).map_err(failed)?;
     Ok(png.into_inner())
