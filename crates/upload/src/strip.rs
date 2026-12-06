@@ -111,24 +111,20 @@ fn strip_webp(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
     out.extend_from_slice(&bytes[..12]);
     let mut pos = 12;
     let mut first = true;
+    let mut has_image = false;
     while pos < end {
-        let header = bytes
-            .get(pos..pos + 8)
-            .filter(|_| pos + 8 <= end)
-            .ok_or(StripError::Malformed("truncated WebP chunk header"))?;
-        let kind = &header[..4];
-        let length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
-        // Chunk payloads are padded to an even length.
-        let chunk_end = (pos + 8)
-            .checked_add(length)
-            .and_then(|e| e.checked_add(length & 1))
-            .filter(|e| *e <= end)
-            .ok_or(StripError::Malformed("WebP chunk runs past the end"))?;
+        let (kind, length, chunk_end) = webp_chunk_at(bytes, pos, end)?;
         let is_vp8x = kind == b"VP8X";
-        if is_vp8x != (first && is_vp8x) {
+        if is_vp8x && !first {
             return Err(StripError::Malformed("WebP VP8X is not the first chunk"));
         }
         first = false;
+        if kind == b"ANMF" {
+            webp_check_frame(&bytes[pos + 8..pos + 8 + length])?;
+            has_image = true;
+        } else if matches!(kind, b"VP8 " | b"VP8L") {
+            has_image = true;
+        }
         if kind == b"EXIF" || kind == b"XMP " {
             // Dropped, with its padding.
         } else if is_vp8x {
@@ -143,14 +139,55 @@ fn strip_webp(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
         }
         pos = chunk_end;
     }
-    if first {
-        return Err(StripError::Malformed("WebP has no chunks"));
+    if !has_image {
+        return Err(StripError::Malformed("WebP has no image data"));
     }
     let size = u32::try_from(out.len() - 8)
         .map_err(|_| StripError::Malformed("WebP too large"))?
         .to_le_bytes();
     out[4..8].copy_from_slice(&size);
     Ok(out)
+}
+
+/// Reads the RIFF chunk header at `pos` inside `..end`. Returns the chunk
+/// kind, its declared length and where the chunk ends, padding included.
+fn webp_chunk_at(
+    bytes: &[u8],
+    pos: usize,
+    end: usize,
+) -> Result<(&[u8], usize, usize), StripError> {
+    let header = bytes
+        .get(pos..pos + 8)
+        .filter(|_| pos + 8 <= end)
+        .ok_or(StripError::Malformed("truncated WebP chunk header"))?;
+    let length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    // Chunk payloads are padded to an even length.
+    let chunk_end = (pos + 8)
+        .checked_add(length)
+        .and_then(|e| e.checked_add(length & 1))
+        .filter(|e| *e <= end)
+        .ok_or(StripError::Malformed("WebP chunk runs past the end"))?;
+    Ok((&header[..4], length, chunk_end))
+}
+
+/// Checks the structure of an `ANMF` payload: the 16-byte frame header, then
+/// sub-chunks that fit exactly, including an image chunk. The frame is copied
+/// unchanged; this only refuses frames that cannot be read.
+fn webp_check_frame(payload: &[u8]) -> Result<(), StripError> {
+    if payload.len() < 16 {
+        return Err(StripError::Malformed("WebP ANMF frame too short"));
+    }
+    let mut pos = 16;
+    let mut has_image = false;
+    while pos < payload.len() {
+        let (kind, _, next) = webp_chunk_at(payload, pos, payload.len())?;
+        has_image |= matches!(kind, b"VP8 " | b"VP8L");
+        pos = next;
+    }
+    if !has_image {
+        return Err(StripError::Malformed("WebP ANMF frame has no image data"));
+    }
+    Ok(())
 }
 
 /// Whether a JPEG segment is copied. Only what decoding or display needs is
@@ -497,21 +534,30 @@ mod tests {
         riff(&chunks)
     }
 
+    /// An `ANMF` payload: frame header (16x16 at 0,0, 100 ms) and `sub`.
+    fn anmf_payload(duration: u8, sub: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0u8; 12]; // x, y
+        frame[6..9].copy_from_slice(&[15, 0, 0]);
+        frame[9..12].copy_from_slice(&[15, 0, 0]);
+        frame.extend_from_slice(&[duration, 0, 0, 0]); // duration, flags
+        frame.extend_from_slice(sub);
+        frame
+    }
+
     fn webp_animated(with_metadata: bool) -> Vec<u8> {
+        webp_animation(
+            with_metadata,
+            &[webp_chunk(b"ANMF", &anmf_payload(100, &vp8l()))],
+        )
+    }
+
+    fn webp_animation(with_metadata: bool, frames: &[Vec<u8>]) -> Vec<u8> {
         let mut flags = 0x02;
         if with_metadata {
             flags |= 0x08 | 0x04;
         }
-        let mut frame = vec![0u8; 12]; // x, y
-        frame[6..9].copy_from_slice(&[15, 0, 0]);
-        frame[9..12].copy_from_slice(&[15, 0, 0]);
-        frame.extend_from_slice(&[100, 0, 0, 0]); // duration, flags
-        frame.extend_from_slice(&vp8l());
-        let mut chunks = vec![
-            vp8x(flags),
-            webp_chunk(b"ANIM", &[0, 0, 0, 0, 0, 0]),
-            webp_chunk(b"ANMF", &frame),
-        ];
+        let mut chunks = vec![vp8x(flags), webp_chunk(b"ANIM", &[0, 0, 0, 0, 0, 0])];
+        chunks.extend(frames.iter().cloned());
         if with_metadata {
             chunks.extend(webp_metadata());
         }
@@ -554,6 +600,57 @@ mod tests {
         assert_eq!(out[20], 0x02);
         assert_eq!(out, webp_animated(false));
         assert_eq!(pixels(&out), pixels(&input));
+    }
+
+    /// Every frame's pixels and delay.
+    fn frames(bytes: &[u8]) -> Vec<(Vec<u8>, (u32, u32))> {
+        use image::AnimationDecoder;
+        let decoder = codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes)).unwrap();
+        decoder
+            .into_frames()
+            .map(|f| {
+                let f = f.unwrap();
+                (f.buffer().as_raw().clone(), f.delay().numer_denom_ms())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn webp_multi_frame_animation_decodes_the_same() {
+        // A second, different frame so that a damaged later frame would show.
+        let mut other = Vec::new();
+        let rgb: Vec<u8> = raster().iter().map(|b| b.wrapping_add(77)).collect();
+        codecs::webp::WebPEncoder::new_lossless(&mut other)
+            .write_image(&rgb, 16, 16, ExtendedColorType::Rgb8)
+            .unwrap();
+        let second = webp_chunk(b"ANMF", &anmf_payload(40, &other[12..]));
+        let first = webp_chunk(b"ANMF", &anmf_payload(100, &vp8l()));
+        let input = webp_animation(true, &[first, second]);
+        let out = strip_metadata(&input).unwrap();
+        assert_eq!(frames(&out), frames(&input));
+        assert_eq!(frames(&out).len(), 2);
+        assert!(!contains(&out, b"EXIF"));
+    }
+
+    #[test]
+    fn broken_animation_frames_and_missing_image_are_errors() {
+        let good = webp_chunk(b"ANMF", &anmf_payload(100, &vp8l()));
+        // The second frame's sub-chunk claims more than the frame holds.
+        let mut payload = anmf_payload(40, &vp8l());
+        payload[20..24].copy_from_slice(&1_000u32.to_le_bytes());
+        let bad = webp_chunk(b"ANMF", &payload);
+        assert!(strip_metadata(&webp_animation(true, &[good.clone(), bad])).is_err());
+        // Frame header cut short, and a frame without image data.
+        let short = webp_chunk(b"ANMF", &anmf_payload(100, &[])[..14]);
+        assert!(strip_metadata(&webp_animation(true, &[good.clone(), short])).is_err());
+        let empty = webp_chunk(b"ANMF", &anmf_payload(100, &[]));
+        assert!(strip_metadata(&webp_animation(true, &[empty])).is_err());
+        // Stray bytes after the last sub-chunk.
+        let stray = webp_chunk(b"ANMF", &anmf_payload(100, &[vp8l(), vec![1, 2]].concat()));
+        assert!(strip_metadata(&webp_animation(true, &[stray])).is_err());
+        // Metadata only: nothing to show.
+        assert!(strip_metadata(&riff(&webp_metadata())).is_err());
+        assert!(strip_metadata(&riff(&[vp8x(0x08), webp_chunk(b"EXIF", b"Exif")])).is_err());
     }
 
     #[test]
