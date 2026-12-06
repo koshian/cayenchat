@@ -149,7 +149,11 @@ and animation chunks, and rejects a file without image data (an empty
 `VP8 `/`VP8L`, or an animation flag without `ANIM` of 6+ bytes and an `ANMF`)
 or with an `ANMF` frame whose sub-chunks do not fit or that holds `EXIF`/`XMP `;
 data after EOI/IEND/the RIFF payload is dropped) and returns an error, never the original bytes, for a file whose
-structure cannot be read. It is not yet called by the upload path. It is not
+structure cannot be read. The purpose is that no metadata leaves the computer,
+not to validate images: for WebP, "cannot be read" means that chunk lengths and
+padding, at the top level and inside `ANMF`, do not add up to the end. Chunk
+order, still and animation chunks mixed in one file, and other faults that only
+affect decoding are not checked (#1278). It is not yet called by the upload path. It is not
 part of the IRC wire implementation and must not depend on GPUI or `irc`.
 Protocols with native media must not route through it.
 

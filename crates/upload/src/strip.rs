@@ -97,7 +97,8 @@ const WEBP_FLAG_ANIMATION: u8 = 0x02;
 /// data, animation frames, `ICCP`, `ALPH`, unknown ones) is copied as it was.
 /// The VP8X flags for the dropped chunks are cleared and the RIFF size is
 /// rewritten. Data after the RIFF payload is not part of the image and is
-/// dropped.
+/// dropped. This is not a WebP validator: chunk order and other faults that
+/// only affect decoding are not checked, since they cannot leak metadata.
 fn strip_webp(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
     // The caller checked "RIFF" and "WEBP"; the size sits between them.
     let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
@@ -713,8 +714,9 @@ mod tests {
         trailing.extend_from_slice(b"hidden trailer");
         assert_eq!(strip_metadata(&trailing).unwrap(), plain);
         // An odd-sized chunk keeps its padding byte.
-        let odd = riff(&[webp_chunk(b"VP8L", b"abc")]);
+        let odd = riff(&[vp8l(), webp_chunk(b"ODDx", b"abc")]);
         assert_eq!(strip_metadata(&odd).unwrap(), odd);
+        assert_eq!(pixels(&odd), pixels(&plain));
     }
 
     #[test]
