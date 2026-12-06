@@ -5570,9 +5570,18 @@ user's own. The provider's size limit applies to the bytes about to be sent.
   decoded (under the preview limits) and sent as a PNG. A colour profile is
   lost, and a BMP over those limits is refused.
 - TIFF, HEIC/HEIF, AVIF: they can carry a location, and removing it means
-  rewriting offsets inside the container, so they are refused with the advice
-  to convert to JPEG or PNG. This includes iPhone photos dragged from macOS
-  Photos in HEIC, and a clipboard that offers only TIFF.
+  rewriting offsets inside the container, so none is sent as it is. TIFF and
+  AVIF are refused with the advice to convert to JPEG or PNG; this includes a
+  clipboard that offers only TIFF.
+- HEIC/HEIF is the iPhone's default, so it is converted to JPEG (#1285,
+  #1286): before the gate, which treats the result like any JPEG. JPEG because
+  the source is already lossy and a PNG would be several times larger. The
+  decoder is the system's (macOS: ImageIO); no HEVC decoder is bundled
+  (licence and patents), and the conversion lives in `ui` (D042). Rotation and
+  mirroring go into the pixels and no metadata is passed on. Where the system
+  cannot read the file, there is no converter yet, or the picture is over the
+  preview limits (4096 × 4096 pixels in total, which 24 and 48 megapixel
+  photos exceed), the file is refused with the same advice.
 
 The avatar upload goes through the same gate and keeps its own fixed name,
 `avatar.<ext>`: the app encodes that picture itself. The gate goes by
