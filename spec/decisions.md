@@ -5553,7 +5553,8 @@ carries neither metadata nor the local file name. The gate is
 Nothing is re-encoded. A host meant to pass files on unchanged (a future
 FILEHOST) leaves the mark off.
 
-- JPEG, PNG, WebP: stripped (#1277, #1278).
+- JPEG, PNG, WebP: stripped (#1277, #1278). A JPEG keeps its Exif orientation,
+  alone in a new segment (#1281).
 - GIF: stripped; it can carry XMP and comments, and is common enough that
   refusing it would be a loss.
 - BMP: it has no metadata blocks, and a Windows clipboard image can arrive as

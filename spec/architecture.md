@@ -165,7 +165,11 @@ not to validate images: for WebP, "cannot be read" means that chunk lengths and
 padding, at the top level and inside `ANMF`, do not add up to the end. Chunk
 order, still and animation chunks mixed in one file, and other faults that only
 affect decoding are not checked (#1278); the same standard applies to the other
-formats. This crate is not
+formats. The one exception to the removal is the JPEG Exif orientation (#1281):
+if the first Exif segment says 2–8, a new APP1 holding only that value replaces
+it, so phone photos stay upright; no original Exif bytes are copied, and 1, an
+unreadable value or an incomplete IFD0 adds nothing. PNG and WebP orientation is
+not kept. This crate is not
 part of the IRC wire implementation and must not depend on GPUI or `irc`.
 Protocols with native media must not route through it.
 

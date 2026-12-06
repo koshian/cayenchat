@@ -395,7 +395,8 @@ fn webp_check_frame(payload: &[u8]) -> Result<(), StripError> {
 /// Whether a JPEG segment is copied. Only what decoding or display needs is
 /// kept: JFIF (APP0), the ICC profile (APP2) and Adobe's colour transform
 /// flag (APP14). Everything else in APP0-APP15 (Exif and XMP in APP1, IPTC
-/// and Photoshop resources in APP13, vendor data) and COM is dropped.
+/// and Photoshop resources in APP13, vendor data) and COM is dropped. The one
+/// thing put back is the Exif orientation, see [`orientation_segment`].
 fn jpeg_segment_kept(marker: u8, payload: &[u8]) -> bool {
     match marker {
         0xE0 => payload.starts_with(b"JFIF\0"),
@@ -406,11 +407,76 @@ fn jpeg_segment_kept(marker: u8, payload: &[u8]) -> bool {
     }
 }
 
+/// The Orientation (1-8) in IFD0 of an Exif APP1 payload, after its
+/// `Exif\0\0` header. `None` if it is absent, unreadable or out of range, or if
+/// IFD0 is not whole. What IFD0 points to (GPS, thumbnail) is not followed.
+fn exif_orientation(tiff: &[u8]) -> Option<u8> {
+    let big_endian = match tiff.get(..2)? {
+        b"MM" => true,
+        b"II" => false,
+        _ => return None,
+    };
+    let u16_at = |at: usize| {
+        let b = tiff.get(at..at.checked_add(2)?)?.try_into().ok()?;
+        Some(if big_endian {
+            u16::from_be_bytes(b)
+        } else {
+            u16::from_le_bytes(b)
+        })
+    };
+    let u32_at = |at: usize| {
+        let b = tiff.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        Some(if big_endian {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        })
+    };
+    if u16_at(2)? != 42 {
+        return None;
+    }
+    let ifd = usize::try_from(u32_at(4)?).ok()?;
+    // IFD0 lies after the header, on a word boundary.
+    if ifd < 8 || ifd % 2 != 0 {
+        return None;
+    }
+    let count = usize::from(u16_at(ifd)?);
+    // The count, every entry and the next-IFD offset must all be there, or
+    // readers may ignore an orientation that we would then turn into a real one.
+    tiff.get(ifd..)?.get(..2 + count * 12 + 4)?;
+    for index in 0..count {
+        let entry = ifd + 2 + index * 12;
+        if u16_at(entry)? == 0x0112 {
+            // One SHORT, stored in the entry itself.
+            if u16_at(entry + 2)? != 3 || u32_at(entry + 4)? != 1 {
+                return None;
+            }
+            let value = u16_at(entry + 8)?;
+            return u8::try_from(value).ok().filter(|v| (1..=8).contains(v));
+        }
+    }
+    None
+}
+
+/// A new Exif APP1 holding nothing but the orientation, so that a photo stored
+/// sideways is still shown upright (#1281). No byte of the original Exif is
+/// carried over.
+fn orientation_segment(orientation: u8) -> [u8; 36] {
+    let mut segment = *b"\xFF\xE1\x00\x22Exif\0\0\
+        MM\x00\x2A\x00\x00\x00\x08\
+        \x00\x01\
+        \x01\x12\x00\x03\x00\x00\x00\x01\x00\x00\x00\x00\
+        \x00\x00\x00\x00";
+    segment[29] = orientation;
+    segment
+}
+
 fn strip_jpeg(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
     let mut out = Vec::with_capacity(bytes.len());
     out.extend_from_slice(&[0xFF, 0xD8]);
     let mut pos = 2;
     let mut scanned = false;
+    let mut seen_exif = false;
     loop {
         // Marker: 0xFF, optional 0xFF fill bytes, then the code.
         if *bytes
@@ -455,6 +521,18 @@ fn strip_jpeg(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
             .ok_or(StripError::Malformed("JPEG segment runs past the end"))?;
         if jpeg_segment_kept(marker, payload) {
             out.extend_from_slice(&bytes[pos..end]);
+        }
+        // Only the first Exif segment ahead of the image data is read, and
+        // its replacement goes where it was (after JFIF, if there is one).
+        if marker == 0xE1
+            && !scanned
+            && !seen_exif
+            && let Some(tiff) = payload.strip_prefix(b"Exif\0\0")
+        {
+            seen_exif = true;
+            if let Some(orientation @ 2..) = exif_orientation(tiff) {
+                out.extend_from_slice(&orientation_segment(orientation));
+            }
         }
         pos = end;
         if marker == 0xDA {
@@ -579,6 +657,141 @@ mod tests {
         assert!(contains(&out, &icc));
         assert!(out.len() < input.len());
         assert_eq!(pixels(&out), pixels(&input));
+    }
+
+    /// 35 deg 39' 30.97" as the three RATIONALs of GPSLatitude.
+    fn latitude(big_endian: bool) -> Vec<u8> {
+        [35u32, 1, 39, 1, 3097, 100]
+            .into_iter()
+            .flat_map(|v| {
+                if big_endian {
+                    v.to_be_bytes()
+                } else {
+                    v.to_le_bytes()
+                }
+            })
+            .collect()
+    }
+
+    /// An Exif APP1 whose IFD0 has Make, an Orientation of the given type,
+    /// count and value, and a pointer to a GPS IFD holding a latitude.
+    fn exif(big_endian: bool, kind: u16, count: u32, value: u16) -> Vec<u8> {
+        let short = |v: u16| {
+            if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let long = |v: u32| {
+            if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        };
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend_from_slice(if big_endian { b"MM" } else { b"II" });
+        payload.extend_from_slice(&short(42));
+        payload.extend_from_slice(&long(8));
+        let entry = |tag: u16, kind: u16, count: u32, value: [u8; 4]| {
+            [
+                &short(tag)[..],
+                &short(kind),
+                &long(count),
+                value.as_slice(),
+            ]
+            .concat()
+        };
+        // A SHORT value sits in the first half of the value field.
+        let in_short = |v: u16| {
+            let [a, b] = short(v);
+            [a, b, 0, 0]
+        };
+        // IFD0 at 8: three entries, ending at 50.
+        payload.extend_from_slice(&short(3));
+        payload.extend(entry(0x010F, 2, 4, *b"ABC\0"));
+        payload.extend(entry(0x0112, kind, count, in_short(value)));
+        payload.extend(entry(0x8825, 4, 1, long(50)));
+        payload.extend_from_slice(&long(0));
+        // GPS IFD at 50: two entries, with the latitude at 80.
+        payload.extend_from_slice(&short(2));
+        payload.extend(entry(0x0001, 2, 2, *b"N\0\0\0"));
+        payload.extend(entry(0x0002, 5, 3, long(80)));
+        payload.extend_from_slice(&long(0));
+        payload.extend(latitude(big_endian));
+        jpeg_segment(0xE1, &payload)
+    }
+
+    fn orientation_of(bytes: &[u8]) -> image::metadata::Orientation {
+        let mut decoder =
+            codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes)).expect("decoder");
+        image::ImageDecoder::orientation(&mut decoder).unwrap()
+    }
+
+    #[test]
+    fn jpeg_keeps_only_the_exif_orientation() {
+        for big_endian in [true, false] {
+            for value in 2..=8u8 {
+                let input = jpeg_with(&[
+                    jpeg_segment(0xE1, b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>"),
+                    exif(big_endian, 3, 1, value.into()),
+                ]);
+                assert!(contains(&input, &latitude(big_endian)));
+                let out = strip_metadata(&input).unwrap();
+                // Exactly the new segment and the image: nothing of the
+                // original Exif or XMP is left, and the scan is untouched.
+                assert_eq!(out, jpeg_with(&[orientation_segment(value).to_vec()]));
+                assert!(!contains(&out, &latitude(big_endian)));
+                assert_eq!(
+                    orientation_of(&out),
+                    image::metadata::Orientation::from_exif(value).unwrap()
+                );
+                assert_eq!(pixels(&out), pixels(&input));
+                assert_eq!(strip_metadata(&out).unwrap(), out);
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_without_a_usable_orientation_gets_no_app1() {
+        let mut cases = vec![
+            exif(true, 3, 1, 1),
+            exif(true, 3, 1, 0),
+            exif(true, 3, 1, 9),
+            exif(true, 3, 1, 0x0106),
+            exif(true, 4, 1, 6),
+            exif(true, 3, 2, 6),
+            jpeg_segment(0xE1, b"Exif\0\0"),
+            jpeg_segment(0xE1, b"Exif\0\0XX\0\x2A\0\0\0\x08"),
+            // IFD0 offset far outside the segment.
+            jpeg_segment(0xE1, b"Exif\0\0MM\0\x2A\xFF\xFF\xFF\xFF"),
+        ];
+        // IFD0 inside the TIFF header: at 6, its count would be the offset's
+        // low half and its first entry would start right after the header.
+        let mut inside = b"Exif\0\0MM\0\x2A\0\0\0\x06".to_vec();
+        inside.extend_from_slice(b"\x01\x12\0\x03\0\0\0\x01\0\x06\0\0");
+        inside.resize(6 + 6 + 2 + 6 * 12 + 4, 0);
+        cases.push(jpeg_segment(0xE1, &inside));
+        // IFD0 on an odd offset.
+        cases.push(jpeg_segment(
+            0xE1,
+            b"Exif\0\0MM\0\x2A\0\0\0\x09\0\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0",
+        ));
+        // Every truncation of a good Exif segment that stops inside IFD0:
+        // the header (6 + 8 bytes), the count, three entries and the offset.
+        let good = exif(false, 3, 1, 6);
+        let whole = 6 + 8 + 2 + 3 * 12 + 4;
+        cases.extend((0..whole).map(|len| jpeg_segment(0xE1, &good[4..4 + len])));
+        for case in cases {
+            assert_eq!(strip_metadata(&jpeg_with(&[case])).unwrap(), jpeg());
+        }
+        // What lies past IFD0 does not matter.
+        let cut = jpeg_segment(0xE1, &good[4..4 + whole]);
+        assert_eq!(
+            strip_metadata(&jpeg_with(&[cut])).unwrap(),
+            jpeg_with(&[orientation_segment(6).to_vec()])
+        );
     }
 
     #[test]
