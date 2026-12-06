@@ -5550,7 +5550,7 @@ An image uploaded to a public host is readable by everyone who sees the link,
 so for a provider marked `ProviderInfo::public_image_host` (ImgBB) the request
 carries neither metadata nor the local file name. The gate is
 `upload::http::multipart`; it runs on the background executor with the upload.
-Only BMP is re-encoded, losslessly. A host meant to pass files on unchanged (a
+Only BMP and TIFF are re-encoded, as PNG. A host meant to pass files on unchanged (a
 future FILEHOST) leaves the mark off. The aim is to keep what cameras and
 software record from leaving the computer; data someone hid on purpose in what
 is kept is not searched for, nor are crafted layouts (a BMP whose pixel offset
@@ -5569,10 +5569,20 @@ user's own. The provider's size limit applies to the bytes about to be sent.
   copying only the safe parts meant checking each of them, so the pixels are
   decoded (under the preview limits) and sent as a PNG. A colour profile is
   lost, and a BMP over those limits is refused.
-- TIFF, HEIC/HEIF, AVIF: they can carry a location, and removing it means
-  rewriting offsets inside the container, so they are refused with the advice
-  to convert to JPEG or PNG. This includes iPhone photos dragged from macOS
-  Photos in HEIC, and a clipboard that offers only TIFF.
+- TIFF (#1289): macOS screenshots, scanners and clipboards produce it. Removing
+  its tags (location among them) would mean rewriting offsets, so as for BMP
+  the pixels alone are sent as a PNG: the first page, turned as the Orientation
+  tag says; EXIF, GPS, XMP and the colour profile are lost. A compression, colour
+  type or bit depth that cannot be decoded, damage and anything over the limits
+  are refused with the advice to convert to JPEG or PNG. The limits on pixels
+  and raster (48 MiB) are those of BMP; `tiff` also counts its own buffer and
+  each strip against its budget, so it is given three times that, or ordinary
+  screenshots would be refused. Previews refuse TIFF because JPEG-compressed
+  strips expand outside the limits (D018); that is accepted here, as in avatar
+  editing, since the file is the user's own.
+- HEIC/HEIF, AVIF: they can carry a location, and removing it means rewriting
+  offsets inside the container, so they are refused with the advice to convert
+  to JPEG or PNG. This includes iPhone photos dragged from macOS Photos in HEIC.
 
 The avatar upload goes through the same gate and keeps its own fixed name,
 `avatar.<ext>`: the app encodes that picture itself. The gate goes by
