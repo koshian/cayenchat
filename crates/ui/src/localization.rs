@@ -93,6 +93,8 @@ impl Localizer {
             upload::NETWORK_CONNECTION_FAILED => Key::UploadNetConnectionFailed,
             upload::NETWORK_REPLY_TOO_LARGE => Key::UploadNetReplyTooLarge,
             upload::NETWORK_OTHER => Key::UploadNetOther,
+            upload::NOT_SENT_FORMAT => Key::UploadNotSentFormat,
+            upload::NOT_SENT_DAMAGED => Key::UploadNotSentDamaged,
             _ => return reason,
         };
         self.text(key)
@@ -262,13 +264,15 @@ mod tests {
                 cayenchat_upload::NETWORK_CONNECTION_FAILED,
                 cayenchat_upload::NETWORK_REPLY_TOO_LARGE,
                 cayenchat_upload::NETWORK_OTHER,
+                cayenchat_upload::NOT_SENT_FORMAT,
+                cayenchat_upload::NOT_SENT_DAMAGED,
             ] {
                 let shown = localizer.reason(reason.into());
                 assert!(
                     !shown.is_empty() && !shown.starts_with("reason_"),
                     "{shown}"
                 );
-                assert!(!shown.starts_with("upload_net_"), "{shown}");
+                assert!(!shown.starts_with("upload_n"), "{shown}");
             }
             assert_eq!(
                 localizer.reason("Nickname in use".into()),

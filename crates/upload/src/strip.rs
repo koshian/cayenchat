@@ -1,16 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Removes metadata from an image before it goes to a public host (#1277).
 //!
-//! The file is never decoded or re-encoded: the container is walked segment
-//! by segment (JPEG) or chunk by chunk (PNG, WebP), the segments that can carry
-//! personal data are left out and every other byte is copied as it was, so
-//! the pixels are identical. Input that cannot be walked to its end is an
-//! error; the original bytes are never handed back as a fallback.
+//! JPEG, PNG, WebP and GIF are never decoded or re-encoded: the container is
+//! walked segment by segment (JPEG), chunk by chunk (PNG, WebP) or block by
+//! block (GIF), the parts that can carry personal data are left out and every
+//! other byte is copied as it was, so the pixels are identical. BMP has no
+//! compression worth keeping and many places to hold data besides the pixels,
+//! so it is decoded and comes back as a PNG. Input that cannot be read to its
+//! end is an error; the original bytes are never handed back as a fallback.
+//! TIFF and HEIF/HEIC/AVIF can carry a location and are not walked here, so
+//! they are [`StripError::Unsupported`].
+//!
+//! This removes what cameras and software record, not data someone hid on
+//! purpose inside what is kept.
 //!
 //! Formats are told apart by their signature in [`strip_metadata`]; another
 //! format is one more module and one more arm there.
 
 use std::fmt;
+
+use cayenchat_media::LoadError;
 
 /// Why a file could not be stripped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,9 +43,15 @@ impl std::error::Error for StripError {}
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
-/// Returns `bytes` without metadata. Supports JPEG, PNG and WebP.
+/// Returns `bytes` without metadata. Supports JPEG, PNG, WebP, GIF and BMP;
+/// the result has the format of the input, except that a BMP comes back as a
+/// PNG.
 pub fn strip_metadata(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
-    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        strip_gif(bytes)
+    } else if bytes.starts_with(b"BM") {
+        strip_bmp(bytes)
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
         strip_webp(bytes)
     } else if bytes.starts_with(PNG_SIGNATURE) {
         strip_png(bytes)
@@ -45,6 +60,128 @@ pub fn strip_metadata(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
     } else {
         Err(StripError::Unsupported)
     }
+}
+
+/// Size of the colour table announced by a GIF packed byte.
+fn gif_color_table(packed: u8) -> usize {
+    if packed & 0x80 != 0 {
+        3 << ((packed & 0x07) + 1)
+    } else {
+        0
+    }
+}
+
+/// Where the data sub-blocks starting at `pos` end, terminator included.
+fn gif_sub_blocks_end(bytes: &[u8], mut pos: usize) -> Result<usize, StripError> {
+    loop {
+        let length = usize::from(
+            *bytes
+                .get(pos)
+                .ok_or(StripError::Malformed("GIF ends inside a block"))?,
+        );
+        pos += 1 + length;
+        if length == 0 {
+            return Ok(pos);
+        }
+    }
+}
+
+/// The loop count among the data sub-blocks of a looping extension.
+fn gif_loop_count(mut blocks: &[u8]) -> Option<[u8; 2]> {
+    while let Some((&length, rest)) = blocks.split_first() {
+        if length == 0 {
+            break;
+        }
+        let (block, rest) = rest.split_at_checked(length.into())?;
+        if let [1, low, high] = *block {
+            return Some([low, high]);
+        }
+        blocks = rest;
+    }
+    None
+}
+
+/// Appends what display needs of the extension holding `blocks`: the graphic
+/// control and the loop count. A looping extension is written anew with the
+/// count alone. Comments, XMP, colour profiles and every other application or
+/// unknown extension are dropped. Plain text is refused: it takes the graphic
+/// control before it, which dropping the text would hand to the next image.
+fn gif_extension_out(out: &mut Vec<u8>, label: u8, blocks: &[u8]) -> Result<(), StripError> {
+    match (label, blocks) {
+        // One block of exactly four bytes, then the terminator.
+        (0xF9, [4, _, _, _, _, 0]) => {
+            out.extend_from_slice(&[0x21, label]);
+            out.extend_from_slice(blocks);
+        }
+        (0xF9, _) => return Err(StripError::Malformed("bad GIF graphic control")),
+        (0x01, _) => return Err(StripError::Unsupported),
+        (0xFF, [11, rest @ ..]) => {
+            if let Some((id @ (b"NETSCAPE2.0" | b"ANIMEXTS1.0"), data)) = rest.split_at_checked(11)
+                && let Some([low, high]) = gif_loop_count(data)
+            {
+                out.extend_from_slice(&[0x21, label, 11]);
+                out.extend_from_slice(id);
+                out.extend_from_slice(&[3, 1, low, high, 0]);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn strip_gif(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
+    // Header (6 bytes), logical screen descriptor (7) and global colour table.
+    let mut pos = bytes
+        .get(10)
+        .map(|packed| 13 + gif_color_table(*packed))
+        .filter(|pos| *pos <= bytes.len())
+        .ok_or(StripError::Malformed("truncated GIF header"))?;
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[..pos]);
+    loop {
+        pos = match bytes.get(pos) {
+            Some(0x3B) => {
+                // Anything after the trailer is not part of the image.
+                out.push(0x3B);
+                return Ok(out);
+            }
+            Some(0x2C) => {
+                let packed = *bytes
+                    .get(pos + 9)
+                    .ok_or(StripError::Malformed("truncated GIF image descriptor"))?;
+                // Descriptor, local colour table, LZW minimum code size.
+                let data = pos + 10 + gif_color_table(packed) + 1;
+                let end = gif_sub_blocks_end(bytes, data)?;
+                let image = bytes
+                    .get(pos..end)
+                    .ok_or(StripError::Malformed("GIF block runs past the end"))?;
+                out.extend_from_slice(image);
+                end
+            }
+            Some(0x21) => {
+                let label = *bytes
+                    .get(pos + 1)
+                    .ok_or(StripError::Malformed("truncated GIF extension"))?;
+                let end = gif_sub_blocks_end(bytes, pos + 2)?;
+                let blocks = bytes
+                    .get(pos + 2..end)
+                    .ok_or(StripError::Malformed("GIF block runs past the end"))?;
+                gif_extension_out(&mut out, label, blocks)?;
+                end
+            }
+            Some(_) => return Err(StripError::Malformed("unexpected GIF block")),
+            None => return Err(StripError::Malformed("GIF ends before the trailer")),
+        };
+    }
+}
+
+/// A BMP's headers, reserved fields, gaps and colour profile can all hold
+/// data, so none of it is copied: the pixels alone are written to a PNG.
+fn strip_bmp(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
+    cayenchat_media::decode::bmp_to_png(bytes).map_err(|error| match error {
+        LoadError::Unsupported | LoadError::TooLarge => StripError::Unsupported,
+        _ => StripError::Malformed("the BMP cannot be decoded"),
+    })
 }
 
 /// Chunks dropped from a PNG: Exif, the three text kinds, and the
@@ -961,11 +1098,230 @@ mod tests {
         assert!(strip_metadata(&stray).is_err());
     }
 
+    /// A two-frame looping animation.
+    fn gif() -> Vec<u8> {
+        use image::{Delay, Frame, RgbaImage, codecs::gif};
+        let mut out = Vec::new();
+        {
+            let mut encoder = gif::GifEncoder::new(&mut out);
+            encoder.set_repeat(gif::Repeat::Infinite).unwrap();
+            for shade in [10u8, 200] {
+                let image = RgbaImage::from_pixel(16, 16, image::Rgba([shade, 0, 0, 255]));
+                let delay = Delay::from_numer_denom_ms(100, 1);
+                encoder
+                    .encode_frame(Frame::from_parts(image, 0, 0, delay))
+                    .unwrap();
+            }
+        }
+        out
+    }
+
+    fn gif_extension(label: u8, blocks: &[&[u8]]) -> Vec<u8> {
+        let mut out = vec![0x21, label];
+        for block in blocks {
+            out.push(block.len() as u8);
+            out.extend_from_slice(block);
+        }
+        out.push(0);
+        out
+    }
+
+    fn gif_frames(bytes: &[u8]) -> Vec<Vec<u8>> {
+        use image::AnimationDecoder;
+        let decoder = codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).unwrap();
+        decoder
+            .into_frames()
+            .map(|f| f.unwrap().into_buffer().into_raw())
+            .collect()
+    }
+
+    #[test]
+    fn gif_drops_comments_and_xmp_and_keeps_animation() {
+        let plain = gif();
+        assert_eq!(strip_metadata(&plain).unwrap(), plain);
+        assert!(contains(&plain, b"NETSCAPE2.0"));
+        // Insert before the trailer, and add bytes after it.
+        let mut input = plain[..plain.len() - 1].to_vec();
+        input.extend(gif_extension(0xFE, &[GPS]));
+        input.extend(gif_extension(0xFF, &[b"XMP DataXMP", b"<xmpmeta/>"]));
+        input.extend(gif_extension(0x99, &[b"unknown-data"]));
+        input.push(0x3B);
+        input.extend_from_slice(b"hidden trailer");
+        let out = strip_metadata(&input).unwrap();
+        assert_eq!(out, plain);
+        assert_eq!(gif_frames(&out).len(), 2);
+        assert_eq!(gif_frames(&out), gif_frames(&plain));
+    }
+
+    fn bmp() -> Vec<u8> {
+        let mut out = Vec::new();
+        codecs::bmp::BmpEncoder::new(&mut out)
+            .write_image(&raster(), 16, 16, ExtendedColorType::Rgb8)
+            .unwrap();
+        out
+    }
+
+    fn put_u32(bytes: &mut [u8], at: usize, value: usize) {
+        bytes[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
+    }
+
+    /// A 1×1 BMP: headers of `header` bytes, then `rest`, whose pixels start
+    /// `pixels_at` bytes in.
+    fn tiny_bmp(header: usize, depth: u8, rest: &[u8], pixels_at: usize) -> Vec<u8> {
+        let mut out = b"BM".to_vec();
+        out.resize(14 + header, 0);
+        out.extend_from_slice(rest);
+        let size = out.len();
+        put_u32(&mut out, 2, size);
+        put_u32(&mut out, 10, 14 + header + pixels_at);
+        put_u32(&mut out, 14, header);
+        out[18] = 1;
+        out[22] = 1;
+        out[26] = 1;
+        out[28] = depth;
+        out
+    }
+
+    #[test]
+    fn bmp_comes_back_as_a_png_of_its_pixels_alone() {
+        let plain = bmp();
+        let out = strip_metadata(&plain).unwrap();
+        assert!(out.starts_with(PNG_SIGNATURE));
+        assert_eq!(pixels(&out), pixels(&plain));
+        // Reserved words, a gap before the pixels and bytes after them.
+        let offset = u32::from_le_bytes(plain[10..14].try_into().unwrap()) as usize;
+        let mut marked = plain[..offset].to_vec();
+        marked.extend_from_slice(GPS);
+        marked.extend_from_slice(&plain[offset..]);
+        marked.extend_from_slice(GPS);
+        marked[6..10].copy_from_slice(b"HOME");
+        put_u32(&mut marked, 10, offset + GPS.len());
+        assert_eq!(strip_metadata(&marked).unwrap(), out);
+    }
+
+    #[test]
+    fn bmp_reserved_fields_and_profile_do_not_reach_the_output() {
+        // One red pixel of a two-colour table, with and without marks in the
+        // reserved byte of each entry.
+        let table = |reserved: [u8; 2]| {
+            let mut rest = vec![0, 0, 255, reserved[0], 0, 0, 0, reserved[1]];
+            rest.extend_from_slice(&[0; 4]);
+            let mut bmp = tiny_bmp(40, 8, &rest, 8);
+            bmp[46] = 2;
+            bmp
+        };
+        let tidy = strip_metadata(&table([0, 0])).unwrap();
+        assert_eq!(pixels(&tidy), [255, 0, 0]);
+        assert_eq!(strip_metadata(&table(*b"HI")).unwrap(), tidy);
+
+        // A V5 header with an embedded profile that goes on past its own
+        // length, and a mark in the reserved word.
+        let mut rest = vec![1, 2, 3, 0];
+        rest.extend_from_slice(b"profile");
+        rest.extend_from_slice(GPS);
+        let mut v5 = tiny_bmp(124, 32, &rest, 0);
+        v5[70..74].copy_from_slice(b"DEBM");
+        put_u32(&mut v5, 126, 124 + 4);
+        put_u32(&mut v5, 130, 7 + GPS.len());
+        v5[134..138].copy_from_slice(b"HOME");
+        let out = strip_metadata(&v5).unwrap();
+        for mark in [GPS, b"HOME", b"profile", b"iCCP"] {
+            assert!(!contains(&out, mark));
+        }
+        assert_eq!(pixels(&out), [3, 2, 1]);
+    }
+
+    #[test]
+    fn bmp_that_cannot_be_decoded_is_an_error() {
+        let plain = bmp();
+        // BI_JPEG and BI_PNG hold a whole file with its own metadata.
+        for compression in [4u32, 5] {
+            let mut wrapped = plain.clone();
+            wrapped[30..34].copy_from_slice(&compression.to_le_bytes());
+            assert!(strip_metadata(&wrapped).is_err());
+        }
+        // Impossible and oversized dimensions are errors, not panics.
+        let mut huge = plain.clone();
+        huge[18..30].fill(0xFF);
+        assert!(strip_metadata(&huge).is_err());
+        let mut large = plain.clone();
+        put_u32(&mut large, 18, 8192);
+        put_u32(&mut large, 22, 8192);
+        assert_eq!(strip_metadata(&large), Err(StripError::Unsupported));
+    }
+
+    #[test]
+    fn gif_extensions_that_are_kept_carry_nothing_extra() {
+        let plain = gif();
+        let find = |needle: &[u8]| {
+            plain
+                .windows(needle.len())
+                .position(|window| window == needle)
+                .unwrap()
+        };
+        // A second sub-block before the terminator of a graphic control.
+        let control = find(&[0x21, 0xF9, 4]) + 7;
+        let mut stuffed = plain[..control].to_vec();
+        stuffed.push(GPS.len() as u8);
+        stuffed.extend_from_slice(GPS);
+        stuffed.extend_from_slice(&plain[control..]);
+        assert!(matches!(
+            strip_metadata(&stuffed),
+            Err(StripError::Malformed(_))
+        ));
+        // More sub-blocks after the loop count: the count alone is kept.
+        let looping = find(b"NETSCAPE2.0") + 11 + 4;
+        let mut stuffed = plain[..looping].to_vec();
+        stuffed.push(GPS.len() as u8);
+        stuffed.extend_from_slice(GPS);
+        stuffed.extend_from_slice(&plain[looping..]);
+        let out = strip_metadata(&stuffed).unwrap();
+        assert_eq!(out, plain);
+        assert_eq!(gif_frames(&out), gif_frames(&plain));
+        // A looping extension without a count, and a colour profile.
+        let mut input = plain[..plain.len() - 1].to_vec();
+        input.extend(gif_extension(0xFF, &[b"ANIMEXTS1.0", GPS]));
+        input.extend(gif_extension(0xFF, &[b"ICCRGBG1012", b"profile", GPS]));
+        input.push(0x3B);
+        assert_eq!(strip_metadata(&input).unwrap(), plain);
+    }
+
+    #[test]
+    fn gif_with_plain_text_is_refused() {
+        // Its graphic control must not pass to the image after it.
+        let plain = gif();
+        let image = plain
+            .windows(3)
+            .position(|window| window == [0x21, 0xF9, 4])
+            .unwrap()
+            + 8;
+        let mut input = plain[..image].to_vec();
+        input.extend(gif_extension(0x01, &[&[0; 12], GPS]));
+        input.extend_from_slice(&plain[image..]);
+        assert_eq!(strip_metadata(&input), Err(StripError::Unsupported));
+    }
+
+    #[test]
+    fn truncated_gif_and_bmp_are_errors_at_every_length() {
+        for input in [gif(), bmp()] {
+            for len in 0..input.len() {
+                assert!(strip_metadata(&input[..len]).is_err(), "prefix {len}");
+            }
+        }
+    }
+
     #[test]
     fn other_input_is_unsupported() {
-        for input in [&b""[..], b"GIF89a", b"RIFF....WEBP", b"\xFF"] {
+        for input in [&b""[..], b"GIF89a", b"RIFF....WEBP", b"\xFF", b"BM"] {
             assert!(strip_metadata(input).is_err());
         }
-        assert_eq!(strip_metadata(b"GIF89a"), Err(StripError::Unsupported));
+        for input in [
+            &b"II*\0\x08\0\0\0"[..],
+            b"MM\0*\0\0\0\x08",
+            b"\0\0\0\x14ftypheic\0\0\0\0mif1",
+            b"\0\0\0\x14ftypavif\0\0\0\0mif1",
+        ] {
+            assert_eq!(strip_metadata(input), Err(StripError::Unsupported));
+        }
     }
 }

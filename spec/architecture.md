@@ -141,24 +141,47 @@ one for avatars). It does not upload and does not use `upload` (`upload` uses it
 IRC's external image hosting: the `ExternalUploader` trait, provider
 registry, provider implementations (ImgBB) and a fake for tests. Reply URLs
 must pass `media::policy::publishable_url` before they reach a draft
-(`checked_url`). `strip::strip_metadata` (#1277, #1278) removes metadata from
-JPEG, PNG and WebP without re-encoding (JPEG keeps only JFIF, ICC and Adobe
+(`checked_url`). A provider whose `ProviderInfo::public_image_host` is set
+(ImgBB) gets no metadata and no file name (#1279): `http::multipart`, which
+builds every provider's request body, strips the image and names it
+`image.<ext>` (`avatar.<ext>` for the avatar editor's own encoding,
+`Attachment::avatar`), and when the image cannot be stripped nothing is sent
+(`UploadError::NotSent`, shown to the user with the reason). Other providers
+get the bytes and the name as they are. The same function holds every provider
+to `max_bytes` on the bytes about to be sent, since a PNG made from a BMP can be
+larger than the BMP (`UploadError::TooLarge`, shown as the usual size message).
+`strip::strip_metadata` (#1277, #1278,
+#1279) removes metadata from JPEG, PNG, WebP and GIF without re-encoding, and
+from BMP by converting it
+(JPEG keeps only JFIF, ICC and Adobe
 segments; PNG drops `eXIf`, `tEXt`, `iTXt`, `zTXt`, `tIME`; WebP drops `EXIF`
 and `XMP ` and clears their VP8X flags and fixes the RIFF size, keeping `ICCP`
 and animation chunks, and rejects a file without image data (an empty
 `VP8 `/`VP8L`, or an animation flag without `ANIM` of 6+ bytes and an `ANMF`)
 or with an `ANMF` frame whose sub-chunks do not fit or that holds `EXIF`/`XMP `;
-data after EOI/IEND/the RIFF payload is dropped) and returns an error, never the original bytes, for a file whose
-structure cannot be read. The purpose is that no metadata leaves the computer,
+GIF keeps only a graphic control of its fixed size (any other size is an error)
+and the loop count, written into a new extension, so comments, XMP and the
+colour profile go, and is refused when it has a plain text block;
+data after EOI/IEND/the RIFF payload/the GIF trailer is dropped. BMP is the one
+format that is decoded: `media::decode::bmp_to_png`, under the preview limits,
+writes its pixels alone to a PNG, which is sent as `image.png` (D109). A file
+that cannot be read is an error, never sent as the original bytes.
+TIFF, HEIC/HEIF and AVIF can carry a location and are not walked, so they are
+refused (D109). The purpose is that no metadata leaves the computer,
 not to validate images: for WebP, "cannot be read" means that chunk lengths and
 padding, at the top level and inside `ANMF`, do not add up to the end. Chunk
 order, still and animation chunks mixed in one file, and other faults that only
-affect decoding are not checked (#1278). The one exception to the removal is the
-JPEG Exif orientation (#1281): if the first Exif segment says 2–8, a new APP1
-holding only that value replaces it, so phone photos stay upright; no original
-Exif bytes are copied, and 1, an unreadable value or an incomplete IFD0 adds
-nothing. PNG and WebP orientation is not kept. It is not yet called by the
-upload path. It is not
+affect decoding are not checked (#1278); the same standard applies to the other
+formats. This removes what cameras and software record, not data hidden on
+purpose in what is kept (pixel streams, the colour profiles of JPEG, PNG and
+WebP, reserved bits of kept blocks), which is not searched for. The files are
+the user's own, so crafted layouts, such as a BMP whose pixel offset points into
+its headers, are not checked for either.
+The one exception to the removal is the JPEG Exif orientation (#1281):
+if the first Exif segment says 2–8, a new APP1 holding only that value replaces
+it, so phone photos stay upright; no original Exif bytes are copied, and 1, an
+unreadable value or an incomplete IFD0 adds nothing. PNG and WebP orientation is
+not kept. This crate is not
 part of the IRC wire implementation and must not depend on GPUI or `irc`.
 Protocols with native media must not route through it.
 
@@ -264,6 +287,7 @@ goes through its gate; a change that cannot should say why.
 | Avatar settings status and feedback lines (server `FAIL METADATA`, upload service errors) | `ircv3_settings::feedback_line` (`shown_line`) on the failure text in `outcome_text` and where `avatar_feedback` is drawn; `upload::http::display_message` is `shown_line` with a limit | Done (#714) |
 | Theme names (`.cayentheme` files, the theme library index) drawn on the Appearance tab | `storage::theme_file::clean_theme_name` on import and in `library_list` (an empty name drops the entry); `model::display::neutralize_bidi` where the name is drawn (#962) | Done |
 | Fetched URLs (previews, avatars) | `media::policy::check_request` on every request and redirect, and the resolver's public-address filter | Done |
+| Images sent to a public image host (the user's own files: Exif location, capture time, device, file name) | `upload::http::multipart`: for `ProviderInfo::public_image_host`, `strip::strip_metadata` and the name `image.<ext>`; an image that cannot be stripped is not sent | Done (#1279) |
 | Links opened | `app::links::find` (`http`/`https` only), opened by the OS without a shell | Done |
 | Localized text with values | `localization::fill`: one pass, values never read as placeholders | Done |
 | Translations of messages (model output, experimental) | `model::display::strip_formatting` then `shown_line(text, Some(1000))` where the row is drawn (`translation.rs`); the input is the message text with formatting removed, tokenized without special tokens (`translate::prompt`) | Done (#1162) |

@@ -411,7 +411,8 @@ Rejected first providers:
   access tokens expire after a month and refreshing needs the client secret.
 
 Adding a provider: a module in `crates/upload` using the shared `http`
-helpers, an entry in `providers()` (ID, name, setup URL, size limit) and
+helpers, an entry in `providers()` (ID, name, setup URL, size limit, whether
+it is a public image host, D109) and
 `connect()`, and an `image_setup_<id>` locale string. HTTP uses `ureq` 3
 (blocking, rustls/ring, no redirects, 64 KiB reply limit) on GPUI's background
 executor.
@@ -5540,3 +5541,39 @@ writes both the JIS and the CP932 character with one code.
   serves both directions and no new one is maintained.
 - **Tests.** nkf 2.1.5's output is written into a table test in `irc-proto`;
   nkf is not a dependency.
+
+## D109 — Public image hosts get no metadata and no file name (#1279)
+
+**Status:** Accepted
+
+An image uploaded to a public host is readable by everyone who sees the link,
+so for a provider marked `ProviderInfo::public_image_host` (ImgBB) the request
+carries neither metadata nor the local file name. The gate is
+`upload::http::multipart`; it runs on the background executor with the upload.
+Only BMP is re-encoded, losslessly. A host meant to pass files on unchanged (a
+future FILEHOST) leaves the mark off. The aim is to keep what cameras and
+software record from leaving the computer; data someone hid on purpose in what
+is kept is not searched for, nor are crafted layouts (a BMP whose pixel offset
+points into its headers is converted as the decoder reads it): the files are the
+user's own. The provider's size limit applies to the bytes about to be sent.
+
+- JPEG, PNG, WebP: stripped (#1277, #1278). A JPEG keeps its Exif orientation,
+  alone in a new segment (#1281).
+- GIF: stripped; it can carry XMP and comments, and is common enough that
+  refusing it would be a loss. Its colour profile is dropped too (rare, and it
+  can run on past its own length). A GIF with a plain text block is refused:
+  the block is practically unused, and dropping it would move its graphic
+  control to the next image.
+- BMP: a Windows clipboard image can arrive as one, so refusing it is not an
+  option. Gaps, reserved fields and the colour profile can all hold data, and
+  copying only the safe parts meant checking each of them, so the pixels are
+  decoded (under the preview limits) and sent as a PNG. A colour profile is
+  lost, and a BMP over those limits is refused.
+- TIFF, HEIC/HEIF, AVIF: they can carry a location, and removing it means
+  rewriting offsets inside the container, so they are refused with the advice
+  to convert to JPEG or PNG. This includes iPhone photos dragged from macOS
+  Photos in HEIC, and a clipboard that offers only TIFF.
+
+The avatar upload goes through the same gate and keeps its own fixed name,
+`avatar.<ext>`: the app encodes that picture itself. The gate goes by
+`Attachment::avatar`, never by the name of the file the user supplied.

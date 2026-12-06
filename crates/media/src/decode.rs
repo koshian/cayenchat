@@ -305,6 +305,34 @@ pub(crate) fn reserve_source_image(
     decoder.set_limits(decoder_limits)
 }
 
+/// Writes the pixels of a BMP to a PNG, which carries nothing else of the
+/// file (`upload::strip`). Decodes under the preview limits.
+pub fn bmp_to_png(bytes: &[u8]) -> Result<Vec<u8>, LoadError> {
+    let limits = Limits::default();
+    let _decoding = DECODE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let failed = |error: image::ImageError| match error {
+        image::ImageError::Limits(_) => LoadError::TooLarge,
+        image::ImageError::Unsupported(_) => LoadError::Unsupported,
+        _ => LoadError::Malformed,
+    };
+    let (mut decoder, copy_bytes) =
+        limited_decoder(bytes, ImageFormat::Bmp, &limits).map_err(failed)?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return Err(LoadError::Malformed);
+    }
+    if u64::from(width) * u64::from(height) > limits.max_source_pixels {
+        return Err(LoadError::TooLarge);
+    }
+    reserve_source_image(&mut decoder, &limits, copy_bytes).map_err(failed)?;
+    let image = DynamicImage::from_decoder(decoder).map_err(failed)?;
+    let mut png = Cursor::new(Vec::new());
+    image.write_to(&mut png, ImageFormat::Png).map_err(failed)?;
+    Ok(png.into_inner())
+}
+
 /// A decoded thumbnail in GPUI's BGRA byte order, not premultiplied.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Thumbnail {

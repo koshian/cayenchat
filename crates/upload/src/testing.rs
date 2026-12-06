@@ -15,6 +15,7 @@ pub const FAKE_PROVIDER: ProviderInfo = ProviderInfo {
     name: "Fake Host",
     setup_url: "https://example.invalid/setup",
     max_bytes: 64,
+    public_image_host: false,
 };
 
 /// Returns `result` for every upload and counts the calls.
