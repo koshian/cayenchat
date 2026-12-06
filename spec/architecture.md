@@ -141,11 +141,19 @@ one for avatars). It does not upload and does not use `upload` (`upload` uses it
 IRC's external image hosting: the `ExternalUploader` trait, provider
 registry, provider implementations (ImgBB) and a fake for tests. Reply URLs
 must pass `media::policy::publishable_url` before they reach a draft
-(`checked_url`). `strip::strip_metadata` (#1277) removes metadata from JPEG
-and PNG without re-encoding (JPEG keeps only JFIF, ICC and Adobe segments;
-PNG drops `eXIf`, `tEXt`, `iTXt`, `zTXt`, `tIME`; data after EOI/IEND is
-dropped) and returns an error, never the original bytes, for a file whose
-structure cannot be read. It is not yet called by the upload path. It is not
+(`checked_url`). `strip::strip_metadata` (#1277, #1278) removes metadata from
+JPEG, PNG and WebP without re-encoding (JPEG keeps only JFIF, ICC and Adobe
+segments; PNG drops `eXIf`, `tEXt`, `iTXt`, `zTXt`, `tIME`; WebP drops `EXIF`
+and `XMP ` and clears their VP8X flags and fixes the RIFF size, keeping `ICCP`
+and animation chunks, and rejects a file without image data (an empty
+`VP8 `/`VP8L`, or an animation flag without `ANIM` of 6+ bytes and an `ANMF`)
+or with an `ANMF` frame whose sub-chunks do not fit or that holds `EXIF`/`XMP `;
+data after EOI/IEND/the RIFF payload is dropped) and returns an error, never the original bytes, for a file whose
+structure cannot be read. The purpose is that no metadata leaves the computer,
+not to validate images: for WebP, "cannot be read" means that chunk lengths and
+padding, at the top level and inside `ANMF`, do not add up to the end. Chunk
+order, still and animation chunks mixed in one file, and other faults that only
+affect decoding are not checked (#1278). It is not yet called by the upload path. It is not
 part of the IRC wire implementation and must not depend on GPUI or `irc`.
 Protocols with native media must not route through it.
 
