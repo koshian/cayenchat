@@ -805,8 +805,7 @@ impl SettingsWindow {
                 this.avatar_opening = false;
                 match encoded {
                     Ok(encoded) => {
-                        let name = format!("avatar.{}", encoded.extension);
-                        let attachment = Attachment::image(Some(&name), encoded.bytes, kind);
+                        let attachment = Attachment::avatar(encoded.bytes, kind);
                         this.upload_avatar_attachment(profile, attachment, registers, cx);
                     }
                     Err(error) => {
@@ -2178,11 +2177,8 @@ mod avatar_editor_upload_tests {
                 assert!(!encoded.bytes.is_empty());
                 // The scripted host takes 64 bytes at most; the encoded
                 // picture is checked above, a small stand-in is sent.
-                let attachment = Attachment::image(
-                    Some(&format!("avatar.{}", encoded.extension)),
-                    b"\x89PNG\r\n\x1a\nxx".to_vec(),
-                    editor.source_kind,
-                );
+                let attachment =
+                    Attachment::avatar(b"\x89PNG\r\n\x1a\nxx".to_vec(), editor.source_kind);
                 let readiness = UploaderReadiness::Ready {
                     provider: "Fake Host".into(),
                 };

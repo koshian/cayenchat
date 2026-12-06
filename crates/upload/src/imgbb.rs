@@ -129,6 +129,19 @@ mod tests {
     }
 
     #[test]
+    fn the_avatar_editors_picture_keeps_its_fixed_name() {
+        let jpeg = b"\xff\xd8\xff\xda\x00\x02\x01\xff\xd9".to_vec();
+        let avatar = Attachment::avatar(jpeg, AttachmentSource::Drop).unwrap();
+        let uploader = ImgBb::new(Secret::new("key"));
+        let (_, body) = uploader.form(&avatar).unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("filename=\"avatar.jpg\""));
+        // A file the user happens to call that is an ordinary attachment.
+        let named = attachment("avatar.jpg", &avatar.bytes);
+        let (_, body) = uploader.form(&named).unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("filename=\"image.jpg\""));
+    }
+
+    #[test]
     fn files_that_cannot_be_cleaned_are_not_sent() {
         // `upload` fails before the request, so this test stays offline.
         let uploader = ImgBb::new(Secret::new("key"));

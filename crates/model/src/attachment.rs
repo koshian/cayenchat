@@ -130,6 +130,8 @@ pub struct Attachment {
     pub format: ImageFormat,
     pub bytes: Arc<[u8]>,
     pub source: AttachmentSource,
+    /// A picture the avatar editor encoded itself; see [`Attachment::avatar`].
+    pub avatar: bool,
 }
 
 impl fmt::Debug for Attachment {
@@ -171,7 +173,20 @@ impl Attachment {
             format,
             bytes,
             source,
+            avatar: false,
         })
+    }
+
+    /// The avatar editor's own encoding of the user's picture, named
+    /// `avatar.<ext>`: nothing in its name comes from the original file.
+    pub fn avatar(
+        bytes: impl Into<Arc<[u8]>>,
+        source: AttachmentSource,
+    ) -> Result<Self, AttachmentError> {
+        let mut attachment = Self::image(None, bytes, source)?;
+        attachment.name = format!("avatar.{}", attachment.format.extension());
+        attachment.avatar = true;
+        Ok(attachment)
     }
 
     pub fn size_text(&self) -> String {

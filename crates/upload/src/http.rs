@@ -71,7 +71,8 @@ fn network_error(error: &ureq::Error) -> String {
 ///
 /// This is the gate for what leaves the computer: for a
 /// [`public_image_host`](ProviderInfo::public_image_host) the image goes
-/// without its metadata and as `image.<ext>`, or not at all.
+/// without its metadata and as `image.<ext>` (`avatar.<ext>` for the avatar
+/// editor's own encoding), or not at all.
 pub(crate) fn multipart(
     provider: &ProviderInfo,
     fields: &[(&str, &str)],
@@ -79,8 +80,10 @@ pub(crate) fn multipart(
     attachment: &Attachment,
 ) -> Result<(String, Vec<u8>), UploadError> {
     let (filename, bytes) = if provider.public_image_host {
+        // Chosen here, never taken from the attachment's name.
+        let stem = if attachment.avatar { "avatar" } else { "image" };
         (
-            Cow::Owned(format!("image.{}", attachment.format.extension())),
+            Cow::Owned(format!("{stem}.{}", attachment.format.extension())),
             Cow::Owned(strip_metadata(&attachment.bytes)?),
         )
     } else {
