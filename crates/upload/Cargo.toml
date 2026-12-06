@@ -13,3 +13,7 @@ cayenchat-storage = { path = "../storage" }
 serde_json.workspace = true
 # Blocking HTTPS client with rustls/ring, no compression features.
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+# Decodes the stripped files to check that the pixels are unchanged.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
