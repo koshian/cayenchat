@@ -1345,6 +1345,28 @@ mod tests {
     }
 
     #[test]
+    fn associated_alpha_of_a_tiff_is_divided_out_of_its_colours() {
+        // Opaque, half transparent and fully transparent.
+        let stored = [200, 100, 50, 255, 100, 50, 25, 128, 0, 0, 0, 0];
+        let mut input = tiff(1, &[(3, 1, 4, &stored)]);
+        let sent = |input: &[u8]| {
+            let out = strip_metadata(input).unwrap();
+            load_from_memory(&out).unwrap().to_rgba8().into_raw()
+        };
+        // Unassociated, as the helper writes it: already what PNG holds.
+        assert_eq!(sent(&input), stored);
+        // ExtraSamples, the 14th entry of the directory, set to associated.
+        let ifd = u32::from_le_bytes(input[4..8].try_into().unwrap()) as usize;
+        let entry = ifd + 2 + 13 * 12;
+        assert_eq!(input[entry..entry + 2], 338u16.to_le_bytes());
+        put_u32(&mut input, entry + 8, 1);
+        assert_eq!(
+            sent(&input),
+            [200, 100, 50, 255, 199, 100, 50, 128, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
     fn only_the_first_page_of_a_tiff_is_sent() {
         let (first, second) = ([10; 12], [200; 48]);
         let input = tiff(1, &[(2, 2, 3, &first), (4, 4, 3, &second)]);

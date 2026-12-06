@@ -988,6 +988,7 @@ dependencies = [
  "mp4parse",
  "png 0.18.1",
  "rav1d",
+ "tiff",
  "ureq",
  "url",
 ]

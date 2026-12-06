@@ -307,7 +307,8 @@ pub(crate) fn reserve_source_image(
 
 /// Writes the pixels of a BMP or TIFF to a PNG, which carries nothing else of
 /// the file (`upload::strip`). A TIFF's orientation is applied to the pixels,
-/// and only its first page is read.
+/// premultiplied (associated) alpha is divided out as PNG requires, and only
+/// the first page is read.
 ///
 /// The size and raster limits are those of previews. TIFF is decoded here,
 /// though previews refuse it (D018): these are the user's own files, as in
@@ -347,10 +348,59 @@ pub fn to_png(bytes: &[u8]) -> Result<Vec<u8>, LoadError> {
     reserve_source_image(&mut decoder, &limits, copy_bytes).map_err(failed)?;
     let orientation = decoder.orientation().map_err(failed)?;
     let mut image = DynamicImage::from_decoder(decoder).map_err(failed)?;
+    if format == ImageFormat::Tiff && has_associated_alpha(bytes)? {
+        unpremultiply(&mut image);
+    }
     image.apply_orientation(orientation);
     let mut png = Cursor::new(Vec::new());
     image.write_to(&mut png, ImageFormat::Png).map_err(failed)?;
     Ok(png.into_inner())
+}
+
+/// Whether the first page of a TIFF holds colours multiplied by its alpha
+/// (`ExtraSamples` 1, as macOS writes them). `image` does not say.
+fn has_associated_alpha(bytes: &[u8]) -> Result<bool, LoadError> {
+    let extra = tiff::decoder::Decoder::new(Cursor::new(bytes))
+        .and_then(|mut decoder| decoder.find_tag_unsigned_vec::<u16>(tiff::tags::Tag::ExtraSamples))
+        .map_err(|_| LoadError::Malformed)?;
+    Ok(extra.is_some_and(|extra| extra.first() == Some(&1)))
+}
+
+/// Divides the colours by alpha, in place. A fully transparent pixel is left
+/// as it is.
+fn unpremultiply(image: &mut DynamicImage) {
+    // Rounded to the nearest value; a colour above its alpha saturates.
+    fn divide(color: u32, alpha: u32, max: u32) -> u32 {
+        ((color * max + alpha / 2) / alpha).min(max)
+    }
+    match image {
+        DynamicImage::ImageRgba8(image) => {
+            for pixel in image.pixels_mut().filter(|pixel| pixel[3] != 0) {
+                let alpha = pixel[3].into();
+                for color in &mut pixel.0[..3] {
+                    *color = divide((*color).into(), alpha, u8::MAX.into()) as u8;
+                }
+            }
+        }
+        DynamicImage::ImageRgba16(image) => {
+            for pixel in image.pixels_mut().filter(|pixel| pixel[3] != 0) {
+                let alpha = pixel[3].into();
+                for color in &mut pixel.0[..3] {
+                    *color = divide((*color).into(), alpha, u16::MAX.into()) as u16;
+                }
+            }
+        }
+        DynamicImage::ImageRgba32F(image) => {
+            for pixel in image.pixels_mut().filter(|pixel| pixel[3] > 0.0) {
+                let alpha = pixel[3];
+                for color in &mut pixel.0[..3] {
+                    *color /= alpha;
+                }
+            }
+        }
+        // The other types TIFF decodes to have no alpha.
+        _ => {}
+    }
 }
 
 /// A decoded thumbnail in GPUI's BGRA byte order, not premultiplied.
@@ -945,6 +995,18 @@ mod tests {
             Err(LoadError::Malformed)
         );
         assert_eq!(large(vec![0, 0, 1, 0, 1, 0]), Err(LoadError::Malformed));
+    }
+
+    #[test]
+    fn deep_premultiplied_colours_are_divided_without_overflowing() {
+        let pixels = vec![65535, 16384, 0, 32768, 65535, 65535, 65535, 65535];
+        let mut image =
+            DynamicImage::ImageRgba16(image::ImageBuffer::from_raw(2, 1, pixels).unwrap());
+        unpremultiply(&mut image);
+        assert_eq!(
+            image.into_rgba16().into_raw(),
+            [65535, 32768, 0, 32768, 65535, 65535, 65535, 65535]
+        );
     }
 
     #[test]
