@@ -183,24 +183,37 @@ pub(crate) fn acceptable_attachment(
     Ok(attachment)
 }
 
-/// Runs a confirmed upload off the UI thread.
-pub(crate) fn upload_in_background(
+/// Runs a confirmed upload off the UI thread. A conversion takes a while, so
+/// `wanted` asks the view after it: a job cancelled meanwhile is not sent and
+/// gives `None`.
+pub(crate) fn upload_in_background<V: 'static>(
     uploader: Arc<dyn ExternalUploader>,
     job: UploadJob,
-    cx: &App,
-) -> Task<Result<String, UploadFailure>> {
-    cx.background_spawn(async move { upload(&*uploader, job.attachment, heic::to_jpeg) })
+    to_jpeg: impl FnOnce(&[u8]) -> Option<Vec<u8>> + Send + 'static,
+    wanted: impl FnOnce(&V) -> bool + 'static,
+    cx: &mut Context<V>,
+) -> Task<Option<Result<String, UploadFailure>>> {
+    let host = uploader.clone();
+    let prepared = cx.background_spawn(async move { prepare(&*host, job.attachment, to_jpeg) });
+    cx.spawn(async move |view, cx| {
+        let attachment = prepared.await;
+        if !view.read_with(cx, |view, _| wanted(view)).unwrap_or(false) {
+            return None;
+        }
+        let sent = cx.background_spawn(async move { send(&*uploader, &attachment) });
+        Some(sent.await)
+    })
 }
 
-/// Uploads `attachment`, blocking. A HEIC/HEIF picture bound for a public
-/// image host is converted to JPEG first (D109). One that cannot be converted
-/// goes on as it is, and the host's gate refuses it with the advice to convert
-/// it; the converted one passes the same gate as any JPEG.
-fn upload(
+/// What `uploader` gets for `attachment`, blocking. A HEIC/HEIF picture bound
+/// for a public image host is converted to JPEG (D109). One that cannot be
+/// converted goes on as it is, and the host's gate refuses it with the advice
+/// to convert it; the converted one passes the same gate as any JPEG.
+fn prepare(
     uploader: &dyn ExternalUploader,
     mut attachment: Attachment,
     to_jpeg: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
-) -> Result<String, UploadFailure> {
+) -> Attachment {
     if uploader.provider().public_image_host
         && matches!(attachment.format, ImageFormat::Heic | ImageFormat::Heif)
         && let Some(jpeg) = to_jpeg(&attachment.bytes)
@@ -208,8 +221,13 @@ fn upload(
         attachment.format = ImageFormat::Jpeg;
         attachment.bytes = jpeg.into();
     }
+    attachment
+}
+
+/// Uploads `attachment`, blocking.
+fn send(uploader: &dyn ExternalUploader, attachment: &Attachment) -> Result<String, UploadFailure> {
     uploader
-        .upload(&attachment)
+        .upload(attachment)
         .map(|image| image.url)
         .map_err(|error| match error {
             UploadError::Authentication => UploadFailure::Authentication,
@@ -376,7 +394,7 @@ impl ChatWindow {
                     let accepted = answer.await == Ok(0);
                     let _ = this.update_in(cx, |this, window, cx| {
                         if accepted && let Some(uploader) = uploader {
-                            this.start_upload(uploader, window, cx);
+                            this.start_upload(uploader, heic::to_jpeg, window, cx);
                         } else {
                             // Cancel uploads nothing and leaves the draft alone.
                             this.attachments.decline();
@@ -503,6 +521,7 @@ impl ChatWindow {
     fn start_upload(
         &mut self,
         uploader: Arc<dyn ExternalUploader>,
+        to_jpeg: impl FnOnce(&[u8]) -> Option<Vec<u8>> + Send + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -511,9 +530,12 @@ impl ChatWindow {
         };
         cx.notify();
         let id = job.id;
-        let upload = upload_in_background(uploader, job, cx);
+        let wanted = move |this: &Self| this.attachments.is_uploading(id);
+        let upload = upload_in_background(uploader, job, to_jpeg, wanted, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let result = upload.await;
+            let Some(result) = upload.await else {
+                return;
+            };
             let _ = this.update_in(cx, |this, window, cx| {
                 let completion = this.attachments.finish(id, result);
                 this.complete_upload(completion, window, cx);
@@ -1002,12 +1024,57 @@ mod tests {
         .unwrap()
     }
 
+    fn upload(
+        uploader: &FakeUploader,
+        to_jpeg: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<String, UploadFailure> {
+        let attachment = super::prepare(uploader, heic_attachment(), to_jpeg);
+        super::send(uploader, &attachment)
+    }
+
+    #[gpui::test]
+    fn a_heic_cancelled_during_conversion_is_not_sent(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let jpeg = b"\xff\xd8\xff\xda\x00\x02\x01\xff\xd9";
+        let fake = Arc::new(FakeUploader::public_image_host(URL));
+        let (chat, input, _, cx) = open_chat(cx, None, None);
+        let converted = Arc::new(AtomicBool::new(false));
+        let start = |converted: Arc<AtomicBool>, cx: &mut VisualTestContext| {
+            let uploader = fake.clone();
+            chat.update_in(cx, |chat, window, cx| {
+                let target = chat.state.selection();
+                let readiness = cayenchat_app::attachments::UploaderReadiness::Ready {
+                    provider: "Fake Host".into(),
+                };
+                chat.attachments.offer(heic_attachment(), target, readiness);
+                let to_jpeg = move |_: &[u8]| {
+                    converted.store(true, Ordering::SeqCst);
+                    Some(jpeg.to_vec())
+                };
+                chat.start_upload(uploader, to_jpeg, window, cx);
+            });
+        };
+        start(converted.clone(), cx);
+        // Stop between the conversion and what follows it.
+        while !converted.load(Ordering::SeqCst) {
+            assert!(cx.executor().tick(), "the conversion must run");
+        }
+        assert_eq!(fake.calls(), 0);
+        chat.update_in(cx, |chat, window, cx| chat.cancel_upload(window, cx));
+        // The next job starts before the cancelled one has ended.
+        start(Arc::default(), cx);
+        cx.run_until_parked();
+        assert_eq!(fake.calls(), 1, "only the second job is sent");
+        assert_eq!(draft(&input, cx), URL);
+        cx.simulate_prompt_answer("Close");
+    }
+
     #[test]
     fn a_converted_heic_goes_through_the_public_hosts_gate() {
         // SOI, Exif, a scan and EOI.
         let converted = b"\xff\xd8\xff\xe1\x00\x0bExif\0\0GPS\xff\xda\x00\x02\x01\xff\xd9";
         let fake = FakeUploader::public_image_host(URL);
-        let result = super::upload(&fake, heic_attachment(), |bytes| {
+        let result = upload(&fake, |bytes| {
             assert_eq!(bytes, HEIC);
             Some(converted.to_vec())
         });
@@ -1023,7 +1090,7 @@ mod tests {
     #[test]
     fn a_heic_that_cannot_be_converted_is_not_sent() {
         let fake = FakeUploader::public_image_host(URL);
-        let result = super::upload(&fake, heic_attachment(), |_| None);
+        let result = upload(&fake, |_| None);
         assert_eq!(
             result,
             Err(UploadFailure::NotSent(
@@ -1036,7 +1103,7 @@ mod tests {
     #[test]
     fn other_destinations_get_the_heic_itself() {
         let fake = FakeUploader::succeeding(URL);
-        let result = super::upload(&fake, heic_attachment(), |_| panic!("not converted"));
+        let result = upload(&fake, |_| panic!("not converted"));
         assert_eq!(result.as_deref(), Ok(URL));
         assert_eq!(fake.uploaded_names(), ["IMG_0001.HEIC"]);
         assert_eq!(fake.uploaded_bytes(), [Arc::from(HEIC)]);

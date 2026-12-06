@@ -124,6 +124,11 @@ impl<T: Clone> AttachmentFlow<T> {
         }
     }
 
+    /// Whether upload `id` is still wanted: running and not cancelled.
+    pub fn is_uploading(&self, job: u64) -> bool {
+        matches!(self.phase, Phase::Uploading { id, .. } if id == job)
+    }
+
     /// Starts the flow for an image destined for the draft of `target`.
     pub fn offer(
         &mut self,

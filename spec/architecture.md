@@ -2484,7 +2484,8 @@ size limit. Other destinations get the original. The converter is the system's
 (macOS: ImageIO, in `ui/src/heic/macos.rs`) and judges the declared size
 against the preview limits before decoding. Where it cannot read the file, or
 the system has none, the original goes to the gate, which refuses it with the
-advice to convert it to JPEG or PNG.
+advice to convert it to JPEG or PNG. The upload starts only if its job is still
+the current one when the conversion ends, so a cancel during it sends nothing.
 
 Clipboard Paste reads are asynchronous. On Wayland, the vendored GPUI reads
 the offered pipe with nonblocking reads and yields between readiness checks,

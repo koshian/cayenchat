@@ -5550,7 +5550,7 @@ An image uploaded to a public host is readable by everyone who sees the link,
 so for a provider marked `ProviderInfo::public_image_host` (ImgBB) the request
 carries neither metadata nor the local file name. The gate is
 `upload::http::multipart`; it runs on the background executor with the upload.
-Only BMP is re-encoded, losslessly. A host meant to pass files on unchanged (a
+The gate re-encodes only BMP, losslessly. A host meant to pass files on unchanged (a
 future FILEHOST) leaves the mark off. The aim is to keep what cameras and
 software record from leaving the computer; data someone hid on purpose in what
 is kept is not searched for, nor are crafted layouts (a BMP whose pixel offset
