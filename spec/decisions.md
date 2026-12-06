@@ -5553,7 +5553,9 @@ carries neither metadata nor the local file name. The gate is
 Only BMP is re-encoded, losslessly. A host meant to pass files on unchanged (a
 future FILEHOST) leaves the mark off. The aim is to keep what cameras and
 software record from leaving the computer; data someone hid on purpose in what
-is kept is not searched for.
+is kept is not searched for, nor are crafted layouts (a BMP whose pixel offset
+points into its headers is converted as the decoder reads it): the files are the
+user's own. The provider's size limit applies to the bytes about to be sent.
 
 - JPEG, PNG, WebP: stripped (#1277, #1278). A JPEG keeps its Exif orientation,
   alone in a new segment (#1281).

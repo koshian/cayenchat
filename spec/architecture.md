@@ -147,8 +147,12 @@ builds every provider's request body, strips the image and names it
 `image.<ext>` (`avatar.<ext>` for the avatar editor's own encoding,
 `Attachment::avatar`), and when the image cannot be stripped nothing is sent
 (`UploadError::NotSent`, shown to the user with the reason). Other providers
-get the bytes and the name as they are. `strip::strip_metadata` (#1277, #1278,
-#1279) removes metadata from JPEG, PNG, WebP, GIF and BMP without re-encoding
+get the bytes and the name as they are. The same function holds every provider
+to `max_bytes` on the bytes about to be sent, since a PNG made from a BMP can be
+larger than the BMP (`UploadError::TooLarge`, shown as the usual size message).
+`strip::strip_metadata` (#1277, #1278,
+#1279) removes metadata from JPEG, PNG, WebP and GIF without re-encoding, and
+from BMP by converting it
 (JPEG keeps only JFIF, ICC and Adobe
 segments; PNG drops `eXIf`, `tEXt`, `iTXt`, `zTXt`, `tIME`; WebP drops `EXIF`
 and `XMP ` and clears their VP8X flags and fixes the RIFF size, keeping `ICCP`
@@ -170,7 +174,9 @@ order, still and animation chunks mixed in one file, and other faults that only
 affect decoding are not checked (#1278); the same standard applies to the other
 formats. This removes what cameras and software record, not data hidden on
 purpose in what is kept (pixel streams, the colour profiles of JPEG, PNG and
-WebP, reserved bits of kept blocks), which is not searched for.
+WebP, reserved bits of kept blocks), which is not searched for. The files are
+the user's own, so crafted layouts, such as a BMP whose pixel offset points into
+its headers, are not checked for either.
 The one exception to the removal is the JPEG Exif orientation (#1281):
 if the first Exif segment says 2–8, a new APP1 holding only that value replaces
 it, so phone photos stay upright; no original Exif bytes are copied, and 1, an
