@@ -5558,11 +5558,14 @@ FILEHOST) leaves the mark off.
 - GIF: stripped; it can carry XMP and comments, and is common enough that
   refusing it would be a loss.
 - BMP: it has no metadata blocks, and a Windows clipboard image can arrive as
-  one, so it is sent, cut after the image.
+  one, so it is sent, rebuilt from the parts its header describes. Run-length
+  encoded BMP is refused: finding where its data ends means decoding it, and it
+  is rare.
 - TIFF, HEIC/HEIF, AVIF: they can carry a location, and removing it means
   rewriting offsets inside the container, so they are refused with the advice
   to convert to JPEG or PNG. This includes iPhone photos dragged from macOS
   Photos in HEIC, and a clipboard that offers only TIFF.
 
-The avatar upload goes through the same gate: its re-encoded PNG is unchanged
-but is now named `image.png`.
+The avatar upload goes through the same gate and keeps its own fixed name,
+`avatar.<ext>`: the app encodes that picture itself. The gate goes by
+`Attachment::avatar`, never by the name of the file the user supplied.

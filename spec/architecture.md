@@ -144,7 +144,8 @@ must pass `media::policy::publishable_url` before they reach a draft
 (`checked_url`). A provider whose `ProviderInfo::public_image_host` is set
 (ImgBB) gets no metadata and no file name (#1279): `http::multipart`, which
 builds every provider's request body, strips the image and names it
-`image.<ext>`, and when the image cannot be stripped nothing is sent
+`image.<ext>` (`avatar.<ext>` for the avatar editor's own encoding,
+`Attachment::avatar`), and when the image cannot be stripped nothing is sent
 (`UploadError::NotSent`, shown to the user with the reason). Other providers
 get the bytes and the name as they are. `strip::strip_metadata` (#1277, #1278,
 #1279) removes metadata from JPEG, PNG, WebP, GIF and BMP without re-encoding
@@ -154,9 +155,12 @@ and `XMP ` and clears their VP8X flags and fixes the RIFF size, keeping `ICCP`
 and animation chunks, and rejects a file without image data (an empty
 `VP8 `/`VP8L`, or an animation flag without `ANIM` of 6+ bytes and an `ANMF`)
 or with an `ANMF` frame whose sub-chunks do not fit or that holds `EXIF`/`XMP `;
-GIF keeps only graphic control, plain text, looping and ICC extensions, so
-comments and XMP go; BMP is cut after its pixels and any embedded ICC profile,
-and is refused when it wraps a JPEG or PNG or names a profile file;
+GIF keeps only a graphic control of its fixed size (any other size is an error),
+the loop count, written into a new extension, and the ICC profile, so comments,
+XMP and plain text go; BMP is rebuilt from its headers, masks, indexed colour
+table, pixel rows and embedded ICC profile, so nothing between or after them is
+copied, and is refused when it is run-length encoded, wraps a JPEG or PNG or
+names a profile file;
 data after EOI/IEND/the RIFF payload/the GIF trailer is dropped) and returns an
 error, never the original bytes, for a file whose structure cannot be read.
 TIFF, HEIC/HEIF and AVIF can carry a location and are not walked, so they are
@@ -165,7 +169,8 @@ not to validate images: for WebP, "cannot be read" means that chunk lengths and
 padding, at the top level and inside `ANMF`, do not add up to the end. Chunk
 order, still and animation chunks mixed in one file, and other faults that only
 affect decoding are not checked (#1278); the same standard applies to the other
-formats. The one exception to the removal is the JPEG Exif orientation (#1281):
+formats. Data hidden inside what is kept as image data (compressed pixel
+streams, row padding, colour profiles) is not searched for. The one exception to the removal is the JPEG Exif orientation (#1281):
 if the first Exif segment says 2–8, a new APP1 holding only that value replaces
 it, so phone photos stay upright; no original Exif bytes are copied, and 1, an
 unreadable value or an incomplete IFD0 adds nothing. PNG and WebP orientation is
