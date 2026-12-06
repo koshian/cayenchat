@@ -84,3 +84,18 @@ still gives the text. `test_read_image_next_to_string` exercises the native
 pasteboard read with both formats. Not compiled on Linux; check on macOS that
 copying an image together with text pastes the image into the send box and the
 text elsewhere.
+
+## Control keys reach the input method (CayenChat #1274)
+
+macOS sends a control key as a key equivalent first and as `keyDown:` after
+that. The key equivalent pass runs the keybindings and, with a modifier other
+than Function, never asks the input method; the `keyDown:` that follows was
+dropped as a duplicate, so an IME such as AquaSKK never saw ctrl-j without
+marked text. That duplicate now goes to `inputContext handleEvent:` when it
+has Control and neither Cmd nor Function. Keys the IME does not use come back
+through `doCommandBySelector:`, whose result decides the return value (the
+keybindings run once more there with the same result), so no control
+character is inserted.
+
+Not compiled on Linux; check on macOS: AquaSKK ctrl-j in the alphanumeric mode
+with no marked text, the Japanese IME, ctrl-a / ctrl-e, and Cmd shortcuts.

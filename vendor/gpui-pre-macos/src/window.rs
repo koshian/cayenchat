@@ -2843,6 +2843,30 @@ extern "C" fn handle_key_event(
             if key_equivalent {
                 lock.last_key_equivalent = Some(key_down_event.clone());
             } else if lock.last_key_equivalent.take().as_ref() == Some(&key_down_event) {
+                // The key equivalent pass already ran the keybindings and nobody used the key.
+                // A control key (e.g. ctrl-j) never reached the input method that way, so offer
+                // it to the IME now. What the IME does not use comes back through
+                // `doCommandBySelector:`, which leaves control characters out of the text.
+                let modifiers = &key_down_event.keystroke.modifiers;
+                if modifiers.control && !modifiers.platform && !modifiers.function {
+                    lock.keystroke_for_do_command = Some(key_down_event.keystroke.clone());
+                    lock.do_command_handled.take();
+                    drop(lock);
+                    let handled: Bool = unsafe {
+                        let input_context: *mut AnyObject = msg_send![this, inputContext];
+                        if input_context.is_null() {
+                            Bool::NO
+                        } else {
+                            msg_send![input_context, handleEvent: native_event]
+                        }
+                    };
+                    let mut lock = window_state.as_ref().lock();
+                    lock.keystroke_for_do_command.take();
+                    if let Some(handled) = lock.do_command_handled.take() {
+                        return handled.to_objc();
+                    }
+                    return handled;
+                }
                 return Bool::NO;
             }
 
