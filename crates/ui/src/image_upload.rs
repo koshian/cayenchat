@@ -198,6 +198,7 @@ pub(crate) fn upload_in_background(
                 UploadError::Rejected(reason) => UploadFailure::Rejected(reason),
                 UploadError::Network(reason) => UploadFailure::Network(reason),
                 UploadError::NotSent(reason) => UploadFailure::NotSent(reason),
+                UploadError::TooLarge { limit } => UploadFailure::TooLarge { limit },
             })
     })
 }
@@ -215,6 +216,7 @@ pub(crate) fn upload_failure_text(
         }
         UploadFailure::Authentication => i18n.upload_reconnect_title(provider),
         UploadFailure::NotSent(error) => i18n.upload_failed_not_sent(provider, &i18n.reason(error)),
+        UploadFailure::TooLarge { limit } => i18n.upload_failed_too_large(&format_size(limit)),
     }
 }
 
@@ -839,6 +841,22 @@ mod tests {
         assert_eq!(draft(&input, cx), "draft");
         let feedback = chat.read_with(cx, |chat, _| chat.prompt_feedback.clone());
         assert!(feedback.is_none(), "{feedback:?}");
+    }
+
+    #[gpui::test]
+    fn an_upload_over_the_limit_when_sent_gets_the_size_message(cx: &mut TestAppContext) {
+        let fake = Arc::new(FakeUploader::failing(UploadError::TooLarge {
+            limit: 32_000_000,
+        }));
+        let (_, _, _, cx) = open_chat(cx, Some(fake), None);
+        cx.write_to_clipboard(image_clipboard());
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Upload");
+        cx.run_until_parked();
+        let (_, detail) = cx.pending_prompt().expect("failure dialog");
+        assert!(detail.contains("upload limit"), "{detail}");
+        cx.simulate_prompt_answer("Close");
     }
 
     #[gpui::test]

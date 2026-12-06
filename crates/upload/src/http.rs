@@ -75,7 +75,8 @@ fn network_error(error: &ureq::Error) -> String {
 /// This is the gate for what leaves the computer: for a
 /// [`public_image_host`](ProviderInfo::public_image_host) the image goes
 /// without its metadata and as `image.<ext>` (`avatar.<ext>` for the avatar
-/// editor's own encoding), or not at all.
+/// editor's own encoding), or not at all. No provider is sent more than its
+/// `max_bytes`.
 pub(crate) fn multipart(
     provider: &ProviderInfo,
     fields: &[(&str, &str)],
@@ -100,6 +101,12 @@ pub(crate) fn multipart(
             Cow::Borrowed(&attachment.bytes[..]),
         )
     };
+    // Of what is sent: a BMP within the limit can be a PNG over it.
+    if bytes.len() > provider.max_bytes {
+        return Err(UploadError::TooLarge {
+            limit: provider.max_bytes,
+        });
+    }
     let mut seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|time| time.as_nanos())
@@ -176,6 +183,28 @@ mod tests {
         assert_eq!(
             network_error(&ureq::Error::HostNotFound),
             "the server name could not be resolved"
+        );
+    }
+
+    #[test]
+    fn the_limit_applies_to_the_bytes_that_are_sent() {
+        // One 24-bit pixel: 58 bytes as a BMP, more as a PNG.
+        let mut bmp = vec![0; 58];
+        bmp[..2].copy_from_slice(b"BM");
+        for (at, value) in [(2, 58), (10, 54), (14, 40), (18, 1), (22, 1)] {
+            bmp[at] = value;
+        }
+        bmp[26] = 1;
+        bmp[28] = 24;
+        let attachment = Attachment::image(None, bmp, AttachmentSource::Clipboard).unwrap();
+        let provider = ProviderInfo {
+            public_image_host: true,
+            max_bytes: attachment.bytes.len(),
+            ..FAKE_PROVIDER
+        };
+        assert_eq!(
+            multipart(&provider, &[], "image", &attachment),
+            Err(UploadError::TooLarge { limit: 58 })
         );
     }
 

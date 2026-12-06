@@ -61,6 +61,10 @@ pub enum UploadFailure {
     Network(String),
     /// Nothing left the computer; the text says why.
     NotSent(String),
+    /// Nothing left the computer: what would be sent is over the limit.
+    TooLarge {
+        limit: usize,
+    },
 }
 
 /// The result of an upload the caller finished.

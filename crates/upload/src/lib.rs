@@ -77,6 +77,9 @@ pub enum UploadError {
     /// Nothing was sent because the metadata could not be removed. The text
     /// is one of the `NOT_SENT_*` constants, which the UI translates.
     NotSent(String),
+    /// Nothing was sent because the bytes to be sent exceed the provider's
+    /// `max_bytes`, which converting a BMP can cause.
+    TooLarge { limit: usize },
 }
 
 pub const NOT_SENT_FORMAT: &str = "metadata such as the location cannot be removed from this image format; \
@@ -107,6 +110,7 @@ impl fmt::Display for UploadError {
             Self::Authentication => f.write_str("the account credential was not accepted"),
             Self::Rejected(reason) => f.write_str(reason),
             Self::Network(reason) | Self::NotSent(reason) => f.write_str(reason),
+            Self::TooLarge { limit } => write!(f, "the image is larger than {limit} bytes"),
         }
     }
 }
