@@ -2,13 +2,13 @@
 //! Removes metadata from an image before it goes to a public host (#1277).
 //!
 //! The file is never decoded or re-encoded: the container is walked segment
-//! by segment (JPEG) or chunk by chunk (PNG), the segments that can carry
+//! by segment (JPEG) or chunk by chunk (PNG, WebP), the segments that can carry
 //! personal data are left out and every other byte is copied as it was, so
 //! the pixels are identical. Input that cannot be walked to its end is an
 //! error; the original bytes are never handed back as a fallback.
 //!
 //! Formats are told apart by their signature in [`strip_metadata`]; another
-//! format (WebP, #1276) is one more module and one more arm there.
+//! format is one more module and one more arm there.
 
 use std::fmt;
 
@@ -34,9 +34,11 @@ impl std::error::Error for StripError {}
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
-/// Returns `bytes` without metadata. Supports JPEG and PNG.
+/// Returns `bytes` without metadata. Supports JPEG, PNG and WebP.
 pub fn strip_metadata(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
-    if bytes.starts_with(PNG_SIGNATURE) {
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        strip_webp(bytes)
+    } else if bytes.starts_with(PNG_SIGNATURE) {
         strip_png(bytes)
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
         strip_jpeg(bytes)
@@ -84,6 +86,71 @@ fn strip_png(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
             return Ok(out);
         }
     }
+}
+
+/// VP8X flag bits for the chunks that are dropped (Exif and XMP).
+const WEBP_FLAG_EXIF: u8 = 0x08;
+const WEBP_FLAG_XMP: u8 = 0x04;
+
+/// Drops the `EXIF` and `XMP ` chunks of a WebP. Every other chunk (image
+/// data, animation frames, `ICCP`, `ALPH`, unknown ones) is copied as it was.
+/// The VP8X flags for the dropped chunks are cleared and the RIFF size is
+/// rewritten. Data after the RIFF payload is not part of the image and is
+/// dropped.
+fn strip_webp(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
+    // The caller checked "RIFF" and "WEBP"; the size sits between them.
+    let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let end = riff_size
+        .checked_add(8)
+        .filter(|end| *end <= bytes.len())
+        .ok_or(StripError::Malformed("WebP RIFF size runs past the end"))?;
+    if riff_size < 4 || !riff_size.is_multiple_of(2) {
+        return Err(StripError::Malformed("WebP RIFF size is invalid"));
+    }
+    let mut out = Vec::with_capacity(end);
+    out.extend_from_slice(&bytes[..12]);
+    let mut pos = 12;
+    let mut first = true;
+    while pos < end {
+        let header = bytes
+            .get(pos..pos + 8)
+            .filter(|_| pos + 8 <= end)
+            .ok_or(StripError::Malformed("truncated WebP chunk header"))?;
+        let kind = &header[..4];
+        let length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        // Chunk payloads are padded to an even length.
+        let chunk_end = (pos + 8)
+            .checked_add(length)
+            .and_then(|e| e.checked_add(length & 1))
+            .filter(|e| *e <= end)
+            .ok_or(StripError::Malformed("WebP chunk runs past the end"))?;
+        let is_vp8x = kind == b"VP8X";
+        if is_vp8x != (first && is_vp8x) {
+            return Err(StripError::Malformed("WebP VP8X is not the first chunk"));
+        }
+        first = false;
+        if kind == b"EXIF" || kind == b"XMP " {
+            // Dropped, with its padding.
+        } else if is_vp8x {
+            if length < 10 {
+                return Err(StripError::Malformed("WebP VP8X chunk too short"));
+            }
+            let at = out.len();
+            out.extend_from_slice(&bytes[pos..chunk_end]);
+            out[at + 8] &= !(WEBP_FLAG_EXIF | WEBP_FLAG_XMP);
+        } else {
+            out.extend_from_slice(&bytes[pos..chunk_end]);
+        }
+        pos = chunk_end;
+    }
+    if first {
+        return Err(StripError::Malformed("WebP has no chunks"));
+    }
+    let size = u32::try_from(out.len() - 8)
+        .map_err(|_| StripError::Malformed("WebP too large"))?
+        .to_le_bytes();
+    out[4..8].copy_from_slice(&size);
+    Ok(out)
 }
 
 /// Whether a JPEG segment is copied. Only what decoding or display needs is
@@ -374,6 +441,160 @@ mod tests {
         assert!(strip_metadata(&input).is_err());
         input[4..6].copy_from_slice(&1u16.to_be_bytes());
         assert!(strip_metadata(&input).is_err());
+    }
+
+    fn webp_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut chunk = kind.to_vec();
+        chunk.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        chunk.extend_from_slice(data);
+        if data.len() % 2 == 1 {
+            chunk.push(0);
+        }
+        chunk
+    }
+
+    fn riff(chunks: &[Vec<u8>]) -> Vec<u8> {
+        let body: Vec<u8> = chunks.concat();
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(body.len() as u32 + 4).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// The `VP8L` chunk of a lossless 16x16 image.
+    fn vp8l() -> Vec<u8> {
+        let mut out = Vec::new();
+        codecs::webp::WebPEncoder::new_lossless(&mut out)
+            .write_image(&raster(), 16, 16, ExtendedColorType::Rgb8)
+            .unwrap();
+        assert_eq!(&out[12..16], b"VP8L");
+        out[12..].to_vec()
+    }
+
+    fn vp8x(flags: u8) -> Vec<u8> {
+        let mut data = vec![flags, 0, 0, 0];
+        data.extend_from_slice(&[15, 0, 0, 15, 0, 0]); // canvas 16x16
+        webp_chunk(b"VP8X", &data)
+    }
+
+    fn webp_metadata() -> Vec<Vec<u8>> {
+        vec![
+            webp_chunk(b"EXIF", &[b"Exif\0\0".as_slice(), GPS].concat()),
+            webp_chunk(b"XMP ", b"<x:xmpmeta>odd</x:xmpmeta>"),
+        ]
+    }
+
+    fn webp_still(with_metadata: bool, icc: &[u8]) -> Vec<u8> {
+        let mut flags = 0x20; // ICC
+        if with_metadata {
+            flags |= 0x08 | 0x04;
+        }
+        let mut chunks = vec![vp8x(flags), webp_chunk(b"ICCP", icc), vp8l()];
+        if with_metadata {
+            chunks.extend(webp_metadata());
+        }
+        riff(&chunks)
+    }
+
+    fn webp_animated(with_metadata: bool) -> Vec<u8> {
+        let mut flags = 0x02;
+        if with_metadata {
+            flags |= 0x08 | 0x04;
+        }
+        let mut frame = vec![0u8; 12]; // x, y
+        frame[6..9].copy_from_slice(&[15, 0, 0]);
+        frame[9..12].copy_from_slice(&[15, 0, 0]);
+        frame.extend_from_slice(&[100, 0, 0, 0]); // duration, flags
+        frame.extend_from_slice(&vp8l());
+        let mut chunks = vec![
+            vp8x(flags),
+            webp_chunk(b"ANIM", &[0, 0, 0, 0, 0, 0]),
+            webp_chunk(b"ANMF", &frame),
+        ];
+        if with_metadata {
+            chunks.extend(webp_metadata());
+        }
+        riff(&chunks)
+    }
+
+    fn assert_webp_consistent(out: &[u8]) {
+        let riff_size = u32::from_le_bytes(out[4..8].try_into().unwrap()) as usize;
+        assert_eq!(riff_size + 8, out.len());
+    }
+
+    #[test]
+    fn webp_still_drops_exif_xmp_and_fixes_header() {
+        let icc = b"icc-profile-data!";
+        let input = webp_still(true, icc);
+        assert!(contains(&input, GPS));
+        let out = strip_metadata(&input).unwrap();
+        for gone in [GPS, b"xmpmeta", b"EXIF", b"XMP "] {
+            assert!(!contains(&out, gone));
+        }
+        assert!(contains(&out, icc));
+        assert_webp_consistent(&out);
+        // VP8X flags: ICC stays, Exif and XMP are cleared.
+        assert_eq!(out[12..16], *b"VP8X");
+        assert_eq!(out[20], 0x20);
+        assert_eq!(out, webp_still(false, icc));
+        assert_eq!(pixels(&out), pixels(&input));
+        assert_eq!(strip_metadata(&out).unwrap(), out);
+    }
+
+    #[test]
+    fn webp_animation_keeps_frames_and_drops_metadata() {
+        let input = webp_animated(true);
+        let out = strip_metadata(&input).unwrap();
+        for gone in [GPS, b"xmpmeta", b"EXIF", b"XMP "] {
+            assert!(!contains(&out, gone));
+        }
+        assert!(contains(&out, b"ANIM") && contains(&out, b"ANMF"));
+        assert_webp_consistent(&out);
+        assert_eq!(out[20], 0x02);
+        assert_eq!(out, webp_animated(false));
+        assert_eq!(pixels(&out), pixels(&input));
+    }
+
+    #[test]
+    fn webp_without_vp8x_or_metadata_is_unchanged_and_trailer_is_dropped() {
+        let plain = riff(&[vp8l()]);
+        assert_eq!(strip_metadata(&plain).unwrap(), plain);
+        let mut trailing = plain.clone();
+        trailing.extend_from_slice(b"hidden trailer");
+        assert_eq!(strip_metadata(&trailing).unwrap(), plain);
+        // An odd-sized chunk keeps its padding byte.
+        let odd = riff(&[webp_chunk(b"VP8L", b"abc")]);
+        assert_eq!(strip_metadata(&odd).unwrap(), odd);
+    }
+
+    #[test]
+    fn broken_webp_is_an_error_at_every_length_and_never_panics() {
+        let input = webp_still(true, b"icc");
+        for len in 0..input.len() {
+            assert!(strip_metadata(&input[..len]).is_err(), "prefix {len}");
+        }
+        // RIFF size too big, odd, too small.
+        for size in [input.len() as u32, 5, 2, u32::MAX, u32::MAX - 3] {
+            let mut bad = input.clone();
+            bad[4..8].copy_from_slice(&size.to_le_bytes());
+            assert!(strip_metadata(&bad).is_err(), "riff size {size}");
+        }
+        // Chunk length past the end, and past the 32-bit range.
+        for length in [1_000_000u32, u32::MAX, u32::MAX - 1] {
+            let mut bad = input.clone();
+            bad[16..20].copy_from_slice(&length.to_le_bytes());
+            assert!(strip_metadata(&bad).is_err(), "chunk length {length}");
+        }
+        // VP8X not first, VP8X too short, no chunks, stray bytes at the end.
+        assert!(strip_metadata(&riff(&[vp8l(), vp8x(0)])).is_err());
+        assert!(strip_metadata(&riff(&[webp_chunk(b"VP8X", &[0; 4])])).is_err());
+        assert!(strip_metadata(&riff(&[])).is_err());
+        let mut stray = riff(&[vp8l()]);
+        stray.extend_from_slice(&[1, 2, 3]);
+        let size = (stray.len() - 8) as u32;
+        stray[4..8].copy_from_slice(&size.to_le_bytes());
+        assert!(strip_metadata(&stray).is_err());
     }
 
     #[test]
