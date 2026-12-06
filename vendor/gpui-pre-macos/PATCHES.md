@@ -91,11 +91,13 @@ macOS sends a control key as a key equivalent first and as `keyDown:` after
 that. The key equivalent pass runs the keybindings and, with a modifier other
 than Function, never asks the input method; the `keyDown:` that follows was
 dropped as a duplicate, so an IME such as AquaSKK never saw ctrl-j without
-marked text. That duplicate now goes to `inputContext handleEvent:` when it
-has Control and neither Cmd nor Function. Keys the IME does not use come back
-through `doCommandBySelector:`, whose result decides the return value (the
-keybindings run once more there with the same result), so no control
-character is inserted.
+marked text. That duplicate now goes to `inputContext handleEvent:` once, when
+it has Control and neither Cmd nor Function and no text is being composed (the
+key equivalent pass already gave the key to the IME then). GPUI has already
+run the key, so `control_key_replay` makes `doCommandBySelector:` only report
+"not used" instead of delivering it again, and `insertText:` /
+`setMarkedText:` drop text with control characters while it is set. Other IME
+text goes through unchanged.
 
 Not compiled on Linux; check on macOS: AquaSKK ctrl-j in the alphanumeric mode
 with no marked text, the Japanese IME, ctrl-a / ctrl-e, and Cmd shortcuts.

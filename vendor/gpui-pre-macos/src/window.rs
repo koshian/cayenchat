@@ -712,6 +712,10 @@ struct MacWindowState {
     previous_modifiers_changed_event: Option<PlatformInput>,
     keystroke_for_do_command: Option<Keystroke>,
     do_command_handled: Option<bool>,
+    // CayenChat patch (#1274): set while a control key that GPUI already ran is
+    // offered to the IME; the IME's commands are not run again and its text
+    // must not contain control characters.
+    control_key_replay: bool,
     external_files_dragged: bool,
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
@@ -1205,6 +1209,7 @@ impl MacWindow {
                 previous_modifiers_changed_event: None,
                 keystroke_for_do_command: None,
                 do_command_handled: None,
+                control_key_replay: false,
                 external_files_dragged: false,
                 first_mouse: false,
                 app_owns_titlebar_drag,
@@ -2844,30 +2849,44 @@ extern "C" fn handle_key_event(
                 lock.last_key_equivalent = Some(key_down_event.clone());
             } else if lock.last_key_equivalent.take().as_ref() == Some(&key_down_event) {
                 // The key equivalent pass already ran the keybindings and nobody used the key.
-                // A control key (e.g. ctrl-j) never reached the input method that way, so offer
-                // it to the IME now. What the IME does not use comes back through
-                // `doCommandBySelector:`, which leaves control characters out of the text.
+                // A control key (e.g. ctrl-j) never reached the input method that way unless
+                // text was being composed, so offer it to the IME once now. GPUI has seen the
+                // key, so the IME's `doCommandBySelector:` is not run again (it only marks the
+                // key as unused), and control characters in its text are dropped.
                 let modifiers = &key_down_event.keystroke.modifiers;
-                if modifiers.control && !modifiers.platform && !modifiers.function {
-                    lock.keystroke_for_do_command = Some(key_down_event.keystroke.clone());
-                    lock.do_command_handled.take();
-                    drop(lock);
-                    let handled: Bool = unsafe {
-                        let input_context: *mut AnyObject = msg_send![this, inputContext];
-                        if input_context.is_null() {
-                            Bool::NO
-                        } else {
-                            msg_send![input_context, handleEvent: native_event]
-                        }
-                    };
-                    let mut lock = window_state.as_ref().lock();
-                    lock.keystroke_for_do_command.take();
-                    if let Some(handled) = lock.do_command_handled.take() {
-                        return handled.to_objc();
-                    }
-                    return handled;
+                let control_only = modifiers.control && !modifiers.platform && !modifiers.function;
+                drop(lock);
+                if !control_only {
+                    return Bool::NO;
                 }
-                return Bool::NO;
+                // While composing, the key equivalent pass already gave the key to the IME.
+                let is_composing =
+                    with_input_handler(this, |input_handler| input_handler.marked_text_range())
+                        .flatten()
+                        .is_some();
+                if is_composing {
+                    return Bool::NO;
+                }
+                {
+                    let mut lock = window_state.as_ref().lock();
+                    lock.control_key_replay = true;
+                    lock.do_command_handled.take();
+                }
+                let handled: Bool = unsafe {
+                    let input_context: *mut AnyObject = msg_send![this, inputContext];
+                    if input_context.is_null() {
+                        Bool::NO
+                    } else {
+                        msg_send![input_context, handleEvent: native_event]
+                    }
+                };
+                let mut lock = window_state.as_ref().lock();
+                lock.control_key_replay = false;
+                // `Some(false)` means the IME did not use the key.
+                return match lock.do_command_handled.take() {
+                    Some(used) => used.to_objc(),
+                    None => handled,
+                };
             }
 
             drop(lock);
@@ -3668,6 +3687,14 @@ fn get_frame(this: &AnyObject) -> NSRect {
     }
 }
 
+// CayenChat patch (#1274): while a control key is offered to the IME, text with
+// control characters (what the key would type without the IME) is not inserted.
+fn drops_control_text(this: &AnyObject, text: &str) -> bool {
+    let state = unsafe { get_window_state(this) };
+    let replaying = state.as_ref().lock().control_key_replay;
+    replaying && text.chars().any(|c| c.is_control())
+}
+
 extern "C" fn insert_text(
     this: &AnyObject,
     _: Sel,
@@ -3683,6 +3710,9 @@ extern "C" fn insert_text(
         };
 
         let text = text.to_str();
+        if drops_control_text(this, text) {
+            return;
+        }
         let replacement_range = replacement_range.to_range();
         with_input_handler(this, |input_handler| {
             input_handler.replace_text_in_range(replacement_range, text)
@@ -3707,6 +3737,9 @@ extern "C" fn set_marked_text(
         let selected_range = selected_range.to_range();
         let replacement_range = replacement_range.to_range();
         let text = text.to_str();
+        if drops_control_text(this, text) {
+            return;
+        }
         with_input_handler(this, |input_handler| {
             input_handler.replace_and_mark_text_in_range(replacement_range, text, selected_range)
         });
@@ -3751,6 +3784,11 @@ extern "C" fn attributed_substring_for_proposed_range(
 extern "C" fn do_command_by_selector(this: &AnyObject, _: Sel, _: Sel) {
     let state = unsafe { get_window_state(this) };
     let mut lock = state.as_ref().lock();
+    if lock.control_key_replay {
+        // GPUI already ran this key; report it as unused by the IME.
+        lock.do_command_handled = Some(false);
+        return;
+    }
     let keystroke = lock.keystroke_for_do_command.take();
     let mut event_callback = lock.event_callback.take();
     drop(lock);
