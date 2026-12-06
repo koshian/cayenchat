@@ -166,8 +166,8 @@ colour profile go, and is refused when it has a plain text block;
 data after EOI/IEND/the RIFF payload/the GIF trailer is dropped. BMP and TIFF
 are the formats that are decoded: `media::decode::to_png`, under the preview
 size and raster limits, writes their pixels alone to a PNG, which is sent as
-`image.png`; of a TIFF, the first page, turned as its Orientation tag says
-(D109). A file that cannot be read is an error, never sent as the original bytes.
+`image.png`; of a TIFF, the first page, turned as its Orientation tag says,
+with associated alpha divided out (D109). A file that cannot be read is an error, never sent as the original bytes.
 HEIC/HEIF and AVIF can carry a location and are not walked, so they are
 refused (D109). The purpose is that no metadata leaves the computer,
 not to validate images: for WebP, "cannot be read" means that chunk lengths and

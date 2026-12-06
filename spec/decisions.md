@@ -5572,12 +5572,15 @@ user's own. The provider's size limit applies to the bytes about to be sent.
 - TIFF (#1289): macOS screenshots, scanners and clipboards produce it. Removing
   its tags (location among them) would mean rewriting offsets, so as for BMP
   the pixels alone are sent as a PNG: the first page, turned as the Orientation
-  tag says; EXIF, GPS, XMP and the colour profile are lost. A compression, colour
-  type or bit depth that cannot be decoded, damage and anything over the limits
-  are refused with the advice to convert to JPEG or PNG. The limits on pixels
-  and raster (48 MiB) are those of BMP; `tiff` also counts its own buffer and
-  each strip against its budget, so it is given three times that, or ordinary
-  screenshots would be refused. Previews refuse TIFF because JPEG-compressed
+  tag says; EXIF, GPS, XMP and the colour profile are lost. Associated
+  (premultiplied) alpha, which macOS writes, is divided out as PNG requires;
+  `image` does not report it, so `media` reads `ExtraSamples` with `tiff`.
+  A compression, colour type or bit depth that cannot be decoded, damage and
+  anything over the limits are refused with the advice to convert to JPEG or
+  PNG. The limits on pixels and on the raster `image` hands back (48 MiB) are
+  those of BMP; `tiff` also counts its own buffer and each strip against its
+  budget, so it is given three times that, or ordinary screenshots would be
+  refused. Previews refuse TIFF because JPEG-compressed
   strips expand outside the limits (D018); that is accepted here, as in avatar
   editing, since the file is the user's own.
 - HEIC/HEIF, AVIF: they can carry a location, and removing it means rewriting
