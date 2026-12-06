@@ -145,8 +145,10 @@ must pass `media::policy::publishable_url` before they reach a draft
 JPEG, PNG and WebP without re-encoding (JPEG keeps only JFIF, ICC and Adobe
 segments; PNG drops `eXIf`, `tEXt`, `iTXt`, `zTXt`, `tIME`; WebP drops `EXIF`
 and `XMP ` and clears their VP8X flags and fixes the RIFF size, keeping `ICCP`
-and animation chunks, and rejects a file without image data or with an
-`ANMF` frame whose sub-chunks do not fit; data after EOI/IEND/the RIFF payload is dropped) and returns an error, never the original bytes, for a file whose
+and animation chunks, and rejects a file without image data (an empty
+`VP8 `/`VP8L`, or an animation flag without `ANIM` of 6+ bytes and an `ANMF`)
+or with an `ANMF` frame whose sub-chunks do not fit or that holds `EXIF`/`XMP `;
+data after EOI/IEND/the RIFF payload is dropped) and returns an error, never the original bytes, for a file whose
 structure cannot be read. It is not yet called by the upload path. It is not
 part of the IRC wire implementation and must not depend on GPUI or `irc`.
 Protocols with native media must not route through it.

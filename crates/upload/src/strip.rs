@@ -91,6 +91,7 @@ fn strip_png(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
 /// VP8X flag bits for the chunks that are dropped (Exif and XMP).
 const WEBP_FLAG_EXIF: u8 = 0x08;
 const WEBP_FLAG_XMP: u8 = 0x04;
+const WEBP_FLAG_ANIMATION: u8 = 0x02;
 
 /// Drops the `EXIF` and `XMP ` chunks of a WebP. Every other chunk (image
 /// data, animation frames, `ICCP`, `ALPH`, unknown ones) is copied as it was.
@@ -111,19 +112,34 @@ fn strip_webp(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
     out.extend_from_slice(&bytes[..12]);
     let mut pos = 12;
     let mut first = true;
-    let mut has_image = false;
+    let mut animated = false;
+    let mut has_anim = false;
+    let mut has_frame = false;
+    let mut has_still = false;
     while pos < end {
         let (kind, length, chunk_end) = webp_chunk_at(bytes, pos, end)?;
         let is_vp8x = kind == b"VP8X";
         if is_vp8x && !first {
             return Err(StripError::Malformed("WebP VP8X is not the first chunk"));
         }
+        if is_vp8x && length >= 10 {
+            animated = bytes[pos + 8] & WEBP_FLAG_ANIMATION != 0;
+        }
         first = false;
         if kind == b"ANMF" {
             webp_check_frame(&bytes[pos + 8..pos + 8 + length])?;
-            has_image = true;
+            has_frame = true;
+        } else if kind == b"ANIM" {
+            // Background colour (4 bytes) and loop count (2 bytes).
+            if length < 6 {
+                return Err(StripError::Malformed("WebP ANIM chunk too short"));
+            }
+            has_anim = true;
         } else if matches!(kind, b"VP8 " | b"VP8L") {
-            has_image = true;
+            if length == 0 {
+                return Err(StripError::Malformed("WebP image chunk is empty"));
+            }
+            has_still = true;
         }
         if kind == b"EXIF" || kind == b"XMP " {
             // Dropped, with its padding.
@@ -139,7 +155,14 @@ fn strip_webp(bytes: &[u8]) -> Result<Vec<u8>, StripError> {
         }
         pos = chunk_end;
     }
-    if !has_image {
+    // An animation needs its control chunk and frames; a still image needs an
+    // image chunk. The flag decides which, so one cannot stand in for the other.
+    let readable = if animated {
+        has_anim && has_frame
+    } else {
+        has_still
+    };
+    if !readable {
         return Err(StripError::Malformed("WebP has no image data"));
     }
     let size = u32::try_from(out.len() - 8)
@@ -180,8 +203,18 @@ fn webp_check_frame(payload: &[u8]) -> Result<(), StripError> {
     let mut pos = 16;
     let mut has_image = false;
     while pos < payload.len() {
-        let (kind, _, next) = webp_chunk_at(payload, pos, payload.len())?;
-        has_image |= matches!(kind, b"VP8 " | b"VP8L");
+        let (kind, length, next) = webp_chunk_at(payload, pos, payload.len())?;
+        if kind == b"EXIF" || kind == b"XMP " {
+            // These are only valid at the top level; stripping inside the
+            // frame would mean rewriting it, so refuse.
+            return Err(StripError::Malformed("WebP metadata chunk inside ANMF"));
+        }
+        if matches!(kind, b"VP8 " | b"VP8L") {
+            if length == 0 {
+                return Err(StripError::Malformed("WebP image chunk is empty"));
+            }
+            has_image = true;
+        }
         pos = next;
     }
     if !has_image {
@@ -648,6 +681,25 @@ mod tests {
         // Stray bytes after the last sub-chunk.
         let stray = webp_chunk(b"ANMF", &anmf_payload(100, &[vp8l(), vec![1, 2]].concat()));
         assert!(strip_metadata(&webp_animation(true, &[stray])).is_err());
+        // Metadata inside a frame would survive a plain copy.
+        for kind in [b"EXIF", b"XMP "] {
+            let sub = [vp8l(), webp_chunk(kind, b"secret")].concat();
+            let meta = webp_chunk(b"ANMF", &anmf_payload(100, &sub));
+            assert!(strip_metadata(&webp_animation(true, &[good.clone(), meta])).is_err());
+        }
+        // Image chunks with no payload, in a still, a frame and as an unknown kind.
+        for kind in [b"VP8 ", b"VP8L"] {
+            assert!(strip_metadata(&riff(&[webp_chunk(kind, &[])])).is_err());
+            let empty = webp_chunk(b"ANMF", &anmf_payload(100, &webp_chunk(kind, &[])));
+            assert!(strip_metadata(&webp_animation(false, &[good.clone(), empty])).is_err());
+        }
+        // Animation flag without frames, a still image standing in, or no ANIM.
+        let anim = webp_chunk(b"ANIM", &[0; 6]);
+        assert!(strip_metadata(&riff(&[vp8x(0x02), anim.clone(), vp8l()])).is_err());
+        assert!(strip_metadata(&riff(&[vp8x(0x02), good.clone()])).is_err());
+        let short_anim = webp_chunk(b"ANIM", &[0; 4]);
+        assert!(strip_metadata(&riff(&[vp8x(0x02), short_anim, good.clone()])).is_err());
+        assert!(strip_metadata(&riff(&[vp8x(0x02), anim, good.clone()])).is_ok());
         // Metadata only: nothing to show.
         assert!(strip_metadata(&riff(&webp_metadata())).is_err());
         assert!(strip_metadata(&riff(&[vp8x(0x08), webp_chunk(b"EXIF", b"Exif")])).is_err());
