@@ -91,13 +91,15 @@ macOS sends a control key as a key equivalent first and as `keyDown:` after
 that. The key equivalent pass runs the keybindings and, with a modifier other
 than Function, never asks the input method; the `keyDown:` that follows was
 dropped as a duplicate, so an IME such as AquaSKK never saw ctrl-j without
-marked text. That duplicate now goes to `inputContext handleEvent:` once, when
-it has Control and neither Cmd nor Function and no text is being composed (the
-key equivalent pass already gave the key to the IME then). GPUI has already
-run the key, so `control_key_replay` makes `doCommandBySelector:` only report
-"not used" instead of delivering it again, and `insertText:` /
-`setMarkedText:` drop text with control characters while it is set. Other IME
-text goes through unchanged.
+marked text. The key equivalent pass now records (`control_key_pending_ime`)
+that it left a Control key (no Cmd, no Function) unused without giving it to
+the IME (composing keys were given to the IME there). Only the `keyDown:` that
+follows offers such a key to `inputContext handleEvent:`, once; the composing
+state is not asked again. GPUI has already run the key, so `control_key_replay`
+makes `doCommandBySelector:` only report "not used" instead of delivering it
+again, and `insertText:` / `setMarkedText:` drop empty text (it would erase the
+selection), text with control characters and text cut short at a NUL while it
+is set. Other IME text goes through unchanged.
 
 Not compiled on Linux; check on macOS: AquaSKK ctrl-j in the alphanumeric mode
 with no marked text, the Japanese IME, ctrl-a / ctrl-e, and Cmd shortcuts.

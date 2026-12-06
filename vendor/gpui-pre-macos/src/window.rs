@@ -716,6 +716,9 @@ struct MacWindowState {
     // offered to the IME; the IME's commands are not run again and its text
     // must not contain control characters.
     control_key_replay: bool,
+    // CayenChat patch (#1274): decided by the key equivalent pass. The control
+    // key it left unused without giving it to the IME, to be offered once.
+    control_key_pending_ime: bool,
     external_files_dragged: bool,
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
@@ -1210,6 +1213,7 @@ impl MacWindow {
                 keystroke_for_do_command: None,
                 do_command_handled: None,
                 control_key_replay: false,
+                control_key_pending_ime: false,
                 external_files_dragged: false,
                 first_mouse: false,
                 app_owns_titlebar_drag,
@@ -2847,31 +2851,22 @@ extern "C" fn handle_key_event(
             // the "key down" event if we've already just processed its "key equivalent" version.
             if key_equivalent {
                 lock.last_key_equivalent = Some(key_down_event.clone());
+                lock.control_key_pending_ime = false;
             } else if lock.last_key_equivalent.take().as_ref() == Some(&key_down_event) {
                 // The key equivalent pass already ran the keybindings and nobody used the key.
                 // A control key (e.g. ctrl-j) never reached the input method that way unless
                 // text was being composed, so offer it to the IME once now. GPUI has seen the
                 // key, so the IME's `doCommandBySelector:` is not run again (it only marks the
                 // key as unused), and control characters in its text are dropped.
-                let modifiers = &key_down_event.keystroke.modifiers;
-                let control_only = modifiers.control && !modifiers.platform && !modifiers.function;
+                // Whether to offer it was decided by the key equivalent pass, so a
+                // change of the composing state since then does not matter.
+                let pending = std::mem::take(&mut lock.control_key_pending_ime);
+                if !pending {
+                    return Bool::NO;
+                }
+                lock.control_key_replay = true;
+                lock.do_command_handled.take();
                 drop(lock);
-                if !control_only {
-                    return Bool::NO;
-                }
-                // While composing, the key equivalent pass already gave the key to the IME.
-                let is_composing =
-                    with_input_handler(this, |input_handler| input_handler.marked_text_range())
-                        .flatten()
-                        .is_some();
-                if is_composing {
-                    return Bool::NO;
-                }
-                {
-                    let mut lock = window_state.as_ref().lock();
-                    lock.control_key_replay = true;
-                    lock.do_command_handled.take();
-                }
                 let handled: Bool = unsafe {
                     let input_context: *mut AnyObject = msg_send![this, inputContext];
                     if input_context.is_null() {
@@ -2982,6 +2977,12 @@ extern "C" fn handle_key_event(
             // Don't send key equivalents to the input handler if there are key modifiers other
             // than Function key, or macOS shortcuts like cmd-` will stop working.
             if key_equivalent && key_down_event.keystroke.modifiers != Modifiers::function() {
+                // CayenChat patch (#1274): GPUI did not use this control key and the IME
+                // has not seen it (composing keys were given to the IME above), so the
+                // `keyDown:` that follows offers it to the IME once.
+                let modifiers = &key_down_event.keystroke.modifiers;
+                window_state.as_ref().lock().control_key_pending_ime =
+                    modifiers.control && !modifiers.platform && !modifiers.function;
                 return Bool::NO;
             }
 
@@ -3687,12 +3688,24 @@ fn get_frame(this: &AnyObject) -> NSRect {
     }
 }
 
-// CayenChat patch (#1274): while a control key is offered to the IME, text with
-// control characters (what the key would type without the IME) is not inserted.
-fn drops_control_text(this: &AnyObject, text: &str) -> bool {
+// CayenChat patch (#1274): while a control key is offered to the IME, only text
+// that really commits something is inserted. Empty text (it would erase the
+// selection), control characters (what the key would type without the IME) and
+// text cut short at a NUL are dropped. `string` is the NSString `text` came from.
+unsafe fn drops_control_text(this: &AnyObject, string: *mut AnyObject, text: &str) -> bool {
     let state = unsafe { get_window_state(this) };
     let replaying = state.as_ref().lock().control_key_replay;
-    replaying && text.chars().any(|c| c.is_control())
+    if !replaying {
+        return false;
+    }
+    let utf16_len: usize = if string.is_null() {
+        0
+    } else {
+        unsafe { msg_send![string, length] }
+    };
+    text.is_empty()
+        || text.chars().any(|c| c.is_control())
+        || text.encode_utf16().count() != utf16_len
 }
 
 extern "C" fn insert_text(
@@ -3709,8 +3722,9 @@ extern "C" fn insert_text(
             text
         };
 
+        let text_string = text;
         let text = text.to_str();
-        if drops_control_text(this, text) {
+        if drops_control_text(this, text_string, text) {
             return;
         }
         let replacement_range = replacement_range.to_range();
@@ -3736,8 +3750,9 @@ extern "C" fn set_marked_text(
         };
         let selected_range = selected_range.to_range();
         let replacement_range = replacement_range.to_range();
+        let text_string = text;
         let text = text.to_str();
-        if drops_control_text(this, text) {
+        if drops_control_text(this, text_string, text) {
             return;
         }
         with_input_handler(this, |input_handler| {
