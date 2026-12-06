@@ -145,7 +145,11 @@ must pass `media::policy::publishable_url` before they reach a draft
 and PNG without re-encoding (JPEG keeps only JFIF, ICC and Adobe segments;
 PNG drops `eXIf`, `tEXt`, `iTXt`, `zTXt`, `tIME`; data after EOI/IEND is
 dropped) and returns an error, never the original bytes, for a file whose
-structure cannot be read. It is not yet called by the upload path. It is not
+structure cannot be read. The one exception is the JPEG Exif orientation
+(#1281): if the first Exif segment says 2–8, a new APP1 holding only that
+value replaces it, so phone photos stay upright; no original Exif bytes are
+copied, and 1 or an unreadable value adds nothing. PNG (and WebP) orientation
+is not kept. It is not yet called by the upload path. It is not
 part of the IRC wire implementation and must not depend on GPUI or `irc`.
 Protocols with native media must not route through it.
 
