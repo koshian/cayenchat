@@ -86,7 +86,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | Ready thumbnails | 32 MiB charged, least recently used evicted | application | Each thumbnail is charged twice its BGRA bytes (the `RenderImage` copy and its GPU atlas tile); at the largest size (400×200) that is 640,000 bytes, so about 52 thumbnails. Evicted ones are removed from the atlas. |
 | Preview response | 8 MiB, 3 redirects, 5 s connect, 15 s total | per load | At most 16 MiB of response buffers at once (two loads). |
 | Preview decoding (PNG, JPEG, GIF, WebP, AVIF, BMP, ICO) | one at a time; ≤ 8192 px a side, ≤ 16.7 MP, decoder allocation ≤ 48 MiB | process | The decode gate covers decoder construction and header parsing as well as pixel decoding; one limited decoder supplies both dimensions and pixels. PNG iCCP/text metadata is discarded before decoding; its full input length is conservatively charged before making the filtered copy, and twice any eXIf length is charged because `png` keeps it twice under a limit fixed at construction, and the raster declared by IHDR is also taken off that limit (PNG only; a PNG not starting with a valid IHDR is rejected before stripping, and 512 KiB is kept aside for `png` buffers outside its limit, measured 283–299 KiB plain/Adam7 near the limit). The source raster and copy are charged before decoder intermediate buffers, including partial GIF frames, use the remaining budget. BMP and ICO (D018): BMP ignores `max_alloc` but allocates only the charged raster; ICO is reduced to its one chosen entry first (directory read once), a PNG entry going through the PNG handling above and a DIB entry being repacked with its copy charged. AVIF (D018, `avif.rs`, `rav1d` has no allocation limit): the sequence headers (primary and alpha item, each required to hold one header and one frame) are parsed first and the frame is refused unless an estimate (padded planes at their sample size and layout, the alpha item likewise with the primary planes held, 1 byte a pixel of working memory, two copies of the file) fits the budget, so 4096 × 4096 4:2:0 8-bit fits (measured peak 32 MiB, planes 24 MiB, working memory 0.6–0.7 B/px at 2048², 3000² and 4096²) and 4:4:4 10-bit (107 MiB) is refused up front; the picture is averaged straight down to the thumbnail with no full RGBA copy, film grain is off, one thread. Decoding 4096 × 4096 takes about 0.35 s (release, no assembly; plasma test image). TIFF is not previewed (nested JPEG strips escape the budget). Peaks are measured in `decode_allocations.rs`. The full image is freed once the thumbnail exists. |
-| HEIC/HEIF conversion for upload (D109) | one at a time, under the preview decode gate; ≤ 8192 px a side, ≤ 16.7 MP, decoded raster ≤ 48 MiB (12.6 MP at four bytes a pixel) | process | The system decoder's own buffers are outside the budget; see "HEIC conversion memory and time" below. |
+| HEIC/HEIF conversion for upload (D109) | one at a time, under the preview decode gate; ≤ 8192 px a side, ≤ 16.7 MP, decoded raster ≤ 48 MiB (12.6 MP at four bytes a pixel) | process | Bounds for a local file the user chose, apart from the preview's; measured libheif peaks: about 58 MiB at 12 MP 8-bit, 123 MiB at 4096 × 4096 12-bit. See "HEIC conversion memory and time" below. |
 | Preview retries | transient failures (network, 408/429/5xx) once more after 5 min; others never | per record | While the record is retained; redraws never retry. |
 | Avatar image retries (ui) | transient failures (same classification) every 5 min with no attempt limit; others never | per record | The failed avatar shows the default icon. A retry starts only when a visible row asks after the 5 minutes; one timer (none while nothing waits) redraws the avatar panes at the earliest due time so visible rows retry without input, and rows off screen cause no request. Ready images are never refreshed. A changed URL is a new record. |
 | Avatar metadata (irc-core) | 2,048 users with an avatar; values ≤ 2,048 bytes; 16 deferred channel syncs, 3 per channel | per connection | Only the `avatar` key is kept; later users get none. Reset on reconnect or lost capability. |
@@ -1737,17 +1737,23 @@ The conversion before an upload (`ui::heic`, D109) runs under the process-wide
 decode gate (`media::decode::gate`), so conversions neither run together nor
 beside a preview, avatar or wallpaper decode.
 
-Memory. Before decoding, the declared size must pass the preview limits and the
-decoded raster must fit `max_decode_bytes` (48 MiB): three bytes a pixel for
-libheif's RGB and for WIC (up to 16.7 MP), four for libheif's RGBA (pictures
-with alpha) and, as an assumption, for ImageIO (up to 12.6 MP). libheif's plane
-is encoded in place; there is no second full-size copy. This bounds the raster,
-not the peak: the system decoders keep their own buffers, which they give no
-way to estimate from here or, for the libheif versions the app accepts, to cap.
-Lowering the size until the whole peak fitted 48 MiB would refuse the 12 MP
-phone photos the conversion exists for (about 58 MiB below), so the size limit
-is kept and the excess accepted: it is one picture at a time, of a bounded size,
-from a file the user chose.
+Limits. Converting a file of the user's own has its own bounds, apart from the
+preview's (D018): the preview's 48 MiB allocation budget is for pictures behind
+URLs that other people send, while this reads a local file the user chose.
+
+- One conversion at a time, under the gate above.
+- The declared size is at most 4096 × 4096 pixels in total and 8192 px a side,
+  judged before decoding.
+- The decoded raster is at most 48 MiB (`max_decode_bytes`): three bytes a pixel
+  for libheif's RGB and for WIC (up to 16.7 MP), four for libheif's RGBA
+  (pictures with alpha) and, as an assumption, for ImageIO (up to 12.6 MP).
+  libheif's plane is encoded in place; there is no second full-size copy.
+- The peak, which includes the system decoder's own buffers, is what libheif
+  measures below: about 58 MiB for a 12 MP 8-bit photo, and about 82 MiB (8-bit)
+  or 123 MiB (12-bit) at 4096 × 4096. ImageIO's and WIC's are not measured.
+
+A limit that held the whole peak to 48 MiB would have to be under 7 MP and would
+refuse the 12 MP phone photos the conversion exists for (#1312).
 
 Measured with libheif 1.23.6 (libde265) on Linux x86_64, `cargo test --release`,
 a temporary test (not committed): rise of the peak RSS (`VmHWM`) over one
@@ -1763,7 +1769,7 @@ not a grid of tiles as an iPhone writes.
 | 4096 × 4096 noise | 146 MiB | 82 MiB | 1.00 s | 13.4 MB |
 | 4096 × 3072 with alpha | 87 MiB | 83 MiB | 0.65 s | 1.8 MB |
 
-Sizes at which the whole peak would fit 48 MiB (same method, in place):
+Peak by size and depth (same method, in place):
 
 | Input | 8-bit plasma / noise | 12-bit plasma |
 |---|---:|---:|
@@ -1772,10 +1778,8 @@ Sizes at which the whole peak would fit 48 MiB (same method, in place):
 | 3648 × 2736 (10.0 MP) | 47 / 49 MiB | 73 MiB |
 | 4096 × 4096 (16.8 MP) | 79 / 82 MiB | 123 MiB |
 
-So libheif's 8-bit RGB would need a limit near 9 MP, and 10 or 12-bit pictures
-(not told apart before decoding here) one under 7 MP. A review of #1312 also
-measured about 55 MiB for a 4032 × 3024 picture made of 48 tiles. ImageIO and
-WIC are not measured, so no size is known to fit 48 MiB there.
+The depth is not told apart before decoding. A review of #1312 also measured
+about 55 MiB for a 4032 × 3024 picture made of 48 tiles.
 
 Time. The size limits and the gate bound the work to one picture of at most
 16.7 MP at a time, about 1 s above, during which other decodes wait. There is no
