@@ -377,39 +377,55 @@ fn has_associated_alpha(bytes: &[u8]) -> Result<bool, LoadError> {
     Ok(extra.is_some_and(|extra| extra.first() == Some(&1)))
 }
 
+/// Multiplies the colours by alpha, in place, as `image`'s scaling expects.
+pub(crate) fn premultiply(image: &mut DynamicImage) {
+    // Rounded to the nearest value.
+    map_colours(
+        image,
+        |color, alpha, max| (color * alpha + max / 2) / max,
+        |color, alpha| color * alpha,
+    );
+}
+
 /// Divides the colours by alpha, in place. A fully transparent pixel is left
 /// as it is.
-fn unpremultiply(image: &mut DynamicImage) {
+pub(crate) fn unpremultiply(image: &mut DynamicImage) {
     // Rounded to the nearest value; a colour above its alpha saturates.
-    fn divide(color: u32, alpha: u32, max: u32) -> u32 {
-        ((color * max + alpha / 2) / alpha).min(max)
+    map_colours(
+        image,
+        |color, alpha, max| match alpha {
+            0 => color,
+            _ => ((color * max + alpha / 2) / alpha).min(max),
+        },
+        |color, alpha| if alpha > 0.0 { color / alpha } else { color },
+    );
+}
+
+/// Replaces each colour sample of an image with alpha by `integer(colour,
+/// alpha, maximum)`, or `float(colour, alpha)` for floating-point samples.
+/// Images without alpha are left alone.
+fn map_colours(
+    image: &mut DynamicImage,
+    integer: impl Fn(u32, u32, u32) -> u32,
+    float: impl Fn(f32, f32) -> f32,
+) {
+    /// `N` samples a pixel, alpha last.
+    fn pixels<const N: usize, T: Copy>(samples: &mut [T], map: impl Fn(T, T) -> T) {
+        for pixel in samples.as_chunks_mut::<N>().0 {
+            let alpha = pixel[N - 1];
+            for color in &mut pixel[..N - 1] {
+                *color = map(*color, alpha);
+            }
+        }
     }
+    let byte = |color: u8, alpha: u8| integer(color.into(), alpha.into(), u8::MAX.into()) as u8;
+    let word = |color: u16, alpha: u16| integer(color.into(), alpha.into(), u16::MAX.into()) as u16;
     match image {
-        DynamicImage::ImageRgba8(image) => {
-            for pixel in image.pixels_mut().filter(|pixel| pixel[3] != 0) {
-                let alpha = pixel[3].into();
-                for color in &mut pixel.0[..3] {
-                    *color = divide((*color).into(), alpha, u8::MAX.into()) as u8;
-                }
-            }
-        }
-        DynamicImage::ImageRgba16(image) => {
-            for pixel in image.pixels_mut().filter(|pixel| pixel[3] != 0) {
-                let alpha = pixel[3].into();
-                for color in &mut pixel.0[..3] {
-                    *color = divide((*color).into(), alpha, u16::MAX.into()) as u16;
-                }
-            }
-        }
-        DynamicImage::ImageRgba32F(image) => {
-            for pixel in image.pixels_mut().filter(|pixel| pixel[3] > 0.0) {
-                let alpha = pixel[3];
-                for color in &mut pixel.0[..3] {
-                    *color /= alpha;
-                }
-            }
-        }
-        // The other types TIFF decodes to have no alpha.
+        DynamicImage::ImageLumaA8(image) => pixels::<2, _>(image, byte),
+        DynamicImage::ImageRgba8(image) => pixels::<4, _>(image, byte),
+        DynamicImage::ImageLumaA16(image) => pixels::<2, _>(image, word),
+        DynamicImage::ImageRgba16(image) => pixels::<4, _>(image, word),
+        DynamicImage::ImageRgba32F(image) => pixels::<4, _>(image, float),
         _ => {}
     }
 }
