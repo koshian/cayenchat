@@ -5047,10 +5047,23 @@ stays in the app (D098); the command and any helper only hand text over.
   is read once and handed over with `ipc::open_panel` and the "translate and
   send" languages. The third copy starts over. It says nothing when the app
   is not running or cannot translate.
-  **macOS:** the keyboard is never looked at. Only the *count* of changes
-  decides: the clipboard changes twice within 500 ms (`DoubleCopy`, fed one
-  timed event per change). A poll that finds the count moved by two or more
-  reports two changes (the last two are enough), each at the time of the poll.
+  **macOS (maintainer's decision, #1314):** counting changes alone opened the
+  window without two copies (syncing from another device, clipboard managers,
+  a password manager clearing the clipboard, menus, a program that changes it
+  twice for one copy). A change counts as a copy only if Cmd is down at the
+  poll that sees it (`CGEventSourceFlagsState`, asked only when the count has
+  moved), and a poll that finds the count moved by two or more reports one
+  copy (`command_copy`): a person does not copy twice within 50 ms. Two copies
+  within 500 ms are the double copy (`DoubleCopy`); Cmd may stay down between
+  them. C is not looked at: without the input-monitoring permission
+  `CGEventSourceKeyState` always says it is up, with no error and no dialog
+  (checked on a Mac), while Cmd's state needs none. So, unlike Windows, no
+  release of C is asked for. The limits, accepted: copying twice from a menu
+  does not open the window, nor does a copy whose Cmd is let go before the
+  poll sees the change; a program that changes the clipboard twice for one
+  Cmd+C, seen by two polls (50 ms or more apart always is), still opens it if
+  Cmd is held through both; and any two changes within 500 ms while Cmd is
+  down count (two cuts, or another program's change that falls then).
   **Windows (maintainer's decision, #1271):** one copy can send several
   update messages (right-click menu copies opened the window too, #1179;
   timing them differently did not help, #1267), and how many depends on the
@@ -5070,9 +5083,7 @@ stays in the app (D098); the command and any helper only hand text over.
   not open the window, nor does Ctrl+Insert or another program's copy key, nor
   a copy whose message arrives only after the keys are up.
   Not chosen: grouping messages by the clipboard's owner (depends on the
-  programs installed) and making the hotkey the Windows default. macOS keeps
-  the count: no false opening was reported there, and looking at keys may need
-  the input-monitoring permission.
+  programs installed) and making the hotkey the Windows default.
   **What it reads (maintainer's decision, #1179):** a single copy is never
   read, and neither are two copies further apart: the helper does not look at
   the clipboard's content before a double copy. Two *different* texts copied
