@@ -114,7 +114,7 @@ impl CropState {
                     Ok(attachment) => {
                         let bytes = attachment.bytes.clone();
                         cx.background_executor()
-                            .spawn(async move { avatar_edit::open(&bytes) })
+                            .spawn(async move { avatar_edit::open_for_wallpaper(&bytes) })
                             .await
                             .map_err(|error| i18n.text(open_error_key(&error)))
                     }
