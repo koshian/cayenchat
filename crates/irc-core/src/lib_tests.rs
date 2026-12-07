@@ -1687,8 +1687,8 @@ fn slash_commands_infer_selected_channel_and_reject_injection() {
 }
 
 #[test]
-fn safe_channel_targets_and_commands_keep_the_full_name() {
-    for channel in ["!test", "!ABCDEtest", "!ABCDE日本語"] {
+fn channel_targets_and_commands_keep_the_full_name() {
+    for channel in ["#", "&", "!test", "!ABCDEtest", "!ABCDE日本語"] {
         let config = ConnectionConfig::tls(
             "irc.example.org".into(),
             "alice".into(),
@@ -1753,11 +1753,86 @@ fn safe_channel_targets_and_commands_keep_the_full_name() {
             assert!(member_outgoing("bob", action).is_ok());
         }
     }
-    for invalid in ["!", "!bad name", "!bad,other", "!bad\r\nJOIN", "!bad\0"] {
+    // An explicit `#` wins over the selected channel, like any other name.
+    let Outgoing::Raw(message) = parse_slash_command("/part #", Some("#other")).unwrap() else {
+        panic!("expected a raw command");
+    };
+    assert_eq!(message.to_string().trim_end(), "PART #");
+    for invalid in [
+        "",
+        "# x",
+        "#,#a",
+        "#\r\nJOIN",
+        "#\0",
+        "#\u{7}",
+        "!bad name",
+        "!bad,other",
+        "!bad\r\nJOIN",
+        "!bad\0",
+    ] {
         assert!(!valid_channel(invalid));
     }
     // Accepting safe channels must not mistake mode flags for channel names.
     assert!(!valid_channel("+o"));
+}
+
+#[test]
+fn bare_hash_channel_can_be_joined_and_left() {
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
+        let FakeServerIo { mut socket, reader } = io;
+        let mut lines = reader.lines();
+        let read = |lines: &mut std::io::Lines<BufReader<std::net::TcpStream>>| {
+            loop {
+                let line = lines.next().expect("client closed the connection").unwrap();
+                if !is_mode_query(&line) {
+                    break line;
+                }
+            }
+        };
+        while !read(&mut lines).starts_with("USER ") {}
+        socket
+            .write_all(b":server 001 alice :Welcome\r\n:server 376 alice :End of MOTD\r\n")
+            .unwrap();
+        // `/part #`, then the leave action of the channel list and dialog.
+        for part in ["PART #", "PART # bye"] {
+            assert_eq!(read(&mut lines), "JOIN #");
+            socket
+                .write_all(b":alice!u@h JOIN #\r\n:server 366 alice # :End of NAMES\r\n")
+                .unwrap();
+            assert_eq!(read(&mut lines), part);
+            socket.write_all(b":alice!u@h PART #\r\n").unwrap();
+        }
+    });
+    let mut config = ConnectionConfig::tls("127.0.0.1".into(), "alice".into(), vec!["#".into()]);
+    config.port = port;
+    config.use_tls = false;
+    let mut connection = Connection::connect(config).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (mut joined, mut parted) = (0, 0);
+    while Instant::now() < deadline && parted < 2 {
+        match connection.try_recv() {
+            Some(Event::Joined { channel }) => {
+                assert_eq!(channel, "#");
+                joined += 1;
+                if joined == 1 {
+                    connection.send_command("/part #", Some("#")).unwrap();
+                } else {
+                    connection.part_channel("#", Some("bye")).unwrap();
+                }
+            }
+            Some(Event::Parted { channel }) => {
+                assert_eq!(channel, "#");
+                parted += 1;
+                if parted == 1 {
+                    connection.send_command("/join #", None).unwrap();
+                }
+            }
+            Some(_) => {}
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    assert_eq!((joined, parted), (2, 2));
+    server.join().unwrap();
 }
 
 #[test]

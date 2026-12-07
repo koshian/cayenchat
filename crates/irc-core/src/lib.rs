@@ -830,9 +830,10 @@ fn requires_utf8(message: &IrcMessage) -> bool {
 
 /// Whether a name is a supported channel target, including IRCnet safe channels.
 /// Keep the server-assigned identifier in `!` names intact.
+/// The prefix alone (`#`) is a name too: some servers allow it, and whether a
+/// name exists is the server's decision.
 pub fn valid_channel(value: &str) -> bool {
     value.starts_with(['#', '&', '!'])
-        && value.len() > 1
         && !value
             .chars()
             .any(|ch| ch.is_whitespace() || ch.is_control() || ch == ',')
