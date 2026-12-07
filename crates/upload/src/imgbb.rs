@@ -146,6 +146,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tiff_is_named_and_typed_as_the_png_that_is_sent() {
+        let mut tiff = std::io::Cursor::new(Vec::new());
+        image::ImageEncoder::write_image(
+            image::codecs::tiff::TiffEncoder::new(&mut tiff),
+            &[7],
+            1,
+            1,
+            image::ExtendedColorType::L8,
+        )
+        .unwrap();
+        let (_, body) = ImgBb::new(Secret::new("key"))
+            .form(&attachment("home.tiff", tiff.get_ref()))
+            .unwrap();
+        let sent = b"filename=\"image.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG";
+        assert!(body.windows(sent.len()).any(|window| window == sent));
+    }
+
+    #[test]
     fn the_avatar_editors_picture_keeps_its_fixed_name() {
         let jpeg = b"\xff\xd8\xff\xda\x00\x02\x01\xff\xd9".to_vec();
         let avatar = Attachment::avatar(jpeg, AttachmentSource::Drop).unwrap();

@@ -14,6 +14,8 @@ ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 # Already in the tree through GPUI. Previews decode PNG, JPEG, GIF, WebP, BMP and ICO;
 # avatar editing opens BMP and TIFF too (clipboard images), but previews refuse TIFF (D018).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
+# The decoder under `image`'s, for the one tag it does not pass on (`ExtraSamples`).
+tiff = { version = "0.11.3", default-features = false }
 
 # AVIF previews (D018): `mp4parse` (MPL-2.0, pure Rust) reads the container and
 # `rav1d` (BSD-2-Clause, the Rust port of dav1d) decodes the AV1 picture. No C
