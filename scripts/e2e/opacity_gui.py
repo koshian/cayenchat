@@ -121,8 +121,8 @@ def check_wallpaper(app, pane, wallpaper):
                                         "wallpaper_saturation_light": 100,
                                         "wallpaper_brightness_dark": 0,
                                         "wallpaper_saturation_dark": 100}]}}
-        with FixtureSession(app, settings, lines=LINES) as session:
-            log = session.pane(LOG_PANE, f"wallpaper-{pane}-{wallpaper}")
+        def matches(screen):
+            log = screen.cut(LOG_PANE)
             for where, (rect, allowed) in wanted.items():
                 cut = log.cut(rect)
                 for color in cut.colors():
@@ -131,6 +131,9 @@ def check_wallpaper(app, pane, wallpaper):
                             f"{where} at pane {pane} %, wallpaper {wallpaper} %: "
                             f"{hex_color(color)} is none of "
                             f"{[hex_color(want) for want in allowed]}: {cut.summary(8)}")
+
+        with FixtureSession(app, settings, lines=LINES) as session:
+            session.expect_screen(matches, f"wallpaper-{pane}-{wallpaper}")
             print(f"ok wallpaper pane {pane} %, wallpaper {wallpaper} %")
 
 
@@ -158,8 +161,8 @@ def check_combined(app, pane, wallpaper):
                                                                    "opacity": wallpaper,
                                                                    "brightness": 0,
                                                                    "saturation": 100}}}}
-        with FixtureSession(app, settings, lines=LINES, channel="#demo,#other") as session:
-            cut = session.screen(f"combined-{pane}-{wallpaper}").cut(COMBINED_ROWS)
+        def matches(screen):
+            cut = screen.cut(COMBINED_ROWS)
             seen = [False, False]
             for color in cut.colors():
                 for index, want in enumerate(wanted):
@@ -171,6 +174,9 @@ def check_combined(app, pane, wallpaper):
             if not all(seen):
                 raise PixelMismatch(f"combined log at pane {pane} %, mix {wallpaper} %: "
                                     f"rows seen {seen}, want both {[hex_color(w) for w in wanted]}")
+
+        with FixtureSession(app, settings, lines=LINES, channel="#demo,#other") as session:
+            session.expect_screen(matches, f"combined-{pane}-{wallpaper}")
             print(f"ok combined pane {pane} %, mix {wallpaper} %")
 
 

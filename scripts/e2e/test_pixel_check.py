@@ -9,7 +9,8 @@ pass for nothing.
 import os, sys, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pixel_check import PixelMismatch, Pixels, Rect, hex_color, parse_color  # noqa: E402
+from pixel_check import (  # noqa: E402
+    FixtureSession, PixelMismatch, Pixels, Rect, hex_color, parse_color)
 
 A, B = (0x33, 0x66, 0xCC), (0xCC, 0x66, 0x33)
 
@@ -69,6 +70,23 @@ class PixelsTest(unittest.TestCase):
         self.assertEqual(picture.difference(changed), (1, (1, 1)))
         with self.assertRaises(PixelMismatch):
             picture.expect_same_as(picture.cut(Rect(0, 0, 2, 2)))
+
+
+class ExpectScreenTest(unittest.TestCase):
+    def session(self, *colors):
+        """A session that is never started, showing `colors` one per capture
+        and then the last one for good."""
+        session = FixtureSession.__new__(FixtureSession)
+        frames = [Pixels.from_rgb([[color]]) for color in colors]
+        session.screen = lambda what: frames.pop(0) if len(frames) > 1 else frames[0]
+        return session
+
+    def test_waits_past_a_screen_that_is_not_complete(self):
+        self.session((0, 0, 0), A).expect_screen(lambda screen: screen.expect_uniform(A))
+
+    def test_a_wrong_expectation_still_fails(self):
+        with self.assertRaises(PixelMismatch):
+            self.session(A).expect_screen(lambda screen: screen.expect_uniform(B), timeout=0.01)
 
 
 if __name__ == "__main__":
