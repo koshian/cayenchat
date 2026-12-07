@@ -189,9 +189,9 @@ class FixtureSession:
     user's settings are never touched."""
 
     def __init__(self, app, settings, lines=(), channel="#demo", window_size="1100x750",
-                 directory=None):
+                 directory=None, env=None):
         self.app, self.settings, self.lines, self.channel = app, dict(settings), list(lines), channel
-        self.window_size = window_size
+        self.window_size, self.env = window_size, dict(env or {})
         self.scratch = tempfile.TemporaryDirectory(prefix="pixel-check-")
         self.directory = directory or os.path.join(self.scratch.name, "gui")
         self.listener = None
@@ -216,7 +216,9 @@ class FixtureSession:
         path = os.path.join(self.scratch.name, "settings.json")
         with open(path, "w") as file:
             json.dump(settings, file)
-        self.run("start", "--app", self.app, "--settings", path, "--window-size", self.window_size)
+        extra = [arg for key, value in self.env.items() for arg in ("--env", f"{key}={value}")]
+        self.run("start", "--app", self.app, "--settings", path, "--window-size", self.window_size,
+                 *extra)
         return self
 
     def __exit__(self, *exc):

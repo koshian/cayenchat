@@ -1286,6 +1286,20 @@ Tests: transparent-edge and sharp-edge regressions in `decode`, sized
 defaults in `avatars`. Not compared: screenshots at 1×/2×/150% on
 Windows/macOS, which need a person.
 
+### Drawing images with transparency (#1303, 2026-12-07)
+
+Images keep straight alpha up to the GPU, and drawing one at another size (a
+400 × 200 preview in 200 × 100 pixels at 1×) filters it again. GPUI's linear
+sampler mixed color and alpha separately, so the color of transparent pixels
+darkened or tinted the edges. The wgpu (Linux, FreeBSD) and DirectX shaders
+for images and color glyphs now weight the four texels' colors by alpha
+(`vendor/gpui-pre-wgpu/PATCHES.md`). No stored pixel color could do this.
+
+Accepted limitation: the Metal renderer is unchanged. It lives in
+`gpui-pre-apple`, which is not vendored, and on a 2× display a full-size
+preview is drawn pixel for pixel; macOS keeps the outline where an image is
+resized while drawing (1× displays, avatars).
+
 ### Verifying what is drawn
 
 Rendering is checked at the level that fits what is being claimed, so that a
@@ -1309,7 +1323,9 @@ full manual GUI runs, repeated for every review):
   failing. `scripts/e2e/opacity_gui.py` checks a log at 40 % opacity (every
   row, the part above a short log and the bare sides of a contain wallpaper at the same opacity, composed over the
   window base an X server without a compositor leaves; with a wallpaper, pane/wallpaper opacities of 100/80,
-  40/80 and 40/100, in the rows, the frame and over the picture). A new check must be seen to fail once with a deliberately wrong
+  40/80 and 40/100, in the rows, the frame and over the picture).
+  `scripts/e2e/transparent_edges_gui.py` checks the outline of a transparent
+  image preview (#1303; it needs a `preview-fixture` build). A new check must be seen to fail once with a deliberately wrong
   expectation, and to pass twice in a row with the same build.
 - **What cannot be computed is judged once, then guarded.** A look that no
   formula gives (glyph shapes, a photo's scaling, overall taste) is confirmed
