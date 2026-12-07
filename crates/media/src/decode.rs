@@ -25,7 +25,11 @@
 //! (`png_reservations`). Both walks share the one chunk reader, `PngChunks`.
 //! The measurements behind the headroom are in `spec/performance.md`.
 
-use std::{borrow::Cow, io::Cursor, sync::Mutex};
+use std::{
+    borrow::Cow,
+    io::Cursor,
+    sync::{Mutex, MutexGuard},
+};
 
 use cayenchat_model::attachment::ImageFormat as Sniffed;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
@@ -34,6 +38,16 @@ use crate::{CancelFlag, Limits, LoadError};
 
 /// Serializes decoding so full-size images never coexist.
 pub(crate) static DECODE: Mutex<()> = Mutex::new(());
+
+/// Waits for the decode gate, for a decoder outside this crate (the system's
+/// HEIC decoders in `ui`). Hold the result while any full-size picture is
+/// alive, and call nothing of this crate that decodes meanwhile: the gate is
+/// not reentrant. Blocking; not for the UI thread.
+pub fn gate() -> MutexGuard<'static, ()> {
+    DECODE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Construct a decoder with the per-image limits installed before it reads
 /// image metadata. Callers hold `DECODE` for this entire operation and while

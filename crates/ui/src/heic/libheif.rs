@@ -9,7 +9,7 @@ use std::{
     sync::OnceLock,
 };
 
-use image::codecs::jpeg::JpegEncoder;
+use image::{GenericImageView, Rgb, codecs::jpeg::JpegEncoder};
 use libloading::Library;
 
 /// The same soname on Linux and FreeBSD.
@@ -17,9 +17,10 @@ const SONAME: &str = "libheif.so.1";
 /// The `image` encoder's quality, from 1 to 100.
 const QUALITY: u8 = 90;
 
-// `heif_colorspace_RGB`, `heif_chroma_interleaved_RGBA` and
-// `heif_channel_interleaved` of `heif_image.h`.
+// `heif_colorspace_RGB`, `heif_chroma_interleaved_RGB`,
+// `heif_chroma_interleaved_RGBA` and `heif_channel_interleaved` of `heif_image.h`.
 const COLORSPACE_RGB: c_int = 1;
+const CHROMA_INTERLEAVED_RGB: c_int = 10;
 const CHROMA_INTERLEAVED_RGBA: c_int = 11;
 const CHANNEL_INTERLEAVED: c_int = 10;
 
@@ -66,6 +67,7 @@ functions! {
     heif_context_get_primary_image_handle: fn(*mut c_void, *mut *mut c_void) -> Error;
     heif_image_handle_get_width: fn(*const c_void) -> c_int;
     heif_image_handle_get_height: fn(*const c_void) -> c_int;
+    heif_image_handle_has_alpha_channel: fn(*const c_void) -> c_int;
     heif_image_handle_is_premultiplied_alpha: fn(*const c_void) -> c_int;
     heif_image_handle_release: fn(*const c_void);
     heif_decode_image:
@@ -143,14 +145,22 @@ pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     };
     // The size is judged from the header, before anything is decoded.
     // SAFETY: `handle` is a live image handle.
-    let (width, height, premultiplied) = unsafe {
+    let (width, height, alpha, premultiplied) = unsafe {
         (
             (api.heif_image_handle_get_width)(handle.object),
             (api.heif_image_handle_get_height)(handle.object),
+            (api.heif_image_handle_has_alpha_channel)(handle.object) != 0,
             (api.heif_image_handle_is_premultiplied_alpha)(handle.object) != 0,
         )
     };
-    if !super::within_limits(u32::try_from(width).ok()?, u32::try_from(height).ok()?) {
+    // An alpha channel is asked for only where there is one.
+    let (chroma, channels) = if alpha {
+        (CHROMA_INTERLEAVED_RGBA, 4)
+    } else {
+        (CHROMA_INTERLEAVED_RGB, 3)
+    };
+    let fits = |width, height| super::within_limits(width, height, channels as u64);
+    if !fits(u32::try_from(width).ok()?, u32::try_from(height).ok()?) {
         return None;
     }
 
@@ -162,7 +172,7 @@ pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
             handle.object,
             &mut image,
             COLORSPACE_RGB,
-            CHROMA_INTERLEAVED_RGBA,
+            chroma,
             ptr::null(),
         )
     };
@@ -186,32 +196,77 @@ pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     };
     // What came out is checked again rather than taken from the header.
     let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
-    if !super::within_limits(width, height) || depth != 8 || plane.is_null() {
+    if !fits(width, height) || depth != 8 || plane.is_null() {
         return None;
     }
-    let (columns, rows) = (width as usize, height as usize);
-    let row_length = columns * 4;
+    let row_length = width as usize * channels;
     let stride = usize::try_from(stride).ok().filter(|&s| s >= row_length)?;
-    stride.checked_mul(rows)?;
-
-    let mut rgb = Vec::new();
-    rgb.try_reserve_exact(columns * rows * 3).ok()?;
-    for y in 0..rows {
+    stride
+        .checked_mul(height as usize)
+        .filter(|&length| length <= isize::MAX as usize)?;
+    let pixels = Plane {
         // SAFETY: libheif's plane holds `height` rows of `stride` bytes, each
-        // starting with `width` RGBA pixels, while `image` is alive; the
-        // checks above keep `row_length` within a row.
-        let row = unsafe { std::slice::from_raw_parts(plane.add(y * stride), row_length) };
-        for &pixel in row.as_chunks::<4>().0 {
-            rgb.extend_from_slice(&on_white(pixel, premultiplied));
-        }
-    }
+        // starting with `width` decoded pixels of `channels` bytes, while
+        // `image` is alive, which is longer than `pixels`; the checks above
+        // keep `row_length` within a row.
+        rows: unsafe { rows(plane, stride, row_length, height as usize) },
+        width,
+        channels,
+        premultiplied,
+    };
 
     // A new JPEG from the pixels alone: nothing of the source is passed on.
+    // The encoder reads them from libheif's plane, so there is no second copy.
     let mut jpeg = Vec::new();
     JpegEncoder::new_with_quality(&mut jpeg, QUALITY)
-        .encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
+        .encode_image(&pixels)
         .ok()?;
     Some(jpeg)
+}
+
+/// The pixel bytes of each row of a plane. The padding that follows them up to
+/// `stride` is not borrowed: libheif need not have initialized it.
+///
+/// # Safety
+/// For every `y < height`, the `row_length` bytes at `plane + y * stride` must
+/// be initialized and stay unchanged for `'a`, all within one allocation.
+unsafe fn rows<'a>(
+    plane: *const u8,
+    stride: usize,
+    row_length: usize,
+    height: usize,
+) -> Vec<&'a [u8]> {
+    (0..height)
+        // SAFETY: the caller's promise.
+        .map(|y| unsafe { std::slice::from_raw_parts(plane.add(y * stride), row_length) })
+        .collect()
+}
+
+/// libheif's interleaved plane, seen as the RGB picture to be encoded.
+struct Plane<'a> {
+    /// `width` pixels each, from the top.
+    rows: Vec<&'a [u8]>,
+    width: u32,
+    /// 3 (RGB) or 4 (RGBA).
+    channels: usize,
+    premultiplied: bool,
+}
+
+impl GenericImageView for Plane<'_> {
+    type Pixel = Rgb<u8>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.rows.len() as u32)
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Rgb<u8> {
+        let at = x as usize * self.channels;
+        let pixel = &self.rows[y as usize][at..at + self.channels];
+        Rgb(match *pixel {
+            [r, g, b, a] => on_white([r, g, b, a], self.premultiplied),
+            _ => [pixel[0], pixel[1], pixel[2]],
+        })
+    }
 }
 
 /// An RGBA pixel over white, as JPEG has no alpha. Merely dropping it would
@@ -236,6 +291,54 @@ mod tests {
 
     fn contains(bytes: &[u8], part: &[u8]) -> bool {
         bytes.windows(part.len()).any(|window| window == part)
+    }
+
+    /// Encodes a plane whose rows are followed by padding that, as in older
+    /// libheif, was never written.
+    fn encode_padded<const N: usize>(rows_of_pixels: [[u8; N]; 2], channels: usize) -> Vec<u8> {
+        const PADDING: usize = 5;
+        let stride = N + PADDING;
+        let mut plane = Box::<[u8]>::new_uninit_slice(stride * rows_of_pixels.len());
+        for (y, row) in rows_of_pixels.iter().enumerate() {
+            for (x, &byte) in row.iter().enumerate() {
+                plane[y * stride + x].write(byte);
+            }
+        }
+        let pixels = Plane {
+            // SAFETY: the `N` bytes of each row were written just above, and
+            // `plane` outlives `pixels`.
+            rows: unsafe { rows(plane.as_ptr().cast(), stride, N, rows_of_pixels.len()) },
+            width: (N / channels) as u32,
+            channels,
+            premultiplied: false,
+        };
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, QUALITY)
+            .encode_image(&pixels)
+            .unwrap();
+        jpeg
+    }
+
+    /// Checks a 1 × 2 JPEG, within the encoder's rounding.
+    fn assert_rows(jpeg: &[u8], expected: [[u8; 3]; 2]) {
+        let image = image::load_from_memory(jpeg).unwrap().to_rgb8();
+        assert_eq!(image.dimensions(), (1, 2));
+        for (pixel, expected) in image.pixels().zip(expected) {
+            let near = pixel.0.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 8);
+            assert!(near, "{:?} is not {expected:?}", pixel.0);
+        }
+    }
+
+    #[test]
+    fn a_padded_rgb_plane_is_encoded_from_its_pixels_alone() {
+        let jpeg = encode_padded([[200, 200, 200], [40, 40, 40]], 3);
+        assert_rows(&jpeg, [[200, 200, 200], [40, 40, 40]]);
+    }
+
+    #[test]
+    fn a_padded_rgba_plane_is_encoded_over_white() {
+        let jpeg = encode_padded([[40, 40, 40, 255], [40, 40, 40, 0]], 4);
+        assert_rows(&jpeg, [[40, 40, 40], [255, 255, 255]]);
     }
 
     #[test]

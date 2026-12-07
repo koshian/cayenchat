@@ -73,7 +73,8 @@ pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
             side(kCGImagePropertyPixelHeight)?,
         )
     };
-    if !super::within_limits(width, height) {
+    // ImageIO's decoded picture is taken to be four bytes a pixel.
+    if !super::within_limits(width, height, 4) {
         return None;
     }
 

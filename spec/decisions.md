@@ -5598,6 +5598,9 @@ user's own. The provider's size limit applies to the bytes about to be sent.
   passed on. Where the system cannot read the file, there is no converter yet,
   or the picture is over the preview limits (4096 × 4096 pixels in total, which
   24 and 48 megapixel photos exceed), the file is refused with the same advice.
+  The decoded raster must also fit the preview decode budget, which at four bytes
+  a pixel (alpha, or ImageIO) ends at 12.6 megapixels, and the conversion takes
+  its turn at the decode gate (#1312; `spec/performance.md`).
 - Windows' WIC needs the Store's "HEIF Image Extensions" and "HEVC Video
   Extensions"; the refusal there names both, since the app cannot bundle them.
   WIC's HEIF decoder hands out the pixels already rotated and mirrored, so they
