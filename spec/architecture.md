@@ -2494,7 +2494,9 @@ size limit. Other destinations get the original. The converter is the system's
 (macOS: ImageIO, in `ui/src/heic/macos.rs`; Windows: WIC, in
 `ui/src/heic/windows.rs`; Linux and FreeBSD: libheif, loaded at run time, in
 `ui/src/heic/libheif.rs`) and judges the declared size against the preview
-limits before decoding. The libheif one also caps the size inside the library
+limits and decode budget before decoding. `ui::heic::to_jpeg` runs it under the
+decode gate of `media` (`spec/performance.md`, "HEIC conversion memory and
+time"). The libheif one also caps the size inside the library
 and checks the decoded size, depth and stride before reading the pixels. Where
 it cannot read the file, or the system has none (no libheif, or none with a HEVC
 decoder), the original goes to the gate, which refuses it with the advice to

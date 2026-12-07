@@ -68,7 +68,8 @@ fn convert(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     let (mut width, mut height) = (0, 0);
     // SAFETY: both point to live integers.
     unsafe { frame.GetSize(&mut width, &mut height)? };
-    if !super::within_limits(width, height) {
+    // The raster is `pixels` below, RGB.
+    if !super::within_limits(width, height, 3) {
         return Ok(None);
     }
 
