@@ -665,7 +665,10 @@ output redacts both passwords. Each core connection supports auto-join, channel
 messages, NAMES snapshots, `PRIVMSG`/`NOTICE`, and `/` commands; the UI runs one
 per connected server.
 Channel target validation is shared by the core and the UI's outgoing-message
-routing and accepts `#`, `&` and IRCnet `!` channels.
+routing and accepts `#`, `&` and IRCnet `!` channels. It refuses only what would
+break the line (spaces, controls, commas): a prefix alone, such as `#`, is a
+name some servers allow, so it can be joined, left and configured like any other
+(#1302). Which names exist is the server's decision.
 Safe-channel short names are sent unchanged in JOIN; the server's returned full
 name (including its five-character identifier) is used for the conversation,
 roster, messages and subsequent commands, and is preserved in WHOIS channel links.
@@ -2489,12 +2492,15 @@ A HEIC/HEIF attachment bound for a public image host is converted to JPEG by
 result goes through the host's gate like any JPEG, which also holds it to the
 size limit. Other destinations get the original. The converter is the system's
 (macOS: ImageIO, in `ui/src/heic/macos.rs`; Windows: WIC, in
-`ui/src/heic/windows.rs`) and judges the declared size against the preview
-limits before decoding. Where it cannot read the file, or the system has none,
-the original goes to the gate, which refuses it with the advice to convert it
-to JPEG or PNG; on Windows the advice also names the Store extensions WIC
-needs. The upload starts only if its job is still the current one when the
-conversion ends, so a cancel during it sends nothing.
+`ui/src/heic/windows.rs`; Linux and FreeBSD: libheif, loaded at run time, in
+`ui/src/heic/libheif.rs`) and judges the declared size against the preview
+limits before decoding. The libheif one also caps the size inside the library
+and checks the decoded size, depth and stride before reading the pixels. Where
+it cannot read the file, or the system has none (no libheif, or none with a HEVC
+decoder), the original goes to the gate, which refuses it with the advice to
+convert it to JPEG or PNG; on Windows the advice also names the Store
+extensions WIC needs. The upload starts only if its job is still the current one
+when the conversion ends, so a cancel during it sends nothing.
 
 Clipboard Paste reads are asynchronous. On Wayland, the vendored GPUI reads
 the offered pipe with nonblocking reads and yields between readiness checks,
