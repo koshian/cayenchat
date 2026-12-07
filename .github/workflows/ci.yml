@@ -155,6 +155,12 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo test -p gpui-pre-windows --locked
 
+      # Draws images offscreen with Metal and reads the pixels back (#1307).
+      # `runtime_shaders` compiles the shaders the way the app does.
+      - name: Test vendored Metal renderer (macOS)
+        if: runner.os == 'macOS'
+        run: cargo test -p gpui-pre-apple --locked --features test-support,runtime_shaders polychrome_sprite
+
       # The UI test binary has died on Windows ARM64 with 0xc0000005 (#659).
       # libtest prints a test's name only when it ends, so the log cannot say
       # which one crashed. Run the UI tests again one at a time, where each

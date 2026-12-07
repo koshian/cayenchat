@@ -2038,6 +2038,129 @@ mod tests {
         Ok(())
     }
 
+    const BACKDROP: [u8; 3] = [0x33, 0x66, 0xcc];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    const CLEAR: [u8; 4] = [0; 4];
+
+    /// Draws a `width` x `height` image, whose pixel at (x, y) is `color(x, y)`
+    /// in RGBA, at `drawn` size over `BACKDROP`. Opaque red images are put in
+    /// the atlas before and after it, so that it has neighbors there.
+    fn draw_image(
+        (width, height): (i32, i32),
+        color: impl Fn(i32, i32) -> [u8; 4],
+        drawn: (i32, i32),
+    ) -> Result<RgbaImage> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let atlas = renderer.sprite_atlas().clone();
+        let insert =
+            |id: usize, (width, height): (i32, i32), color: &dyn Fn(i32, i32) -> [u8; 4]| {
+                let key = gpui::AtlasKey::Image(gpui::RenderImageParams {
+                    image_id: gpui::ImageId(id),
+                    frame_index: 0,
+                });
+                gpui::PlatformAtlas::get_or_insert_with(&*atlas, key, &mut || {
+                    let mut bytes = Vec::new();
+                    for y in 0..height {
+                        for x in 0..width {
+                            let [red, green, blue, alpha] = color(x, y);
+                            bytes.extend([blue, green, red, alpha]);
+                        }
+                    }
+                    let size = size(DevicePixels(width), DevicePixels(height));
+                    Ok(Some((size, bytes.into())))
+                })?
+                .context("missing atlas tile")
+            };
+        insert(1, (8, 8), &|_, _| [255, 0, 0, 255])?;
+        let tile = insert(2, (width, height), &color)?;
+        insert(3, (8, 8), &|_, _| [255, 0, 0, 255])?;
+
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(drawn.0 as f32), ScaledPixels(drawn.1 as f32)),
+        };
+        let [red, green, blue] = BACKDROP.map(u32::from);
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: gpui::rgb(red << 16 | green << 8 | blue).into(),
+            ..Default::default()
+        });
+        scene.insert_primitive(gpui::PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Default::default(),
+        });
+        scene.finish();
+        renderer.render_scene_to_image(&scene, size(DevicePixels(drawn.0), DevicePixels(drawn.1)))
+    }
+
+    fn assert_pixel(image: &RgbaImage, x: u32, y: u32, expected: [u8; 3]) {
+        let actual = image.get_pixel(x, y).0;
+        assert!(
+            (0..3).all(|channel| actual[channel].abs_diff(expected[channel]) <= 3),
+            "pixel ({x}, {y}) is {actual:?}, expected {expected:?}"
+        );
+    }
+
+    #[test]
+    fn polychrome_sprite_reduced_has_no_dark_edge() -> Result<()> {
+        // Each side of the white square falls inside a pixel of the half size
+        // drawing, which must therefore be white at half opacity.
+        let image = draw_image(
+            (8, 8),
+            |x, y| {
+                if (3..7).contains(&x) && (3..7).contains(&y) {
+                    [255; 4]
+                } else {
+                    CLEAR
+                }
+            },
+            (4, 4),
+        )?;
+        assert_pixel(&image, 2, 2, [255; 3]);
+        for (x, y) in [(1, 2), (3, 2), (2, 1), (2, 3)] {
+            assert_pixel(&image, x, y, BACKDROP.map(|c| c / 2 + 128));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn polychrome_sprite_enlarged_margin_takes_no_neighbor_color() -> Result<()> {
+        let image = draw_image(
+            (8, 8),
+            |x, y| {
+                if (2..6).contains(&x) && (2..6).contains(&y) {
+                    GREEN
+                } else {
+                    CLEAR
+                }
+            },
+            (32, 32),
+        )?;
+        for (x, y, _) in image.enumerate_pixels() {
+            if !(6..26).contains(&x) || !(6..26).contains(&y) {
+                assert_pixel(&image, x, y, BACKDROP);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn polychrome_sprite_enlarged_thin_image_takes_no_neighbor_color() -> Result<()> {
+        let image = draw_image((2, 8), |_, _| GREEN, (8, 32))?;
+        for (x, y, _) in image.enumerate_pixels() {
+            assert_pixel(&image, x, y, [0, 255, 0]);
+        }
+        Ok(())
+    }
+
     #[test]
     fn render_core_video_surface() {
         let surface_properties_key = unsafe { kCVPixelBufferIOSurfacePropertiesKey };
