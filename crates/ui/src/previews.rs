@@ -75,8 +75,11 @@ pub enum Shown {
     Pending {
         slow: bool,
     },
-    /// A slow load not yet known to be an image: one line, no box (D081).
-    Waiting,
+    /// A slow load or a retry not yet known to be an image: one line, no box
+    /// (D081). Its spinner appears once the load is slow.
+    Waiting {
+        slow: bool,
+    },
     Failed(LoadError),
 }
 
@@ -155,7 +158,7 @@ impl Previews {
         {
             Lookup::Ready(preview) => Shown::Image(preview.clone()),
             Lookup::Pending { slow } => Shown::Pending { slow },
-            Lookup::Waiting => Shown::Waiting,
+            Lookup::Waiting { slow } => Shown::Waiting { slow },
             // A cancelled load is never recorded as a current failure.
             Lookup::Failed(LoadError::Cancelled) | Lookup::None => return None,
             Lookup::Failed(error) => Shown::Failed(error),
@@ -425,9 +428,13 @@ impl ChatWindow {
                 .justify_center()
                 .when(slow, |d| d.child(slot()))
                 .into_any_element(),
-            Shown::Waiting => line(frame)
+            Shown::Waiting { slow } => line(frame)
                 .debug_selector(move || format!("preview-waiting-{index}"))
-                .child(slot())
+                // The spinner's room is kept so the text does not move.
+                .map(|d| match slow {
+                    true => d.child(slot()),
+                    false => d.child(div().size(px(SPINNER_SIZE)).flex_shrink_0()),
+                })
                 .child(self.i18n.text(Key::PreviewLoading))
                 .into_any_element(),
             Shown::Failed(error) => {
@@ -508,16 +515,7 @@ impl ChatWindow {
                 )
                 .map(to_preview)
             });
-            let slow = job.confirmation();
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(SPINNER_DELAY).await;
-                this.update(cx, |chat, cx| {
-                    let waiters = chat.previews.cache.get_mut().mark_slow(&slow);
-                    chat.remeasure_preview_rows(waiters, cx);
-                })
-                .ok();
-            })
-            .detach();
+            self.time_preview_load(job.confirmation(), cx);
             cx.spawn(async move |this, cx| {
                 // Ends when the load returns and drops its sender.
                 while confirmed_rx.next().await.is_some() {
@@ -537,6 +535,19 @@ impl ChatWindow {
             })
             .detach();
         }
+    }
+
+    /// Shows `load` as going on if it still runs after [`SPINNER_DELAY`].
+    fn time_preview_load(&self, load: Confirmation, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SPINNER_DELAY).await;
+            this.update(cx, |chat, cx| {
+                let waiters = chat.previews.cache.get_mut().mark_slow(&load);
+                chat.remeasure_preview_rows(waiters, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The link is an image: its rows now reserve the placeholder, so rows
@@ -955,6 +966,58 @@ mod tests {
                 Some((_, super::Shown::Image(_)))
             ));
         });
+    }
+
+    #[gpui::test]
+    fn a_retry_shows_its_spinner_only_after_the_delay(cx: &mut TestAppContext) {
+        let fetcher = fetcher();
+        let (chat, cx) = open(cx, "#a", false, &fetcher);
+        say(&chat, cx, "bob", A);
+        let source = cayenchat_media::policy::image_link(A).unwrap();
+        // Loads taken from the queue and finished by hand.
+        let retried = |chat: &mut ChatWindow, cx: &mut gpui::Context<ChatWindow>| {
+            let row = last_row(chat);
+            assert!(chat.previews.cache.get_mut().retry(&source, row));
+            let job = chat.previews.cache.get_mut().next_job().unwrap();
+            chat.time_preview_load(job.confirmation(), cx);
+            chat.remeasure_preview_rows(vec![row], cx);
+            job
+        };
+        let spinners = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            chat.read_with(cx, |chat, _| chat.previews.spinners.borrow().len())
+        };
+        let job = chat.update(cx, |chat, _| {
+            chat.previews.set_enabled(true);
+            let row = last_row(chat);
+            chat.previews.lookup(&cayenchat_app::links::find(A), row);
+            chat.previews.cache.get_mut().next_job().unwrap()
+        });
+        chat.update(cx, |chat, cx| {
+            chat.preview_finished(job, Err(LoadError::Network), cx)
+        });
+        let short = super::SPINNER_DELAY - std::time::Duration::from_millis(1);
+
+        // Over before the delay: the line without a spinner, never one.
+        let job = chat.update(cx, retried);
+        assert_eq!(spinners(cx), 0);
+        assert!(cx.debug_bounds("preview-waiting-0").is_some());
+        cx.executor().advance_clock(short);
+        assert_eq!(spinners(cx), 0);
+        chat.update(cx, |chat, cx| {
+            chat.preview_finished(job, Err(LoadError::Network), cx)
+        });
+        cx.executor().advance_clock(super::SPINNER_DELAY);
+        assert_eq!(spinners(cx), 0);
+
+        // Still running after the delay: the spinner joins the line.
+        let _job = chat.update(cx, retried);
+        cx.executor().advance_clock(short);
+        assert_eq!(spinners(cx), 0);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1));
+        assert_eq!(spinners(cx), 1);
+        assert!(cx.debug_bounds("preview-waiting-0").is_some());
     }
 
     #[gpui::test]

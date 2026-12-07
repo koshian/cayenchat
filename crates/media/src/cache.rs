@@ -72,8 +72,11 @@ pub enum Lookup<'a, T> {
         slow: bool,
     },
     /// Only with `pending_after_confirmation`: a slow load, or a retry, not
-    /// (yet) confirmed to be an image.
-    Waiting,
+    /// (yet) confirmed to be an image. `slow` as in [`Lookup::Pending`]; a
+    /// retry is reported before that, so its rows keep their status line.
+    Waiting {
+        slow: bool,
+    },
     /// The last load failed and none is under way.
     Failed(LoadError),
     /// Nothing to show (yet), or previews are off.
@@ -123,8 +126,9 @@ pub struct Finished<R> {
 #[derive(Debug)]
 enum State<T> {
     Queued,
-    /// Cancel flag, job serial and whether the source was confirmed an image.
-    Loading(CancelFlag, u64, bool),
+    /// Cancel flag, job serial, whether the source was confirmed an image and
+    /// whether the load was marked slow.
+    Loading(CancelFlag, u64, bool, bool),
     Ready {
         value: T,
         bytes: usize,
@@ -141,9 +145,15 @@ struct Record<T, R> {
     last_used: u64,
     attempts: u8,
     waiters: Vec<R>,
-    /// Rows show that the record is being loaded: the load was slow, or it
-    /// repeats a failure that rows were showing.
-    slow: bool,
+}
+
+impl<T, R> Record<T, R> {
+    /// Whether the load queued or running repeats one that failed.
+    fn is_retry(&self) -> bool {
+        // Only a failed record is queued again, and `attempts` counts the
+        // running load.
+        self.attempts > u8::from(matches!(self.state, State::Loading(..)))
+    }
 }
 
 /// Counters for tests and measurements.
@@ -239,7 +249,6 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
                             && now.saturating_duration_since(*at) >= limits.retry_after;
                         if retry {
                             record.state = State::Queued;
-                            record.slow = true;
                             queued = true;
                         }
                         retry
@@ -263,7 +272,6 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
                         last_used: clock,
                         attempts: 0,
                         waiters: vec![waiter],
-                        slow: false,
                     },
                 );
                 queued = true;
@@ -283,18 +291,18 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
                 state: State::Failed { error, .. },
                 ..
             }) => Lookup::Failed(error.clone()),
-            Some(Record {
-                state: State::Queued | State::Loading(_, _, false),
-                slow,
-                ..
-            }) if wait_for_confirmation => {
-                if *slow {
-                    Lookup::Waiting
+            Some(record) if pending => {
+                let slow = matches!(record.state, State::Loading(_, _, _, true));
+                let unconfirmed =
+                    matches!(record.state, State::Queued | State::Loading(_, _, false, _));
+                if !(wait_for_confirmation && unconfirmed) {
+                    Lookup::Pending { slow }
+                } else if slow || record.is_retry() {
+                    Lookup::Waiting { slow }
                 } else {
                     Lookup::None
                 }
             }
-            Some(record) if pending => Lookup::Pending { slow: record.slow },
             _ => Lookup::None,
         }
     }
@@ -313,7 +321,6 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
             return false;
         }
         record.state = State::Queued;
-        record.slow = true;
         record.last_used = self.clock;
         add_waiter(&mut record.waiters, waiter, self.limits.max_waiters);
         self.enqueue(source);
@@ -345,11 +352,10 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
         }
         match self.records.get_mut(&load.source) {
             Some(Record {
-                state: State::Loading(_, serial, _),
-                slow,
+                state: State::Loading(_, serial, _, slow @ false),
                 waiters,
                 ..
-            }) if *serial == load.serial && !*slow => {
+            }) if *serial == load.serial => {
                 *slow = true;
                 waiters.clone()
             }
@@ -370,7 +376,7 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
         }
         match self.records.get_mut(&confirmation.source) {
             Some(Record {
-                state: State::Loading(_, serial, confirmed @ false),
+                state: State::Loading(_, serial, confirmed @ false, _),
                 waiters,
                 ..
             }) if *serial == confirmation.serial => {
@@ -391,7 +397,7 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
         let cancel = CancelFlag::default();
         self.jobs += 1;
         let serial = self.jobs;
-        record.state = State::Loading(cancel.clone(), serial, false);
+        record.state = State::Loading(cancel.clone(), serial, false, false);
         record.attempts = record.attempts.saturating_add(1);
         self.in_flight += 1;
         self.stats.jobs_started += 1;
@@ -415,7 +421,7 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
         self.in_flight = self.in_flight.saturating_sub(1);
         let current = self.enabled && job.generation == self.generation;
         let record = self.records.get_mut(&job.source).filter(|record| {
-            current && matches!(record.state, State::Loading(_, serial, _) if serial == job.serial)
+            current && matches!(record.state, State::Loading(_, serial, ..) if serial == job.serial)
         });
         let Some(record) = record else {
             self.stats.stale += 1;
@@ -426,7 +432,7 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
             };
         };
         let measured_as_text = self.limits.pending_after_confirmation
-            && matches!(record.state, State::Loading(_, _, false));
+            && matches!(record.state, State::Loading(_, _, false, _));
         let waiters = std::mem::take(&mut record.waiters);
         match result {
             Ok((value, bytes)) => {
@@ -668,7 +674,11 @@ mod tests {
             cache.finish(job, Err(error.clone()), start);
             let failed = Lookup::Failed(error);
             assert_eq!(cache.request(&link(n), 1, start), failed);
-            let after = if retried { Lookup::Waiting } else { failed };
+            let after = if retried {
+                Lookup::Waiting { slow: false }
+            } else {
+                failed
+            };
             assert_eq!(cache.request(&link(n), 1, later), after);
             assert_eq!(cache.next_job().is_some(), retried, "link {n}");
         }
@@ -725,7 +735,10 @@ mod tests {
         let job = cache.next_job().unwrap();
         assert_eq!(cache.mark_slow(&job.confirmation()), [1]);
         assert!(cache.mark_slow(&job.confirmation()).is_empty(), "only once");
-        assert_eq!(cache.request(&link(1), 1, now), Lookup::Waiting);
+        assert_eq!(
+            cache.request(&link(1), 1, now),
+            Lookup::Waiting { slow: true }
+        );
         cache.confirm(&job.confirmation());
         assert_eq!(
             cache.request(&link(1), 1, now),
@@ -768,8 +781,17 @@ mod tests {
             assert!(cache.retry(&link(1), 7));
             assert!(!cache.retry(&link(1), 7), "queued already");
             assert_eq!(cache.queued(), 1);
-            assert_eq!(cache.request(&link(1), 7, now), Lookup::Waiting);
+            // The line stays, but the delay applies again: not while waiting
+            // for a slot, and not before the load is marked.
+            let line = Lookup::Waiting { slow: false };
+            assert_eq!(cache.request(&link(1), 7, now), line);
             let job = cache.next_job().unwrap();
+            assert_eq!(cache.request(&link(1), 7, now), line);
+            assert_eq!(cache.mark_slow(&job.confirmation()), [7]);
+            assert_eq!(
+                cache.request(&link(1), 7, now),
+                Lookup::Waiting { slow: true }
+            );
             let finished = cache.finish(job, Err(LoadError::Network), now);
             assert_eq!(finished.waiters, [7]);
         }
@@ -875,10 +897,9 @@ mod tests {
         }
         assert!(cache.next_job().is_none());
         let later = start + Duration::from_secs(301);
-        // Rows showed the failure, so the retry shows at once.
         assert_eq!(
             cache.request(&link(1), 0, later),
-            Lookup::Pending { slow: true }
+            Lookup::Pending { slow: false }
         );
         assert_eq!(cache.request(&link(2), 0, later), not_image, "permanent");
         let job = cache.next_job().unwrap();
@@ -926,7 +947,7 @@ mod tests {
             );
             assert_eq!(
                 cache.request(&link(1), 0, now),
-                Lookup::Pending { slow: true }
+                Lookup::Pending { slow: false }
             );
         }
         let job = cache.next_job().unwrap();

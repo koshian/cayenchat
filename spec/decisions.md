@@ -5646,8 +5646,8 @@ The avatar upload goes through the same gate and keeps its own fixed name,
   (D081), and before that one line with a spinner. Faster loads and cached
   images show nothing in between. It lasts until the thumbnail is decoded. The
   UI's timer calls `PreviewCache::mark_slow`, keyed by the load. A request
-  waiting for one of the two load slots shows nothing until it starts. No
-  progress percentage.
+  waiting for one of the two load slots shows no spinner (and, unless it is a
+  retry, nothing) until it starts. No progress percentage.
 - **Reasons.** `Lookup::Failed` carries the `LoadError`, and the line says
   which: the fetch failed (network or timeout, HTTP status, redirects), or the
   link cannot be previewed (address not allowed, not an image, unsupported
@@ -5656,7 +5656,8 @@ The avatar upload goes through the same gate and keeps its own fixed name,
 - **Retry.** Only transient failures (`LoadError::is_transient`) offer it. A
   click queues the load again regardless of the automatic attempts
   (`PreviewCache::retry`); the automatic rule is unchanged. A retried record
-  shows as loading at once, so the row does not collapse for 200 ms.
+  shows the loading line (or box) at once, so the row does not collapse, and
+  its spinner only after the same 200 ms.
 - **Spinner.** `native_theme_gpui::widgets::Spinner`. An animation redraws the
   view it is in every frame, so rows only mark a slot and `SpinnerOverlay`, a
   view of its own over the channel log, draws the visible ones: the cached log
