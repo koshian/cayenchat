@@ -1256,9 +1256,12 @@ access times inconclusive; the GPUI tests cover it).
 ### Avatar downscaling quality (2026-10-16)
 
 **Updated (#1296, 2026-12-07):** when shrinking, the limitation accepted
-below is lifted. `thumbnail` weights colors by alpha around `thumbnail_exact`
-(`Limits::weigh_alpha`, `decode::scaled_to`, shared with `avatar_edit`), for
-previews and avatars alike, so the same image still looks the same in both.
+below is lifted. `thumbnail` averages the same source pixels as
+`thumbnail_exact` with colors weighted by alpha (`Limits::weigh_alpha`,
+`decode::shrink_by_alpha`), for previews and avatars alike, so the same image
+still looks the same in both. The sums are exact and rounded once:
+premultiplying 8-bit samples around `thumbnail_exact` turned faint pixels
+black or white.
 The color of transparent pixels no longer darkens or tints the partly
 transparent pixels shrinking makes; AVIF (`avif::reduce`) already did this.
 The wallpaper turns it off, because it is drawn without its alpha.

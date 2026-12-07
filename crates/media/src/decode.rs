@@ -28,7 +28,9 @@
 use std::{borrow::Cow, io::Cursor, sync::Mutex};
 
 use cayenchat_model::attachment::ImageFormat as Sniffed;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, imageops::FilterType};
+use image::{
+    DynamicImage, GenericImageView, ImageDecoder, ImageFormat, ImageReader, Rgba, RgbaImage,
+};
 
 use crate::{CancelFlag, Limits, LoadError};
 
@@ -377,41 +379,8 @@ fn has_associated_alpha(bytes: &[u8]) -> Result<bool, LoadError> {
     Ok(extra.is_some_and(|extra| extra.first() == Some(&1)))
 }
 
-/// `image` (straight alpha) scaled to `width` × `height`, with a box filter
-/// or with `filter`; unchanged at its own size.
-///
-/// `image`'s scaling mixes every pixel's colour with the same weight. With
-/// `weigh_alpha`, colours are multiplied by alpha around it: otherwise the
-/// colour of transparent pixels darkens (or tints) the edges next to them
-/// when the result is composited. An owned image is multiplied in place, so
-/// no second full-size copy is made.
-pub(crate) fn scaled_to(
-    image: Cow<'_, DynamicImage>,
-    width: u32,
-    height: u32,
-    filter: Option<FilterType>,
-    weigh_alpha: bool,
-) -> DynamicImage {
-    if (width, height) == (image.width(), image.height()) {
-        return image.into_owned();
-    }
-    let scale = |image: &DynamicImage| match filter {
-        Some(filter) => image.resize_exact(width, height, filter),
-        None => image.thumbnail_exact(width, height),
-    };
-    if !weigh_alpha || !image.color().has_alpha() {
-        return scale(&image);
-    }
-    let mut image = image.into_owned();
-    premultiply(&mut image);
-    let mut scaled = scale(&image);
-    drop(image);
-    unpremultiply(&mut scaled);
-    scaled
-}
-
 /// Multiplies the colours by alpha, in place, as `image`'s scaling expects.
-fn premultiply(image: &mut DynamicImage) {
+pub(crate) fn premultiply(image: &mut DynamicImage) {
     // Rounded to the nearest value.
     map_colours(
         image,
@@ -669,35 +638,62 @@ pub fn thumbnail(
         limits.thumbnail_width,
         limits.thumbnail_height,
     );
-    // Weighting leaves fully transparent pixels black, and GPUI mixes their
-    // colour into the edge next to them when it draws the thumbnail at
-    // another size (#1303). They keep the plain average of their own source
-    // pixels instead, so drawing mixes in nothing new.
-    let resized = (thumb_width, thumb_height) != (image.width(), image.height());
-    let plain = (limits.weigh_alpha && resized && image.color().has_alpha())
-        .then(|| into_bgra(image.thumbnail_exact(thumb_width, thumb_height)));
-    let small = scaled_to(
-        Cow::Owned(image),
-        thumb_width,
-        thumb_height,
-        None,
-        limits.weigh_alpha,
-    );
-    let mut bgra = into_bgra(small);
-    if let Some(plain) = plain {
-        let pixels = bgra.as_chunks_mut::<4>().0.iter_mut();
-        for (pixel, plain) in pixels.zip(plain.as_chunks::<4>().0) {
-            if pixel[3] == 0 {
-                *pixel = *plain;
-            }
-        }
-    }
+    let small = if (thumb_width, thumb_height) == (crop_width, crop_height) {
+        image
+    } else if limits.weigh_alpha && image.color().has_alpha() {
+        DynamicImage::ImageRgba8(shrink_by_alpha(&image, thumb_width, thumb_height))
+    } else {
+        image.thumbnail_exact(thumb_width, thumb_height)
+    };
     Ok(Thumbnail {
         width: thumb_width,
         height: thumb_height,
         source_width: width,
         source_height: height,
-        bgra,
+        bgra: into_bgra(small),
+    })
+}
+
+/// Shrinks `image` (straight alpha) to `width` × `height`, neither larger
+/// than its own, averaging the source pixels of each output pixel with their
+/// colours weighted by alpha: the colour of transparent pixels does not tint
+/// the edges next to them. `image`'s own scaling weighs every pixel the same,
+/// and multiplying by alpha around it loses the colour of faint pixels to
+/// rounding, so the sums are kept exact and rounded once.
+///
+/// A pixel that comes out fully transparent keeps the plain average of its
+/// source pixels instead: GPUI mixes that colour into the edge next to it
+/// when it draws the thumbnail at another size (#1303).
+fn shrink_by_alpha(image: &DynamicImage, width: u32, height: u32) -> RgbaImage {
+    let (source_width, source_height) = image.dimensions();
+    // The source rows or columns of output row or column `index`, as
+    // `thumbnail_exact` picks them.
+    let span = |index: u32, source: u32, out: u32| {
+        let start = |index: u32| (u64::from(index) * u64::from(source)).div_ceil(out.into()) as u32;
+        start(index)..start(index + 1)
+    };
+    RgbaImage::from_fn(width, height, |x, y| {
+        let (mut weighted, mut plain) = ([0u64; 3], [0u64; 3]);
+        let (mut alpha, mut count) = (0u64, 0u64);
+        for source_y in span(y, source_height, height) {
+            for source_x in span(x, source_width, width) {
+                let Rgba([r, g, b, a]) = image.get_pixel(source_x, source_y);
+                for (channel, color) in [r, g, b].into_iter().enumerate() {
+                    weighted[channel] += u64::from(color) * u64::from(a);
+                    plain[channel] += u64::from(color);
+                }
+                alpha += u64::from(a);
+                count += 1;
+            }
+        }
+        let mean = |sum: u64, count: u64| ((sum + count / 2) / count) as u8;
+        let out_alpha = mean(alpha, count);
+        let [r, g, b] = if out_alpha == 0 {
+            plain.map(|sum| mean(sum, count))
+        } else {
+            weighted.map(|sum| mean(sum, alpha))
+        };
+        Rgba([r, g, b, out_alpha])
     })
 }
 
@@ -1209,6 +1205,22 @@ mod tests {
                 }
             }
             assert!(edges > 0);
+        }
+    }
+
+    #[test]
+    fn faint_pixels_keep_their_color_when_shrunk() {
+        // Opaque gray, then a column of the same gray at alpha 1.
+        for gray in [127, 128] {
+            let source = image::RgbaImage::from_fn(800, 400, |x, _| match x / 2 {
+                102..123 => image::Rgba([gray, gray, gray, 255]),
+                123 => image::Rgba([gray, gray, gray, 1]),
+                _ => image::Rgba([0; 4]),
+            });
+            let thumb = preview_of(source);
+            assert_eq!(thumb[123 * 4..][..4], [gray, gray, gray, 1]);
+            let gray = u32::from(gray);
+            assert_eq!(drawn_at_half(&thumb)[61], [gray, gray, gray, 128]);
         }
     }
 
