@@ -716,7 +716,7 @@
   "upload_net_other": "a communication error occurred",
   "upload_not_sent_format": "metadata such as the location cannot be removed from this image format; convert it to JPEG or PNG",
   "upload_not_sent_heic_extensions": "metadata such as the location cannot be removed from this image format; convert it to JPEG or PNG. Converting HEIC/HEIF automatically needs HEIF Image Extensions and HEVC Video Extensions from the Microsoft Store",
-  "upload_not_sent_damaged":"the image file is damaged, so its metadata cannot be removed",
+  "upload_not_sent_damaged": "the image file is damaged, so its metadata cannot be removed",
   "sasl_key_error_random": "The operating system could not provide random numbers.",
   "sasl_key_error_not_pem": "The file is not PEM text (or it is too large).",
   "sasl_key_error_encrypted": "The key is encrypted (protected by a passphrase). Remove the passphrase first, for example with `openssl pkcs8 -nocrypt`.",
