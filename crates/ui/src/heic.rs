@@ -13,15 +13,20 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::to_jpeg;
 
+#[cfg(unix_desktop)]
+mod libheif;
+#[cfg(unix_desktop)]
+pub(crate) use libheif::to_jpeg;
+
 /// No converter for this system.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", unix_desktop)))]
 pub(crate) fn to_jpeg(_bytes: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
 /// Whether a picture declaring this size may be decoded: the limits of the
 /// link previews.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", unix_desktop, test))]
 fn within_limits(width: u32, height: u32) -> bool {
     let limits = cayenchat_media::Limits::default();
     width > 0

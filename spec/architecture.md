@@ -2488,9 +2488,12 @@ A HEIC/HEIF attachment bound for a public image host is converted to JPEG by
 `ui::heic` on the background executor, just before the upload (D109); the
 result goes through the host's gate like any JPEG, which also holds it to the
 size limit. Other destinations get the original. The converter is the system's
-(macOS: ImageIO, in `ui/src/heic/macos.rs`) and judges the declared size
-against the preview limits before decoding. Where it cannot read the file, or
-the system has none, the original goes to the gate, which refuses it with the
+(macOS: ImageIO, in `ui/src/heic/macos.rs`; Linux and FreeBSD: libheif, loaded
+at run time, in `ui/src/heic/libheif.rs`) and judges the declared size against
+the preview limits before decoding. The libheif one also caps the size inside
+the library and checks the decoded size, depth and stride before reading the
+pixels. Where it cannot read the file, or the system has none (no libheif, or
+none with a HEVC decoder), the original goes to the gate, which refuses it with the
 advice to convert it to JPEG or PNG. The upload starts only if its job is still
 the current one when the conversion ends, so a cancel during it sends nothing.
 
