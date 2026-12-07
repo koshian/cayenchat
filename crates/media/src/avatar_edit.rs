@@ -106,6 +106,9 @@ pub fn open(bytes: &[u8]) -> Result<AvatarSource, LoadError> {
     if let Some(orientation) = orientation {
         image.apply_orientation(orientation);
     }
+    // Before scaling: everything made from the working image expects straight
+    // alpha.
+    crate::decode::divide_associated_alpha(&mut image, bytes, format)?;
     if image.width() > MAX_WORKING_SIDE || image.height() > MAX_WORKING_SIDE {
         // A box filter writes straight into the smaller image; `resize`
         // would add a floating-point intermediate several times the size of
@@ -537,6 +540,29 @@ mod tests {
         // Beyond the preview decode limits.
         let huge = encode(ImageFormat::Png, 8193, 1);
         assert_eq!(open(&huge).unwrap_err(), LoadError::TooLarge);
+    }
+
+    #[test]
+    fn associated_alpha_of_a_tiff_is_divided_out_for_editing() {
+        use tiff::{encoder::colortype::RGBA8, tags::Tag};
+
+        // Opaque, half transparent and fully transparent, in every row.
+        let row = [200, 100, 50, 255, 100, 50, 25, 128, 0, 0, 0, 0];
+        let straight = [200, 100, 50, 255, 199, 100, 50, 128, 0, 0, 0, 0];
+        // `ExtraSamples` 1 is associated alpha, 2 is straight already.
+        for (extra, expected) in [(1u16, straight), (2, row)] {
+            let mut bytes = Cursor::new(Vec::new());
+            let mut encoder = tiff::encoder::TiffEncoder::new(&mut bytes).unwrap();
+            let mut page = encoder.new_image::<RGBA8>(3, 3).unwrap();
+            page.encoder()
+                .write_tag(Tag::ExtraSamples, &[extra][..])
+                .unwrap();
+            page.write_data(&row.repeat(3)).unwrap();
+            let source = open(bytes.get_ref()).unwrap();
+            let png = source.encode_region(source.full_region(), 3).unwrap();
+            let out = image::load_from_memory(&png).unwrap().into_rgba8();
+            assert_eq!(out.into_raw(), expected.repeat(3), "{extra}");
+        }
     }
 
     #[test]

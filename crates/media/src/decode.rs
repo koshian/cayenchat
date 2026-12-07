@@ -348,13 +348,24 @@ pub fn to_png(bytes: &[u8]) -> Result<Vec<u8>, LoadError> {
     reserve_source_image(&mut decoder, &limits, copy_bytes).map_err(failed)?;
     let orientation = decoder.orientation().map_err(failed)?;
     let mut image = DynamicImage::from_decoder(decoder).map_err(failed)?;
-    if format == ImageFormat::Tiff && has_associated_alpha(bytes)? {
-        unpremultiply(&mut image);
-    }
+    divide_associated_alpha(&mut image, bytes, format)?;
     image.apply_orientation(orientation);
     let mut png = Cursor::new(Vec::new());
     image.write_to(&mut png, ImageFormat::Png).map_err(failed)?;
     Ok(png.into_inner())
+}
+
+/// Turns `image`, decoded from `bytes`, into straight alpha when the file is
+/// a TIFF holding premultiplied colours; everything else is left as it is.
+pub(crate) fn divide_associated_alpha(
+    image: &mut DynamicImage,
+    bytes: &[u8],
+    format: ImageFormat,
+) -> Result<(), LoadError> {
+    if format == ImageFormat::Tiff && has_associated_alpha(bytes)? {
+        unpremultiply(image);
+    }
+    Ok(())
 }
 
 /// Whether the first page of a TIFF holds colours multiplied by its alpha
