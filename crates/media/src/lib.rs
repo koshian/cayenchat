@@ -72,6 +72,10 @@ pub struct Limits {
     pub thumbnail_height: u32,
     /// Crop the centered square before resizing (avatars).
     pub crop_square: bool,
+    /// Weight colours by alpha when shrinking, so transparent pixels do not
+    /// tint the edges next to them. Off for an image drawn without its alpha
+    /// (the wallpaper). AVIF always weights them.
+    pub weigh_alpha: bool,
 }
 
 impl Default for Limits {
@@ -87,6 +91,7 @@ impl Default for Limits {
             thumbnail_width: 400,
             thumbnail_height: 200,
             crop_square: false,
+            weigh_alpha: true,
         }
     }
 }
@@ -106,6 +111,7 @@ impl Limits {
             thumbnail_width: size,
             thumbnail_height: size,
             crop_square: true,
+            weigh_alpha: true,
         }
     }
 }

@@ -70,9 +70,12 @@ pub fn load(
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(LoadError::TooLarge);
     }
+    // `apply` drops the alpha, so shrinking averages the stored colours:
+    // weighted by alpha, shapes on transparency would get an outline.
     let limits = Limits {
         thumbnail_width: MAX_SIDE,
         thumbnail_height: MAX_SIDE,
+        weigh_alpha: false,
         ..Limits::default()
     };
     let mut thumbnail = decode::thumbnail(&bytes, &limits, cancel)?;
@@ -398,5 +401,26 @@ mod tests {
             LoadError::NotImage
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shrinking_does_not_outline_shapes_on_transparency() {
+        // A white square over transparent black, with edges inside output
+        // pixels. Drawn without alpha, those pixels have to be gray: weighted
+        // by alpha they would be as white as the square.
+        let side = MAX_SIDE * 2;
+        let image = image::RgbaImage::from_fn(side, side, |x, y| {
+            let inside = side * 3 / 10 + 1..side * 7 / 10;
+            let value = u8::from(inside.contains(&x) && inside.contains(&y));
+            image::Rgba([value * 255; 4])
+        });
+        let path =
+            std::env::temp_dir().join(format!("cayenchat-wall-alpha-{}.png", std::process::id()));
+        image.save(&path).unwrap();
+        let loaded = load(&path, 0, Tone::NEUTRAL, &CancelFlag::default());
+        std::fs::remove_file(&path).unwrap();
+        let pixels = loaded.unwrap().bgra;
+        let pixels = pixels.as_chunks::<4>().0;
+        assert!(pixels.iter().any(|p| p[0] > 0 && p[0] < 255));
     }
 }

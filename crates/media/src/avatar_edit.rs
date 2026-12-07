@@ -13,7 +13,10 @@ use std::{borrow::Cow, io::Cursor};
 use cayenchat_model::attachment::ImageFormat as Sniffed;
 use image::{DynamicImage, ImageDecoder, ImageFormat, imageops::FilterType};
 
-use crate::{Limits, LoadError, decode::Thumbnail};
+use crate::{
+    Limits, LoadError,
+    decode::{Thumbnail, scaled_to},
+};
 
 /// Side of the uploaded avatar in pixels. Clients show avatars small (this
 /// one at 16 logical pixels); 256 leaves room for larger displays and
@@ -136,38 +139,6 @@ fn decode_source(bytes: &[u8], weigh_alpha: bool) -> Result<AvatarSource, LoadEr
         image = scaled_to(Cow::Owned(image), width, height, None, weigh_alpha);
     }
     Ok(AvatarSource { image, weigh_alpha })
-}
-
-/// `image` (straight alpha) scaled to `width` × `height`, with a box filter
-/// or with `filter`; unchanged at its own size.
-///
-/// `image`'s scaling mixes every pixel's colour with the same weight. With
-/// `weigh_alpha`, colours are multiplied by alpha around it: otherwise the
-/// colour of transparent pixels darkens (or tints) the edges next to them
-/// when the result is composited.
-fn scaled_to(
-    image: Cow<'_, DynamicImage>,
-    width: u32,
-    height: u32,
-    filter: Option<FilterType>,
-    weigh_alpha: bool,
-) -> DynamicImage {
-    if (width, height) == (image.width(), image.height()) {
-        return image.into_owned();
-    }
-    let scale = |image: &DynamicImage| match filter {
-        Some(filter) => image.resize_exact(width, height, filter),
-        None => image.thumbnail_exact(width, height),
-    };
-    if !weigh_alpha || !image.color().has_alpha() {
-        return scale(&image);
-    }
-    let mut image = image.into_owned();
-    crate::decode::premultiply(&mut image);
-    let mut scaled = scale(&image);
-    drop(image);
-    crate::decode::unpremultiply(&mut scaled);
-    scaled
 }
 
 impl AvatarSource {

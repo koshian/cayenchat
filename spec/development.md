@@ -1249,6 +1249,15 @@ access times inconclusive; the GPUI tests cover it).
 
 ### Avatar downscaling quality (2026-10-16)
 
+**Updated (#1296, 2026-12-07):** the limitation accepted below is lifted.
+`thumbnail` weights colors by alpha around `thumbnail_exact`
+(`Limits::weigh_alpha`, `decode::scaled_to`, shared with `avatar_edit`), for
+previews and avatars alike, so the same image still looks the same in both.
+The color of transparent pixels no longer darkens or tints edges; AVIF
+(`avif::reduce`) already did this. The wallpaper turns it off, because it is
+drawn without its alpha. Not covered: GPUI's own filtering of the straight
+alpha thumbnail when it draws it at another size.
+
 **Superseded (#906, 2026-11-02):** avatars were shrunk with Lanczos3
 (`Limits::smooth_resize`, premultiplied for transparency) to keep outlines
 sharp. In the 16 logical px slot that mixed colors of pixel art and

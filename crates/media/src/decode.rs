@@ -28,7 +28,7 @@
 use std::{borrow::Cow, io::Cursor, sync::Mutex};
 
 use cayenchat_model::attachment::ImageFormat as Sniffed;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, imageops::FilterType};
 
 use crate::{CancelFlag, Limits, LoadError};
 
@@ -377,8 +377,41 @@ fn has_associated_alpha(bytes: &[u8]) -> Result<bool, LoadError> {
     Ok(extra.is_some_and(|extra| extra.first() == Some(&1)))
 }
 
+/// `image` (straight alpha) scaled to `width` × `height`, with a box filter
+/// or with `filter`; unchanged at its own size.
+///
+/// `image`'s scaling mixes every pixel's colour with the same weight. With
+/// `weigh_alpha`, colours are multiplied by alpha around it: otherwise the
+/// colour of transparent pixels darkens (or tints) the edges next to them
+/// when the result is composited. An owned image is multiplied in place, so
+/// no second full-size copy is made.
+pub(crate) fn scaled_to(
+    image: Cow<'_, DynamicImage>,
+    width: u32,
+    height: u32,
+    filter: Option<FilterType>,
+    weigh_alpha: bool,
+) -> DynamicImage {
+    if (width, height) == (image.width(), image.height()) {
+        return image.into_owned();
+    }
+    let scale = |image: &DynamicImage| match filter {
+        Some(filter) => image.resize_exact(width, height, filter),
+        None => image.thumbnail_exact(width, height),
+    };
+    if !weigh_alpha || !image.color().has_alpha() {
+        return scale(&image);
+    }
+    let mut image = image.into_owned();
+    premultiply(&mut image);
+    let mut scaled = scale(&image);
+    drop(image);
+    unpremultiply(&mut scaled);
+    scaled
+}
+
 /// Multiplies the colours by alpha, in place, as `image`'s scaling expects.
-pub(crate) fn premultiply(image: &mut DynamicImage) {
+fn premultiply(image: &mut DynamicImage) {
     // Rounded to the nearest value.
     map_colours(
         image,
@@ -636,11 +669,13 @@ pub fn thumbnail(
         limits.thumbnail_width,
         limits.thumbnail_height,
     );
-    let small = if (thumb_width, thumb_height) == (crop_width, crop_height) {
-        image
-    } else {
-        image.thumbnail_exact(thumb_width, thumb_height)
-    };
+    let small = scaled_to(
+        Cow::Owned(image),
+        thumb_width,
+        thumb_height,
+        None,
+        limits.weigh_alpha,
+    );
     Ok(Thumbnail {
         width: thumb_width,
         height: thumb_height,
@@ -1063,26 +1098,37 @@ mod tests {
     }
 
     #[test]
-    fn avatars_use_the_area_average_of_previews_with_transparency() {
-        // Opaque white left half, fully transparent black right half. The
-        // avatar thumbnail is exactly what `thumbnail_exact` makes (no
-        // premultiplying), so a preview of the same image looks the same.
-        let source = image::RgbaImage::from_fn(128, 128, |x, _| {
-            if x < 64 {
-                image::Rgba([255, 255, 255, 255])
-            } else {
-                image::Rgba([0, 0, 0, 0])
+    fn shrinking_does_not_tint_the_edge_of_transparency() {
+        // A white square over transparency, with edges inside output pixels.
+        // The colour under the transparency must not show, in previews or
+        // avatars.
+        for hidden in [0, 100] {
+            let source = image::RgbaImage::from_fn(128, 128, |x, y| {
+                let inside = 30..99;
+                if inside.contains(&x) && inside.contains(&y) {
+                    image::Rgba([255, 255, 255, 255])
+                } else {
+                    image::Rgba([hidden, hidden, hidden, 0])
+                }
+            });
+            let bytes = png_from(source);
+            let preview = Limits {
+                thumbnail_width: 32,
+                thumbnail_height: 32,
+                ..Limits::default()
+            };
+            let [preview, avatar] = [preview, Limits::avatar(32)].map(|limits| {
+                thumbnail(&bytes, &limits, &CancelFlag::default())
+                    .unwrap()
+                    .bgra
+            });
+            assert_eq!(preview, avatar);
+            let pixels = preview.as_chunks::<4>().0;
+            assert!(pixels.iter().any(|p| p[3] > 0 && p[3] < 255));
+            for pixel in pixels.iter().filter(|p| p[3] > 0) {
+                assert_eq!(pixel[..3], [255; 3], "{hidden}: {pixel:?}");
             }
-        });
-        let expected = into_bgra(DynamicImage::ImageRgba8(source.clone()).thumbnail_exact(32, 32));
-        let thumb = thumbnail(
-            &png_from(source),
-            &Limits::avatar(32),
-            &CancelFlag::default(),
-        )
-        .unwrap();
-        assert_eq!(thumb.bgra, expected);
-        assert!(thumb.bgra.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
+        }
     }
 
     #[test]
