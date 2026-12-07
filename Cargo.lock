@@ -1059,6 +1059,7 @@ dependencies = [
  "image",
  "jiff",
  "libc",
+ "libloading",
  "log",
  "native-theme",
  "native-theme-derive",
