@@ -68,7 +68,7 @@ gpui-component = { path = "vendor/gpui-component" }
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
-# Images with transparency are filtered by alpha (#1303); see
+# The renderer of Linux and FreeBSD filters images by alpha (#1303); see
 # vendor/gpui-pre-wgpu/PATCHES.md.
 gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
 # The published client panics on COMPOUND_TEXT it cannot decode (Mozc via IBus).

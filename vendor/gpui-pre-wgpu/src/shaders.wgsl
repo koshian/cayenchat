@@ -1291,10 +1291,32 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     return out;
 }
 
+fn load_premultiplied(texel: vec2<i32>) -> vec4<f32> {
+    let color = textureLoad(t_sprite, texel, 0);
+    return vec4<f32>(color.rgb * color.a, color.a);
+}
+
+// The linear sampler's filtering, with colors weighted by alpha: the atlas holds
+// straight alpha, so the color of transparent texels would darken or tint edges.
+fn sample_by_alpha(atlas_position: vec2<f32>) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(t_sprite, 0));
+    let position = atlas_position * vec2<f32>(size) - 0.5;
+    let first = vec2<i32>(floor(position));
+    let weight = fract(position);
+    let low = clamp(first, vec2<i32>(0), size - 1);
+    let high = clamp(first + 1, vec2<i32>(0), size - 1);
+    let top = mix(load_premultiplied(low), load_premultiplied(vec2<i32>(high.x, low.y)), weight.x);
+    let bottom = mix(load_premultiplied(vec2<i32>(low.x, high.y)), load_premultiplied(high), weight.x);
+    let sum = mix(top, bottom, weight.y);
+    if (sum.a <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(sum.rgb / sum.a, sum.a);
+}
+
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
-    let sample = textureSample(t_sprite, s_sprite, input.tile_position);
-    // Alpha clip after using the derivatives.
+    let sample = sample_by_alpha(input.tile_position);
     if (any(input.clip_distances < vec4<f32>(0.0))) {
         return vec4<f32>(0.0);
     }

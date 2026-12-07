@@ -1253,9 +1253,34 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
     return output;
 }
 
+float4 load_premultiplied(int2 texel) {
+    float4 color = t_sprite.Load(int3(texel, 0));
+    return float4(color.rgb * color.a, color.a);
+}
+
+// The linear sampler's filtering, with colors weighted by alpha: the atlas holds
+// straight alpha, so the color of transparent texels would darken or tint edges.
+float4 sample_by_alpha(float2 atlas_position) {
+    uint width, height;
+    t_sprite.GetDimensions(width, height);
+    int2 size = int2(width, height);
+    float2 position = atlas_position * float2(size) - 0.5;
+    int2 first = int2(floor(position));
+    float2 weight = frac(position);
+    int2 low = clamp(first, int2(0, 0), size - 1);
+    int2 high = clamp(first + 1, int2(0, 0), size - 1);
+    float4 top = lerp(load_premultiplied(low), load_premultiplied(int2(high.x, low.y)), weight.x);
+    float4 bottom = lerp(load_premultiplied(int2(low.x, high.y)), load_premultiplied(high), weight.x);
+    float4 sum = lerp(top, bottom, weight.y);
+    if (sum.a <= 0.0) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    return float4(sum.rgb / sum.a, sum.a);
+}
+
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
     PolychromeSprite sprite = poly_sprites[input.sprite_id];
-    float4 sample = t_sprite.Sample(s_sprite, input.tile_position);
+    float4 sample = sample_by_alpha(input.tile_position);
     float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
 
     float4 color = sample;

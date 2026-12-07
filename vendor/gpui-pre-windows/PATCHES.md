@@ -62,3 +62,10 @@ application.
 Channel masks are added after the header only for the 40-byte
 BITMAPINFOHEADER (`BI_BITFIELDS` 12 bytes, `BI_ALPHABITFIELDS` 16); the V4 and
 V5 headers contain them, so a well-formed V4/V5 DIB is accepted.
+
+## Filtering images by alpha (#1303)
+
+`polychrome_sprite_fragment` (`shaders.hlsl`) reads the four texels itself
+(`sample_by_alpha`) and weights their colors by alpha, as
+`vendor/gpui-pre-wgpu/PATCHES.md` explains. Not run: check on Windows at 100 %
+scaling that a preview of white on transparent black has no gray outline.
