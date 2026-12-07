@@ -1032,7 +1032,9 @@ host and is the confirmation. Only the selected square is uploaded, shrunk to at
 256×256 and always encoded as PNG (D082), so a
 full-resolution photo never leaves the computer. PNG, JPEG, GIF, WebP,
 BMP and TIFF can be edited; HEIC/AVIF are refused with a hint to export
-JPEG. The upload goes through the same `ExternalUploader` as chat images
+JPEG. A TIFF's associated (premultiplied) alpha is divided out when it is
+opened (#1292), as for TIFF uploads (D109), so translucent parts keep their
+colours; the wallpaper range editor opens files the same way. The upload goes through the same `ExternalUploader` as chat images
 (`app::attachments::AttachmentFlow`, whose target is generic: a chat draft
 or a server profile), and the returned URL replaces that server's avatar
 draft if it passes the same checks and is then sent to the server at once
