@@ -5616,6 +5616,17 @@ user's own. The provider's size limit applies to the bytes about to be sent.
   over white. libheif decodes inside the app's process; a crash in it or in its
   codec would take the app down, which is accepted for a file the user chose to
   upload.
+- libheif and its HEVC decoder plugins (libde265 and the like) are system
+  libraries loaded at run time (#1311). Like the other system libraries the app
+  uses, they are not in `Cargo.lock`, so OSV scanning and `cargo deny` do not
+  cover them; their security updates are left to the OS's package management,
+  as are those of ImageIO and WIC. libheif and libde265 are named in
+  `THIRD_PARTY_NOTICES.md`.
+- No minimum version of libheif or the decoder is set or checked:
+  distributions such as Debian and Ubuntu backport security fixes without
+  raising the upstream version number, so a floor would refuse patched libraries,
+  and a version above it would not show that a library is safe. A libheif that
+  lacks a function the app uses is already not used.
 
 The avatar upload goes through the same gate and keeps its own fixed name,
 `avatar.<ext>`: the app encodes that picture itself. The gate goes by
