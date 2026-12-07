@@ -1294,6 +1294,8 @@ sampler mixed color and alpha separately, so the color of transparent pixels
 darkened or tinted the edges. The wgpu (Linux, FreeBSD) and DirectX shaders
 for images and color glyphs now weight the four texels' colors by alpha
 (`vendor/gpui-pre-wgpu/PATCHES.md`). No stored pixel color could do this.
+They read only the texels of the image being drawn, so that its neighbors in
+the sprite atlas do not show at its sides when it is enlarged.
 
 Accepted limitation: the Metal renderer is unchanged. It lives in
 `gpui-pre-apple`, which is not vendored, and on a 2× display a full-size
@@ -1325,7 +1327,8 @@ full manual GUI runs, repeated for every review):
   window base an X server without a compositor leaves; with a wallpaper, pane/wallpaper opacities of 100/80,
   40/80 and 40/100, in the rows, the frame and over the picture).
   `scripts/e2e/transparent_edges_gui.py` checks the outline of a transparent
-  image preview (#1303; it needs a `preview-fixture` build). A new check must be seen to fail once with a deliberately wrong
+  image preview at 1×, and at 2× that small and thin previews take no color
+  from their atlas neighbors (#1303; it needs a `preview-fixture` build). A new check must be seen to fail once with a deliberately wrong
   expectation, and to pass twice in a row with the same build.
 - **What cannot be computed is judged once, then guarded.** A look that no
   formula gives (glyph shapes, a photo's scaling, overall taste) is confirmed
