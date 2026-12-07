@@ -2275,7 +2275,7 @@ pub struct Experimental {
     /// The language the "translate and send" dialog translates into.
     pub translate_send_target: TranslationTarget,
     /// While the translation is on, keep a helper running that opens the
-    /// translation window when the clipboard changes twice in quick
+    /// translation window when the user copies twice in quick
     /// succession (#1179; macOS and Windows). Off by default, and part of
     /// this machine's choices like `translation`.
     pub copy_helper: bool,
