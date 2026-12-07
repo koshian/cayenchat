@@ -5,7 +5,7 @@ use crate::{
     os_text::WindowOsText,
 };
 use gpui::{prelude::*, *};
-use gpui_base::{SelectableText, TextSelection, TextSelectionLayer};
+use gpui_base::{SelectableText, TextSelection, TextSelectionHandle, TextSelectionLayer};
 
 const REPOSITORY_URL: &str = "https://github.com/koshian/cayenchat";
 
@@ -124,15 +124,7 @@ pub fn open(i18n: &Localizer, cx: &mut App) {
         move |window, cx| {
             // Gives X11 the UTF-8 title too (issue #143).
             window.os_set_title(&title);
-            cx.new(|cx| {
-                let focus = cx.focus_handle();
-                window.focus(&focus, cx);
-                AboutWindow {
-                    info: BuildInfo::current(),
-                    i18n,
-                    focus,
-                }
-            })
+            cx.new(|cx| AboutWindow::new(i18n, window, cx))
         },
     );
     match opened {
@@ -157,9 +149,28 @@ pub struct AboutWindow {
     info: BuildInfo,
     i18n: Localizer,
     focus: FocusHandle,
+    selection: TextSelectionHandle,
+    _redraw_selection: Subscription,
 }
 
 impl AboutWindow {
+    fn new(i18n: Localizer, window: &mut Window, cx: &mut App) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        // Moving the mouse alone redraws nothing, so the window asks for it to
+        // show the highlight during a drag. The empty fallback text means a
+        // selection not painted yet copies nothing rather than everything.
+        let selection = TextSelectionHandle::new("", cx);
+        let _redraw_selection = selection.refresh_window_on_change(window, cx);
+        Self {
+            info: BuildInfo::current(),
+            i18n,
+            focus,
+            selection,
+            _redraw_selection,
+        }
+    }
+
     fn escape_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
         let keystroke = &event.keystroke;
         if keystroke.key == "escape" && !keystroke.modifiers.modified() {
@@ -181,8 +192,12 @@ impl Render for AboutWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = crate::theme::current(cx);
         let details = div().cursor_text().child(
-            SelectableText::new("about-details", details_text(&rows(&self.info, &self.i18n)))
-                .selection_color(theme.text_selection.into()),
+            SelectableText::with_handle(
+                "about-details",
+                self.selection.clone(),
+                details_text(&rows(&self.info, &self.i18n)),
+            )
+            .selection_color(theme.text_selection.into()),
         );
         #[cfg(test)]
         let details = details.debug_selector(|| "about-details".into());
@@ -272,6 +287,7 @@ mod tests {
     use crate::localization::{Key, Localizer};
     use cayenchat_storage::Language;
     use gpui::{Modifiers, MouseButton, point, px};
+    use gpui_base::TextSelection;
 
     fn info(commit: Option<&'static str>, kind: BuildKind) -> BuildInfo {
         BuildInfo {
@@ -321,21 +337,25 @@ mod tests {
             );
             crate::rebind_shortcuts(cx);
         });
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let focus = cx.focus_handle();
-            window.focus(&focus, cx);
-            AboutWindow {
-                info: BuildInfo::current(),
-                i18n,
-                focus,
-            }
-        });
+        let (_, cx) = cx.add_window_view(|window, cx| AboutWindow::new(i18n, window, cx));
         cx.run_until_parked();
         let bounds = cx.debug_bounds("about-details").unwrap();
         let start = bounds.origin + point(px(0.), px(1.));
         let end = bounds.bottom_right() - point(px(1.), px(1.));
         let none = Modifiers::default();
         cx.simulate_mouse_down(start, MouseButton::Left, none);
+        cx.run_until_parked();
+        // The highlight follows the pointer while the button is held: the
+        // selected text is only known once the new selection has been painted.
+        let first_line = expected.lines().next().unwrap();
+        let middle = start + point(px(40.), px(0.));
+        cx.simulate_mouse_move(middle, Some(MouseButton::Left), none);
+        cx.run_until_parked();
+        let held = cx.update(TextSelection::selected_text);
+        assert!(
+            !held.is_empty() && held.len() < first_line.len() && first_line.starts_with(&held),
+            "{held:?}"
+        );
         cx.simulate_mouse_move(end, Some(MouseButton::Left), none);
         cx.simulate_mouse_up(end, MouseButton::Left, none);
         cx.run_until_parked();
