@@ -201,16 +201,16 @@ pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     }
     let row_length = width as usize * channels;
     let stride = usize::try_from(stride).ok().filter(|&s| s >= row_length)?;
-    let length = stride.checked_mul(height as usize)?;
-    // SAFETY: libheif's plane holds `height` rows of `stride` bytes, each
-    // starting with `width` pixels of `channels` bytes, while `image` is
-    // alive; the checks above keep `row_length` within a row.
-    let data = unsafe { std::slice::from_raw_parts(plane, length) };
+    stride
+        .checked_mul(height as usize)
+        .filter(|&length| length <= isize::MAX as usize)?;
     let pixels = Plane {
-        data,
+        // SAFETY: libheif's plane holds `height` rows of `stride` bytes, each
+        // starting with `width` decoded pixels of `channels` bytes, while
+        // `image` is alive, which is longer than `pixels`; the checks above
+        // keep `row_length` within a row.
+        rows: unsafe { rows(plane, stride, row_length, height as usize) },
         width,
-        height,
-        stride,
         channels,
         premultiplied,
     };
@@ -224,12 +224,29 @@ pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(jpeg)
 }
 
+/// The pixel bytes of each row of a plane. The padding that follows them up to
+/// `stride` is not borrowed: libheif need not have initialized it.
+///
+/// # Safety
+/// For every `y < height`, the `row_length` bytes at `plane + y * stride` must
+/// be initialized and stay unchanged for `'a`, all within one allocation.
+unsafe fn rows<'a>(
+    plane: *const u8,
+    stride: usize,
+    row_length: usize,
+    height: usize,
+) -> Vec<&'a [u8]> {
+    (0..height)
+        // SAFETY: the caller's promise.
+        .map(|y| unsafe { std::slice::from_raw_parts(plane.add(y * stride), row_length) })
+        .collect()
+}
+
 /// libheif's interleaved plane, seen as the RGB picture to be encoded.
 struct Plane<'a> {
-    data: &'a [u8],
+    /// `width` pixels each, from the top.
+    rows: Vec<&'a [u8]>,
     width: u32,
-    height: u32,
-    stride: usize,
     /// 3 (RGB) or 4 (RGBA).
     channels: usize,
     premultiplied: bool,
@@ -239,12 +256,12 @@ impl GenericImageView for Plane<'_> {
     type Pixel = Rgb<u8>;
 
     fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
+        (self.width, self.rows.len() as u32)
     }
 
     fn get_pixel(&self, x: u32, y: u32) -> Rgb<u8> {
-        let at = y as usize * self.stride + x as usize * self.channels;
-        let pixel = &self.data[at..at + self.channels];
+        let at = x as usize * self.channels;
+        let pixel = &self.rows[y as usize][at..at + self.channels];
         Rgb(match *pixel {
             [r, g, b, a] => on_white([r, g, b, a], self.premultiplied),
             _ => [pixel[0], pixel[1], pixel[2]],
@@ -276,28 +293,52 @@ mod tests {
         bytes.windows(part.len()).any(|window| window == part)
     }
 
+    /// Encodes a plane whose rows are followed by padding that, as in older
+    /// libheif, was never written.
+    fn encode_padded<const N: usize>(rows_of_pixels: [[u8; N]; 2], channels: usize) -> Vec<u8> {
+        const PADDING: usize = 5;
+        let stride = N + PADDING;
+        let mut plane = Box::<[u8]>::new_uninit_slice(stride * rows_of_pixels.len());
+        for (y, row) in rows_of_pixels.iter().enumerate() {
+            for (x, &byte) in row.iter().enumerate() {
+                plane[y * stride + x].write(byte);
+            }
+        }
+        let pixels = Plane {
+            // SAFETY: the `N` bytes of each row were written just above, and
+            // `plane` outlives `pixels`.
+            rows: unsafe { rows(plane.as_ptr().cast(), stride, N, rows_of_pixels.len()) },
+            width: (N / channels) as u32,
+            channels,
+            premultiplied: false,
+        };
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, QUALITY)
+            .encode_image(&pixels)
+            .unwrap();
+        jpeg
+    }
+
+    /// Checks a 1 × 2 JPEG, within the encoder's rounding.
+    fn assert_rows(jpeg: &[u8], expected: [[u8; 3]; 2]) {
+        let image = image::load_from_memory(jpeg).unwrap().to_rgb8();
+        assert_eq!(image.dimensions(), (1, 2));
+        for (pixel, expected) in image.pixels().zip(expected) {
+            let near = pixel.0.iter().zip(expected).all(|(a, b)| a.abs_diff(b) < 8);
+            assert!(near, "{:?} is not {expected:?}", pixel.0);
+        }
+    }
+
     #[test]
-    fn the_plane_is_read_row_by_row_past_its_padding() {
-        // Two rows of one pixel, each followed by a byte of padding.
-        let rgb = Plane {
-            data: &[1, 2, 3, 0, 4, 5, 6, 0],
-            width: 1,
-            height: 2,
-            stride: 4,
-            channels: 3,
-            premultiplied: false,
-        };
-        assert_eq!(rgb.get_pixel(0, 1).0, [4, 5, 6]);
-        let rgba = Plane {
-            data: &[10, 20, 30, 255, 0, 10, 20, 30, 0, 0],
-            width: 1,
-            height: 2,
-            stride: 5,
-            channels: 4,
-            premultiplied: false,
-        };
-        assert_eq!(rgba.get_pixel(0, 0).0, [10, 20, 30]);
-        assert_eq!(rgba.get_pixel(0, 1).0, [255, 255, 255]);
+    fn a_padded_rgb_plane_is_encoded_from_its_pixels_alone() {
+        let jpeg = encode_padded([[200, 200, 200], [40, 40, 40]], 3);
+        assert_rows(&jpeg, [[200, 200, 200], [40, 40, 40]]);
+    }
+
+    #[test]
+    fn a_padded_rgba_plane_is_encoded_over_white() {
+        let jpeg = encode_padded([[40, 40, 40, 255], [40, 40, 40, 0]], 4);
+        assert_rows(&jpeg, [[40, 40, 40], [255, 255, 255]]);
     }
 
     #[test]
