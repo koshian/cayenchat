@@ -95,6 +95,7 @@ impl Localizer {
             upload::NETWORK_OTHER => Key::UploadNetOther,
             upload::NOT_SENT_FORMAT => Key::UploadNotSentFormat,
             upload::NOT_SENT_DAMAGED => Key::UploadNotSentDamaged,
+            crate::heic::NOT_SENT_NEEDS_EXTENSIONS => Key::UploadNotSentHeicExtensions,
             _ => return reason,
         };
         self.text(key)
@@ -266,6 +267,7 @@ mod tests {
                 cayenchat_upload::NETWORK_OTHER,
                 cayenchat_upload::NOT_SENT_FORMAT,
                 cayenchat_upload::NOT_SENT_DAMAGED,
+                crate::heic::NOT_SENT_NEEDS_EXTENSIONS,
             ] {
                 let shown = localizer.reason(reason.into());
                 assert!(

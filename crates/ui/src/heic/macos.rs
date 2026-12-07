@@ -170,13 +170,7 @@ unsafe fn dictionary(pairs: &[(CFStringRef, CFType)]) -> Properties {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A 128 × 64 picture, left half red and right half blue, to be shown
-    /// turned a quarter clockwise (`irot`), with an Exif block holding that
-    /// orientation and a GPS position. Made for this test: a JPEG drawn with
-    /// ImageMagick 7.1.1, given a hand-written Exif segment, and converted to
-    /// HEIC by ImageMagick with libheif 1.23.6 (x265).
-    const ROTATED_GPS: &[u8] = include_bytes!("rotated-gps.heic");
+    use crate::heic::tests::ROTATED_GPS;
 
     /// The primary picture's properties, as ImageIO reads them.
     fn read(bytes: &[u8]) -> Properties {
