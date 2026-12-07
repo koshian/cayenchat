@@ -232,10 +232,7 @@ fn on_white(pixel: [u8; 4], premultiplied: bool) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// See `macos.rs`: 128 × 64, left half red and right half blue, to be
-    /// shown turned a quarter clockwise, with a GPS position.
-    const ROTATED_GPS: &[u8] = include_bytes!("rotated-gps.heic");
+    use crate::heic::tests::ROTATED_GPS;
 
     fn contains(bytes: &[u8], part: &[u8]) -> bool {
         bytes.windows(part.len()).any(|window| window == part)
