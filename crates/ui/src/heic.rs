@@ -106,7 +106,13 @@ mod tests {
     #[test]
     fn a_conversion_waits_for_the_decode_gate() {
         let gate = cayenchat_media::decode::gate();
-        let conversion = std::thread::spawn(|| super::to_jpeg(b""));
+        let (started, has_started) = std::sync::mpsc::channel();
+        let conversion = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            super::to_jpeg(b"")
+        });
+        // The wait below is not spent on the thread's own start.
+        has_started.recv().unwrap();
         std::thread::sleep(Duration::from_millis(50));
         assert!(!conversion.is_finished());
         drop(gate);
