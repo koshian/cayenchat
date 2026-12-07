@@ -78,7 +78,7 @@ pub enum UploadError {
     /// is one of the `NOT_SENT_*` constants, which the UI translates.
     NotSent(String),
     /// Nothing was sent because the bytes to be sent exceed the provider's
-    /// `max_bytes`, which converting a BMP can cause.
+    /// `max_bytes`, which converting a BMP or TIFF can cause.
     TooLarge { limit: usize },
 }
 
