@@ -379,7 +379,7 @@ mod tests {
         let avatar = load("/avatar/32/u1").unwrap();
         assert_eq!((avatar.width, avatar.height), (32, 32));
         assert_eq!(load("/avatar/32/page"), Err(LoadError::NotImage));
-        assert_eq!(load("/avatar/32/svg"), Err(LoadError::NotImage));
+        assert_eq!(load("/avatar/32/svg"), Err(LoadError::Unsupported));
     }
 
     #[test]
