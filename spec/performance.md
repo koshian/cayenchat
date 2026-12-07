@@ -1013,6 +1013,17 @@ all in the 15 KiB, 750-link lines (a quarter of the lines); the ordinary
 Accepted: bounded by the 16 KiB line limit and linear in the line length.
 Limits: headless test platform, one container, no IRC worker.
 
+## Filtering images by alpha (2026-12-07, issue #1303)
+
+The image fragment shader reads four texels instead of sampling once. It adds
+no work on the CPU, per message or at idle.
+
+`run_baseline.py --load-only --previews --image-every 3` under `xvfb-run`
+(software rendering, so the shader runs on the CPU), release builds with
+`preview-fixture`, Linux x86_64, three runs each, alternating, parent / branch,
+CPU % median: S4a steady flood 103.8 / 101.4, S4b maximum flood 260.2 / 257.2.
+No difference outside run to run variation. Not measured: DirectX, a real GPU.
+
 ## Resource limit candidates (proposal)
 
 These are not agreed. Each needs a decision before it is implemented. The
