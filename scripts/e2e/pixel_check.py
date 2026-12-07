@@ -13,7 +13,7 @@ does not move with changes elsewhere in the window.
 Needs what `gui_session.py` needs. The pure parts (`Pixels`, `Rect`,
 `parse_color`) are unit tested without a display in `test_pixel_check.py`.
 """
-import json, os, socket, struct, subprocess, sys, tempfile, threading, zlib
+import json, os, socket, struct, subprocess, sys, tempfile, threading, time, zlib
 from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -249,6 +249,20 @@ class FixtureSession:
         """Only `rect` of the settled screen (the PNG saved is the whole screen,
         for a person looking at a failure)."""
         return self.screen(what).cut(rect)
+
+    def expect_screen(self, check, what="screen", timeout=20.0):
+        """For what arrives after the window is first drawn (a wallpaper is
+        loaded in the background), where a screen can be still before it is
+        complete: runs `check(pixels)` on settled screens until it stops
+        raising PixelMismatch, and raises the last one after `timeout`
+        seconds."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                return check(self.screen(what))
+            except PixelMismatch:
+                if time.monotonic() >= deadline:
+                    raise
 
     def _accept(self):
         while True:

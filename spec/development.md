@@ -1302,7 +1302,11 @@ full manual GUI runs, repeated for every review):
   fixture (loopback IRC server, given settings) starts the real app through
   `gui_session.py`, `FixtureSession.pane(Rect)` returns the settled pane's
   pixels, and `expect_uniform`, `expect_present` and `expect_absent` assert
-  colors. Its pure parts are unit tested in `test_pixel_check.py` (including
+  colors. A settled screen is not necessarily a complete one (a wallpaper is
+  loaded after the window is first drawn), so a check of such content passes
+  its assertions to `FixtureSession.expect_screen`, which repeats them on new
+  screens until they hold or a time limit passes (#1304); a fixed sleep is not
+  used. Its pure parts are unit tested in `test_pixel_check.py` (including
   that a wrong expectation fails). `scripts/e2e/log_colors_gui.py` is the
   first user: the log's configured background and alternate-row colors, and
   the alternate-row modes drawing differently; `--expect-background` shows it
