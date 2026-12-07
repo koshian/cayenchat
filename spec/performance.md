@@ -1763,6 +1763,20 @@ not a grid of tiles as an iPhone writes.
 | 4096 × 4096 noise | 146 MiB | 82 MiB | 1.00 s | 13.4 MB |
 | 4096 × 3072 with alpha | 87 MiB | 83 MiB | 0.65 s | 1.8 MB |
 
+Sizes at which the whole peak would fit 48 MiB (same method, in place):
+
+| Input | 8-bit plasma / noise | 12-bit plasma |
+|---|---:|---:|
+| 3072 × 2304 (7.1 MP) | 34 / 35 MiB | 52 MiB |
+| 3456 × 2592 (9.0 MP) | 42 / 44 MiB | 66 MiB |
+| 3648 × 2736 (10.0 MP) | 47 / 49 MiB | 73 MiB |
+| 4096 × 4096 (16.8 MP) | 79 / 82 MiB | 123 MiB |
+
+So libheif's 8-bit RGB would need a limit near 9 MP, and 10 or 12-bit pictures
+(not told apart before decoding here) one under 7 MP. A review of #1312 also
+measured about 55 MiB for a 4032 × 3024 picture made of 48 tiles. ImageIO and
+WIC are not measured, so no size is known to fit 48 MiB there.
+
 Time. The size limits and the gate bound the work to one picture of at most
 16.7 MP at a time, about 1 s above, during which other decodes wait. There is no
 watchdog: the system's decoding calls cannot be interrupted, so a timer could
