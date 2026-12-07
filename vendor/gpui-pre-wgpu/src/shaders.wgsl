@@ -1298,13 +1298,19 @@ fn load_premultiplied(texel: vec2<i32>) -> vec4<f32> {
 
 // The linear sampler's filtering, with colors weighted by alpha: the atlas holds
 // straight alpha, so the color of transparent texels would darken or tint edges.
-fn sample_by_alpha(atlas_position: vec2<f32>) -> vec4<f32> {
-    let size = vec2<i32>(textureDimensions(t_sprite, 0));
-    let position = atlas_position * vec2<f32>(size) - 0.5;
+// Only the texels of `tile` are read: the atlas around it holds other images.
+fn sample_by_alpha(atlas_position: vec2<f32>, tile: AtlasBounds) -> vec4<f32> {
+    // A crop narrower than half a texel leaves a tile without texels.
+    if (any(tile.size <= vec2<i32>(0))) {
+        return vec4<f32>(0.0);
+    }
+    let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
+    let position = atlas_position * atlas_size - 0.5;
     let first = vec2<i32>(floor(position));
     let weight = fract(position);
-    let low = clamp(first, vec2<i32>(0), size - 1);
-    let high = clamp(first + 1, vec2<i32>(0), size - 1);
+    let last = tile.origin + tile.size - 1;
+    let low = clamp(first, tile.origin, last);
+    let high = clamp(first + 1, tile.origin, last);
     let top = mix(load_premultiplied(low), load_premultiplied(vec2<i32>(high.x, low.y)), weight.x);
     let bottom = mix(load_premultiplied(vec2<i32>(low.x, high.y)), load_premultiplied(high), weight.x);
     let sum = mix(top, bottom, weight.y);
@@ -1316,12 +1322,12 @@ fn sample_by_alpha(atlas_position: vec2<f32>) -> vec4<f32> {
 
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
-    let sample = sample_by_alpha(input.tile_position);
     if (any(input.clip_distances < vec4<f32>(0.0))) {
         return vec4<f32>(0.0);
     }
 
     let sprite = load_poly_sprite(input.sprite_id);
+    let sample = sample_by_alpha(input.tile_position, sprite.tile.bounds);
     let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
 
     var color = sample;

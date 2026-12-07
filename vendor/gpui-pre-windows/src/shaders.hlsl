@@ -1260,15 +1260,20 @@ float4 load_premultiplied(int2 texel) {
 
 // The linear sampler's filtering, with colors weighted by alpha: the atlas holds
 // straight alpha, so the color of transparent texels would darken or tint edges.
-float4 sample_by_alpha(float2 atlas_position) {
-    uint width, height;
-    t_sprite.GetDimensions(width, height);
-    int2 size = int2(width, height);
-    float2 position = atlas_position * float2(size) - 0.5;
+// Only the texels of `tile` are read: the atlas around it holds other images.
+float4 sample_by_alpha(float2 atlas_position, AtlasBounds tile) {
+    // A crop narrower than half a texel leaves a tile without texels.
+    if (any(tile.size <= 0)) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float2 atlas_size;
+    t_sprite.GetDimensions(atlas_size.x, atlas_size.y);
+    float2 position = atlas_position * atlas_size - 0.5;
     int2 first = int2(floor(position));
     float2 weight = frac(position);
-    int2 low = clamp(first, int2(0, 0), size - 1);
-    int2 high = clamp(first + 1, int2(0, 0), size - 1);
+    int2 last = tile.origin + tile.size - 1;
+    int2 low = clamp(first, tile.origin, last);
+    int2 high = clamp(first + 1, tile.origin, last);
     float4 top = lerp(load_premultiplied(low), load_premultiplied(int2(high.x, low.y)), weight.x);
     float4 bottom = lerp(load_premultiplied(int2(low.x, high.y)), load_premultiplied(high), weight.x);
     float4 sum = lerp(top, bottom, weight.y);
@@ -1280,7 +1285,7 @@ float4 sample_by_alpha(float2 atlas_position) {
 
 float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Target {
     PolychromeSprite sprite = poly_sprites[input.sprite_id];
-    float4 sample = sample_by_alpha(input.tile_position);
+    float4 sample = sample_by_alpha(input.tile_position, sprite.tile.bounds);
     float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
 
     float4 color = sample;

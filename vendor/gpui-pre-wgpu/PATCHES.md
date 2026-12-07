@@ -13,5 +13,10 @@ transparent texels darkens or tints the edges next to them.
 `sample_by_alpha` reads the same four texels itself and weights their colors
 by alpha. `gpui-pre-windows` has the same change in `shaders.hlsl`.
 
+The four texels are clamped to the sprite's own tile. The atlas packs images
+side by side without padding, so an enlarged image would otherwise take its
+neighbor's color at the sides, fully where its own edge is transparent
+(upstream's sampler does so in part).
+
 `scripts/e2e/transparent_edges_gui.py` fails without it. Check it when
 updating `gpui-pre`: the unpatched crate builds and runs just as well.
