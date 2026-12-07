@@ -9,7 +9,7 @@ use std::{
     sync::OnceLock,
 };
 
-use image::codecs::jpeg::JpegEncoder;
+use image::{GenericImageView, Rgb, codecs::jpeg::JpegEncoder};
 use libloading::Library;
 
 /// The same soname on Linux and FreeBSD.
@@ -17,9 +17,10 @@ const SONAME: &str = "libheif.so.1";
 /// The `image` encoder's quality, from 1 to 100.
 const QUALITY: u8 = 90;
 
-// `heif_colorspace_RGB`, `heif_chroma_interleaved_RGBA` and
-// `heif_channel_interleaved` of `heif_image.h`.
+// `heif_colorspace_RGB`, `heif_chroma_interleaved_RGB`,
+// `heif_chroma_interleaved_RGBA` and `heif_channel_interleaved` of `heif_image.h`.
 const COLORSPACE_RGB: c_int = 1;
+const CHROMA_INTERLEAVED_RGB: c_int = 10;
 const CHROMA_INTERLEAVED_RGBA: c_int = 11;
 const CHANNEL_INTERLEAVED: c_int = 10;
 
@@ -66,6 +67,7 @@ functions! {
     heif_context_get_primary_image_handle: fn(*mut c_void, *mut *mut c_void) -> Error;
     heif_image_handle_get_width: fn(*const c_void) -> c_int;
     heif_image_handle_get_height: fn(*const c_void) -> c_int;
+    heif_image_handle_has_alpha_channel: fn(*const c_void) -> c_int;
     heif_image_handle_is_premultiplied_alpha: fn(*const c_void) -> c_int;
     heif_image_handle_release: fn(*const c_void);
     heif_decode_image:
@@ -143,14 +145,22 @@ pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     };
     // The size is judged from the header, before anything is decoded.
     // SAFETY: `handle` is a live image handle.
-    let (width, height, premultiplied) = unsafe {
+    let (width, height, alpha, premultiplied) = unsafe {
         (
             (api.heif_image_handle_get_width)(handle.object),
             (api.heif_image_handle_get_height)(handle.object),
+            (api.heif_image_handle_has_alpha_channel)(handle.object) != 0,
             (api.heif_image_handle_is_premultiplied_alpha)(handle.object) != 0,
         )
     };
-    if !super::within_limits(u32::try_from(width).ok()?, u32::try_from(height).ok()?) {
+    // An alpha channel is asked for only where there is one.
+    let (chroma, channels) = if alpha {
+        (CHROMA_INTERLEAVED_RGBA, 4)
+    } else {
+        (CHROMA_INTERLEAVED_RGB, 3)
+    };
+    let fits = |width, height| super::within_limits(width, height, channels as u64);
+    if !fits(u32::try_from(width).ok()?, u32::try_from(height).ok()?) {
         return None;
     }
 
@@ -162,7 +172,7 @@ pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
             handle.object,
             &mut image,
             COLORSPACE_RGB,
-            CHROMA_INTERLEAVED_RGBA,
+            chroma,
             ptr::null(),
         )
     };
@@ -186,32 +196,60 @@ pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     };
     // What came out is checked again rather than taken from the header.
     let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
-    if !super::within_limits(width, height) || depth != 8 || plane.is_null() {
+    if !fits(width, height) || depth != 8 || plane.is_null() {
         return None;
     }
-    let (columns, rows) = (width as usize, height as usize);
-    let row_length = columns * 4;
+    let row_length = width as usize * channels;
     let stride = usize::try_from(stride).ok().filter(|&s| s >= row_length)?;
-    stride.checked_mul(rows)?;
-
-    let mut rgb = Vec::new();
-    rgb.try_reserve_exact(columns * rows * 3).ok()?;
-    for y in 0..rows {
-        // SAFETY: libheif's plane holds `height` rows of `stride` bytes, each
-        // starting with `width` RGBA pixels, while `image` is alive; the
-        // checks above keep `row_length` within a row.
-        let row = unsafe { std::slice::from_raw_parts(plane.add(y * stride), row_length) };
-        for &pixel in row.as_chunks::<4>().0 {
-            rgb.extend_from_slice(&on_white(pixel, premultiplied));
-        }
-    }
+    let length = stride.checked_mul(height as usize)?;
+    // SAFETY: libheif's plane holds `height` rows of `stride` bytes, each
+    // starting with `width` pixels of `channels` bytes, while `image` is
+    // alive; the checks above keep `row_length` within a row.
+    let data = unsafe { std::slice::from_raw_parts(plane, length) };
+    let pixels = Plane {
+        data,
+        width,
+        height,
+        stride,
+        channels,
+        premultiplied,
+    };
 
     // A new JPEG from the pixels alone: nothing of the source is passed on.
+    // The encoder reads them from libheif's plane, so there is no second copy.
     let mut jpeg = Vec::new();
     JpegEncoder::new_with_quality(&mut jpeg, QUALITY)
-        .encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
+        .encode_image(&pixels)
         .ok()?;
     Some(jpeg)
+}
+
+/// libheif's interleaved plane, seen as the RGB picture to be encoded.
+struct Plane<'a> {
+    data: &'a [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    /// 3 (RGB) or 4 (RGBA).
+    channels: usize,
+    premultiplied: bool,
+}
+
+impl GenericImageView for Plane<'_> {
+    type Pixel = Rgb<u8>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Rgb<u8> {
+        let at = y as usize * self.stride + x as usize * self.channels;
+        let pixel = &self.data[at..at + self.channels];
+        Rgb(match *pixel {
+            [r, g, b, a] => on_white([r, g, b, a], self.premultiplied),
+            _ => [pixel[0], pixel[1], pixel[2]],
+        })
+    }
 }
 
 /// An RGBA pixel over white, as JPEG has no alpha. Merely dropping it would
@@ -236,6 +274,30 @@ mod tests {
 
     fn contains(bytes: &[u8], part: &[u8]) -> bool {
         bytes.windows(part.len()).any(|window| window == part)
+    }
+
+    #[test]
+    fn the_plane_is_read_row_by_row_past_its_padding() {
+        // Two rows of one pixel, each followed by a byte of padding.
+        let rgb = Plane {
+            data: &[1, 2, 3, 0, 4, 5, 6, 0],
+            width: 1,
+            height: 2,
+            stride: 4,
+            channels: 3,
+            premultiplied: false,
+        };
+        assert_eq!(rgb.get_pixel(0, 1).0, [4, 5, 6]);
+        let rgba = Plane {
+            data: &[10, 20, 30, 255, 0, 10, 20, 30, 0, 0],
+            width: 1,
+            height: 2,
+            stride: 5,
+            channels: 4,
+            premultiplied: false,
+        };
+        assert_eq!(rgba.get_pixel(0, 0).0, [10, 20, 30]);
+        assert_eq!(rgba.get_pixel(0, 1).0, [255, 255, 255]);
     }
 
     #[test]
