@@ -27,6 +27,9 @@ const MIN_CROP_SIDE: f64 = 32.0;
 /// A decoded, upright image being edited.
 pub struct AvatarSource {
     image: DynamicImage,
+    /// Shrinking weights colours by alpha: the result keeps its
+    /// transparency ([`open`], not [`open_for_wallpaper`]).
+    weigh_alpha: bool,
 }
 
 impl std::fmt::Debug for AvatarSource {
@@ -67,6 +70,17 @@ pub struct EncodedAvatar {
 /// Decodes `bytes` for editing. PNG, JPEG, GIF (first frame), WebP, BMP and
 /// TIFF are accepted; HEIC and AVIF are not decodable here.
 pub fn open(bytes: &[u8]) -> Result<AvatarSource, LoadError> {
+    decode_source(bytes, true)
+}
+
+/// [`open`] for a wallpaper, which is drawn without its alpha: shrinking
+/// averages the stored colours, so what is transparent around a shape keeps
+/// showing as its own colour and not as an outline of the shape's.
+pub fn open_for_wallpaper(bytes: &[u8]) -> Result<AvatarSource, LoadError> {
+    decode_source(bytes, false)
+}
+
+fn decode_source(bytes: &[u8], weigh_alpha: bool) -> Result<AvatarSource, LoadError> {
     let format = match Sniffed::sniff(bytes) {
         Some(Sniffed::Png) => ImageFormat::Png,
         Some(Sniffed::Jpeg) => ImageFormat::Jpeg,
@@ -116,22 +130,24 @@ pub fn open(bytes: &[u8]) -> Result<AvatarSource, LoadError> {
             MAX_WORKING_SIDE,
             MAX_WORKING_SIDE,
         );
-        image = scaled_to(Cow::Owned(image), width, height, None);
+        image = scaled_to(Cow::Owned(image), width, height, None, weigh_alpha);
     }
-    Ok(AvatarSource { image })
+    Ok(AvatarSource { image, weigh_alpha })
 }
 
 /// `image` (straight alpha) scaled to `width` × `height`, with a box filter
 /// or with `filter`; unchanged at its own size.
 ///
-/// `image`'s scaling mixes every pixel's colour with the same weight, so
-/// colours are multiplied by alpha around it: otherwise the colour of
-/// transparent pixels darkens (or tints) the edges next to them.
+/// `image`'s scaling mixes every pixel's colour with the same weight. With
+/// `weigh_alpha`, colours are multiplied by alpha around it: otherwise the
+/// colour of transparent pixels darkens (or tints) the edges next to them
+/// when the result is composited.
 fn scaled_to(
     image: Cow<'_, DynamicImage>,
     width: u32,
     height: u32,
     filter: Option<FilterType>,
+    weigh_alpha: bool,
 ) -> DynamicImage {
     if (width, height) == (image.width(), image.height()) {
         return image.into_owned();
@@ -140,7 +156,7 @@ fn scaled_to(
         Some(filter) => image.resize_exact(width, height, filter),
         None => image.thumbnail_exact(width, height),
     };
-    if !image.color().has_alpha() {
+    if !weigh_alpha || !image.color().has_alpha() {
         return scale(&image);
     }
     let mut image = image.into_owned();
@@ -163,7 +179,13 @@ impl AvatarSource {
     /// The whole image fitted into `max_side` pixels, for the editor.
     pub fn preview(&self, max_side: u32) -> Thumbnail {
         let (width, height) = crate::decode::fit(self.width(), self.height(), max_side, max_side);
-        let small = scaled_to(Cow::Borrowed(&self.image), width, height, None);
+        let small = scaled_to(
+            Cow::Borrowed(&self.image),
+            width,
+            height,
+            None,
+            self.weigh_alpha,
+        );
         Thumbnail {
             width,
             height,
@@ -182,7 +204,7 @@ impl AvatarSource {
         let y = (crop.y.round() as u32).min(self.height() - side);
         let out = side.min(max_side);
         let square = self.image.crop_imm(x, y, side, side);
-        let small = scaled_to(Cow::Owned(square), out, out, None);
+        let small = scaled_to(Cow::Owned(square), out, out, None, self.weigh_alpha);
         Thumbnail {
             width: out,
             height: out,
@@ -202,7 +224,13 @@ impl AvatarSource {
         let y = (region.y.round() as u32).min(self.height() - height);
         let (out_width, out_height) = crate::decode::fit(width, height, max_side, max_side);
         let part = self.image.crop_imm(x, y, width, height);
-        let small = scaled_to(Cow::Owned(part), out_width, out_height, None);
+        let small = scaled_to(
+            Cow::Owned(part),
+            out_width,
+            out_height,
+            None,
+            self.weigh_alpha,
+        );
         Thumbnail {
             width: out_width,
             height: out_height,
@@ -357,6 +385,7 @@ impl AvatarSource {
             out_width,
             out_height,
             Some(FilterType::Lanczos3),
+            self.weigh_alpha,
         );
         let mut bytes = Vec::new();
         part.to_rgba8()
@@ -372,7 +401,13 @@ impl AvatarSource {
         let y = (crop.y.round() as u32).min(self.height() - side);
         let square = self.image.crop_imm(x, y, side, side);
         let out = side.min(AVATAR_OUTPUT_SIDE);
-        let square = scaled_to(Cow::Owned(square), out, out, Some(FilterType::Lanczos3));
+        let square = scaled_to(
+            Cow::Owned(square),
+            out,
+            out,
+            Some(FilterType::Lanczos3),
+            self.weigh_alpha,
+        );
         let mut bytes = Vec::new();
         square
             .to_rgba8()
@@ -603,16 +638,43 @@ mod tests {
             };
             let crop = source.initial_crop();
             check(&what, &decoded(&source.encode(crop).unwrap().bytes));
-            check(
-                &what,
-                &decoded(&source.encode_region(source.full_region(), 300).unwrap()),
-            );
             check(&what, &source.preview(300).bgra);
             check(&what, &source.square_preview(crop, 300).bgra);
             check(
                 &what,
                 &source.region_preview(source.full_region(), 300).bgra,
             );
+        }
+    }
+
+    #[test]
+    fn a_wallpaper_does_not_outline_shapes_on_transparency() {
+        // Colour equals alpha in every pixel here and has to stay so: the
+        // colour, which is all a wallpaper draws, then fades as the shape's
+        // coverage does.
+        for side in [1024, MAX_WORKING_SIDE + 152] {
+            let image = image::RgbaImage::from_fn(side, side, |x, y| {
+                let inside = side * 3 / 10 + 2..side * 7 / 10 + 3;
+                let value = u8::from(inside.contains(&x) && inside.contains(&y));
+                image::Rgba([value * 255; 4])
+            });
+            let mut bytes = Vec::new();
+            image
+                .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+                .unwrap();
+            let source = open_for_wallpaper(&bytes).unwrap();
+            let region = source.full_region();
+            let encoded = source.encode_region(region, 300).unwrap();
+            let encoded = image::load_from_memory(&encoded).unwrap().into_rgba8();
+            for pixels in [
+                encoded.into_raw(),
+                source.preview(300).bgra,
+                source.region_preview(region, 300).bgra,
+            ] {
+                for pixel in pixels.as_chunks::<4>().0 {
+                    assert_eq!(pixel[..3], [pixel[3]; 3], "{side}");
+                }
+            }
         }
     }
 
