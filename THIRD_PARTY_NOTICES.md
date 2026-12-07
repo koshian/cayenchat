@@ -55,6 +55,17 @@ distributed binary, including the transitive ones above, are collected in
 `cargo about` (configured by `about.toml` and `about.hbs`) and puts it next to
 this file in every package. It is not committed to the repository.
 
+## System libraries loaded at run time
+
+CayenChat does not bundle the libraries below. On Linux and FreeBSD it uses the
+system's copies, when they are installed, to convert HEIC/HEIF images for upload:
+
+- [libheif](https://github.com/strukturag/libheif), licensed under the GNU
+  Lesser General Public License, version 3 or later. CayenChat loads it.
+- [libde265](https://github.com/strukturag/libde265), licensed under the GNU
+  Lesser General Public License, version 3 or later. libheif uses it, directly
+  or as a plugin, as its HEVC decoder.
+
 ## BudouX Japanese model
 
 `crates/model/data/budoux-ja-v0.9.3.json` is `budoux/models/ja.json` from
