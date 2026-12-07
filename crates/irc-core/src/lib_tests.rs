@@ -868,6 +868,7 @@ fn pasted_lines_are_spaced_out_and_keep_their_order() {
         matches!(event, Event::Registered { .. }).then_some(())
     });
     let lines: Vec<String> = (0..10).map(|n| format!("l{n}")).collect();
+    let start = Instant::now();
     connection.send_lines("#c", &lines, false, false).unwrap();
     connection.send_message("#c", "typed", false).unwrap();
     let received = server.join().unwrap();
@@ -881,11 +882,13 @@ fn pasted_lines_are_spaced_out_and_keep_their_order() {
     let at = |n: usize| received[n].1;
     assert!(at(PACED_BURST - 1) - at(0) < PACED_INTERVAL / 2, "burst");
     for n in PACED_BURST..received.len() {
-        // A little less than the interval allows for timer rounding.
+        // Measured from before sending: the gap between two arrivals shrinks
+        // when the server reads the earlier line late.
+        let intervals = (n - PACED_BURST + 1) as u32;
         assert!(
-            at(n) - at(n - 1) >= PACED_INTERVAL * 8 / 10,
-            "line {n} came {:?} after the one before",
-            at(n) - at(n - 1)
+            at(n) - start >= PACED_INTERVAL * intervals,
+            "line {n} came {:?} after sending began",
+            at(n) - start
         );
     }
 }
