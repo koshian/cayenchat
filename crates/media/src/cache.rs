@@ -66,9 +66,17 @@ impl Default for CacheLimits {
 pub enum Lookup<'a, T> {
     Ready(&'a T),
     /// Queued or loading (with `pending_after_confirmation`: loading an
-    /// image that was confirmed).
-    Pending,
-    /// No preview: failed, or previews are off. Show only the text link.
+    /// image that was confirmed). `slow` once the load has taken long
+    /// enough to show that it goes on ([`PreviewCache::mark_slow`]).
+    Pending {
+        slow: bool,
+    },
+    /// Only with `pending_after_confirmation`: a slow load, or a retry, not
+    /// (yet) confirmed to be an image.
+    Waiting,
+    /// The last load failed and none is under way.
+    Failed(LoadError),
+    /// Nothing to show (yet), or previews are off.
     None,
 }
 
@@ -123,7 +131,7 @@ enum State<T> {
     },
     Failed {
         at: Instant,
-        transient: bool,
+        error: LoadError,
     },
 }
 
@@ -133,6 +141,9 @@ struct Record<T, R> {
     last_used: u64,
     attempts: u8,
     waiters: Vec<R>,
+    /// Rows show that the record is being loaded: the load was slow, or it
+    /// repeats a failure that rows were showing.
+    slow: bool,
 }
 
 /// Counters for tests and measurements.
@@ -222,12 +233,13 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
                 match &record.state {
                     State::Ready { .. } => false,
                     State::Queued | State::Loading(..) => true,
-                    State::Failed { at, transient } => {
-                        let retry = *transient
+                    State::Failed { at, error } => {
+                        let retry = error.is_transient()
                             && limits.max_attempts.is_none_or(|max| record.attempts < max)
                             && now.saturating_duration_since(*at) >= limits.retry_after;
                         if retry {
                             record.state = State::Queued;
+                            record.slow = true;
                             queued = true;
                         }
                         retry
@@ -251,6 +263,7 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
                         last_used: clock,
                         attempts: 0,
                         waiters: vec![waiter],
+                        slow: false,
                     },
                 );
                 queued = true;
@@ -258,14 +271,7 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
             }
         };
         if queued {
-            self.queue.push_back(source.clone());
-            if self.queue.len() > self.limits.max_queued
-                && let Some(oldest) = self.queue.pop_front()
-            {
-                self.records.remove(&oldest);
-                self.stats.dropped_from_queue += 1;
-            }
-            self.evict(Some(source));
+            self.enqueue(source);
         }
         let wait_for_confirmation = self.limits.pending_after_confirmation;
         match self.records.get(source) {
@@ -274,15 +280,80 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
                 ..
             }) => Lookup::Ready(value),
             Some(Record {
-                state: State::Queued,
+                state: State::Failed { error, .. },
                 ..
-            }) if wait_for_confirmation => Lookup::None,
+            }) => Lookup::Failed(error.clone()),
             Some(Record {
-                state: State::Loading(_, _, false),
+                state: State::Queued | State::Loading(_, _, false),
+                slow,
                 ..
-            }) if wait_for_confirmation => Lookup::None,
-            Some(_) if pending => Lookup::Pending,
+            }) if wait_for_confirmation => {
+                if *slow {
+                    Lookup::Waiting
+                } else {
+                    Lookup::None
+                }
+            }
+            Some(record) if pending => Lookup::Pending { slow: record.slow },
             _ => Lookup::None,
+        }
+    }
+
+    /// Queues a transient failure again because the user asked, whatever the
+    /// automatic retries have used up. Returns whether it was queued.
+    pub fn retry(&mut self, source: &K, waiter: R) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        self.clock += 1;
+        let Some(record) = self.records.get_mut(source) else {
+            return false;
+        };
+        if !matches!(&record.state, State::Failed { error, .. } if error.is_transient()) {
+            return false;
+        }
+        record.state = State::Queued;
+        record.slow = true;
+        record.last_used = self.clock;
+        add_waiter(&mut record.waiters, waiter, self.limits.max_waiters);
+        self.enqueue(source);
+        true
+    }
+
+    /// Puts `source` at the head of the queue, dropping the oldest request
+    /// when the queue is full.
+    fn enqueue(&mut self, source: &K) {
+        self.queue.push_back(source.clone());
+        if self.queue.len() > self.limits.max_queued
+            && let Some(oldest) = self.queue.pop_front()
+        {
+            self.records.remove(&oldest);
+            self.stats.dropped_from_queue += 1;
+        }
+        self.evict(Some(source));
+    }
+
+    /// Records that a load has taken long enough that rows should show it
+    /// going on. The caller owns the clock. Returns the rows to update; empty
+    /// when that load has ended.
+    pub fn mark_slow(&mut self, load: &Confirmation<K>) -> Vec<R>
+    where
+        R: Clone,
+    {
+        if !self.enabled || load.generation != self.generation {
+            return Vec::new();
+        }
+        match self.records.get_mut(&load.source) {
+            Some(Record {
+                state: State::Loading(_, serial, _),
+                slow,
+                waiters,
+                ..
+            }) if *serial == load.serial && !*slow => {
+                *slow = true;
+                waiters.clone()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -365,10 +436,7 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
                 self.evict(Some(&job.source));
             }
             Err(error) => {
-                record.state = State::Failed {
-                    at: now,
-                    transient: error.is_transient(),
-                };
+                record.state = State::Failed { at: now, error };
                 self.stats.failed += 1;
             }
         }
@@ -386,16 +454,15 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
     pub fn next_retry(&self, now: Instant) -> Option<Instant> {
         self.records
             .values()
-            .filter_map(|record| match record.state {
-                State::Failed {
-                    at,
-                    transient: true,
-                } if self
-                    .limits
-                    .max_attempts
-                    .is_none_or(|max| record.attempts < max) =>
+            .filter_map(|record| match &record.state {
+                State::Failed { at, error }
+                    if error.is_transient()
+                        && self
+                            .limits
+                            .max_attempts
+                            .is_none_or(|max| record.attempts < max) =>
                 {
-                    Some(at + self.limits.retry_after)
+                    Some(*at + self.limits.retry_after)
                 }
                 _ => None,
             })
@@ -542,7 +609,10 @@ mod tests {
         assert_eq!(cache.in_flight(), 1, "the load goes on");
 
         assert_eq!(cache.confirm(&job.confirmation()), [1, 2]);
-        assert_eq!(cache.request(&link(1), 2, now), Lookup::Pending);
+        assert_eq!(
+            cache.request(&link(1), 2, now),
+            Lookup::Pending { slow: false }
+        );
         assert!(cache.confirm(&job.confirmation()).is_empty(), "only once");
 
         let finished = cache.finish(job, Ok(("image".into(), 10)), now);
@@ -575,10 +645,11 @@ mod tests {
         cache.request(&link(1), 1, start);
         let job = cache.next_job().unwrap();
         cache.finish(job, Err(LoadError::Status(401)), start);
-        assert_eq!(cache.request(&link(1), 1, start), Lookup::None);
+        let refused = Lookup::Failed(LoadError::Status(401));
+        assert_eq!(cache.request(&link(1), 1, start), refused);
         assert_eq!(cache.stats().failed, 1);
         let later = start + limits.retry_after;
-        assert_eq!(cache.request(&link(1), 1, later), Lookup::None);
+        assert_eq!(cache.request(&link(1), 1, later), refused);
         assert!(cache.next_job().is_none(), "final failures are not retried");
 
         // Failed after confirmation: the box goes; only a transient failure
@@ -590,10 +661,15 @@ mod tests {
             cache.request(&link(n), 1, start);
             let job = cache.next_job().unwrap();
             assert_eq!(cache.confirm(&job.confirmation()), [1]);
-            assert_eq!(cache.request(&link(n), 1, start), Lookup::Pending);
-            cache.finish(job, Err(error), start);
-            assert_eq!(cache.request(&link(n), 1, start), Lookup::None);
-            assert_eq!(cache.request(&link(n), 1, later), Lookup::None);
+            assert_eq!(
+                cache.request(&link(n), 1, start),
+                Lookup::Pending { slow: false }
+            );
+            cache.finish(job, Err(error.clone()), start);
+            let failed = Lookup::Failed(error);
+            assert_eq!(cache.request(&link(n), 1, start), failed);
+            let after = if retried { Lookup::Waiting } else { failed };
+            assert_eq!(cache.request(&link(n), 1, later), after);
             assert_eq!(cache.next_job().is_some(), retried, "link {n}");
         }
     }
@@ -642,6 +718,64 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_load_is_shown_before_and_after_confirmation() {
+        let mut cache = cache(confirming());
+        let now = Instant::now();
+        cache.request(&link(1), 1, now);
+        let job = cache.next_job().unwrap();
+        assert_eq!(cache.mark_slow(&job.confirmation()), [1]);
+        assert!(cache.mark_slow(&job.confirmation()).is_empty(), "only once");
+        assert_eq!(cache.request(&link(1), 1, now), Lookup::Waiting);
+        cache.confirm(&job.confirmation());
+        assert_eq!(
+            cache.request(&link(1), 1, now),
+            Lookup::Pending { slow: true }
+        );
+        let ended = job.confirmation();
+        cache.finish(job, Ok(("image".into(), 10)), now);
+        assert!(cache.mark_slow(&ended).is_empty(), "the load has ended");
+    }
+
+    #[test]
+    fn a_late_slow_mark_does_not_reach_another_load_of_the_link() {
+        let mut cache = cache(confirming());
+        let now = Instant::now();
+        cache.request(&link(1), 1, now);
+        let old = cache.next_job().unwrap();
+        cache.forget(|source| *source == link(1));
+        cache.request(&link(1), 1, now);
+        let _new = cache.next_job().unwrap();
+        assert!(cache.mark_slow(&old.confirmation()).is_empty());
+        assert_eq!(cache.request(&link(1), 1, now), Lookup::None);
+    }
+
+    #[test]
+    fn the_user_can_retry_transient_failures_only() {
+        let mut cache = cache(CacheLimits {
+            max_attempts: Some(1),
+            ..confirming()
+        });
+        let now = Instant::now();
+        for (n, error) in [(1, LoadError::Network), (2, LoadError::TooLarge)] {
+            cache.request(&link(n), 1, now);
+            let job = cache.next_job().unwrap();
+            cache.finish(job, Err(error), now);
+        }
+        assert!(!cache.retry(&link(2), 1), "final");
+        assert!(!cache.retry(&link(3), 1), "unknown");
+        // At once, and after the automatic attempts are used up.
+        for _ in 0..3 {
+            assert!(cache.retry(&link(1), 7));
+            assert!(!cache.retry(&link(1), 7), "queued already");
+            assert_eq!(cache.queued(), 1);
+            assert_eq!(cache.request(&link(1), 7, now), Lookup::Waiting);
+            let job = cache.next_job().unwrap();
+            let finished = cache.finish(job, Err(LoadError::Network), now);
+            assert_eq!(finished.waiters, [7]);
+        }
+    }
+
+    #[test]
     fn disabled_cache_queues_and_loads_nothing() {
         let mut cache: PreviewCache<String, u32> = PreviewCache::new(CacheLimits::default());
         let now = Instant::now();
@@ -655,12 +789,18 @@ mod tests {
         let mut cache = cache(CacheLimits::default());
         let now = Instant::now();
         for row in 0..10 {
-            assert_eq!(cache.request(&link(1), row, now), Lookup::Pending);
+            assert_eq!(
+                cache.request(&link(1), row, now),
+                Lookup::Pending { slow: false }
+            );
         }
         let job = cache.next_job().unwrap();
         assert!(cache.next_job().is_none(), "one load for one link");
         // Requests while loading do not start another.
-        assert_eq!(cache.request(&link(1), 11, now), Lookup::Pending);
+        assert_eq!(
+            cache.request(&link(1), 11, now),
+            Lookup::Pending { slow: false }
+        );
         assert!(cache.next_job().is_none());
         let finished = cache.finish(job, Ok(("image".into(), 100)), now);
         assert!(finished.applied);
@@ -711,7 +851,7 @@ mod tests {
         assert!(matches!(cache.request(&link(0), 0, now), Lookup::Ready(_)));
         assert_eq!(
             cache.request(&link(1), 0, now),
-            Lookup::Pending,
+            Lookup::Pending { slow: false },
             "loads again when shown"
         );
     }
@@ -727,20 +867,26 @@ mod tests {
         let job = cache.next_job().unwrap();
         cache.finish(job, Err(LoadError::NotImage), start);
         // Redrawing does not retry.
+        let not_image = Lookup::Failed(LoadError::NotImage);
         for _ in 0..100 {
-            assert_eq!(cache.request(&link(1), 0, start), Lookup::None);
-            assert_eq!(cache.request(&link(2), 0, start), Lookup::None);
+            let network = Lookup::Failed(LoadError::Network);
+            assert_eq!(cache.request(&link(1), 0, start), network);
+            assert_eq!(cache.request(&link(2), 0, start), not_image);
         }
         assert!(cache.next_job().is_none());
         let later = start + Duration::from_secs(301);
-        assert_eq!(cache.request(&link(1), 0, later), Lookup::Pending);
-        assert_eq!(cache.request(&link(2), 0, later), Lookup::None, "permanent");
+        // Rows showed the failure, so the retry shows at once.
+        assert_eq!(
+            cache.request(&link(1), 0, later),
+            Lookup::Pending { slow: true }
+        );
+        assert_eq!(cache.request(&link(2), 0, later), not_image, "permanent");
         let job = cache.next_job().unwrap();
         cache.finish(job, Err(LoadError::Status(503)), later);
         let much_later = later + Duration::from_secs(3600);
         assert_eq!(
             cache.request(&link(1), 0, much_later),
-            Lookup::None,
+            Lookup::Failed(LoadError::Status(503)),
             "attempts are bounded"
         );
         assert!(cache.next_job().is_none());
@@ -768,10 +914,20 @@ mod tests {
                 cache.finish(job, Err(error), now);
             }
             assert_eq!(cache.next_retry(now), Some(now + Duration::from_secs(300)));
-            assert_eq!(cache.request(&link(1), 0, now), Lookup::None);
+            assert_eq!(
+                cache.request(&link(1), 0, now),
+                Lookup::Failed(LoadError::Network)
+            );
             now += Duration::from_secs(300);
-            assert_eq!(cache.request(&link(2), 0, now), Lookup::None, "permanent");
-            assert_eq!(cache.request(&link(1), 0, now), Lookup::Pending);
+            assert_eq!(
+                cache.request(&link(2), 0, now),
+                Lookup::Failed(LoadError::Status(404)),
+                "permanent"
+            );
+            assert_eq!(
+                cache.request(&link(1), 0, now),
+                Lookup::Pending { slow: true }
+            );
         }
         let job = cache.next_job().unwrap();
         assert_eq!(job.source, link(1));

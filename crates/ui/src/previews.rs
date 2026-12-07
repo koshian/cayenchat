@@ -2,13 +2,25 @@
 //! Inline image previews in the channel log.
 //!
 //! `cayenchat-media` decides which links are previewed, loads and decodes
-//! them and keeps the bounded cache; this module draws the thumbnails and
-//! runs the loads on GPUI's background executor. Rows ask for their preview
-//! while they are drawn, so only rows on screen (and the log list's overdraw)
-//! cause requests. When previews are off nothing is looked up, loaded or
-//! decoded, and the fetcher with its idle connections is dropped.
+//! them and keeps the bounded cache; this module draws the thumbnails and the
+//! loading and failure states, and runs the loads on GPUI's background
+//! executor. Rows ask for their preview while they are drawn, so only rows on
+//! screen (and the log list's overdraw) cause requests. When previews are off
+//! nothing is looked up, loaded or decoded, and the fetcher with its idle
+//! connections is dropped.
+//!
+//! A turning spinner redraws its view every frame, so rows only mark where
+//! one belongs and [`SpinnerOverlay`], a view of its own over the log, draws
+//! them: the cached log pane is not drawn again for the animation.
 
-use std::{cell::RefCell, ops::Range, sync::Arc, time::Instant};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use cayenchat_app::Selection;
 use cayenchat_media::{
@@ -17,15 +29,29 @@ use cayenchat_media::{
     decode, policy,
 };
 use futures_util::StreamExt;
-use gpui::{Context, RenderImage, Window};
+use gpui::{prelude::*, *};
+use gpui_component::{Sizable, Size as ComponentSize};
+use native_theme_gpui::widgets::Spinner;
 
-use crate::ChatWindow;
+use crate::{
+    ChatWindow,
+    localization::{Key, Localizer},
+    theme::Theme,
+};
 
 /// Largest preview in logical pixels. Thumbnails are made at up to twice
 /// this size in pixels (`Limits::thumbnail_*`) so they stay sharp on 2×
 /// displays. A pending preview reserves the full height.
 pub const BOX_WIDTH: u32 = 200;
 pub const BOX_HEIGHT: u32 = 100;
+
+/// A load shorter than this shows no spinner, so fast ones do not flicker.
+const SPINNER_DELAY: Duration = Duration::from_millis(200);
+const SPINNER_SIZE: f32 = 14.;
+
+/// Where the drawn channel log wants spinners, by message: the slot and the
+/// clip around it. Emptied when the log pane draws and filled by its rows.
+pub type SpinnerSlots = Rc<RefCell<BTreeMap<u64, (Bounds<Pixels>, Bounds<Pixels>)>>>;
 
 /// A log row that showed a pending preview: its log and message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,12 +71,18 @@ pub struct Preview {
 /// What a message row shows below its text.
 pub enum Shown {
     Image(Preview),
-    /// Loading; the box keeps its place so the row does not jump.
-    Pending,
+    /// Loading an image; the box keeps its place so the row does not jump.
+    Pending {
+        slow: bool,
+    },
+    /// A slow load not yet known to be an image: one line, no box (D081).
+    Waiting,
+    Failed(LoadError),
 }
 
 pub struct Previews {
     cache: RefCell<PreviewCache<Preview, RowRef>>,
+    pub spinners: SpinnerSlots,
     limits: Limits,
     /// Present only while previews are on.
     fetcher: Option<Arc<dyn Fetcher>>,
@@ -68,6 +100,7 @@ impl Previews {
                 pending_after_confirmation: true,
                 ..CacheLimits::default()
             })),
+            spinners: SpinnerSlots::default(),
             limits: Limits {
                 thumbnail_width: BOX_WIDTH * 2,
                 thumbnail_height: BOX_HEIGHT * 2,
@@ -121,8 +154,11 @@ impl Previews {
             .request(&source, row, Instant::now())
         {
             Lookup::Ready(preview) => Shown::Image(preview.clone()),
-            Lookup::Pending => Shown::Pending,
-            Lookup::None => return None,
+            Lookup::Pending { slow } => Shown::Pending { slow },
+            Lookup::Waiting => Shown::Waiting,
+            // A cancelled load is never recorded as a current failure.
+            Lookup::Failed(LoadError::Cancelled) | Lookup::None => return None,
+            Lookup::Failed(error) => Shown::Failed(error),
         };
         Some((link.clone(), shown))
     }
@@ -182,6 +218,81 @@ fn to_preview(thumbnail: Thumbnail) -> (Preview, usize) {
         },
         bytes,
     )
+}
+
+/// Why there is no image: a failed fetch, or a link that cannot be previewed.
+fn failure_text(error: &LoadError, i18n: &Localizer) -> String {
+    let key = match error {
+        LoadError::Status(status) => return i18n.preview_failed_status(&status.to_string()),
+        LoadError::Network | LoadError::Cancelled => Key::PreviewFailedNetwork,
+        LoadError::TooManyRedirects => Key::PreviewFailedRedirects,
+        LoadError::Blocked => Key::PreviewUnavailableBlocked,
+        LoadError::NotImage => Key::PreviewUnavailableNotImage,
+        LoadError::Unsupported => Key::PreviewUnavailableFormat,
+        LoadError::TooLarge => Key::PreviewUnavailableTooLarge,
+        LoadError::Malformed => Key::PreviewUnavailableMalformed,
+    };
+    i18n.text(key)
+}
+
+/// Marks where [`SpinnerOverlay`] draws the spinner of one message's row.
+fn spinner_slot(slots: SpinnerSlots, sequence: u64) -> impl IntoElement {
+    canvas(
+        move |bounds, window, _| {
+            let clip = window.content_mask().bounds;
+            slots.borrow_mut().insert(sequence, (bounds, clip));
+        },
+        |_, _, _, _| {},
+    )
+    .size(px(SPINNER_SIZE))
+    .flex_shrink_0()
+}
+
+/// The spinners of the channel log, drawn over it (see the module docs).
+/// Draws nothing, and so asks for no frames, without a visible slot.
+pub struct SpinnerOverlay {
+    pub slots: SpinnerSlots,
+}
+
+impl Render for SpinnerOverlay {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let slots = self.slots.clone();
+        canvas(
+            // The log pane comes before this view, so its rows have marked
+            // their slots by now.
+            move |_, window, cx| {
+                slots
+                    .borrow()
+                    .iter()
+                    .filter(|(_, (slot, clip))| slot.intersects(clip))
+                    .map(|(&sequence, &(slot, clip))| {
+                        let mut spinner = div()
+                            .id(("preview-spinner", sequence))
+                            .debug_selector(move || format!("preview-spinner-{sequence}"))
+                            .child(
+                                Spinner::new("spinner")
+                                    .with_size(ComponentSize::Size(px(SPINNER_SIZE))),
+                            )
+                            .into_any_element();
+                        let size = spinner.layout_as_root(AvailableSpace::min_size(), window, cx);
+                        let origin = slot.center() - point(size.width / 2., size.height / 2.);
+                        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                            spinner.prepaint_at(origin, window, cx);
+                        });
+                        (spinner, clip)
+                    })
+                    .collect::<Vec<_>>()
+            },
+            |_, spinners, window, cx| {
+                for (mut spinner, clip) in spinners {
+                    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                        spinner.paint(window, cx);
+                    });
+                }
+            },
+        )
+        .absolute()
+    }
 }
 
 /// Local images for measurements and GUI checks (`preview-fixture`
@@ -264,6 +375,111 @@ pub(crate) mod fixture {
 }
 
 impl ChatWindow {
+    /// A preview below a message: the thumbnail, a box of the full height
+    /// while it loads, or one line saying that it loads or why there is no
+    /// image. A double-click on the thumbnail opens the link, like on the
+    /// text.
+    pub(crate) fn preview_element(
+        &self,
+        link: String,
+        shown: Shown,
+        index: usize,
+        row: RowRef,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let frame = div()
+            .id(("message-preview", index))
+            .mt(px(2.))
+            .mb(px(1.))
+            .flex_shrink_0();
+        let line = |frame: Stateful<Div>| {
+            frame
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_1()
+                .text_xs()
+                .text_color(theme.time)
+        };
+        let slot = || spinner_slot(self.previews.spinners.clone(), row.sequence);
+        match shown {
+            Shown::Image(preview) => frame
+                .w(px(preview.width))
+                .h(px(preview.height))
+                .cursor_pointer()
+                .child(img(preview.image).size_full())
+                .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                    if event.click_count() == 2 {
+                        cx.open_url(&link);
+                    }
+                }))
+                .into_any_element(),
+            Shown::Pending { slow } => frame
+                .w(px(BOX_HEIGHT as f32 * 4. / 3.))
+                .h(px(BOX_HEIGHT as f32))
+                .border_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(slow, |d| d.child(slot()))
+                .into_any_element(),
+            Shown::Waiting => line(frame)
+                .debug_selector(move || format!("preview-waiting-{index}"))
+                .child(slot())
+                .child(self.i18n.text(Key::PreviewLoading))
+                .into_any_element(),
+            Shown::Failed(error) => {
+                // A failed fetch may work later; the rest is a fact about
+                // the link, so it is only noted.
+                let retry = error.is_transient().then(|| {
+                    div()
+                        .id(("preview-retry", index))
+                        .debug_selector(move || format!("preview-retry-{index}"))
+                        .px_1()
+                        .cursor_pointer()
+                        .text_color(theme.panes.log_link)
+                        .hover(|style| style.bg(theme.hover_strong))
+                        .child(self.i18n.text(Key::PreviewRetry))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.retry_preview(&link, row, cx);
+                            cx.stop_propagation();
+                        }))
+                });
+                line(frame)
+                    .when(retry.is_some(), |d| d.text_color(theme.warning))
+                    .child(failure_text(&error, &self.i18n))
+                    .children(retry)
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn retry_preview(&mut self, link: &str, row: RowRef, cx: &mut Context<Self>) {
+        let Some(source) = policy::image_link(link) else {
+            return;
+        };
+        if self.previews.cache.get_mut().retry(&source, row) {
+            self.remeasure_preview_rows(vec![row], cx);
+            self.pump_previews(cx);
+        }
+    }
+
+    /// Rows whose preview changed height get their own measurement replaced.
+    fn remeasure_preview_rows(&mut self, rows: Vec<RowRef>, cx: &mut Context<Self>) {
+        if rows.is_empty() {
+            return;
+        }
+        for row in rows {
+            if let Some(list) = self.channel_log_lists.get_mut(&row.selection) {
+                list.invalidate(row.sequence);
+            }
+        }
+        // The channel log is a cached pane.
+        cx.notify();
+    }
+
     /// Starts queued loads while slots are free.
     pub(crate) fn pump_previews(&self, cx: &mut Context<Self>) {
         let Some(fetcher) = self.previews.fetcher.clone() else {
@@ -292,6 +508,16 @@ impl ChatWindow {
                 )
                 .map(to_preview)
             });
+            let slow = job.confirmation();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SPINNER_DELAY).await;
+                this.update(cx, |chat, cx| {
+                    let waiters = chat.previews.cache.get_mut().mark_slow(&slow);
+                    chat.remeasure_preview_rows(waiters, cx);
+                })
+                .ok();
+            })
+            .detach();
             cx.spawn(async move |this, cx| {
                 // Ends when the load returns and drops its sender.
                 while confirmed_rx.next().await.is_some() {
@@ -317,15 +543,7 @@ impl ChatWindow {
     /// that were drawn as plain text (and measured so) are remeasured.
     fn preview_confirmed(&mut self, confirmation: &Confirmation, cx: &mut Context<Self>) {
         let waiters = self.previews.cache.get_mut().confirm(confirmation);
-        if waiters.is_empty() {
-            return;
-        }
-        for row in waiters {
-            if let Some(list) = self.channel_log_lists.get_mut(&row.selection) {
-                list.invalidate(row.sequence);
-            }
-        }
-        cx.notify();
+        self.remeasure_preview_rows(waiters, cx);
     }
 
     fn preview_finished(
@@ -344,13 +562,9 @@ impl ChatWindow {
             // Rows that showed the full-height placeholder change height.
             // Rows off screen keep a measured height in their list; replace
             // it so scrolling back does not jump.
-            // Rows never confirmed were measured as plain text.
+            // Rows never confirmed were measured as text or a status line.
             if finished.measured_as_text || height != Some(BOX_HEIGHT as f32) {
-                for row in finished.waiters {
-                    if let Some(list) = self.channel_log_lists.get_mut(&row.selection) {
-                        list.invalidate(row.sequence);
-                    }
-                }
+                self.remeasure_preview_rows(finished.waiters, cx);
             }
             // The channel log is a cached pane.
             cx.notify();
@@ -588,7 +802,7 @@ mod tests {
             assert_eq!(waiters, [row]);
             assert!(matches!(
                 chat.previews.lookup(&urls, row),
-                Some((_, super::Shown::Pending))
+                Some((_, super::Shown::Pending { slow: false }))
             ));
             let image = cayenchat_media::load_thumbnail(
                 &cayenchat_media::policy::image_link(A).unwrap(),
@@ -641,16 +855,141 @@ mod tests {
         chat.read_with(cx, |chat, _| {
             let stats = chat.previews.cache().stats();
             assert_eq!((stats.failed, stats.ready), (1, 0));
-            // The failure is recorded; no box remains.
+            // The failure is recorded; no box remains, only its reason.
             let row = super::RowRef {
                 selection: chat.state.selection(),
                 sequence: 1,
             };
-            assert!(
-                chat.previews
-                    .lookup(&cayenchat_app::links::find(A), row)
-                    .is_none()
-            );
+            assert!(matches!(
+                chat.previews.lookup(&cayenchat_app::links::find(A), row),
+                Some((_, super::Shown::Failed(LoadError::TooLarge)))
+            ));
+        });
+    }
+
+    /// The row of the newest message of the shown channel.
+    fn last_row(chat: &ChatWindow) -> super::RowRef {
+        let message = chat.state.selected_channel().unwrap().messages.last();
+        super::RowRef {
+            selection: chat.state.selection(),
+            sequence: message.unwrap().sequence,
+        }
+    }
+
+    #[gpui::test]
+    fn a_spinner_turns_without_drawing_the_log_again(cx: &mut TestAppContext) {
+        let fetcher = fetcher();
+        let (chat, cx) = open(cx, "#a", false, &fetcher);
+        say(&chat, cx, "bob", A);
+        // A load held open: taken from the queue and never run.
+        let job = chat.update(cx, |chat, cx| {
+            chat.previews.set_enabled(true);
+            let row = last_row(chat);
+            chat.previews.lookup(&cayenchat_app::links::find(A), row);
+            let job = chat.previews.cache.get_mut().next_job().unwrap();
+            cx.notify();
+            job
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("preview-waiting-0").is_none(), "not yet");
+
+        chat.update(cx, |chat, cx| {
+            let rows = chat.previews.cache.get_mut().mark_slow(&job.confirmation());
+            chat.remeasure_preview_rows(rows, cx);
+        });
+        cx.run_until_parked();
+        let line = cx.debug_bounds("preview-waiting-0").unwrap();
+        let (sequence, slots) = chat.read_with(cx, |chat, _| {
+            let slots = chat.previews.spinners.borrow().clone();
+            (last_row(chat).sequence, slots)
+        });
+        let (slot, clip) = slots[&sequence];
+        assert!(
+            line.contains(&slot.center()) && clip.contains(&slot.center()),
+            "{line:?} {slot:?} {clip:?}"
+        );
+
+        // The first frame also runs one-off work scheduled while drawing.
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        let rendered = chat.read_with(cx, |chat, _| chat.pane_renders);
+        for _ in 0..3 {
+            let frames = cx.update(|window, cx| window.simulate_next_frame(cx));
+            assert!(frames > 0, "the spinner turns");
+            cx.run_until_parked();
+        }
+        assert_eq!(chat.read_with(cx, |chat, _| chat.pane_renders), rendered);
+
+        // Done: the spinner goes and frames stop.
+        chat.update(cx, |chat, cx| {
+            let result = Err(LoadError::TooLarge);
+            chat.preview_finished(job, result, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        assert!(chat.read_with(cx, |chat, _| chat.previews.spinners.borrow().is_empty()));
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+        assert!(cx.debug_bounds("preview-retry-0").is_none(), "final");
+    }
+
+    #[gpui::test]
+    fn a_load_is_marked_slow_after_the_delay(cx: &mut TestAppContext) {
+        let fetcher = fetcher();
+        let (chat, cx) = open(cx, "#a", false, &fetcher);
+        say(&chat, cx, "bob", A);
+        chat.update(cx, |chat, cx| {
+            chat.previews.set_enabled(true);
+            let row = last_row(chat);
+            chat.previews.lookup(&cayenchat_app::links::find(A), row);
+            chat.pump_previews(cx);
+        });
+        // A load that returns first is never marked.
+        cx.run_until_parked();
+        cx.executor().advance_clock(super::SPINNER_DELAY);
+        cx.run_until_parked();
+        chat.update(cx, |chat, _| {
+            let row = last_row(chat);
+            assert!(matches!(
+                chat.previews.lookup(&cayenchat_app::links::find(A), row),
+                Some((_, super::Shown::Image(_)))
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_fetch_is_retried_when_asked(cx: &mut TestAppContext) {
+        /// Fails once, then serves the image.
+        struct Flaky(Mutex<u32>);
+        impl Fetcher for Flaky {
+            fn fetch(
+                &self,
+                _: &MediaRef,
+                _: &Limits,
+                _: &CancelFlag,
+            ) -> Result<Vec<u8>, LoadError> {
+                let mut calls = self.0.lock().unwrap();
+                *calls += 1;
+                if *calls == 1 {
+                    Err(LoadError::Network)
+                } else {
+                    Ok(png(40, 30))
+                }
+            }
+        }
+        let flaky = Arc::new(Flaky(Mutex::new(0)));
+        let (chat, cx) = open(cx, "#a", true, &fetcher());
+        chat.update(cx, |chat, _| chat.previews.use_fetcher(flaky.clone()));
+        say(&chat, cx, "bob", A);
+        let retry = cx.debug_bounds("preview-retry-0").unwrap();
+        assert_eq!(*flaky.0.lock().unwrap(), 1, "redraws do not retry");
+
+        cx.simulate_click(retry.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(*flaky.0.lock().unwrap(), 2);
+        assert!(cx.debug_bounds("preview-retry-0").is_none());
+        chat.read_with(cx, |chat, _| {
+            assert_eq!(chat.previews.cache().stats().ready, 1);
         });
     }
 
