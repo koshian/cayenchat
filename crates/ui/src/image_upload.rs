@@ -233,7 +233,9 @@ fn send(uploader: &dyn ExternalUploader, attachment: &Attachment) -> Result<Stri
             UploadError::Authentication => UploadFailure::Authentication,
             UploadError::Rejected(reason) => UploadFailure::Rejected(reason),
             UploadError::Network(reason) => UploadFailure::Network(reason),
-            UploadError::NotSent(reason) => UploadFailure::NotSent(reason),
+            UploadError::NotSent(reason) => {
+                UploadFailure::NotSent(heic::not_sent_reason(attachment.format, reason))
+            }
             UploadError::TooLarge { limit } => UploadFailure::TooLarge { limit },
         })
 }
@@ -1091,12 +1093,13 @@ mod tests {
     fn a_heic_that_cannot_be_converted_is_not_sent() {
         let fake = FakeUploader::public_image_host(URL);
         let result = upload(&fake, |_| None);
-        assert_eq!(
-            result,
-            Err(UploadFailure::NotSent(
-                cayenchat_upload::NOT_SENT_FORMAT.into()
-            ))
-        );
+        // Windows also says what converting needs.
+        let reason = if cfg!(target_os = "windows") {
+            crate::heic::NOT_SENT_NEEDS_EXTENSIONS
+        } else {
+            cayenchat_upload::NOT_SENT_FORMAT
+        };
+        assert_eq!(result, Err(UploadFailure::NotSent(reason.into())));
         assert!(fake.sent_bodies().is_empty());
     }
 

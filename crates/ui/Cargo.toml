@@ -153,8 +153,11 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
 ] }
-# Packaged (MSIX) login startup through the WinRT StartupTask (#153).
-windows = { version = "0.61", default-features = false, features = ["ApplicationModel", "Foundation"] }
+# Packaged (MSIX) login startup through the WinRT StartupTask (#153), and the
+# HEIC/HEIF conversion with WIC (D109).
+windows = { version = "0.61", default-features = false, features = ["ApplicationModel", "Foundation", "Win32_Graphics_Imaging", "Win32_System_Com"] }
+# Writes the JPEG of that conversion; `media` and `upload` already build it.
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 gpui = { workspace = true, features = ["windows-manifest"] }
 
 [build-dependencies]
