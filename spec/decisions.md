@@ -536,7 +536,7 @@ intermediate buffers can use its remainder.
 The full image is dropped as soon as the thumbnail (at most
 400×200 px, shown at up to 200×100 logical px) exists. GIF and animated WebP
 show their first frame. There is no disk cache. Anything unsupported or
-failed leaves the ordinary text link.
+failed leaves the ordinary text link, with the reason below it (D110).
 
 Formats added by #1100: BMP and ICO (`.bmp`, `.ico`). The pixel, byte, budget
 and gate limits above are unchanged, and the content still decides: ICO is
@@ -3753,6 +3753,8 @@ the start of the session.
   confirm, and show the image when ready. Avatars keep the old behavior.
 - **Accepted.** Rows drawn as text are remeasured when confirmed, like the
   existing remeasuring when a load ends.
+- **Revised by D110 (#1320).** The box rule stands, but a slow unconfirmed
+  load and a failure now show one line below the link.
 
 ## D082 — Our own avatar is always encoded as PNG (#904)
 
@@ -5634,3 +5636,30 @@ user's own. The provider's size limit applies to the bytes about to be sent.
 The avatar upload goes through the same gate and keeps its own fixed name,
 `avatar.<ext>`: the app encodes that picture itself. The gate goes by
 `Attachment::avatar`, never by the name of the file the user supplied.
+
+## D110 — Image previews show loading, failure and "no preview" (#1320)
+
+**Status:** Accepted
+
+- **Loading.** A load still running 200 ms after it started is shown: a
+  spinner in the reserved box once the link is confirmed to be an image
+  (D081), and before that one line with a spinner. Faster loads and cached
+  images show nothing in between. It lasts until the thumbnail is decoded. The
+  UI's timer calls `PreviewCache::mark_slow`, keyed by the load. A request
+  waiting for one of the two load slots shows nothing until it starts. No
+  progress percentage.
+- **Reasons.** `Lookup::Failed` carries the `LoadError`, and the line says
+  which: the fetch failed (network or timeout, HTTP status, redirects), or the
+  link cannot be previewed (address not allowed, not an image, unsupported
+  format, over a limit, unreadable). The texts are fixed; nothing a server
+  sent is shown but the status number.
+- **Retry.** Only transient failures (`LoadError::is_transient`) offer it. A
+  click queues the load again regardless of the automatic attempts
+  (`PreviewCache::retry`); the automatic rule is unchanged. A retried record
+  shows as loading at once, so the row does not collapse for 200 ms.
+- **Spinner.** `native_theme_gpui::widgets::Spinner`. An animation redraws the
+  view it is in every frame, so rows only mark a slot and `SpinnerOverlay`, a
+  view of its own over the channel log, draws the visible ones: the cached log
+  pane is not drawn again while they turn. With no visible slot it asks for no
+  frames. The spinners are painted over the log pane's own contents (the
+  "latest" button included, should one fall under it).
