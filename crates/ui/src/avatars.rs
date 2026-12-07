@@ -336,8 +336,9 @@ impl Avatars {
         };
         match self.cache.borrow_mut().request(&key, (), Instant::now()) {
             Lookup::Ready(image) => Shown::Image(image.clone()),
-            Lookup::Pending => Shown::Pending,
-            Lookup::None => Shown::None,
+            // Avatars show no loading or failure states.
+            Lookup::Pending { .. } | Lookup::Waiting { .. } => Shown::Pending,
+            Lookup::Failed(_) | Lookup::None => Shown::None,
         }
     }
 

@@ -2557,7 +2557,7 @@ or retaining image links fetches nothing. Only message rows of the channel log
 log (diagnostics) and activity lines stay text-only, and link opening and selection
 work on the text as before. A pending preview reserves a box of the full
 preview height so a finished load does not move the row. When the finished
-height differs (a wide image, or a failure that leaves only the text link),
+height differs (a wide image, or a failure's one line, D110),
 the rows that showed the placeholder have their measured height replaced in
 their `LogList` (`LogList::invalidate`), except the row at the scroll top,
 which is on screen and remeasured anyway; the list is not reset. A finished
@@ -2568,9 +2568,10 @@ Turning the setting off takes effect immediately: the cache stops answering,
 cancels running loads (checked between reads and before decoding), forgets
 every record, bumps a generation so late completions are dropped, and hands
 decoded images back for release, and the HTTP agent with its idle connections
-is dropped. No preview timer or thread exists; loads run on GPUI's shared
-background executor. The limits, formats and remote-loading rules are in D018
-and `performance.md`.
+is dropped. No preview thread exists; loads run on GPUI's shared background
+executor. The only timer is one 200 ms delay per started load, for its spinner
+(D110), so none is created while previews are off. The limits, formats and
+remote-loading rules are in D018 and `performance.md`.
 
 ## User avatars
 
