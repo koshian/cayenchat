@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The macOS clipboard: `NSPasteboard`'s change count, polled. The change
-//! count says only that something was copied; no content is looked at until
-//! it has changed twice within the interval (and then not if the copying
-//! program marked it as secret or temporary).
+//! count says only that something was copied; a change is a copy when Cmd is
+//! down (of the keyboard nothing else is looked at). No content is looked at
+//! until two copies within the interval (and then not if the copying program
+//! marked it as secret or temporary).
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -15,7 +16,23 @@ use objc2_foundation::NSString;
 
 use cayenchat_translate::MAX_INPUT_BYTES;
 
-use super::{Hotkey, Source, hotkey::macos_code};
+use super::{Hotkey, Source, command_copy, hotkey::macos_code};
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    /// The modifier keys down now. Needs no permission, unlike the state of
+    /// other keys (`CGEventSourceKeyState`, #1314).
+    fn CGEventSourceFlagsState(state: i32) -> u64;
+}
+
+/// `kCGEventSourceStateCombinedSessionState` and `kCGEventFlagMaskCommand`.
+const COMBINED_SESSION_STATE: i32 = 0;
+const MASK_COMMAND: u64 = 0x0010_0000;
+
+fn command_down() -> bool {
+    // SAFETY: takes a constant by value and returns the flags.
+    unsafe { CGEventSourceFlagsState(COMBINED_SESSION_STATE) & MASK_COMMAND != 0 }
+}
 
 /// How often the change count is looked at. Cheap: it reads a number.
 const POLL: Duration = Duration::from_millis(50);
@@ -31,14 +48,11 @@ const NOT_FOR_US: [&str; 3] = [
 pub(super) struct Pasteboard {
     /// The change count at the last look.
     seen: isize,
-    /// Changes found by a look and not reported yet.
-    pending: isize,
 }
 
 pub(super) fn source() -> Result<Pasteboard, String> {
     Ok(Pasteboard {
         seen: autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount()),
-        pending: 0,
     })
 }
 
@@ -48,30 +62,17 @@ impl Source for Pasteboard {
         // temporaries on every call: each look is its own pool, so a helper
         // that runs for days does not grow. Only owned values leave it.
         loop {
-            if self.pending > 0 {
-                self.pending -= 1;
+            // Before each look, so that two are never closer than this.
+            std::thread::sleep(POLL);
+            let count = autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount());
+            if command_copy(&mut self.seen, count, command_down) {
                 return Some(Instant::now());
-            }
-            autoreleasepool(|_| self.look());
-            if self.pending == 0 {
-                std::thread::sleep(POLL);
             }
         }
     }
 
     fn read(&mut self) -> Option<String> {
         autoreleasepool(|_| text_of(&NSPasteboard::generalPasteboard()))
-    }
-}
-
-impl Pasteboard {
-    /// One look at the pasteboard's change count (and nothing else). Changes
-    /// found by one look are within one poll of each other, so the last two
-    /// are enough to tell a double copy.
-    fn look(&mut self) {
-        let count = NSPasteboard::generalPasteboard().changeCount();
-        self.pending = count.wrapping_sub(self.seen).clamp(0, 2);
-        self.seen = count;
     }
 }
 

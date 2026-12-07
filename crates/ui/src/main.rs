@@ -7293,41 +7293,6 @@ fn link_background(theme: &Theme, is_url: bool, is_chip: bool) -> Option<Rgba> {
     }
 }
 
-/// A preview below a message: the thumbnail, or a box of the full height
-/// while it loads. A double-click opens the link, like on the text.
-fn preview_element(
-    link: String,
-    shown: previews::Shown,
-    index: usize,
-    theme: &Theme,
-    cx: &mut Context<ChatWindow>,
-) -> AnyElement {
-    let frame = div()
-        .id(("message-preview", index))
-        .mt(px(2.))
-        .mb(px(1.))
-        .flex_shrink_0();
-    match shown {
-        previews::Shown::Image(preview) => frame
-            .w(px(preview.width))
-            .h(px(preview.height))
-            .cursor_pointer()
-            .child(img(preview.image).size_full())
-            .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
-                if event.click_count() == 2 {
-                    cx.open_url(&link);
-                }
-            }))
-            .into_any_element(),
-        previews::Shown::Pending => frame
-            .w(px(previews::BOX_HEIGHT as f32 * 4. / 3.))
-            .h(px(previews::BOX_HEIGHT as f32))
-            .border_1()
-            .border_color(theme.border)
-            .into_any_element(),
-    }
-}
-
 impl Render for ChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The topic can change with any server event, not only on selection.
@@ -8429,7 +8394,10 @@ impl ChatWindow {
         // Panes that do not change while the draft is edited are separate cached
         // views: typing redraws this window, but they reuse their last layout
         // and paint until the chat state they show is notified.
-        let panes = self.panes.get_or_insert_with(|| ChatPanes::new(cx)).clone();
+        let panes = self
+            .panes
+            .get_or_insert_with(|| ChatPanes::new(self.previews.spinners.clone(), cx))
+            .clone();
         let channel_log = div()
             .id(("channel-log", log_id))
             .debug_selector(|| "channel-log-frame".to_owned())
@@ -8475,7 +8443,9 @@ impl ChatWindow {
             .children(wallpaper)
             .children(log_frame(channel_log_bg, frame_slice.as_ref()))
             .child(self.input_to_draft(&self.log_focus, cx))
-            .child(panes.channel_log.clone().cached(pane_style()));
+            .child(panes.channel_log.clone().cached(pane_style()))
+            // After the log: it draws where the log's rows asked.
+            .child(panes.preview_spinners.clone());
 
         let combined_log = div()
             .id("combined-log")
@@ -9640,6 +9610,8 @@ impl Render for ChatPane {
                 // replays sprites that may still point at these images.
                 if matches!(kind, PaneKind::ChannelLog) {
                     chat.previews.release(window);
+                    // The rows about to be drawn mark theirs again.
+                    chat.previews.spinners.borrow_mut().clear();
                 }
                 // Avatars appear in two cached panes; an image is freed only
                 // after both redrew. Redraw both once more if one lags.
@@ -9665,10 +9637,11 @@ struct ChatPanes {
     combined_log: AnyView,
     member_list: AnyView,
     channel_tree: AnyView,
+    preview_spinners: AnyView,
 }
 
 impl ChatPanes {
-    fn new(cx: &mut Context<ChatWindow>) -> Self {
+    fn new(spinners: previews::SpinnerSlots, cx: &mut Context<ChatWindow>) -> Self {
         let chat = cx.entity();
         let mut pane = |kind| {
             let chat = chat.clone();
@@ -9683,6 +9656,9 @@ impl ChatPanes {
             combined_log: pane(PaneKind::CombinedLog),
             member_list: pane(PaneKind::MemberList),
             channel_tree: pane(PaneKind::ChannelTree),
+            preview_spinners: cx
+                .new(|_| previews::SpinnerOverlay { slots: spinners })
+                .into(),
         }
     }
 }
@@ -10531,7 +10507,17 @@ impl ChatWindow {
                     .flex()
                     .flex_col()
                     .child(text)
-                    .child(preview_element(link, shown, index, &theme, cx))
+                    .child(self.preview_element(
+                        link,
+                        shown,
+                        index,
+                        previews::RowRef {
+                            selection: Selection::Channel(selected_channel),
+                            sequence,
+                        },
+                        &theme,
+                        cx,
+                    ))
                     .into_any_element(),
             }
         };

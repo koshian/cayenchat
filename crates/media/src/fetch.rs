@@ -140,8 +140,11 @@ impl HttpFetcher {
         let body = response.into_body();
         // The extension was only a hint; a page or any non-image type ends here.
         let declared = body.mime_type().unwrap_or_default().to_ascii_lowercase();
-        if !declared.starts_with("image/") || declared.contains("svg") {
+        if !declared.starts_with("image/") {
             return Err(LoadError::NotImage);
+        }
+        if declared.contains("svg") {
+            return Err(LoadError::Unsupported);
         }
         let max = limits.max_response_bytes;
         if body
@@ -359,7 +362,7 @@ mod tests {
         );
         assert_eq!(
             fetch(&server, "/vector.png", &limits),
-            Err(LoadError::NotImage)
+            Err(LoadError::Unsupported)
         );
         assert_eq!(
             fetch(&server, "/untyped.png", &limits),
@@ -410,7 +413,7 @@ mod tests {
         for (path, error) in [
             ("/to-page", LoadError::NotImage),
             ("/page", LoadError::NotImage),
-            ("/vector", LoadError::NotImage),
+            ("/vector", LoadError::Unsupported),
             ("/denied", LoadError::Status(403)),
             ("/unauthorized", LoadError::Status(401)),
             ("/missing", LoadError::Status(404)),

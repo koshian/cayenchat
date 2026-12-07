@@ -48,6 +48,51 @@ fn a_third_change_starts_over() {
     assert!(detector.changed(at(start, 300)));
 }
 
+/// Feeds the macOS looks `(millis, change count, Cmd down)`, starting from a
+/// count of 0. The times of the double copies.
+fn command_c(looks: &[(u64, isize, bool)]) -> Vec<u64> {
+    let start = Instant::now();
+    let mut seen = 0;
+    let mut detector = DoubleCopy::new();
+    let mut fired = Vec::new();
+    for &(millis, count, command) in looks {
+        if command_copy(&mut seen, count, || command) && detector.changed(at(start, millis)) {
+            fired.push(millis);
+        }
+    }
+    fired
+}
+
+#[test]
+fn cmd_c_twice_within_the_interval_fires() {
+    // Cmd may stay down between the two, or be let go.
+    assert_eq!(command_c(&[(0, 1, true), (200, 2, true)]), [200]);
+    let looks = [(0, 1, true), (100, 1, false), (300, 2, true)];
+    assert_eq!(command_c(&looks), [300]);
+}
+
+#[test]
+fn a_change_without_cmd_is_not_counted() {
+    // From a menu, a sync or another program.
+    assert!(command_c(&[(0, 1, false), (200, 2, false)]).is_empty());
+    // Neither as the first nor as the second of a pair.
+    assert!(command_c(&[(0, 1, false), (200, 2, true)]).is_empty());
+    assert!(command_c(&[(0, 1, true), (200, 2, false)]).is_empty());
+}
+
+#[test]
+fn changes_found_by_one_look_are_one_copy() {
+    assert!(command_c(&[(0, 2, true)]).is_empty());
+    assert!(command_c(&[(0, 5, true), (50, 5, true)]).is_empty());
+    assert_eq!(command_c(&[(0, 2, true), (200, 4, true)]), [200]);
+}
+
+#[test]
+fn cmd_is_not_looked_at_without_a_change() {
+    let mut seen = 3;
+    assert!(!command_copy(&mut seen, 3, || panic!("looked at Cmd")));
+}
+
 /// Ctrl and C as given.
 fn keys(control: bool, c: bool) -> Keys {
     Keys { control, c }

@@ -9,14 +9,19 @@
 //! opens the translation window with it. It loads no model and starts no
 //! window, and does nothing when the app is not running.
 //!
-//! A double copy is, on macOS, two changes of the clipboard within
-//! [`INTERVAL`]; the keyboard is never looked at. On Windows, where one copy
-//! can change the clipboard several times, it is Ctrl+C twice within
-//! [`INTERVAL`] (`copy_helper/ctrl_c.rs`): of the keyboard only the state of
-//! Ctrl and C is looked at, right after a copy (when the clipboard changes,
-//! and until C is let go, for at most [`INTERVAL`]). No keyboard hook is set
-//! and no other key is seen, and no accessibility or input-monitoring
-//! permission is asked for on either system.
+//! A double copy is two copies within [`INTERVAL`]. A change of the clipboard
+//! counts only with the keys of a copy down: it also changes without the user
+//! (syncing, clipboard managers), and one copy can change it several times.
+//!
+//! On macOS a copy is a change seen while Cmd is down (`command_copy`), and
+//! however far the count moved between two looks, it is one. C is not looked
+//! at: its state needs the input-monitoring permission. On Windows it is
+//! Ctrl+C twice (`copy_helper/ctrl_c.rs`): Ctrl and C are looked at when the
+//! clipboard changes, and until C is let go, for at most [`INTERVAL`].
+//!
+//! Of the keyboard nothing else is seen, no keyboard hook is set, and no
+//! accessibility or input-monitoring permission is asked for on either system.
+//! So a copy from a menu does not open the window.
 //!
 //! What it reads of the clipboard: nothing, until a double copy. A single
 //! copy, or two copies further apart, is never looked at. At the second copy
@@ -92,13 +97,13 @@ const KEY: &str = "--key";
 
 /// The clipboard as the watcher sees it.
 pub(crate) trait Source {
-    /// Waits for the next change of the clipboard and says when it was (one
-    /// report for each change); for a hotkey, for its next press. `None` when
-    /// the watching is over. Looks at no content.
+    /// Waits for the next copy [`DoubleCopy`] is to count and says when it was
+    /// (macOS); for a hotkey, for its next press. `None` when the watching is
+    /// over. Looks at no content.
     fn next_change(&mut self) -> Option<Instant>;
 
     /// Waits for the next double copy; false when the watching is over. Looks
-    /// at no content. Here [`DoubleCopy`] over the changes; Windows has its
+    /// at no content. Here [`DoubleCopy`] over the copies; Windows has its
     /// own way.
     fn next_double_copy(&mut self) -> bool {
         // A double copy ends the sequence, so each wait starts afresh.
@@ -118,9 +123,18 @@ pub(crate) trait Source {
     fn read(&mut self) -> Option<String>;
 }
 
-/// Tells a double copy from single ones by the changes alone (macOS): two
-/// changes of the clipboard within [`INTERVAL`] (about: a time is when the
-/// helper's poll saw the change).
+/// One look of macOS's poll, from the change count `seen` at the last look to
+/// `count` now. True for a copy: the count moved while Cmd is down. It is one
+/// copy however far it moved, as a person does not copy twice between two
+/// looks. `command` is asked only when the count moved.
+#[cfg(any(target_os = "macos", test))]
+fn command_copy(seen: &mut isize, count: isize, command: impl FnOnce() -> bool) -> bool {
+    let moved = count.wrapping_sub(std::mem::replace(seen, count)) > 0;
+    moved && command()
+}
+
+/// Tells a double copy from single ones (macOS): two copies within
+/// [`INTERVAL`] (about: a time is when the helper's poll saw the copy).
 #[derive(Default)]
 pub(crate) struct DoubleCopy {
     previous: Option<Instant>,
@@ -131,9 +145,8 @@ impl DoubleCopy {
         Self::default()
     }
 
-    /// The clipboard changed at `at`. True when this completes a double copy.
-    /// A double copy ends the sequence, so a third change right after starts
-    /// over.
+    /// A copy at `at`. True when this completes a double copy. A double copy
+    /// ends the sequence, so a third copy right after starts over.
     pub(crate) fn changed(&mut self, at: Instant) -> bool {
         let double = self
             .previous
