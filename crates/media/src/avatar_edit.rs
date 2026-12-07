@@ -8,7 +8,7 @@
 //! image is kept at most [`MAX_WORKING_SIDE`] pixels a side while the editor
 //! is open. Nothing is fetched or uploaded here.
 
-use std::io::Cursor;
+use std::{borrow::Cow, io::Cursor};
 
 use cayenchat_model::attachment::ImageFormat as Sniffed;
 use image::{DynamicImage, ImageDecoder, ImageFormat, imageops::FilterType};
@@ -116,9 +116,39 @@ pub fn open(bytes: &[u8]) -> Result<AvatarSource, LoadError> {
             MAX_WORKING_SIDE,
             MAX_WORKING_SIDE,
         );
-        image = image.thumbnail_exact(width, height);
+        image = scaled_to(Cow::Owned(image), width, height, None);
     }
     Ok(AvatarSource { image })
+}
+
+/// `image` (straight alpha) scaled to `width` × `height`, with a box filter
+/// or with `filter`; unchanged at its own size.
+///
+/// `image`'s scaling mixes every pixel's colour with the same weight, so
+/// colours are multiplied by alpha around it: otherwise the colour of
+/// transparent pixels darkens (or tints) the edges next to them.
+fn scaled_to(
+    image: Cow<'_, DynamicImage>,
+    width: u32,
+    height: u32,
+    filter: Option<FilterType>,
+) -> DynamicImage {
+    if (width, height) == (image.width(), image.height()) {
+        return image.into_owned();
+    }
+    let scale = |image: &DynamicImage| match filter {
+        Some(filter) => image.resize_exact(width, height, filter),
+        None => image.thumbnail_exact(width, height),
+    };
+    if !image.color().has_alpha() {
+        return scale(&image);
+    }
+    let mut image = image.into_owned();
+    crate::decode::premultiply(&mut image);
+    let mut scaled = scale(&image);
+    drop(image);
+    crate::decode::unpremultiply(&mut scaled);
+    scaled
 }
 
 impl AvatarSource {
@@ -133,7 +163,7 @@ impl AvatarSource {
     /// The whole image fitted into `max_side` pixels, for the editor.
     pub fn preview(&self, max_side: u32) -> Thumbnail {
         let (width, height) = crate::decode::fit(self.width(), self.height(), max_side, max_side);
-        let small = self.image.thumbnail_exact(width, height);
+        let small = scaled_to(Cow::Borrowed(&self.image), width, height, None);
         Thumbnail {
             width,
             height,
@@ -151,10 +181,8 @@ impl AvatarSource {
         let x = (crop.x.round() as u32).min(self.width() - side);
         let y = (crop.y.round() as u32).min(self.height() - side);
         let out = side.min(max_side);
-        let small = self
-            .image
-            .crop_imm(x, y, side, side)
-            .thumbnail_exact(out, out);
+        let square = self.image.crop_imm(x, y, side, side);
+        let small = scaled_to(Cow::Owned(square), out, out, None);
         Thumbnail {
             width: out,
             height: out,
@@ -173,10 +201,8 @@ impl AvatarSource {
         let x = (region.x.round() as u32).min(self.width() - width);
         let y = (region.y.round() as u32).min(self.height() - height);
         let (out_width, out_height) = crate::decode::fit(width, height, max_side, max_side);
-        let small = self
-            .image
-            .crop_imm(x, y, width, height)
-            .thumbnail_exact(out_width, out_height);
+        let part = self.image.crop_imm(x, y, width, height);
+        let small = scaled_to(Cow::Owned(part), out_width, out_height, None);
         Thumbnail {
             width: out_width,
             height: out_height,
@@ -326,11 +352,12 @@ impl AvatarSource {
         let y = (region.y.round() as u32).min(self.height() - height);
         let part = self.image.crop_imm(x, y, width, height);
         let (out_width, out_height) = crate::decode::fit(width, height, max_side, max_side);
-        let part = if (out_width, out_height) == (width, height) {
-            part
-        } else {
-            part.resize_exact(out_width, out_height, FilterType::Lanczos3)
-        };
+        let part = scaled_to(
+            Cow::Owned(part),
+            out_width,
+            out_height,
+            Some(FilterType::Lanczos3),
+        );
         let mut bytes = Vec::new();
         part.to_rgba8()
             .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
@@ -345,11 +372,7 @@ impl AvatarSource {
         let y = (crop.y.round() as u32).min(self.height() - side);
         let square = self.image.crop_imm(x, y, side, side);
         let out = side.min(AVATAR_OUTPUT_SIDE);
-        let square = if out == side {
-            square
-        } else {
-            square.resize_exact(out, out, FilterType::Lanczos3)
-        };
+        let square = scaled_to(Cow::Owned(square), out, out, Some(FilterType::Lanczos3));
         let mut bytes = Vec::new();
         square
             .to_rgba8()
@@ -523,6 +546,74 @@ mod tests {
         assert_eq!(out.extension, "png");
         let decoded = image::load_from_memory(&out.bytes).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (64, 64));
+    }
+
+    #[test]
+    fn shrinking_does_not_darken_the_edge_of_transparency() {
+        // A white square over transparent black, whose edges fall inside
+        // output pixels at every size below.
+        let draw = |x: u32, y: u32, side: u32| {
+            let inside = side * 3 / 10 + 2..side * 7 / 10 + 3;
+            if inside.contains(&x) && inside.contains(&y) {
+                255
+            } else {
+                0
+            }
+        };
+        // White everywhere it shows at all, and partly transparent somewhere.
+        let check = |what: &str, pixels: &[u8]| {
+            let mut partial = false;
+            for pixel in pixels.as_chunks::<4>().0 {
+                if pixel[3] != 0 {
+                    assert!(
+                        pixel[..3].iter().all(|&c| c >= 254),
+                        "{what}: {pixel:?} is darkened"
+                    );
+                    partial |= pixel[3] < 255;
+                }
+            }
+            assert!(partial, "{what}: no edge was sampled");
+        };
+        let rgba = |side| {
+            DynamicImage::ImageRgba8(image::RgbaImage::from_fn(side, side, |x, y| {
+                image::Rgba([draw(x, y, side); 4])
+            }))
+        };
+        // RGBA and gray with alpha, in 8 and 16 bits; the last one is also
+        // reduced while being opened.
+        let small = rgba(1024);
+        for image in [
+            DynamicImage::ImageRgba16(small.to_rgba16()),
+            DynamicImage::ImageLumaA8(small.to_luma_alpha8()),
+            DynamicImage::ImageLumaA16(small.to_luma_alpha16()),
+            small,
+            rgba(MAX_WORKING_SIDE + 152),
+        ] {
+            let mut bytes = Vec::new();
+            image
+                .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+                .unwrap();
+            let source = open(&bytes).unwrap();
+            let what = format!("{} {:?}", image.width(), image.color());
+            let decoded = |png: &[u8]| {
+                image::load_from_memory(png)
+                    .unwrap()
+                    .into_rgba8()
+                    .into_raw()
+            };
+            let crop = source.initial_crop();
+            check(&what, &decoded(&source.encode(crop).unwrap().bytes));
+            check(
+                &what,
+                &decoded(&source.encode_region(source.full_region(), 300).unwrap()),
+            );
+            check(&what, &source.preview(300).bgra);
+            check(&what, &source.square_preview(crop, 300).bgra);
+            check(
+                &what,
+                &source.region_preview(source.full_region(), 300).bgra,
+            );
+        }
     }
 
     #[test]
