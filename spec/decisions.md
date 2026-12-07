@@ -5061,8 +5061,8 @@ stays in the app (D098); the command and any helper only hand text over.
   release of C is asked for. The limits, accepted: copying twice from a menu
   does not open the window, nor does a copy whose Cmd is let go before the
   poll sees the change; a program that changes the clipboard twice for one
-  Cmd+C, seen by two polls (50 ms or more apart always is), still opens it if
-  Cmd is held through both; and any two changes within 500 ms while Cmd is
+  Cmd+C still opens it if two polls see the changes (however close they were)
+  and Cmd is held through both; and any two changes within 500 ms while Cmd is
   down count (two cuts, or another program's change that falls then).
   **Windows (maintainer's decision, #1271):** one copy can send several
   update messages (right-click menu copies opened the window too, #1179;

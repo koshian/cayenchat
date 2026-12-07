@@ -9,9 +9,9 @@
 //! opens the translation window with it. It loads no model and starts no
 //! window, and does nothing when the app is not running.
 //!
-//! A double copy is two copies within [`INTERVAL`], and only a copy from the
-//! keyboard counts: a clipboard also changes without the user (syncing,
-//! clipboard managers), and one copy can change it several times.
+//! A double copy is two copies within [`INTERVAL`]. A change of the clipboard
+//! counts only with the keys of a copy down: it also changes without the user
+//! (syncing, clipboard managers), and one copy can change it several times.
 //!
 //! On macOS a copy is a change seen while Cmd is down (`command_copy`), and
 //! however far the count moved between two looks, it is one. C is not looked
