@@ -33,6 +33,9 @@ maintainer-scripts = "../../assets/linux/debian"
 license-file = ["../../assets/linux/copyright", "0"]
 # The Test Build package (`cayenchat-test`) installs the same paths.
 conflicts = "cayenchat-test"
+# Loaded at run time to convert HEIC (D109), never linked, so `$auto` does not
+# find it. It depends on the HEVC decoder plugin itself.
+recommends = "libheif1"
 maintainer = "Sugano `Koshian' Yoshihisa(E) <koshian@foxking.org>"
 
 [[bin]]
@@ -114,6 +117,11 @@ gpui_platform = { workspace = true, features = ["x11"] }
 ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
 # Ends the app cleanly on SIGTERM, SIGHUP and SIGINT (#285).
 signal-hook = "0.4.5"
+# Loads the system's libheif when a HEIC is to be converted (D109). Already in
+# GPUI's tree.
+libloading = "0.8"
+# The JPEG encoder for that conversion.
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 # Linux only (not `unix_desktop`): logind does not exist on FreeBSD.
 [target.'cfg(target_os = "linux")'.dependencies]
