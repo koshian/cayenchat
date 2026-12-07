@@ -5597,6 +5597,12 @@ user's own. The provider's size limit applies to the bytes about to be sent.
   cannot read the file, there is no converter yet, or the picture is over the
   preview limits (4096 × 4096 pixels in total, which 24 and 48 megapixel
   photos exceed), the file is refused with the same advice.
+- Windows decodes with WIC (#1287), which needs the Store's "HEIF Image
+  Extensions" and "HEVC Video Extensions"; the refusal there names both, since
+  the app cannot bundle them. WIC's HEIF decoder hands out the pixels already
+  rotated and mirrored, so they are not turned again and the Exif orientation
+  is not read. `image` writes the JPEG from the pixels and the RGB colour
+  profile alone, without which wide-gamut phone photos come out dull.
 
 The avatar upload goes through the same gate and keeps its own fixed name,
 `avatar.<ext>`: the app encodes that picture itself. The gate goes by
