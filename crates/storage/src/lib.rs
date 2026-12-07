@@ -2022,8 +2022,7 @@ impl ServerProfile {
 /// Whether a channel can have settings of its own kept
 /// ([`ServerProfile::channel_charsets`]).
 pub fn valid_charset_channel(name: &str) -> bool {
-    name.len() > 1
-        && name.len() <= MAX_CHARSET_CHANNEL_BYTES
+    name.len() <= MAX_CHARSET_CHANNEL_BYTES
         && name.starts_with(['#', '&', '!'])
         && !name.contains(|ch: char| ch.is_control() || ch.is_whitespace() || ch == ',')
 }
@@ -3318,7 +3317,12 @@ mod tests {
     fn channel_charsets_are_set_replaced_removed_and_limited() {
         let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
         let mut profile = ServerProfile::new("a".into(), "irc.example.net");
-        for invalid in ["#", "&", "!"] {
+        // The prefix alone is a channel name some servers allow.
+        for name in ["#", "&", "!"] {
+            assert!(valid_charset_channel(name));
+        }
+        let long = "#".repeat(MAX_CHARSET_CHANNEL_BYTES + 1);
+        for invalid in ["", "a", "#a b", "#a,b", long.as_str()] {
             assert!(
                 profile
                     .set_channel_charset(invalid, None, None, Some(CharRefMode::Off), same)
