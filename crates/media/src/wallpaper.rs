@@ -108,6 +108,8 @@ pub fn validate(bytes: &[u8]) -> Result<&'static str, LoadError> {
     let limits = Limits {
         thumbnail_width: MAX_SIDE,
         thumbnail_height: MAX_SIDE,
+        // As `load`; the pixels are thrown away here.
+        weigh_alpha: false,
         ..Limits::default()
     };
     decode::thumbnail(bytes, &limits, &CancelFlag::default())?;

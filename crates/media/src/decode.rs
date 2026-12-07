@@ -676,13 +676,51 @@ pub fn thumbnail(
         None,
         limits.weigh_alpha,
     );
+    let mut bgra = into_bgra(small);
+    if limits.weigh_alpha {
+        color_transparent_edges(&mut bgra, thumb_width as usize);
+    }
     Ok(Thumbnail {
         width: thumb_width,
         height: thumb_height,
         source_width: width,
         source_height: height,
-        bgra: into_bgra(small),
+        bgra,
     })
+}
+
+/// Gives each fully transparent pixel that touches visible ones their colour,
+/// weighted by alpha; its alpha stays zero.
+///
+/// GPUI draws the straight alpha thumbnail with linear filtering, which mixes
+/// the colour of transparent pixels into the edge next to them: black after
+/// [`unpremultiply`], or whatever the file stored. The filter reads only
+/// adjacent pixels, so one ring is enough. Only transparent pixels are written
+/// and only visible ones read, so this works in place.
+pub(crate) fn color_transparent_edges(bgra: &mut [u8], width: usize) {
+    let pixels = bgra.as_chunks_mut::<4>().0;
+    let height = pixels.len() / width;
+    for y in 0..height {
+        for x in 0..width {
+            if pixels[y * width + x][3] != 0 {
+                continue;
+            }
+            let (mut sum, mut weight) = ([0u32; 3], 0u32);
+            for ny in y.saturating_sub(1)..(y + 2).min(height) {
+                for nx in x.saturating_sub(1)..(x + 2).min(width) {
+                    let [b, g, r, a] = pixels[ny * width + nx];
+                    for (sum, color) in sum.iter_mut().zip([b, g, r]) {
+                        *sum += u32::from(color) * u32::from(a);
+                    }
+                    weight += u32::from(a);
+                }
+            }
+            if weight > 0 {
+                let color = sum.map(|sum| ((sum + weight / 2) / weight) as u8);
+                pixels[y * width + x][..3].copy_from_slice(&color);
+            }
+        }
+    }
 }
 
 /// The pixels of `image` in the BGRA order GPUI draws.
@@ -1128,6 +1166,50 @@ mod tests {
             for pixel in pixels.iter().filter(|p| p[3] > 0) {
                 assert_eq!(pixel[..3], [255; 3], "{hidden}: {pixel:?}");
             }
+        }
+    }
+
+    #[test]
+    fn drawing_a_preview_smaller_keeps_the_color_of_its_edges() {
+        // A white rectangle over transparency, shrunk to 400 × 200 and then
+        // drawn at 200 × 100 as GPUI does: linear filtering at half size is
+        // the plain mean of 2 × 2 straight alpha pixels. Whatever the file
+        // stores under the transparency, every visible pixel stays white.
+        // The second rectangle's edges fall on thumbnail pixel boundaries
+        // that the drawing filter straddles.
+        let rectangles = [(202..597, 82..317), (202..598, 82..318)];
+        for (hidden, (columns, rows)) in [0, 255]
+            .into_iter()
+            .flat_map(|hidden| rectangles.clone().map(|r| (hidden, r)))
+        {
+            let source = image::RgbaImage::from_fn(800, 400, |x, y| {
+                if columns.contains(&x) && rows.contains(&y) {
+                    image::Rgba([255; 4])
+                } else {
+                    image::Rgba([hidden, hidden, hidden, 0])
+                }
+            });
+            let thumb = thumbnail(
+                &png_from(source),
+                &Limits::default(),
+                &CancelFlag::default(),
+            )
+            .unwrap();
+            assert_eq!((thumb.width, thumb.height), (400, 200));
+            let at = |x: usize, y: usize| &thumb.bgra[(y * 400 + x) * 4..][..4];
+            let mut edges = 0;
+            for (x, y) in (0..100).flat_map(|y| (0..200).map(move |x| (x * 2, y * 2))) {
+                let block = [at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)];
+                let mean = |c: usize| block.iter().map(|p| u32::from(p[c])).sum::<u32>() / 4;
+                if mean(3) == 0 {
+                    continue;
+                }
+                edges += u32::from(mean(3) < 255);
+                for channel in 0..3 {
+                    assert_eq!(mean(channel), 255, "{hidden}: {x},{y} {block:?}");
+                }
+            }
+            assert!(edges > 0);
         }
     }
 

@@ -600,12 +600,16 @@ pub(crate) fn thumbnail(
         ImageRotation::D180 => imageops::rotate180(&image),
         ImageRotation::D270 => imageops::rotate90(&image),
     };
+    let mut bgra = decode::into_bgra(image::DynamicImage::ImageRgba8(image));
+    if limits.weigh_alpha {
+        decode::color_transparent_edges(&mut bgra, thumb_width as usize);
+    }
     Ok(Thumbnail {
         width: thumb_width,
         height: thumb_height,
         source_width: rotated_width,
         source_height: rotated_height,
-        bgra: decode::into_bgra(image::DynamicImage::ImageRgba8(image)),
+        bgra,
     })
 }
 

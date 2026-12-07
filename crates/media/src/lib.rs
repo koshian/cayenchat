@@ -72,9 +72,10 @@ pub struct Limits {
     pub thumbnail_height: u32,
     /// Crop the centered square before resizing (avatars).
     pub crop_square: bool,
-    /// Weight colours by alpha when shrinking, so transparent pixels do not
-    /// tint the edges next to them. Off for an image drawn without its alpha
-    /// (the wallpaper). AVIF always weights them.
+    /// The thumbnail is drawn with its alpha: weight colours by it when
+    /// shrinking and give transparent pixels the colour of their neighbours,
+    /// so they do not tint the edges next to them. Off for the wallpaper,
+    /// drawn without alpha. AVIF always weights when shrinking.
     pub weigh_alpha: bool,
 }
 
