@@ -68,6 +68,9 @@ native-theme-gpui = { version = "=0.7.1", default-features = false, features = [
 native-theme = { version = "=0.7.1", default-features = false, features = ["linux-kde", "linux-portal", "macos", "windows"] }
 native-theme-derive = "=0.7.1"
 gpui-component = { version = "=0.9.1", default-features = false }
+# The Kit's selectable plain text (Apache-2.0), for the About window's build
+# information (#1321). gpui-component already depends on this exact crate.
+gpui-base = { version = "=0.9.1", default-features = false }
 # The Kit's icons (Apache-2.0): the minus and plus of its number input, the
 # magnifier of its search field, the carets of its selects. gpui-component
 # already depends on this exact crate.
