@@ -669,6 +669,13 @@ pub fn thumbnail(
         limits.thumbnail_width,
         limits.thumbnail_height,
     );
+    // Weighting leaves fully transparent pixels black, and GPUI mixes their
+    // colour into the edge next to them when it draws the thumbnail at
+    // another size (#1303). They keep the plain average of their own source
+    // pixels instead, so drawing mixes in nothing new.
+    let resized = (thumb_width, thumb_height) != (image.width(), image.height());
+    let plain = (limits.weigh_alpha && resized && image.color().has_alpha())
+        .then(|| into_bgra(image.thumbnail_exact(thumb_width, thumb_height)));
     let small = scaled_to(
         Cow::Owned(image),
         thumb_width,
@@ -677,8 +684,13 @@ pub fn thumbnail(
         limits.weigh_alpha,
     );
     let mut bgra = into_bgra(small);
-    if limits.weigh_alpha {
-        color_transparent_edges(&mut bgra, thumb_width as usize);
+    if let Some(plain) = plain {
+        let pixels = bgra.as_chunks_mut::<4>().0.iter_mut();
+        for (pixel, plain) in pixels.zip(plain.as_chunks::<4>().0) {
+            if pixel[3] == 0 {
+                *pixel = *plain;
+            }
+        }
     }
     Ok(Thumbnail {
         width: thumb_width,
@@ -687,40 +699,6 @@ pub fn thumbnail(
         source_height: height,
         bgra,
     })
-}
-
-/// Gives each fully transparent pixel that touches visible ones their colour,
-/// weighted by alpha; its alpha stays zero.
-///
-/// GPUI draws the straight alpha thumbnail with linear filtering, which mixes
-/// the colour of transparent pixels into the edge next to them: black after
-/// [`unpremultiply`], or whatever the file stored. The filter reads only
-/// adjacent pixels, so one ring is enough. Only transparent pixels are written
-/// and only visible ones read, so this works in place.
-pub(crate) fn color_transparent_edges(bgra: &mut [u8], width: usize) {
-    let pixels = bgra.as_chunks_mut::<4>().0;
-    let height = pixels.len() / width;
-    for y in 0..height {
-        for x in 0..width {
-            if pixels[y * width + x][3] != 0 {
-                continue;
-            }
-            let (mut sum, mut weight) = ([0u32; 3], 0u32);
-            for ny in y.saturating_sub(1)..(y + 2).min(height) {
-                for nx in x.saturating_sub(1)..(x + 2).min(width) {
-                    let [b, g, r, a] = pixels[ny * width + nx];
-                    for (sum, color) in sum.iter_mut().zip([b, g, r]) {
-                        *sum += u32::from(color) * u32::from(a);
-                    }
-                    weight += u32::from(a);
-                }
-            }
-            if weight > 0 {
-                let color = sum.map(|sum| ((sum + weight / 2) / weight) as u8);
-                pixels[y * width + x][..3].copy_from_slice(&color);
-            }
-        }
-    }
 }
 
 /// The pixels of `image` in the BGRA order GPUI draws.
@@ -1169,14 +1147,38 @@ mod tests {
         }
     }
 
+    /// A 400 × 200 BGRA thumbnail drawn at 200 × 100 as GPUI does: linear
+    /// filtering at half size is the plain mean of 2 × 2 straight alpha
+    /// pixels.
+    fn drawn_at_half(bgra: &[u8]) -> Vec<[u32; 4]> {
+        let at = |x: usize, y: usize, c: usize| u32::from(bgra[(y * 400 + x) * 4 + c]);
+        (0..100)
+            .flat_map(|y| (0..200).map(move |x| (x * 2, y * 2)))
+            .map(|(x, y)| {
+                std::array::from_fn(|c| {
+                    (at(x, y, c) + at(x + 1, y, c) + at(x, y + 1, c) + at(x + 1, y + 1, c)) / 4
+                })
+            })
+            .collect()
+    }
+
+    fn preview_of(source: image::RgbaImage) -> Vec<u8> {
+        let thumb = thumbnail(
+            &png_from(source),
+            &Limits::default(),
+            &CancelFlag::default(),
+        )
+        .unwrap();
+        assert_eq!((thumb.width, thumb.height), (400, 200));
+        thumb.bgra
+    }
+
     #[test]
-    fn drawing_a_preview_smaller_keeps_the_color_of_its_edges() {
-        // A white rectangle over transparency, shrunk to 400 × 200 and then
-        // drawn at 200 × 100 as GPUI does: linear filtering at half size is
-        // the plain mean of 2 × 2 straight alpha pixels. Whatever the file
-        // stores under the transparency, every visible pixel stays white.
-        // The second rectangle's edges fall on thumbnail pixel boundaries
-        // that the drawing filter straddles.
+    fn drawing_a_shrunk_preview_darkens_no_edge() {
+        // A white rectangle over transparency, shrunk and then drawn at half
+        // size. No pixel is darker than with an unweighted shrink, and over
+        // transparent white every visible one stays white. The second
+        // rectangle's edges fall on thumbnail pixel boundaries.
         let rectangles = [(202..597, 82..317), (202..598, 82..318)];
         for (hidden, (columns, rows)) in [0, 255]
             .into_iter()
@@ -1189,27 +1191,47 @@ mod tests {
                     image::Rgba([hidden, hidden, hidden, 0])
                 }
             });
-            let thumb = thumbnail(
-                &png_from(source),
-                &Limits::default(),
-                &CancelFlag::default(),
-            )
-            .unwrap();
-            assert_eq!((thumb.width, thumb.height), (400, 200));
-            let at = |x: usize, y: usize| &thumb.bgra[(y * 400 + x) * 4..][..4];
+            let plain = DynamicImage::ImageRgba8(source.clone()).thumbnail_exact(400, 200);
+            let plain = drawn_at_half(&into_bgra(plain));
+            let drawn = drawn_at_half(&preview_of(source));
             let mut edges = 0;
-            for (x, y) in (0..100).flat_map(|y| (0..200).map(move |x| (x * 2, y * 2))) {
-                let block = [at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)];
-                let mean = |c: usize| block.iter().map(|p| u32::from(p[c])).sum::<u32>() / 4;
-                if mean(3) == 0 {
+            for (pixel, plain) in drawn.iter().zip(&plain) {
+                assert_eq!(pixel[3], plain[3]);
+                if pixel[3] == 0 {
                     continue;
                 }
-                edges += u32::from(mean(3) < 255);
+                edges += u32::from(pixel[3] < 255);
                 for channel in 0..3 {
-                    assert_eq!(mean(channel), 255, "{hidden}: {x},{y} {block:?}");
+                    assert!(pixel[channel] >= plain[channel], "{pixel:?} {plain:?}");
+                    if hidden == 255 {
+                        assert_eq!(pixel[channel], 255, "{pixel:?}");
+                    }
                 }
             }
             assert!(edges > 0);
+        }
+    }
+
+    #[test]
+    fn a_color_across_a_transparent_gap_does_not_reach_an_edge() {
+        // Red, a gap of transparent red, then another color, in one row. The
+        // drawn pixel made of the last red thumbnail pixel and the gap stays
+        // red, both unshrunk and shrunk.
+        for scale in [1, 2] {
+            for other in [[0, 0, 255], [255, 0, 0]] {
+                let source = image::RgbaImage::from_fn(400 * scale, 200 * scale, |x, y| {
+                    let (x, y) = (x / scale, y / scale);
+                    let [r, g, b] = other;
+                    match (x, y / 2) {
+                        (102..123, 50) => image::Rgba([255, 0, 0, 255]),
+                        (123, 50) => image::Rgba([255, 0, 0, 0]),
+                        (124..176, 50) => image::Rgba([r, g, b, 255]),
+                        _ => image::Rgba([0, 0, 0, 0]),
+                    }
+                });
+                let drawn = drawn_at_half(&preview_of(source));
+                assert_eq!(drawn[50 * 200 + 61], [0, 0, 255, 127], "{scale} {other:?}");
+            }
         }
     }
 

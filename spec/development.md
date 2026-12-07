@@ -1255,23 +1255,21 @@ access times inconclusive; the GPUI tests cover it).
 
 ### Avatar downscaling quality (2026-10-16)
 
-**Updated (#1296, 2026-12-07):** the limitation accepted below is lifted.
-`thumbnail` weights colors by alpha around `thumbnail_exact`
+**Updated (#1296, 2026-12-07):** when shrinking, the limitation accepted
+below is lifted. `thumbnail` weights colors by alpha around `thumbnail_exact`
 (`Limits::weigh_alpha`, `decode::scaled_to`, shared with `avatar_edit`), for
 previews and avatars alike, so the same image still looks the same in both.
-The color of transparent pixels no longer darkens or tints edges; AVIF
-(`avif::reduce`) already did this. The wallpaper turns it off, because it is
-drawn without its alpha.
+The color of transparent pixels no longer darkens or tints the partly
+transparent pixels shrinking makes; AVIF (`avif::reduce`) already did this.
+The wallpaper turns it off, because it is drawn without its alpha.
 
-GPUI filters the straight alpha thumbnail again when it draws it at another
-size (400 × 200 previews are drawn at 200 × 100), mixing in the color of fully
-transparent pixels, which weighting leaves black. So, under the same flag,
-`color_transparent_edges` gives each fully transparent pixel that touches
-visible ones their alpha-weighted color (alpha stays zero), for every
-thumbnail including AVIF and unshrunk ones (#1303). One ring covers the 2 × 2
-texels linear filtering reads. Not covered: filtering between partly
-transparent pixels of different colors, which straight alpha still mixes
-slightly wrongly.
+Accepted limitation (#1303): GPUI filters the straight alpha thumbnail again
+when it draws it at another size (400 × 200 previews are drawn at 200 × 100),
+mixing in the color of fully transparent pixels. Those therefore keep the plain
+average of their own source pixels, not the black weighting would leave, so an
+edge is mixed with the same color as before. No stored color fixes this: a
+transparent pixel between two colors serves both sides. It needs premultiplied
+filtering in GPUI's renderers (wgpu, Metal, DirectX).
 
 **Superseded (#906, 2026-11-02):** avatars were shrunk with Lanczos3
 (`Limits::smooth_resize`, premultiplied for transparency) to keep outlines
