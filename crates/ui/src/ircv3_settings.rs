@@ -893,10 +893,13 @@ impl SettingsWindow {
         // registers the icon. The intent belongs to this job: a stale
         // completion of another job never reads or clears it.
         self.avatar_upload_registers = registers.then_some(id);
-        let upload = upload_in_background(uploader, job, cx);
+        let wanted = move |this: &Self| this.avatar_upload.is_uploading(id);
+        let upload = upload_in_background(uploader, job, crate::heic::to_jpeg, wanted, cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = upload.await;
+            let Some(result) = upload.await else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
                 let completion = this.avatar_upload.finish(id, result);
                 let registers = take_registration(

@@ -5552,7 +5552,7 @@ An image uploaded to a public host is readable by everyone who sees the link,
 so for a provider marked `ProviderInfo::public_image_host` (ImgBB) the request
 carries neither metadata nor the local file name. The gate is
 `upload::http::multipart`; it runs on the background executor with the upload.
-Only BMP and TIFF are re-encoded, as PNG. A host meant to pass files on unchanged (a
+The gate re-encodes only BMP and TIFF, as PNG. A host meant to pass files on unchanged (a
 future FILEHOST) leaves the mark off. The aim is to keep what cameras and
 software record from leaving the computer; data someone hid on purpose in what
 is kept is not searched for, nor are crafted layouts (a BMP whose pixel offset
@@ -5586,8 +5586,17 @@ user's own. The provider's size limit applies to the bytes about to be sent.
   strips expand outside the limits (D018); that is accepted here, as in avatar
   editing, since the file is the user's own.
 - HEIC/HEIF, AVIF: they can carry a location, and removing it means rewriting
-  offsets inside the container, so they are refused with the advice to convert
-  to JPEG or PNG. This includes iPhone photos dragged from macOS Photos in HEIC.
+  offsets inside the container, so neither is sent as it is. AVIF is refused
+  with the advice to convert to JPEG or PNG.
+- HEIC/HEIF is the iPhone's default, so it is converted to JPEG (#1285,
+  #1286): before the gate, which treats the result like any JPEG. JPEG because
+  the source is already lossy and a PNG would be several times larger. The
+  decoder is the system's (macOS: ImageIO); no HEVC decoder is bundled
+  (licence and patents), and the conversion lives in `ui` (D042). Rotation and
+  mirroring go into the pixels and no metadata is passed on. Where the system
+  cannot read the file, there is no converter yet, or the picture is over the
+  preview limits (4096 × 4096 pixels in total, which 24 and 48 megapixel
+  photos exceed), the file is refused with the same advice.
 
 The avatar upload goes through the same gate and keeps its own fixed name,
 `avatar.<ext>`: the app encodes that picture itself. The gate goes by

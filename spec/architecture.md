@@ -169,7 +169,8 @@ size and raster limits, writes their pixels alone to a PNG, which is sent as
 `image.png`; of a TIFF, the first page, turned as its Orientation tag says,
 with associated alpha divided out (D109). A file that cannot be read is an error, never sent as the original bytes.
 HEIC/HEIF and AVIF can carry a location and are not walked, so they are
-refused (D109). The purpose is that no metadata leaves the computer,
+refused (D109); `ui` converts HEIC/HEIF to JPEG before it gets here where the
+system can. The purpose is that no metadata leaves the computer,
 not to validate images: for WebP, "cannot be read" means that chunk lengths and
 padding, at the top level and inside `ANMF`, do not add up to the end. Chunk
 order, still and animation chunks mixed in one file, and other faults that only
@@ -2477,6 +2478,16 @@ the vendored reader needs no CF_DIBV5 branch. Paste and drop share the flow and 
 guidance, reconnect guidance after an authentication failure). The flow allows
 one upload at a time; cancelling abandons the wait but cannot recall a request
 already sent. The UI knows providers only by registry ID and display name.
+
+A HEIC/HEIF attachment bound for a public image host is converted to JPEG by
+`ui::heic` on the background executor, just before the upload (D109); the
+result goes through the host's gate like any JPEG, which also holds it to the
+size limit. Other destinations get the original. The converter is the system's
+(macOS: ImageIO, in `ui/src/heic/macos.rs`) and judges the declared size
+against the preview limits before decoding. Where it cannot read the file, or
+the system has none, the original goes to the gate, which refuses it with the
+advice to convert it to JPEG or PNG. The upload starts only if its job is still
+the current one when the conversion ends, so a cancel during it sends nothing.
 
 Clipboard Paste reads are asynchronous. On Wayland, the vendored GPUI reads
 the offered pipe with nonblocking reads and yields between readiness checks,
