@@ -34,8 +34,10 @@ license-file = ["../../assets/linux/copyright", "0"]
 # The Test Build package (`cayenchat-test`) installs the same paths.
 conflicts = "cayenchat-test"
 # Loaded at run time to convert HEIC (D109), never linked, so `$auto` does not
-# find it. It depends on the HEVC decoder plugin itself.
-recommends = "libheif1"
+# find it. The HEVC decoder plugin is named too: Ubuntu 24.04's `libheif1` only
+# suggests it. Debian 12 has no such package (its `libheif1` links the decoder)
+# and still installs ours without it.
+recommends = "libheif1, libheif-plugin-libde265"
 maintainer = "Sugano `Koshian' Yoshihisa(E) <koshian@foxking.org>"
 
 [[bin]]

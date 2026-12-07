@@ -642,9 +642,10 @@ and a Vulkan driver such as `mesa-vulkan-drivers`. This set built in the Debian
 bookworm container below.
 
 libheif is optional and not needed to build: it is loaded when a HEIC is to be
-converted for upload (D109; `libheif1` on Debian/Ubuntu, `libheif` on FreeBSD).
-The test of a real conversion is ignored by default; with libheif installed, run
-`cargo test -p cayenchat-ui heic -- --include-ignored`.
+converted for upload (D109; `libheif1` on Debian/Ubuntu, plus
+`libheif-plugin-libde265` where that package exists, and `libheif` on FreeBSD).
+The test of a real conversion is ignored by default; with libheif and its HEVC
+decoder installed, run `cargo test -p cayenchat-ui heic -- --include-ignored`.
 
 The Debian package (`cargo deb`, configured in `crates/ui/Cargo.toml`) installs
 `assets/linux/cayenchat.desktop` to `/usr/share/applications/` and the canonical
