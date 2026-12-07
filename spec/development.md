@@ -641,6 +641,11 @@ plus `libwayland-dev`, `build-essential` and `pkg-config`; at runtime `libvulkan
 and a Vulkan driver such as `mesa-vulkan-drivers`. This set built in the Debian
 bookworm container below.
 
+libheif is optional and not needed to build: it is loaded when a HEIC is to be
+converted for upload (D109; `libheif1` on Debian/Ubuntu, `libheif` on FreeBSD).
+The test of a real conversion is ignored by default; with libheif installed, run
+`cargo test -p cayenchat-ui heic -- --include-ignored`.
+
 The Debian package (`cargo deb`, configured in `crates/ui/Cargo.toml`) installs
 `assets/linux/cayenchat.desktop` to `/usr/share/applications/` and the canonical
 SVG `assets/icons/cayenchat.svg` to

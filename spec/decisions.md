@@ -5591,12 +5591,21 @@ user's own. The provider's size limit applies to the bytes about to be sent.
 - HEIC/HEIF is the iPhone's default, so it is converted to JPEG (#1285,
   #1286): before the gate, which treats the result like any JPEG. JPEG because
   the source is already lossy and a PNG would be several times larger. The
-  decoder is the system's (macOS: ImageIO); no HEVC decoder is bundled
-  (licence and patents), and the conversion lives in `ui` (D042). Rotation and
-  mirroring go into the pixels and no metadata is passed on. Where the system
-  cannot read the file, there is no converter yet, or the picture is over the
-  preview limits (4096 × 4096 pixels in total, which 24 and 48 megapixel
-  photos exceed), the file is refused with the same advice.
+  decoder is the system's (macOS: ImageIO; Linux and FreeBSD: libheif, #1288);
+  no HEVC decoder is bundled (licence and patents), and the conversion lives in
+  `ui` (D042). Rotation and mirroring go into the pixels and no metadata is
+  passed on. Where the system cannot read the file, there is no converter yet,
+  or the picture is over the preview limits (4096 × 4096 pixels in total, which
+  24 and 48 megapixel photos exceed), the file is refused with the same advice.
+- libheif (LGPL) is loaded at run time with `libloading`, never linked, so the
+  app starts without it; the `.deb` only recommends `libheif1` (`Recommends`
+  rather than `Suggests`, so that `apt` installs it by default and iPhone
+  photos work). The JPEG is encoded from the pixels alone, so unlike with
+  ImageIO no colour profile goes with it: wide-gamut (Display P3) photos look
+  slightly less saturated, and HDR is not tone mapped. Transparency is put over
+  white. libheif decodes inside the app's process; a crash in it or in its
+  codec would take the app down, which is accepted for a file the user chose to
+  upload.
 
 The avatar upload goes through the same gate and keeps its own fixed name,
 `avatar.<ext>`: the app encodes that picture itself. The gate goes by
