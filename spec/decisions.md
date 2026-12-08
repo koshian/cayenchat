@@ -5695,8 +5695,12 @@ the original is never sent instead.
 - WebP stays WebP and its profile, but lossless: `image` has no lossy encoder.
   A GIF, BMP or TIFF over the side becomes a PNG, without a colour profile.
 - Animated GIF, APNG and WebP over the side are refused rather than made still;
-  within it they are sent as they are. A HEIF image sequence (by its major
-  brand) is refused at any size, as converting it keeps one picture.
+  within it they are sent as they are. A HEIF image sequence (by its major or a
+  compatible brand, even beside a still picture) is refused at any size, as
+  converting it keeps one picture.
+- A GIF over the side is also refused when it is damaged, lacks its trailer or
+  has a plain text extension, which the decoder would silently leave out. A
+  PNG's colour chunks are taken from before its palette and pixels, one of each.
 - A HEIC with transparency still goes over white (D109).
 - HEIC/HEIF are shrunk inside their conversion: ImageIO's thumbnail size, WIC's
   scaler, and a box filter over libheif's plane.
