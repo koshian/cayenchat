@@ -1149,9 +1149,14 @@ mod tests {
     #[test]
     fn an_animated_heif_is_not_made_a_still_picture() {
         let fake = FakeUploader::public_image_host(URL);
+        // The sequence brand past the first 256 bytes of the `ftyp` box.
+        let mut late = b"\0\0\x01\x14ftypmif1\0\0\0\0".to_vec();
+        late.extend_from_slice(&b"mif1".repeat(64));
+        late.extend_from_slice(b"msf1");
         for bytes in [
             &b"\0\0\0\x14ftyphevc\0\0\0\0msf1"[..],
             b"\0\0\0\x1cftypmif1\0\0\0\0mif1msf1hevc",
+            &late,
         ] {
             let mut sequence = heic_attachment();
             sequence.bytes = bytes.into();

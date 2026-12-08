@@ -118,14 +118,18 @@ impl ImageFormat {
     }
 }
 
-/// The major brand of a leading `ftyp` box, then its compatible brands. The
-/// box is followed no further than the file and 256 bytes.
+/// The major brand of a leading `ftyp` box, then every compatible brand of it:
+/// a brand left unread could be the one that says the file is a sequence. A
+/// size of 0 means the box runs to the end of the file.
 fn ftyp_brands(bytes: &[u8]) -> Option<impl Iterator<Item = &[u8; 4]>> {
     if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
         return None;
     }
-    let size = u32::from_be_bytes(bytes[..4].try_into().ok()?) as usize;
-    let end = size.clamp(16, bytes.len().min(256));
+    let size = match u32::from_be_bytes(bytes[..4].try_into().ok()?) {
+        0 => bytes.len(),
+        size => size as usize,
+    };
+    let end = size.clamp(16, bytes.len());
     // The compatible brands follow the minor version.
     let (compatible, _) = bytes[16..end].as_chunks();
     let major = bytes[8..].first_chunk::<4>().into_iter();
@@ -311,6 +315,14 @@ mod tests {
         // Past the `ftyp` box nothing is a brand.
         assert!(!sequence(&ftyp(b"heic", &[])[..16]));
         assert!(!sequence(b"not a picture"));
+        // However far into the box the brand is.
+        let mut compatible = vec![b"mif1"; 100];
+        compatible.push(b"msf1");
+        assert!(sequence(&ftyp(b"mif1", &compatible)));
+        // A box of size 0 runs to the end of the file.
+        let mut open = ftyp(b"mif1", &[b"msf1"]);
+        open[..4].fill(0);
+        assert!(sequence(&open));
     }
 
     #[test]
