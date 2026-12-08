@@ -2494,8 +2494,9 @@ one upload at a time; cancelling abandons the wait but cannot recall a request
 already sent. The UI knows providers only by registry ID and display name.
 
 A HEIC/HEIF attachment bound for a public image host is converted to JPEG by
-`ui::heic` on the background executor, just before the upload (D109); the
-result goes through the host's gate like any JPEG, which also holds it to the
+`ui::heic` on the background executor, before the upload (D109): for a chat
+image while the confirmation is open, for an avatar upload just before sending.
+The result goes through the host's gate like any JPEG, which also holds it to the
 size limit. Other destinations get the original. The converter is the system's
 (macOS: ImageIO, in `ui/src/heic/macos.rs`; Windows: WIC, in
 `ui/src/heic/windows.rs`; Linux and FreeBSD: libheif, loaded at run time, in
@@ -2507,16 +2508,30 @@ and checks the decoded size, depth and stride before reading the pixels. Where
 it cannot read the file, or the system has none (no libheif, or none with a HEVC
 decoder), the original goes to the gate, which refuses it with the advice to
 convert it to JPEG or PNG; on Windows the advice also names the Store
-extensions WIC needs. The upload starts only if its job is still the current one
-when the conversion ends, so a cancel during it sends nothing.
+extensions WIC needs. An avatar upload starts only if its job is still the
+current one when the conversion ends, so a cancel during it sends nothing.
 
 The same preparation (`image_upload::prepare`) takes `media::resize::Options`, a
 longest side and a JPEG quality (D111). Other formats, GIF excepted, are shrunk
 by `media::resize::shrink`; HEIC/HEIF are shrunk by their converter in the one
 conversion. A picture that cannot be shrunk as asked ends the upload with its
-reason, and the cancel check and the host's gate follow as above. The
-confirmation does not offer a choice yet (#1329): every upload passes the
-original size.
+reason, and the host's gate follows as above.
+
+The confirmation of a chat image (`ui::upload_dialog`, drawn in the chat window,
+#1332) starts from the saved longest side and quality and lets them be changed
+for this upload only; nothing is written to the settings. For the choices shown,
+`image_upload::preview` runs the preparation and then `upload::outgoing`, the
+part of the gate that decides the bytes, in the background. The dialog shows the
+chosen image's dimensions and length, and those of the bytes made (unknown while
+converting). Upload is enabled only for a result within the host's limit and
+sends that result without converting again; the uploader applies the gate to it
+as to anything else. A picture that cannot be made as chosen, or is over the
+limit, shows the reason and waits for another choice or Cancel. One conversion
+runs at a time; a choice made meanwhile is converted when it ends. Cancel or
+Escape drops the dialog and its conversion's result and sends nothing. The
+host's limit is therefore not judged on the original image: only the 32 MiB
+attachment guard applies before the dialog. Avatar uploads have their own
+confirmation (the editor) and no resize choice.
 
 Clipboard Paste reads are asynchronous. On Wayland, the vendored GPUI reads
 the offered pipe with nonblocking reads and yields between readiness checks,
