@@ -143,9 +143,13 @@ fn check(request: &Request, typed: &str, home: Option<&Path>) -> Result<Checked,
             if !path.parent().is_some_and(Path::is_dir) {
                 return Err(Problem::NoParent);
             }
-            let replaces = match std::fs::symlink_metadata(&path) {
-                Ok(_) => true,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            // Only a regular file is written over: opening a FIFO for writing
+            // blocks until someone reads it. Links are followed.
+            let replaces = match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => true,
+                Ok(_) => return Err(Problem::NotFile),
+                // A link to nothing is still something that is there.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => path.is_symlink(),
                 Err(error) => return Err(unreadable(error)),
             };
             Ok(Checked { path, replaces })
@@ -534,6 +538,53 @@ mod tests {
         assert_eq!(
             check_in(&save_request(Some("cayentheme")), &at("night")),
             checked(root.join("night.cayentheme"), true)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_writes_over_nothing_but_a_regular_file() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+
+        let root = folder("special");
+        let at = |name: &str| root.join(name).to_str().unwrap().to_owned();
+        let plain = save_request(None);
+        let check_in = |typed: &str| check(&plain, typed, None);
+
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(root.join("fifo"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        symlink(root.join("fifo"), root.join("to-fifo")).unwrap();
+        // A socket's path has a short limit, which the temporary folder is
+        // within on Linux; elsewhere the FIFO stands for both.
+        let socket = UnixListener::bind(root.join("socket")).ok();
+        assert_eq!(check_in(&at("fifo")), Err(Problem::NotFile));
+        assert_eq!(check_in(&at("to-fifo")), Err(Problem::NotFile));
+        if socket.is_some() {
+            assert_eq!(check_in(&at("socket")), Err(Problem::NotFile));
+        }
+
+        // The name with the added extension is the one looked at.
+        symlink(root.join("fifo"), root.join("night.cayentheme")).unwrap();
+        assert_eq!(
+            check(&save_request(Some("cayentheme")), &at("night"), None),
+            Err(Problem::NotFile)
+        );
+
+        symlink(root.join("note.txt"), root.join("to-file")).unwrap();
+        assert_eq!(
+            check_in(&at("to-file")),
+            checked(root.join("to-file"), true)
+        );
+        symlink(root.join("gone"), root.join("dangling")).unwrap();
+        assert_eq!(
+            check_in(&at("dangling")),
+            checked(root.join("dangling"), true)
         );
         std::fs::remove_dir_all(root).unwrap();
     }
