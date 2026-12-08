@@ -183,10 +183,8 @@ mod tests {
             .to_rgb8();
         assert_eq!(image.dimensions(), size);
         let (width, height) = size;
-        let first = image.get_pixel(width / 4 - 8, height / 4 - 8).0;
-        let last = image
-            .get_pixel(width - width / 4 + 8, height - height / 4 + 8)
-            .0;
+        let first = image.get_pixel(width / 4, height / 4).0;
+        let last = image.get_pixel(width - width / 4, height - height / 4).0;
         let (red, blue) = if first_is_red {
             (first, last)
         } else {
@@ -244,5 +242,12 @@ mod tests {
         check(&convert(&transformed(b"irot", 2)), (128, 64), false);
         // `imir` 1 swaps left and right.
         check(&convert(&transformed(b"imir", 1)), (128, 64), false);
+        // Shrunk through the scaler, still turned.
+        let options = Options {
+            max_long_edge: Some(64),
+            jpeg_quality: 90,
+        };
+        let jpeg = super::to_jpeg(ROTATED_GPS, options).expect("WIC scales HEIC");
+        check(&jpeg, (32, 64), true);
     }
 }
