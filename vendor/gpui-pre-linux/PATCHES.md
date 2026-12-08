@@ -23,8 +23,14 @@ Upstream turns every portal `Response` error of `prompt_for_paths` and
 `prompt_for_new_path` into `Ok(None)`. Only `ResponseError::Cancelled` is now
 (`failed_chooser_response`); `ResponseError::Other`, which the portal sends
 when the backend's call fails, is returned as an error. The GTK, KDE and
-Nautilus backends answer `Cancelled` to their cancel button and to closing the
-window.
+Nautilus backends answer `Cancelled` to their cancel button, and KDE and
+Nautilus also to closing the window.
+
+Limitation: the released GTK backend (up to 1.15.3, the latest) answers `Other`
+when its window is closed rather than cancelled, so that is reported as an error
+too. The response is the same as for a failed backend and cannot be told apart.
+Upstream fixed it after 1.15.3 (xdg-desktop-portal-gtk commit 7fe3fd17), not
+yet in a release.
 
 ## Transparency and blur queries (#1081)
 
