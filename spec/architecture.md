@@ -135,6 +135,7 @@ preview candidates and which explicitly supplied avatar URLs may be fetched
 links), decoding into small thumbnails (`decode`), and the bounded record of
 loads (`cache::PreviewCache`, one instance for previews and a separate small
 one for avatars). It does not upload and does not use `upload` (`upload` uses its URL policy).
+It also shrinks the user's own pictures before an upload (`resize`, D111).
 
 ### upload
 
@@ -2503,6 +2504,14 @@ decoder), the original goes to the gate, which refuses it with the advice to
 convert it to JPEG or PNG; on Windows the advice also names the Store
 extensions WIC needs. The upload starts only if its job is still the current one
 when the conversion ends, so a cancel during it sends nothing.
+
+The same preparation (`image_upload::prepare`) takes `media::resize::Options`, a
+longest side and a JPEG quality (D111). Other formats are shrunk by
+`media::resize::shrink`; HEIC/HEIF are shrunk by their converter in the one
+conversion. A picture that cannot be shrunk as asked ends the upload with its
+reason, and the cancel check and the host's gate follow as above. The
+confirmation does not offer a choice yet (#1329): every upload passes the
+original size.
 
 Clipboard Paste reads are asynchronous. On Wayland, the vendored GPUI reads
 the offered pipe with nonblocking reads and yields between readiness checks,

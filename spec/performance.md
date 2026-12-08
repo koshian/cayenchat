@@ -80,6 +80,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | Rosters | 50,000 members and 16 MiB per channel, 100,000 members, 32 MiB and 2,000 channels per connection (bytes: nickname twice, user and host, 128 per entry) | per connection | Enforced by the vendored `irc` client where NAMES, JOIN and NICK add or lengthen a member (#677), from a ledger every list change updates in constant time. A user's access levels are a set (at most six), and a list that is replaced or shrinks gives back its capacity, so no retained memory scales with input that is not charged. Going over ends the connection with `ChannelListLimit` instead of showing an incomplete list. Only channels we joined are tracked; NAMES for others is ignored (#597). Kept in full three times: `irc`'s channel lists, `irc-core`'s `PresenceIndex` (see "Presence index"), and `app`'s sorted `members`; `RosterTracker` keeps only the members with a role (`ranked`). |
 | Per-selection UI state | none | per visited server/channel | `main_lists` (one `LogList` with measured heights) and one `TextInput` entity per conversation; cleared only when a connection is applied from settings (automatic reconnects keep them). |
 | Attachment | 32 MiB | one upload at a time | Upload only. |
+| Shrinking an upload (D111) | one at a time, under the preview decode gate; ≤ 16384 px a side, ≤ 67 MP, decoder allocation ≤ 256 MiB (`Limits::own_file`) | process | Only for a picture over the asked longest side. See "Upload resize" below. |
 | Wayland clipboard read | 32 MiB and 5 s total; yields at most every 10 ms while waiting | one Paste | The synchronous read (Wayland's selection fallback and drag-and-drop file list) takes 32 MiB, 4 s without data and 5 s in total per pipe (#1142). Text and each supported image format share one deadline; nonblocking reads yield the background worker between readiness checks, and dropping/replacing the UI task drops the reader future and closes its pipe. |
 | Preview loads in flight | 2 | application | Fetch plus decode; jobs started before previews were switched off still count until they return. |
 | Queued preview requests | 16, newest served first, oldest dropped | application | Requests come only from drawn rows; a dropped request is made again when its row is drawn. |
@@ -1790,3 +1791,32 @@ beside the stuck one. A decoder that never returned would therefore hold back
 previews, avatars and wallpapers until a restart; accepted for the user's own
 file. Cancelling an upload does not stop its conversion, and a later one waits
 for it. Not measured: ImageIO, WIC, grid images.
+
+## Upload resize (2026-12-08, #1331)
+
+`media::resize::shrink` runs on the background executor under the decode gate,
+once per confirmed upload; nothing is on a message, event or frame path. It
+decodes with `Limits::own_file`, scales with a box filter straight into the
+smaller picture, turns that and encodes it. A picture within the longest side
+has only its header read.
+
+Baseline: `cargo build --release`, Linux x86_64, a temporary program (not
+committed), one run: wall time and rise of the peak RSS over the input held in
+memory. Inputs are ImageMagick 7.1.1 `plasma:fractal` pictures; JPEG quality 90.
+
+| Input | Longest side 2048 | Longest side 4096 |
+|---|---:|---:|
+| JPEG 4032 × 3024 | 0.23 s, 45 MiB | not shrunk |
+| JPEG 5712 × 4284 | 0.34 s, 80 MiB | 0.75 s, 107 MiB |
+| JPEG 8064 × 6048 | 0.52 s, 152 MiB | 0.88 s, 176 MiB |
+| PNG 4032 × 3024 | 0.22 s, 51 MiB | not shrunk |
+| PNG 5712 × 4284 | 0.35 s, 102 MiB | 0.59 s, 106 MiB |
+| WebP 5712 × 4284 | 0.66 s, 108 MiB | 0.90 s, 118 MiB |
+
+HEIC with libheif 1.23.6, a 4032 × 3024 picture: 0.60 s and 57 MiB at the
+original size, 0.53 s and 57 MiB at 2048; only the small picture is held beside
+the decoded plane. Not measured: ImageIO, WIC.
+
+The WebP is written lossless, so a lossy source can grow: the 4.0 MB input above
+became 5.0 MB at 2048 and 18.2 MB at 4096. The host's size limit applies to
+what is sent.
