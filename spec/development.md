@@ -395,6 +395,13 @@ desktop file and `/usr/share/cayenchat/locales`), so they cannot coexist:
 silently overwriting it (`dpkg -i` just fails). `isolated=true` builds with
 the `test-build` feature, so the reporter's own settings and passwords are
 not used (suffix `-isolated`).
+`heic_test=true` also gives, for each selected Windows platform,
+`cayenchat-test-<short SHA>-<platform>-heic-test.zip`: the UI test program of
+that ref, since the CI runners cannot read a real HEIC (D109). On a Windows
+with HEIF Image Extensions and HEVC Video Extensions, unzip it and run
+`run-heic-test.cmd`; it runs the `heic::` tests, the ignored ones included, and
+`test result: ok` means they passed. Without the extensions the ignored test
+fails with `WIC reads HEIC here`.
 Every package (Test Build, Beta Release and Release) is built with the
 `translation` feature (#1169, #1177, D098), so the experimental local
 translation can be turned on in all four platforms, with or without
