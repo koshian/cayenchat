@@ -54,18 +54,7 @@ pub fn configure(settings: &Experimental) -> Result<(), String> {
         return Ok(());
     }
     let result = (|| -> io::Result<()> {
-        let file = path
-            .map(|path| {
-                let mut options = OpenOptions::new();
-                options.create(true).append(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                options.open(path)
-            })
-            .transpose()?;
+        let file = path.map(open_log).transpose()?;
         let mut stderr = io::stderr().lock();
         stderr.flush()?;
         match (output.redirect.as_mut(), file) {
@@ -97,6 +86,25 @@ pub fn configure(settings: &Experimental) -> Result<(), String> {
         Some(path) => format!("{}: {error}", path.display()),
         None => error.to_string(),
     })
+}
+
+/// Opens a log file for appending. The path may be a saved setting whose file
+/// has since been replaced: startup must not wait for a FIFO's reader, and
+/// only a regular file, judged from the opened handle, may become stderr.
+fn open_log(path: &PathBuf) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK has no effect on writes to a regular file.
+        options.mode(0o600).custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("Not a regular file"));
+    }
+    Ok(file)
 }
 
 fn environment_level() -> LevelFilter {
@@ -349,6 +357,33 @@ mod tests {
         assert!(configure(&invalid).is_err());
         assert_eq!(configuration(), first);
         eprintln!("failed switch preserved");
+        #[cfg(unix)]
+        {
+            use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+            let path = directory.join("fifo");
+            let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: name is a NUL-terminated string that outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let fifo = Experimental {
+                debug_logging: true,
+                stderr_file: Some(path.clone()),
+                ..Experimental::default()
+            };
+            // Without a reader the open fails instead of waiting for one;
+            // with a reader it succeeds and the file type is refused.
+            assert!(configure(&fifo).is_err());
+            let _reader = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+                .unwrap();
+            assert!(
+                configure(&fifo)
+                    .unwrap_err()
+                    .ends_with("Not a regular file")
+            );
+            assert_eq!(configuration(), first);
+        }
         configure(&Experimental {
             debug_logging: true,
             stderr_file: Some(directory.join("second.log")),
