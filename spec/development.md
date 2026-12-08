@@ -661,7 +661,11 @@ SVG `assets/icons/cayenchat.svg` to
 CayenChat with `Icon=cayenchat`. dpkg triggers of the desktop and icon-cache
 packages refresh their caches; no maintainer script is needed. Verify with
 `dpkg-deb -c target/debian/*.deb` and
-`desktop-file-validate assets/linux/cayenchat.desktop`.
+`desktop-file-validate assets/linux/cayenchat.desktop`. Its `recommends` names
+what is used at run time without being linked: libheif (above) and, for the
+file chooser, `xdg-desktop-portal` with a backend (D112). Check a new backend
+name on Debian and Ubuntu, and that its `.portal` file lists
+`org.freedesktop.impl.portal.FileChooser`.
 
 Every package carries the licenses and notices the binary must be distributed
 with: `LICENSE`, `THIRD_PARTY_NOTICES.md` and `licenses/`. They go to

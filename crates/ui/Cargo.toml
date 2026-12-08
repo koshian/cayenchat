@@ -37,7 +37,12 @@ conflicts = "cayenchat-test"
 # find it. The HEVC decoder plugin is named too: Ubuntu 24.04's `libheif1` only
 # suggests it. Debian 12 has no such package (its `libheif1` links the decoder)
 # and still installs ours without it.
-recommends = "libheif1, libheif-plugin-libde265"
+#
+# The file chooser goes through the XDG desktop portal (D112), over D-Bus, so
+# `$auto` does not find it either. The backends named are ones with a
+# FileChooser; the `xdg-desktop-portal-backend` virtual package is not used, as
+# `-wlr` provides it without one. `-gnome` depends on `-gtk`.
+recommends = "libheif1, libheif-plugin-libde265, xdg-desktop-portal, xdg-desktop-portal-gtk | xdg-desktop-portal-kde | xdg-desktop-portal-lxqt"
 maintainer = "Sugano `Koshian' Yoshihisa(E) <koshian@foxking.org>"
 
 [[bin]]
