@@ -5573,6 +5573,16 @@ is kept is not searched for, nor are crafted layouts (a BMP whose pixel offset
 points into its headers is converted as the decoder reads it): the files are the
 user's own. The provider's size limit applies to the bytes about to be sent.
 
+Converting a file the user chose (HEIC/HEIF, BMP, TIFF) has limits of its own,
+`media::Limits::own_file`: 8192 × 8192 pixels in total, 16384 px a side and
+256 MiB of decoded raster (that many pixels at four bytes each). The preview
+limits, which are for pictures others send, were used until #1325 and refused
+the standard 24 megapixel photos of the iPhone 15 and later (5712 × 4284); 48
+and 50 megapixel photos fit too. Nothing is scaled down: what is over a limit is
+refused, and a result over the provider's size limit gets the usual size advice.
+The 32 MiB limit on reading an attachment still comes first, so a large
+uncompressed BMP or TIFF is refused as too large before any conversion.
+
 - JPEG, PNG, WebP: stripped (#1277, #1278). A JPEG keeps its Exif orientation,
   alone in a new segment (#1281).
 - GIF: stripped; it can carry XMP and comments, and is common enough that
@@ -5583,7 +5593,7 @@ user's own. The provider's size limit applies to the bytes about to be sent.
 - BMP: a Windows clipboard image can arrive as one, so refusing it is not an
   option. Gaps, reserved fields and the colour profile can all hold data, and
   copying only the safe parts meant checking each of them, so the pixels are
-  decoded (under the preview limits) and sent as a PNG. A colour profile is
+  decoded (under the limits above) and sent as a PNG. A colour profile is
   lost, and a BMP over those limits is refused.
 - TIFF (#1289): macOS screenshots, scanners and clipboards produce it. Removing
   its tags (location among them) would mean rewriting offsets, so as for BMP
@@ -5593,7 +5603,7 @@ user's own. The provider's size limit applies to the bytes about to be sent.
   `image` does not report it, so `media` reads `ExtraSamples` with `tiff`.
   A compression, colour type or bit depth that cannot be decoded, damage and
   anything over the limits are refused with the advice to convert to JPEG or
-  PNG. The limits on pixels and on the raster `image` hands back (48 MiB) are
+  PNG. The limits on pixels and on the raster `image` hands back (256 MiB) are
   those of BMP; `tiff` also counts its own buffer and each strip against its
   budget, so it is given three times that, or ordinary screenshots would be
   refused. Previews refuse TIFF because JPEG-compressed
@@ -5610,11 +5620,9 @@ user's own. The provider's size limit applies to the bytes about to be sent.
   and the conversion lives in
   `ui` (D042). Rotation and mirroring go into the pixels and no metadata is
   passed on. Where the system cannot read the file, there is no converter yet,
-  or the picture is over the preview limits (4096 × 4096 pixels in total, which
-  24 and 48 megapixel photos exceed), the file is refused with the same advice.
-  The decoded raster must also fit the preview decode budget, which at four bytes
-  a pixel (alpha, or ImageIO) ends at 12.6 megapixels, and the conversion takes
-  its turn at the decode gate (#1312; `spec/performance.md`).
+  or the picture is over the limits above, the file is refused with the same
+  advice. The conversion takes its turn at the decode gate (#1312;
+  `spec/performance.md`).
 - Windows' WIC needs the Store's "HEIF Image Extensions" and "HEVC Video
   Extensions"; the refusal there names both, since the app cannot bundle them.
   WIC's HEIF decoder hands out the pixels already rotated and mirrored, so they

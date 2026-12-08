@@ -1254,10 +1254,31 @@ mod tests {
         let mut huge = plain.clone();
         huge[18..30].fill(0xFF);
         assert!(strip_metadata(&huge).is_err());
-        let mut large = plain.clone();
-        put_u32(&mut large, 18, 8192);
-        put_u32(&mut large, 22, 8192);
-        assert_eq!(strip_metadata(&large), Err(StripError::Unsupported));
+        for (width, height) in [(8193, 8192), (16385, 1), (1, 16385)] {
+            let mut large = plain.clone();
+            put_u32(&mut large, 18, width);
+            put_u32(&mut large, 22, height);
+            assert_eq!(strip_metadata(&large), Err(StripError::Unsupported));
+        }
+    }
+
+    /// The size of an iPhone 15's photos, over the preview limits.
+    #[test]
+    fn a_24_megapixel_bmp_and_tiff_are_converted() {
+        let (width, height) = (5712, 4284);
+        let pixels = vec![0; width as usize * height as usize * 3];
+        let mut bmp = Vec::new();
+        codecs::bmp::BmpEncoder::new(&mut bmp)
+            .write_image(&pixels, width, height, ExtendedColorType::Rgb8)
+            .unwrap();
+        let tiff = tiff(1, &[(width, height, 3, &pixels)]);
+        for input in [bmp, tiff] {
+            let out = strip_metadata(&input).unwrap();
+            assert!(out.starts_with(PNG_SIGNATURE));
+            // The size in IHDR.
+            assert_eq!(out[16..20], width.to_be_bytes());
+            assert_eq!(out[20..24], height.to_be_bytes());
+        }
     }
 
     /// The marks a [`tiff`] page carries besides its pixels.
@@ -1402,13 +1423,10 @@ mod tests {
         // An unknown compression, and a colour-mapped image.
         unsupported(&[(3, 50000)]);
         unsupported(&[(4, 3)]);
-        // Too many pixels or too long a side; then pixels within the count
-        // whose raster is over the budget (4000×4000 RGBA is 64 MB).
-        unsupported(&[(0, 8192), (1, 8192)]);
-        unsupported(&[(0, 100_000), (1, 1)]);
-        unsupported(&[(0, 4096), (1, 4097)]);
-        let large = tiff(1, &[(4000, 4000, 4, &[0; 16])]);
-        assert_eq!(strip_metadata(&large), Err(StripError::Unsupported));
+        // Too many pixels or too long a side.
+        unsupported(&[(0, 8193), (1, 8192)]);
+        unsupported(&[(0, 16385), (1, 1)]);
+        unsupported(&[(0, 1), (1, 16385)]);
         for len in 0..plain.len() - 4 {
             assert_eq!(strip_metadata(&plain[..len]), Err(StripError::Unsupported));
         }
