@@ -574,7 +574,12 @@ absent, and so is the per-server `user_avatars` setting (D023; it was an
 Appearance setting, copied into each server on load), as are the
 peer avatar option and the per-server shared URL `peer_avatar_url` (D025),
 and the Appearance `saved_colors` palette (up to 24 `#RRGGBB` colors; invalid
-or repeated entries are dropped on load). The light and dark halves of `Appearance` also hold standard
+or repeated entries are dropped on load). `image_upload.max_long_edge`
+(4096, 2048, 1280 or 800 px, `null` for the original size; default 2048) and
+`image_upload.jpeg_quality` (50–100 in steps of 5, default 90) are new fields
+without a version change: files without them read as the defaults, a size that
+is not offered reads as 2048 and a quality moves to the nearest step (#1330;
+uploads do not apply them yet, #1329). The light and dark halves of `Appearance` also hold standard
 wallpapers for four areas and the origin of their values (a theme name and a
 fingerprint); `storage::theme_file` reads and writes `.cayentheme` files and
 keeps the library of imported themes (D089). The UI keeps the

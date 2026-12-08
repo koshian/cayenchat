@@ -2,7 +2,10 @@
 //! Settings tabs for credential storage and IRC image upload accounts.
 
 use crate::localization::Key;
-use cayenchat_storage::{CredentialBackendKind, Secret, SecretKey, Settings, credentials};
+use cayenchat_storage::{
+    CredentialBackendKind, MIN_UPLOAD_JPEG_QUALITY, Secret, SecretKey, Settings,
+    UPLOAD_JPEG_QUALITY_STEP, UPLOAD_LONG_EDGES, credentials,
+};
 use gpui::{prelude::*, *};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
 
@@ -728,10 +731,95 @@ impl SettingsWindow {
                     )),
                     items,
                 ),
+                group(
+                    i18n.text(Key::GroupImageConversion),
+                    None,
+                    self.image_conversion_items(this),
+                ),
                 SettingGroup::new().item(footer_item(this, SettingsTab::ImageUpload)),
             ],
             cx,
         )
+    }
+
+    /// The size and JPEG quality of uploaded images, saved by the autosave.
+    fn image_conversion_items(&self, this: &WeakEntity<Self>) -> Vec<SettingItem> {
+        let i18n = &self.i18n;
+        // The original size is the empty value.
+        let mut sizes = vec![(
+            SharedString::default(),
+            SharedString::from(i18n.text(Key::ImageMaxLongEdgeOriginal)),
+        )];
+        sizes.extend(UPLOAD_LONG_EDGES.map(|edge| {
+            (
+                SharedString::from(edge.to_string()),
+                SharedString::from(format!("{edge} px")),
+            )
+        }));
+        let (reader, writer) = (this.clone(), this.clone());
+        let size = SettingItem::new(
+            i18n.text(Key::ImageMaxLongEdge),
+            SettingField::dropdown(
+                sizes,
+                move |cx| {
+                    reader
+                        .read_with(cx, |this, _| {
+                            this.settings.values.image_upload.max_long_edge
+                        })
+                        .ok()
+                        .flatten()
+                        .map(|edge| SharedString::from(edge.to_string()))
+                        .unwrap_or_default()
+                },
+                move |value, cx| {
+                    let _ = writer.update(cx, |this, cx| {
+                        this.settings.values.image_upload.max_long_edge = value.parse().ok();
+                        cx.notify();
+                    });
+                },
+            ),
+        )
+        .english(&[
+            &i18n.text(Key::ImageMaxLongEdge),
+            &i18n.text(Key::ImageMaxLongEdgeHint),
+        ])
+        .description(i18n.text(Key::ImageMaxLongEdgeHint));
+        let qualities = (MIN_UPLOAD_JPEG_QUALITY..=100)
+            .step_by(UPLOAD_JPEG_QUALITY_STEP.into())
+            .map(|quality| {
+                (
+                    SharedString::from(quality.to_string()),
+                    SharedString::from(format!("{quality}%")),
+                )
+            })
+            .collect();
+        let (reader, writer) = (this.clone(), this.clone());
+        let quality = SettingItem::new(
+            i18n.text(Key::ImageJpegQuality),
+            SettingField::dropdown(
+                qualities,
+                move |cx| {
+                    reader
+                        .read_with(cx, |this, _| this.settings.values.image_upload.jpeg_quality)
+                        .map(|quality| SharedString::from(quality.to_string()))
+                        .unwrap_or_default()
+                },
+                move |value, cx| {
+                    if let Ok(quality) = value.parse() {
+                        let _ = writer.update(cx, |this, cx| {
+                            this.settings.values.image_upload.jpeg_quality = quality;
+                            cx.notify();
+                        });
+                    }
+                },
+            ),
+        )
+        .english(&[
+            &i18n.text(Key::ImageJpegQuality),
+            &i18n.text(Key::ImageJpegQualityHint),
+        ])
+        .description(i18n.text(Key::ImageJpegQualityHint));
+        vec![size, quality]
     }
 
     /// The way back to the server setup the avatar quick setup came from.
