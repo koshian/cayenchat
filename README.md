@@ -41,6 +41,18 @@ See [development requirements](spec/development.md) for platform prerequisites a
 
 Add a server in the settings window that opens at startup (`Cmd+,` / `Ctrl+,`), then choose **Connect**. See [keyboard shortcuts and IRC commands](SHORTCUTS.md).
 
+## File choosers on Linux and FreeBSD
+
+The system's chooser for files, folders and save destinations needs all of:
+
+- a D-Bus session bus
+- XDG Desktop Portal (`xdg-desktop-portal`)
+- a portal backend with a file chooser (such as `xdg-desktop-portal-gtk`, `-gnome`, `-kde` or `-lxqt`; `xdg-desktop-portal-wlr` alone has none)
+
+GNOME and KDE normally provide them. With a lightweight window manager, installing the packages may not be enough: the session bus has to be started too (for example by starting the window manager from `dbus-run-session`). The `.deb` recommends the portal and a backend.
+
+Where the chooser cannot be opened, a dialog to type the path opens instead. A backend that fails, however, counts as a cancellation, so nothing may appear ([#1344](https://github.com/koshian/cayenchat/issues/1344)).
+
 ## Tips
 
 - **Avatars through Tiarra, or on ISO-2022-JP servers (peer avatars).** KVIrc's mark for "has an avatar" cannot survive ISO-2022-JP, so on those servers CayenChat adds an invisible mark (control codes that other clients do not display) to the start of the real name instead, from the next connection. There is no switch for it. CayenChat clients that see the mark ask you for your avatar; KVIrc does not recognize it.
