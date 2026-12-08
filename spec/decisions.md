@@ -5712,7 +5712,10 @@ the original is never sent instead.
   any compatible brand, even beside a still picture) is refused at any size, as
   converting it keeps one picture.
 - A PNG's colour chunks are taken from before its palette and pixels, the first
-  of each with a right checksum and length.
+  of each with a right checksum and length. Accepted limitation: keeping colours
+  is promised for normally made files. A crafted one (say, a repeated chunk whose
+  first copy holds an invalid value) may change colour; that affects only its
+  sender and no privacy, so the contents are not checked.
 - A HEIC with transparency still goes over white (D109).
 - HEIC/HEIF are shrunk inside their conversion: ImageIO's thumbnail size, WIC's
   scaler, and a box filter over libheif's plane.
