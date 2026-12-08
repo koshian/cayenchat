@@ -3,13 +3,14 @@
 //! "HEIF Image Extensions" installed, and their HEVC pictures only with the
 //! "HEVC Video Extensions" too; without them one of the calls below fails.
 
+use cayenchat_media::resize::Options;
 use image::{ExtendedColorType, ImageEncoder, codecs::jpeg::JpegEncoder};
 use windows::{
     Win32::{
         Graphics::Imaging::{
             CLSID_WICImagingFactory, GUID_WICPixelFormat24bppRGB, IWICBitmapFrameDecode,
-            IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
-            WICColorContextProfile, WICDecodeMetadataCacheOnDemand,
+            IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+            WICBitmapPaletteTypeCustom, WICColorContextProfile, WICDecodeMetadataCacheOnDemand,
         },
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -19,15 +20,13 @@ use windows::{
     core::Result,
 };
 
-/// The JPEG quality, from 1 to 100.
-const QUALITY: u8 = 90;
 /// The largest colour profile carried over; camera profiles are a few KiB.
 const MAX_PROFILE: u32 = 1 << 20;
 
-pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<Vec<u8>> {
     // Declared first, so that it outlives every COM object of `convert`.
     let _com = Com::enter();
-    convert(bytes).ok().flatten()
+    convert(bytes, options).ok().flatten()
 }
 
 /// COM on this thread for as long as the value lives.
@@ -50,7 +49,7 @@ impl Drop for Com {
     }
 }
 
-fn convert(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+fn convert(bytes: &[u8], options: Options) -> Result<Option<Vec<u8>>> {
     // SAFETY: COM is set up by the caller.
     let factory: IWICImagingFactory =
         unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
@@ -68,7 +67,7 @@ fn convert(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     let (mut width, mut height) = (0, 0);
     // SAFETY: both point to live integers.
     unsafe { frame.GetSize(&mut width, &mut height)? };
-    // The raster is `pixels` below, RGB.
+    // The raster is RGB; `pixels` below holds it, shrunk where asked.
     if !super::within_limits(width, height, 3) {
         return Ok(None);
     }
@@ -76,10 +75,11 @@ fn convert(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     // The decoder hands out the pixels with the container's rotation and
     // mirroring (`irot`/`imir`) already applied, so nothing turns them here,
     // and the Exif orientation, which describes the same turn, is not read.
-    let stride = width * 3;
-    let mut pixels = vec![0; stride as usize * height as usize];
+    let (small_width, small_height) = options.size_for(width, height);
+    let stride = small_width * 3;
+    let mut pixels = vec![0; stride as usize * small_height as usize];
     // SAFETY: `frame` is live, no palette is used, and the buffer holds
-    // `height` rows of `stride` bytes.
+    // `small_height` rows of `stride` bytes, the size of what is copied from.
     unsafe {
         let converter = factory.CreateFormatConverter()?;
         converter.Initialize(
@@ -90,19 +90,32 @@ fn convert(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
             0.0,
             WICBitmapPaletteTypeCustom,
         )?;
-        converter.CopyPixels(std::ptr::null(), stride, &mut pixels)?;
+        if (small_width, small_height) == (width, height) {
+            converter.CopyPixels(std::ptr::null(), stride, &mut pixels)?;
+        } else {
+            // The scaler pulls the rows it needs from the decoder, so the
+            // picture is not held at full size here.
+            let scaler = factory.CreateBitmapScaler()?;
+            scaler.Initialize(
+                &converter,
+                small_width,
+                small_height,
+                WICBitmapInterpolationModeFant,
+            )?;
+            scaler.CopyPixels(std::ptr::null(), stride, &mut pixels)?;
+        }
     }
 
     // The encoder gets the pixels and the colour profile alone: nothing of the
     // source's metadata is passed on.
     let mut jpeg = Vec::new();
-    let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, QUALITY);
+    let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, options.jpeg_quality);
     if let Some(profile) = color_profile(&factory, &frame)
         && encoder.set_icc_profile(profile).is_err()
     {
         return Ok(None);
     }
-    let written = encoder.write_image(&pixels, width, height, ExtendedColorType::Rgb8);
+    let written = encoder.write_image(&pixels, small_width, small_height, ExtendedColorType::Rgb8);
     Ok(written.is_ok().then_some(jpeg))
 }
 
@@ -143,6 +156,11 @@ fn color_profile(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) ->
 mod tests {
     use super::*;
     use crate::heic::tests::ROTATED_GPS;
+
+    /// The conversion at the original size.
+    fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+        super::to_jpeg(bytes, Options::default())
+    }
 
     /// The fixture with its rotation box (`irot`, a quarter turn clockwise)
     /// replaced by another transform of the same size.
@@ -196,6 +214,12 @@ mod tests {
         picture.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let jpeg = to_jpeg(png.get_ref()).expect("WIC reads PNG");
         check(&jpeg, (128, 64), true);
+        let options = Options {
+            max_long_edge: Some(64),
+            jpeg_quality: 90,
+        };
+        let jpeg = super::to_jpeg(png.get_ref(), options).expect("WIC scales");
+        check(&jpeg, (64, 32), true);
     }
 
     /// Without the extensions, as on the CI runners, this is `None`; a system

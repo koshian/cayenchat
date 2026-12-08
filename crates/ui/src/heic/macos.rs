@@ -3,6 +3,7 @@
 
 use std::ptr;
 
+use cayenchat_media::resize::Options;
 use core_foundation::{
     base::{CFType, CFTypeRef, TCFType},
     boolean::CFBoolean,
@@ -12,9 +13,6 @@ use core_foundation::{
     string::{CFString, CFStringRef},
 };
 use core_foundation_sys::data::{CFDataCreateMutable, CFDataRef, CFMutableDataRef};
-
-/// ImageIO's lossy quality, from 0 to 1.
-const QUALITY: f64 = 0.9;
 
 // The ImageIO objects are Core Foundation objects, held here as `CFTypeRef`.
 #[link(name = "ImageIO", kind = "framework")]
@@ -53,7 +51,7 @@ unsafe extern "C" {
 
 type Properties = CFDictionary<CFString, CFType>;
 
-pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<Vec<u8>> {
     let data = CFData::from_buffer(bytes);
     // SAFETY: the data is a live CFData; NULL options are allowed.
     let source =
@@ -78,10 +76,11 @@ pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    // A "thumbnail" of the full size is how ImageIO hands out the picture with
-    // its rotation and mirroring applied to the pixels.
+    // A "thumbnail", of the full size or shrunk, is how ImageIO hands out the
+    // picture with its rotation and mirroring applied to the pixels.
+    let (target_width, target_height) = options.size_for(width, height);
     // SAFETY: as above.
-    let options = unsafe {
+    let thumbnail = unsafe {
         dictionary(&[
             (
                 kCGImageSourceCreateThumbnailFromImageAlways,
@@ -93,16 +92,17 @@ pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
             ),
             (
                 kCGImageSourceThumbnailMaxPixelSize,
-                CFNumber::from(i64::from(width.max(height))).as_CFType(),
+                CFNumber::from(i64::from(target_width.max(target_height))).as_CFType(),
             ),
         ])
     };
-    // SAFETY: `source` is a live image source and `options` a live dictionary.
+    // SAFETY: `source` is a live image source and `thumbnail` a live
+    // dictionary.
     let image = owned(unsafe {
         CGImageSourceCreateThumbnailAtIndex(
             source.as_CFTypeRef(),
             index,
-            options.as_concrete_TypeRef(),
+            thumbnail.as_concrete_TypeRef(),
         )
     })?;
 
@@ -123,7 +123,8 @@ pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     let quality = unsafe {
         dictionary(&[(
             kCGImageDestinationLossyCompressionQuality,
-            CFNumber::from(QUALITY).as_CFType(),
+            // From 0 to 1.
+            CFNumber::from(f64::from(options.jpeg_quality) / 100.0).as_CFType(),
         )])
     };
     // SAFETY: the destination, image and dictionary are all live.
@@ -172,6 +173,28 @@ unsafe fn dictionary(pairs: &[(CFStringRef, CFType)]) -> Properties {
 mod tests {
     use super::*;
     use crate::heic::tests::ROTATED_GPS;
+
+    /// The conversion at the original size.
+    fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+        super::to_jpeg(bytes, Options::default())
+    }
+
+    #[test]
+    fn a_heic_is_shrunk_upright_in_the_same_conversion() {
+        let options = Options {
+            max_long_edge: Some(64),
+            jpeg_quality: 90,
+        };
+        let jpeg = super::to_jpeg(ROTATED_GPS, options).expect("ImageIO reads HEIC");
+        assert!(!has(&read(&jpeg), "{GPS}"));
+        let image = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(image.dimensions(), (32, 64));
+        let (top, bottom) = (image.get_pixel(16, 8).0, image.get_pixel(16, 56).0);
+        assert!(top[0] > 180 && top[2] < 80, "red on top: {top:?}");
+        assert!(bottom[2] > 180 && bottom[0] < 80, "blue below: {bottom:?}");
+    }
 
     /// The primary picture's properties, as ImageIO reads them.
     fn read(bytes: &[u8]) -> Properties {
