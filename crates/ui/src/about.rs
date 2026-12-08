@@ -69,13 +69,12 @@ pub fn rows(info: &BuildInfo, i18n: &Localizer) -> Vec<(String, String)> {
     rows
 }
 
-/// The rows as one text, so a selection can span lines and what is copied
-/// into a bug report keeps its labels.
-fn details_text(rows: &[(String, String)]) -> String {
+/// The text shown for each row; what is copied into a bug report keeps its
+/// labels.
+fn details_lines(rows: &[(String, String)]) -> Vec<String> {
     rows.iter()
         .map(|(label, value)| format!("{label}: {value}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect()
 }
 
 /// Height of the macOS title bar. GPUI's macOS backend takes the opening
@@ -149,25 +148,31 @@ pub struct AboutWindow {
     info: BuildInfo,
     i18n: Localizer,
     focus: FocusHandle,
-    selection: TextSelectionHandle,
-    _redraw_selection: Subscription,
+    /// One selection participant for each row, with its redraw subscription.
+    selections: Vec<(TextSelectionHandle, Subscription)>,
 }
 
 impl AboutWindow {
     fn new(i18n: Localizer, window: &mut Window, cx: &mut App) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let info = BuildInfo::current();
         // Moving the mouse alone redraws nothing, so the window asks for it to
         // show the highlight during a drag. The empty fallback text means a
-        // selection not painted yet copies nothing rather than everything.
-        let selection = TextSelectionHandle::new("", cx);
-        let _redraw_selection = selection.refresh_window_on_change(window, cx);
+        // selection not painted yet copies nothing.
+        let selections = rows(&info, &i18n)
+            .iter()
+            .map(|_| {
+                let selection = TextSelectionHandle::new("", cx);
+                let redraw = selection.refresh_window_on_change(window, cx);
+                (selection, redraw)
+            })
+            .collect();
         Self {
-            info: BuildInfo::current(),
+            info,
             i18n,
             focus,
-            selection,
-            _redraw_selection,
+            selections,
         }
     }
 
@@ -191,14 +196,19 @@ impl AboutWindow {
 impl Render for AboutWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = crate::theme::current(cx);
-        let details = div().cursor_text().child(
-            SelectableText::with_handle(
-                "about-details",
-                self.selection.clone(),
-                details_text(&rows(&self.info, &self.i18n)),
-            )
-            .selection_color(theme.text_selection.into()),
-        );
+        // One element for each row: `SelectableText` paints a selection that
+        // spans lines of one element out to its edges, over the blank space.
+        let lines = details_lines(&rows(&self.info, &self.i18n));
+        let details =
+            div()
+                .cursor_text()
+                .children(lines.into_iter().zip(&self.selections).enumerate().map(
+                    |(index, (line, (selection, _)))| {
+                        SelectableText::with_handle(("about-line", index), selection.clone(), line)
+                            .document_order(index as u64)
+                            .selection_color(theme.text_selection.into())
+                    },
+                ));
         #[cfg(test)]
         let details = details.debug_selector(|| "about-details".into());
         let content = div()
@@ -283,7 +293,7 @@ impl Render for AboutWindow {
 mod tests {
     // Named imports: `super::*` would bring in `gpui::test`, which shadows
     // the `#[test]` attribute.
-    use super::{AboutWindow, BuildInfo, BuildKind, details_text, rows};
+    use super::{AboutWindow, BuildInfo, BuildKind, details_lines, rows};
     use crate::localization::{Key, Localizer};
     use cayenchat_storage::Language;
     use gpui::{Modifiers, MouseButton, point, px};
@@ -328,7 +338,7 @@ mod tests {
     #[gpui::test]
     fn dragging_over_the_build_information_copies_every_line(cx: &mut gpui::TestAppContext) {
         let i18n = Localizer::new(Language::Japanese);
-        let expected = details_text(&rows(&BuildInfo::current(), &i18n));
+        let expected = details_lines(&rows(&BuildInfo::current(), &i18n)).join("\n");
         cx.update(|cx| {
             crate::theme::apply(
                 cayenchat_storage::ThemeMode::Light,
@@ -361,7 +371,16 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes(secondary!("c"));
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
-        assert_eq!(copied, Some(expected));
+        assert_eq!(copied, Some(expected.clone()));
+        // Dragging past the end of a row selects no blank space or line break.
+        let past_end = point(end.x, start.y);
+        cx.simulate_mouse_down(start, MouseButton::Left, none);
+        cx.simulate_mouse_move(past_end, Some(MouseButton::Left), none);
+        cx.simulate_mouse_up(past_end, MouseButton::Left, none);
+        cx.run_until_parked();
+        cx.simulate_keystrokes(secondary!("c"));
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), expected.lines().next());
     }
 
     #[test]
