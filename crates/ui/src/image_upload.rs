@@ -241,7 +241,8 @@ fn prepare(
     let public = uploader.provider().public_image_host;
     let converted = match attachment.format {
         ImageFormat::Heic | ImageFormat::Heif if public => {
-            if heic::is_sequence(&attachment.bytes) {
+            // Converting a sequence would leave a still picture.
+            if ImageFormat::is_heif_sequence(&attachment.bytes) {
                 return Err(not_sent(NOT_SENT_SEQUENCE));
             }
             to_jpeg(&attachment.bytes, options)
@@ -1148,15 +1149,20 @@ mod tests {
     #[test]
     fn an_animated_heif_is_not_made_a_still_picture() {
         let fake = FakeUploader::public_image_host(URL);
-        let mut sequence = heic_attachment();
-        sequence.bytes = (*b"\0\0\0\x14ftyphevc\0\0\0\0msf1").into();
-        let result = super::prepare(&fake, sequence, Options::default(), |_, _| {
-            panic!("not converted")
-        });
-        assert_eq!(
-            result,
-            Err(UploadFailure::NotSent(super::NOT_SENT_SEQUENCE.into()))
-        );
+        for bytes in [
+            &b"\0\0\0\x14ftyphevc\0\0\0\0msf1"[..],
+            b"\0\0\0\x1cftypmif1\0\0\0\0mif1msf1hevc",
+        ] {
+            let mut sequence = heic_attachment();
+            sequence.bytes = bytes.into();
+            let result = super::prepare(&fake, sequence, Options::default(), |_, _| {
+                panic!("not converted")
+            });
+            assert_eq!(
+                result,
+                Err(UploadFailure::NotSent(super::NOT_SENT_SEQUENCE.into()))
+            );
+        }
     }
 
     #[gpui::test]

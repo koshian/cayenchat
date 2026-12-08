@@ -38,15 +38,6 @@ pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<Vec<u8>> {
     in_decode_gate(|| system::to_jpeg(bytes, options))
 }
 
-/// Whether the file is an image sequence (an animation), by its major brand.
-/// Converting one would leave a still picture.
-pub(crate) fn is_sequence(bytes: &[u8]) -> bool {
-    matches!(
-        bytes.get(8..12),
-        Some(b"msf1" | b"hevc" | b"hevx" | b"hevm" | b"hevs")
-    )
-}
-
 /// Runs `convert` as the process's one decode at a time (`media::decode`), so
 /// conversions neither run together nor beside a preview's decode.
 fn in_decode_gate<T>(convert: impl FnOnce() -> T) -> T {
