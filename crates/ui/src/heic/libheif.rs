@@ -113,7 +113,9 @@ pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<Vec<u8>> {
     })?;
     // libheif refuses larger pictures itself, including any whose real size
     // turns out larger than the one declared and checked below.
-    let side = cayenchat_media::Limits::default().max_source_pixels.isqrt();
+    let side = cayenchat_media::Limits::own_file()
+        .max_source_pixels
+        .isqrt();
     // SAFETY: `context` is a live context.
     unsafe {
         (api.heif_context_set_maximum_image_size_limit)(context.object, c_int::try_from(side).ok()?)
@@ -371,6 +373,17 @@ mod tests {
         assert_eq!(on_white([200, 0, 0, 128], false), [227, 127, 127]);
         assert_eq!(on_white([100, 0, 0, 128], true), [227, 127, 127]);
         assert_eq!(on_white([255, 255, 255, 1], true), [255, 255, 255]);
+    }
+
+    /// The size of an iPhone 15's photos, over the preview limits. The fixture
+    /// is one colour, made with `magick -size 5712x4284 xc:'#c00000' -depth 8
+    /// -strip -quality 50` (ImageMagick 7.1.1, libheif 1.23.6 with x265).
+    #[test]
+    #[ignore = "needs the system's libheif with a HEVC decoder; run with -- --ignored"]
+    fn a_24_megapixel_heic_is_converted() {
+        let jpeg = to_jpeg(include_bytes!("large.heic")).expect("libheif reads HEIC");
+        let image = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!(image.dimensions(), (5712, 4284));
     }
 
     #[test]

@@ -63,12 +63,12 @@ pub(crate) fn not_sent_reason(format: ImageFormat, reason: String) -> String {
     }
 }
 
-/// Whether a picture declaring this size may be decoded: the limits of the
-/// link previews, with the decoded raster of `bytes_per_pixel` within their
+/// Whether a picture declaring this size may be decoded: the limits for the
+/// user's own files, with the decoded raster of `bytes_per_pixel` within their
 /// decode budget.
 #[cfg(any(target_os = "macos", target_os = "windows", unix_desktop, test))]
 fn within_limits(width: u32, height: u32, bytes_per_pixel: u64) -> bool {
-    let limits = cayenchat_media::Limits::default();
+    let limits = cayenchat_media::Limits::own_file();
     let pixels = u64::from(width) * u64::from(height);
     width > 0
         && height > 0
@@ -129,23 +129,21 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "windows", unix_desktop))]
     pub(super) const ROTATED_GPS: &[u8] = include_bytes!("heic/rotated-gps.heic");
 
+    /// 24 and 48 megapixel phone photos fit, with or without alpha.
     #[test]
-    fn only_pictures_within_the_preview_limits_are_decoded() {
-        assert!(within_limits(4032, 3024, 3));
-        assert!(within_limits(4096, 4096, 3));
-        assert!(!within_limits(4097, 4096, 3));
-        assert!(!within_limits(8193, 1, 3));
+    fn only_pictures_within_the_own_file_limits_are_decoded() {
+        for bytes_per_pixel in [3, 4] {
+            assert!(within_limits(5712, 4284, bytes_per_pixel));
+            assert!(within_limits(8064, 6048, bytes_per_pixel));
+            assert!(within_limits(8192, 8192, bytes_per_pixel));
+            assert!(within_limits(16384, 1, bytes_per_pixel));
+            assert!(!within_limits(8193, 8192, bytes_per_pixel));
+            assert!(!within_limits(16385, 1, bytes_per_pixel));
+            assert!(!within_limits(1, 16385, bytes_per_pixel));
+        }
         assert!(!within_limits(0, 100, 3));
         assert!(!within_limits(u32::MAX, u32::MAX, 4));
-    }
-
-    /// With four bytes a pixel the 48 MiB budget ends at 12.6 megapixels,
-    /// which still takes a 12 megapixel photo.
-    #[test]
-    fn the_decoded_raster_stays_within_the_decode_budget() {
-        assert!(within_limits(4032, 3024, 4));
-        assert!(within_limits(4096, 3072, 4));
-        assert!(!within_limits(4096, 3073, 4));
-        assert!(!within_limits(4096, 4096, 4));
+        // 256 MiB of raster, whatever the pixel count allows.
+        assert!(!within_limits(8192, 8192, 5));
     }
 }

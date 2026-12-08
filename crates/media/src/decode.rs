@@ -324,9 +324,10 @@ pub(crate) fn reserve_source_image(
 /// premultiplied (associated) alpha is divided out as PNG requires, and only
 /// the first page is read.
 ///
-/// The size and raster limits are those of previews. TIFF is decoded here,
-/// though previews refuse it (D018): these are the user's own files, as in
-/// avatar editing, so JPEG-compressed strips may expand outside the limits.
+/// The size and raster limits are `Limits::own_file`, not those of previews.
+/// TIFF is decoded here, though previews refuse it (D018): these are the
+/// user's own files, as in avatar editing, so JPEG-compressed strips may
+/// expand outside the limits.
 pub fn to_png(bytes: &[u8]) -> Result<Vec<u8>, LoadError> {
     let format = match Sniffed::sniff(bytes) {
         Some(Sniffed::Bmp) => ImageFormat::Bmp,
@@ -334,7 +335,7 @@ pub fn to_png(bytes: &[u8]) -> Result<Vec<u8>, LoadError> {
         Some(_) => return Err(LoadError::Unsupported),
         None => return Err(LoadError::NotImage),
     };
-    let mut limits = Limits::default();
+    let mut limits = Limits::own_file();
     let _decoding = DECODE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());

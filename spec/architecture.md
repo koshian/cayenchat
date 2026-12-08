@@ -165,8 +165,8 @@ GIF keeps only a graphic control of its fixed size (any other size is an error)
 and the loop count, written into a new extension, so comments, XMP and the
 colour profile go, and is refused when it has a plain text block;
 data after EOI/IEND/the RIFF payload/the GIF trailer is dropped. BMP and TIFF
-are the formats that are decoded: `media::decode::to_png`, under the preview
-size and raster limits, writes their pixels alone to a PNG, which is sent as
+are the formats that are decoded: `media::decode::to_png`, under the limits for
+the user's own files (D109), writes their pixels alone to a PNG, which is sent as
 `image.png`; of a TIFF, the first page, turned as its Orientation tag says,
 with associated alpha divided out (D109). A file that cannot be read is an error, never sent as the original bytes.
 HEIC/HEIF and AVIF can carry a location and are not walked, so they are
@@ -2499,9 +2499,9 @@ result goes through the host's gate like any JPEG, which also holds it to the
 size limit. Other destinations get the original. The converter is the system's
 (macOS: ImageIO, in `ui/src/heic/macos.rs`; Windows: WIC, in
 `ui/src/heic/windows.rs`; Linux and FreeBSD: libheif, loaded at run time, in
-`ui/src/heic/libheif.rs`) and judges the declared size against the preview
-limits and decode budget before decoding. `ui::heic::to_jpeg` runs it under the
-decode gate of `media` (`spec/performance.md`, "HEIC conversion memory and
+`ui/src/heic/libheif.rs`) and judges the declared size against the limits for
+the user's own files (`media::Limits::own_file`) before decoding. `ui::heic::to_jpeg` runs it under the
+decode gate of `media` (`spec/performance.md`, "Upload conversion memory and
 time"). The libheif one also caps the size inside the library
 and checks the decoded size, depth and stride before reading the pixels. Where
 it cannot read the file, or the system has none (no libheif, or none with a HEVC
