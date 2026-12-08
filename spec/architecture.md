@@ -2511,8 +2511,8 @@ extensions WIC needs. The upload starts only if its job is still the current one
 when the conversion ends, so a cancel during it sends nothing.
 
 The same preparation (`image_upload::prepare`) takes `media::resize::Options`, a
-longest side and a JPEG quality (D111). Other formats are shrunk by
-`media::resize::shrink`; HEIC/HEIF are shrunk by their converter in the one
+longest side and a JPEG quality (D111). Other formats, GIF excepted, are shrunk
+by `media::resize::shrink`; HEIC/HEIF are shrunk by their converter in the one
 conversion. A picture that cannot be shrunk as asked ends the upload with its
 reason, and the cancel check and the host's gate follow as above. The
 confirmation does not offer a choice yet (#1329): every upload passes the
