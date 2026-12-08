@@ -123,7 +123,7 @@ pub fn open(i18n: &Localizer, cx: &mut App) {
         move |window, cx| {
             // Gives X11 the UTF-8 title too (issue #143).
             window.os_set_title(&title);
-            cx.new(|cx| AboutWindow::new(i18n, window, cx))
+            cx.new(|cx| AboutWindow::new(BuildInfo::current(), i18n, window, cx))
         },
     );
     match opened {
@@ -153,10 +153,9 @@ pub struct AboutWindow {
 }
 
 impl AboutWindow {
-    fn new(i18n: Localizer, window: &mut Window, cx: &mut App) -> Self {
+    fn new(info: BuildInfo, i18n: Localizer, window: &mut Window, cx: &mut App) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let info = BuildInfo::current();
         // Moving the mouse alone redraws nothing, so the window asks for it to
         // show the highlight during a drag. The empty fallback text means a
         // selection not painted yet copies nothing.
@@ -293,7 +292,7 @@ impl Render for AboutWindow {
 mod tests {
     // Named imports: `super::*` would bring in `gpui::test`, which shadows
     // the `#[test]` attribute.
-    use super::{AboutWindow, BuildInfo, BuildKind, details_lines, rows};
+    use super::{AboutWindow, BuildInfo, BuildKind, rows};
     use crate::localization::{Key, Localizer};
     use cayenchat_storage::Language;
     use gpui::{Modifiers, MouseButton, point, px};
@@ -338,7 +337,12 @@ mod tests {
     #[gpui::test]
     fn dragging_over_the_build_information_copies_every_line(cx: &mut gpui::TestAppContext) {
         let i18n = Localizer::new(Language::Japanese);
-        let expected = details_lines(&rows(&BuildInfo::current(), &i18n)).join("\n");
+        // Written out rather than built from the code under test, so a change
+        // of row order, label, separator or line break fails here.
+        let expected = "バージョン: 1.2.3\n\
+                        コミット: abc123def456\n\
+                        ビルド: リリース\n\
+                        ライセンス: GPL-3.0-only（LICENSE を参照）";
         cx.update(|cx| {
             crate::theme::apply(
                 cayenchat_storage::ThemeMode::Light,
@@ -347,7 +351,8 @@ mod tests {
             );
             crate::rebind_shortcuts(cx);
         });
-        let (_, cx) = cx.add_window_view(|window, cx| AboutWindow::new(i18n, window, cx));
+        let build = info(Some("abc123def456"), BuildKind::Release);
+        let (_, cx) = cx.add_window_view(|window, cx| AboutWindow::new(build, i18n, window, cx));
         cx.run_until_parked();
         let bounds = cx.debug_bounds("about-details").unwrap();
         let start = bounds.origin + point(px(0.), px(1.));
@@ -371,7 +376,7 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes(secondary!("c"));
         let copied = cx.read_from_clipboard().and_then(|item| item.text());
-        assert_eq!(copied, Some(expected.clone()));
+        assert_eq!(copied.as_deref(), Some(expected));
         // Dragging past the end of a row selects no blank space or line break.
         let past_end = point(end.x, start.y);
         cx.simulate_mouse_down(start, MouseButton::Left, none);
