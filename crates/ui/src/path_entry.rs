@@ -15,7 +15,7 @@ use gpui::{prelude::*, *};
 use gpui_component::{
     button::{Button, ButtonVariants as _},
     collapsible::Collapsible,
-    input::{IndentInline, Input, InputEvent, InputState, OutdentInline, Position},
+    input::{Escape, IndentInline, Input, InputEvent, InputState, OutdentInline, Position},
 };
 
 use crate::{
@@ -215,8 +215,14 @@ struct PathEntry {
     input: Entity<InputState>,
     show_reason: bool,
     problem: Option<String>,
+    /// The path asked about before it is replaced. The question is part of
+    /// this window: GPUI's own prompt on Linux takes no keys but Escape.
+    replacing: Option<PathBuf>,
+    /// Cancel of that question, which has the focus when it is asked.
+    keep_focus: FocusHandle,
+    /// The Kit's Escape ended a composition; its key is not for the window.
+    escape_ended_composition: bool,
     answer: Option<oneshot::Sender<Option<PathBuf>>>,
-    /// The check of the entered path, then the question about replacing.
     checking: Option<Task<()>>,
     _input_events: Subscription,
 }
@@ -269,6 +275,9 @@ impl PathEntry {
             input,
             show_reason: false,
             problem: None,
+            replacing: None,
+            keep_focus: cx.focus_handle(),
+            escape_ended_composition: false,
             answer: Some(answer),
             checking: None,
             _input_events: input_events,
@@ -276,47 +285,71 @@ impl PathEntry {
     }
 
     fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // One check at a time: a slow share holds a worker for each.
+        if self.checking.is_some() {
+            return;
+        }
         let typed = self.input.read(cx).value().to_string();
         let request = self.request.clone();
         let home = std::env::var_os("HOME")
             .filter(|home| !home.is_empty())
             .map(PathBuf::from);
-        let checking = cx.background_spawn(async move { check(&request, &typed, home.as_deref()) });
+        let checked = typed.clone();
+        let checking =
+            cx.background_spawn(async move { check(&request, &checked, home.as_deref()) });
         self.checking = Some(cx.spawn_in(window, async move |this, cx| {
             let result = checking.await;
-            let Ok(Some((path, question))) = this.update_in(cx, |this, window, cx| match result {
-                Err(problem) => {
-                    this.problem = Some(problem.text(&this.i18n));
-                    cx.notify();
-                    None
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.checking = None;
+                // Edited meanwhile: this is not about what is there now.
+                if this.input.read(cx).value() != typed.as_str() {
+                    return;
                 }
-                Ok(Checked {
-                    path,
-                    replaces: false,
-                }) => {
-                    this.finish(Some(path), window);
-                    None
+                match result {
+                    Err(problem) => this.problem = Some(problem.text(&this.i18n)),
+                    Ok(Checked {
+                        path,
+                        replaces: false,
+                    }) => this.finish(Some(path), window),
+                    Ok(Checked { path, .. }) => {
+                        this.replacing = Some(path);
+                        this.keep_focus.focus(window, cx);
+                    }
                 }
-                Ok(Checked { path, .. }) => {
-                    let question = window.os_prompt(
-                        PromptLevel::Warning,
-                        &this.i18n.text(Key::PathEntryReplaceQuestion),
-                        Some(&path.display().to_string()),
-                        &[
-                            PromptButton::ok(this.i18n.text(Key::PathEntryReplace)),
-                            PromptButton::cancel(this.i18n.text(Key::Cancel)),
-                        ],
-                        cx,
-                    );
-                    Some((path, question))
-                }
-            }) else {
-                return;
-            };
-            if question.await == Ok(0) {
-                let _ = this.update_in(cx, |this, window, _| this.finish(Some(path), window));
-            }
+                cx.notify();
+            });
         }));
+    }
+
+    /// Leaves the question about replacing; the typed path is still there.
+    fn keep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.replacing = None;
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn escape_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ended_composition = std::mem::take(&mut self.escape_ended_composition);
+        let keystroke = &event.keystroke;
+        if keystroke.key != "escape"
+            || keystroke.modifiers.modified()
+            || keystroke.is_ime_in_progress()
+            || ended_composition
+            || window.focused_input_is_composing(cx)
+        {
+            return;
+        }
+        cx.stop_propagation();
+        if self.replacing.is_some() {
+            self.keep(window, cx);
+        } else {
+            self.finish(None, window);
+        }
     }
 
     fn finish(&mut self, chosen: Option<PathBuf>, window: &mut Window) {
@@ -340,7 +373,7 @@ impl PathEntry {
             Request::Open(_) => Key::PathEntryOpen,
             Request::Save { .. } => Key::PathEntrySave,
         });
-        div()
+        let frame = div()
             .id("path-entry")
             .key_context("PathEntry")
             .size_full()
@@ -364,26 +397,56 @@ impl PathEntry {
             }))
             .on_action(cx.listener(|_, _: &FocusNextField, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPreviousField, window, cx| window.focus_prev(cx)))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape"
-                    && !event.keystroke.modifiers.modified()
-                    && !window.focused_input_is_composing(cx)
-                {
-                    this.finish(None, window);
-                    cx.stop_propagation();
-                }
+            // Seen before the Kit's field handles it and ends the composition.
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                this.escape_ended_composition = window.focused_input_is_composing(cx);
             }))
+            .on_key_down(
+                cx.listener(|this, event, window, cx| this.escape_key_down(event, window, cx)),
+            );
+        let body = div()
+            .id("path-entry-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2();
+        let buttons = button_order::row(div().flex().justify_end().gap_2().p_4());
+        if let Some(path) = &self.replacing {
+            let path = display::shown_line(&path.display().to_string(), None);
+            return frame
+                .child(
+                    body.child(
+                        div()
+                            .debug_selector(|| "path-entry-question".into())
+                            .child(self.i18n.text(Key::PathEntryReplaceQuestion)),
+                    )
+                    .child(path),
+                )
+                .child(
+                    buttons
+                        .child(
+                            Button::new("path-entry-replace")
+                                .primary()
+                                .label(self.i18n.text(Key::PathEntryReplace))
+                                .on_click(cx.listener(|this, _, window, _| {
+                                    let path = this.replacing.take();
+                                    this.finish(path, window);
+                                })),
+                        )
+                        .child(
+                            Button::new("path-entry-keep")
+                                .track_focus(&self.keep_focus)
+                                .label(self.i18n.text(Key::Cancel))
+                                .on_click(cx.listener(|this, _, window, cx| this.keep(window, cx))),
+                        ),
+                );
+        }
+        frame
             .child(
-                div()
-                    .id("path-entry-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(self.i18n.text(Key::PathEntryMessage))
+                body.child(self.i18n.text(Key::PathEntryMessage))
                     .child(Input::new(&self.input).aria_label(self.title.clone()))
                     .children(extensions)
                     .children(self.problem.clone().map(|problem| {
@@ -411,7 +474,7 @@ impl PathEntry {
                     ),
             )
             .child(
-                button_order::row(div().flex().justify_end().gap_2().p_4())
+                buttons
                     .child(
                         Button::new("path-entry-accept")
                             .primary()

@@ -333,10 +333,12 @@ mod tests {
         assert!(!form.read_with(cx, |form, _| form.chooser_failed));
     }
 
-    /// Answers a failing chooser that has a path entry, presses `keys` in
-    /// that window after replacing its text with `typed`, and returns what
-    /// `done` got.
-    fn entered(typed: &str, keys: &str, cx: &mut TestAppContext) -> Vec<Option<u8>> {
+    /// Answers a failing chooser that has a path entry for `request` and
+    /// returns its host and that window.
+    fn entry_for(
+        request: Request,
+        cx: &mut TestAppContext,
+    ) -> (gpui::Entity<Host>, gpui::VisualTestContext) {
         crate::support::install_test_globals(cx);
         cx.update(|cx| {
             crate::apply_shortcuts(crate::ShortcutPrefs::default(), cx);
@@ -348,13 +350,6 @@ mod tests {
         let window = cx.window_handle();
         let (sender, receiver) = oneshot::channel::<Result<Option<u8>, String>>();
         sender.send(Err("no portal".into())).unwrap();
-        let request = Request::Open(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: None,
-            filter: None,
-        });
         host.update(cx, |_, cx| {
             let fallback: Fallback<u8> = Some((request, |_| 7));
             deliver(
@@ -374,13 +369,90 @@ mod tests {
             .into_iter()
             .find(|other| *other != window)
             .expect("the path entry window");
-        let mut field = gpui::VisualTestContext::from_window(entry, cx);
+        let field = gpui::VisualTestContext::from_window(entry, cx);
         field.run_until_parked();
+        (host, field)
+    }
+
+    /// Presses `keys` in a folder's path entry after replacing its text with
+    /// `typed`, and returns what `done` got.
+    fn entered(typed: &str, keys: &str, cx: &mut TestAppContext) -> Vec<Option<u8>> {
+        let request = Request::Open(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+            filter: None,
+        });
+        let (host, mut field) = entry_for(request, cx);
         field.simulate_keystrokes("ctrl-a");
         field.simulate_input(typed);
         field.simulate_keystrokes(keys);
         field.run_until_parked();
         host.read_with(cx, |host, _| host.done.clone())
+    }
+
+    /// A key pressed and released, which is what clicks a focused button.
+    fn press(key: &'static str, field: &mut gpui::VisualTestContext) {
+        field.simulate_keystrokes(key);
+        field.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+        });
+        field.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn replacing_is_decided_with_the_keyboard(cx: &mut TestAppContext) {
+        // This crate's manifest is a file that is surely there; nothing here
+        // writes to it.
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let request = Request::Save {
+            directory,
+            name: Some("Cargo.toml".into()),
+            extension: None,
+        };
+        let (host, mut field) = entry_for(request, cx);
+        let done = |cx: &mut TestAppContext| host.read_with(cx, |host, _| host.done.clone());
+        let asked = |field: &mut gpui::VisualTestContext| {
+            field.debug_bounds("path-entry-question").is_some()
+        };
+        press("enter", &mut field);
+        assert!(asked(&mut field));
+        // Cancel has the focus, so Enter again goes back, not over the file.
+        press("enter", &mut field);
+        assert!(!asked(&mut field));
+        // Back in the field with the path still there; Escape leaves only
+        // the question.
+        press("enter", &mut field);
+        assert!(asked(&mut field));
+        field.simulate_keystrokes("escape");
+        field.run_until_parked();
+        assert!(!asked(&mut field));
+        assert_eq!(done(cx), vec![]);
+        press("enter", &mut field);
+        field.simulate_keystrokes("shift-tab");
+        press("enter", &mut field);
+        assert_eq!(done(cx), vec![Some(7)]);
+    }
+
+    #[gpui::test]
+    fn escape_during_composition_keeps_the_path_entry(cx: &mut TestAppContext) {
+        let request = Request::Save {
+            directory: PathBuf::from("/"),
+            name: None,
+            extension: None,
+        };
+        let (host, mut field) = entry_for(request, cx);
+        field.update(|window, cx| window.mark_focused_input_text("あ", cx));
+        field.run_until_parked();
+        assert!(field.update(|window, cx| window.focused_input_is_composing(cx)));
+        field.simulate_keystrokes("escape");
+        field.run_until_parked();
+        assert!(!field.update(|window, cx| window.focused_input_is_composing(cx)));
+        assert!(host.read_with(cx, |host, _| host.done.is_empty()));
+        field.simulate_keystrokes("escape");
+        field.run_until_parked();
+        assert_eq!(host.read_with(cx, |host, _| host.done.clone()), vec![None]);
     }
 
     #[gpui::test]
