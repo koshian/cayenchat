@@ -81,6 +81,14 @@ pub(crate) fn configured_uploader(
     }
 }
 
+/// The saved size and quality as the conversion takes them.
+pub(crate) fn saved_options(saved: &cayenchat_storage::ImageUpload) -> Options {
+    Options {
+        max_long_edge: saved.max_long_edge,
+        jpeg_quality: saved.jpeg_quality,
+    }
+}
+
 /// What the upload service is ready for, and the uploader when it can be used.
 pub(crate) type ConfiguredUploader = (UploaderReadiness, Option<Arc<dyn ExternalUploader>>);
 
@@ -273,20 +281,77 @@ fn prepare(
     Ok(attachment)
 }
 
+/// What the confirmation shows for one choice of options.
+pub(crate) struct Preview {
+    /// The size of the chosen image, where it can be read.
+    pub original: Option<(u32, u32)>,
+    /// The dimensions and length of the bytes that would leave the computer,
+    /// when they could be made.
+    pub made: Option<(Option<(u32, u32)>, usize)>,
+    /// What to give the uploader, or why nothing can be sent.
+    pub ready: Result<Attachment, UploadFailure>,
+}
+
+/// [`prepare`] and then the host's gate, without sending, blocking.
+pub(crate) fn preview(
+    uploader: &dyn ExternalUploader,
+    attachment: Attachment,
+    options: Options,
+    to_jpeg: impl FnOnce(&[u8], Options) -> Option<heic::Converted>,
+) -> Preview {
+    // The system's converter also tells the size of a HEIC/HEIF.
+    let mut original = resize::dimensions(&attachment.bytes);
+    let prepared = prepare(uploader, attachment, options, |bytes, options| {
+        let (jpeg, size) = to_jpeg(bytes, options)?;
+        original = Some(size);
+        Some(jpeg)
+    });
+    let mut made = None;
+    let ready = prepared.and_then(|attachment| {
+        let provider = uploader.provider();
+        let (_, bytes) = cayenchat_upload::outgoing(provider, &attachment)
+            .map_err(|error| failure(attachment.format, error))?;
+        let bytes = bytes.into_owned();
+        made = Some((resize::dimensions(&bytes), bytes.len()));
+        if bytes.len() > provider.max_bytes {
+            let limit = provider.max_bytes;
+            return Err(UploadFailure::TooLarge { limit });
+        }
+        // Retain the actual public-host payload. `outgoing` is applied again
+        // by the uploader as a safety gate, but this is now a metadata-free
+        // PNG/JPEG/WebP and cannot trigger a second BMP/TIFF decode.
+        let format = ImageFormat::sniff(&bytes)
+            .ok_or_else(|| UploadFailure::NotSent(NOT_SENT_RESIZE.into()))?;
+        let mut ready = attachment;
+        ready.format = format;
+        ready.bytes = bytes.into();
+        Ok(ready)
+    });
+    Preview {
+        original,
+        made,
+        ready,
+    }
+}
+
 /// Uploads `attachment`, blocking.
 fn send(uploader: &dyn ExternalUploader, attachment: &Attachment) -> Result<String, UploadFailure> {
     uploader
         .upload(attachment)
         .map(|image| image.url)
-        .map_err(|error| match error {
-            UploadError::Authentication => UploadFailure::Authentication,
-            UploadError::Rejected(reason) => UploadFailure::Rejected(reason),
-            UploadError::Network(reason) => UploadFailure::Network(reason),
-            UploadError::NotSent(reason) => {
-                UploadFailure::NotSent(heic::not_sent_reason(attachment.format, reason))
-            }
-            UploadError::TooLarge { limit } => UploadFailure::TooLarge { limit },
-        })
+        .map_err(|error| failure(attachment.format, error))
+}
+
+fn failure(format: ImageFormat, error: UploadError) -> UploadFailure {
+    match error {
+        UploadError::Authentication => UploadFailure::Authentication,
+        UploadError::Rejected(reason) => UploadFailure::Rejected(reason),
+        UploadError::Network(reason) => UploadFailure::Network(reason),
+        UploadError::NotSent(reason) => {
+            UploadFailure::NotSent(heic::not_sent_reason(format, reason))
+        }
+        UploadError::TooLarge { limit } => UploadFailure::TooLarge { limit },
+    }
 }
 
 /// Text for a failed upload other than a rejected credential.
@@ -403,8 +468,8 @@ impl ChatWindow {
         .detach();
     }
 
-    /// The attachment is checked against the uploader the store thread
-    /// found, and offered.
+    /// The attachment is offered with the uploader the store thread found.
+    /// The host's size limit is judged on what the chosen size makes of it.
     fn offer_attachment(
         &mut self,
         attachment: Attachment,
@@ -413,50 +478,23 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let checked = configured.and_then(|(readiness, uploader)| {
-            let attachment = acceptable_attachment(Ok(attachment), uploader.as_ref(), &self.i18n)?;
-            Ok((attachment, readiness, uploader))
-        });
-        let (attachment, readiness, uploader) = match checked {
-            Ok(checked) => checked,
+        let (readiness, uploader) = match configured {
+            Ok(configured) => configured,
             Err(error) => {
                 self.show_upload_notice(Key::UploadProblemTitle, &error, window, cx);
                 return;
             }
         };
-        match self.attachments.offer(attachment, target, readiness) {
-            Offer::Confirm {
-                provider,
-                name,
-                size,
-            } => {
-                let answer = self.chat_prompt(
-                    PromptLevel::Info,
-                    &self.i18n.upload_confirm_title(&provider),
-                    Some(&self.i18n.upload_confirm_detail(&name, &size, &provider)),
-                    &[
-                        PromptButton::ok(self.i18n.text(Key::UploadConfirm)),
-                        PromptButton::cancel(self.i18n.text(Key::Cancel)),
-                    ],
-                    window,
-                    cx,
-                );
-                cx.spawn_in(window, async move |this, cx| {
-                    let accepted = answer.await == Ok(0);
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        if accepted && let Some(uploader) = uploader {
-                            // The original size: the confirmation does not
-                            // offer another yet (#1329).
-                            let options = Options::default();
-                            this.start_upload(uploader, options, heic::to_jpeg, window, cx);
-                        } else {
-                            // Cancel uploads nothing and leaves the draft alone.
-                            this.attachments.decline();
-                        }
-                    });
-                })
-                .detach();
-            }
+        match self
+            .attachments
+            .offer(attachment.clone(), target, readiness)
+        {
+            Offer::Confirm { provider, .. } => match uploader {
+                Some(uploader) => {
+                    self.open_upload_dialog(uploader, provider, attachment, window, cx)
+                }
+                None => self.attachments.decline(),
+            },
             Offer::Configure => self.prompt_configure_upload(window, cx),
             Offer::Reconnect { provider } => self.prompt_reconnect_upload(&provider, window, cx),
             Offer::Busy => {
@@ -574,11 +612,12 @@ impl ChatWindow {
         .detach();
     }
 
-    fn start_upload(
+    /// Sends `prepared`, the conversion the confirmation described, in place
+    /// of the image the flow holds.
+    pub(crate) fn start_upload(
         &mut self,
         uploader: Arc<dyn ExternalUploader>,
-        options: Options,
-        to_jpeg: impl FnOnce(&[u8], Options) -> Option<Vec<u8>> + Send + 'static,
+        prepared: Attachment,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -587,12 +626,9 @@ impl ChatWindow {
         };
         cx.notify();
         let id = job.id;
-        let wanted = move |this: &Self| this.attachments.is_uploading(id);
-        let upload = upload_in_background(uploader, job, options, to_jpeg, wanted, cx);
+        let upload = cx.background_spawn(async move { send(&*uploader, &prepared) });
         cx.spawn_in(window, async move |this, cx| {
-            let Some(result) = upload.await else {
-                return;
-            };
+            let result = upload.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let completion = this.attachments.finish(id, result);
                 this.complete_upload(completion, window, cx);
@@ -709,7 +745,7 @@ mod tests {
     use cayenchat_storage::{
         CredentialBackendKind, CredentialStore, Secret, SecretKey, credentials::MemoryBackend,
     };
-    use cayenchat_upload::{UploadError, testing::FakeUploader};
+    use cayenchat_upload::{ExternalUploader, UploadError, testing::FakeUploader};
     use gpui::{
         ClipboardItem, Entity, Focusable, Image, ImageFormat, TestAppContext, VisualTestContext,
     };
@@ -729,6 +765,20 @@ mod tests {
         CredentialStore,
         &'a mut VisualTestContext,
     ) {
+        open_chat_with_channels(cx, uploader, provider, "#a")
+    }
+
+    fn open_chat_with_channels<'a>(
+        cx: &'a mut TestAppContext,
+        uploader: Option<Arc<FakeUploader>>,
+        provider: Option<&str>,
+        channels: &str,
+    ) -> (
+        Entity<ChatWindow>,
+        Entity<TextInput>,
+        CredentialStore,
+        &'a mut VisualTestContext,
+    ) {
         let store = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
             CredentialBackendKind::System,
         )));
@@ -742,9 +792,11 @@ mod tests {
                 &cayenchat_storage::Appearance::default(),
             ))
         });
-        let mut settings = crate::settings_with_channels("#a");
+        let mut settings = crate::settings_with_channels(channels);
         settings.language = cayenchat_storage::Language::English;
         settings.image_upload.provider = provider.map(str::to_owned);
+        // The test images are not whole pictures, so they are not resized.
+        settings.image_upload.max_long_edge = None;
         let (chat, cx) =
             cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
         let input = chat.update(cx, |chat, _| {
@@ -772,6 +824,32 @@ mod tests {
         input.read_with(cx, |input, _| input.text().to_owned())
     }
 
+    /// The title and text of the upload confirmation, when it is open.
+    fn asked(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> Option<[String; 2]> {
+        chat.read_with(cx, |chat, _| chat.upload_dialog_question())
+    }
+
+    /// Why the confirmation can send nothing.
+    fn refusal(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> String {
+        chat.read_with(cx, |chat, _| chat.upload_dialog_error())
+            .expect("the confirmation says why")
+    }
+
+    /// Clicks a button of the upload confirmation.
+    fn press(button: &'static str, cx: &mut VisualTestContext) {
+        let bounds = cx.debug_bounds(button).expect(button);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    fn accept(cx: &mut VisualTestContext) {
+        press("upload-dialog-confirm", cx);
+    }
+
+    fn dismiss(cx: &mut VisualTestContext) {
+        press("upload-dialog-cancel", cx);
+    }
+
     #[gpui::test]
     fn text_paste_stays_a_normal_paste(cx: &mut TestAppContext) {
         let fake = Arc::new(FakeUploader::succeeding(URL));
@@ -796,7 +874,7 @@ mod tests {
     #[gpui::test]
     fn image_wins_over_the_text_that_comes_with_it(cx: &mut TestAppContext) {
         let fake = Arc::new(FakeUploader::succeeding(URL));
-        let (_, input, _, cx) = open_chat(cx, Some(fake.clone()), None);
+        let (chat, input, _, cx) = open_chat(cx, Some(fake.clone()), None);
         let mut item = image_clipboard();
         item.entries.push(gpui::ClipboardEntry::String(
             "C:\\shot.png".to_owned().into(),
@@ -804,10 +882,9 @@ mod tests {
         cx.write_to_clipboard(item);
         cx.dispatch_action(crate::input::Paste);
         cx.run_until_parked();
-        assert!(cx.pending_prompt().is_some(), "the image is offered");
+        assert!(asked(&chat, cx).is_some(), "the image is offered");
         assert_eq!(draft(&input, cx), "", "the path is not inserted");
-        cx.simulate_prompt_answer("Upload");
-        cx.run_until_parked();
+        accept(cx);
         assert_eq!(draft(&input, cx), URL.to_owned());
     }
 
@@ -817,11 +894,11 @@ mod tests {
         let image = directory.path().join("copied.png");
         std::fs::write(&image, PNG).unwrap();
         let fake = Arc::new(FakeUploader::succeeding(URL));
-        let (_, input, _, cx) = open_chat(cx, Some(fake.clone()), None);
+        let (chat, input, _, cx) = open_chat(cx, Some(fake.clone()), None);
         cx.write_to_clipboard(files_clipboard(std::slice::from_ref(&image)));
         cx.dispatch_action(crate::input::Paste);
         cx.run_until_parked();
-        let (_, detail) = cx.pending_prompt().expect("the file is offered");
+        let [_, detail] = asked(&chat, cx).expect("the file is offered");
         assert!(detail.contains("copied.png"), "{detail}");
         assert_eq!(fake.calls(), 0);
         assert_eq!(draft(&input, cx), "");
@@ -887,12 +964,12 @@ mod tests {
         cx.write_to_clipboard(image_clipboard());
         cx.dispatch_action(crate::input::Paste);
         cx.run_until_parked();
-        let (title, detail) = cx.pending_prompt().expect("confirmation first");
+        let [title, detail] = asked(&chat, cx).expect("confirmation first");
         assert!(title.contains("Fake Host"), "{title}");
         assert!(detail.contains("Fake Host"));
         assert_eq!(fake.calls(), 0, "nothing leaves before confirmation");
-        cx.simulate_prompt_answer("Upload");
-        cx.run_until_parked();
+        accept(cx);
+        assert!(asked(&chat, cx).is_none());
         assert_eq!(fake.calls(), 1);
         assert_eq!(draft(&input, cx), format!("look: {URL}"));
         // The draft is only edited; it is not sent or cleared.
@@ -909,8 +986,7 @@ mod tests {
         cx.write_to_clipboard(image_clipboard());
         cx.dispatch_action(crate::input::Paste);
         cx.run_until_parked();
-        cx.simulate_prompt_answer("Cancel");
-        cx.run_until_parked();
+        dismiss(cx);
         assert_eq!(fake.calls(), 0);
         assert_eq!(draft(&input, cx), "keep me");
     }
@@ -925,8 +1001,7 @@ mod tests {
         cx.write_to_clipboard(image_clipboard());
         cx.dispatch_action(crate::input::Paste);
         cx.run_until_parked();
-        cx.simulate_prompt_answer("Upload");
-        cx.run_until_parked();
+        accept(cx);
         assert_eq!(fake.calls(), 1);
         assert_eq!(draft(&input, cx), "draft");
         let (title, detail) = cx.pending_prompt().expect("failure dialog");
@@ -949,8 +1024,7 @@ mod tests {
         cx.write_to_clipboard(image_clipboard());
         cx.dispatch_action(crate::input::Paste);
         cx.run_until_parked();
-        cx.simulate_prompt_answer("Upload");
-        cx.run_until_parked();
+        accept(cx);
         let (_, detail) = cx.pending_prompt().expect("failure dialog");
         assert!(detail.contains("upload limit"), "{detail}");
         cx.simulate_prompt_answer("Close");
@@ -963,8 +1037,7 @@ mod tests {
         cx.write_to_clipboard(image_clipboard());
         cx.dispatch_action(crate::input::Paste);
         cx.run_until_parked();
-        cx.simulate_prompt_answer("Upload");
-        cx.run_until_parked();
+        accept(cx);
         let (title, _) = cx.pending_prompt().expect("reconnect guidance");
         assert!(title.contains("Reconnect"), "{title}");
         cx.simulate_prompt_answer("Cancel");
@@ -999,11 +1072,10 @@ mod tests {
             .unwrap();
         cx.dispatch_action(crate::input::Paste);
         cx.run_until_parked();
-        let (title, detail) = cx.pending_prompt().expect("confirmation");
+        let [title, detail] = asked(&chat, cx).expect("confirmation");
         assert!(title.starts_with("Upload this image to ImgBB"), "{title}");
         assert!(detail.contains("outside this channel"));
-        cx.simulate_prompt_answer("Cancel");
-        cx.run_until_parked();
+        dismiss(cx);
         assert!(chat.read_with(cx, |chat, _| chat.attachments.uploading().is_none()));
     }
 
@@ -1020,7 +1092,7 @@ mod tests {
                 .image_upload
                 .token_noted("imgbb")
         };
-        let (_, _, store, cx) = open_chat(cx, None, Some("imgbb"));
+        let (chat, _, store, cx) = open_chat(cx, None, Some("imgbb"));
 
         // Noted as saved, but the store has no token: the guidance appears
         // and the note goes.
@@ -1039,9 +1111,9 @@ mod tests {
             .unwrap();
         cx.dispatch_action(crate::input::Paste);
         cx.run_until_parked();
-        let (title, _) = cx.pending_prompt().expect("confirmation");
+        let [title, _] = asked(&chat, cx).expect("confirmation");
         assert!(title.starts_with("Upload this image to ImgBB"), "{title}");
-        cx.simulate_prompt_answer("Cancel");
+        dismiss(cx);
         assert!(noted());
         drop(file);
     }
@@ -1050,7 +1122,7 @@ mod tests {
     fn an_image_that_cannot_be_cleaned_is_reported_and_not_sent(cx: &mut TestAppContext) {
         // The real ImgBB uploader: it refuses before any request is made.
         let file = crate::settings_file::TestFile::with(&crate::settings_with_channels("#a"));
-        let (_, input, store, cx) = open_chat(cx, None, Some("imgbb"));
+        let (chat, input, store, cx) = open_chat(cx, None, Some("imgbb"));
         store
             .set(&SecretKey::uploader_token("imgbb"), &Secret::new("token"))
             .unwrap();
@@ -1060,13 +1132,14 @@ mod tests {
         )));
         cx.dispatch_action(crate::input::Paste);
         cx.run_until_parked();
-        cx.simulate_prompt_answer("Upload");
-        cx.run_until_parked();
-        let (_, detail) = cx.pending_prompt().expect("failure dialog");
+        let detail = refusal(&chat, cx);
         assert!(detail.contains("not sent to ImgBB"), "{detail}");
         assert!(detail.contains("convert it to JPEG or PNG"), "{detail}");
+        accept(cx);
+        assert!(asked(&chat, cx).is_some(), "Upload does nothing");
+        assert!(chat.read_with(cx, |chat, _| chat.attachments.uploading().is_none()));
+        dismiss(cx);
         assert_eq!(draft(&input, cx), "");
-        cx.simulate_prompt_answer("Close");
         drop(file);
     }
 
@@ -1193,7 +1266,23 @@ mod tests {
                     converted.store(true, Ordering::SeqCst);
                     Some(jpeg.to_vec())
                 };
-                chat.start_upload(uploader, Options::default(), to_jpeg, window, cx);
+                // The avatar upload's way, which converts after its confirmation.
+                let job = chat.attachments.confirm().unwrap();
+                let id = job.id;
+                let wanted = move |chat: &ChatWindow| chat.attachments.is_uploading(id);
+                let options = Options::default();
+                let upload =
+                    super::upload_in_background(uploader, job, options, to_jpeg, wanted, cx);
+                cx.spawn_in(window, async move |chat, cx| {
+                    let Some(result) = upload.await else {
+                        return;
+                    };
+                    let _ = chat.update_in(cx, |chat, window, cx| {
+                        let completion = chat.attachments.finish(id, result);
+                        chat.complete_upload(completion, window, cx);
+                    });
+                })
+                .detach();
             });
         };
         start(converted.clone(), cx);
@@ -1268,18 +1357,16 @@ mod tests {
             chat.drop_paths(std::slice::from_ref(&photo), None, window, cx)
         });
         cx.run_until_parked();
-        cx.simulate_prompt_answer("Upload");
-        cx.run_until_parked();
-        let (_, detail) = cx.pending_prompt().expect("failure dialog");
+        let detail = refusal(&chat, cx);
         assert!(detail.contains("not sent to ImgBB"), "{detail}");
         assert!(detail.contains("convert it to JPEG or PNG"), "{detail}");
+        dismiss(cx);
         assert_eq!(draft(&input, cx), "");
-        cx.simulate_prompt_answer("Close");
         drop(file);
     }
 
     #[gpui::test]
-    fn images_over_the_provider_limit_are_refused_before_confirmation(cx: &mut TestAppContext) {
+    fn an_image_over_the_provider_limit_cannot_be_confirmed(cx: &mut TestAppContext) {
         let fake = Arc::new(FakeUploader::succeeding(URL));
         let (chat, _, _, cx) = open_chat(cx, Some(fake.clone()), None);
         let mut big = PNG.to_vec();
@@ -1290,14 +1377,90 @@ mod tests {
         )));
         cx.dispatch_action(crate::input::Paste);
         cx.run_until_parked();
-        let (_, detail) = cx.pending_prompt().expect("size dialog");
+        let detail = refusal(&chat, cx);
         assert!(detail.contains("64 B"), "{detail}");
+        // The size of what was made is shown all the same.
+        let [_, result] = chat
+            .read_with(cx, |chat, _| chat.upload_dialog_lines())
+            .unwrap();
+        assert!(result.contains("100 B"), "{result}");
+        accept(cx);
         assert_eq!(fake.calls(), 0);
-        cx.simulate_prompt_answer("Close");
-        cx.run_until_parked();
-        assert!(!cx.has_pending_prompt());
+        dismiss(cx);
+        assert!(asked(&chat, cx).is_none());
         let feedback = chat.read_with(cx, |chat, _| chat.prompt_feedback.clone());
         assert!(feedback.is_none(), "{feedback:?}");
+    }
+
+    #[gpui::test]
+    fn a_notice_waits_for_the_upload_confirmation_to_close(cx: &mut TestAppContext) {
+        let fake = Arc::new(FakeUploader::succeeding(URL));
+        let (chat, _, _, cx) = open_chat(cx, Some(fake), None);
+        cx.write_to_clipboard(image_clipboard());
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        let selected = chat.read_with(cx, |chat, _| chat.state.selection());
+        chat.update_in(cx, |chat, window, cx| {
+            chat.dispatch_keeping_focus(cayenchat_app::Command::SelectServerAt(0), window, cx);
+        });
+        assert_eq!(
+            chat.read_with(cx, |chat, _| chat.state.selection()),
+            selected,
+            "commands do not change the conversation behind the dialog"
+        );
+        chat.update_in(cx, |chat, _, cx| {
+            assert!(
+                !chat.prompt_open,
+                "the upload dialog is not a native prompt"
+            );
+            chat.post_notice(
+                crate::notices::Notice {
+                    title: "Delayed notice".into(),
+                    detail: "A notice received during confirmation".into(),
+                },
+                crate::notices::Origin::Background,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "notice waits behind the dialog");
+        dismiss(cx);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt(), "notice opens after cancellation");
+        cx.simulate_prompt_answer("Close");
+        cx.run_until_parked();
+        assert_eq!(asked(&chat, cx), None);
+    }
+
+    #[gpui::test]
+    fn upload_confirmation_consumes_search_and_channel_shortcuts(cx: &mut TestAppContext) {
+        let fake = Arc::new(FakeUploader::succeeding(URL));
+        let (chat, _, _, cx) = open_chat_with_channels(cx, Some(fake.clone()), None, "#a #b");
+        let original = chat.read_with(cx, |chat, _| chat.state.selection());
+
+        cx.write_to_clipboard(image_clipboard());
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-f escape");
+        cx.run_until_parked();
+        assert_eq!(asked(&chat, cx), None, "Escape closes the upload dialog");
+        assert_eq!(
+            chat.read_with(cx, |chat, _| chat.state.selection()),
+            original
+        );
+
+        cx.write_to_clipboard(image_clipboard());
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-2");
+        assert_eq!(
+            chat.read_with(cx, |chat, _| chat.state.selection()),
+            original
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(asked(&chat, cx), None, "Escape closes without uploading");
+        assert_eq!(fake.calls(), 0);
     }
 
     #[gpui::test]
@@ -1308,15 +1471,15 @@ mod tests {
         cx.write_to_clipboard(image_clipboard());
         cx.dispatch_action(crate::input::Paste);
         cx.run_until_parked();
-        cx.simulate_prompt_answer("Upload");
         // Background work runs inline in tests, so a real upload would end
-        // at once. Enter the uploading phase by hand instead and cancel in it;
-        // the answered confirmation then finds nothing left to start.
-        let job = chat.update(cx, |chat, _| chat.attachments.confirm());
+        // at once. Enter the uploading phase by hand instead and cancel in it.
+        let job = chat.update(cx, |chat, _| {
+            chat.upload_dialog = None;
+            chat.attachments.confirm()
+        });
         assert!(job.is_some(), "the confirmed upload must be running");
         assert!(chat.read_with(cx, |chat, _| chat.attachments.uploading().is_some()));
         chat.update_in(cx, |chat, window, cx| chat.cancel_upload(window, cx));
-        // The notice waits for the answered confirmation to be handled.
         cx.run_until_parked();
         let (title, detail) = cx.pending_prompt().expect("cancellation dialog");
         assert!(title.contains("cancelled"), "{title}");
@@ -1381,8 +1544,7 @@ mod tests {
                 .dispatch(cayenchat_app::Command::SelectServerAt(0));
         });
         cx.run_until_parked();
-        cx.simulate_prompt_answer("Upload");
-        cx.run_until_parked();
+        accept(cx);
         assert_eq!(draft(&input, cx), URL.to_owned());
         let server_inputs = chat.read_with(cx, |chat, _| {
             chat.inputs
@@ -1414,7 +1576,7 @@ mod tests {
         assert!(image.exists());
         cx.run_until_parked();
         assert!(!promised.exists(), "removed once the read is done");
-        let (_, detail) = cx.pending_prompt().unwrap();
+        let [_, detail] = asked(&chat, cx).unwrap();
         assert!(detail.contains("shot.png"), "{detail}");
     }
 
@@ -1439,11 +1601,256 @@ mod tests {
             chat.drop_paths(std::slice::from_ref(&image), None, window, cx)
         });
         cx.run_until_parked();
-        let (_, detail) = cx.pending_prompt().unwrap();
+        let [_, detail] = asked(&chat, cx).unwrap();
         assert!(detail.contains("dropped.png"), "{detail}");
-        cx.simulate_prompt_answer("Upload");
-        cx.run_until_parked();
+        accept(cx);
         assert_eq!(fake.uploaded_names(), ["dropped.png"]);
         assert_eq!(draft(&input, cx), URL.to_owned());
+    }
+
+    /// A chat with a confirmation open for a real `width` × `height` PNG, for
+    /// a public host, starting from the saved `edge`.
+    fn offer_picture(
+        cx: &mut TestAppContext,
+        edge: Option<u32>,
+        width: u32,
+        height: u32,
+    ) -> (
+        Arc<FakeUploader>,
+        Entity<ChatWindow>,
+        Entity<TextInput>,
+        &mut VisualTestContext,
+    ) {
+        let fake = Arc::new(FakeUploader::roomy_public_image_host(URL));
+        let (chat, input, _, cx) = open_chat(cx, Some(fake.clone()), None);
+        chat.update(cx, |chat, _| chat.upload_options.max_long_edge = edge);
+        let png = png_attachment(width, height).bytes.to_vec();
+        cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
+            ImageFormat::Png,
+            png,
+        )));
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        (fake, chat, input, cx)
+    }
+
+    fn lines(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> [String; 2] {
+        chat.read_with(cx, |chat, _| chat.upload_dialog_lines())
+            .expect("confirmation")
+    }
+
+    /// The width and height in the IHDR of the one PNG that was uploaded.
+    fn sent_dimensions(fake: &FakeUploader) -> (u32, u32) {
+        let [bytes] = &fake.uploaded_bytes()[..] else {
+            panic!("one upload");
+        };
+        let side = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        (side(16), side(20))
+    }
+
+    #[gpui::test]
+    fn the_confirmation_starts_from_the_saved_size_and_sends_what_it_shows(
+        cx: &mut TestAppContext,
+    ) {
+        let (fake, chat, input, cx) = offer_picture(cx, Some(800), 1600, 400);
+        let [original, result] = lines(&chat, cx);
+        assert!(
+            original.starts_with("Original: 1600 × 400 px"),
+            "{original}"
+        );
+        assert!(result.starts_with("To be sent: 800 × 200 px"), "{result}");
+        accept(cx);
+        assert_eq!(sent_dimensions(&fake), (800, 200));
+        assert_eq!(draft(&input, cx), URL);
+    }
+
+    #[gpui::test]
+    fn a_choice_in_the_confirmation_is_for_this_upload_only(cx: &mut TestAppContext) {
+        let (fake, chat, _, cx) = offer_picture(cx, Some(800), 1600, 400);
+        chat.update(cx, |chat, cx| {
+            chat.choose_upload(|options| options.max_long_edge = Some(1280), cx)
+        });
+        // Until the new size is made there is no length and nothing to send.
+        let [_, result] = lines(&chat, cx);
+        assert!(result.contains("not known yet"), "{result}");
+        chat.update_in(cx, |chat, window, cx| {
+            chat.confirm_upload_dialog(window, cx)
+        });
+        assert!(asked(&chat, cx).is_some());
+        // A choice made while converting is the one that is shown and sent.
+        chat.update(cx, |chat, cx| {
+            chat.choose_upload(|options| options.max_long_edge = None, cx)
+        });
+        cx.run_until_parked();
+        let [_, result] = lines(&chat, cx);
+        assert!(result.starts_with("To be sent: 1600 × 400 px"), "{result}");
+        let saved = chat.read_with(cx, |chat, _| chat.upload_options);
+        assert_eq!(saved.max_long_edge, Some(800));
+        accept(cx);
+        assert_eq!(sent_dimensions(&fake), (1600, 400));
+        // The next confirmation starts from the settings again.
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        let [_, result] = lines(&chat, cx);
+        assert!(result.starts_with("To be sent: 800 × 200 px"), "{result}");
+    }
+
+    #[gpui::test]
+    fn cancelling_while_converting_sends_nothing(cx: &mut TestAppContext) {
+        let (fake, chat, input, cx) = offer_picture(cx, Some(800), 1600, 400);
+        chat.update_in(cx, |chat, window, cx| {
+            chat.choose_upload(|options| options.max_long_edge = Some(1280), cx);
+            chat.cancel_upload_dialog(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(asked(&chat, cx).is_none());
+        assert_eq!(fake.calls(), 0);
+        assert_eq!(draft(&input, cx), "");
+        assert!(chat.read_with(cx, |chat, _| chat.attachments.uploading().is_none()));
+    }
+
+    #[gpui::test]
+    fn the_dropdowns_convert_again_and_write_no_setting(cx: &mut TestAppContext) {
+        let mut settings = crate::settings_with_channels("#a");
+        settings.image_upload.max_long_edge = Some(800);
+        let file = crate::settings_file::TestFile::with(&settings);
+        let (_, chat, _, cx) = offer_picture(cx, Some(800), 1600, 400);
+        // Tab goes from Upload round to the size; its list opens on Enter and
+        // 1280 px is above 800 px.
+        cx.simulate_keystrokes("tab enter up enter");
+        cx.run_until_parked();
+        let [_, result] = lines(&chat, cx);
+        assert!(result.starts_with("To be sent: 1280 × 320 px"), "{result}");
+        // The quality's list: 90% is chosen, 85% is above it.
+        cx.simulate_keystrokes("tab enter up enter");
+        cx.run_until_parked();
+        let chosen = chat.read_with(cx, |chat, _| chat.upload_dialog.as_ref().unwrap().options);
+        assert_eq!(
+            (chosen.max_long_edge, chosen.jpeg_quality),
+            (Some(1280), 85)
+        );
+        let saved = crate::settings_file::load().unwrap().unwrap().image_upload;
+        assert_eq!((saved.max_long_edge, saved.jpeg_quality), (Some(800), 90));
+        drop(file);
+    }
+
+    #[gpui::test]
+    fn a_large_png_with_a_comment_shows_its_original_size(cx: &mut TestAppContext) {
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+
+        let fake = Arc::new(FakeUploader::roomy_public_image_host(URL));
+        let (chat, _, _, cx) = open_chat(cx, Some(fake), None);
+        chat.update(cx, |chat, _| chat.upload_options.max_long_edge = None);
+        // Stored uncompressed, so that the file is large (over 16 MiB).
+        let mut png = Vec::new();
+        let encoder =
+            PngEncoder::new_with_quality(&mut png, CompressionType::Uncompressed, FilterType::Sub);
+        image::RgbImage::new(2800, 2300)
+            .write_with_encoder(encoder)
+            .unwrap();
+        assert!(png.len() > 16 * 1024 * 1024);
+        // A short tEXt after IHDR; its checksum is not read, as it is
+        // stripped before anything decodes the file.
+        let text = b"\0\0\0\x0ftEXtComment\0holiday\0\0\0\0";
+        png.splice(33..33, text.iter().copied());
+        cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
+            ImageFormat::Png,
+            png,
+        )));
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        let [original, result] = lines(&chat, cx);
+        assert!(
+            original.starts_with("Original: 2800 × 2300 px"),
+            "{original}"
+        );
+        assert!(result.starts_with("To be sent: 2800 × 2300 px"), "{result}");
+    }
+
+    #[gpui::test]
+    fn escape_cancels_the_confirmation(cx: &mut TestAppContext) {
+        let (fake, chat, input, cx) = offer_picture(cx, None, 40, 20);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(asked(&chat, cx).is_none());
+        assert_eq!(fake.calls(), 0);
+        // The draft has the keyboard again.
+        cx.simulate_input("back");
+        assert_eq!(draft(&input, cx), "back");
+    }
+
+    #[gpui::test]
+    fn an_image_that_cannot_be_resized_waits_for_another_choice(cx: &mut TestAppContext) {
+        let fake = Arc::new(FakeUploader::roomy_public_image_host(URL));
+        let (chat, _, _, cx) = open_chat(cx, Some(fake.clone()), None);
+        chat.update(cx, |chat, _| chat.upload_options.max_long_edge = Some(800));
+        let mut gif = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(1000, 10)
+            .write_to(&mut gif, image::ImageFormat::Gif)
+            .unwrap();
+        cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
+            ImageFormat::Gif,
+            gif.into_inner(),
+        )));
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        let reason = refusal(&chat, cx);
+        assert!(reason.contains("GIF images cannot be resized"), "{reason}");
+        let [original, result] = lines(&chat, cx);
+        assert!(original.starts_with("Original: 1000 × 10 px"), "{original}");
+        assert_eq!(result, "To be sent: nothing");
+        accept(cx);
+        assert_eq!(fake.calls(), 0, "not sent at its own size instead");
+        chat.update(cx, |chat, cx| {
+            chat.choose_upload(|options| options.max_long_edge = None, cx)
+        });
+        cx.run_until_parked();
+        accept(cx);
+        assert_eq!(fake.calls(), 1);
+    }
+
+    #[test]
+    fn a_heics_size_comes_from_its_converter() {
+        let fake = FakeUploader::roomy_public_image_host(URL);
+        let jpeg = b"\xff\xd8\xff\xda\x00\x02\x01\xff\xd9";
+        let preview = super::preview(&fake, heic_attachment(), to_edge(800), |_, _| {
+            Some((jpeg.to_vec(), (4032, 3024)))
+        });
+        assert_eq!(preview.original, Some((4032, 3024)));
+        assert_eq!(preview.made.map(|(_, length)| length), Some(jpeg.len()));
+        assert!(preview.ready.is_ok());
+        let failed = super::preview(&fake, heic_attachment(), to_edge(800), |_, _| None);
+        assert_eq!((failed.original, failed.made), (None, None));
+        assert!(matches!(failed.ready, Err(UploadFailure::NotSent(_))));
+        assert_eq!(fake.calls(), 0, "a preview sends nothing");
+    }
+
+    #[test]
+    fn a_tiff_preview_is_the_png_payload_the_host_receives() {
+        use cayenchat_model::attachment::{Attachment, AttachmentSource, ImageFormat};
+        use image::ImageEncoder;
+
+        let mut tiff = std::io::Cursor::new(Vec::new());
+        image::codecs::tiff::TiffEncoder::new(&mut tiff)
+            .write_image(&[7], 1, 1, image::ExtendedColorType::L8)
+            .unwrap();
+        let attachment = Attachment::image(
+            Some("photo.tiff"),
+            tiff.into_inner(),
+            AttachmentSource::Drop,
+        )
+        .unwrap();
+        let fake = FakeUploader::roomy_public_image_host(URL);
+        let preview = super::preview(&fake, attachment, Options::default(), |_, _| None);
+        let ready = preview.ready.unwrap();
+        assert_eq!(ready.format, ImageFormat::Png);
+        fake.upload(&ready).unwrap();
+        let [body] = &fake.sent_bodies()[..] else {
+            panic!("one public-host request");
+        };
+        assert!(
+            body.windows(ready.bytes.len())
+                .any(|part| part == &ready.bytes[..])
+        );
     }
 }

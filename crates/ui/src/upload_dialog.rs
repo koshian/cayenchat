@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The confirmation before an image leaves the computer, drawn in the chat
+//! window (#1332).
+//!
+//! It starts from the saved longest side and JPEG quality; changing them here
+//! is for this upload alone and writes no setting. The image is converted in
+//! the background for the choices shown, and what that made is what the dialog
+//! describes and what Upload sends: nothing is converted again, and Upload does
+//! nothing until there is such a result. One conversion runs at a time: choices
+//! made meanwhile are converted when it ends. Cancel (or Escape) sends nothing.
+
+use std::sync::Arc;
+
+use cayenchat_app::attachments::UploadFailure;
+use cayenchat_media::resize::Options;
+use cayenchat_model::{
+    attachment::{Attachment, format_size},
+    display,
+};
+use cayenchat_storage::{MIN_UPLOAD_JPEG_QUALITY, UPLOAD_JPEG_QUALITY_STEP, UPLOAD_LONG_EDGES};
+use cayenchat_upload::ExternalUploader;
+use gpui::{prelude::*, *};
+use gpui_component::select::{Select, SelectEvent, SelectState};
+
+use crate::{
+    ChatWindow, FindInLog, FocusNextField, FocusPreviousField, button_order, dialog, heic,
+    image_upload::{self, Preview},
+    localization::Key,
+    settings_theme, theme,
+};
+
+const BOX_WIDTH: Pixels = px(460.);
+const SELECT_WIDTH: Pixels = px(240.);
+const LABEL_WIDTH: Pixels = px(140.);
+/// Most characters of the file name shown.
+const NAME_CHARS: usize = 80;
+
+type Choices = Entity<SelectState<Vec<SharedString>>>;
+
+pub(crate) struct UploadDialog {
+    uploader: Arc<dyn ExternalUploader>,
+    provider: String,
+    attachment: Attachment,
+    /// The choices of this upload.
+    pub(crate) options: Options,
+    sizes: Choices,
+    qualities: Choices,
+    /// The size of the chosen image, once read.
+    pub(crate) original: Option<(u32, u32)>,
+    /// The dimensions and length of what was made for `options`.
+    pub(crate) made: Option<(Option<(u32, u32)>, usize)>,
+    /// What Upload sends, or why nothing can be; `None` while converting.
+    pub(crate) ready: Option<Result<Attachment, UploadFailure>>,
+    /// The running conversion. Closing the dialog drops it with its result.
+    converting: Option<Task<()>>,
+    cancel: FocusHandle,
+    confirm: FocusHandle,
+    previous: Option<FocusHandle>,
+    focus_pending: bool,
+    _subscriptions: [Subscription; 2],
+}
+
+/// The longest sides offered; the original size comes first.
+fn long_edges() -> impl Iterator<Item = Option<u32>> {
+    std::iter::once(None).chain(UPLOAD_LONG_EDGES.map(Some))
+}
+
+fn qualities() -> impl Iterator<Item = u8> {
+    (MIN_UPLOAD_JPEG_QUALITY..=100).step_by(UPLOAD_JPEG_QUALITY_STEP.into())
+}
+
+impl ChatWindow {
+    /// Asks about `attachment`, which the attachment flow is holding.
+    pub(crate) fn open_upload_dialog(
+        &mut self,
+        uploader: Arc<dyn ExternalUploader>,
+        provider: String,
+        attachment: Attachment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        settings_theme::ensure_kit(cx);
+        let options = self.upload_options;
+        let labels: Vec<SharedString> = long_edges()
+            .map(|edge| match edge {
+                Some(edge) => format!("{edge} px").into(),
+                None => self.i18n.text(Key::ImageMaxLongEdgeOriginal).into(),
+            })
+            .collect();
+        let at = long_edges().position(|edge| edge == options.max_long_edge);
+        let sizes = cx.new(|cx| {
+            let at = at.map(|row| gpui_component::IndexPath::default().row(row));
+            SelectState::new(labels, at, window, cx)
+        });
+        let labels: Vec<SharedString> = qualities()
+            .map(|quality| format!("{quality}%").into())
+            .collect();
+        let at = qualities().position(|quality| quality == options.jpeg_quality);
+        let quality = cx.new(|cx| {
+            let at = at.map(|row| gpui_component::IndexPath::default().row(row));
+            SelectState::new(labels, at, window, cx)
+        });
+        let subscriptions = [
+            cx.subscribe(&sizes, |this, sizes, _: &SelectEvent<_>, cx| {
+                let row = sizes.read(cx).selected_index(cx).map(|at| at.row);
+                if let Some(edge) = row.and_then(|row| long_edges().nth(row)) {
+                    this.choose_upload(|options| options.max_long_edge = edge, cx);
+                }
+            }),
+            cx.subscribe(&quality, |this, quality, _: &SelectEvent<_>, cx| {
+                let row = quality.read(cx).selected_index(cx).map(|at| at.row);
+                if let Some(quality) = row.and_then(|row| qualities().nth(row)) {
+                    this.choose_upload(|options| options.jpeg_quality = quality, cx);
+                }
+            }),
+        ];
+        self.server_menu = None;
+        self.member_menu = None;
+        self.channel_menu = None;
+        self.log_menu = None;
+        self.upload_dialog = Some(UploadDialog {
+            uploader,
+            provider,
+            attachment,
+            options,
+            sizes,
+            qualities: quality,
+            original: None,
+            made: None,
+            ready: None,
+            converting: None,
+            cancel: cx.focus_handle().tab_stop(true),
+            confirm: cx.focus_handle().tab_stop(true),
+            previous: window.focused(cx),
+            focus_pending: true,
+            _subscriptions: subscriptions,
+        });
+        self.convert_upload(cx);
+    }
+
+    /// A choice made in the dialog, for this upload only.
+    pub(crate) fn choose_upload(
+        &mut self,
+        change: impl FnOnce(&mut Options),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = self.upload_dialog.as_mut() else {
+            return;
+        };
+        let before = dialog.options;
+        change(&mut dialog.options);
+        if dialog.options != before {
+            dialog.made = None;
+            dialog.ready = None;
+            if dialog.converting.is_none() {
+                self.convert_upload(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn convert_upload(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.upload_dialog.as_mut() else {
+            return;
+        };
+        let uploader = dialog.uploader.clone();
+        let attachment = dialog.attachment.clone();
+        let options = dialog.options;
+        let converted = cx.background_spawn(async move {
+            image_upload::preview(&*uploader, attachment, options, heic::to_jpeg)
+        });
+        dialog.converting = Some(cx.spawn(async move |this, cx| {
+            let preview = converted.await;
+            let _ = this.update(cx, |this, cx| this.upload_converted(options, preview, cx));
+        }));
+        cx.notify();
+    }
+
+    fn upload_converted(&mut self, options: Options, preview: Preview, cx: &mut Context<Self>) {
+        let Some(dialog) = self.upload_dialog.as_mut() else {
+            return;
+        };
+        dialog.converting = None;
+        dialog.original = preview.original.or(dialog.original);
+        if dialog.options != options {
+            self.convert_upload(cx);
+            return;
+        }
+        dialog.made = preview.made;
+        dialog.ready = Some(preview.ready);
+        cx.notify();
+    }
+
+    /// Sends what the dialog describes; nothing while there is no such thing.
+    pub(crate) fn confirm_upload_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ready = self
+            .upload_dialog
+            .as_ref()
+            .is_some_and(|dialog| matches!(dialog.ready, Some(Ok(_))));
+        if !ready {
+            return;
+        }
+        let Some(dialog) = self.upload_dialog.take() else {
+            return;
+        };
+        if let Some(handle) = &dialog.previous {
+            window.focus(handle, cx);
+        }
+        self.open_next_notice(window, cx);
+        if let Some(Ok(attachment)) = dialog.ready {
+            self.start_upload(dialog.uploader, attachment, window, cx);
+        }
+    }
+
+    /// Closes the dialog; nothing is uploaded and the draft stays as it is.
+    pub(crate) fn cancel_upload_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.upload_dialog.take() {
+            self.attachments.decline();
+            if let Some(handle) = dialog.previous {
+                window.focus(&handle, cx);
+            }
+            self.open_next_notice(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Tab / Shift+Tab through the choices and the buttons.
+    fn step_upload_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.upload_dialog.as_ref() else {
+            return;
+        };
+        let order = [
+            dialog.sizes.focus_handle(cx),
+            dialog.qualities.focus_handle(cx),
+            dialog.cancel.clone(),
+            dialog.confirm.clone(),
+        ];
+        let step = if forward { 1 } else { order.len() - 1 };
+        let at = order.iter().position(|handle| handle.is_focused(window));
+        window.focus(&order[at.map_or(0, |at| (at + step) % order.len())], cx);
+    }
+
+    /// "5712 × 4284 px, 3.2 MB", or the length alone.
+    fn image_description(dimensions: Option<(u32, u32)>, length: usize) -> String {
+        match dimensions {
+            Some((width, height)) => {
+                format!("{width} × {height} px, {}", format_size(length))
+            }
+            None => format_size(length),
+        }
+    }
+
+    /// The dialog's title and what it says the upload means.
+    pub(crate) fn upload_dialog_question(&self) -> Option<[String; 2]> {
+        let dialog = self.upload_dialog.as_ref()?;
+        let name = display::shown_line(&dialog.attachment.name, Some(NAME_CHARS));
+        Some([
+            self.i18n.upload_confirm_title(&dialog.provider),
+            self.i18n.upload_confirm_detail(&name, &dialog.provider),
+        ])
+    }
+
+    /// The lines saying what was chosen and what would be sent.
+    pub(crate) fn upload_dialog_lines(&self) -> Option<[String; 2]> {
+        let dialog = self.upload_dialog.as_ref()?;
+        let original = Self::image_description(dialog.original, dialog.attachment.bytes.len());
+        let result = match (&dialog.ready, dialog.made) {
+            (None, _) => self.i18n.text(Key::UploadDialogProcessing),
+            (_, Some((dimensions, length))) => Self::image_description(dimensions, length),
+            (_, None) => self.i18n.text(Key::UploadDialogNothing),
+        };
+        Some([
+            self.i18n.upload_dialog_original(&original),
+            self.i18n.upload_dialog_result(&result),
+        ])
+    }
+
+    /// Why nothing can be sent as chosen.
+    pub(crate) fn upload_dialog_error(&self) -> Option<String> {
+        let dialog = self.upload_dialog.as_ref()?;
+        let failure = dialog.ready.as_ref()?.as_ref().err()?.clone();
+        Some(image_upload::upload_failure_text(
+            &dialog.provider,
+            failure,
+            &self.i18n,
+        ))
+    }
+
+    pub(crate) fn render_upload_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let dialog = self.upload_dialog.as_mut()?;
+        if dialog.focus_pending {
+            dialog.focus_pending = false;
+            window.focus(&dialog.confirm, cx);
+        }
+        let theme = theme::current(cx);
+        let [original, result] = self.upload_dialog_lines()?;
+        let error = self.upload_dialog_error();
+        let [title, detail] = self.upload_dialog_question()?;
+        let dialog = self.upload_dialog.as_ref()?;
+        let ready = matches!(dialog.ready, Some(Ok(_)));
+        let confirm = dialog::confirm_button(
+            "upload-dialog-confirm",
+            self.i18n.text(Key::UploadConfirm),
+            &dialog.confirm,
+            &theme,
+            |this, window, cx| this.confirm_upload_dialog(window, cx),
+            cx,
+        )
+        .when(!ready, |button| button.opacity(0.5).cursor_default());
+        let cancel = dialog::cancel_button(
+            "upload-dialog-cancel",
+            self.i18n.text(Key::Cancel),
+            &dialog.cancel,
+            &theme,
+            |this, window, cx| this.cancel_upload_dialog(window, cx),
+            cx,
+        );
+        let choice = |label: Key, select: &Choices| {
+            let label = self.i18n.text(label);
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().w(LABEL_WIDTH).child(label.clone()))
+                .child(
+                    div().w(SELECT_WIDTH).child(
+                        Select::new(select)
+                            .accessibility_label(label)
+                            .w(SELECT_WIDTH),
+                    ),
+                )
+        };
+        let height = (window.viewport_size().height - px(32.)).max(px(0.));
+        Some(
+            dialog::overlay("upload-dialog", &theme)
+                .key_context("UploadDialog")
+                .on_action(cx.listener(|this, _: &FocusNextField, window, cx| {
+                    this.step_upload_focus(true, window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &FocusPreviousField, window, cx| {
+                    this.step_upload_focus(false, window, cx);
+                }))
+                .on_action(|_: &FindInLog, _, cx| cx.stop_propagation())
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.cancel_upload_dialog(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    dialog::dialog_box(&theme)
+                        .id("upload-dialog-box")
+                        .debug_selector(|| "upload-dialog-box".into())
+                        .w(dialog::box_width(BOX_WIDTH, window))
+                        .max_h(height)
+                        .overflow_y_scroll()
+                        .child(div().font_weight(FontWeight::BOLD).child(title))
+                        .child(div().child(detail))
+                        .child(div().child(original))
+                        .child(choice(Key::ImageMaxLongEdge, &dialog.sizes))
+                        .child(choice(Key::ImageJpegQuality, &dialog.qualities))
+                        .child(div().child(self.i18n.text(Key::UploadDialogOnce)))
+                        .child(div().child(result))
+                        .when_some(error, |d, error| {
+                            d.child(div().text_color(theme.warning).child(error))
+                        })
+                        .child(
+                            button_order::row(div().flex().gap_2())
+                                .child(confirm)
+                                .child(cancel),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}

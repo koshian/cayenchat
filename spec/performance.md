@@ -1801,7 +1801,10 @@ for it. Not measured: ImageIO, WIC, grid images.
 ## Upload resize (2026-12-08, #1331)
 
 `media::resize::shrink` runs on the background executor under the decode gate,
-once per confirmed upload; nothing is on a message, event or frame path. It
+once for each choice the upload confirmation converts (#1332; one at a time per
+confirmation, so choices made meanwhile cost one more conversion, not one
+each); nothing is on a message, event or frame path. The confirmation keeps the
+result (at most one attachment beside the original) and sends it as it is. It
 decodes with `Limits::own_file`, scales with a box filter straight into the
 smaller picture, turns that and encodes it. A picture within the longest side
 has only its header read.

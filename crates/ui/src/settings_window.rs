@@ -2464,11 +2464,13 @@ impl ChatWindow {
         let toolbar_changed = previous.show_toolbar != saved.show_toolbar;
         let show_toolbar = saved.show_toolbar;
         let provider = saved.image_upload.provider.clone();
+        let upload_options = crate::image_upload::saved_options(&saved.image_upload);
         let shorten_amazon_urls = saved.shorten_amazon_urls;
         let confirm_multiline_paste = saved.confirm_multiline_paste;
         let rules = notification_rules(&saved.notifications);
         {
             owner.image_provider = provider;
+            owner.upload_options = upload_options;
             owner.confirm_quit = confirm_quit;
             owner.confirm_server_dblclick_disconnect = saved.confirm_server_dblclick_disconnect;
             owner.confirm_channel_dblclick_part = saved.confirm_channel_dblclick_part;

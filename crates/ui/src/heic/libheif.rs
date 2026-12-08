@@ -103,7 +103,7 @@ impl<T: Copy> Drop for Owned<T> {
     }
 }
 
-pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<Vec<u8>> {
+pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<super::Converted> {
     let api = api()?;
     // SAFETY: no arguments; NULL means failure.
     let context = unsafe { (api.heif_context_alloc)() };
@@ -228,7 +228,7 @@ pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<Vec<u8>> {
         let small = imageops::thumbnail(&pixels, small_width, small_height);
         encoder.encode_image(&small).ok()?;
     }
-    Some(jpeg)
+    Some((jpeg, (width, height)))
 }
 
 /// The pixel bytes of each row of a plane. The padding that follows them up to
@@ -298,7 +298,11 @@ mod tests {
 
     /// The conversion at the original size.
     fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
-        super::to_jpeg(bytes, Options::default())
+        shrunk(bytes, Options::default())
+    }
+
+    fn shrunk(bytes: &[u8], options: Options) -> Option<Vec<u8>> {
+        super::to_jpeg(bytes, options).map(|(jpeg, _)| jpeg)
     }
 
     fn contains(bytes: &[u8], part: &[u8]) -> bool {
@@ -415,7 +419,7 @@ mod tests {
             max_long_edge: Some(64),
             jpeg_quality: 90,
         };
-        let jpeg = super::to_jpeg(ROTATED_GPS, options).expect("libheif reads HEIC");
+        let jpeg = shrunk(ROTATED_GPS, options).expect("libheif reads HEIC");
         assert!(!contains(&jpeg, b"Exif"));
         let image = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
             .unwrap()

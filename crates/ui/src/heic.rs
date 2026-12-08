@@ -29,13 +29,30 @@ use libheif as system;
 /// No converter for this system.
 #[cfg(not(any(target_os = "macos", target_os = "windows", unix_desktop)))]
 mod system {
-    pub(super) fn to_jpeg(_bytes: &[u8], _options: super::Options) -> Option<Vec<u8>> {
+    pub(super) fn to_jpeg(_bytes: &[u8], _options: super::Options) -> Option<super::Converted> {
         None
     }
 }
 
-pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<Vec<u8>> {
-    in_decode_gate(|| system::to_jpeg(bytes, options))
+/// The JPEG, and the width and height of the picture it was made from.
+pub(crate) type Converted = (Vec<u8>, (u32, u32));
+
+pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<Converted> {
+    let (jpeg, source) = in_decode_gate(|| system::to_jpeg(bytes, options))?;
+    // ImageIO states the size before the picture is turned.
+    let source = upright(source, cayenchat_media::resize::dimensions(&jpeg));
+    Some((jpeg, source))
+}
+
+/// `source` with its sides the way round they are in `shown`, a picture made
+/// from it. A square `shown` says nothing about that.
+fn upright(source: (u32, u32), shown: Option<(u32, u32)>) -> (u32, u32) {
+    match shown {
+        Some((width, height)) if width != height && (width > height) != (source.0 > source.1) => {
+            (source.1, source.0)
+        }
+        _ => source,
+    }
 }
 
 /// Runs `convert` as the process's one decode at a time (`media::decode`), so
@@ -84,7 +101,15 @@ mod tests {
         time::Duration,
     };
 
-    use super::{in_decode_gate, within_limits};
+    use super::{in_decode_gate, upright, within_limits};
+
+    #[test]
+    fn the_source_size_is_turned_like_the_picture_made_from_it() {
+        assert_eq!(upright((4032, 3024), Some((1536, 2048))), (3024, 4032));
+        assert_eq!(upright((3024, 4032), Some((1536, 2048))), (3024, 4032));
+        assert_eq!(upright((4032, 3024), Some((800, 800))), (4032, 3024));
+        assert_eq!(upright((4032, 3024), None), (4032, 3024));
+    }
 
     #[test]
     fn conversions_run_one_at_a_time() {

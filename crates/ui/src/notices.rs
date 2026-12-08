@@ -220,7 +220,7 @@ impl ChatWindow {
     /// Opens the next waiting notice unless a dialog is already open: that
     /// one is not replaced, and this runs again when it closes.
     pub(crate) fn open_next_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.prompt_open {
+        if self.prompt_open || self.upload_dialog.is_some() {
             return;
         }
         let Some(notice) = self.notices.take_next() else {

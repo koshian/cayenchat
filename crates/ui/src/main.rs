@@ -109,6 +109,7 @@ mod translate_pair;
 mod translate_panel;
 mod translation;
 mod translation_settings;
+mod upload_dialog;
 mod wake;
 mod wallpaper_crop;
 mod whois;
@@ -1228,6 +1229,10 @@ struct ChatWindow {
     attachments: AttachmentFlow,
     /// Configured image hosting provider ID (IRC external uploads).
     image_provider: Option<String>,
+    /// The saved size and JPEG quality, where the upload confirmation starts.
+    upload_options: cayenchat_media::resize::Options,
+    /// The question before an image is uploaded.
+    upload_dialog: Option<upload_dialog::UploadDialog>,
     /// Replaces the configured uploader; tests use a fake one.
     uploader_override: Option<Arc<dyn cayenchat_upload::ExternalUploader>>,
     notifier: Notifier,
@@ -1813,6 +1818,8 @@ impl ChatWindow {
             translation: translation::Translations::new(),
             theme_mode: saved.theme,
             image_provider: saved.image_upload.provider.clone(),
+            upload_options: image_upload::saved_options(&saved.image_upload),
+            upload_dialog: None,
             notification_rules: notification_rules(&saved.notifications),
             previews: previews::Previews::new(saved.appearance.image_previews),
             avatars: avatars::Avatars::new(saved.servers.iter().any(|p| p.user_avatars)),
@@ -5383,6 +5390,7 @@ impl ChatWindow {
             || self.part_prompt.is_some()
             || self.disconnect_prompt.is_some()
             || self.paste_prompt.is_some()
+            || self.upload_dialog.is_some()
             || self.translate_dialog.is_some()
             || self.member_prompt.is_some()
             || !self.nick_prompts.is_empty()
@@ -5581,6 +5589,9 @@ impl ChatWindow {
     }
 
     fn dispatch(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self.upload_dialog.is_some() {
+            return;
+        }
         self.dispatch_keeping_focus(command, window, cx);
         window.focus(&self.inputs[&self.state.selection()].focus_handle(cx), cx);
     }
@@ -5593,6 +5604,11 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Navigation and other commands can be dispatched from shortcuts or
+        // pane controls before the overlay gets keyboard focus.
+        if self.upload_dialog.is_some() {
+            return;
+        }
         self.server_menu = None;
         self.member_menu = None;
         self.channel_menu = None;
@@ -9343,6 +9359,7 @@ impl ChatWindow {
         }
         let paste_prompt = self.render_paste_prompt(window, cx);
         let translate_dialog = self.render_translate_dialog(window, cx);
+        let upload_dialog = self.render_upload_dialog(window, cx);
         let transfer_dialog = self.render_transfer_dialog(window, cx);
         let setup_wizard = self.render_setup_wizard(window, cx);
         div()
@@ -9459,6 +9476,7 @@ impl ChatWindow {
             .when_some(disconnect_prompt, |d, dialog| d.child(dialog))
             .when_some(paste_prompt, |d, dialog| d.child(dialog))
             .when_some(translate_dialog, |d, dialog| d.child(dialog))
+            .when_some(upload_dialog, |d, dialog| d.child(dialog))
             .when_some(setup_wizard, |d, dialog| d.child(dialog))
             .when_some(transfer_dialog, |d, dialog| d.child(dialog))
             .when_some(quit_dialog, |d, dialog| d.child(dialog))
@@ -11477,6 +11495,8 @@ fn fixed_bindings(channel_modifier: ChannelNumberModifier, cx: &App) -> Vec<KeyB
             FocusPreviousField,
             Some("PasteDialog > TextInput"),
         ),
+        KeyBinding::new("tab", FocusNextField, Some("UploadDialog")),
+        KeyBinding::new("shift-tab", FocusPreviousField, Some("UploadDialog")),
         KeyBinding::new(secondary!(","), OpenSettings, None),
         // Replaced by F3 under the Emacs key theme on Linux (see
         // `rebind_shortcuts`).

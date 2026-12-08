@@ -68,38 +68,45 @@ fn network_error(error: &ureq::Error) -> String {
     }
 }
 
+/// The format and bytes `provider` gets for `attachment`: without the
+/// metadata for a [`public_image_host`](ProviderInfo::public_image_host), or
+/// nothing when that cannot be removed. The size limit is not judged here, so
+/// a confirmation can say how large an image over it is.
+pub fn outgoing<'a>(
+    provider: &ProviderInfo,
+    attachment: &'a Attachment,
+) -> Result<(ImageFormat, Cow<'a, [u8]>), UploadError> {
+    if !provider.public_image_host {
+        return Ok((attachment.format, Cow::Borrowed(&attachment.bytes[..])));
+    }
+    let bytes = strip_metadata(&attachment.bytes)?;
+    // Of what is sent: stripping turns a BMP or TIFF into a PNG.
+    let format = ImageFormat::sniff(&bytes).unwrap_or(attachment.format);
+    Ok((format, Cow::Owned(bytes)))
+}
+
 /// Encodes text `fields` followed by the attachment as file field `file`.
 /// Returns the Content-Type header and the body. The boundary is chosen so it
 /// does not occur in the image data.
 ///
-/// This is the gate for what leaves the computer: for a
-/// [`public_image_host`](ProviderInfo::public_image_host) the image goes
-/// without its metadata and as `image.<ext>` (`avatar.<ext>` for the avatar
-/// editor's own encoding), or not at all. No provider is sent more than its
-/// `max_bytes`.
+/// This is the gate for what leaves the computer: the image is what
+/// [`outgoing`] gives, named `image.<ext>` (`avatar.<ext>` for the avatar
+/// editor's own encoding) for a
+/// [`public_image_host`](ProviderInfo::public_image_host). No provider is
+/// sent more than its `max_bytes`.
 pub(crate) fn multipart(
     provider: &ProviderInfo,
     fields: &[(&str, &str)],
     file: &str,
     attachment: &Attachment,
 ) -> Result<(String, Vec<u8>), UploadError> {
-    let (filename, format, bytes) = if provider.public_image_host {
-        let bytes = strip_metadata(&attachment.bytes)?;
-        // Of what is sent: stripping turns a BMP or TIFF into a PNG.
-        let format = ImageFormat::sniff(&bytes).unwrap_or(attachment.format);
+    let (format, bytes) = outgoing(provider, attachment)?;
+    let filename = if provider.public_image_host {
         // Chosen here, never taken from the attachment's name.
         let stem = if attachment.avatar { "avatar" } else { "image" };
-        (
-            Cow::Owned(format!("{stem}.{}", format.extension())),
-            format,
-            Cow::Owned(bytes),
-        )
+        Cow::Owned(format!("{stem}.{}", format.extension()))
     } else {
-        (
-            Cow::Borrowed(attachment.name.as_str()),
-            attachment.format,
-            Cow::Borrowed(&attachment.bytes[..]),
-        )
+        Cow::Borrowed(attachment.name.as_str())
     };
     // Of what is sent: an image within the limit can be a PNG over it.
     if bytes.len() > provider.max_bytes {

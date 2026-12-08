@@ -897,7 +897,9 @@ impl SettingsWindow {
         let wanted = move |this: &Self| this.avatar_upload.is_uploading(id);
         // The editor has already made the avatar its size.
         let options = Default::default();
-        let upload = upload_in_background(uploader, job, options, crate::heic::to_jpeg, wanted, cx);
+        let to_jpeg =
+            |bytes: &[u8], options| crate::heic::to_jpeg(bytes, options).map(|(jpeg, _)| jpeg);
+        let upload = upload_in_background(uploader, job, options, to_jpeg, wanted, cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let Some(result) = upload.await else {

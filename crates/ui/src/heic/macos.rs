@@ -51,7 +51,7 @@ unsafe extern "C" {
 
 type Properties = CFDictionary<CFString, CFType>;
 
-pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<Vec<u8>> {
+pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<super::Converted> {
     let data = CFData::from_buffer(bytes);
     // SAFETY: the data is a live CFData; NULL options are allowed.
     let source =
@@ -136,7 +136,7 @@ pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<Vec<u8>> {
         );
         CGImageDestinationFinalize(destination.as_CFTypeRef())
     };
-    written.then(|| jpeg.bytes().to_vec())
+    written.then(|| (jpeg.bytes().to_vec(), (width, height)))
 }
 
 /// Takes ownership of the result of a Create function; `None` for NULL.
@@ -176,7 +176,11 @@ mod tests {
 
     /// The conversion at the original size.
     fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
-        super::to_jpeg(bytes, Options::default())
+        shrunk(bytes, Options::default())
+    }
+
+    fn shrunk(bytes: &[u8], options: Options) -> Option<Vec<u8>> {
+        super::to_jpeg(bytes, options).map(|(jpeg, _)| jpeg)
     }
 
     #[test]
@@ -185,7 +189,7 @@ mod tests {
             max_long_edge: Some(64),
             jpeg_quality: 90,
         };
-        let jpeg = super::to_jpeg(ROTATED_GPS, options).expect("ImageIO reads HEIC");
+        let jpeg = shrunk(ROTATED_GPS, options).expect("ImageIO reads HEIC");
         assert!(!has(&read(&jpeg), "{GPS}"));
         let image = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
             .unwrap()
