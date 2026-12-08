@@ -5720,3 +5720,33 @@ the original is never sent instead.
 - HEIC/HEIF are shrunk inside their conversion: ImageIO's thumbnail size, WIC's
   scaler, and a box filter over libheif's plane.
 - Decoding uses `Limits::own_file`, the limits for the user's own files (#1325).
+
+## D112 — One entry to the file choosers, typed paths where none opens (#1337)
+
+**Status:** Accepted
+
+- Choosing files, folders and save destinations goes through `ui`'s
+  `file_dialog`; `clippy.toml` disallows GPUI's path prompts elsewhere. An
+  answer is chosen, cancelled or failed to open. Every error, a dropped channel
+  included, is a failure; the kinds are not told apart, as what follows is the
+  same.
+- On Linux and FreeBSD a failure opens a dialog window where the path is typed
+  (`path_entry`), with the library's error as a detail. macOS and Windows show a
+  message of ours, never the library's.
+- A typed path is absolute (a leading `~` is the home folder). To open, it is an
+  existing item of the asked kind with an accepted extension. To save, its
+  folder exists, and only a regular file is replaced, after a question. One path
+  is entered even where several could be chosen.
+- **Not the portal alone:** GPUI's chooser there is only the XDG desktop
+  portal, which needs a D-Bus session bus, the portal and a backend with a file
+  chooser. Lightweight window managers, for example, may start none of them,
+  and settings export, image upload and the rest would then be impossible. The
+  `.deb` recommends the portal and a backend, but a recommendation can be
+  skipped and does not start a session bus.
+- **No built-in file browser:** listing and moving through folders, with its
+  keyboard and accessibility behavior, is much UI to maintain for desktops
+  missing a part, and a typed path is enough to finish the task. Reconsider it
+  if users find it is not. External choosers (zenity, kdialog) and path
+  completion are left out too.
+- Accepted limitation: GPUI reports a failing portal backend as a cancellation,
+  so no dialog follows it (#1344).
