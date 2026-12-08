@@ -135,7 +135,6 @@ impl ChatWindow {
             focus_pending: true,
             _subscriptions: subscriptions,
         });
-        self.prompt_open = true;
         self.convert_upload(cx);
     }
 
@@ -207,7 +206,6 @@ impl ChatWindow {
         if let Some(handle) = &dialog.previous {
             window.focus(handle, cx);
         }
-        self.prompt_open = false;
         self.open_next_notice(window, cx);
         if let Some(Ok(attachment)) = dialog.ready {
             self.start_upload(dialog.uploader, attachment, window, cx);
@@ -221,7 +219,6 @@ impl ChatWindow {
             if let Some(handle) = dialog.previous {
                 window.focus(&handle, cx);
             }
-            self.prompt_open = false;
             self.open_next_notice(window, cx);
         }
         cx.notify();

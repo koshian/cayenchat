@@ -58,6 +58,25 @@ pub(crate) fn limited_decoder<'a>(
     format: ImageFormat,
     limits: &Limits,
 ) -> image::ImageResult<(impl ImageDecoder + 'a, u64)> {
+    limited_decoder_with_raster(bytes, format, limits, true)
+}
+
+/// Constructs a decoder for header metadata without reserving pixel storage.
+/// The caller still supplies a finite budget for metadata and decoder setup.
+pub(crate) fn header_decoder<'a>(
+    bytes: &'a [u8],
+    format: ImageFormat,
+    limits: &Limits,
+) -> image::ImageResult<(impl ImageDecoder + 'a, u64)> {
+    limited_decoder_with_raster(bytes, format, limits, false)
+}
+
+fn limited_decoder_with_raster<'a>(
+    bytes: &'a [u8],
+    format: ImageFormat,
+    limits: &Limits,
+    reserve_raster: bool,
+) -> image::ImageResult<(impl ImageDecoder + 'a, u64)> {
     // `image`'s PNG decoder always inflates iCCP and compressed text chunks
     // while it constructs the decoder. We do not use those values for display,
     // so remove them before handing PNG data to it. The input copy and source
@@ -88,9 +107,12 @@ pub(crate) fn limited_decoder<'a>(
     }
     let (metadata_copy_bytes, raster_bytes) = png_reservations(&input, format)?;
     let metadata_copy_bytes = metadata_copy_bytes.saturating_add(ico_copy_bytes);
-    if metadata_copy_bytes.saturating_add(raster_bytes) > limits.max_decode_bytes {
+    let raster_bytes = if reserve_raster { raster_bytes } else { 0 };
+    let Some(remaining) =
+        decode_budget_remaining(limits.max_decode_bytes, metadata_copy_bytes, raster_bytes)
+    else {
         return Err(insufficient_memory());
-    }
+    };
 
     let stripped = match format {
         ImageFormat::Png => match strip_png_metadata(&input) {
@@ -104,11 +126,15 @@ pub(crate) fn limited_decoder<'a>(
     let mut decoder_limits = image::Limits::default();
     decoder_limits.max_image_width = Some(limits.max_source_side);
     decoder_limits.max_image_height = Some(limits.max_source_side);
-    decoder_limits.max_alloc = Some(limits.max_decode_bytes - metadata_copy_bytes - raster_bytes);
+    decoder_limits.max_alloc = Some(remaining);
     reader.limits(decoder_limits);
     reader
         .into_decoder()
         .map(|decoder| (decoder, metadata_copy_bytes))
+}
+
+fn decode_budget_remaining(budget: u64, metadata: u64, raster: u64) -> Option<u64> {
+    budget.checked_sub(metadata.checked_add(raster)?)
 }
 
 fn insufficient_memory() -> image::ImageError {
@@ -724,6 +750,13 @@ mod tests {
             png_raster_bytes(&ihdr_png(u32::MAX, u32::MAX, 16, 6), false),
             Some(u64::MAX)
         );
+    }
+
+    #[test]
+    fn decoder_budget_rejects_overflow_and_exhaustion() {
+        assert_eq!(decode_budget_remaining(10, 4, 6), Some(0));
+        assert_eq!(decode_budget_remaining(9, 4, 6), None);
+        assert_eq!(decode_budget_remaining(u64::MAX, u64::MAX, 1), None);
     }
 
     #[test]

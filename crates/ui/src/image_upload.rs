@@ -765,6 +765,20 @@ mod tests {
         CredentialStore,
         &'a mut VisualTestContext,
     ) {
+        open_chat_with_channels(cx, uploader, provider, "#a")
+    }
+
+    fn open_chat_with_channels<'a>(
+        cx: &'a mut TestAppContext,
+        uploader: Option<Arc<FakeUploader>>,
+        provider: Option<&str>,
+        channels: &str,
+    ) -> (
+        Entity<ChatWindow>,
+        Entity<TextInput>,
+        CredentialStore,
+        &'a mut VisualTestContext,
+    ) {
         let store = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
             CredentialBackendKind::System,
         )));
@@ -778,7 +792,7 @@ mod tests {
                 &cayenchat_storage::Appearance::default(),
             ))
         });
-        let mut settings = crate::settings_with_channels("#a");
+        let mut settings = crate::settings_with_channels(channels);
         settings.language = cayenchat_storage::Language::English;
         settings.image_upload.provider = provider.map(str::to_owned);
         // The test images are not whole pictures, so they are not resized.
@@ -1376,6 +1390,77 @@ mod tests {
         assert!(asked(&chat, cx).is_none());
         let feedback = chat.read_with(cx, |chat, _| chat.prompt_feedback.clone());
         assert!(feedback.is_none(), "{feedback:?}");
+    }
+
+    #[gpui::test]
+    fn a_notice_waits_for_the_upload_confirmation_to_close(cx: &mut TestAppContext) {
+        let fake = Arc::new(FakeUploader::succeeding(URL));
+        let (chat, _, _, cx) = open_chat(cx, Some(fake), None);
+        cx.write_to_clipboard(image_clipboard());
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        let selected = chat.read_with(cx, |chat, _| chat.state.selection());
+        chat.update_in(cx, |chat, window, cx| {
+            chat.dispatch_keeping_focus(cayenchat_app::Command::SelectServerAt(0), window, cx);
+        });
+        assert_eq!(
+            chat.read_with(cx, |chat, _| chat.state.selection()),
+            selected,
+            "commands do not change the conversation behind the dialog"
+        );
+        chat.update_in(cx, |chat, _, cx| {
+            assert!(
+                !chat.prompt_open,
+                "the upload dialog is not a native prompt"
+            );
+            chat.post_notice(
+                crate::notices::Notice {
+                    title: "Delayed notice".into(),
+                    detail: "A notice received during confirmation".into(),
+                },
+                crate::notices::Origin::Background,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt(), "notice waits behind the dialog");
+        dismiss(cx);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt(), "notice opens after cancellation");
+        cx.simulate_prompt_answer("Close");
+        cx.run_until_parked();
+        assert_eq!(asked(&chat, cx), None);
+    }
+
+    #[gpui::test]
+    fn upload_confirmation_consumes_search_and_channel_shortcuts(cx: &mut TestAppContext) {
+        let fake = Arc::new(FakeUploader::succeeding(URL));
+        let (chat, _, _, cx) = open_chat_with_channels(cx, Some(fake.clone()), None, "#a #b");
+        let original = chat.read_with(cx, |chat, _| chat.state.selection());
+
+        cx.write_to_clipboard(image_clipboard());
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-f escape");
+        cx.run_until_parked();
+        assert_eq!(asked(&chat, cx), None, "Escape closes the upload dialog");
+        assert_eq!(
+            chat.read_with(cx, |chat, _| chat.state.selection()),
+            original
+        );
+
+        cx.write_to_clipboard(image_clipboard());
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-2");
+        assert_eq!(
+            chat.read_with(cx, |chat, _| chat.state.selection()),
+            original
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(asked(&chat, cx), None, "Escape closes without uploading");
+        assert_eq!(fake.calls(), 0);
     }
 
     #[gpui::test]

@@ -94,12 +94,12 @@ pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let format = readable_format(bytes).ok()?;
     let _decoding = decode::gate();
     // Reading dimensions constructs a decoder but never expands its raster.
-    // Keep decoder construction bounded by the attachment itself while not
-    // applying the pixel budget that belongs to actual image decoding.
+    // Header and metadata parsing has its own finite budget; the raster
+    // budget belongs to actual image decoding and is not reserved here.
     let mut limits = Limits::own_file();
     limits.max_source_side = u32::MAX;
-    limits.max_decode_bytes = u64::MAX;
-    let (mut decoder, _) = decode::limited_decoder(bytes, format, &limits).ok()?;
+    limits.max_decode_bytes = 16 * 1024 * 1024;
+    let (mut decoder, _) = decode::header_decoder(bytes, format, &limits).ok()?;
     let (width, height) = decoder.dimensions();
     Some(match decoder.orientation().ok()? {
         Orientation::Rotate90

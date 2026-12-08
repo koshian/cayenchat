@@ -5589,6 +5589,9 @@ impl ChatWindow {
     }
 
     fn dispatch(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self.upload_dialog.is_some() {
+            return;
+        }
         self.dispatch_keeping_focus(command, window, cx);
         window.focus(&self.inputs[&self.state.selection()].focus_handle(cx), cx);
     }
@@ -5601,6 +5604,11 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Navigation and other commands can be dispatched from shortcuts or
+        // pane controls before the overlay gets keyboard focus.
+        if self.upload_dialog.is_some() {
+            return;
+        }
         self.server_menu = None;
         self.member_menu = None;
         self.channel_menu = None;
