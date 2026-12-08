@@ -2959,8 +2959,9 @@ dimmed instead when disabled.
 - **IRCv3**: the selected server's opt-ins only (it is per server, and the
   page names it); peer avatar sharing stops with it. Our own avatar URL is
   data, not an option, and stays.
-- **Image Upload**: provider None. The account token is a credential and is
-  kept; Disconnect stays its own button.
+- **Image Upload**: provider None, maximum long side 2048 px and JPEG quality
+  90% (#1330). The account token is a credential and is kept; Disconnect stays
+  its own button.
 - **Connection** has a single ordinary push button at the bottom right instead
   of separate Connect and Disconnect buttons (owner's request on #135, a
   layout matter; #178 corrected an over-literal toggle switch). It reads

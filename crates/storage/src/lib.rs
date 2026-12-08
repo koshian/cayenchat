@@ -2133,13 +2133,28 @@ pub struct ImageUpload {
     /// Added without a version change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_saved: Option<Vec<String>>,
+    /// Longest side in pixels of an uploaded image, one of
+    /// [`UPLOAD_LONG_EDGES`], or `None` (`null`) to keep the original size.
+    /// Added without a version change: files without it read as the default.
+    pub max_long_edge: Option<u32>,
+    /// Quality in percent for an upload that is encoded as JPEG,
+    /// [`MIN_UPLOAD_JPEG_QUALITY`] to 100 in steps of
+    /// [`UPLOAD_JPEG_QUALITY_STEP`]. Added without a version change.
+    pub jpeg_quality: u8,
 }
+
+/// The sizes offered for [`ImageUpload::max_long_edge`], besides the original.
+pub const UPLOAD_LONG_EDGES: [u32; 4] = [4096, 2048, 1280, 800];
+pub const MIN_UPLOAD_JPEG_QUALITY: u8 = 50;
+pub const UPLOAD_JPEG_QUALITY_STEP: u8 = 5;
 
 impl Default for ImageUpload {
     fn default() -> Self {
         Self {
             provider: None,
             token_saved: Some(Vec::new()),
+            max_long_edge: Some(2048),
+            jpeg_quality: 90,
         }
     }
 }
@@ -2169,6 +2184,20 @@ impl ImageUpload {
         }
         self.token_saved = Some(noted);
         true
+    }
+
+    /// A size that is not offered reads as the default; a quality moves to
+    /// the nearest offered step.
+    fn clean_conversion(&mut self) {
+        if self
+            .max_long_edge
+            .is_some_and(|edge| !UPLOAD_LONG_EDGES.contains(&edge))
+        {
+            self.max_long_edge = Self::default().max_long_edge;
+        }
+        let step = UPLOAD_JPEG_QUALITY_STEP;
+        let quality = self.jpeg_quality.clamp(MIN_UPLOAD_JPEG_QUALITY, 100);
+        self.jpeg_quality = (quality + step / 2) / step * step;
     }
 
     /// Settings files only ever hold provider IDs of the registry's size;
@@ -2597,6 +2626,7 @@ impl Settings {
         }
         self.servers.retain(|s| !s.host.trim().is_empty());
         self.image_upload.clean_notes();
+        self.image_upload.clean_conversion();
         for server in &mut self.servers {
             if !server.use_tls {
                 server.verify_tls_certificates = true;
@@ -4530,6 +4560,48 @@ mod tests {
         settings.image_upload.note_token("imgbb", true);
         save_to(&path, &settings).unwrap();
         assert_eq!(load_from(&path).unwrap(), Some(settings));
+    }
+
+    #[test]
+    fn upload_size_and_quality_default_for_old_settings_and_round_trip() {
+        let defaults = ImageUpload::default();
+        assert_eq!(defaults.max_long_edge, Some(2048));
+        assert_eq!(defaults.jpeg_quality, 90);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut value = serde_json::to_value(Settings::default()).unwrap();
+        let mut load = |upload: serde_json::Value| {
+            value["image_upload"] = upload;
+            fs::write(&path, value.to_string()).unwrap();
+            let loaded = load_from(&path).unwrap().unwrap().image_upload;
+            (loaded.max_long_edge, loaded.jpeg_quality)
+        };
+        // A file from before the two settings.
+        assert_eq!(
+            load(serde_json::json!({ "provider": "imgbb" })),
+            (Some(2048), 90)
+        );
+        // Values that are not offered.
+        for (edge, quality, expected) in [
+            (0, 0, 50),
+            (1000, 52, 50),
+            (u32::MAX, 53, 55),
+            (4095, 255, 100),
+        ] {
+            assert_eq!(
+                load(serde_json::json!({ "max_long_edge": edge, "jpeg_quality": quality })),
+                (Some(2048), expected)
+            );
+        }
+
+        for edge in UPLOAD_LONG_EDGES.map(Some).into_iter().chain([None]) {
+            let mut settings = Settings::default();
+            settings.image_upload.max_long_edge = edge;
+            settings.image_upload.jpeg_quality = 75;
+            save_to(&path, &settings).unwrap();
+            assert_eq!(load_from(&path).unwrap(), Some(settings));
+        }
     }
 
     #[test]

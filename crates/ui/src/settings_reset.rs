@@ -81,7 +81,10 @@ impl SettingsWindow {
                 .is_none_or(|profile| profile.ircv3 == Ircv3Preferences::default()),
             // The notes of saved tokens are not a setting of the tab.
             SettingsTab::ImageUpload => {
-                current.image_upload.provider == defaults.image_upload.provider
+                let (current, defaults) = (&current.image_upload, &defaults.image_upload);
+                current.provider == defaults.provider
+                    && current.max_long_edge == defaults.max_long_edge
+                    && current.jpeg_quality == defaults.jpeg_quality
             }
             SettingsTab::Experimental => current.experimental == experimental_defaults(&current),
         }
@@ -170,7 +173,12 @@ impl SettingsWindow {
                     profile.peer_avatar_url.clear();
                 }
             }
-            SettingsTab::ImageUpload => self.select_upload_provider(None, cx),
+            SettingsTab::ImageUpload => {
+                let upload = &mut self.settings.values.image_upload;
+                upload.max_long_edge = defaults.image_upload.max_long_edge;
+                upload.jpeg_quality = defaults.image_upload.jpeg_quality;
+                self.select_upload_provider(None, cx);
+            }
             SettingsTab::Experimental => {
                 self.settings.values.experimental = experimental_defaults(&self.settings.values);
                 self.autosave_now(None, cx);
@@ -492,6 +500,8 @@ mod tests {
             }),
             (SettingsTab::ImageUpload, |values| {
                 values.image_upload.provider = Some("provider".into());
+                values.image_upload.max_long_edge = None;
+                values.image_upload.jpeg_quality = 50;
             }),
             (SettingsTab::Experimental, |values| {
                 values.experimental.debug_logging = !values.experimental.debug_logging;
