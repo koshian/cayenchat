@@ -97,9 +97,7 @@ pub fn shrink(bytes: &[u8], options: Options) -> Result<Option<Vec<u8>>, ResizeE
     if size == (width, height) {
         return Ok(None);
     }
-    if is_animated(bytes, format) {
-        return Err(ResizeError::Animated);
-    }
+    check_still(bytes, format)?;
     if u64::from(width) * u64::from(height) > limits.max_source_pixels {
         return Err(ResizeError::Failed(LoadError::TooLarge));
     }
@@ -162,10 +160,21 @@ fn encode(
 }
 
 /// Puts the chunks of `source` that say what its colours mean into `png`,
-/// right after IHDR. They are copied as they are, so nothing is inflated.
+/// right after IHDR. They are copied as they are, so nothing is inflated: the
+/// first of each kind from where PNG allows them, before the palette and the
+/// pixels.
 fn copy_png_colour(source: &[u8], png: &mut Vec<u8>) {
+    let mut seen = Vec::new();
     let chunks: Vec<u8> = PngChunks::new(source)
-        .filter(|(kind, _)| matches!(kind, b"iCCP" | b"sRGB" | b"gAMA" | b"cHRM" | b"cICP"))
+        .take_while(|(kind, _)| !matches!(kind, b"PLTE" | b"IDAT" | b"IEND"))
+        .filter(|(kind, _)| {
+            let colour = matches!(kind, b"iCCP" | b"sRGB" | b"gAMA" | b"cHRM" | b"cICP");
+            let first = colour && !seen.contains(kind);
+            if first {
+                seen.push(*kind);
+            }
+            first
+        })
         .flat_map(|(_, range)| &source[range])
         .copied()
         .collect();
@@ -174,21 +183,31 @@ fn copy_png_colour(source: &[u8], png: &mut Vec<u8>) {
     }
 }
 
-fn is_animated(bytes: &[u8], format: ImageFormat) -> bool {
-    match format {
-        ImageFormat::Png => PngChunks::new(bytes).any(|(kind, _)| &kind == b"acTL"),
+/// Refuses what a still picture cannot stand for.
+fn check_still(bytes: &[u8], format: ImageFormat) -> Result<(), ResizeError> {
+    let animated = match format {
+        ImageFormat::Png => PngChunks::new(bytes)
+            .take_while(|(kind, _)| kind != b"IEND")
+            .any(|(kind, _)| &kind == b"acTL"),
         // The animation flag of the extended header.
         ImageFormat::WebP => {
             bytes.get(12..16) == Some(b"VP8X") && bytes.get(20).is_some_and(|flags| flags & 2 != 0)
         }
-        ImageFormat::Gif => gif_has_second_image(bytes),
+        ImageFormat::Gif => return check_still_gif(bytes),
         _ => false,
+    };
+    if animated {
+        Err(ResizeError::Animated)
+    } else {
+        Ok(())
     }
 }
 
-/// Walks the blocks of a GIF up to its second image. Damage ends the walk;
-/// the decoder judges the file.
-fn gif_has_second_image(bytes: &[u8]) -> bool {
+/// Walks the blocks of a GIF up to its trailer or second image. The decoder
+/// stops after the first image, so what follows is judged here: damage, a
+/// missing trailer and plain text (drawn, but not by the decoder) are errors,
+/// as they are to the upload's metadata removal.
+fn check_still_gif(bytes: &[u8]) -> Result<(), ResizeError> {
     let table = |packed: u8| {
         if packed & 0x80 != 0 {
             3 << ((packed & 7) + 1)
@@ -196,7 +215,8 @@ fn gif_has_second_image(bytes: &[u8]) -> bool {
             0
         }
     };
-    let walk = || -> Option<bool> {
+    // `None` is a file that ends too early.
+    let walk = || -> Option<Result<(), ResizeError>> {
         let mut at = 13 + table(*bytes.get(10)?);
         let mut images = 0;
         loop {
@@ -205,13 +225,17 @@ fn gif_has_second_image(bytes: &[u8]) -> bool {
                 0x2C => {
                     images += 1;
                     if images > 1 {
-                        return Some(true);
+                        return Some(Err(ResizeError::Animated));
                     }
                     // Descriptor, local colour table, LZW minimum code size.
                     at + 10 + table(*bytes.get(at + 9)?) + 1
                 }
+                0x21 if *bytes.get(at + 1)? == 0x01 => {
+                    return Some(Err(ResizeError::Failed(LoadError::Unsupported)));
+                }
                 0x21 => at + 2,
-                _ => return Some(false),
+                0x3B => return Some(Ok(())),
+                _ => return None,
             };
             loop {
                 let length = usize::from(*bytes.get(at)?);
@@ -222,7 +246,7 @@ fn gif_has_second_image(bytes: &[u8]) -> bool {
             }
         }
     };
-    walk().unwrap_or(false)
+    walk().unwrap_or(Err(ResizeError::Failed(LoadError::Malformed)))
 }
 
 #[cfg(test)]
@@ -452,9 +476,61 @@ mod tests {
         webp.extend_from_slice(&still[12..]);
         let length = u32::try_from(webp.len() - 8).unwrap();
         webp[4..8].copy_from_slice(&length.to_le_bytes());
-        assert!(is_animated(&webp, ImageFormat::WebP));
-        assert!(!is_animated(&still, ImageFormat::WebP));
+        assert_eq!(
+            check_still(&webp, ImageFormat::WebP),
+            Err(ResizeError::Animated)
+        );
+        assert_eq!(check_still(&still, ImageFormat::WebP), Ok(()));
         assert!(!matches!(shrink(&webp, to(4)), Ok(Some(_))));
+    }
+
+    #[test]
+    fn what_a_still_gif_would_lose_is_an_error() {
+        let still = picture(ImageFormat::Gif, 8, 8);
+        let (body, trailer) = still.split_at(still.len() - 1);
+        assert_eq!(trailer, b";");
+        let error = |bytes: &[u8]| match shrink(bytes, to(4)) {
+            Err(ResizeError::Failed(error)) => error,
+            other => panic!("{other:?}"),
+        };
+        // A plain text extension draws on the picture.
+        let mut text = body.to_vec();
+        text.extend_from_slice(b"\x21\x01\x0c\0\0\0\0\x08\0\x08\0\x08\x08\x01\0\x01A\0;");
+        assert_eq!(error(&text), LoadError::Unsupported);
+        // No trailer, an unknown block and a block cut short.
+        assert_eq!(error(body), LoadError::Malformed);
+        for rest in [&b"\x99;"[..], b"\x21\xfe\x05ab"] {
+            assert_eq!(error(&[body, rest].concat()), LoadError::Malformed);
+        }
+        // Whatever follows the trailer is not part of the picture.
+        let padded = [&still[..], b"\x99"].concat();
+        assert_eq!(size(&shrunk(&padded, 4)), (4, 4));
+    }
+
+    #[test]
+    fn png_colour_chunks_are_taken_once_from_where_they_belong() {
+        let chunk = |kind: &[u8; 4], data: &[u8]| {
+            let mut chunk = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
+            chunk.extend_from_slice(kind);
+            chunk.extend_from_slice(data);
+            // The decoder skips an ancillary chunk with a wrong checksum.
+            chunk.extend_from_slice(&[0; 4]);
+            chunk
+        };
+        let count = |bytes: &[u8], wanted: &[u8; 4]| {
+            PngChunks::new(bytes)
+                .filter(|(kind, _)| kind == wanted)
+                .count()
+        };
+        let gamma = chunk(b"gAMA", &45455u32.to_be_bytes());
+        let chromaticity = chunk(b"cHRM", &[0; 32]);
+        let mut source = picture(ImageFormat::Png, 8, 8);
+        // One gAMA twice after IHDR, and a cHRM after IEND.
+        source.splice(33..33, [gamma.clone(), gamma].concat());
+        source.extend_from_slice(&chromaticity);
+        let out = shrunk(&source, 4);
+        assert_eq!(count(&out, b"gAMA"), 1);
+        assert_eq!(count(&out, b"cHRM"), 0);
     }
 
     #[test]
