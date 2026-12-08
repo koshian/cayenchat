@@ -728,6 +728,7 @@
   "upload_not_sent_heic_extensions": "この形式の画像からは位置情報などのメタデータを取り除けません。JPEG か PNG に変換してください。HEIC/HEIF の自動変換には、Microsoft Store の「HEIF 画像拡張機能」と「HEVC ビデオ拡張機能」が必要です",
   "upload_not_sent_damaged": "画像ファイルが壊れていて、メタデータを取り除けません",
   "upload_not_sent_animation": "縮小するとアニメーションが失われます。オリジナルサイズで送ってください",
+  "upload_not_sent_gif": "GIF 画像は縮小できません。オリジナルサイズで送ってください",
   "upload_not_sent_sequence": "この HEIF を変換するとアニメーションが失われます。GIF などの形式に変換してください",
   "upload_not_sent_resize": "画像を縮小できませんでした。オリジナルサイズで送るか、JPEG か PNG に変換してください",
   "sasl_key_error_random": "OS が乱数を提供できませんでした。",

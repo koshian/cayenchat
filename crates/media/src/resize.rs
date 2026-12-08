@@ -54,6 +54,10 @@ impl Options {
 pub enum ResizeError {
     /// An animation over the longest side: only a still picture could be made.
     Animated,
+    /// A GIF over the longest side. None is shrunk, still ones included: the
+    /// decoder stops at the first image, so telling that nothing is lost would
+    /// take a second reading of the format.
+    Gif,
     /// Unreadable, over the decode limits, or not a format read here.
     Failed(LoadError),
 }
@@ -69,8 +73,9 @@ impl From<ImageError> for ResizeError {
 }
 
 /// `bytes` shrunk as `options` says, or `None` when they are to be sent as
-/// they are. A JPEG, PNG or WebP stays one (a WebP becomes lossless); a GIF,
-/// BMP or TIFF comes back as a PNG. Blocking; not for the UI thread.
+/// they are. A JPEG, PNG or WebP stays one (a WebP becomes lossless); a BMP or
+/// TIFF comes back as a PNG. A GIF is not shrunk. Blocking; not for the UI
+/// thread.
 pub fn shrink(bytes: &[u8], options: Options) -> Result<Option<Vec<u8>>, ResizeError> {
     if options.max_long_edge.is_none() {
         return Ok(None);
@@ -199,7 +204,7 @@ fn check_still(bytes: &[u8], format: ImageFormat) -> Result<(), ResizeError> {
         ImageFormat::WebP => {
             bytes.get(12..16) == Some(b"VP8X") && bytes.get(20).is_some_and(|flags| flags & 2 != 0)
         }
-        ImageFormat::Gif => return check_still_gif(bytes),
+        ImageFormat::Gif => return Err(ResizeError::Gif),
         _ => false,
     };
     if animated {
@@ -207,52 +212,6 @@ fn check_still(bytes: &[u8], format: ImageFormat) -> Result<(), ResizeError> {
     } else {
         Ok(())
     }
-}
-
-/// Walks the blocks of a GIF up to its trailer or second image. The decoder
-/// stops after the first image, so what follows is judged here: damage, a
-/// missing trailer and plain text (drawn, but not by the decoder) are errors,
-/// as they are to the upload's metadata removal.
-fn check_still_gif(bytes: &[u8]) -> Result<(), ResizeError> {
-    let table = |packed: u8| {
-        if packed & 0x80 != 0 {
-            3 << ((packed & 7) + 1)
-        } else {
-            0
-        }
-    };
-    // `None` is a file that ends too early.
-    let walk = || -> Option<Result<(), ResizeError>> {
-        let mut at = 13 + table(*bytes.get(10)?);
-        let mut images = 0;
-        loop {
-            // Where the data sub-blocks of this block begin.
-            at = match bytes.get(at)? {
-                0x2C => {
-                    images += 1;
-                    if images > 1 {
-                        return Some(Err(ResizeError::Animated));
-                    }
-                    // Descriptor, local colour table, LZW minimum code size.
-                    at + 10 + table(*bytes.get(at + 9)?) + 1
-                }
-                0x21 if *bytes.get(at + 1)? == 0x01 => {
-                    return Some(Err(ResizeError::Failed(LoadError::Unsupported)));
-                }
-                0x21 => at + 2,
-                0x3B => return Some(Ok(())),
-                _ => return None,
-            };
-            loop {
-                let length = usize::from(*bytes.get(at)?);
-                at += 1 + length;
-                if length == 0 {
-                    break;
-                }
-            }
-        }
-    };
-    walk().unwrap_or(Err(ResizeError::Failed(LoadError::Malformed)))
 }
 
 #[cfg(test)]
@@ -358,7 +317,6 @@ mod tests {
             (ImageFormat::Png, ImageFormat::Png),
             (ImageFormat::Jpeg, ImageFormat::Jpeg),
             (ImageFormat::WebP, ImageFormat::WebP),
-            (ImageFormat::Gif, ImageFormat::Png),
             (ImageFormat::Bmp, ImageFormat::Png),
             (ImageFormat::Tiff, ImageFormat::Png),
         ] {
@@ -467,7 +425,10 @@ mod tests {
 
     #[test]
     fn animations_over_the_longest_side_are_refused() {
-        assert_eq!(shrink(&gif_two_frames(), to(2)), Err(ResizeError::Animated));
+        // No GIF is shrunk, animated or still.
+        for gif in [gif_two_frames(), picture(ImageFormat::Gif, 8, 8)] {
+            assert_eq!(shrink(&gif, to(2)), Err(ResizeError::Gif));
+        }
 
         // An acTL chunk after IHDR makes a PNG an APNG; its CRC is that of
         // two frames played for ever.
@@ -488,29 +449,6 @@ mod tests {
         );
         assert_eq!(check_still(&still, ImageFormat::WebP), Ok(()));
         assert!(!matches!(shrink(&webp, to(4)), Ok(Some(_))));
-    }
-
-    #[test]
-    fn what_a_still_gif_would_lose_is_an_error() {
-        let still = picture(ImageFormat::Gif, 8, 8);
-        let (body, trailer) = still.split_at(still.len() - 1);
-        assert_eq!(trailer, b";");
-        let error = |bytes: &[u8]| match shrink(bytes, to(4)) {
-            Err(ResizeError::Failed(error)) => error,
-            other => panic!("{other:?}"),
-        };
-        // A plain text extension draws on the picture.
-        let mut text = body.to_vec();
-        text.extend_from_slice(b"\x21\x01\x0c\0\0\0\0\x08\0\x08\0\x08\x08\x01\0\x01A\0;");
-        assert_eq!(error(&text), LoadError::Unsupported);
-        // No trailer, an unknown block and a block cut short.
-        assert_eq!(error(body), LoadError::Malformed);
-        for rest in [&b"\x99;"[..], b"\x21\xfe\x05ab"] {
-            assert_eq!(error(&[body, rest].concat()), LoadError::Malformed);
-        }
-        // Whatever follows the trailer is not part of the picture.
-        let padded = [&still[..], b"\x99"].concat();
-        assert_eq!(size(&shrunk(&padded, 4)), (4, 4));
     }
 
     #[test]

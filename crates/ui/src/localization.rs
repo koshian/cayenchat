@@ -97,6 +97,7 @@ impl Localizer {
             upload::NOT_SENT_DAMAGED => Key::UploadNotSentDamaged,
             crate::heic::NOT_SENT_NEEDS_EXTENSIONS => Key::UploadNotSentHeicExtensions,
             crate::image_upload::NOT_SENT_ANIMATION => Key::UploadNotSentAnimation,
+            crate::image_upload::NOT_SENT_GIF => Key::UploadNotSentGif,
             crate::image_upload::NOT_SENT_SEQUENCE => Key::UploadNotSentSequence,
             crate::image_upload::NOT_SENT_RESIZE => Key::UploadNotSentResize,
             _ => return reason,

@@ -220,6 +220,7 @@ pub(crate) fn upload_in_background<V: 'static>(
 /// The reasons for an image that was not converted as asked, and so not sent.
 pub(crate) const NOT_SENT_ANIMATION: &str =
     "resizing would lose the animation; send it at the original size";
+pub(crate) const NOT_SENT_GIF: &str = "GIF images cannot be resized; send it at the original size";
 pub(crate) const NOT_SENT_SEQUENCE: &str =
     "converting this HEIF would lose its animation; convert it to GIF or another format";
 pub(crate) const NOT_SENT_RESIZE: &str = "the image could not be resized; \
@@ -251,6 +252,7 @@ fn prepare(
         _ => resize::shrink(&attachment.bytes, options).map_err(|error| {
             not_sent(match error {
                 ResizeError::Animated => NOT_SENT_ANIMATION,
+                ResizeError::Gif => NOT_SENT_GIF,
                 ResizeError::Failed(_) => NOT_SENT_RESIZE,
             })
         })?,
