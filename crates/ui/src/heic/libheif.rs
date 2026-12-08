@@ -9,13 +9,12 @@ use std::{
     sync::OnceLock,
 };
 
-use image::{GenericImageView, Rgb, codecs::jpeg::JpegEncoder};
+use cayenchat_media::resize::Options;
+use image::{GenericImageView, Rgb, codecs::jpeg::JpegEncoder, imageops};
 use libloading::Library;
 
 /// The same soname on Linux and FreeBSD.
 const SONAME: &str = "libheif.so.1";
-/// The `image` encoder's quality, from 1 to 100.
-const QUALITY: u8 = 90;
 
 // `heif_colorspace_RGB`, `heif_chroma_interleaved_RGB`,
 // `heif_chroma_interleaved_RGBA` and `heif_channel_interleaved` of `heif_image.h`.
@@ -104,7 +103,7 @@ impl<T: Copy> Drop for Owned<T> {
     }
 }
 
-pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<Vec<u8>> {
     let api = api()?;
     // SAFETY: no arguments; NULL means failure.
     let context = unsafe { (api.heif_context_alloc)() };
@@ -218,11 +217,17 @@ pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
     };
 
     // A new JPEG from the pixels alone: nothing of the source is passed on.
-    // The encoder reads them from libheif's plane, so there is no second copy.
+    // They are read from libheif's plane, so there is no second full-size
+    // copy: only the shrunk picture is held besides it.
+    let (small_width, small_height) = options.size_for(width, height);
     let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, QUALITY)
-        .encode_image(&pixels)
-        .ok()?;
+    let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, options.jpeg_quality);
+    if (small_width, small_height) == (width, height) {
+        encoder.encode_image(&pixels).ok()?;
+    } else {
+        let small = imageops::thumbnail(&pixels, small_width, small_height);
+        encoder.encode_image(&small).ok()?;
+    }
     Some(jpeg)
 }
 
@@ -291,6 +296,11 @@ mod tests {
     use super::*;
     use crate::heic::tests::ROTATED_GPS;
 
+    /// The conversion at the original size.
+    fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+        super::to_jpeg(bytes, Options::default())
+    }
+
     fn contains(bytes: &[u8], part: &[u8]) -> bool {
         bytes.windows(part.len()).any(|window| window == part)
     }
@@ -315,7 +325,7 @@ mod tests {
             premultiplied: false,
         };
         let mut jpeg = Vec::new();
-        JpegEncoder::new_with_quality(&mut jpeg, QUALITY)
+        JpegEncoder::new_with_quality(&mut jpeg, Options::default().jpeg_quality)
             .encode_image(&pixels)
             .unwrap();
         jpeg
@@ -394,6 +404,24 @@ mod tests {
         assert_eq!(image.dimensions(), (64, 128));
         let top = image.get_pixel(32, 16).0;
         let bottom = image.get_pixel(32, 112).0;
+        assert!(top[0] > 180 && top[2] < 80, "red on top: {top:?}");
+        assert!(bottom[2] > 180 && bottom[0] < 80, "blue below: {bottom:?}");
+    }
+
+    #[test]
+    #[ignore = "needs the system's libheif with a HEVC decoder; run with -- --ignored"]
+    fn a_heic_is_shrunk_upright_in_the_same_conversion() {
+        let options = Options {
+            max_long_edge: Some(64),
+            jpeg_quality: 90,
+        };
+        let jpeg = super::to_jpeg(ROTATED_GPS, options).expect("libheif reads HEIC");
+        assert!(!contains(&jpeg, b"Exif"));
+        let image = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(image.dimensions(), (32, 64));
+        let (top, bottom) = (image.get_pixel(16, 8).0, image.get_pixel(16, 56).0);
         assert!(top[0] > 180 && top[2] < 80, "red on top: {top:?}");
         assert!(bottom[2] > 180 && bottom[0] < 80, "blue below: {bottom:?}");
     }

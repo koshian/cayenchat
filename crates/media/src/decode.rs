@@ -32,7 +32,7 @@ use std::{
 };
 
 use cayenchat_model::attachment::ImageFormat as Sniffed;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, metadata::Orientation};
 
 use crate::{CancelFlag, Limits, LoadError};
 
@@ -220,13 +220,13 @@ fn is_png_metadata(kind: &[u8; 4]) -> bool {
 /// (type, range of the whole chunk including length, type and CRC) and stops
 /// at the first malformed or truncated one; `rest` then gives where it stopped.
 /// Empty if `bytes` lacks the PNG signature.
-struct PngChunks<'a> {
+pub(crate) struct PngChunks<'a> {
     bytes: &'a [u8],
     offset: usize,
 }
 
 impl<'a> PngChunks<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         let offset = if bytes.starts_with(PNG_SIGNATURE) {
             PNG_SIGNATURE.len()
         } else {
@@ -344,14 +344,38 @@ pub fn to_png(bytes: &[u8]) -> Result<Vec<u8>, LoadError> {
         image::ImageError::Unsupported(_) => LoadError::Unsupported,
         _ => LoadError::Malformed,
     };
-    let (mut decoder, copy_bytes) = limited_decoder(bytes, format, &limits).map_err(failed)?;
+    let (decoder, copy_bytes) = limited_decoder(bytes, format, &limits).map_err(failed)?;
     let (width, height) = decoder.dimensions();
     if width == 0 || height == 0 {
         return Err(LoadError::Malformed);
     }
-    if u64::from(width) * u64::from(height) > limits.max_source_pixels
-        || decoder.total_bytes() > limits.max_decode_bytes
-    {
+    if u64::from(width) * u64::from(height) > limits.max_source_pixels {
+        return Err(LoadError::TooLarge);
+    }
+    let (mut image, orientation) =
+        decode_own_file(decoder, copy_bytes, &mut limits, bytes, format)?;
+    image.apply_orientation(orientation);
+    let mut png = Cursor::new(Vec::new());
+    image.write_to(&mut png, ImageFormat::Png).map_err(failed)?;
+    Ok(png.into_inner())
+}
+
+/// Decodes a file of the user's own with straight alpha, and says how it is
+/// to be turned. `decoder` and `copy_bytes` are from `limited_decoder` with
+/// `limits`; the caller holds the gate and has judged the dimensions.
+pub(crate) fn decode_own_file(
+    mut decoder: impl ImageDecoder,
+    copy_bytes: u64,
+    limits: &mut Limits,
+    bytes: &[u8],
+    format: ImageFormat,
+) -> Result<(DynamicImage, Orientation), LoadError> {
+    let failed = |error: image::ImageError| match error {
+        image::ImageError::Limits(_) => LoadError::TooLarge,
+        image::ImageError::Unsupported(_) => LoadError::Unsupported,
+        _ => LoadError::Malformed,
+    };
+    if decoder.total_bytes() > limits.max_decode_bytes {
         return Err(LoadError::TooLarge);
     }
     if format == ImageFormat::Tiff {
@@ -360,14 +384,11 @@ pub fn to_png(bytes: &[u8]) -> Result<Vec<u8>, LoadError> {
         // left: without room for all three, screenshots would be refused.
         limits.max_decode_bytes *= 3;
     }
-    reserve_source_image(&mut decoder, &limits, copy_bytes).map_err(failed)?;
+    reserve_source_image(&mut decoder, limits, copy_bytes).map_err(failed)?;
     let orientation = decoder.orientation().map_err(failed)?;
     let mut image = DynamicImage::from_decoder(decoder).map_err(failed)?;
     divide_associated_alpha(&mut image, bytes, format)?;
-    image.apply_orientation(orientation);
-    let mut png = Cursor::new(Vec::new());
-    image.write_to(&mut png, ImageFormat::Png).map_err(failed)?;
-    Ok(png.into_inner())
+    Ok((image, orientation))
 }
 
 /// Turns `image`, decoded from `bytes`, into straight alpha when the file is

@@ -8,10 +8,15 @@
 //! avatar.
 
 use crate::{file_dialog, localization::Key};
-use std::{future::Future, path::PathBuf, sync::Arc};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use cayenchat_app::Selection;
 use cayenchat_app::attachments::{Completion, Offer, UploadFailure, UploadJob, UploaderReadiness};
+use cayenchat_media::resize::{self, Options, ResizeError};
 use cayenchat_model::attachment::{
     Attachment, AttachmentError, AttachmentSource, ImageFormat, MAX_ATTACHMENT_BYTES, format_size,
 };
@@ -189,39 +194,83 @@ pub(crate) fn acceptable_attachment(
 pub(crate) fn upload_in_background<V: 'static>(
     uploader: Arc<dyn ExternalUploader>,
     job: UploadJob,
-    to_jpeg: impl FnOnce(&[u8]) -> Option<Vec<u8>> + Send + 'static,
+    options: Options,
+    to_jpeg: impl FnOnce(&[u8], Options) -> Option<Vec<u8>> + Send + 'static,
     wanted: impl FnOnce(&V) -> bool + 'static,
     cx: &mut Context<V>,
 ) -> Task<Option<Result<String, UploadFailure>>> {
     let host = uploader.clone();
-    let prepared = cx.background_spawn(async move { prepare(&*host, job.attachment, to_jpeg) });
+    let prepared =
+        cx.background_spawn(async move { prepare(&*host, job.attachment, options, to_jpeg) });
     cx.spawn(async move |view, cx| {
-        let attachment = prepared.await;
+        let prepared = prepared.await;
         if !view.read_with(cx, |view, _| wanted(view)).unwrap_or(false) {
             return None;
         }
-        let sent = cx.background_spawn(async move { send(&*uploader, &attachment) });
-        Some(sent.await)
+        Some(match prepared {
+            Ok(attachment) => {
+                cx.background_spawn(async move { send(&*uploader, &attachment) })
+                    .await
+            }
+            Err(failure) => Err(failure),
+        })
     })
 }
 
-/// What `uploader` gets for `attachment`, blocking. A HEIC/HEIF picture bound
-/// for a public image host is converted to JPEG (D109). One that cannot be
-/// converted goes on as it is, and the host's gate refuses it with the advice
-/// to convert it; the converted one passes the same gate as any JPEG.
+/// The reasons for an image that was not converted as asked, and so not sent.
+pub(crate) const NOT_SENT_ANIMATION: &str =
+    "resizing would lose the animation; send it at the original size";
+pub(crate) const NOT_SENT_GIF: &str = "GIF images cannot be resized; send it at the original size";
+pub(crate) const NOT_SENT_SEQUENCE: &str =
+    "converting this HEIF would lose its animation; convert it to GIF or another format";
+pub(crate) const NOT_SENT_RESIZE: &str = "the image could not be resized; \
+    send it at the original size or convert it to JPEG or PNG";
+
+/// What `uploader` gets for `attachment`, blocking: shrunk as `options` say
+/// (#1331), and a HEIC/HEIF picture bound for a public image host converted to
+/// JPEG at that size (D109). A picture that cannot be shrunk is an error, never
+/// sent at its own size instead. A HEIC/HEIF that cannot be converted, and an
+/// AVIF, go on as they are to a public host, whose gate refuses them with the
+/// advice to convert; what is converted here passes the same gate.
 fn prepare(
     uploader: &dyn ExternalUploader,
     mut attachment: Attachment,
-    to_jpeg: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
-) -> Attachment {
-    if uploader.provider().public_image_host
-        && matches!(attachment.format, ImageFormat::Heic | ImageFormat::Heif)
-        && let Some(jpeg) = to_jpeg(&attachment.bytes)
+    options: Options,
+    to_jpeg: impl FnOnce(&[u8], Options) -> Option<Vec<u8>>,
+) -> Result<Attachment, UploadFailure> {
+    let not_sent = |reason: &str| UploadFailure::NotSent(reason.into());
+    let public = uploader.provider().public_image_host;
+    let converted = match attachment.format {
+        ImageFormat::Heic | ImageFormat::Heif if public => {
+            // Converting a sequence would leave a still picture.
+            if ImageFormat::is_heif_sequence(&attachment.bytes) {
+                return Err(not_sent(NOT_SENT_SEQUENCE));
+            }
+            to_jpeg(&attachment.bytes, options)
+        }
+        ImageFormat::Avif if public => None,
+        _ => resize::shrink(&attachment.bytes, options).map_err(|error| {
+            not_sent(match error {
+                ResizeError::Animated => NOT_SENT_ANIMATION,
+                ResizeError::Gif => NOT_SENT_GIF,
+                ResizeError::Failed(_) => NOT_SENT_RESIZE,
+            })
+        })?,
+    };
+    if let Some(bytes) = converted
+        && let Some(format) = ImageFormat::sniff(&bytes)
     {
-        attachment.format = ImageFormat::Jpeg;
-        attachment.bytes = jpeg.into();
+        if format != attachment.format {
+            // Only a host that is not public is told the name.
+            attachment.name = Path::new(&attachment.name)
+                .with_extension(format.extension())
+                .to_string_lossy()
+                .into_owned();
+        }
+        attachment.format = format;
+        attachment.bytes = bytes.into();
     }
-    attachment
+    Ok(attachment)
 }
 
 /// Uploads `attachment`, blocking.
@@ -396,7 +445,10 @@ impl ChatWindow {
                     let accepted = answer.await == Ok(0);
                     let _ = this.update_in(cx, |this, window, cx| {
                         if accepted && let Some(uploader) = uploader {
-                            this.start_upload(uploader, heic::to_jpeg, window, cx);
+                            // The original size: the confirmation does not
+                            // offer another yet (#1329).
+                            let options = Options::default();
+                            this.start_upload(uploader, options, heic::to_jpeg, window, cx);
                         } else {
                             // Cancel uploads nothing and leaves the draft alone.
                             this.attachments.decline();
@@ -525,7 +577,8 @@ impl ChatWindow {
     fn start_upload(
         &mut self,
         uploader: Arc<dyn ExternalUploader>,
-        to_jpeg: impl FnOnce(&[u8]) -> Option<Vec<u8>> + Send + 'static,
+        options: Options,
+        to_jpeg: impl FnOnce(&[u8], Options) -> Option<Vec<u8>> + Send + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -535,7 +588,7 @@ impl ChatWindow {
         cx.notify();
         let id = job.id;
         let wanted = move |this: &Self| this.attachments.is_uploading(id);
-        let upload = upload_in_background(uploader, job, to_jpeg, wanted, cx);
+        let upload = upload_in_background(uploader, job, options, to_jpeg, wanted, cx);
         cx.spawn_in(window, async move |this, cx| {
             let Some(result) = upload.await else {
                 return;
@@ -652,6 +705,7 @@ mod tests {
     use std::sync::Arc;
 
     use cayenchat_app::{Selection, attachments::UploadFailure};
+    use cayenchat_media::resize::Options;
     use cayenchat_storage::{
         CredentialBackendKind, CredentialStore, Secret, SecretKey, credentials::MemoryBackend,
     };
@@ -1032,8 +1086,92 @@ mod tests {
         uploader: &FakeUploader,
         to_jpeg: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
     ) -> Result<String, UploadFailure> {
-        let attachment = super::prepare(uploader, heic_attachment(), to_jpeg);
+        let to_jpeg = |bytes: &[u8], _| to_jpeg(bytes);
+        let attachment = super::prepare(uploader, heic_attachment(), Options::default(), to_jpeg)?;
         super::send(uploader, &attachment)
+    }
+
+    fn png_attachment(width: u32, height: u32) -> cayenchat_model::attachment::Attachment {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(width, height)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        cayenchat_model::attachment::Attachment::image(
+            Some("holiday at home.png"),
+            png.into_inner(),
+            cayenchat_model::attachment::AttachmentSource::Drop,
+        )
+        .unwrap()
+    }
+
+    fn to_edge(edge: u32) -> Options {
+        Options {
+            max_long_edge: Some(edge),
+            jpeg_quality: 70,
+        }
+    }
+
+    #[test]
+    fn a_shrunk_image_still_meets_the_public_hosts_gate() {
+        let fake = FakeUploader::public_image_host(URL);
+        let original = png_attachment(80, 40);
+        let attachment = super::prepare(&fake, original, to_edge(20), |_, _| None).unwrap();
+        // The width and height in IHDR.
+        assert_eq!(attachment.bytes[16..24], *b"\0\0\0\x14\0\0\0\x0a");
+        // The fake host takes 64 bytes: shrinking does not get past the limit.
+        let limit = 64;
+        assert_eq!(
+            super::send(&fake, &attachment),
+            Err(UploadFailure::TooLarge { limit })
+        );
+        assert!(fake.sent_bodies().is_empty());
+    }
+
+    #[test]
+    fn what_cannot_be_shrunk_is_not_sent_at_its_own_size() {
+        let fake = FakeUploader::public_image_host(URL);
+        let mut broken = png_attachment(80, 40);
+        broken.bytes = broken.bytes[..40].into();
+        assert_eq!(
+            super::prepare(&fake, broken, to_edge(20), |_, _| None),
+            Err(UploadFailure::NotSent(super::NOT_SENT_RESIZE.into()))
+        );
+        assert!(fake.sent_bodies().is_empty());
+    }
+
+    #[test]
+    fn a_heic_is_converted_at_the_asked_size_and_quality() {
+        let fake = FakeUploader::public_image_host(URL);
+        let attachment = super::prepare(&fake, heic_attachment(), to_edge(800), |_, options| {
+            assert_eq!(options, to_edge(800));
+            Some(b"\xff\xd8\xff\xda\x00\x02\x01\xff\xd9".to_vec())
+        })
+        .unwrap();
+        assert_eq!(attachment.name, "IMG_0001.jpg");
+    }
+
+    #[test]
+    fn an_animated_heif_is_not_made_a_still_picture() {
+        let fake = FakeUploader::public_image_host(URL);
+        // The sequence brand past the first 256 bytes of the `ftyp` box.
+        let mut late = b"\0\0\x01\x14ftypmif1\0\0\0\0".to_vec();
+        late.extend_from_slice(&b"mif1".repeat(64));
+        late.extend_from_slice(b"msf1");
+        for bytes in [
+            &b"\0\0\0\x14ftyphevc\0\0\0\0msf1"[..],
+            b"\0\0\0\x1cftypmif1\0\0\0\0mif1msf1hevc",
+            &late,
+        ] {
+            let mut sequence = heic_attachment();
+            sequence.bytes = bytes.into();
+            let result = super::prepare(&fake, sequence, Options::default(), |_, _| {
+                panic!("not converted")
+            });
+            assert_eq!(
+                result,
+                Err(UploadFailure::NotSent(super::NOT_SENT_SEQUENCE.into()))
+            );
+        }
     }
 
     #[gpui::test]
@@ -1051,11 +1189,11 @@ mod tests {
                     provider: "Fake Host".into(),
                 };
                 chat.attachments.offer(heic_attachment(), target, readiness);
-                let to_jpeg = move |_: &[u8]| {
+                let to_jpeg = move |_: &[u8], _| {
                     converted.store(true, Ordering::SeqCst);
                     Some(jpeg.to_vec())
                 };
-                chat.start_upload(uploader, to_jpeg, window, cx);
+                chat.start_upload(uploader, Options::default(), to_jpeg, window, cx);
             });
         };
         start(converted.clone(), cx);

@@ -94,14 +94,7 @@ impl ImageFormat {
     /// Reads the brands of an ISO base media `ftyp` box (ISO/IEC 23008-12
     /// for HEIF, AV1 Image File Format for AVIF). Video brands are ignored.
     fn sniff_heif(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
-            return None;
-        }
-        let size = u32::from_be_bytes(bytes[..4].try_into().ok()?) as usize;
-        let end = size.clamp(16, bytes.len().min(256));
-        // The major brand, then compatible brands after the minor version.
-        let (compatible, _) = bytes[16..end].as_chunks();
-        let brands = bytes[8..].first_chunk::<4>().into_iter().chain(compatible);
+        let brands = ftyp_brands(bytes)?;
         let mut heif = false;
         for brand in brands {
             match brand {
@@ -115,6 +108,32 @@ impl ImageFormat {
         }
         heif.then_some(Self::Heif)
     }
+
+    /// Whether a HEIF file says it holds an image sequence (an animation), by
+    /// its major or a compatible brand. A still picture may come beside it.
+    pub fn is_heif_sequence(bytes: &[u8]) -> bool {
+        ftyp_brands(bytes).is_some_and(|mut brands| {
+            brands.any(|brand| matches!(brand, b"msf1" | b"hevc" | b"hevx" | b"hevm" | b"hevs"))
+        })
+    }
+}
+
+/// The major brand of a leading `ftyp` box, then every compatible brand of it:
+/// a brand left unread could be the one that says the file is a sequence. A
+/// size of 0 means the box runs to the end of the file.
+fn ftyp_brands(bytes: &[u8]) -> Option<impl Iterator<Item = &[u8; 4]>> {
+    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
+        return None;
+    }
+    let size = match u32::from_be_bytes(bytes[..4].try_into().ok()?) {
+        0 => bytes.len(),
+        size => size as usize,
+    };
+    let end = size.clamp(16, bytes.len());
+    // The compatible brands follow the minor version.
+    let (compatible, _) = bytes[16..end].as_chunks();
+    let major = bytes[8..].first_chunk::<4>().into_iter();
+    Some(major.chain(compatible))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -283,6 +302,27 @@ mod tests {
         // MP4 and QuickTime videos share the box format but are not images.
         assert_eq!(ImageFormat::sniff(&ftyp(b"isom", &[b"mp41"])), None);
         assert_eq!(ImageFormat::sniff(&ftyp(b"qt  ", &[b"qt  "])), None);
+    }
+
+    #[test]
+    fn heif_sequences_are_told_by_any_brand() {
+        let sequence = ImageFormat::is_heif_sequence;
+        assert!(sequence(&ftyp(b"msf1", &[b"hevc"])));
+        // A still picture and a sequence in one file.
+        assert!(sequence(&ftyp(b"mif1", &[b"mif1", b"msf1", b"hevc"])));
+        assert!(sequence(&ftyp(b"heic", &[b"mif1", b"hevx"])));
+        assert!(!sequence(&ftyp(b"heic", &[b"mif1", b"heic"])));
+        // Past the `ftyp` box nothing is a brand.
+        assert!(!sequence(&ftyp(b"heic", &[])[..16]));
+        assert!(!sequence(b"not a picture"));
+        // However far into the box the brand is.
+        let mut compatible = vec![b"mif1"; 100];
+        compatible.push(b"msf1");
+        assert!(sequence(&ftyp(b"mif1", &compatible)));
+        // A box of size 0 runs to the end of the file.
+        let mut open = ftyp(b"mif1", &[b"msf1"]);
+        open[..4].fill(0);
+        assert!(sequence(&open));
     }
 
     #[test]
