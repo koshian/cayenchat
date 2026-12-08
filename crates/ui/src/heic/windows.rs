@@ -23,7 +23,7 @@ use windows::{
 /// The largest colour profile carried over; camera profiles are a few KiB.
 const MAX_PROFILE: u32 = 1 << 20;
 
-pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<Vec<u8>> {
+pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<super::Converted> {
     // Declared first, so that it outlives every COM object of `convert`.
     let _com = Com::enter();
     convert(bytes, options).ok().flatten()
@@ -49,7 +49,7 @@ impl Drop for Com {
     }
 }
 
-fn convert(bytes: &[u8], options: Options) -> Result<Option<Vec<u8>>> {
+fn convert(bytes: &[u8], options: Options) -> Result<Option<super::Converted>> {
     // SAFETY: COM is set up by the caller.
     let factory: IWICImagingFactory =
         unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
@@ -116,7 +116,7 @@ fn convert(bytes: &[u8], options: Options) -> Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     let written = encoder.write_image(&pixels, small_width, small_height, ExtendedColorType::Rgb8);
-    Ok(written.is_ok().then_some(jpeg))
+    Ok(written.is_ok().then_some((jpeg, (width, height))))
 }
 
 /// The picture's RGB ICC profile, without which the wide-gamut colours of
@@ -159,7 +159,11 @@ mod tests {
 
     /// The conversion at the original size.
     fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
-        super::to_jpeg(bytes, Options::default())
+        shrunk(bytes, Options::default())
+    }
+
+    fn shrunk(bytes: &[u8], options: Options) -> Option<Vec<u8>> {
+        super::to_jpeg(bytes, options).map(|(jpeg, _)| jpeg)
     }
 
     /// The fixture with its rotation box (`irot`, a quarter turn clockwise)
@@ -216,7 +220,7 @@ mod tests {
             max_long_edge: Some(64),
             jpeg_quality: 90,
         };
-        let jpeg = super::to_jpeg(png.get_ref(), options).expect("WIC scales");
+        let jpeg = shrunk(png.get_ref(), options).expect("WIC scales");
         check(&jpeg, (64, 32), true);
     }
 
@@ -247,7 +251,7 @@ mod tests {
             max_long_edge: Some(64),
             jpeg_quality: 90,
         };
-        let jpeg = super::to_jpeg(ROTATED_GPS, options).expect("WIC scales HEIC");
+        let jpeg = shrunk(ROTATED_GPS, options).expect("WIC scales HEIC");
         check(&jpeg, (32, 64), true);
     }
 }
