@@ -2441,6 +2441,9 @@ Rust stderr writes. Disabling restores the original destination and the
 replacing the old destination. New Unix log files use mode 0600. There is no
 background logging thread, timer or in-memory log queue; disk writes are
 synchronous, and logs grow until disabled (no rotation).
+Only a regular file is accepted, judged from the opened handle; Unix opens
+with `O_NONBLOCK` so that a FIFO without a reader fails instead of blocking
+startup (#1345).
 
 Startup applies saved logging preferences before GPUI initialization. Failures
 are shown as a startup notice without stopping the app. Settings changes apply
