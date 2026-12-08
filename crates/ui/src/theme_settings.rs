@@ -7,7 +7,7 @@
 //! was edited since; imported themes are listed to apply or delete, and the
 //! current light or dark appearance can be exported.
 
-use crate::localization::Key;
+use crate::{file_dialog, localization::Key};
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -273,51 +273,45 @@ impl SettingsWindow {
         if self.themes.busy {
             return;
         }
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: None,
             filter: None,
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(mut paths))) = chosen.await else {
+        };
+        file_dialog::choose_paths(self.window, options, cx, |this, paths, _, cx| {
+            let Some(path) = paths.and_then(|mut paths| paths.pop()) else {
                 return;
             };
-            let Some(path) = paths.pop() else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.themes.busy = true;
-                let directory = crate::settings_file::library_directory();
-                let importing = cx.background_spawn(async move {
-                    let bytes = read_limited(&path, MAX_THEME_FILE_BYTES)?;
-                    let theme = ThemeFile::parse(&bytes, &check_image)?;
-                    let directory = directory?;
-                    let entry = theme_file::library_add(&directory, &theme)?;
-                    Ok::<_, String>((entry, theme_file::library_list(&directory)))
-                });
-                cx.spawn(async move |this, cx| {
-                    let result = importing.await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.themes.busy = false;
-                        match result {
-                            Ok((entry, library)) => {
-                                this.themes.library = library;
-                                let message = this.i18n.theme_imported(
-                                    &entry.name,
-                                    &this.theme_kind_label(entry.mode.is_dark()),
-                                );
-                                this.theme_message(message, cx);
-                            }
-                            Err(error) => this.theme_error(&error, cx),
-                        }
-                    });
-                })
-                .detach();
+            this.themes.busy = true;
+            let directory = crate::settings_file::library_directory();
+            let importing = cx.background_spawn(async move {
+                let bytes = read_limited(&path, MAX_THEME_FILE_BYTES)?;
+                let theme = ThemeFile::parse(&bytes, &check_image)?;
+                let directory = directory?;
+                let entry = theme_file::library_add(&directory, &theme)?;
+                Ok::<_, String>((entry, theme_file::library_list(&directory)))
             });
-        })
-        .detach();
+            cx.spawn(async move |this, cx| {
+                let result = importing.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.themes.busy = false;
+                    match result {
+                        Ok((entry, library)) => {
+                            this.themes.library = library;
+                            let message = this.i18n.theme_imported(
+                                &entry.name,
+                                &this.theme_kind_label(entry.mode.is_dark()),
+                            );
+                            this.theme_message(message, cx);
+                        }
+                        Err(error) => this.theme_error(&error, cx),
+                    }
+                });
+            })
+            .detach();
+        });
     }
 
     /// Applies an imported theme to the matching side of the appearance.
@@ -423,15 +417,19 @@ impl SettingsWindow {
             .map(PathBuf::from)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(std::env::temp_dir);
-        let chosen = cx.prompt_for_new_path(&directory, Some(&export_file_name(&name)));
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(mut path))) = chosen.await else {
-                return;
-            };
-            if path.extension().is_none() {
-                path.set_extension(THEME_EXTENSION);
-            }
-            let _ = this.update(cx, |this, cx| {
+        let file_name = export_file_name(&name);
+        file_dialog::choose_new_path(
+            self.window,
+            &directory,
+            Some(&file_name),
+            cx,
+            move |this, path, _, cx| {
+                let Some(mut path) = path else {
+                    return;
+                };
+                if path.extension().is_none() {
+                    path.set_extension(THEME_EXTENSION);
+                }
                 this.themes.busy = true;
                 let writing = cx.background_spawn({
                     let path = path.clone();
@@ -463,9 +461,8 @@ impl SettingsWindow {
                     });
                 })
                 .detach();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     /// Asks for an image for the area of the light or dark theme: set as it
@@ -479,7 +476,7 @@ impl SettingsWindow {
         ranged: bool,
         cx: &mut Context<Self>,
     ) {
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
@@ -491,20 +488,17 @@ impl SettingsWindow {
                     .map(|extension| SharedString::from(*extension))
                     .collect(),
             }),
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
+        };
+        file_dialog::choose_paths(self.window, options, cx, move |this, paths, _, cx| {
+            let Some(paths) = paths else {
                 return;
             };
-            let _ = this.update(cx, |this, cx| {
-                if ranged {
-                    this.wallpaper_offer_range(dark, region, paths, cx)
-                } else {
-                    this.wallpaper_offer(dark, region, paths, None, AttachmentSource::Chooser, cx)
-                }
-            });
-        })
-        .detach();
+            if ranged {
+                this.wallpaper_offer_range(dark, region, paths, cx)
+            } else {
+                this.wallpaper_offer(dark, region, paths, None, AttachmentSource::Chooser, cx)
+            }
+        });
     }
 
     /// Opens the range editor on the image the area already has (the details

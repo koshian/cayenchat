@@ -4,4 +4,6 @@ disallowed-methods = [
     { path = "gpui::Window::prompt", reason = "use `WindowOsText::os_prompt` (crates/ui/src/os_text.rs), which cleans the text first" },
     { path = "gpui::Window::set_window_title", reason = "use `WindowOsText::os_set_title` (crates/ui/src/os_text.rs), which cleans the title first" },
     { path = "notify_rust::Notification::show", reason = "use `Notifier::show` (crates/ui/src/notifier.rs), which cleans the text first" },
+    { path = "gpui::App::prompt_for_paths", reason = "use `file_dialog::choose_paths` (crates/ui/src/file_dialog.rs), which reports a chooser that does not open" },
+    { path = "gpui::App::prompt_for_new_path", reason = "use `file_dialog::choose_new_path` (crates/ui/src/file_dialog.rs), which reports a chooser that does not open" },
 ]

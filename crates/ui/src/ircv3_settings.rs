@@ -7,7 +7,7 @@
 //! enabling it by default, changes only its row or storage default and never
 //! the protocol code.
 
-use crate::localization::Key;
+use crate::{file_dialog, localization::Key};
 use std::{path::PathBuf, sync::Arc};
 
 use cayenchat_app::{
@@ -707,22 +707,23 @@ impl SettingsWindow {
     }
 
     pub(crate) fn choose_avatar_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: Some(self.i18n.text(Key::Ircv3AvatarChoosePrompt).into()),
             filter: Some(crate::image_upload::image_file_filter(&self.i18n)),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.read_avatar_image(paths, None, AttachmentSource::Chooser, window, cx)
-            });
-        })
-        .detach();
+        };
+        file_dialog::choose_paths(
+            window.window_handle(),
+            options,
+            cx,
+            |this, paths, window, cx| {
+                if let Some(paths) = paths {
+                    this.read_avatar_image(paths, None, AttachmentSource::Chooser, window, cx)
+                }
+            },
+        );
     }
 
     /// An image for the avatar: checked, then opened in the square

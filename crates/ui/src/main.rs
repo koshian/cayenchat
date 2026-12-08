@@ -48,6 +48,7 @@ mod dialog;
 mod disconnect_dialog;
 mod double_enter;
 mod experimental_settings;
+mod file_dialog;
 mod focus_reveal;
 mod heic;
 mod help_command;
