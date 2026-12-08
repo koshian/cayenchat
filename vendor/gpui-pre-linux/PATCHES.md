@@ -17,6 +17,15 @@ it still enables and the next frame decides. X11 has no per-field switch.
 XDG portal as a `FileFilter`. Portal globs are case-sensitive, so each
 extension is added in lower and upper case.
 
+## File dialog failure is not a cancel (CayenChat #1344)
+
+Upstream turns every portal `Response` error of `prompt_for_paths` and
+`prompt_for_new_path` into `Ok(None)`. Only `ResponseError::Cancelled` is now
+(`failed_chooser_response`); `ResponseError::Other`, which the portal sends
+when the backend's call fails, is returned as an error. The GTK, KDE and
+Nautilus backends answer `Cancelled` to their cancel button and to closing the
+window.
+
 ## Transparency and blur queries (#1081)
 
 Answers gpui-pre's `is_compositing` and `supports_background_blur` patch. X11

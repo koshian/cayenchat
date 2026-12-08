@@ -874,8 +874,7 @@ impl Platform for LinuxPlatform {
                             .filter_map(|uri: url::Url| uri.to_file_path().ok())
                             .collect::<Vec<_>>(),
                     )),
-                    Err(ashpd::Error::Response(_)) => Ok(None),
-                    Err(e) => Err(e.into()),
+                    Err(e) => failed_chooser_response(e),
                 };
                 let _ = done_tx.send(result);
             })
@@ -935,8 +934,7 @@ impl Platform for LinuxPlatform {
                             .first()
                             .and_then(|uri: &ashpd::Uri| url::Url::parse(uri.as_str()).ok())
                             .and_then(|uri: url::Url| uri.to_file_path().ok())),
-                        Err(ashpd::Error::Response(_)) => Ok(None),
-                        Err(e) => Err(e.into()),
+                        Err(e) => failed_chooser_response(e),
                     };
                     let _ = done_tx.send(result);
                 }
@@ -1304,6 +1302,17 @@ pub(super) fn is_within_click_distance(a: Point<Pixels>, b: Point<Pixels>) -> bo
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn new_xkb_context() -> anyhow::Result<xkb::Context> {
     validate_xkb_context(xkb::Context::new(xkb::CONTEXT_NO_DEFAULT_INCLUDES))
+}
+
+/// What a file chooser request that gave no files answers. Only the user's
+/// own cancel is "nothing chosen"; `ResponseError::Other` is what the portal
+/// sends when its backend fails, so it is an error like any other.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn failed_chooser_response<T>(error: ashpd::Error) -> Result<Option<T>> {
+    match error {
+        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => Ok(None),
+        error => Err(error.into()),
+    }
 }
 
 /// Portal globs are case-sensitive, so each letter of the extension matches
@@ -1880,6 +1889,15 @@ mod tests {
     fn portal_glob_matches_every_case_mix() {
         assert_eq!(case_insensitive_glob("png"), "*.[pP][nN][gG]");
         assert_eq!(case_insensitive_glob("7z"), "*.7[zZ]");
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn only_a_cancel_by_the_user_is_nothing_chosen() {
+        use ashpd::desktop::ResponseError;
+        let answer = |error| failed_chooser_response::<()>(ashpd::Error::Response(error));
+        assert!(matches!(answer(ResponseError::Cancelled), Ok(None)));
+        assert!(answer(ResponseError::Other).is_err());
     }
 
     #[test]
