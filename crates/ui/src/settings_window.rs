@@ -1324,6 +1324,9 @@ pub(crate) struct SettingsWindow {
     /// hostname). The text stays in its fields and the saved server is left
     /// as it was, until the text is valid.
     pub(crate) field_error: Option<String>,
+    /// A file chooser could not be opened; said above the page until closed
+    /// or a chooser opens.
+    pub(crate) chooser_failed: bool,
     /// Why Publish or Remove could not be started for our own avatar, or
     /// how an avatar image upload went.
     pub(crate) avatar_feedback: Option<String>,
@@ -1607,6 +1610,7 @@ impl SettingsWindow {
             store_waits: 0,
             leave_prompt_open: false,
             field_error: None,
+            chooser_failed: false,
             avatar_feedback: None,
             avatar_refresh: Vec::new(),
             avatar_file_read: None,
@@ -4487,6 +4491,36 @@ impl SettingsWindow {
                         .border_color(theme.border)
                         .text_color(theme.warning)
                         .child(self.i18n.text(Key::CredentialStoreWaiting)),
+                )
+            })
+            .when(self.chooser_failed, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "file-chooser-failed".into())
+                        .flex_shrink_0()
+                        .w_full()
+                        .px_4()
+                        .py_2()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(theme.warning)
+                                .child(self.i18n.text(Key::FileChooserFailed)),
+                        )
+                        .child(
+                            settings_theme::button("file-chooser-failed-close", false, cx)
+                                .child(self.i18n.text(Key::UploadFailedClose))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.chooser_failed = false;
+                                    cx.notify();
+                                })),
+                        ),
                 )
             })
             .child(

@@ -56,11 +56,27 @@ pub(crate) trait FileDialogHost: Sized + 'static {
             cx,
         ));
     }
+
+    /// A chooser opened after all, so an earlier report of a failure that is
+    /// still on screen is out of date.
+    fn chooser_opened(&mut self, _: &mut Context<Self>) {}
 }
 
 impl FileDialogHost for SettingsWindow {
     fn localizer(&self) -> &Localizer {
         &self.i18n
+    }
+
+    /// The answer can come while a confirmation of this window waits for
+    /// one, which a dialog would replace, so this is a line above the page.
+    fn report_chooser_failure(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.chooser_failed = true;
+        cx.notify();
+    }
+
+    fn chooser_opened(&mut self, cx: &mut Context<Self>) {
+        self.chooser_failed = false;
+        cx.notify();
     }
 }
 
@@ -114,8 +130,14 @@ fn deliver<V: FileDialogHost, T: 'static, E: Display + 'static>(
         let choice = classify(answer.await);
         let _ = window.update(cx, |_, window, cx| {
             this.update(cx, |this, cx| match choice {
-                Choice::Chosen(chosen) => done(this, Some(chosen), window, cx),
-                Choice::Cancelled => done(this, None, window, cx),
+                Choice::Chosen(chosen) => {
+                    this.chooser_opened(cx);
+                    done(this, Some(chosen), window, cx)
+                }
+                Choice::Cancelled => {
+                    this.chooser_opened(cx);
+                    done(this, None, window, cx)
+                }
                 Choice::Failed(error) => {
                     log::warn!("Could not open the file chooser: {error}");
                     done(this, None, window, cx);
@@ -214,5 +236,41 @@ mod tests {
             assert_eq!(prompt.as_ref(), Some(&report));
             cx.simulate_prompt_answer("Close");
         }
+    }
+
+    #[gpui::test]
+    fn a_late_failure_leaves_the_settings_confirmation_open(cx: &mut TestAppContext) {
+        crate::support::install_test_globals(cx);
+        let settings = crate::settings_with_channels("#a");
+        let owner = cx
+            .add_window(|window, cx| ChatWindow::with_settings(settings.clone(), None, window, cx));
+        let (form, cx) = cx
+            .add_window_view(|window, cx| SettingsWindow::new(owner, settings.clone(), window, cx));
+        let window = cx.window_handle();
+        let (sender, receiver) = oneshot::channel::<Result<Option<u8>, String>>();
+        form.update_in(cx, |form, window_, cx| {
+            deliver(window, receiver, cx, |_, _, _, _| {});
+            form.request_reset(crate::SettingsTab::Notifications, window_, cx);
+        });
+        let confirmation = cx.pending_prompt();
+        sender.send(Err("no portal".into())).unwrap();
+        cx.run_until_parked();
+
+        // The test platform queues dialogs where the app replaces them, so
+        // look for any second one.
+        assert_eq!(cx.pending_prompt(), confirmation);
+        let cancel = form.read_with(cx, |form, _| form.i18n.text(Key::Cancel));
+        cx.simulate_prompt_answer(&cancel);
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert!(form.read_with(cx, |form, _| form.chooser_failed));
+        assert!(cx.debug_bounds("file-chooser-failed").is_some());
+
+        // A chooser that opens takes the line away.
+        let (sender, receiver) = oneshot::channel::<Result<Option<u8>, String>>();
+        sender.send(Ok(None)).unwrap();
+        form.update(cx, |_, cx| deliver(window, receiver, cx, |_, _, _, _| {}));
+        cx.run_until_parked();
+        assert!(!form.read_with(cx, |form, _| form.chooser_failed));
     }
 }
