@@ -5,7 +5,7 @@
 //! Only what is sent and received now is logged. Replayed history, the
 //! server log, failed sends and CTCP other than ACTION never are.
 
-use crate::localization::Key;
+use crate::{file_dialog, localization::Key};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -488,27 +488,21 @@ fn network_directory(
 
 impl SettingsWindow {
     fn choose_log_directory(&mut self, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some(self.i18n.text(Key::ConversationLogChoosePrompt).into()),
             filter: None,
+        };
+        file_dialog::choose_paths(self.window, options, cx, |this, paths, _, cx| {
+            let Some(path) = paths.and_then(|mut paths| paths.pop()) else {
+                return;
+            };
+            this.settings.values.conversation_log.directory = Some(path);
+            this.autosave_now(None, cx);
+            cx.notify();
         });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(mut paths))) = chosen.await else {
-                return;
-            };
-            let Some(path) = paths.pop() else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.settings.values.conversation_log.directory = Some(path);
-                this.autosave_now(None, cx);
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn open_log_directory(&mut self, cx: &mut Context<Self>) {

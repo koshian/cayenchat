@@ -8,7 +8,7 @@ use gpui::{prelude::*, *};
 use gpui_component::setting::{SettingGroup, SettingItem, SettingPage};
 
 use crate::{
-    SettingsTab, SettingsWindow, diagnostics, settings_items,
+    SettingsTab, SettingsWindow, diagnostics, file_dialog, settings_items,
     settings_kit::{EnglishSearch as _, element_item, field_item, footer_item, group, page},
     settings_theme::{self, switch_field},
 };
@@ -25,31 +25,24 @@ impl SettingsWindow {
             .and_then(std::path::Path::file_name)
             .and_then(|name| name.to_str())
             .unwrap_or("cayenchat-debug.log");
-        let chosen = cx.prompt_for_new_path(&directory, Some(name));
-        cx.spawn(async move |this, cx| {
-            let result = chosen.await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(Ok(Some(path))) => {
-                        this.settings.values.experimental.stderr_file = Some(path);
-                        if enable {
-                            this.settings.values.experimental.debug_logging = true;
-                        }
-                        this.feedback = None;
-                        this.autosave_now(None, cx);
-                    }
-                    Ok(Ok(None)) => return,
-                    Ok(Err(error)) => {
-                        this.feedback = Some(this.i18n.debug_log_error(&error.to_string()));
-                    }
-                    Err(_) => {
-                        this.feedback = Some(this.i18n.text(Key::DebugLogPickerFailed));
-                    }
+        file_dialog::choose_new_path(
+            self.window,
+            &directory,
+            Some(name),
+            cx,
+            move |this, path, _, cx| {
+                let Some(path) = path else {
+                    return;
+                };
+                this.settings.values.experimental.stderr_file = Some(path);
+                if enable {
+                    this.settings.values.experimental.debug_logging = true;
                 }
+                this.feedback = None;
+                this.autosave_now(None, cx);
                 cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     /// The debug log switch. Turning it on with no file chosen asks for one

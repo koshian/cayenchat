@@ -7,9 +7,9 @@ use crate::os_text::WindowOsText;
 use crate::{
     ChatWindow, Connect, Disconnect, FocusNextField, FocusPreviousField, OpenSettings, Reconnect,
     ShortcutPrefs, ToggleDebug, apply_shortcuts, autostart, avatar_editor, color_picker,
-    decorations, delete_secrets, diagnostics, focus_reveal, i18n_error, input::TextInput,
-    ircv3_settings, localization::Localizer, notification_rules, removed_secret_keys, secrets,
-    settings_file, settings_theme, shortcut_settings, theme,
+    decorations, delete_secrets, diagnostics, file_dialog, focus_reveal, i18n_error,
+    input::TextInput, ircv3_settings, localization::Localizer, notification_rules,
+    removed_secret_keys, secrets, settings_file, settings_theme, shortcut_settings, theme,
 };
 use cayenchat_app::attachments::AttachmentFlow;
 use cayenchat_irc_core::{ConnectionConfig, KeyError};
@@ -3134,28 +3134,32 @@ impl SettingsWindow {
         let Some(target) = self.key_profile(cx).map(|profile| profile.id) else {
             return;
         };
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: Some(self.i18n.text(Key::SaslKeyImportPrompt).into()),
             filter: None,
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(mut paths))) = chosen.await else {
-                return;
-            };
-            let Some(path) = paths.pop() else {
-                return;
-            };
-            let result = cx
-                .background_spawn(async move { read_key_file(&path) })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.imported_key(&target, result, window, cx)
-            });
-        })
-        .detach();
+        };
+        file_dialog::choose_paths(
+            window.window_handle(),
+            options,
+            cx,
+            move |_, paths, window, cx| {
+                let Some(path) = paths.and_then(|mut paths| paths.pop()) else {
+                    return;
+                };
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = cx
+                        .background_spawn(async move { read_key_file(&path) })
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.imported_key(&target, result, window, cx)
+                    });
+                })
+                .detach();
+            },
+        );
     }
 
     fn imported_key(
