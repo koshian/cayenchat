@@ -7,7 +7,7 @@
 //! (`ircv3_settings`). Nothing here sends an IRC message or publishes an
 //! avatar.
 
-use crate::localization::Key;
+use crate::{file_dialog, localization::Key};
 use std::{
     future::Future,
     path::{Path, PathBuf},
@@ -500,21 +500,23 @@ impl ChatWindow {
             }
             Ok((UploaderReadiness::Ready { .. }, _)) => {}
         }
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: None,
             filter: Some(image_file_filter(&self.i18n)),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = chosen.await {
-                let _ = this.update_in(cx, |this, window, cx| {
+        };
+        file_dialog::choose_paths(
+            window.window_handle(),
+            options,
+            cx,
+            |this, paths, window, cx| {
+                if let Some(paths) = paths {
                     this.drop_paths(&paths, None, window, cx)
-                });
-            }
-        })
-        .detach();
+                }
+            },
+        );
     }
 
     fn prompt_configure_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {

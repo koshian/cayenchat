@@ -3,7 +3,10 @@
 //! and a drop on the window end in the shared range editor
 //! (`crate::wallpaper_crop`); "Use" sets the wallpaper to the kept file.
 
-use crate::localization::Key;
+use crate::{
+    file_dialog,
+    localization::{Key, Localizer},
+};
 use std::{path::PathBuf, sync::Arc};
 
 use cayenchat_model::attachment::AttachmentSource;
@@ -16,10 +19,16 @@ use cayenchat_media::avatar_edit;
 /// File name extensions of the formats the range editor opens.
 const WALLPAPER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"];
 
+impl file_dialog::FileDialogHost for ChannelSettingsView {
+    fn localizer(&self) -> &Localizer {
+        &self.i18n
+    }
+}
+
 impl ChannelSettingsView {
     /// Opens the file chooser for the wallpaper.
     pub(super) fn browse_wallpaper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
@@ -31,16 +40,12 @@ impl ChannelSettingsView {
                     .map(|extension| SharedString::from(*extension))
                     .collect(),
             }),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
+        };
+        file_dialog::choose_paths(window.window_handle(), options, cx, |this, paths, _, cx| {
+            if let Some(paths) = paths {
                 this.offer_wallpaper(paths, None, AttachmentSource::Chooser, cx)
-            });
-        })
-        .detach();
+            }
+        });
     }
 
     /// Reads the image named by `paths` (one file) and opens the range

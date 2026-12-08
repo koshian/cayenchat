@@ -7,7 +7,7 @@
 //! confirmed with its consequences. The storage crate does the work
 //! (`cayenchat_storage::transfer`); this module is the dialog around it.
 
-use crate::localization::Key;
+use crate::{file_dialog, localization::Key};
 use std::path::{Path, PathBuf};
 
 use cayenchat_model::display;
@@ -183,38 +183,22 @@ impl ChatWindow {
         }
         self.transfer_dialog.reading = true;
         window.activate_window();
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
+        let options = PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: None,
             filter: None,
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = chosen.await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        this.read_import(path, window, cx);
-                    }
-                }
-                Ok(Ok(None)) => this.transfer_dialog.reading = false,
-                Ok(Err(error)) => {
-                    this.transfer_dialog.reading = false;
-                    this.transfer_failed(Key::TransferImportTitle, &error.to_string(), window, cx)
-                }
-                Err(_) => {
-                    this.transfer_dialog.reading = false;
-                    this.transfer_failed(
-                        Key::TransferImportTitle,
-                        &this.i18n.text(Key::TransferPickerFailed),
-                        window,
-                        cx,
-                    )
-                }
-            });
-        })
-        .detach();
+        };
+        file_dialog::choose_paths(
+            window.window_handle(),
+            options,
+            cx,
+            |this, paths, window, cx| match paths.and_then(|paths| paths.into_iter().next()) {
+                Some(path) => this.read_import(path, window, cx),
+                None => this.transfer_dialog.reading = false,
+            },
+        );
     }
 
     /// Reads `path` in the background and shows what it holds for
@@ -256,30 +240,19 @@ impl ChatWindow {
             .map(PathBuf::from)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(std::env::temp_dir);
-        let chosen = cx.prompt_for_new_path(&directory, Some(EXPORT_FILE_NAME));
-        cx.spawn_in(window, async move |this, cx| {
-            let result = chosen.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+        file_dialog::choose_new_path(
+            window.window_handle(),
+            &directory,
+            Some(EXPORT_FILE_NAME),
+            cx,
+            |this, path, window, cx| {
                 this.transfer_dialog.reading = false;
-                match result {
-                    Ok(Ok(Some(path))) => this.write_export(&path, window, cx),
-                    Ok(Ok(None)) => this.close_transfer(window, cx),
-                    Ok(Err(error)) => this.transfer_failed(
-                        Key::TransferExportTitle,
-                        &error.to_string(),
-                        window,
-                        cx,
-                    ),
-                    Err(_) => this.transfer_failed(
-                        Key::TransferExportTitle,
-                        &this.i18n.text(Key::TransferPickerFailed),
-                        window,
-                        cx,
-                    ),
+                match path {
+                    Some(path) => this.write_export(&path, window, cx),
+                    None => this.close_transfer(window, cx),
                 }
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     /// Writes a copy of the saved settings to `path` in the background.
