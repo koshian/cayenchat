@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The one way to the file choosers (#1338): choosing files or folders and
-//! choosing where to save. A chooser that could not be opened is reported
-//! here with a message of ours, never the library's, so callers only learn
-//! whether something was chosen. `clippy.toml` disallows GPUI's own calls
-//! everywhere else.
+//! choosing where to save. A chooser that could not be opened is handled
+//! here, so callers only learn whether something was chosen: on Linux and
+//! FreeBSD the path is typed instead (`path_entry`, #1339), elsewhere it is
+//! reported with a message of ours, never the library's. `clippy.toml`
+//! disallows GPUI's own calls everywhere else.
 
 use std::{
     fmt::Display,
@@ -17,7 +18,14 @@ use crate::{
     ChatWindow, SettingsWindow,
     localization::{Key, Localizer},
     os_text::WindowOsText,
+    path_entry::{self, Request},
 };
+
+/// Whether a path is typed where the chooser does not open.
+const PATH_ENTRY: bool = cfg!(unix_desktop);
+
+/// The path entry that stands in for a chooser, and how its path answers.
+type Fallback<T> = Option<(Request, fn(PathBuf) -> T)>;
 
 /// How one request for a path ended.
 #[derive(Debug, PartialEq)]
@@ -99,35 +107,81 @@ pub(crate) fn choose_paths<V: FileDialogHost>(
     cx: &mut Context<V>,
     done: impl FnOnce(&mut V, Option<Vec<PathBuf>>, &mut Window, &mut Context<V>) + 'static,
 ) {
+    let fallback: Fallback<Vec<PathBuf>> =
+        PATH_ENTRY.then(|| (Request::Open(options.clone()), (|path| vec![path]) as _));
     #[allow(clippy::disallowed_methods)] // the gate
     let answer = cx.prompt_for_paths(options);
-    deliver(window, answer, cx, done);
+    deliver(window, answer, fallback, cx, done);
 }
 
-/// Asks where to save, starting in `directory`. `done` gets `None` when
-/// nothing was chosen.
+/// Asks where to save, starting in `directory`. A path chosen without
+/// `extension` gets it. `done` gets `None` when nothing was chosen.
 pub(crate) fn choose_new_path<V: FileDialogHost>(
     window: AnyWindowHandle,
     directory: &Path,
     suggested_name: Option<&str>,
+    extension: Option<&'static str>,
     cx: &mut Context<V>,
     done: impl FnOnce(&mut V, Option<PathBuf>, &mut Window, &mut Context<V>) + 'static,
 ) {
+    let fallback: Fallback<PathBuf> = PATH_ENTRY.then(|| {
+        let request = Request::Save {
+            directory: directory.to_owned(),
+            name: suggested_name.map(str::to_owned),
+            extension,
+        };
+        (request, std::convert::identity as _)
+    });
     #[allow(clippy::disallowed_methods)] // the gate
     let answer = cx.prompt_for_new_path(directory, suggested_name);
-    deliver(window, answer, cx, done);
+    deliver(
+        window,
+        answer,
+        fallback,
+        cx,
+        move |this, path, window, cx| {
+            let path = path.map(|mut path| {
+                if let Some(extension) = extension
+                    && path.extension().is_none()
+                {
+                    path.set_extension(extension);
+                }
+                path
+            });
+            done(this, path, window, cx)
+        },
+    );
 }
 
-/// Waits for the chooser's answer. `done` runs first, so what it closes or
-/// focuses cannot take the keyboard from the report of a failure.
+/// Waits for the chooser's answer, or for the path entry's when the chooser
+/// does not open and there is a `fallback`. `done` runs first, so what it
+/// closes or focuses cannot take the keyboard from the report of a failure.
 fn deliver<V: FileDialogHost, T: 'static, E: Display + 'static>(
     window: AnyWindowHandle,
     answer: oneshot::Receiver<Result<Option<T>, E>>,
+    fallback: Fallback<T>,
     cx: &mut Context<V>,
     done: impl FnOnce(&mut V, Option<T>, &mut Window, &mut Context<V>) + 'static,
 ) {
     cx.spawn(async move |this, cx| {
-        let choice = classify(answer.await);
+        let mut choice = classify(answer.await);
+        if let Choice::Failed(error) = &choice {
+            log::warn!("Could not open the file chooser: {error}");
+            if let Some((request, answer_with)) = fallback {
+                let entry = window.update(cx, |_, _, cx| {
+                    let i18n = this.read_with(cx, |this, _| this.localizer().clone());
+                    i18n.ok()
+                        .and_then(|i18n| path_entry::open(request, i18n, error, cx))
+                });
+                if let Ok(Some(entry)) = entry {
+                    // A window closed without an answer is a cancel.
+                    choice = match entry.await.ok().flatten() {
+                        Some(path) => Choice::Chosen(answer_with(path)),
+                        None => Choice::Cancelled,
+                    };
+                }
+            }
+        }
         let _ = window.update(cx, |_, window, cx| {
             this.update(cx, |this, cx| match choice {
                 Choice::Chosen(chosen) => {
@@ -138,8 +192,7 @@ fn deliver<V: FileDialogHost, T: 'static, E: Display + 'static>(
                     this.chooser_opened(cx);
                     done(this, None, window, cx)
                 }
-                Choice::Failed(error) => {
-                    log::warn!("Could not open the file chooser: {error}");
+                Choice::Failed(_) => {
                     done(this, None, window, cx);
                     this.report_chooser_failure(window, cx);
                 }
@@ -208,9 +261,13 @@ mod tests {
         }
         let window = cx.window_handle();
         host.update(cx, |_, cx| {
-            deliver(window, receiver, cx, |host: &mut Host, chosen, _, _| {
-                host.done.push(chosen)
-            });
+            deliver(
+                window,
+                receiver,
+                None,
+                cx,
+                |host: &mut Host, chosen, _, _| host.done.push(chosen),
+            );
         });
         cx.run_until_parked();
         let done = host.read_with(cx, |host, _| host.done.clone());
@@ -249,7 +306,7 @@ mod tests {
         let window = cx.window_handle();
         let (sender, receiver) = oneshot::channel::<Result<Option<u8>, String>>();
         form.update_in(cx, |form, window_, cx| {
-            deliver(window, receiver, cx, |_, _, _, _| {});
+            deliver(window, receiver, None, cx, |_, _, _, _| {});
             form.request_reset(crate::SettingsTab::Notifications, window_, cx);
         });
         let confirmation = cx.pending_prompt();
@@ -269,8 +326,77 @@ mod tests {
         // A chooser that opens takes the line away.
         let (sender, receiver) = oneshot::channel::<Result<Option<u8>, String>>();
         sender.send(Ok(None)).unwrap();
-        form.update(cx, |_, cx| deliver(window, receiver, cx, |_, _, _, _| {}));
+        form.update(cx, |_, cx| {
+            deliver(window, receiver, None, cx, |_, _, _, _| {})
+        });
         cx.run_until_parked();
         assert!(!form.read_with(cx, |form, _| form.chooser_failed));
+    }
+
+    /// Answers a failing chooser that has a path entry, presses `keys` in
+    /// that window after replacing its text with `typed`, and returns what
+    /// `done` got.
+    fn entered(typed: &str, keys: &str, cx: &mut TestAppContext) -> Vec<Option<u8>> {
+        crate::support::install_test_globals(cx);
+        cx.update(|cx| {
+            crate::apply_shortcuts(crate::ShortcutPrefs::default(), cx);
+        });
+        let (host, cx) = cx.add_window_view(|_, _| Host {
+            i18n: Localizer::new(Language::English),
+            done: Vec::new(),
+        });
+        let window = cx.window_handle();
+        let (sender, receiver) = oneshot::channel::<Result<Option<u8>, String>>();
+        sender.send(Err("no portal".into())).unwrap();
+        let request = Request::Open(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+            filter: None,
+        });
+        host.update(cx, |_, cx| {
+            let fallback: Fallback<u8> = Some((request, |_| 7));
+            deliver(
+                window,
+                receiver,
+                fallback,
+                cx,
+                |host: &mut Host, chosen, _, _| host.done.push(chosen),
+            );
+        });
+        cx.run_until_parked();
+        // The entry stands in for the report, and nothing is decided yet.
+        assert!(!cx.has_pending_prompt());
+        assert!(host.read_with(cx, |host, _| host.done.is_empty()));
+        let entry = cx
+            .windows()
+            .into_iter()
+            .find(|other| *other != window)
+            .expect("the path entry window");
+        let mut field = gpui::VisualTestContext::from_window(entry, cx);
+        field.run_until_parked();
+        field.simulate_keystrokes("ctrl-a");
+        field.simulate_input(typed);
+        field.simulate_keystrokes(keys);
+        field.run_until_parked();
+        host.read_with(cx, |host, _| host.done.clone())
+    }
+
+    #[gpui::test]
+    fn an_entered_path_answers_in_place_of_the_chooser(cx: &mut TestAppContext) {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(entered(here.to_str().unwrap(), "enter", cx), vec![Some(7)]);
+    }
+
+    #[gpui::test]
+    fn leaving_the_path_entry_is_a_cancel(cx: &mut TestAppContext) {
+        assert_eq!(entered("", "escape", cx), vec![None]);
+    }
+
+    #[gpui::test]
+    fn a_path_that_cannot_be_used_keeps_the_entry_open(cx: &mut TestAppContext) {
+        assert_eq!(entered("/no/such/folder", "enter", cx), vec![]);
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
     }
 }

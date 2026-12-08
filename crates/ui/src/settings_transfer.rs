@@ -244,6 +244,7 @@ impl ChatWindow {
             window.window_handle(),
             &directory,
             Some(EXPORT_FILE_NAME),
+            None,
             cx,
             |this, path, window, cx| {
                 this.transfer_dialog.reading = false;
