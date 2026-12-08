@@ -2523,11 +2523,10 @@ for this upload only; nothing is written to the settings. For the choices shown,
 `image_upload::preview` runs the preparation and then `upload::outgoing`, the
 part of the gate that decides the bytes, in the background. The dialog shows the
 chosen image's dimensions and length, and those of the bytes made (unknown while
-converting). Header dimensions are read without applying the raster decode
-budget, under a separate finite budget for header and metadata parsing; that
-raster budget still applies when pixels are actually decoded. Budget sums use
-checked arithmetic so malformed metadata cannot wrap them. Upload is
-enabled only for a result within the host's limit and retains that metadata-free
+converting). `media::resize::dimensions` reads them from the header, not held to
+the longest side a decode allows. For a PNG it reads IHDR alone, without a
+decoder, so a PNG's eXIf orientation is not reflected in the sizes shown. Upload
+is enabled only for a result within the host's limit and retains that metadata-free
 result for sending. The uploader applies the gate again; already prepared BMP
 and TIFF results are PNGs, so this does not decode them a second time. A picture
 that cannot be made as chosen, or is over the
@@ -2536,9 +2535,12 @@ runs at a time; a choice made meanwhile is converted when it ends. Cancel or
 Escape drops the dialog and its conversion's result and sends nothing. The
 host's limit is therefore not judged on the original image: only the 32 MiB
 attachment guard applies before the dialog. Notices check the upload dialog
-directly rather than mirroring it in the native prompt flag. Commands
-dispatched while the dialog is open are ignored. Avatar uploads have their own
-confirmation (the editor) and no resize choice.
+directly rather than mirroring it in the native prompt flag. Commands that would
+move focus or state into the chat behind the dialog (search, channel switching
+and the rest of command dispatch) are ignored while it is open. Opening another
+window and switching app-wide settings are not blocked, as they do not affect
+what the dialog sends. Avatar uploads have their own confirmation (the editor)
+and no resize choice.
 
 Clipboard Paste reads are asynchronous. On Wayland, the vendored GPUI reads
 the offered pipe with nonblocking reads and yields between readiness checks,

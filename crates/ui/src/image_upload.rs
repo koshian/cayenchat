@@ -1735,6 +1735,39 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_large_png_with_a_comment_shows_its_original_size(cx: &mut TestAppContext) {
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+
+        let fake = Arc::new(FakeUploader::roomy_public_image_host(URL));
+        let (chat, _, _, cx) = open_chat(cx, Some(fake), None);
+        chat.update(cx, |chat, _| chat.upload_options.max_long_edge = None);
+        // Stored uncompressed, so that the file is large (over 16 MiB).
+        let mut png = Vec::new();
+        let encoder =
+            PngEncoder::new_with_quality(&mut png, CompressionType::Uncompressed, FilterType::Sub);
+        image::RgbImage::new(2800, 2300)
+            .write_with_encoder(encoder)
+            .unwrap();
+        assert!(png.len() > 16 * 1024 * 1024);
+        // A short tEXt after IHDR; its checksum is not read, as it is
+        // stripped before anything decodes the file.
+        let text = b"\0\0\0\x0ftEXtComment\0holiday\0\0\0\0";
+        png.splice(33..33, text.iter().copied());
+        cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
+            ImageFormat::Png,
+            png,
+        )));
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        let [original, result] = lines(&chat, cx);
+        assert!(
+            original.starts_with("Original: 2800 × 2300 px"),
+            "{original}"
+        );
+        assert!(result.starts_with("To be sent: 2800 × 2300 px"), "{result}");
+    }
+
+    #[gpui::test]
     fn escape_cancels_the_confirmation(cx: &mut TestAppContext) {
         let (fake, chat, input, cx) = offer_picture(cx, None, 40, 20);
         cx.simulate_keystrokes("escape");

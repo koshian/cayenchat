@@ -87,19 +87,22 @@ fn readable_format(bytes: &[u8]) -> Result<ImageFormat, LoadError> {
     }
 }
 
-/// The width and height `bytes` is shown at (its orientation applied), read
-/// from the header without decoding the pixels; `None` when it cannot be read
-/// here. Blocking; not for the UI thread.
+/// The width and height of `bytes`, read from the header without decoding the
+/// pixels; `None` when they cannot be read here. They are those it is shown at
+/// (orientation applied), except for a PNG: its IHDR is read and an eXIf
+/// orientation is not. Blocking; not for the UI thread.
 pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let format = readable_format(bytes).ok()?;
+    // No decoder for a PNG: constructing one charges a copy of the whole file
+    // for as little as a comment.
+    if format == ImageFormat::Png {
+        return png_dimensions(bytes);
+    }
     let _decoding = decode::gate();
-    // Reading dimensions constructs a decoder but never expands its raster.
-    // Header and metadata parsing has its own finite budget; the raster
-    // budget belongs to actual image decoding and is not reserved here.
+    // A side too long to be decoded can still be sent at its own size.
     let mut limits = Limits::own_file();
     limits.max_source_side = u32::MAX;
-    limits.max_decode_bytes = 16 * 1024 * 1024;
-    let (mut decoder, _) = decode::header_decoder(bytes, format, &limits).ok()?;
+    let (mut decoder, _) = decode::limited_decoder(bytes, format, &limits).ok()?;
     let (width, height) = decoder.dimensions();
     Some(match decoder.orientation().ok()? {
         Orientation::Rotate90
@@ -108,6 +111,18 @@ pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         | Orientation::Rotate270FlipH => (height, width),
         _ => (width, height),
     })
+}
+
+/// The sides in the IHDR a PNG starts with.
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let (kind, range) = PngChunks::new(bytes).next()?;
+    let data = bytes.get(range.start + 8..range.end - 4)?;
+    if &kind != b"IHDR" || data.len() != 13 {
+        return None;
+    }
+    let side = |at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    let (width, height) = (side(0)?, side(4)?);
+    (width > 0 && height > 0).then_some((width, height))
 }
 
 /// `bytes` shrunk as `options` says, or `None` when they are to be sent as
@@ -341,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn dimensions_are_the_shown_ones() {
+    fn dimensions_are_read_from_the_header() {
         assert_eq!(
             dimensions(&picture(ImageFormat::Png, 80, 40)),
             Some((80, 40))
@@ -352,6 +367,9 @@ mod tests {
         );
         assert_eq!(dimensions(b"not a picture"), None);
         assert_eq!(dimensions(b"\x89PNG\r\n\x1a\ncut"), None);
+        let mut empty = picture(ImageFormat::Png, 8, 8);
+        empty[16..20].fill(0);
+        assert_eq!(dimensions(&empty), None);
         // A valid panorama may exceed the raster decode side limit while
         // remaining sendable at its original size.
         assert_eq!(
