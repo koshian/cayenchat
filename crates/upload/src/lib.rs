@@ -25,6 +25,8 @@ mod imgbb;
 pub mod strip;
 pub mod testing;
 
+pub use http::outgoing;
+
 /// Static description of a hosting provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProviderInfo {

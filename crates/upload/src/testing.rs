@@ -23,6 +23,11 @@ const FAKE_PUBLIC_PROVIDER: ProviderInfo = ProviderInfo {
     ..FAKE_PROVIDER
 };
 
+const FAKE_ROOMY_PROVIDER: ProviderInfo = ProviderInfo {
+    max_bytes: 1 << 20,
+    ..FAKE_PUBLIC_PROVIDER
+};
+
 /// Returns `result` for every upload and counts the calls.
 pub struct FakeUploader {
     provider: &'static ProviderInfo,
@@ -46,6 +51,15 @@ impl FakeUploader {
     pub fn public_image_host(url: &str) -> Self {
         Self {
             provider: &FAKE_PUBLIC_PROVIDER,
+            ..Self::succeeding(url)
+        }
+    }
+
+    /// A [`public_image_host`](Self::public_image_host) whose limit real
+    /// pictures fit in.
+    pub fn roomy_public_image_host(url: &str) -> Self {
+        Self {
+            provider: &FAKE_ROOMY_PROVIDER,
             ..Self::succeeding(url)
         }
     }

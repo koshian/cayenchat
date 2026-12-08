@@ -13,6 +13,7 @@ use cayenchat_model::attachment::ImageFormat as Sniffed;
 use image::{
     DynamicImage, ImageDecoder, ImageEncoder, ImageError, ImageFormat,
     codecs::{jpeg::JpegEncoder, webp::WebPEncoder},
+    metadata::Orientation,
 };
 
 use crate::{
@@ -72,6 +73,37 @@ impl From<ImageError> for ResizeError {
     }
 }
 
+/// The format `bytes` is read as here.
+fn readable_format(bytes: &[u8]) -> Result<ImageFormat, LoadError> {
+    match Sniffed::sniff(bytes) {
+        Some(Sniffed::Png) => Ok(ImageFormat::Png),
+        Some(Sniffed::Jpeg) => Ok(ImageFormat::Jpeg),
+        Some(Sniffed::Gif) => Ok(ImageFormat::Gif),
+        Some(Sniffed::Webp) => Ok(ImageFormat::WebP),
+        Some(Sniffed::Bmp) => Ok(ImageFormat::Bmp),
+        Some(Sniffed::Tiff) => Ok(ImageFormat::Tiff),
+        Some(_) => Err(LoadError::Unsupported),
+        None => Err(LoadError::NotImage),
+    }
+}
+
+/// The width and height `bytes` is shown at (its orientation applied), read
+/// from the header without decoding the pixels; `None` when it cannot be read
+/// here. Blocking; not for the UI thread.
+pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let format = readable_format(bytes).ok()?;
+    let _decoding = decode::gate();
+    let (mut decoder, _) = decode::limited_decoder(bytes, format, &Limits::own_file()).ok()?;
+    let (width, height) = decoder.dimensions();
+    Some(match decoder.orientation().ok()? {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (height, width),
+        _ => (width, height),
+    })
+}
+
 /// `bytes` shrunk as `options` says, or `None` when they are to be sent as
 /// they are. A JPEG, PNG or WebP stays one (a WebP becomes lossless); a BMP or
 /// TIFF comes back as a PNG. A GIF is not shrunk. Blocking; not for the UI
@@ -80,16 +112,7 @@ pub fn shrink(bytes: &[u8], options: Options) -> Result<Option<Vec<u8>>, ResizeE
     if options.max_long_edge.is_none() {
         return Ok(None);
     }
-    let format = match Sniffed::sniff(bytes) {
-        Some(Sniffed::Png) => ImageFormat::Png,
-        Some(Sniffed::Jpeg) => ImageFormat::Jpeg,
-        Some(Sniffed::Gif) => ImageFormat::Gif,
-        Some(Sniffed::Webp) => ImageFormat::WebP,
-        Some(Sniffed::Bmp) => ImageFormat::Bmp,
-        Some(Sniffed::Tiff) => ImageFormat::Tiff,
-        Some(_) => return Err(ResizeError::Failed(LoadError::Unsupported)),
-        None => return Err(ResizeError::Failed(LoadError::NotImage)),
-    };
+    let format = readable_format(bytes).map_err(ResizeError::Failed)?;
     let mut limits = Limits::own_file();
     let _decoding = decode::gate();
     let (mut decoder, copy_bytes) = decode::limited_decoder(bytes, format, &limits)?;
@@ -309,6 +332,20 @@ mod tests {
         assert_eq!(shrink(&gif_two_frames(), to(800)), Ok(None));
         // Nothing is read for the original size.
         assert_eq!(shrink(b"not a picture", Options::default()), Ok(None));
+    }
+
+    #[test]
+    fn dimensions_are_the_shown_ones() {
+        assert_eq!(
+            dimensions(&picture(ImageFormat::Png, 80, 40)),
+            Some((80, 40))
+        );
+        assert_eq!(
+            dimensions(&halves(80, 40, Some(turned_exif()))),
+            Some((40, 80))
+        );
+        assert_eq!(dimensions(b"not a picture"), None);
+        assert_eq!(dimensions(b"\x89PNG\r\n\x1a\ncut"), None);
     }
 
     #[test]
