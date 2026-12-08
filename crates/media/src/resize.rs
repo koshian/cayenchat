@@ -93,7 +93,13 @@ fn readable_format(bytes: &[u8]) -> Result<ImageFormat, LoadError> {
 pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let format = readable_format(bytes).ok()?;
     let _decoding = decode::gate();
-    let (mut decoder, _) = decode::limited_decoder(bytes, format, &Limits::own_file()).ok()?;
+    // Reading dimensions constructs a decoder but never expands its raster.
+    // Keep decoder construction bounded by the attachment itself while not
+    // applying the pixel budget that belongs to actual image decoding.
+    let mut limits = Limits::own_file();
+    limits.max_source_side = u32::MAX;
+    limits.max_decode_bytes = u64::MAX;
+    let (mut decoder, _) = decode::limited_decoder(bytes, format, &limits).ok()?;
     let (width, height) = decoder.dimensions();
     Some(match decoder.orientation().ok()? {
         Orientation::Rotate90
@@ -346,6 +352,12 @@ mod tests {
         );
         assert_eq!(dimensions(b"not a picture"), None);
         assert_eq!(dimensions(b"\x89PNG\r\n\x1a\ncut"), None);
+        // A valid panorama may exceed the raster decode side limit while
+        // remaining sendable at its original size.
+        assert_eq!(
+            dimensions(&picture(ImageFormat::Png, 17_000, 32)),
+            Some((17_000, 32))
+        );
     }
 
     #[test]

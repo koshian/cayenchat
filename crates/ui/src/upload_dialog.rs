@@ -23,7 +23,7 @@ use gpui::{prelude::*, *};
 use gpui_component::select::{Select, SelectEvent, SelectState};
 
 use crate::{
-    ChatWindow, FocusNextField, FocusPreviousField, button_order, dialog, heic,
+    ChatWindow, FindInLog, FocusNextField, FocusPreviousField, button_order, dialog, heic,
     image_upload::{self, Preview},
     localization::Key,
     settings_theme, theme,
@@ -135,6 +135,7 @@ impl ChatWindow {
             focus_pending: true,
             _subscriptions: subscriptions,
         });
+        self.prompt_open = true;
         self.convert_upload(cx);
     }
 
@@ -206,6 +207,8 @@ impl ChatWindow {
         if let Some(handle) = &dialog.previous {
             window.focus(handle, cx);
         }
+        self.prompt_open = false;
+        self.open_next_notice(window, cx);
         if let Some(Ok(attachment)) = dialog.ready {
             self.start_upload(dialog.uploader, attachment, window, cx);
         }
@@ -218,6 +221,8 @@ impl ChatWindow {
             if let Some(handle) = dialog.previous {
                 window.focus(&handle, cx);
             }
+            self.prompt_open = false;
+            self.open_next_notice(window, cx);
         }
         cx.notify();
     }
@@ -342,6 +347,7 @@ impl ChatWindow {
                 .on_action(cx.listener(|this, _: &FocusPreviousField, window, cx| {
                     this.step_upload_focus(false, window, cx);
                 }))
+                .on_action(|_: &FindInLog, _, cx| cx.stop_propagation())
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
                         this.cancel_upload_dialog(window, cx);

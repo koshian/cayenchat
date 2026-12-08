@@ -2523,9 +2523,12 @@ for this upload only; nothing is written to the settings. For the choices shown,
 `image_upload::preview` runs the preparation and then `upload::outgoing`, the
 part of the gate that decides the bytes, in the background. The dialog shows the
 chosen image's dimensions and length, and those of the bytes made (unknown while
-converting). Upload is enabled only for a result within the host's limit and
-sends that result without converting again; the uploader applies the gate to it
-as to anything else. A picture that cannot be made as chosen, or is over the
+converting). Header dimensions are read without applying the raster decode
+budget; that budget still applies when pixels are actually decoded. Upload is
+enabled only for a result within the host's limit and retains that metadata-free
+result for sending. The uploader applies the gate again; already prepared BMP
+and TIFF results are PNGs, so this does not decode them a second time. A picture
+that cannot be made as chosen, or is over the
 limit, shows the reason and waits for another choice or Cancel. One conversion
 runs at a time; a choice made meanwhile is converted when it ends. Cancel or
 Escape drops the dialog and its conversion's result and sends nothing. The

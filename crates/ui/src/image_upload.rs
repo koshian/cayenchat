@@ -311,13 +311,21 @@ pub(crate) fn preview(
         let provider = uploader.provider();
         let (_, bytes) = cayenchat_upload::outgoing(provider, &attachment)
             .map_err(|error| failure(attachment.format, error))?;
+        let bytes = bytes.into_owned();
         made = Some((resize::dimensions(&bytes), bytes.len()));
         if bytes.len() > provider.max_bytes {
             let limit = provider.max_bytes;
             return Err(UploadFailure::TooLarge { limit });
         }
-        drop(bytes);
-        Ok(attachment)
+        // Retain the actual public-host payload. `outgoing` is applied again
+        // by the uploader as a safety gate, but this is now a metadata-free
+        // PNG/JPEG/WebP and cannot trigger a second BMP/TIFF decode.
+        let format = ImageFormat::sniff(&bytes)
+            .ok_or_else(|| UploadFailure::NotSent(NOT_SENT_RESIZE.into()))?;
+        let mut ready = attachment;
+        ready.format = format;
+        ready.bytes = bytes.into();
+        Ok(ready)
     });
     Preview {
         original,
@@ -737,7 +745,7 @@ mod tests {
     use cayenchat_storage::{
         CredentialBackendKind, CredentialStore, Secret, SecretKey, credentials::MemoryBackend,
     };
-    use cayenchat_upload::{UploadError, testing::FakeUploader};
+    use cayenchat_upload::{ExternalUploader, UploadError, testing::FakeUploader};
     use gpui::{
         ClipboardItem, Entity, Focusable, Image, ImageFormat, TestAppContext, VisualTestContext,
     };
@@ -1697,5 +1705,34 @@ mod tests {
         assert_eq!((failed.original, failed.made), (None, None));
         assert!(matches!(failed.ready, Err(UploadFailure::NotSent(_))));
         assert_eq!(fake.calls(), 0, "a preview sends nothing");
+    }
+
+    #[test]
+    fn a_tiff_preview_is_the_png_payload_the_host_receives() {
+        use cayenchat_model::attachment::{Attachment, AttachmentSource, ImageFormat};
+        use image::ImageEncoder;
+
+        let mut tiff = std::io::Cursor::new(Vec::new());
+        image::codecs::tiff::TiffEncoder::new(&mut tiff)
+            .write_image(&[7], 1, 1, image::ExtendedColorType::L8)
+            .unwrap();
+        let attachment = Attachment::image(
+            Some("photo.tiff"),
+            tiff.into_inner(),
+            AttachmentSource::Drop,
+        )
+        .unwrap();
+        let fake = FakeUploader::roomy_public_image_host(URL);
+        let preview = super::preview(&fake, attachment, Options::default(), |_, _| None);
+        let ready = preview.ready.unwrap();
+        assert_eq!(ready.format, ImageFormat::Png);
+        fake.upload(&ready).unwrap();
+        let [body] = &fake.sent_bodies()[..] else {
+            panic!("one public-host request");
+        };
+        assert!(
+            body.windows(ready.bytes.len())
+                .any(|part| part == &ready.bytes[..])
+        );
     }
 }
