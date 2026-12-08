@@ -984,6 +984,7 @@ name = "cayenchat-media"
 version = "1.2.0"
 dependencies = [
  "cayenchat-model",
+ "crc32fast",
  "image",
  "mp4parse",
  "png 0.18.1",

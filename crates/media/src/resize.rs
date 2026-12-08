@@ -162,14 +162,20 @@ fn encode(
 /// Puts the chunks of `source` that say what its colours mean into `png`,
 /// right after IHDR. They are copied as they are, so nothing is inflated: the
 /// first of each kind from where PNG allows them, before the palette and the
-/// pixels.
+/// pixels. One with a wrong checksum or length is passed over, as a decoder
+/// does, so it does not take the place of a good one.
 fn copy_png_colour(source: &[u8], png: &mut Vec<u8>) {
     let mut seen = Vec::new();
     let chunks: Vec<u8> = PngChunks::new(source)
         .take_while(|(kind, _)| !matches!(kind, b"PLTE" | b"IDAT" | b"IEND"))
-        .filter(|(kind, _)| {
-            let colour = matches!(kind, b"iCCP" | b"sRGB" | b"gAMA" | b"cHRM" | b"cICP");
-            let first = colour && !seen.contains(kind);
+        .filter(|(kind, range)| {
+            // The type and data, which the checksum covers, then the checksum.
+            let (body, crc) = source[range.start + 4..range.end].split_at(range.len() - 8);
+            let usable = matches!(
+                (kind, body.len() - 4),
+                (b"iCCP", _) | (b"sRGB", 1) | (b"gAMA" | b"cICP", 4) | (b"cHRM", 32)
+            ) && crc == crc32fast::hash(body).to_be_bytes();
+            let first = usable && !seen.contains(kind);
             if first {
                 seen.push(*kind);
             }
@@ -513,24 +519,28 @@ mod tests {
             let mut chunk = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
             chunk.extend_from_slice(kind);
             chunk.extend_from_slice(data);
-            // The decoder skips an ancillary chunk with a wrong checksum.
-            chunk.extend_from_slice(&[0; 4]);
+            let crc = crc32fast::hash(&chunk[4..]);
+            chunk.extend_from_slice(&crc.to_be_bytes());
             chunk
         };
-        let count = |bytes: &[u8], wanted: &[u8; 4]| {
+        let all = |bytes: &[u8], wanted: &[u8; 4]| {
             PngChunks::new(bytes)
                 .filter(|(kind, _)| kind == wanted)
-                .count()
+                .map(|(_, range)| bytes[range].to_vec())
+                .collect::<Vec<_>>()
         };
-        let gamma = chunk(b"gAMA", &45455u32.to_be_bytes());
-        let chromaticity = chunk(b"cHRM", &[0; 32]);
+        let gamma = chunk(b"gAMA", &50000u32.to_be_bytes());
+        let mut damaged = chunk(b"gAMA", &45455u32.to_be_bytes());
+        *damaged.last_mut().unwrap() ^= 1;
+        let short = chunk(b"gAMA", &[0; 3]);
+        let later = chunk(b"gAMA", &45455u32.to_be_bytes());
         let mut source = picture(ImageFormat::Png, 8, 8);
-        // One gAMA twice after IHDR, and a cHRM after IEND.
-        source.splice(33..33, [gamma.clone(), gamma].concat());
-        source.extend_from_slice(&chromaticity);
+        // Two unreadable gAMA, two good ones, and a cHRM after IEND.
+        source.splice(33..33, [damaged, short, gamma.clone(), later].concat());
+        source.extend_from_slice(&chunk(b"cHRM", &[0; 32]));
         let out = shrunk(&source, 4);
-        assert_eq!(count(&out, b"gAMA"), 1);
-        assert_eq!(count(&out, b"cHRM"), 0);
+        assert_eq!(all(&out, b"gAMA"), [gamma]);
+        assert!(all(&out, b"cHRM").is_empty());
     }
 
     #[test]
