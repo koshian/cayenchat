@@ -92,6 +92,18 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// Limits for converting a file the user chose to upload (D109), never for
+    /// pictures from the network: phone photos of 24 to 50 megapixels fit,
+    /// with four bytes a pixel. Only the source and decode limits are used.
+    pub fn own_file() -> Self {
+        Self {
+            max_source_pixels: 8192 * 8192,
+            max_source_side: 16384,
+            max_decode_bytes: 256 * 1024 * 1024,
+            ..Self::default()
+        }
+    }
+
     /// Limits for small square avatars of `size` pixels a side: small
     /// responses and sources, since only a tiny thumbnail is kept.
     pub fn avatar(size: u32) -> Self {
@@ -266,6 +278,21 @@ mod tests {
 
     use super::*;
     use crate::testing::{FixtureServer, Route, encode};
+
+    /// The wider limits are for the user's own files alone: what others send
+    /// is held as before.
+    #[test]
+    fn pictures_from_the_network_keep_their_limits() {
+        let source = |limits: Limits| {
+            (
+                limits.max_source_pixels,
+                limits.max_source_side,
+                limits.max_decode_bytes,
+            )
+        };
+        assert_eq!(source(Limits::default()), (4096 * 4096, 8192, 48 << 20));
+        assert_eq!(source(Limits::avatar(32)), (2048 * 2048, 4096, 24 << 20));
+    }
 
     #[test]
     fn loads_small_and_large_images_and_reports_malformed_content() {
