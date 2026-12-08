@@ -11484,6 +11484,7 @@ fn fixed_bindings(channel_modifier: ChannelNumberModifier, cx: &App) -> Vec<KeyB
         KeyBinding::new("shift-enter", SearchPrevious, Some("LogSearch")),
         KeyBinding::new(secondary!("shift-d"), ToggleDebug, None),
         KeyBinding::new(secondary!("c"), CopyLogSelection, Some("ChannelLog")),
+        KeyBinding::new(secondary!("c"), input::Copy, Some("AboutWindow")),
         KeyBinding::new(secondary!("q"), Quit, None),
     ];
     #[cfg(target_os = "macos")]
