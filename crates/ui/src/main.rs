@@ -69,6 +69,7 @@ mod notifier;
 mod os_text;
 mod part_dialog;
 mod paste_dialog;
+mod path_entry;
 #[cfg(test)]
 mod perf_baseline;
 mod phrase_wrap;
@@ -11452,6 +11453,8 @@ fn fixed_bindings(channel_modifier: ChannelNumberModifier, cx: &App) -> Vec<KeyB
         KeyBinding::new("down", HistoryNext, Some("ChatWindow > TextInput")),
         KeyBinding::new("tab", FocusNextField, Some("SettingsWindow")),
         KeyBinding::new("shift-tab", FocusPreviousField, Some("SettingsWindow")),
+        KeyBinding::new("tab", FocusNextField, Some("PathEntry")),
+        KeyBinding::new("shift-tab", FocusPreviousField, Some("PathEntry")),
         // The leave question inside the chat window: its field and buttons
         // cycle instead of completing nicknames (later wins over the chat
         // field's Tab above).

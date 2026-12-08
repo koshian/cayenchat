@@ -29,6 +29,7 @@ impl SettingsWindow {
             self.window,
             &directory,
             Some(name),
+            None,
             cx,
             move |this, path, _, cx| {
                 let Some(path) = path else {

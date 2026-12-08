@@ -422,14 +422,12 @@ impl SettingsWindow {
             self.window,
             &directory,
             Some(&file_name),
+            Some(THEME_EXTENSION),
             cx,
             move |this, path, _, cx| {
-                let Some(mut path) = path else {
+                let Some(path) = path else {
                     return;
                 };
-                if path.extension().is_none() {
-                    path.set_extension(THEME_EXTENSION);
-                }
                 this.themes.busy = true;
                 let writing = cx.background_spawn({
                     let path = path.clone();
