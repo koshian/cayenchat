@@ -894,7 +894,9 @@ impl SettingsWindow {
         // completion of another job never reads or clears it.
         self.avatar_upload_registers = registers.then_some(id);
         let wanted = move |this: &Self| this.avatar_upload.is_uploading(id);
-        let upload = upload_in_background(uploader, job, crate::heic::to_jpeg, wanted, cx);
+        // The editor has already made the avatar its size.
+        let options = Default::default();
+        let upload = upload_in_background(uploader, job, options, crate::heic::to_jpeg, wanted, cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let Some(result) = upload.await else {

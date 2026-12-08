@@ -24,6 +24,7 @@ pub mod fetch;
 #[cfg(test)]
 mod format_fixtures;
 pub mod policy;
+pub mod resize;
 #[cfg(test)]
 mod testing;
 pub mod wallpaper;

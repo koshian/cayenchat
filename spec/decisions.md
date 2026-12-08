@@ -5684,3 +5684,39 @@ The avatar upload goes through the same gate and keeps its own fixed name,
   pane is not drawn again while they turn. With no visible slot it asks for no
   frames. The spinners are painted over the log pane's own contents (the
   "latest" button included, should one fall under it).
+
+## D111 — Uploads are shrunk to a longest side, or not sent (#1331)
+
+**Status:** Accepted
+
+An upload can be asked to fit a longest side, with a JPEG quality for what has
+to be encoded as JPEG. The aspect ratio is kept and nothing is enlarged. A
+picture already within it is not decoded or re-encoded, so a JPEG is never
+recompressed for the quality setting alone; HEIC/HEIF, which are converted
+anyway, take the quality at any size. When a picture cannot be shrunk as asked
+(damaged, over the limits, an animation), the upload fails with the reason:
+the original is never sent instead.
+
+- JPEG stays JPEG and PNG stays PNG, with their colour profile; the orientation
+  goes into the pixels and no other metadata is written. D109's gate still
+  applies to the result.
+- WebP stays WebP and its profile, but lossless: `image` has no lossy encoder.
+  A BMP or TIFF over the side becomes a PNG, without a colour profile.
+- No GIF is shrunk: one over the side is refused, one within it is sent as it
+  is. Accepted limitation: this includes still GIFs, which are rarely that
+  large. The decoder stops at the first image, so shrinking would need our own
+  walk of the blocks to tell that no frame, text or damage is dropped, beside
+  the one the upload's metadata removal does.
+- Animated APNG and WebP over the side are refused rather than made still;
+  within it they are sent as they are. A HEIF image sequence (by its major or
+  any compatible brand, even beside a still picture) is refused at any size, as
+  converting it keeps one picture.
+- A PNG's colour chunks are taken from before its palette and pixels, the first
+  of each with a right checksum and length. Accepted limitation: keeping colours
+  is promised for normally made files. A crafted one (say, a repeated chunk whose
+  first copy holds an invalid value) may change colour; that affects only its
+  sender and no privacy, so the contents are not checked.
+- A HEIC with transparency still goes over white (D109).
+- HEIC/HEIF are shrunk inside their conversion: ImageIO's thumbnail size, WIC's
+  scaler, and a box filter over libheif's plane.
+- Decoding uses `Limits::own_file`, the limits for the user's own files (#1325).

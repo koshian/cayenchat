@@ -3,11 +3,13 @@
 //! decoder is the system's: no HEVC decoder is bundled, and the core crates
 //! stay free of the OS image libraries.
 //!
-//! `to_jpeg` gives the primary picture of a HEIC/HEIF file as a JPEG, with its
-//! rotation and mirroring applied to the pixels and none of its metadata
+//! `to_jpeg` gives the primary picture of a HEIC/HEIF file as a JPEG, shrunk
+//! and encoded as its `Options` say (one decode and one encode, #1331), with
+//! its rotation and mirroring applied to the pixels and none of its metadata
 //! passed on, or `None` when this system cannot read it. It blocks while
 //! decoding and while waiting for its turn, so run it off the UI thread.
 
+use cayenchat_media::resize::Options;
 use cayenchat_model::attachment::ImageFormat;
 
 #[cfg(target_os = "macos")]
@@ -27,13 +29,13 @@ use libheif as system;
 /// No converter for this system.
 #[cfg(not(any(target_os = "macos", target_os = "windows", unix_desktop)))]
 mod system {
-    pub(super) fn to_jpeg(_bytes: &[u8]) -> Option<Vec<u8>> {
+    pub(super) fn to_jpeg(_bytes: &[u8], _options: super::Options) -> Option<Vec<u8>> {
         None
     }
 }
 
-pub(crate) fn to_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
-    in_decode_gate(|| system::to_jpeg(bytes))
+pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<Vec<u8>> {
+    in_decode_gate(|| system::to_jpeg(bytes, options))
 }
 
 /// Runs `convert` as the process's one decode at a time (`media::decode`), so
@@ -109,7 +111,7 @@ mod tests {
         let (started, has_started) = std::sync::mpsc::channel();
         let conversion = std::thread::spawn(move || {
             started.send(()).unwrap();
-            super::to_jpeg(b"")
+            super::to_jpeg(b"", Default::default())
         });
         // The wait below is not spent on the thread's own start.
         has_started.recv().unwrap();
