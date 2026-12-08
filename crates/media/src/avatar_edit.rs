@@ -145,7 +145,7 @@ fn decode_source(bytes: &[u8], weigh_alpha: bool) -> Result<AvatarSource, LoadEr
 /// `weigh_alpha`, colours are multiplied by alpha around it: otherwise the
 /// colour of transparent pixels darkens (or tints) the edges next to them
 /// when the result is composited.
-fn scaled_to(
+pub(crate) fn scaled_to(
     image: Cow<'_, DynamicImage>,
     width: u32,
     height: u32,
