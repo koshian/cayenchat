@@ -95,3 +95,25 @@ and `DISCONNECT` without waiting for replies, and clears `composing` and
 `pre_edit_text`; `X11Client::handle_xim_error` unmarks the focused window's
 text. Log lines carry no text from the server's message. The tests in
 `xim_handler.rs` check both kinds with a client that records its requests.
+
+## One XIM input context per connection (CayenChat #1357)
+
+Upstream creates a new input context on every `FocusIn` and never destroys the
+old one. Now `XimHandler` creates one per connection, when the first window has
+the focus (`ClientWindow` needs a window), and reuses it: `focus_in` sends
+`SET_IC_FOCUS` (after `SET_IC_VALUES` of `FocusWindow` and the spot when the
+window changed or the spot is known), `focus_out` sends `UNSET_IC_FOCUS`, and
+`RESET_IC` before it when a composition is going on. A focus that arrives
+before the `CREATE_IC` reply is applied by `handle_create_ic` if the window
+still has it, with `SET_IC_VALUES` of `FocusWindow` first when the focus moved
+to another window meanwhile. A `CREATE_IC` that could not be sent does not
+wait for a reply: the next `FocusIn` asks again on the same connection. The
+wait ends only with the success reply; no received error (`XIM_ERROR`, an
+unreadable or invalid message) ends it, so exactly one `CREATE_IC` is sent per
+connection. Accepted limitation: zed-xim turns `XIM_ERROR` into
+`ClientError::XimError` without the IM and IC ids, so a refused request cannot
+be told from an unrelated one. If the server refuses `CREATE_IC`, that
+connection gets no input context and no IME; handling this is left to later
+work. `ClientWindow` stays the first window. Error handling and
+reconnecting are unchanged (#1356, #1358). Tests in `xim_handler.rs` check the
+request sequences with a recording client.

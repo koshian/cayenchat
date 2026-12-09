@@ -830,7 +830,7 @@ impl X11Client {
             return;
         }
 
-        let Some((mut ximc, xim_handler)) = state.take_xim() else {
+        let Some((mut ximc, mut xim_handler)) = state.take_xim() else {
             return;
         };
         let mut spot = None;
@@ -852,8 +852,9 @@ impl X11Client {
                 });
             }
         }
-        let ic_attributes = xim_handler.create_ic_attributes(&ximc, spot);
-        ximc.create_ic(xim_handler.im_id, ic_attributes).ok();
+        // The input context of the connection is reused; this only moves the
+        // focus to it (CayenChat #1357).
+        xim_handler.focus_in(&mut ximc, spot).ok();
         let mut state = self.0.borrow_mut();
         state.restore_xim(ximc, xim_handler);
     }
@@ -1080,8 +1081,15 @@ impl X11Client {
                 }
                 state.pre_edit_text.take();
                 state.restore_cursor_after_hide();
+                let state_fields = &mut *state;
+                let composing = std::mem::take(&mut state_fields.composing);
+                if let (Some(ximc), Some(handler)) = (
+                    state_fields.ximc.as_mut(),
+                    state_fields.xim_handler.as_mut(),
+                ) {
+                    handler.focus_out(ximc, composing).ok();
+                }
                 drop(state);
-                self.reset_ime();
                 window.handle_ime_delete();
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {

@@ -68,6 +68,12 @@ pub fn handle_xim_error<C: Client>(
     let (reason, server_alive) = match XimFailure::of(error) {
         XimFailure::Message(reason) => {
             log::warn!("Dropped an XIM message: {reason}");
+            // The wait for the `CREATE_IC` reply (`creating`) is never ended
+            // here, only by the reply: `ClientError::XimError` does not carry
+            // the IM and IC ids, so we cannot tell which request was refused,
+            // and ending the wait would send a second `CREATE_IC`. Accepted
+            // limitation: if the server refuses `CREATE_IC`, this connection
+            // gets no input context and no IME.
             return false;
         }
         XimFailure::ServerGone(reason) => (reason, false),
@@ -102,9 +108,19 @@ pub struct XimHandler {
     /// The style the input context is created with; chosen from the server's
     /// `XNQueryInputStyle` reply and kept for re-creating the context.
     pub input_style: InputStyle,
+    /// The input context exists (the one of this connection, created once).
     pub connected: bool,
     pub window: xproto::Window,
     pub last_callback_event: Option<XimCallbackEvent>,
+    /// The input method is open and the style is chosen, so the input context
+    /// can be created once a window has the focus (`ClientWindow` needs one).
+    ready: bool,
+    /// `create_ic` was sent and its reply has not come yet.
+    creating: bool,
+    /// A window of ours has the keyboard focus.
+    focused: bool,
+    /// The window the server has as `FocusWindow` of the input context.
+    focus_window: xproto::Window,
 }
 
 impl XimHandler {
@@ -116,7 +132,66 @@ impl XimHandler {
             connected: false,
             window: Default::default(),
             last_callback_event: None,
+            ready: false,
+            creating: false,
+            focused: false,
+            focus_window: Default::default(),
         }
+    }
+
+    /// A window got the keyboard focus (`self.window` is already that window).
+    /// The input context is created on the first one and reused after that:
+    /// later focus changes move `FocusWindow` and send `SET_IC_FOCUS`.
+    pub fn focus_in<C: Client>(
+        &mut self,
+        client: &mut C,
+        spot: Option<xim::Point>,
+    ) -> Result<(), ClientError> {
+        self.focused = true;
+        if self.connected {
+            let attributes = match spot {
+                Some(spot) => Some(self.spot_ic_attributes(client, spot)),
+                None if self.window != self.focus_window => Some(
+                    client
+                        .build_ic_attributes()
+                        .push(AttributeName::FocusWindow, self.window)
+                        .build(),
+                ),
+                None => None,
+            };
+            if let Some(attributes) = attributes {
+                client.set_ic_values(self.im_id, self.ic_id, attributes)?;
+                self.focus_window = self.window;
+            }
+            client.set_focus(self.im_id, self.ic_id)
+        } else if self.ready && !self.creating {
+            // `handle_create_ic` sends `SET_IC_FOCUS` when the reply comes.
+            let attributes = self.create_ic_attributes(client, spot);
+            client.create_ic(self.im_id, attributes)?;
+            self.creating = true;
+            self.focus_window = self.window;
+            Ok(())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The keyboard focus left our windows: `RESET_IC` when a composition is
+    /// going on (so that no preedit or candidate window stays), then
+    /// `UNSET_IC_FOCUS`. The input context stays.
+    pub fn focus_out<C: Client>(
+        &mut self,
+        client: &mut C,
+        composing: bool,
+    ) -> Result<(), ClientError> {
+        self.focused = false;
+        if !self.connected {
+            return Ok(());
+        }
+        if composing {
+            client.reset_ic(self.im_id, self.ic_id)?;
+        }
+        client.unset_focus(self.im_id, self.ic_id)
     }
 
     /// Attributes for `create_ic`, optionally with the preedit spot.
@@ -173,18 +248,40 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
                 .get(&AttributeName::QueryInputStyle)
                 .map(Vec::as_slice),
         );
-        let ic_attributes = self.create_ic_attributes(client, None);
-        client.create_ic(input_method_id, ic_attributes)
+        // The one input context of this connection is created when a window
+        // has the focus (`focus_in`), or now if one already has.
+        self.ready = true;
+        if self.focused {
+            let ic_attributes = self.create_ic_attributes(client, None);
+            client.create_ic(input_method_id, ic_attributes)?;
+            self.creating = true;
+            self.focus_window = self.window;
+        }
+        Ok(())
     }
 
     fn handle_create_ic(
         &mut self,
-        _client: &mut C,
+        client: &mut C,
         _input_method_id: u16,
         input_context_id: u16,
     ) -> Result<(), ClientError> {
         self.connected = true;
+        self.creating = false;
         self.ic_id = input_context_id;
+        // `focus_window` is the window the request was made with; the focus
+        // may have moved to another window while waiting for the reply.
+        if self.focused {
+            if self.window != self.focus_window {
+                let attributes = client
+                    .build_ic_attributes()
+                    .push(AttributeName::FocusWindow, self.window)
+                    .build();
+                client.set_ic_values(self.im_id, input_context_id, attributes)?;
+                self.focus_window = self.window;
+            }
+            client.set_focus(self.im_id, input_context_id)?;
+        }
         Ok(())
     }
 
@@ -268,6 +365,8 @@ mod tests {
     struct Recording {
         ids: AHashMap<AttributeName, u16>,
         sent: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
+        /// Sending fails while set.
+        broken: bool,
     }
 
     impl ClientCore for Recording {
@@ -287,6 +386,9 @@ mod tests {
             unreachable!()
         }
         fn send_req(&mut self, req: xim::Request) -> Result<(), ClientError> {
+            if self.broken {
+                return Err(ClientError::InvalidReply);
+            }
             self.sent.borrow_mut().push(req.name());
             Ok(())
         }
@@ -345,6 +447,176 @@ mod tests {
             extension_name: None,
             request_name: None,
         }
+    }
+
+    /// A handler whose input method is open, driven like the event loop does.
+    fn ready_handler(client: &mut Recording) -> XimHandler {
+        let mut handler = XimHandler::new();
+        handler.im_id = 1;
+        ClientHandler::<Recording>::handle_open(&mut handler, client, 1).ok();
+        handler.ready = true;
+        handler
+    }
+
+    fn created(handler: &mut XimHandler, client: &mut Recording, ic: u16) {
+        ClientHandler::<Recording>::handle_create_ic(handler, client, 1, ic).unwrap();
+    }
+
+    #[test]
+    fn the_input_context_is_created_once_and_reused_across_focus_changes() {
+        let mut client = Recording::default();
+        let sent = client.sent.clone();
+        let mut handler = ready_handler(&mut client);
+        sent.borrow_mut().clear();
+
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+        // Focus again before the reply: no second context.
+        handler.focus_in(&mut client, None).unwrap();
+        assert_eq!(*sent.borrow(), ["CreateIc"]);
+        created(&mut handler, &mut client, 7);
+        assert_eq!(*sent.borrow(), ["CreateIc", "SetIcFocus"]);
+
+        for _ in 0..3 {
+            sent.borrow_mut().clear();
+            handler.focus_out(&mut client, false).unwrap();
+            handler.focus_in(&mut client, None).unwrap();
+            assert_eq!(*sent.borrow(), ["UnsetIcFocus", "SetIcFocus"]);
+            assert_eq!(handler.ic_id, 7);
+        }
+    }
+
+    #[test]
+    fn losing_focus_while_composing_resets_before_unsetting_focus() {
+        let mut client = Recording::default();
+        let sent = client.sent.clone();
+        let mut handler = ready_handler(&mut client);
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+        created(&mut handler, &mut client, 7);
+        sent.borrow_mut().clear();
+
+        handler.focus_out(&mut client, true).unwrap();
+        assert_eq!(*sent.borrow(), ["ResetIc", "UnsetIcFocus"]);
+    }
+
+    #[test]
+    fn a_focus_that_came_before_the_input_context_is_applied_when_it_exists() {
+        let mut client = Recording::default();
+        let sent = client.sent.clone();
+        let mut handler = ready_handler(&mut client);
+        sent.borrow_mut().clear();
+
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+        handler.focus_out(&mut client, true).unwrap();
+        // Nothing to unset yet, and the reply must not take the focus.
+        assert_eq!(*sent.borrow(), ["CreateIc"]);
+        created(&mut handler, &mut client, 7);
+        assert_eq!(*sent.borrow(), ["CreateIc"]);
+    }
+
+    #[test]
+    fn nothing_is_sent_before_the_input_method_is_ready() {
+        let mut client = Recording::default();
+        let sent = client.sent.clone();
+        let mut handler = XimHandler::new();
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+        handler.focus_out(&mut client, true).unwrap();
+        assert!(sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_second_window_moves_the_focus_window_of_the_same_context() {
+        let mut client = Recording::default();
+        let sent = client.sent.clone();
+        let mut handler = ready_handler(&mut client);
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+        created(&mut handler, &mut client, 7);
+        handler.focus_out(&mut client, false).unwrap();
+        sent.borrow_mut().clear();
+
+        handler.window = 11;
+        handler.focus_in(&mut client, None).unwrap();
+        assert_eq!(*sent.borrow(), ["SetIcValues", "SetIcFocus"]);
+        assert_eq!(handler.focus_window, 11);
+    }
+
+    #[test]
+    fn a_focus_that_moved_while_creating_is_applied_to_the_same_context() {
+        let mut client = Recording::default();
+        let sent = client.sent.clone();
+        let mut handler = ready_handler(&mut client);
+        sent.borrow_mut().clear();
+
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+        handler.focus_out(&mut client, false).unwrap();
+        handler.window = 11;
+        handler.focus_in(&mut client, None).unwrap();
+        assert_eq!(*sent.borrow(), ["CreateIc"]);
+        created(&mut handler, &mut client, 7);
+        assert_eq!(*sent.borrow(), ["CreateIc", "SetIcValues", "SetIcFocus"]);
+        assert_eq!(handler.focus_window, 11);
+    }
+
+    #[test]
+    fn a_creation_that_could_not_be_sent_is_asked_again_on_the_next_focus() {
+        let mut client = Recording::default();
+        let sent = client.sent.clone();
+        let mut handler = ready_handler(&mut client);
+        sent.borrow_mut().clear();
+        handler.window = 10;
+
+        // The request could not be sent.
+        client.broken = true;
+        assert!(handler.focus_in(&mut client, None).is_err());
+        client.broken = false;
+        handler.focus_in(&mut client, None).unwrap();
+        assert_eq!(*sent.borrow(), ["CreateIc"]);
+
+        created(&mut handler, &mut client, 7);
+        sent.borrow_mut().clear();
+        handler.focus_out(&mut client, false).unwrap();
+        handler.focus_in(&mut client, None).unwrap();
+        assert_eq!(*sent.borrow(), ["UnsetIcFocus", "SetIcFocus"]);
+    }
+
+    #[test]
+    fn an_unrelated_error_keeps_waiting_for_the_creation_reply() {
+        let mut client = Recording::default();
+        let sent = client.sent.clone();
+        let mut handler = ready_handler(&mut client);
+        sent.borrow_mut().clear();
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+
+        let mut ximc = Some(client);
+        let mut handler = Some(handler);
+        let (mut composing, mut text) = (false, None);
+        for error in [
+            ClientError::InvalidReply,
+            ClientError::ReadProtocol(xim::ReadError::EndOfStream),
+            ClientError::XimError(xim::ErrorCode::BadProtocol, String::new()),
+        ] {
+            assert!(!handle_xim_error(
+                &error,
+                &mut ximc,
+                &mut handler,
+                &mut composing,
+                &mut text,
+            ));
+        }
+        let (mut client, mut handler) = (ximc.unwrap(), handler.unwrap());
+        handler.window = 11;
+        handler.focus_out(&mut client, false).unwrap();
+        handler.focus_in(&mut client, None).unwrap();
+        assert_eq!(*sent.borrow(), ["CreateIc"]);
+        created(&mut handler, &mut client, 7);
+        assert_eq!(handler.ic_id, 7);
+        assert_eq!(*sent.borrow(), ["CreateIc", "SetIcValues", "SetIcFocus"]);
     }
 
     #[test]
