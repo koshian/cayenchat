@@ -2431,9 +2431,12 @@ AUTHENTICATE output. The copied connection transcript masks credential commands
 as before; it is independent of the Experimental tab's debug file logging.
 The vendored XIM client (X11) logs only the name of each request it sends or
 receives, at every level: the requests carry the text being composed and
-committed, and the forwarded key events (#1361). This does not make
-`RUST_LOG=trace` output free of text: `cosmic_text` logs the lines it shapes,
-typed text on screen included.
+committed, and the forwarded key events (#1361). `cosmic_text` logs the lines
+it shapes at trace level, typed text on screen included, so the logger in
+`crates/ui/src/diagnostics.rs` drops its trace records (`cosmic_text` and its
+modules); its debug and warn records, which hold no text and help with font
+fallback problems, stay (#1366). This is not a guarantee that `RUST_LOG=trace`
+output is free of text: other crates' trace output was not reviewed.
 
 `Settings::experimental` is an additive, serde-defaulted preference group
 (default off, no settings version change). When `debug_logging` is enabled,
