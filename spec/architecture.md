@@ -2429,9 +2429,11 @@ The UI's stderr logger keeps `irc`, `ureq`, `rustls` and keyring crates at warni
 level even under `RUST_LOG=trace`, including the IRC library's raw PASS and
 AUTHENTICATE output. The copied connection transcript masks credential commands
 as before; it is independent of the Experimental tab's debug file logging.
-The vendored XIM client (X11) logs only the name of each request it sends or
-receives, at every level: the requests carry the text being composed and
-committed, and the forwarded key events (#1361). `cosmic_text` logs the lines
+The vendored XIM x11rb client (the one the app uses) logs only the name of
+each request it sends or receives, at every level: the requests carry the text
+being composed and committed, and the forwarded key events (#1361). The unused
+xlib client and the XIM server side (`server/connection.rs`) are unchanged and
+still log whole requests; fix their logs before enabling either. `cosmic_text` logs the lines
 it shapes at trace level, typed text on screen included, so the logger in
 `crates/ui/src/diagnostics.rs` drops its trace records (`cosmic_text` and its
 modules); its debug and warn records, which hold no text and help with font
