@@ -54,11 +54,8 @@ pub fn handle_request<C: ClientCore>(
     handler: &mut impl ClientHandler<C>,
     req: Request,
 ) -> Result<(), ClientError> {
-    if log::log_enabled!(log::Level::Trace) {
-        log::trace!("<-: {:?}", req);
-    } else {
-        log::debug!("<-: {}", req.name());
-    }
+    // Name only, at every level: requests carry the text being typed (#1361).
+    log::debug!("<-: {}", req.name());
 
     match req {
         Request::ConnectReply {
@@ -271,7 +268,7 @@ pub fn handle_request<C: ClientCore>(
             })
         }
         _ => {
-            log::warn!("Unknown request {:?}", req);
+            log::warn!("Unknown request {}", req.name());
             Ok(())
         }
     }
