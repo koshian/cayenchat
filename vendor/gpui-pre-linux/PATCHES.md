@@ -128,3 +128,9 @@ over. Each failure (an attempt that fails, or a connection given up in
 names it; a created input context resets it. Tests in `xim_handler.rs` check
 the waits, a retry after failures, input after success, and that a new
 connection creates exactly one input context.
+
+A listed server that no longer owns its selection, or whose selection
+conversion fails (`SelectionNotify` with property `None`), is a failed attempt
+in `zed-xim`, so the next `FocusIn` tries again once the server is back
+(`vendor/zed-xim/PATCHES.md`). The connect log is at the start of the
+handshake; "XIM input context created" marks the working connection.

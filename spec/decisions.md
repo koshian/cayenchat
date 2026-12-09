@@ -5800,3 +5800,11 @@ the original is never sent instead.
   as at startup; it reads a root window property and opens the transport.
 - Checked with a recording client. Xvfb + fcitx5 was not run: fcitx5 is not
   installed in the development environment.
+- A failed attempt must not leave anything behind and must not stop later ones:
+  `X11rbClient` owns its 1×1 `InputOnly` window, makes it only after finding
+  the server's selection owner, and destroys it on `Drop` (also when a request
+  fails, or the connection is given up). A listed server without an owner, and a
+  `SelectionNotify` with property `None`, are `NoXimServer` and so a failure
+  counted by the waits. The waits restart once, when the input context appears.
+  Tests in `vendor/zed-xim/src/x11rb/tests.rs` (`scripts/test-zed-xim.sh`)
+  check the window is destroyed and repeated failures leave none.

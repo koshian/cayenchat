@@ -153,7 +153,7 @@ pub fn reconnect<C>(
     }
     match connect() {
         Ok(client) => {
-            log::info!("Reconnected to the XIM server");
+            log::info!("Connecting to the XIM server again");
             *ximc = Some(client);
             *xim_handler = Some(XimHandler::new());
             true

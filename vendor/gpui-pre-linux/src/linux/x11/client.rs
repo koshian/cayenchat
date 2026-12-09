@@ -761,7 +761,12 @@ impl X11Client {
 
                 let mut state = self.0.borrow_mut();
                 state.restore_xim(ximc, xim_handler);
-                if state.xim_handler.as_ref().is_some_and(|handler| handler.connected) {
+                // The connection works once its input context exists; the wait
+                // starts over then, once.
+                if !xim_connected
+                    && state.xim_handler.as_ref().is_some_and(|handler| handler.connected)
+                {
+                    log::info!("XIM input context created");
                     state.xim_reconnect.succeeded();
                 }
                 drop(state);

@@ -396,6 +396,18 @@ pub struct X11rbClient<C: HasConnection> {
     buf: Vec<u8>,
 }
 
+/// Destroys the client's window (CayenChat #1358): every connection made makes
+/// one, and one that fails or is given up must not leave it on the X server.
+#[cfg(feature = "x11rb-client")]
+impl<C: HasConnection> Drop for X11rbClient<C> {
+    fn drop(&mut self) {
+        // The connection may be gone already, so errors add nothing.
+        let conn = self.has_conn.conn();
+        conn.destroy_window(self.client_window).ok();
+        conn.flush().ok();
+    }
+}
+
 #[cfg(feature = "x11rb-client")]
 impl<C: HasConnection> X11rbClient<C> {
     pub fn init(
@@ -405,22 +417,6 @@ impl<C: HasConnection> X11rbClient<C> {
     ) -> Result<Self, ClientError> {
         let conn = has_conn.conn();
         let screen = &conn.setup().roots[screen_num];
-        let client_window = conn.generate_id()?;
-
-        conn.create_window(
-            COPY_DEPTH_FROM_PARENT,
-            client_window,
-            screen.root,
-            0,
-            0,
-            1,
-            1,
-            0,
-            WindowClass::INPUT_ONLY,
-            screen.root_visual,
-            &Default::default(),
-        )?;
-
         let var = std::env::var("XMODIFIERS").ok();
         let var = var.as_ref().and_then(|n| n.strip_prefix("@im="));
         let im_name = im_name.or(var).ok_or(ClientError::NoXimServer)?;
@@ -455,17 +451,32 @@ impl<C: HasConnection> X11rbClient<C> {
 
                 if let Some(name) = name.strip_prefix("@server=") {
                     if name == im_name {
-                        conn.convert_selection(
+                        // A server that is listed but no longer owns its
+                        // selection has exited (CayenChat #1358): there is
+                        // nobody to answer, so this is a failed attempt.
+                        if server_owner == x11rb::NONE {
+                            return Err(ClientError::NoXimServer);
+                        }
+
+                        // The window is made only now, and owned by the client
+                        // from here on: `Drop` destroys it, also when a
+                        // request below fails.
+                        let client_window = conn.generate_id()?;
+                        conn.create_window(
+                            COPY_DEPTH_FROM_PARENT,
                             client_window,
-                            server_atom,
-                            atoms.TRANSPORT,
-                            atoms.TRANSPORT,
-                            CURRENT_TIME,
+                            screen.root,
+                            0,
+                            0,
+                            1,
+                            1,
+                            0,
+                            WindowClass::INPUT_ONLY,
+                            screen.root_visual,
+                            &Default::default(),
                         )?;
 
-                        conn.flush()?;
-
-                        return Ok(Self {
+                        let client = Self {
                             has_conn,
                             atoms,
                             server_atom,
@@ -477,7 +488,19 @@ impl<C: HasConnection> X11rbClient<C> {
                             client_window,
                             sequence: 0,
                             buf: Vec::with_capacity(1024),
-                        });
+                        };
+
+                        let conn = client.conn();
+                        conn.convert_selection(
+                            client_window,
+                            server_atom,
+                            client.atoms.TRANSPORT,
+                            client.atoms.TRANSPORT,
+                            CURRENT_TIME,
+                        )?;
+                        conn.flush()?;
+
+                        return Ok(client);
                     }
                 }
             }
@@ -493,7 +516,11 @@ impl<C: HasConnection> X11rbClient<C> {
     ) -> Result<bool, ClientError> {
         match e {
             Event::SelectionNotify(e) if e.requestor == self.client_window => {
-                if e.property == self.atoms.LOCALES {
+                if e.property == x11rb::NONE {
+                    // The selection could not be converted: its owner exited
+                    // after `init` found it (CayenChat #1358).
+                    Err(ClientError::NoXimServer)
+                } else if e.property == self.atoms.LOCALES {
                     // TODO: set locale
                     let _locale = self
                         .conn()
