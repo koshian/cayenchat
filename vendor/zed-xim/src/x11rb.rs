@@ -769,11 +769,8 @@ fn send_req_impl<C: HasConnection, E: From<ConnectionError> + From<ReplyError>>(
     transport_max: usize,
     req: &Request,
 ) -> Result<(), E> {
-    if log::log_enabled!(log::Level::Trace) {
-        log::trace!("->: {:?}", req);
-    } else {
-        log::debug!("->: {}", req.name());
-    }
+    // Name only, at every level: forwarded key events are typed input (#1361).
+    log::debug!("->: {}", req.name());
     buf.resize(req.size(), 0);
     xim_parser::write(req, buf);
 
