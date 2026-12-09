@@ -316,11 +316,11 @@ impl<C: HasConnection> X11rbServer<C> {
     ) -> Result<(), ServerError> {
         if msg.format == 32 {
             let [length, atom, ..] = msg.data.as_data32();
-            let data = self
-                .conn()
-                .get_property(true, msg.window, atom, AtomEnum::ANY, 0, length)?
-                .reply()?
-                .value;
+            let Some(data) =
+                take_property_message::<_, ServerError>(self.conn(), msg.window, atom, length)?
+            else {
+                return Ok(());
+            };
             let req = xim_parser::read(&data)?;
             connection.handle_request(self, req, handler)
         } else {
@@ -585,15 +585,11 @@ impl<C: HasConnection> X11rbClient<C> {
     ) -> Result<(), ClientError> {
         if msg.format == 32 {
             let [length, atom, ..] = msg.data.as_data32();
-            let reply = self
-                .conn()
-                .get_property(true, msg.window, atom, AtomEnum::ANY, 0, length)?
-                .reply()?;
-            // handle fcitx4 occasionally sending empty reply
-            if reply.value_len == 0 {
-                return Err(ClientError::InvalidReply);
-            }
-            let data = reply.value;
+            let Some(data) =
+                take_property_message::<_, ClientError>(self.conn(), msg.window, atom, length)?
+            else {
+                return Ok(());
+            };
             let req = xim_parser::read(&data)?;
             client_handle_request(self, handler, req)?;
         } else if msg.format == 8 {
@@ -687,6 +683,59 @@ impl<C: HasConnection> ClientCore for X11rbClient<C> {
     }
 }
 
+/// Takes the one message of `length` bytes that a `_XIM_PROTOCOL` client
+/// message announces from the property it names.
+///
+/// The sender appends to the property and reuses its name, so it can hold
+/// later messages too: all of it is read and deleted, and what follows the
+/// first `length` bytes is put back in front of anything appended meanwhile,
+/// for the next client message. An empty or short property gives `None`.
+fn take_property_message<C: ConnectionExt, E: From<ConnectionError> + From<ReplyError>>(
+    conn: &C,
+    window: Window,
+    property: Atom,
+    length: u32,
+) -> Result<Option<Vec<u8>>, E> {
+    let reply = conn
+        .get_property(true, window, property, AtomEnum::ANY, 0, u32::MAX)?
+        .reply()?;
+    let mut data = reply.value;
+    let length = length as usize;
+    if length == 0 || data.len() < length {
+        log::warn!(
+            "Skipping a XIM message of {} bytes: its property has {} bytes",
+            length,
+            data.len()
+        );
+        return Ok(None);
+    }
+
+    let rest = data.split_off(length);
+    if !rest.is_empty() {
+        // The format comes from the sender; `change_property` panics on data
+        // that is not a whole number of its units.
+        let unit = usize::from(reply.format / 8);
+        if rest.len() % unit == 0 {
+            conn.change_property(
+                PropMode::PREPEND,
+                window,
+                property,
+                reply.type_,
+                reply.format,
+                (rest.len() / unit) as u32,
+                &rest,
+            )?;
+        } else {
+            log::warn!(
+                "Dropping {} bytes after a XIM message: not whole {}-bit units",
+                rest.len(),
+                reply.format
+            );
+        }
+    }
+    Ok(Some(data))
+}
+
 fn send_req_impl<C: HasConnection, E: From<ConnectionError> + From<ReplyError>>(
     c: &C,
     atoms: &Atoms<Atom>,
@@ -776,3 +825,6 @@ fn deserialize_event_impl(xev: &xim_parser::XEvent) -> KeyPressEvent {
         same_screen: xev.same_screen,
     }
 }
+
+#[cfg(all(test, feature = "x11rb-client", feature = "x11rb-server"))]
+mod tests;

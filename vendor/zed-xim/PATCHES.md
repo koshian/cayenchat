@@ -1,0 +1,33 @@
+# Patches to zed-xim 0.4.0-zed
+
+Base: the published `zed-xim` 0.4.0-zed.
+
+## COMPOUND_TEXT decoding
+
+`ctext.rs` decodes the text of commits and preedit leniently; upstream panics
+on what it cannot decode (Mozc via IBus).
+
+## Input style selection
+
+`style.rs` (`choose_input_style`) picks the XIM input style from those the
+server offers.
+
+## Bounded data property atoms
+
+`property.rs` cycles through 21 `_XIM_DATA_N` names. IBus' IMdkit corrupts its
+heap past 22 distinct atoms.
+
+## One message per `_XIM_PROTOCOL` client message (#1354)
+
+A sender appends long messages to a property and reuses its name, so the
+property can hold several. Upstream read `length` 32-bit units (four times the
+message), deleted what it read and parsed only the first message, so the next
+client message found nothing (`Invalid reply from server`).
+`take_property_message` (`x11rb.rs`, client and server) reads and deletes the
+whole property, parses the first `length` bytes and puts the rest back with
+`PropModePrepend`. An empty or short property is skipped with a warning
+instead of an error. The unused `xlib.rs` client is unchanged.
+
+`Feedback::Underline` in `server.rs` is spelled `Feedback::UNDERLINE`, as in
+the locked `xim-parser`, so that the `x11rb-server` feature compiles for the
+tests (`x11rb/tests.rs`, run with `scripts/test-zed-xim.sh`).
