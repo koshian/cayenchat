@@ -2429,6 +2429,11 @@ The UI's stderr logger keeps `irc`, `ureq`, `rustls` and keyring crates at warni
 level even under `RUST_LOG=trace`, including the IRC library's raw PASS and
 AUTHENTICATE output. The copied connection transcript masks credential commands
 as before; it is independent of the Experimental tab's debug file logging.
+The vendored XIM client (X11) logs only the name of each request it sends or
+receives, at every level: the requests carry the text being composed and
+committed, and the forwarded key events (#1361). This does not make
+`RUST_LOG=trace` output free of text: `cosmic_text` logs the lines it shapes,
+typed text on screen included.
 
 `Settings::experimental` is an additive, serde-defaulted preference group
 (default off, no settings version change). When `debug_logging` is enabled,

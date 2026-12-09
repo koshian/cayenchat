@@ -17,6 +17,13 @@ server offers.
 `property.rs` cycles through 21 `_XIM_DATA_N` names. IBus' IMdkit corrupts its
 heap past 22 distinct atoms.
 
+## Request logs give only the name (#1361)
+
+Upstream logged whole requests at trace level (`client.rs` received, `x11rb.rs`
+sent) and in the "Unknown request" warning. They carry the text being composed
+and committed and the forwarded key events, so only the request name is logged.
+The unused `xlib.rs` client and the server are unchanged.
+
 ## Long messages are sent through a property (#1355)
 
 A client message holds 20 bytes. Upstream sent a longer message shorter than
