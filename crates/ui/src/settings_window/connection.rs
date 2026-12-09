@@ -632,15 +632,36 @@ impl SettingsWindow {
                 self.i18n.text(Key::AutoJoinChannels),
                 self.i18n.text(Key::AutoJoinChannelsDesc),
                 move |this, _, cx| {
+                    // The list has a width of its own and cuts long names, so
+                    // the Edit button, kept below it at its own size, always fits.
+                    let list = summary.iter().enumerate().fold(
+                        div()
+                            .id("auto-join-summary")
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .max_w(px(SUMMARY_MAX_WIDTH)),
+                        |list, (index, line)| {
+                            list.child(
+                                div()
+                                    .id(("auto-join-line", index))
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(line.clone()),
+                            )
+                        },
+                    );
                     div()
                         .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_end()
+                        .flex_col()
+                        .items_end()
                         .gap_2()
-                        .child(div().id("auto-join-summary").child(summary.clone()))
+                        .child(list)
                         .child(
                             settings_theme::button("auto-join-edit", false, cx)
+                                .flex_none()
                                 .child(this.i18n.text(Key::AutoJoinEdit))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_auto_join(window, cx)
