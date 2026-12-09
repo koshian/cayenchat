@@ -105,6 +105,9 @@ the focus (`ClientWindow` needs a window), and reuses it: `focus_in` sends
 window changed or the spot is known), `focus_out` sends `UNSET_IC_FOCUS`, and
 `RESET_IC` before it when a composition is going on. A focus that arrives
 before the `CREATE_IC` reply is applied by `handle_create_ic` if the window
-still has it. `ClientWindow` stays the first window. Error handling and
+still has it, with `SET_IC_VALUES` of `FocusWindow` first when the focus moved
+to another window meanwhile. A `CREATE_IC` that could not be sent, or that the
+server refused with an error, no longer waits for a reply: the next `FocusIn`
+asks again on the same connection. `ClientWindow` stays the first window. Error handling and
 reconnecting are unchanged (#1356, #1358). Tests in `xim_handler.rs` check the
 request sequences with a recording client.
