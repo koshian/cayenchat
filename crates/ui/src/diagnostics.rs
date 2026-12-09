@@ -215,16 +215,30 @@ const QUIET_TARGETS: [&str; 9] = [
     "secret_service",
 ];
 
-fn quiet(target: &str) -> bool {
-    QUIET_TARGETS
+fn in_targets(targets: &[&str], target: &str) -> bool {
+    targets
         .iter()
-        .any(|quiet| target == *quiet || target.starts_with(&format!("{quiet}::")))
+        .any(|name| target == *name || target.starts_with(&format!("{name}::")))
+}
+
+fn quiet(target: &str) -> bool {
+    in_targets(&QUIET_TARGETS, target)
+}
+
+/// Crates whose trace output carries the text being shaped (cosmic-text logs
+/// each line, typed text included). Only trace is dropped: their debug
+/// output holds no text and helps with font fallback problems.
+const QUIET_TRACE_TARGETS: [&str; 1] = ["cosmic_text"];
+
+fn quiet_trace(level: log::Level, target: &str) -> bool {
+    level == log::Level::Trace && in_targets(&QUIET_TRACE_TARGETS, target)
 }
 
 impl Log for StderrLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
         metadata.level() <= log::max_level()
             && (metadata.level() <= log::Level::Warn || !quiet(metadata.target()))
+            && !quiet_trace(metadata.level(), metadata.target())
     }
 
     fn log(&self, record: &Record) {
@@ -417,5 +431,22 @@ mod tests {
         assert!(quiet("irc::client::transport"));
         assert!(!quiet("cayenchat_irc_core"));
         assert!(!quiet("irc_other"));
+    }
+
+    #[test]
+    fn cosmic_text_trace_is_dropped_but_debug_is_kept() {
+        use super::{Log, StderrLogger};
+        use log::{Level, Metadata};
+        let enabled = |level, target| {
+            log::set_max_level(log::LevelFilter::Trace);
+            StderrLogger.enabled(&Metadata::builder().level(level).target(target).build())
+        };
+        assert!(!enabled(Level::Trace, "cosmic_text"));
+        assert!(!enabled(Level::Trace, "cosmic_text::shape"));
+        assert!(enabled(Level::Debug, "cosmic_text"));
+        assert!(enabled(Level::Debug, "cosmic_text::font::fallback"));
+        assert!(enabled(Level::Warn, "cosmic_text::shape"));
+        assert!(enabled(Level::Trace, "gpui::window"));
+        assert!(enabled(Level::Trace, "cosmic_text_other"));
     }
 }
