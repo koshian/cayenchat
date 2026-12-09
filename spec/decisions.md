@@ -5750,3 +5750,21 @@ the original is never sent instead.
   completion are left out too.
 - Accepted limitation: GPUI reports a failing portal backend as a cancellation,
   so no dialog follows it (#1344).
+
+## D113 — XIM errors are sorted into a bad message and a lost connection (#1356)
+
+**Status:** Accepted
+
+- On X11, an error about one XIM message (an invalid reply, one that does not
+  parse, `XIM_ERROR`, an X11 error reply to one request) drops that message and
+  keeps the connection. One such error used to turn the input method off for the
+  rest of the run, with the candidate window possibly left on screen.
+- A vanished XIM server or a failing X11 connection gives XIM up, with the
+  reason in the log. The composition is ended: the text shown as preedit stays
+  in the field as ordinary text, and a server that is still there is told to
+  reset and destroy the input context and disconnect, without waiting.
+- The log gets the kind of error (and the `XIM_ERROR` code), never what was
+  typed or the server's detail text.
+- Not covered here: reconnecting (#1358) and the input context's focus handling
+  (#1357). Until then, input goes on without the input method after XIM is
+  given up.

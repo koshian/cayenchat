@@ -82,3 +82,16 @@ read result and a pipe read that exceeds the shared byte budget.
 copying an image together with text pastes the image into the send box and
 the text elsewhere. The synchronous `read_text`/`read_image` (X11 path and
 primary selection) are unchanged.
+
+## XIM errors by severity (CayenChat #1356, D113)
+
+Upstream gives XIM up on any error of `filter_event` and leaves the composition
+in the app and in the input method. `XimFailure::of` (`xim_handler.rs`) sorts
+the errors: a bad message (`InvalidReply`, a parse error, `XIM_ERROR`, an X11
+error reply to one request) is dropped and XIM stays; a vanished XIM server or
+a failing X11 connection gives XIM up. `handle_xim_error` then, unless the
+server is gone or no input context exists yet, sends `RESET_IC`, `DESTROY_IC`
+and `DISCONNECT` without waiting for replies, and clears `composing` and
+`pre_edit_text`; `X11Client::handle_xim_error` unmarks the focused window's
+text. Log lines carry no text from the server's message. The tests in
+`xim_handler.rs` check both kinds with a client that records its requests.

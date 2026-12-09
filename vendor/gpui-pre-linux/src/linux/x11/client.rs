@@ -36,7 +36,7 @@ use x11rb::{
     wrapper::ConnectionExt as _,
     xcb_ffi::XCBConnection,
 };
-use xim::{Client, x11rb::X11rbClient};
+use xim::{Client, ClientError, x11rb::X11rbClient};
 use xkbc::x11::ffi::{XKB_X11_MIN_MAJOR_XKB_VERSION, XKB_X11_MIN_MINOR_XKB_VERSION};
 use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
 
@@ -44,8 +44,8 @@ use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
     XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
-    get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
-    pressed_button_from_mask, xcb_flush,
+    get_reply, get_valuator_axis_index, handle_connection_error, handle_xim_error,
+    modifiers_from_state, pressed_button_from_mask, xcb_flush,
 };
 
 use crate::linux::{
@@ -712,6 +712,7 @@ impl X11Client {
                         break;
                     }
                     Err(err @ ConnectionError::IoError(..)) => {
+                        self.handle_xim_error(&ClientError::Other(err.to_string().into()));
                         return Err(EventHandlerError::from(err));
                     }
                     Err(err) => {
@@ -770,15 +771,12 @@ impl X11Client {
                         }
                     }
                     Err(err) => {
-                        // this might happen when xim server crashes on one of the events
-                        // we do lose 1-2 keys when crash happens since there is no reliable way to get that info
-                        // luckily, x11 sends us window not found error when xim server crashes upon further key press
-                        // hence we fall back to handle_event
-                        log::error!("XIMClientError: {}", err);
-                        let mut state = self.0.borrow_mut();
-                        state.take_xim();
-                        drop(state);
-                        self.handle_event(event);
+                        // A crashed XIM server shows as a "window not found" error
+                        // after a further key press; the 1-2 keys sent to it are lost.
+                        // The event that failed on a bad message is dropped with it.
+                        if self.handle_xim_error(&err) {
+                            self.handle_event(event);
+                        }
                     }
                 }
             }
@@ -801,6 +799,29 @@ impl X11Client {
             }
         }
         Ok(())
+    }
+
+    /// Drops a bad XIM message, or gives XIM up when its connection is lost.
+    /// Returns whether it was given up.
+    fn handle_xim_error(&self, error: &ClientError) -> bool {
+        let mut state = self.0.borrow_mut();
+        let state_fields = &mut *state;
+        let gave_up = handle_xim_error(
+            error,
+            &mut state_fields.ximc,
+            &mut state_fields.xim_handler,
+            &mut state_fields.composing,
+            &mut state_fields.pre_edit_text,
+        );
+        if !gave_up {
+            return false;
+        }
+        let focused_window = state.keyboard_focused_window;
+        drop(state);
+        if let Some(window) = focused_window.and_then(|window| self.get_window(window)) {
+            window.handle_ime_unmark();
+        }
+        true
     }
 
     pub fn enable_ime(&self) {
@@ -1504,27 +1525,30 @@ impl X11Client {
 
     fn xim_handle_event(&self, event: Event) -> Option<()> {
         match event {
-            Event::KeyPress(event) | Event::KeyRelease(event) => {
+            Event::KeyPress(key) | Event::KeyRelease(key) => {
                 let mut state = self.0.borrow_mut();
                 state.pre_key_char_down = Some(keystroke_from_xkb(
                     &state.xkb,
                     state.modifiers,
-                    event.detail.into(),
+                    key.detail.into(),
                 ));
                 let (mut ximc, mut xim_handler) = state.take_xim()?;
                 drop(state);
-                xim_handler.window = event.event;
-                ximc.forward_event(
+                xim_handler.window = key.event;
+                let forwarded = ximc.forward_event(
                     xim_handler.im_id,
                     xim_handler.ic_id,
                     xim::ForwardEventFlag::empty(),
-                    &event,
-                )
-                .context("X11: Failed to forward XIM event")
-                .log_err();
+                    &key,
+                );
                 let mut state = self.0.borrow_mut();
                 state.restore_xim(ximc, xim_handler);
                 drop(state);
+                if let Err(error) = forwarded
+                    && self.handle_xim_error(&error)
+                {
+                    self.handle_event(event);
+                }
             }
             event => {
                 self.handle_event(event);
