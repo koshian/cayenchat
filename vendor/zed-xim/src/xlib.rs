@@ -466,8 +466,9 @@ impl<X: XlibRef> XlibClient<X> {
                 );
             }
         } else {
-            let name = alloc::format!("_XIM_DATA_{}\0", self.sequence);
-            self.sequence += 1;
+            let mut name = crate::property::data_property_name(self.sequence);
+            name.push('\0');
+            self.sequence = self.sequence.wrapping_add(1);
             let prop =
                 unsafe { (self.x.xlib().XInternAtom)(self.display, name.as_ptr().cast(), 0) };
 
@@ -507,3 +508,6 @@ impl<X: XlibRef> XlibClient<X> {
         self.buf.clear();
     }
 }
+
+#[cfg(test)]
+mod tests;
