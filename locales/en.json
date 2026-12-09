@@ -166,6 +166,7 @@
   "nickname": "Nickname",
   "auto_join_channels": "Auto-join channels",
   "auto_join_none": "(none)",
+  "auto_join_more": "and {count} more",
   "auto_join_edit": "Edit…",
   "auto_join_title": "Auto-join channels",
   "auto_join_hint": "Channels are joined in this order after connecting. Unchecked ones are kept but skipped.",

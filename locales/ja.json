@@ -166,6 +166,7 @@
   "nickname": "ニックネーム",
   "auto_join_channels": "自動参加チャンネル",
   "auto_join_none": "（なし）",
+  "auto_join_more": "ほか {count} 件",
   "auto_join_edit": "編集…",
   "auto_join_title": "自動参加チャンネル",
   "auto_join_hint": "接続後、この順番で参加します。チェックを外した項目は保存されたまま、参加されません。",

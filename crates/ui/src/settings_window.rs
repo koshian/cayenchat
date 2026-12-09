@@ -3541,14 +3541,17 @@ impl SettingsWindow {
     }
 
     /// The enabled channels in JOIN order, for the Connection tab.
-    fn auto_join_summary(&self, cx: &App) -> String {
+    fn auto_join_summary(&self, cx: &App) -> Vec<String> {
         let names: Vec<String> =
             cayenchat_storage::parse_auto_join(self.settings.channels.read(cx).text())
                 .into_iter()
                 .filter(|entry| entry.enabled)
                 .map(|entry| entry.name)
                 .collect();
-        join_summary(&names, self.i18n.text(Key::AutoJoinNone))
+        join_summary(&names, self.i18n.text(Key::AutoJoinNone), |count| {
+            self.i18n
+                .format(Key::AutoJoinMore, &[("count", &count.to_string())])
+        })
     }
 
     fn render_auto_join_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -4581,22 +4584,30 @@ fn auto_join_box_label(i18n: &Localizer, channel: &str) -> String {
     i18n.auto_join_enabled_label(&display::shown_line(channel, Some(NAME_LIMIT)))
 }
 
-/// The auto-join line: up to five names, then an ellipsis. Names can come
-/// from an imported settings file, so each is neutralized on its own to keep
-/// the boundaries between names readable.
-fn join_summary(names: &[String], none: String) -> String {
-    const SHOWN: usize = 5;
-    let shown = names
-        .iter()
-        .take(SHOWN)
-        .map(|name| display::neutralize_bidi(name))
-        .collect::<Vec<_>>()
-        .join(", ");
-    match names.len() {
-        0 => none,
-        n if n > SHOWN => format!("{shown}, …"),
-        _ => shown,
+/// The most auto-join names the Connection tab lists.
+const SUMMARY_SHOWN: usize = 5;
+/// The longest a listed name is, in characters; more is cut with `…`.
+const SUMMARY_NAME_LIMIT: usize = 100;
+/// The widest the auto-join list is drawn, in pixels; a longer line is cut
+/// with `…` so the Edit button stays in view.
+const SUMMARY_MAX_WIDTH: f32 = 180.0;
+
+/// The auto-join lines, one per channel: up to five names, then a line with
+/// the number left out. Names can come from an imported settings file, so
+/// each goes through the one-line gate on its own.
+fn join_summary(names: &[String], none: String, more: impl Fn(usize) -> String) -> Vec<String> {
+    if names.is_empty() {
+        return vec![none];
     }
+    let mut lines: Vec<String> = names
+        .iter()
+        .take(SUMMARY_SHOWN)
+        .map(|name| display::shown_line(name, Some(SUMMARY_NAME_LIMIT)))
+        .collect();
+    if names.len() > SUMMARY_SHOWN {
+        lines.push(more(names.len() - SUMMARY_SHOWN));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -4607,18 +4618,36 @@ mod join_summary_tests {
         list.iter().map(|name| name.to_string()).collect()
     }
 
-    #[test]
-    fn bidi_controls_in_names_are_neutralized() {
-        let summary = join_summary(&names(&["#a\u{202E}b", "#日本語"]), String::new());
-        assert_eq!(summary, "#a\u{200B}b, #日本語");
+    fn summary(list: &[String]) -> Vec<String> {
+        join_summary(list, "(none)".into(), |n| format!("{n} more"))
     }
 
     #[test]
-    fn plain_summaries_are_unchanged() {
-        assert_eq!(join_summary(&[], "(none)".into()), "(none)");
-        assert_eq!(join_summary(&names(&["#a", "#b"]), String::new()), "#a, #b");
-        let many = names(&["#1", "#2", "#3", "#4", "#5", "#6"]);
-        assert_eq!(join_summary(&many, String::new()), "#1, #2, #3, #4, #5, …");
+    fn bidi_controls_in_names_are_neutralized() {
+        assert_eq!(
+            summary(&names(&["#a\u{202E}b", "#日本語"])),
+            ["#a\u{200B}b", "#日本語"]
+        );
+    }
+
+    #[test]
+    fn one_line_per_channel_with_the_rest_counted() {
+        assert_eq!(summary(&[]), ["(none)"]);
+        assert_eq!(summary(&names(&["#a", "#b"])), ["#a", "#b"]);
+        let many = names(&["#1", "#2", "#3", "#4", "#5", "#6", "#7", "#8"]);
+        assert_eq!(summary(&many), ["#1", "#2", "#3", "#4", "#5", "3 more"]);
+        assert_eq!(summary(&many[..5]).len(), 5);
+    }
+
+    #[test]
+    fn long_names_are_cut_to_one_bounded_line() {
+        let long = vec![format!("#{}", "x".repeat(5_000)); 6];
+        let lines = summary(&long);
+        assert_eq!(lines.len(), 6);
+        for line in &lines[..5] {
+            assert!(line.chars().count() <= super::SUMMARY_NAME_LIMIT, "{line}");
+            assert!(line.ends_with('…'));
+        }
     }
 
     #[test]
