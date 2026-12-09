@@ -68,9 +68,11 @@ pub fn handle_xim_error<C: Client>(
     let (reason, server_alive) = match XimFailure::of(error) {
         XimFailure::Message(reason) => {
             log::warn!("Dropped an XIM message: {reason}");
-            // A refused `CREATE_IC` answers with an error and no reply: stop
+            // A refused `CREATE_IC` answers with `XIM_ERROR` and no reply: stop
             // waiting so that the next focus-in asks again on this connection.
-            if let Some(handler) = xim_handler.as_mut() {
+            // Other dropped messages say nothing about the request, so the
+            // wait stays (one `CREATE_IC` at a time, never a second context).
+            if let (ClientError::XimError(..), Some(handler)) = (error, xim_handler.as_mut()) {
                 if !handler.connected {
                     handler.creating = false;
                 }
@@ -597,6 +599,40 @@ mod tests {
         handler.focus_out(&mut client, false).unwrap();
         handler.focus_in(&mut client, None).unwrap();
         assert_eq!(*sent.borrow(), ["UnsetIcFocus", "SetIcFocus"]);
+    }
+
+    #[test]
+    fn an_unrelated_error_keeps_waiting_for_the_creation_reply() {
+        let mut client = Recording::default();
+        let sent = client.sent.clone();
+        let mut handler = ready_handler(&mut client);
+        sent.borrow_mut().clear();
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+
+        let mut ximc = Some(client);
+        let mut handler = Some(handler);
+        let (mut composing, mut text) = (false, None);
+        for error in [
+            ClientError::InvalidReply,
+            ClientError::ReadProtocol(xim::ReadError::EndOfStream),
+        ] {
+            assert!(!handle_xim_error(
+                &error,
+                &mut ximc,
+                &mut handler,
+                &mut composing,
+                &mut text,
+            ));
+        }
+        let (mut client, mut handler) = (ximc.unwrap(), handler.unwrap());
+        handler.window = 11;
+        handler.focus_out(&mut client, false).unwrap();
+        handler.focus_in(&mut client, None).unwrap();
+        assert_eq!(*sent.borrow(), ["CreateIc"]);
+        created(&mut handler, &mut client, 7);
+        assert_eq!(handler.ic_id, 7);
+        assert_eq!(*sent.borrow(), ["CreateIc", "SetIcValues", "SetIcFocus"]);
     }
 
     #[test]

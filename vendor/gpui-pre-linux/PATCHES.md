@@ -107,7 +107,11 @@ window changed or the spot is known), `focus_out` sends `UNSET_IC_FOCUS`, and
 before the `CREATE_IC` reply is applied by `handle_create_ic` if the window
 still has it, with `SET_IC_VALUES` of `FocusWindow` first when the focus moved
 to another window meanwhile. A `CREATE_IC` that could not be sent, or that the
-server refused with an error, no longer waits for a reply: the next `FocusIn`
-asks again on the same connection. `ClientWindow` stays the first window. Error handling and
+server refused with `XIM_ERROR`, no longer waits for a reply: the next
+`FocusIn` asks again on the same connection. Other dropped messages (an
+unreadable or invalid one) keep the wait, so only one `CREATE_IC` is out at a
+time. Accepted limitation: `XIM_ERROR` does not say which request it answers
+here, so an unrelated one during the wait also ends it, and a late reply could
+then leave a second context on the server. `ClientWindow` stays the first window. Error handling and
 reconnecting are unchanged (#1356, #1358). Tests in `xim_handler.rs` check the
 request sequences with a recording client.
