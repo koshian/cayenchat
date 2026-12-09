@@ -15,7 +15,10 @@ server offers.
 ## Bounded data property atoms
 
 `property.rs` cycles through 21 `_XIM_DATA_N` names. IBus' IMdkit corrupts its
-heap past 22 distinct atoms.
+heap past 22 distinct atoms. Both `x11rb.rs` and `xlib.rs` (#1363) use these
+names and let the sequence number wrap; upstream created an atom per send and
+panicked in a debug build when the number overflowed. A test in
+`xlib/tests.rs` sends past that point through a real X server.
 
 ## Long messages are sent through a property (#1355)
 
