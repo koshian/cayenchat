@@ -316,11 +316,11 @@ impl<C: HasConnection> X11rbServer<C> {
     ) -> Result<(), ServerError> {
         if msg.format == 32 {
             let [length, atom, ..] = msg.data.as_data32();
-            let data = self
-                .conn()
-                .get_property(true, msg.window, atom, AtomEnum::ANY, 0, length)?
-                .reply()?
-                .value;
+            let Some(data) =
+                take_property_message::<_, ServerError>(self.conn(), msg.window, atom, length)?
+            else {
+                return Ok(());
+            };
             let req = xim_parser::read(&data)?;
             connection.handle_request(self, req, handler)
         } else {
@@ -585,15 +585,11 @@ impl<C: HasConnection> X11rbClient<C> {
     ) -> Result<(), ClientError> {
         if msg.format == 32 {
             let [length, atom, ..] = msg.data.as_data32();
-            let reply = self
-                .conn()
-                .get_property(true, msg.window, atom, AtomEnum::ANY, 0, length)?
-                .reply()?;
-            // handle fcitx4 occasionally sending empty reply
-            if reply.value_len == 0 {
-                return Err(ClientError::InvalidReply);
-            }
-            let data = reply.value;
+            let Some(data) =
+                take_property_message::<_, ClientError>(self.conn(), msg.window, atom, length)?
+            else {
+                return Ok(());
+            };
             let req = xim_parser::read(&data)?;
             client_handle_request(self, handler, req)?;
         } else if msg.format == 8 {
@@ -687,6 +683,83 @@ impl<C: HasConnection> ClientCore for X11rbClient<C> {
     }
 }
 
+/// The most a data property may hold. A XIM message is at most 256 KiB (a
+/// 16-bit count of 4-byte units), so this leaves room for several.
+const MAX_PROPERTY_BYTES: usize = 1 << 20;
+
+/// Takes the one message of `length` bytes that a `_XIM_PROTOCOL` client
+/// message announces from the property it names.
+///
+/// The sender appends to the property and reuses its name, so it can hold
+/// later messages too: all of it is read and deleted, and what follows the
+/// first `length` bytes is put back for the next client message. The sender
+/// may append again between the two, so the rest is put in front
+/// (`PropModePrepend`) to stay older than that.
+///
+/// A `length` of 0 or over the limit gives `None` and leaves the property
+/// alone. An empty, short or oversized property gives `None` and is deleted.
+fn take_property_message<C: ConnectionExt, E: From<ConnectionError> + From<ReplyError>>(
+    conn: &C,
+    window: Window,
+    property: Atom,
+    length: u32,
+) -> Result<Option<Vec<u8>>, E> {
+    // The rest has to fit into one `ChangeProperty` request with its header.
+    let limit = MAX_PROPERTY_BYTES.min(conn.maximum_request_bytes().saturating_sub(32));
+    let length = length as usize;
+    if length == 0 || length > limit {
+        log::warn!("Skipping a XIM message of {} bytes", length);
+        return Ok(None);
+    }
+
+    // The server does not delete a property it could not return in full.
+    let reply = conn
+        .get_property(true, window, property, AtomEnum::ANY, 0, (limit / 4) as u32)?
+        .reply()?;
+    if reply.bytes_after != 0 {
+        log::warn!(
+            "Dropping a XIM data property of more than {} bytes",
+            reply.value.len()
+        );
+        conn.delete_property(window, property)?;
+        return Ok(None);
+    }
+    let mut data = reply.value;
+    if data.len() < length {
+        log::warn!(
+            "Skipping a XIM message of {} bytes: its property has {} bytes",
+            length,
+            data.len()
+        );
+        return Ok(None);
+    }
+
+    let rest = data.split_off(length);
+    if !rest.is_empty() {
+        // The format comes from the sender; `change_property` panics on data
+        // that is not a whole number of its units.
+        let unit = usize::from(reply.format / 8);
+        if rest.len() % unit == 0 {
+            conn.change_property(
+                PropMode::PREPEND,
+                window,
+                property,
+                reply.type_,
+                reply.format,
+                (rest.len() / unit) as u32,
+                &rest,
+            )?;
+        } else {
+            log::warn!(
+                "Dropping {} bytes after a XIM message: not whole {}-bit units",
+                rest.len(),
+                reply.format
+            );
+        }
+    }
+    Ok(Some(data))
+}
+
 fn send_req_impl<C: HasConnection, E: From<ConnectionError> + From<ReplyError>>(
     c: &C,
     atoms: &Atoms<Atom>,
@@ -772,112 +845,5 @@ fn deserialize_event_impl(xev: &xim_parser::XEvent) -> KeyPressEvent {
     }
 }
 
-#[cfg(all(test, feature = "x11rb-client"))]
-mod tests {
-    use super::*;
-    use crate::{Client, ClientHandler};
-    use std::time::{Duration, Instant};
-
-    struct Handler;
-    impl<C: Client> ClientHandler<C> for Handler {}
-
-    /// The next client message sent to the peer's window. Fails instead of
-    /// hanging when the client sends none.
-    fn client_message(peer: &RustConnection) -> ClientMessageEvent {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match peer.poll_for_event().unwrap() {
-                Some(Event::ClientMessage(message)) => return message,
-                Some(_) => {}
-                None => {
-                    assert!(Instant::now() < deadline, "no client message");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "needs an X server: xvfb-run -a cargo test -p zed-xim -- --include-ignored"]
-    fn long_request_is_sent_through_a_property() {
-        let atom = |c: &RustConnection, name: &str| {
-            let cookie = c.intern_atom(false, name.as_bytes()).unwrap();
-            cookie.reply().unwrap().atom
-        };
-
-        // The peer plays the XIM server; its window receives the requests.
-        let (peer, screen) = x11rb::connect(None).unwrap();
-        let root = peer.setup().roots[screen].root;
-        let im_window = peer.generate_id().unwrap();
-        peer.create_window(
-            COPY_DEPTH_FROM_PARENT,
-            im_window,
-            root,
-            0,
-            0,
-            1,
-            1,
-            0,
-            WindowClass::INPUT_ONLY,
-            0,
-            &Default::default(),
-        )
-        .unwrap()
-        .check()
-        .unwrap();
-        let server = atom(&peer, "@server=zed-xim-test");
-        peer.set_selection_owner(im_window, server, CURRENT_TIME)
-            .unwrap()
-            .check()
-            .unwrap();
-        // Prepend, so a run on a desktop session keeps its input method listed.
-        peer.change_property32(
-            PropMode::PREPEND,
-            root,
-            atom(&peer, "XIM_SERVERS"),
-            AtomEnum::ATOM,
-            &[server],
-        )
-        .unwrap()
-        .check()
-        .unwrap();
-
-        let (conn, screen) = x11rb::connect(None).unwrap();
-        let mut client = X11rbClient::init(&conn, screen, Some("zed-xim-test")).unwrap();
-        let connected = ClientMessageEvent::new(
-            32,
-            client.client_window,
-            client.atoms.XIM_XCONNECT,
-            [im_window, 0, 0, 1024, 0],
-        );
-        client
-            .filter_event(&Event::ClientMessage(connected), &mut Handler)
-            .unwrap();
-        // The Connect request fits in a client message.
-        assert_eq!(client_message(&peer).format, 8);
-
-        let locale = "a".repeat(32);
-        let request = Request::Open {
-            locale: locale.clone(),
-        };
-        let mut expected = std::vec![0; request.size()];
-        xim_parser::write(&request, &mut expected);
-        assert!(expected.len() > 20);
-
-        client.open(&locale).unwrap();
-
-        let message = client_message(&peer);
-        assert_eq!(message.type_, atom(&peer, "_XIM_PROTOCOL"));
-        assert_eq!(message.window, im_window);
-        assert_eq!(message.format, 32);
-        let [length, property, ..] = message.data.as_data32();
-        assert_eq!(length as usize, expected.len());
-        let reply = peer
-            .get_property(true, im_window, property, AtomEnum::STRING, 0, length)
-            .unwrap()
-            .reply()
-            .unwrap();
-        assert_eq!((reply.format, reply.bytes_after), (8, 0));
-        assert_eq!(reply.value, expected);
-    }
-}
+#[cfg(all(test, feature = "x11rb-client", feature = "x11rb-server"))]
+mod tests;
