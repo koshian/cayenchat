@@ -8,6 +8,7 @@ use std::vec::Vec;
 
 use super::*;
 use crate::server::UserInputContext;
+use crate::Client;
 use xim_parser::{CommitData, InputStyle};
 
 /// One side of the transport: its own connection and window.
@@ -256,6 +257,60 @@ fn a_property_is_kept_up_to_the_limit_and_dropped_over_it() {
     server_side.announce(window, commit("after").len());
     receive(&mut commits);
     assert_eq!(commits.0.last().unwrap(), "after");
+}
+
+#[test]
+fn a_long_request_is_sent_through_a_property() {
+    let (client_side, server_side) = (Peer::new(), Peer::new());
+    let atoms = client_side.atoms();
+    let mut client = client(&client_side, server_side.window);
+    // The server announces a TRANSPORT_MAX over what a client message holds.
+    let connected = ClientMessageEvent::new(
+        32,
+        client_side.window,
+        atoms.XIM_XCONNECT,
+        [server_side.window, 0, 0, 1024, 0],
+    );
+    client
+        .filter_event(&Event::ClientMessage(connected), &mut Commits::default())
+        .unwrap();
+    // The Connect request fits in a client message.
+    let Event::ClientMessage(message) = server_side.next_client_message() else {
+        unreachable!()
+    };
+    assert_eq!(message.format, 8);
+
+    let locale = "a".repeat(32);
+    let expected = encode(&Request::Open {
+        locale: locale.as_str().into(),
+    });
+    assert!(expected.len() > 20 && expected.len() < 1024);
+
+    client.open(&locale).unwrap();
+
+    let Event::ClientMessage(message) = server_side.next_client_message() else {
+        unreachable!()
+    };
+    assert_eq!(message.type_, atoms.XIM_PROTOCOL);
+    assert_eq!(message.window, server_side.window);
+    assert_eq!(message.format, 32);
+    let [length, property, ..] = message.data.as_data32();
+    assert_eq!(length as usize, expected.len());
+    let reply = server_side
+        .conn
+        .get_property(
+            true,
+            server_side.window,
+            property,
+            AtomEnum::STRING,
+            0,
+            length,
+        )
+        .unwrap()
+        .reply()
+        .unwrap();
+    assert_eq!((reply.format, reply.bytes_after), (8, 0));
+    assert_eq!(reply.value, expected);
 }
 
 #[derive(Default)]

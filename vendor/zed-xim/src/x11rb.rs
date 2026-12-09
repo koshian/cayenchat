@@ -9,7 +9,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use std::{convert::TryInto, rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc};
 use x11rb::protocol::xproto::EventMask;
 
 #[cfg(feature = "x11rb-client")]
@@ -777,19 +777,14 @@ fn send_req_impl<C: HasConnection, E: From<ConnectionError> + From<ReplyError>>(
     buf.resize(req.size(), 0);
     xim_parser::write(req, buf);
 
-    if buf.len() < transport_max {
-        if buf.len() > 20 {
-            todo!("multi-CM");
-        }
-        buf.resize(20, 0);
-        let buf: [u8; 20] = buf.as_slice().try_into().unwrap();
+    if let Some(data) = crate::property::client_message_data(buf, transport_max) {
         c.conn().send_event(
             false,
             target,
             EventMask::NO_EVENT,
             ClientMessageEvent {
                 response_type: CLIENT_MESSAGE_EVENT,
-                data: buf.into(),
+                data: data.into(),
                 format: 8,
                 sequence: 0,
                 type_: atoms.XIM_PROTOCOL,
