@@ -23,3 +23,5 @@ A client message holds 20 bytes. Upstream sent a longer message shorter than
 the server's `TRANSPORT_MAX` to `todo!("multi-CM")`, which panicked.
 `client_message_data` (`property.rs`, used by `x11rb.rs` and `xlib.rs`) sends
 every message over 20 bytes through a property, whatever `TRANSPORT_MAX` is.
+A test in `x11rb.rs` sends such a request through a real X server (it is ignored
+without `--include-ignored`; CI runs it under Xvfb).

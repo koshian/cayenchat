@@ -771,3 +771,113 @@ fn deserialize_event_impl(xev: &xim_parser::XEvent) -> KeyPressEvent {
         same_screen: xev.same_screen,
     }
 }
+
+#[cfg(all(test, feature = "x11rb-client"))]
+mod tests {
+    use super::*;
+    use crate::{Client, ClientHandler};
+    use std::time::{Duration, Instant};
+
+    struct Handler;
+    impl<C: Client> ClientHandler<C> for Handler {}
+
+    /// The next client message sent to the peer's window. Fails instead of
+    /// hanging when the client sends none.
+    fn client_message(peer: &RustConnection) -> ClientMessageEvent {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match peer.poll_for_event().unwrap() {
+                Some(Event::ClientMessage(message)) => return message,
+                Some(_) => {}
+                None => {
+                    assert!(Instant::now() < deadline, "no client message");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs an X server: xvfb-run -a cargo test -p zed-xim -- --include-ignored"]
+    fn long_request_is_sent_through_a_property() {
+        let atom = |c: &RustConnection, name: &str| {
+            let cookie = c.intern_atom(false, name.as_bytes()).unwrap();
+            cookie.reply().unwrap().atom
+        };
+
+        // The peer plays the XIM server; its window receives the requests.
+        let (peer, screen) = x11rb::connect(None).unwrap();
+        let root = peer.setup().roots[screen].root;
+        let im_window = peer.generate_id().unwrap();
+        peer.create_window(
+            COPY_DEPTH_FROM_PARENT,
+            im_window,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &Default::default(),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        let server = atom(&peer, "@server=zed-xim-test");
+        peer.set_selection_owner(im_window, server, CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        // Prepend, so a run on a desktop session keeps its input method listed.
+        peer.change_property32(
+            PropMode::PREPEND,
+            root,
+            atom(&peer, "XIM_SERVERS"),
+            AtomEnum::ATOM,
+            &[server],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+
+        let (conn, screen) = x11rb::connect(None).unwrap();
+        let mut client = X11rbClient::init(&conn, screen, Some("zed-xim-test")).unwrap();
+        let connected = ClientMessageEvent::new(
+            32,
+            client.client_window,
+            client.atoms.XIM_XCONNECT,
+            [im_window, 0, 0, 1024, 0],
+        );
+        client
+            .filter_event(&Event::ClientMessage(connected), &mut Handler)
+            .unwrap();
+        // The Connect request fits in a client message.
+        assert_eq!(client_message(&peer).format, 8);
+
+        let locale = "a".repeat(32);
+        let request = Request::Open {
+            locale: locale.clone(),
+        };
+        let mut expected = std::vec![0; request.size()];
+        xim_parser::write(&request, &mut expected);
+        assert!(expected.len() > 20);
+
+        client.open(&locale).unwrap();
+
+        let message = client_message(&peer);
+        assert_eq!(message.type_, atom(&peer, "_XIM_PROTOCOL"));
+        assert_eq!(message.window, im_window);
+        assert_eq!(message.format, 32);
+        let [length, property, ..] = message.data.as_data32();
+        assert_eq!(length as usize, expected.len());
+        let reply = peer
+            .get_property(true, im_window, property, AtomEnum::STRING, 0, length)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!((reply.format, reply.bytes_after), (8, 0));
+        assert_eq!(reply.value, expected);
+    }
+}

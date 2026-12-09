@@ -105,7 +105,8 @@ jobs:
             libfontconfig1-dev \
             libxcb1-dev \
             libxkbcommon-dev \
-            libxkbcommon-x11-dev
+            libxkbcommon-x11-dev \
+            xvfb
 
       - name: Build
         run: cargo build --workspace --locked --verbose
@@ -163,11 +164,12 @@ jobs:
         if: failure() && steps.test.outcome == 'failure' && matrix.os == 'windows-11-arm'
         run: cargo test -p cayenchat-ui --bin cayenchat --locked -- --test-threads=1 --nocapture
 
-      # The vendored XIM client is outside the workspace; keep its decoder tests.
+      # The vendored XIM client is outside the workspace; keep its tests.
       # XIM is only used on X11, and the crate does not resolve on other hosts.
+      # The ignored tests send requests through a real X server (Xvfb).
       - name: Test vendored zed-xim
         if: runner.os == 'Linux'
-        run: cargo test -p zed-xim --locked
+        run: xvfb-run -a cargo test -p zed-xim --locked -- --include-ignored
 
       - name: Test vendored irc-proto
         run: cargo test -p irc-proto --locked

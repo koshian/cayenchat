@@ -31,6 +31,8 @@ the difference from upstream. Keep local fixes warning-free all the same.
 
 Run the copies' own tests with `cargo test -p zed-xim` and
 `cargo test -p irc-proto` (CI does both on Linux).
+The `zed-xim` tests that need an X server are ignored by default; CI runs them
+with `xvfb-run -a cargo test -p zed-xim --locked -- --include-ignored`.
 
 The `gpui-component` settings tests run with `scripts/test-gpui-component.sh`
 (a scratch copy; the crate is not a workspace member). Its dependencies are
