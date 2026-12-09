@@ -95,3 +95,16 @@ and `DISCONNECT` without waiting for replies, and clears `composing` and
 `pre_edit_text`; `X11Client::handle_xim_error` unmarks the focused window's
 text. Log lines carry no text from the server's message. The tests in
 `xim_handler.rs` check both kinds with a client that records its requests.
+
+## One XIM input context per connection (CayenChat #1357)
+
+Upstream creates a new input context on every `FocusIn` and never destroys the
+old one. Now `XimHandler` creates one per connection, when the first window has
+the focus (`ClientWindow` needs a window), and reuses it: `focus_in` sends
+`SET_IC_FOCUS` (after `SET_IC_VALUES` of `FocusWindow` and the spot when the
+window changed or the spot is known), `focus_out` sends `UNSET_IC_FOCUS`, and
+`RESET_IC` before it when a composition is going on. A focus that arrives
+before the `CREATE_IC` reply is applied by `handle_create_ic` if the window
+still has it. `ClientWindow` stays the first window. Error handling and
+reconnecting are unchanged (#1356, #1358). Tests in `xim_handler.rs` check the
+request sequences with a recording client.
