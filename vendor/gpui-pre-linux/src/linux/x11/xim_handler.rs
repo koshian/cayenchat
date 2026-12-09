@@ -68,15 +68,12 @@ pub fn handle_xim_error<C: Client>(
     let (reason, server_alive) = match XimFailure::of(error) {
         XimFailure::Message(reason) => {
             log::warn!("Dropped an XIM message: {reason}");
-            // A refused `CREATE_IC` answers with `XIM_ERROR` and no reply: stop
-            // waiting so that the next focus-in asks again on this connection.
-            // Other dropped messages say nothing about the request, so the
-            // wait stays (one `CREATE_IC` at a time, never a second context).
-            if let (ClientError::XimError(..), Some(handler)) = (error, xim_handler.as_mut()) {
-                if !handler.connected {
-                    handler.creating = false;
-                }
-            }
+            // The wait for the `CREATE_IC` reply (`creating`) is never ended
+            // here, only by the reply: `ClientError::XimError` does not carry
+            // the IM and IC ids, so we cannot tell which request was refused,
+            // and ending the wait would send a second `CREATE_IC`. Accepted
+            // limitation: if the server refuses `CREATE_IC`, this connection
+            // gets no input context and no IME.
             return false;
         }
         XimFailure::ServerGone(reason) => (reason, false),
@@ -566,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_creation_is_asked_again_on_the_next_focus() {
+    fn a_creation_that_could_not_be_sent_is_asked_again_on_the_next_focus() {
         let mut client = Recording::default();
         let sent = client.sent.clone();
         let mut handler = ready_handler(&mut client);
@@ -580,20 +577,6 @@ mod tests {
         handler.focus_in(&mut client, None).unwrap();
         assert_eq!(*sent.borrow(), ["CreateIc"]);
 
-        // The server refused it: the error keeps the connection.
-        let mut ximc = Some(client);
-        let mut handler = Some(handler);
-        let (mut composing, mut text) = (false, None);
-        assert!(!handle_xim_error(
-            &ClientError::XimError(xim::ErrorCode::BadProtocol, String::new()),
-            &mut ximc,
-            &mut handler,
-            &mut composing,
-            &mut text,
-        ));
-        let (mut client, mut handler) = (ximc.unwrap(), handler.unwrap());
-        handler.focus_in(&mut client, None).unwrap();
-        assert_eq!(*sent.borrow(), ["CreateIc", "CreateIc"]);
         created(&mut handler, &mut client, 7);
         sent.borrow_mut().clear();
         handler.focus_out(&mut client, false).unwrap();
@@ -616,6 +599,7 @@ mod tests {
         for error in [
             ClientError::InvalidReply,
             ClientError::ReadProtocol(xim::ReadError::EndOfStream),
+            ClientError::XimError(xim::ErrorCode::BadProtocol, String::new()),
         ] {
             assert!(!handle_xim_error(
                 &error,
