@@ -683,25 +683,49 @@ impl<C: HasConnection> ClientCore for X11rbClient<C> {
     }
 }
 
+/// The most a data property may hold. A XIM message is at most 256 KiB (a
+/// 16-bit count of 4-byte units), so this leaves room for several.
+const MAX_PROPERTY_BYTES: usize = 1 << 20;
+
 /// Takes the one message of `length` bytes that a `_XIM_PROTOCOL` client
 /// message announces from the property it names.
 ///
 /// The sender appends to the property and reuses its name, so it can hold
 /// later messages too: all of it is read and deleted, and what follows the
-/// first `length` bytes is put back in front of anything appended meanwhile,
-/// for the next client message. An empty or short property gives `None`.
+/// first `length` bytes is put back for the next client message. The sender
+/// may append again between the two, so the rest is put in front
+/// (`PropModePrepend`) to stay older than that.
+///
+/// A `length` of 0 or over the limit gives `None` and leaves the property
+/// alone. An empty, short or oversized property gives `None` and is deleted.
 fn take_property_message<C: ConnectionExt, E: From<ConnectionError> + From<ReplyError>>(
     conn: &C,
     window: Window,
     property: Atom,
     length: u32,
 ) -> Result<Option<Vec<u8>>, E> {
-    let reply = conn
-        .get_property(true, window, property, AtomEnum::ANY, 0, u32::MAX)?
-        .reply()?;
-    let mut data = reply.value;
+    // The rest has to fit into one `ChangeProperty` request with its header.
+    let limit = MAX_PROPERTY_BYTES.min(conn.maximum_request_bytes().saturating_sub(32));
     let length = length as usize;
-    if length == 0 || data.len() < length {
+    if length == 0 || length > limit {
+        log::warn!("Skipping a XIM message of {} bytes", length);
+        return Ok(None);
+    }
+
+    // The server does not delete a property it could not return in full.
+    let reply = conn
+        .get_property(true, window, property, AtomEnum::ANY, 0, (limit / 4) as u32)?
+        .reply()?;
+    if reply.bytes_after != 0 {
+        log::warn!(
+            "Dropping a XIM data property of more than {} bytes",
+            reply.value.len()
+        );
+        conn.delete_property(window, property)?;
+        return Ok(None);
+    }
+    let mut data = reply.value;
+    if data.len() < length {
         log::warn!(
             "Skipping a XIM message of {} bytes: its property has {} bytes",
             length,

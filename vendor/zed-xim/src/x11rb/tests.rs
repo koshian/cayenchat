@@ -129,6 +129,23 @@ fn commit(text: &str) -> Vec<u8> {
     })
 }
 
+/// A client on `side`, talking to the server window `server`.
+fn client(side: &Peer, server: Window) -> X11rbClient<Rc<RustConnection>> {
+    X11rbClient {
+        has_conn: side.conn.clone(),
+        server_owner_window: server,
+        im_window: server,
+        server_atom: x11rb::NONE,
+        atoms: side.atoms(),
+        transport_max: 20,
+        client_window: side.window,
+        im_attributes: AHashMap::with_hasher(Default::default()),
+        ic_attributes: AHashMap::with_hasher(Default::default()),
+        sequence: 0,
+        buf: Vec::new(),
+    }
+}
+
 #[derive(Default)]
 struct Commits(Vec<String>);
 
@@ -149,19 +166,7 @@ impl ClientHandler<X11rbClient<Rc<RustConnection>>> for Commits {
 fn the_client_takes_one_message_per_client_message() {
     let (client_side, server_side) = (Peer::new(), Peer::new());
     let window = client_side.window;
-    let mut client = X11rbClient {
-        has_conn: client_side.conn.clone(),
-        server_owner_window: server_side.window,
-        im_window: server_side.window,
-        server_atom: x11rb::NONE,
-        atoms: client_side.atoms(),
-        transport_max: 20,
-        client_window: window,
-        im_attributes: AHashMap::with_hasher(Default::default()),
-        ic_attributes: AHashMap::with_hasher(Default::default()),
-        sequence: 0,
-        buf: Vec::new(),
-    };
+    let mut client = client(&client_side, server_side.window);
     let mut commits = Commits::default();
     let mut receive = |commits: &mut Commits| {
         let event = client_side.next_client_message();
@@ -194,6 +199,63 @@ fn the_client_takes_one_message_per_client_message() {
     receive(&mut commits);
     assert_eq!(commits.0.len(), 3);
     assert!(!client_side.property_exists());
+}
+
+#[test]
+fn a_bad_length_leaves_the_property_for_the_next_client_message() {
+    let (client_side, server_side) = (Peer::new(), Peer::new());
+    let window = client_side.window;
+    let mut client = client(&client_side, server_side.window);
+    let mut commits = Commits::default();
+
+    let message = commit("kept");
+    server_side.append(window, &message);
+    for length in [0, MAX_PROPERTY_BYTES + 1, message.len()] {
+        server_side.announce(window, length);
+    }
+    for _ in 0..3 {
+        let event = client_side.next_client_message();
+        assert!(client.filter_event(&event, &mut commits).unwrap());
+    }
+    assert_eq!(commits.0, ["kept"]);
+    assert!(!client_side.property_exists());
+}
+
+#[test]
+fn a_property_is_kept_up_to_the_limit_and_dropped_over_it() {
+    let (client_side, server_side) = (Peer::new(), Peer::new());
+    let window = client_side.window;
+    let mut client = client(&client_side, server_side.window);
+    let mut commits = Commits::default();
+    let mut receive = |commits: &mut Commits| {
+        let event = client_side.next_client_message();
+        assert!(client.filter_event(&event, commits).unwrap());
+    };
+
+    let long = commit(&"a".repeat(60_000));
+    let fitting = MAX_PROPERTY_BYTES / long.len();
+    for _ in 0..fitting {
+        server_side.append(window, &long);
+    }
+    for _ in 0..fitting {
+        server_side.announce(window, long.len());
+        receive(&mut commits);
+    }
+    assert_eq!(commits.0.len(), fitting);
+    assert!(!client_side.property_exists());
+
+    for _ in 0..=fitting {
+        server_side.append(window, &long);
+    }
+    server_side.announce(window, long.len());
+    receive(&mut commits);
+    assert_eq!(commits.0.len(), fitting);
+    assert!(!client_side.property_exists());
+
+    server_side.append(window, &commit("after"));
+    server_side.announce(window, commit("after").len());
+    receive(&mut commits);
+    assert_eq!(commits.0.last().unwrap(), "after");
 }
 
 #[derive(Default)]

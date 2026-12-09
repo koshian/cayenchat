@@ -28,6 +28,11 @@ whole property, parses the first `length` bytes and puts the rest back with
 `PropModePrepend`. An empty or short property is skipped with a warning
 instead of an error. The unused `xlib.rs` client is unchanged.
 
+A property is read up to 1 MiB, or less if one request cannot carry that back.
+A longer one is deleted with a warning, together with any messages in it. A
+client message announcing 0 bytes or more than that limit is skipped without
+touching the property.
+
 `Feedback::Underline` in `server.rs` is spelled `Feedback::UNDERLINE`, as in
 the locked `xim-parser`, so that the `x11rb-server` feature compiles for the
 tests (`x11rb/tests.rs`, run with `scripts/test-zed-xim.sh`).
