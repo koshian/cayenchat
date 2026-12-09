@@ -165,7 +165,8 @@ jobs:
         run: cargo test -p cayenchat-ui --bin cayenchat --locked -- --test-threads=1 --nocapture
 
       # The vendored XIM client is outside the workspace; keep its tests. The
-      # script enables its x11rb transport and runs it on Xvfb (#1354).
+      # script enables its x11rb and xlib transports and runs them on Xvfb
+      # (#1354, #1363).
       # XIM is only used on X11, and the crate does not resolve on other hosts.
       - name: Test vendored zed-xim
         if: runner.os == 'Linux'
