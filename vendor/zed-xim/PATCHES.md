@@ -54,3 +54,13 @@ touching the property.
 `Feedback::Underline` in `server.rs` is spelled `Feedback::UNDERLINE`, as in
 the locked `xim-parser`, so that the `x11rb-server` feature compiles for the
 tests (`x11rb/tests.rs`, run with `scripts/test-zed-xim.sh`).
+
+## Failed attempts leave no window and do not stick (#1358)
+
+`X11rbClient::init` made its `InputOnly` window before looking for the server
+and never destroyed it, and a server listed in `XIM_SERVERS` without a selection
+owner (it had exited) was accepted; the `SelectionNotify` that reports a failed
+conversion (`property` `None`) was ignored, so the half-made client waited for
+ever. Now `init` fails with `NoXimServer` when there is no owner and makes the
+window only after that. `Drop` destroys the window, and a `SelectionNotify`
+with property `None` is `NoXimServer`. Tests in `x11rb/tests.rs`.

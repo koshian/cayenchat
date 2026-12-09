@@ -5765,6 +5765,46 @@ the original is never sent instead.
   reset and destroy the input context and disconnect, without waiting.
 - The log gets the kind of error (and the `XIM_ERROR` code), never what was
   typed or the server's detail text.
-- Not covered here: reconnecting (#1358) and the input context's focus handling
-  (#1357). Until then, input goes on without the input method after XIM is
-  given up.
+- The input context's focus handling is D114 (#1357) and reconnecting is D115
+  (#1358). Between giving XIM up and a reconnect, input goes on without the
+  input method.
+
+## D114 — One XIM input context per connection (#1357)
+
+**Status:** Accepted
+
+- On X11 the XIM input context is created once per connection, when the first
+  window has the focus, and reused: a focus change sends `SET_IC_FOCUS` or
+  `UNSET_IC_FOCUS` (after `RESET_IC` during a composition), and moves
+  `FocusWindow` when the window changed. Upstream created a new context on
+  every `FocusIn` and never destroyed it.
+- Accepted limitation: a refused `CREATE_IC` leaves that connection without
+  an input context, as zed-xim's `XIM_ERROR` does not say which request failed.
+
+## D115 — XIM reconnects at the next focus, with growing waits (#1358)
+
+**Status:** Accepted
+
+- After XIM is given up (D113), or when it could not be connected at startup,
+  each `FocusIn` tries to connect again, unless the wait after the last failure
+  is not over. The waits are 1 s, 2 s, 4 s and so on, doubling up to 60 s, one
+  step per failure in a row (a failed attempt or a connection given up). The
+  waits start over once an input context has been created.
+- The attempt happens on the focus event, not on a timer: nothing runs while no
+  window is focused, and a user who starts an input method later gets it at the
+  next focus after the wait.
+- A new connection has a new handler and so one new input context (D114); the
+  given-up connection is dropped. The log shows each failure with the wait that
+  follows (`XimReconnect::interval` in `xim_handler.rs`).
+- Accepted limitation: the connection attempt is synchronous on the UI thread,
+  as at startup; it reads a root window property and opens the transport.
+- Checked with a recording client. Xvfb + fcitx5 was not run: fcitx5 is not
+  installed in the development environment.
+- A failed attempt must not leave anything behind and must not stop later ones:
+  `X11rbClient` owns its 1×1 `InputOnly` window, makes it only after finding
+  the server's selection owner, and destroys it on `Drop` (also when a request
+  fails, or the connection is given up). A listed server without an owner, and a
+  `SelectionNotify` with property `None`, are `NoXimServer` and so a failure
+  counted by the waits. The waits restart once, when the input context appears.
+  Tests in `vendor/zed-xim/src/x11rb/tests.rs` (`scripts/test-zed-xim.sh`)
+  check the window is destroyed and repeated failures leave none.

@@ -441,3 +441,79 @@ fn the_server_takes_one_message_per_client_message() {
     assert_eq!(connects.0, 2);
     assert!(!server_side.property_exists());
 }
+
+fn window_exists(conn: &RustConnection, window: Window) -> bool {
+    conn.get_window_attributes(window).unwrap().reply().is_ok()
+}
+
+/// How many children of the root were made by `owner`'s connection, to see
+/// that a failed attempt leaves none behind.
+fn windows_of(peer: &Peer, owner: &RustConnection) -> usize {
+    let root = peer.conn.setup().roots[0].root;
+    let setup = owner.setup();
+    let children = peer.conn.query_tree(root).unwrap().reply().unwrap().children;
+    children
+        .into_iter()
+        .filter(|id| id & !setup.resource_id_mask == setup.resource_id_base)
+        .count()
+}
+
+#[test]
+fn a_dropped_client_destroys_its_window() {
+    let (client_side, server_side) = (Peer::new(), Peer::new());
+    let window = client_side.window;
+    drop(client(&client_side, server_side.window));
+    assert!(!window_exists(&client_side.conn, window));
+}
+
+#[test]
+fn a_listed_server_without_an_owner_fails_and_leaves_no_window() {
+    let peer = Peer::new();
+    let atoms = peer.atoms();
+    let server = peer
+        .conn
+        .intern_atom(false, b"@server=ownerless_test")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    let root = peer.conn.setup().roots[0].root;
+    peer.conn
+        .change_property32(
+            PropMode::REPLACE,
+            root,
+            atoms.XIM_SERVERS,
+            AtomEnum::ATOM,
+            &[server],
+        )
+        .unwrap();
+    peer.conn.sync().unwrap();
+
+    // Its own connection, so that the windows it made are told apart from
+    // those of tests running at the same time.
+    let (conn, _) = RustConnection::connect(None).expect("an X server (DISPLAY)");
+    let conn = Rc::new(conn);
+    for _ in 0..3 {
+        let result = X11rbClient::init(conn.clone(), 0, Some("ownerless_test"));
+        assert!(matches!(result, Err(ClientError::NoXimServer)));
+    }
+    conn.sync().unwrap();
+    assert_eq!(windows_of(&peer, &conn), 0);
+}
+
+#[test]
+fn a_failed_selection_conversion_is_a_lost_server() {
+    let (client_side, server_side) = (Peer::new(), Peer::new());
+    let mut client = client(&client_side, server_side.window);
+    let event = Event::SelectionNotify(SelectionNotifyEvent {
+        response_type: SELECTION_NOTIFY_EVENT,
+        sequence: 0,
+        time: 0,
+        requestor: client_side.window,
+        selection: x11rb::NONE,
+        target: x11rb::NONE,
+        property: x11rb::NONE,
+    });
+    let result = client.filter_event(&event, &mut Commits::default());
+    assert!(matches!(result, Err(ClientError::NoXimServer)));
+}

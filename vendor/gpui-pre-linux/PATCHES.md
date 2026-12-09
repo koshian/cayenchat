@@ -114,6 +114,23 @@ connection. Accepted limitation: zed-xim turns `XIM_ERROR` into
 `ClientError::XimError` without the IM and IC ids, so a refused request cannot
 be told from an unrelated one. If the server refuses `CREATE_IC`, that
 connection gets no input context and no IME; handling this is left to later
-work. `ClientWindow` stays the first window. Error handling and
-reconnecting are unchanged (#1356, #1358). Tests in `xim_handler.rs` check the
-request sequences with a recording client.
+work. `ClientWindow` stays the first window. Tests in `xim_handler.rs` check
+the request sequences with a recording client.
+
+## XIM reconnects at the next focus (CayenChat #1358, D115)
+
+Upstream never connects again once XIM is given up. Now `X11Client` calls
+`reconnect` (`xim_handler.rs`) at startup and on every `FocusIn` while it has
+no XIM client: it connects with `X11rbClient::init` and a new `XimHandler`
+(so one new input context, #1357) unless `XimReconnect` says the wait is not
+over. Each failure (an attempt that fails, or a connection given up in
+`X11Client::handle_xim_error`) doubles the wait, 1 s up to 60 s, and the log
+names it; a created input context resets it. Tests in `xim_handler.rs` check
+the waits, a retry after failures, input after success, and that a new
+connection creates exactly one input context.
+
+A listed server that no longer owns its selection, or whose selection
+conversion fails (`SelectionNotify` with property `None`), is a failed attempt
+in `zed-xim`, so the next `FocusIn` tries again once the server is back
+(`vendor/zed-xim/PATCHES.md`). The connect log is at the start of the
+handshake; "XIM input context created" marks the working connection.

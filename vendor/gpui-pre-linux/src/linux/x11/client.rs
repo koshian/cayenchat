@@ -42,10 +42,10 @@ use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
 
 use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
-    XimHandler, button_or_scroll_from_event_detail, check_reply,
+    XimHandler, XimReconnect, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
     get_reply, get_valuator_axis_index, handle_connection_error, handle_xim_error,
-    modifiers_from_state, pressed_button_from_mask, xcb_flush,
+    modifiers_from_state, pressed_button_from_mask, reconnect, xcb_flush,
 };
 
 use crate::linux::{
@@ -214,6 +214,8 @@ pub struct X11ClientState {
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
     pub(crate) xim_handler: Option<XimHandler>,
+    /// Paces the attempts to connect to XIM again after it was given up.
+    xim_reconnect: XimReconnect,
     pub modifiers: Modifiers,
     pub capslock: Capslock,
     // TODO: Can the other updates to `modifiers` be removed so that this is unnecessary?
@@ -479,12 +481,17 @@ impl X11Connection {
 
         let xcb_connection = Rc::new(xcb_connection);
 
-        let ximc = X11rbClient::init(Rc::clone(&xcb_connection), x_root_index, None).ok();
-        let xim_handler = if ximc.is_some() {
-            Some(XimHandler::new())
-        } else {
-            None
-        };
+        let mut xim_reconnect = XimReconnect::default();
+        let mut ximc = None;
+        let mut xim_handler = None;
+        // The first connection goes through the same gate as the later ones.
+        reconnect(
+            &mut xim_reconnect,
+            Instant::now(),
+            &mut ximc,
+            &mut xim_handler,
+            || X11rbClient::init(Rc::clone(&xcb_connection), x_root_index, None),
+        );
 
         let background_executor = common.borrow().background_executor.clone();
         let connection = X11Connection(X11Client(Rc::new_cyclic(|this| {
@@ -524,6 +531,7 @@ impl X11Connection {
                 keyboard_layout,
                 ximc,
                 xim_handler,
+                xim_reconnect,
 
                 compose_state,
                 pre_edit_text: None,
@@ -753,6 +761,14 @@ impl X11Client {
 
                 let mut state = self.0.borrow_mut();
                 state.restore_xim(ximc, xim_handler);
+                // The connection works once its input context exists; the wait
+                // starts over then, once.
+                if !xim_connected
+                    && state.xim_handler.as_ref().is_some_and(|handler| handler.connected)
+                {
+                    log::info!("XIM input context created");
+                    state.xim_reconnect.succeeded();
+                }
                 drop(state);
 
                 if let Some(event) = xim_callback_event {
@@ -816,6 +832,12 @@ impl X11Client {
         if !gave_up {
             return false;
         }
+        // The next `FocusIn` connects again, once this wait is over (#1358).
+        let wait = state.xim_reconnect.failed(Instant::now());
+        log::info!(
+            "XIM reconnects at a focus after {} s at the earliest",
+            wait.as_secs()
+        );
         let focused_window = state.keyboard_focused_window;
         drop(state);
         if let Some(window) = focused_window.and_then(|window| self.get_window(window)) {
@@ -1063,6 +1085,17 @@ impl X11Client {
                 window.set_active(true);
                 let mut state = self.0.borrow_mut();
                 state.keyboard_focused_window = Some(event.event);
+                // XIM was given up or never connected: try again (#1358).
+                let state_fields = &mut *state;
+                let xcb_connection = &state_fields.xcb_connection;
+                let x_root_index = state_fields.x_root_index;
+                reconnect(
+                    &mut state_fields.xim_reconnect,
+                    Instant::now(),
+                    &mut state_fields.ximc,
+                    &mut state_fields.xim_handler,
+                    || X11rbClient::init(Rc::clone(xcb_connection), x_root_index, None),
+                );
                 if let Some(handler) = state.xim_handler.as_mut() {
                     handler.window = event.event;
                 }
