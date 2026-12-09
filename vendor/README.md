@@ -30,7 +30,7 @@ would hide in a crates.io dependency, and fixing them here would only widen
 the difference from upstream. Keep local fixes warning-free all the same.
 
 Run the copies' own tests with `scripts/test-zed-xim.sh` (needs `xvfb-run`; a
-scratch copy, since `cargo test -p zed-xim` cannot enable the x11rb transport)
+scratch copy, since `cargo test -p zed-xim` cannot enable the transports)
 and `cargo test -p irc-proto` (CI does both on Linux).
 
 The `gpui-component` settings tests run with `scripts/test-gpui-component.sh`
