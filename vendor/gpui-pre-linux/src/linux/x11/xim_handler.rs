@@ -96,6 +96,81 @@ pub fn handle_xim_error<C: Client>(
     true
 }
 
+/// When the next attempt to connect to the XIM server is allowed (CayenChat
+/// #1358). A failure is followed by waiting 1 s, then 2 s, 4 s and so on, up to
+/// 60 s, before the next `FocusIn` may try again; a connection whose input
+/// context was created starts over.
+#[derive(Debug, Default)]
+pub struct XimReconnect {
+    failures: u32,
+    not_before: Option<std::time::Instant>,
+}
+
+impl XimReconnect {
+    pub const FIRST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+    pub const MAX_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// The wait after the given number of failures in a row (at least 1).
+    pub fn interval(failures: u32) -> std::time::Duration {
+        let doublings = failures.saturating_sub(1).min(16);
+        (Self::FIRST_INTERVAL * 2u32.pow(doublings)).min(Self::MAX_INTERVAL)
+    }
+
+    pub fn is_due(&self, now: std::time::Instant) -> bool {
+        self.not_before.is_none_or(|not_before| now >= not_before)
+    }
+
+    /// Records a failure (a connection given up, or one that could not be
+    /// made) and returns how long the next attempt waits.
+    pub fn failed(&mut self, now: std::time::Instant) -> std::time::Duration {
+        self.failures = self.failures.saturating_add(1);
+        let wait = Self::interval(self.failures);
+        self.not_before = Some(now + wait);
+        wait
+    }
+
+    /// The input context was created: the connection works.
+    pub fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Connects again when XIM was given up (or never connected) and the wait after
+/// the last failure is over. The new connection gets a new handler, so exactly
+/// one input context is created for it, once a window has the focus.
+///
+/// Returns whether a connection was made. It is not yet open: the handshake
+/// goes on with the events, like the first one at startup.
+pub fn reconnect<C>(
+    retry: &mut XimReconnect,
+    now: std::time::Instant,
+    ximc: &mut Option<C>,
+    xim_handler: &mut Option<XimHandler>,
+    connect: impl FnOnce() -> Result<C, ClientError>,
+) -> bool {
+    if ximc.is_some() || xim_handler.is_some() || !retry.is_due(now) {
+        return false;
+    }
+    match connect() {
+        Ok(client) => {
+            log::info!("Reconnected to the XIM server");
+            *ximc = Some(client);
+            *xim_handler = Some(XimHandler::new());
+            true
+        }
+        Err(error) => {
+            // The kind only, as in `handle_xim_error`.
+            let reason = XimFailure::of(&error);
+            let wait = retry.failed(now);
+            log::warn!(
+                "Could not connect to the XIM server ({reason:?}); next try after {} s",
+                wait.as_secs()
+            );
+            false
+        }
+    }
+}
+
 pub enum XimCallbackEvent {
     XimXEvent(x11rb::protocol::Event),
     XimPreeditEvent(xproto::Window, String),
@@ -677,6 +752,97 @@ mod tests {
         assert!(connecting.fail(ClientError::UnsupportedTransport));
         connecting.assert_given_up();
         assert!(connecting.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_wait_between_attempts_doubles_up_to_a_minute() {
+        let waits: Vec<u64> = (1..=9)
+            .map(|failures| XimReconnect::interval(failures).as_secs())
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(XimReconnect::interval(u32::MAX), XimReconnect::MAX_INTERVAL);
+    }
+
+    #[test]
+    fn a_failed_attempt_is_tried_again_after_the_wait_and_then_works() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut retry = XimReconnect::default();
+        let mut ximc: Option<Recording> = None;
+        let mut handler: Option<XimHandler> = None;
+        let attempts = std::cell::Cell::new(0);
+        let fail = || {
+            attempts.set(attempts.get() + 1);
+            Err(ClientError::NoXimServer)
+        };
+
+        // The first try is at once; the second waits 1 s and the third 2 s.
+        assert!(!reconnect(&mut retry, start, &mut ximc, &mut handler, fail));
+        assert!(!reconnect(&mut retry, start, &mut ximc, &mut handler, fail));
+        assert_eq!(attempts.get(), 1);
+        let t1 = start + Duration::from_secs(1);
+        assert!(!reconnect(&mut retry, t1, &mut ximc, &mut handler, fail));
+        assert_eq!(attempts.get(), 2);
+        assert!(!reconnect(&mut retry, t1 + Duration::from_secs(1), &mut ximc, &mut handler, fail));
+        assert_eq!(attempts.get(), 2);
+
+        // The server is back: the next try after the wait connects.
+        let t2 = t1 + Duration::from_secs(2);
+        let client = Recording::default();
+        let sent = client.sent.clone();
+        assert!(reconnect(&mut retry, t2, &mut ximc, &mut handler, || Ok(client)));
+        let (mut client, mut handler) = (ximc.take().unwrap(), handler.take().unwrap());
+        assert!(!handler.connected);
+
+        // Input starts again: handshake, then one input context.
+        ClientHandler::<Recording>::handle_open(&mut handler, &mut client, 1).unwrap();
+        handler.ready = true;
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+        handler.focus_in(&mut client, None).unwrap();
+        created(&mut handler, &mut client, 3);
+        assert!(handler.connected);
+        assert_eq!(sent.borrow().iter().filter(|r| **r == "CreateIc").count(), 1);
+        assert_eq!(sent.borrow().last(), Some(&"SetIcFocus"));
+
+        // A working connection starts the waits over.
+        retry.succeeded();
+        assert!(retry.is_due(t2));
+        assert_eq!(retry.failed(t2), XimReconnect::FIRST_INTERVAL);
+    }
+
+    #[test]
+    fn a_live_connection_is_not_replaced() {
+        let mut retry = XimReconnect::default();
+        let mut ximc = Some(Recording::default());
+        let mut handler = Some(XimHandler::new());
+        let made = reconnect(&mut retry, std::time::Instant::now(), &mut ximc, &mut handler, || {
+            panic!("connected twice")
+        });
+        assert!(!made);
+    }
+
+    #[test]
+    fn a_connection_given_up_and_made_again_gets_its_own_single_context() {
+        let mut state = Composing::new(true);
+        assert!(state.fail(ClientError::from(x11rb::errors::ConnectionError::UnknownError)));
+        state.assert_given_up();
+
+        let mut retry = XimReconnect::default();
+        let now = std::time::Instant::now();
+        let client = Recording::default();
+        let sent = client.sent.clone();
+        sent.borrow_mut().clear();
+        assert!(reconnect(&mut retry, now, &mut state.ximc, &mut state.handler, || Ok(client)));
+        let (mut client, mut handler) = (state.ximc.take().unwrap(), state.handler.take().unwrap());
+        ClientHandler::<Recording>::handle_open(&mut handler, &mut client, 1).unwrap();
+        handler.ready = true;
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+        created(&mut handler, &mut client, 4);
+        handler.focus_out(&mut client, false).unwrap();
+        handler.focus_in(&mut client, None).unwrap();
+        assert_eq!(sent.borrow().iter().filter(|r| **r == "CreateIc").count(), 1);
     }
 
     impl ClientCore for IdsOnly {
