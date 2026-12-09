@@ -9,7 +9,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use std::{convert::TryInto, rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc};
 use x11rb::protocol::xproto::EventMask;
 
 #[cfg(feature = "x11rb-client")]
@@ -316,11 +316,11 @@ impl<C: HasConnection> X11rbServer<C> {
     ) -> Result<(), ServerError> {
         if msg.format == 32 {
             let [length, atom, ..] = msg.data.as_data32();
-            let data = self
-                .conn()
-                .get_property(true, msg.window, atom, AtomEnum::ANY, 0, length)?
-                .reply()?
-                .value;
+            let Some(data) =
+                take_property_message::<_, ServerError>(self.conn(), msg.window, atom, length)?
+            else {
+                return Ok(());
+            };
             let req = xim_parser::read(&data)?;
             connection.handle_request(self, req, handler)
         } else {
@@ -585,15 +585,11 @@ impl<C: HasConnection> X11rbClient<C> {
     ) -> Result<(), ClientError> {
         if msg.format == 32 {
             let [length, atom, ..] = msg.data.as_data32();
-            let reply = self
-                .conn()
-                .get_property(true, msg.window, atom, AtomEnum::ANY, 0, length)?
-                .reply()?;
-            // handle fcitx4 occasionally sending empty reply
-            if reply.value_len == 0 {
-                return Err(ClientError::InvalidReply);
-            }
-            let data = reply.value;
+            let Some(data) =
+                take_property_message::<_, ClientError>(self.conn(), msg.window, atom, length)?
+            else {
+                return Ok(());
+            };
             let req = xim_parser::read(&data)?;
             client_handle_request(self, handler, req)?;
         } else if msg.format == 8 {
@@ -687,6 +683,83 @@ impl<C: HasConnection> ClientCore for X11rbClient<C> {
     }
 }
 
+/// The most a data property may hold. A XIM message is at most 256 KiB (a
+/// 16-bit count of 4-byte units), so this leaves room for several.
+const MAX_PROPERTY_BYTES: usize = 1 << 20;
+
+/// Takes the one message of `length` bytes that a `_XIM_PROTOCOL` client
+/// message announces from the property it names.
+///
+/// The sender appends to the property and reuses its name, so it can hold
+/// later messages too: all of it is read and deleted, and what follows the
+/// first `length` bytes is put back for the next client message. The sender
+/// may append again between the two, so the rest is put in front
+/// (`PropModePrepend`) to stay older than that.
+///
+/// A `length` of 0 or over the limit gives `None` and leaves the property
+/// alone. An empty, short or oversized property gives `None` and is deleted.
+fn take_property_message<C: ConnectionExt, E: From<ConnectionError> + From<ReplyError>>(
+    conn: &C,
+    window: Window,
+    property: Atom,
+    length: u32,
+) -> Result<Option<Vec<u8>>, E> {
+    // The rest has to fit into one `ChangeProperty` request with its header.
+    let limit = MAX_PROPERTY_BYTES.min(conn.maximum_request_bytes().saturating_sub(32));
+    let length = length as usize;
+    if length == 0 || length > limit {
+        log::warn!("Skipping a XIM message of {} bytes", length);
+        return Ok(None);
+    }
+
+    // The server does not delete a property it could not return in full.
+    let reply = conn
+        .get_property(true, window, property, AtomEnum::ANY, 0, (limit / 4) as u32)?
+        .reply()?;
+    if reply.bytes_after != 0 {
+        log::warn!(
+            "Dropping a XIM data property of more than {} bytes",
+            reply.value.len()
+        );
+        conn.delete_property(window, property)?;
+        return Ok(None);
+    }
+    let mut data = reply.value;
+    if data.len() < length {
+        log::warn!(
+            "Skipping a XIM message of {} bytes: its property has {} bytes",
+            length,
+            data.len()
+        );
+        return Ok(None);
+    }
+
+    let rest = data.split_off(length);
+    if !rest.is_empty() {
+        // The format comes from the sender; `change_property` panics on data
+        // that is not a whole number of its units.
+        let unit = usize::from(reply.format / 8);
+        if rest.len() % unit == 0 {
+            conn.change_property(
+                PropMode::PREPEND,
+                window,
+                property,
+                reply.type_,
+                reply.format,
+                (rest.len() / unit) as u32,
+                &rest,
+            )?;
+        } else {
+            log::warn!(
+                "Dropping {} bytes after a XIM message: not whole {}-bit units",
+                rest.len(),
+                reply.format
+            );
+        }
+    }
+    Ok(Some(data))
+}
+
 fn send_req_impl<C: HasConnection, E: From<ConnectionError> + From<ReplyError>>(
     c: &C,
     atoms: &Atoms<Atom>,
@@ -701,19 +774,14 @@ fn send_req_impl<C: HasConnection, E: From<ConnectionError> + From<ReplyError>>(
     buf.resize(req.size(), 0);
     xim_parser::write(req, buf);
 
-    if buf.len() < transport_max {
-        if buf.len() > 20 {
-            todo!("multi-CM");
-        }
-        buf.resize(20, 0);
-        let buf: [u8; 20] = buf.as_slice().try_into().unwrap();
+    if let Some(data) = crate::property::client_message_data(buf, transport_max) {
         c.conn().send_event(
             false,
             target,
             EventMask::NO_EVENT,
             ClientMessageEvent {
                 response_type: CLIENT_MESSAGE_EVENT,
-                data: buf.into(),
+                data: data.into(),
                 format: 8,
                 sequence: 0,
                 type_: atoms.XIM_PROTOCOL,
@@ -773,3 +841,6 @@ fn deserialize_event_impl(xev: &xim_parser::XEvent) -> KeyPressEvent {
         same_screen: xev.same_screen,
     }
 }
+
+#[cfg(all(test, feature = "x11rb-client", feature = "x11rb-server"))]
+mod tests;

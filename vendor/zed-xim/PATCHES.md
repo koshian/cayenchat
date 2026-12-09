@@ -1,0 +1,53 @@
+# Patches to zed-xim 0.4.0-zed
+
+Base: the published `zed-xim` 0.4.0-zed.
+
+## COMPOUND_TEXT decoding
+
+`ctext.rs` decodes the text of commits and preedit leniently; upstream panics
+on what it cannot decode (Mozc via IBus).
+
+## Input style selection
+
+`style.rs` (`choose_input_style`) picks the XIM input style from those the
+server offers.
+
+## Bounded data property atoms
+
+`property.rs` cycles through 21 `_XIM_DATA_N` names. IBus' IMdkit corrupts its
+heap past 22 distinct atoms.
+
+## Request logs give only the name (#1361)
+
+Upstream logged whole requests at trace level (`client.rs` received, `x11rb.rs`
+sent) and in the "Unknown request" warning. They carry the text being composed
+and committed and the forwarded key events, so only the request name is logged.
+The unused `xlib.rs` client and the server are unchanged.
+
+## Long messages are sent through a property (#1355)
+
+A client message holds 20 bytes. Upstream sent a longer message shorter than
+the server's `TRANSPORT_MAX` to `todo!("multi-CM")`, which panicked.
+`client_message_data` (`property.rs`, used by `x11rb.rs` and `xlib.rs`) sends
+every message over 20 bytes through a property, whatever `TRANSPORT_MAX` is.
+A test in `x11rb/tests.rs` sends such a request through a real X server.
+
+## One message per `_XIM_PROTOCOL` client message (#1354)
+
+A sender appends long messages to a property and reuses its name, so the
+property can hold several. Upstream read `length` 32-bit units (four times the
+message), deleted what it read and parsed only the first message, so the next
+client message found nothing (`Invalid reply from server`).
+`take_property_message` (`x11rb.rs`, client and server) reads and deletes the
+whole property, parses the first `length` bytes and puts the rest back with
+`PropModePrepend`. An empty or short property is skipped with a warning
+instead of an error. The unused `xlib.rs` client is unchanged.
+
+A property is read up to 1 MiB, or less if one request cannot carry that back.
+A longer one is deleted with a warning, together with any messages in it. A
+client message announcing 0 bytes or more than that limit is skipped without
+touching the property.
+
+`Feedback::Underline` in `server.rs` is spelled `Feedback::UNDERLINE`, as in
+the locked `xim-parser`, so that the `x11rb-server` feature compiles for the
+tests (`x11rb/tests.rs`, run with `scripts/test-zed-xim.sh`).

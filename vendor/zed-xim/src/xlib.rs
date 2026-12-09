@@ -444,17 +444,12 @@ impl<X: XlibRef> XlibClient<X> {
         self.buf.resize(req.size(), 0);
         xim_parser::write(&req, &mut self.buf);
 
-        if self.buf.len() < self.transport_max {
-            if self.buf.len() > 20 {
-                todo!("multi-CM");
-            }
-            self.buf.resize(20, 0);
-            let buf: [u8; 20] = self.buf.as_slice().try_into().unwrap();
+        if let Some(data) = crate::property::client_message_data(&self.buf, self.transport_max) {
             let mut ev = xlib::XClientMessageEvent {
                 type_: xlib::ClientMessage,
                 display: self.display,
                 message_type: self.atoms.XIM_PROTOCOL,
-                data: buf.into(),
+                data: data.into(),
                 format: 8,
                 serial: 0,
                 send_event: xlib::True,

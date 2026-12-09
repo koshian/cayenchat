@@ -36,7 +36,17 @@ mod client;
 mod ctext;
 #[cfg(feature = "client")]
 mod style;
-#[cfg(any(feature = "x11rb-server", feature = "x11rb-client", test))]
+#[cfg(any(
+    feature = "x11rb-server",
+    feature = "x11rb-client",
+    feature = "xlib-client",
+    test
+))]
+// The xlib client names its data properties itself.
+#[cfg_attr(
+    not(any(feature = "x11rb-server", feature = "x11rb-client")),
+    allow(dead_code)
+)]
 mod property;
 #[cfg(feature = "server")]
 mod server;
