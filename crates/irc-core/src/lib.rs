@@ -823,6 +823,71 @@ fn advertised_casemapping(message: &IrcMessage) -> Option<CaseMapping> {
         .next_back()
 }
 
+/// The FILEHOST URIs one RPL_ISUPPORT line sets for each supported spelling:
+/// `Some(None)` when it withdraws the token or names an unsupported URI.
+#[derive(Debug, PartialEq, Eq)]
+struct FileHostUpdate {
+    draft: Option<Option<String>>,
+    soju: Option<Option<String>>,
+}
+
+fn advertised_filehost(message: &IrcMessage) -> Option<FileHostUpdate> {
+    let IrcCommand::Response(Response::RPL_ISUPPORT, args) = &message.command else {
+        return None;
+    };
+    // Only the parameters between our nickname and the trailing description
+    // are tokens; the description is free text that may mention one.
+    let tokens = args
+        .get(1..args.len().saturating_sub(1))
+        .unwrap_or_default();
+    let (mut draft, mut soju) = (None, None);
+    for token in tokens {
+        let (raw_name, value) = token.split_once('=').unwrap_or((token, ""));
+        let (removed, name) = raw_name
+            .strip_prefix('-')
+            .map_or((false, raw_name), |n| (true, n));
+        let target = if name.eq_ignore_ascii_case("draft/FILEHOST") {
+            &mut draft
+        } else if name.eq_ignore_ascii_case("soju.im/FILEHOST") {
+            &mut soju
+        } else {
+            continue;
+        };
+        // A URI we cannot upload to (not an absolute HTTPS URI with a host)
+        // is ignored, as both specifications say, so the other spelling can
+        // take over. The upload code checks the endpoint policy again right
+        // before it connects.
+        *target =
+            Some((!removed && cayenchat_model::uri::is_https_uri(value)).then(|| value.to_owned()));
+    }
+    (draft.is_some() || soju.is_some()).then_some(FileHostUpdate { draft, soju })
+}
+
+/// The FILEHOST URIs of one connection; the draft spelling wins when both
+/// are set. Each worker starts with its own, so nothing survives a reconnect.
+#[derive(Default)]
+struct FileHostState {
+    active: Option<String>,
+    draft: Option<String>,
+    soju: Option<String>,
+}
+
+impl FileHostState {
+    fn update(&mut self, update: FileHostUpdate) -> Option<Option<String>> {
+        if let Some(value) = update.draft {
+            self.draft = value;
+        }
+        if let Some(value) = update.soju {
+            self.soju = value;
+        }
+        let next = self.draft.clone().or_else(|| self.soju.clone());
+        (next != self.active).then(|| {
+            self.active = next.clone();
+            next
+        })
+    }
+}
+
 fn requires_utf8(message: &IrcMessage) -> bool {
     matches!(&message.command, IrcCommand::Response(Response::RPL_ISUPPORT, args)
         if args.iter().any(|arg| arg.split_whitespace().any(|token| token == "UTF8ONLY")))
@@ -896,6 +961,8 @@ pub enum Event {
     /// The server advertised how it compares channel names. Until then (and
     /// on each new connection) RFC 1459 applies.
     CaseMapping(CaseMapping),
+    /// Current connection's advertised file upload endpoint, or `None` when withdrawn.
+    FileHost(Option<String>),
     Joined {
         channel: String,
     },
@@ -3057,6 +3124,7 @@ async fn run_cancellable(
         metadata: metadata::MetadataState::new(wire_utf8),
         metadata_enabled: false,
         casemapping: CaseMapping::default(),
+        filehost: FileHostState::default(),
         history: history::HistoryRequests::with_resume(config.resume_history)
             .with_wire_encoding(&config.encoding),
         history_enabled: false,
@@ -3252,6 +3320,7 @@ struct Worker {
     metadata: metadata::MetadataState,
     metadata_enabled: bool,
     casemapping: CaseMapping,
+    filehost: FileHostState,
     history: history::HistoryRequests,
     history_enabled: bool,
     echoes: echo::Echoes,
@@ -4171,6 +4240,11 @@ impl Worker {
                 peers.rekey(announced);
             }
             self.emit(Event::CaseMapping(announced)).await?;
+        }
+        if let Some(update) = advertised_filehost(message)
+            && let Some(announced) = self.filehost.update(update)
+        {
+            self.emit(Event::FileHost(announced)).await?;
         }
         ControlFlow::Continue(history_started)
     }
