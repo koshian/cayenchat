@@ -75,6 +75,7 @@ impl Failure {
             Error::NoModel => Some(Self::NoModel),
             Error::Unavailable => Some(Self::Unavailable),
             Error::Engine(_) => Some(Self::Engine),
+            Error::ModelMismatch => Some(Self::Engine),
             Error::ModelDamaged => Some(Self::ModelDamaged),
         }
     }

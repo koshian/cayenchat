@@ -5883,3 +5883,27 @@ the original is never sent instead.
   counted by the waits. The waits restart once, when the input context appears.
   Tests in `vendor/zed-xim/src/x11rb/tests.rs` (`scripts/test-zed-xim.sh`)
   check the window is destroyed and repeated failures leave none.
+
+## D116 — OpenAI-compatible server backend for translation (#1389)
+
+**Status:** Accepted (experimental)
+
+`cayenchat-translate::openai::OpenAiBackend` is an additional backend for the
+API contract demonstrated in `spec/llama-server-translation-compatibility-2026-12-11.md`.
+The existing llama.cpp backend remains the default. A caller supplies a server
+root (or `/v1` root), a model ID and an optional bearer key; UI settings and
+selection of this backend are the next step (#1390).
+
+- The backend sends a normal user chat message, `chat_template_kwargs` only
+  for named source/target languages, and the demonstrated deterministic
+  sampling, output limit and `<|plamo:tag|>` stop sequence. It refuses
+  `<|plamo:` in input so user text cannot inject PFML3 control tokens. It
+  requires an assistant message and the exact requested model ID in the
+  response; malformed or oversized responses fail through `Error::Engine`,
+  and a different model is `Error::ModelMismatch`.
+- Connection and response timeouts, non-success HTTP status, and invalid JSON
+  use fixed error messages. Neither the URL, server response body nor the
+  bearer key is included in an error or log. Redirects are not followed.
+- Cancellation is checked before sending and after the bounded HTTP operation;
+  a running synchronous request may take up to its 120 s request timeout to
+  return before cancellation is observed. The backend has no GPUI dependency.
