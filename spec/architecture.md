@@ -80,6 +80,9 @@ the index entry. The saved tree order and rank are still ASCII-folded (earlier
 behaviour, unchanged). `irc-core`'s `text::same_nickname`, `nickname_key` and `mention_ranges`
 take the `CaseMapping`.
 
+`model::uri` checks the structure of URI references a server sends (FILEHOST
+endpoints, upload `Location`) before a URL parser can normalize them.
+
 Keep dependencies minimal.
 
 ### irc-core
@@ -90,8 +93,10 @@ Must not depend on GPUI.
 
 `RPL_ISUPPORT` `draft/FILEHOST` and `soju.im/FILEHOST` are tracked per
 connection, read only from the token parameters (never the trailing
-description). A value that is not an `https://` URI counts as no endpoint for
-that spelling, as both specifications say to ignore unsupported schemes. The
+description). A value that is not an absolute `https` URI with a host
+(`model::uri::is_https_uri`) counts as no endpoint for that spelling, as both
+specifications say to ignore unsupported URIs, so an invalid draft value never
+hides a valid soju one. The
 draft token takes precedence when both are set; `-TOKEN` withdraws only that
 spelling, allowing the other to take over. Unprefixed `FILEHOST` is ignored.
 The effective endpoint is emitted as `Event::FileHost` only when it changes,
@@ -164,12 +169,17 @@ TIFF can be larger than the original (`UploadError::TooLarge`, shown as the
 usual size message).
 `post_filehost` sends raw bytes with `Content-Type`, `Content-Disposition`,
 and `Content-Length`; it requires HTTPS and a 201 response with exactly one
-`Location`. That value must be a valid URI reference before it is resolved
-(relative ones against the upload endpoint), and `checked_url` is applied to
-the resulting public link. Optional `Accept-Post` checking uses OPTIONS: the
-reply must succeed, and when it carries `Accept-Post` (any number of lines),
-one of its media ranges (`*/*`, `type/*` or the type) must admit the content
-type; without the header the upload goes ahead. Redirects are disabled, TLS
+`Location`. Before `Url::join` can repair it, that value must pass
+`model::uri::is_https_reference`: a non-empty RFC 3986 reference that is
+relative or `https` with an authority, any authority naming a host, with
+complete escapes and one fragment at most. Relative ones are resolved against
+the upload endpoint, and `checked_url` is applied to the resulting public link.
+Optional `Accept-Post` checking uses OPTIONS: the reply must succeed, and when
+it carries `Accept-Post` (any number of lines), one of its media ranges
+(`*/*`, `type/*` or the type) must admit the content type, along with every
+parameter the range names before a `q` weight (quoted values are unquoted,
+`charset` compares case-insensitively). A line that does not parse as media
+ranges admits nothing; without the header the upload goes ahead. Redirects are disabled, TLS
 certificate verification stays enabled, and the endpoint resolver permits only
 public IP addresses. Requests are bounded by `MAX_ATTACHMENT_BYTES`. The call
 blocks, and the endpoint must pass `publishable_url`, which allows only the
