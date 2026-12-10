@@ -236,7 +236,7 @@ GPUI desktop interface.
 
 Consumes application state and emits application commands. Protocol details should not leak into UI components unless they are genuinely user-visible IRC concepts.
 
-Choosing files, folders and save destinations goes through one entry, `file_dialog` (D112). It handles a system chooser that could not be opened (on Linux and FreeBSD by asking for the path, `path_entry`), so callers only learn whether something was chosen. `clippy.toml` disallows GPUI's own path prompts elsewhere. A chosen save destination that is written in place (theme export, the debug log) is opened through `file_dialog::open_regular`, which refuses anything but a regular file from the opened handle and never waits on a FIFO; the path entry's own check is only early feedback (#1350).
+Choosing files, folders and save destinations goes through one entry, `file_dialog` (D112). It handles a system chooser that could not be opened (on Linux and FreeBSD by asking for the path, `path_entry`), so callers only learn whether something was chosen. `clippy.toml` disallows GPUI's own path prompts elsewhere. A chosen save destination that is written in place (theme export, the debug log) is opened through `file_dialog::open_regular`, which refuses anything but a regular file from the opened handle and never waits on a FIFO; the path entry's own check is only early feedback (#1350). The theme export goes through `file_dialog::replace_file`, which also refuses a file other than the one the path entry asked about replacing (D112).
 
 ## Event flow
 

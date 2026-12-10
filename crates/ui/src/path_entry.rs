@@ -20,6 +20,7 @@ use gpui_component::{
 
 use crate::{
     FocusNextField, FocusPreviousField, button_order, decorations,
+    file_dialog::{Agreed, FileId, Target},
     localization::{Key, Localizer},
     os_text::WindowOsText,
     settings_theme,
@@ -74,7 +75,7 @@ impl Problem {
 /// A path that can be used.
 #[derive(Debug, PartialEq)]
 struct Checked {
-    path: PathBuf,
+    target: Target,
     /// Saving would replace what is there, so it is asked first.
     replaces: bool,
 }
@@ -124,7 +125,10 @@ fn check(request: &Request, typed: &str, home: Option<&Path>) -> Result<Checked,
                 return Err(Problem::Extension);
             }
             Ok(Checked {
-                path,
+                target: Target {
+                    path,
+                    agreed: Agreed::Unrecorded,
+                },
                 replaces: false,
             })
         }
@@ -146,15 +150,22 @@ fn check(request: &Request, typed: &str, home: Option<&Path>) -> Result<Checked,
             // Only a regular file is written over: opening a FIFO for writing
             // blocks until someone reads it. Links are followed. This is early
             // feedback only; the writer's `file_dialog::open_regular` is what
-            // guarantees it (#1350).
-            let replaces = match std::fs::metadata(&path) {
-                Ok(metadata) if metadata.is_file() => true,
+            // guarantees it (#1350). The file asked about is recorded, so the
+            // writer can refuse another one swapped in after the question.
+            let (agreed, replaces) = match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => (Agreed::File(FileId::of(&metadata)), true),
                 Ok(_) => return Err(Problem::NotFile),
-                // A link to nothing is still something that is there.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => path.is_symlink(),
+                // A link to nothing is still something that is there. It is
+                // not a file to replace, so `replace_file` refuses it.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    (Agreed::New, path.is_symlink())
+                }
                 Err(error) => return Err(unreadable(error)),
             };
-            Ok(Checked { path, replaces })
+            Ok(Checked {
+                target: Target { path, agreed },
+                replaces,
+            })
         }
     }
 }
@@ -167,7 +178,7 @@ pub(crate) fn open(
     i18n: Localizer,
     reason: &str,
     cx: &mut App,
-) -> Option<oneshot::Receiver<Option<PathBuf>>> {
+) -> Option<oneshot::Receiver<Option<Target>>> {
     let (sender, receiver) = oneshot::channel();
     let title = i18n.text(match &request {
         Request::Open(options) if !options.files => Key::PathEntryFolderTitle,
@@ -219,12 +230,12 @@ struct PathEntry {
     problem: Option<String>,
     /// The path asked about before it is replaced. The question is part of
     /// this window: GPUI's own prompt on Linux takes no keys but Escape.
-    replacing: Option<PathBuf>,
+    replacing: Option<Target>,
     /// Cancel of that question, which has the focus when it is asked.
     keep_focus: FocusHandle,
     /// The Kit's Escape ended a composition; its key is not for the window.
     escape_ended_composition: bool,
-    answer: Option<oneshot::Sender<Option<PathBuf>>>,
+    answer: Option<oneshot::Sender<Option<Target>>>,
     checking: Option<Task<()>>,
     _input_events: Subscription,
 }
@@ -235,7 +246,7 @@ impl PathEntry {
         i18n: Localizer,
         title: String,
         reason: String,
-        answer: oneshot::Sender<Option<PathBuf>>,
+        answer: oneshot::Sender<Option<Target>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -310,11 +321,11 @@ impl PathEntry {
                 match result {
                     Err(problem) => this.problem = Some(problem.text(&this.i18n)),
                     Ok(Checked {
-                        path,
+                        target,
                         replaces: false,
-                    }) => this.finish(Some(path), window),
-                    Ok(Checked { path, .. }) => {
-                        this.replacing = Some(path);
+                    }) => this.finish(Some(target), window),
+                    Ok(Checked { target, .. }) => {
+                        this.replacing = Some(target);
                         this.keep_focus.focus(window, cx);
                     }
                 }
@@ -354,7 +365,7 @@ impl PathEntry {
         }
     }
 
-    fn finish(&mut self, chosen: Option<PathBuf>, window: &mut Window) {
+    fn finish(&mut self, chosen: Option<Target>, window: &mut Window) {
         if let Some(answer) = self.answer.take() {
             let _ = answer.send(chosen);
         }
@@ -416,8 +427,8 @@ impl PathEntry {
             .flex_col()
             .gap_2();
         let buttons = button_order::row(div().flex().justify_end().gap_2().p_4());
-        if let Some(path) = &self.replacing {
-            let path = display::shown_line(&path.display().to_string(), None);
+        if let Some(target) = &self.replacing {
+            let path = display::shown_line(&target.path.display().to_string(), None);
             return frame
                 .child(
                     body.child(
@@ -434,8 +445,8 @@ impl PathEntry {
                                 .primary()
                                 .label(self.i18n.text(Key::PathEntryReplace))
                                 .on_click(cx.listener(|this, _, window, _| {
-                                    let path = this.replacing.take();
-                                    this.finish(path, window);
+                                    let target = this.replacing.take();
+                                    this.finish(target, window);
                                 })),
                         )
                         .child(
@@ -503,7 +514,7 @@ impl Render for PathEntry {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's `test` would take the place of `#[test]`.
-    use super::{Checked, Problem, Request, check};
+    use super::{Agreed, Checked, FileId, Problem, Request, Target, check};
     use gpui::{PathPromptFilter, PathPromptOptions, SharedString};
     use std::path::PathBuf;
 
@@ -541,8 +552,18 @@ mod tests {
         root
     }
 
+    /// What `check` answers for `path`: to open, nothing is agreed to; to
+    /// save, the regular file there now, or nothing.
     fn checked(path: PathBuf, replaces: bool) -> Result<Checked, Problem> {
-        Ok(Checked { path, replaces })
+        let agreed = match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() && replaces => Agreed::File(FileId::of(&metadata)),
+            Ok(_) => Agreed::Unrecorded,
+            Err(_) => Agreed::New,
+        };
+        Ok(Checked {
+            target: Target { path, agreed },
+            replaces,
+        })
     }
 
     #[test]

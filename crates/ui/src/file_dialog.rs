@@ -27,7 +27,55 @@ use crate::{
 const PATH_ENTRY: bool = cfg!(unix_desktop);
 
 /// The path entry that stands in for a chooser, and how its path answers.
-type Fallback<T> = Option<(Request, fn(PathBuf) -> T)>;
+type Fallback<T> = Option<(Request, fn(Target) -> T)>;
+
+/// A chosen path, with what was there when writing to it was agreed to.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Target {
+    pub(crate) path: PathBuf,
+    pub(crate) agreed: Agreed,
+}
+
+/// What a save destination held when it was chosen, which `replace_file`
+/// holds it to (#1350).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Agreed {
+    /// The system's chooser asks about replacing on its own, and nothing ties
+    /// its question to a file; a path to open has nothing to agree to.
+    Unrecorded,
+    /// Nothing was there, so nothing may be written over.
+    New,
+    /// This regular file was there, and replacing it was agreed to.
+    File(FileId),
+}
+
+/// Which file a regular file is. Only the path entry records one, and it
+/// runs on Linux and FreeBSD; elsewhere every `FileId` is the same.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FileId {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl FileId {
+    pub(crate) fn of(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            Self {}
+        }
+    }
+}
 
 /// How one request for a path ended.
 #[derive(Debug, PartialEq)]
@@ -109,8 +157,12 @@ pub(crate) fn choose_paths<V: FileDialogHost>(
     cx: &mut Context<V>,
     done: impl FnOnce(&mut V, Option<Vec<PathBuf>>, &mut Window, &mut Context<V>) + 'static,
 ) {
-    let fallback: Fallback<Vec<PathBuf>> =
-        PATH_ENTRY.then(|| (Request::Open(options.clone()), (|path| vec![path]) as _));
+    let fallback: Fallback<Vec<PathBuf>> = PATH_ENTRY.then(|| {
+        (
+            Request::Open(options.clone()),
+            (|chosen: Target| vec![chosen.path]) as _,
+        )
+    });
     #[allow(clippy::disallowed_methods)] // the gate
     let answer = cx.prompt_for_paths(options);
     deliver(window, answer, fallback, cx, done);
@@ -124,9 +176,9 @@ pub(crate) fn choose_new_path<V: FileDialogHost>(
     suggested_name: Option<&str>,
     extension: Option<&'static str>,
     cx: &mut Context<V>,
-    done: impl FnOnce(&mut V, Option<PathBuf>, &mut Window, &mut Context<V>) + 'static,
+    done: impl FnOnce(&mut V, Option<Target>, &mut Window, &mut Context<V>) + 'static,
 ) {
-    let fallback: Fallback<PathBuf> = PATH_ENTRY.then(|| {
+    let fallback: Fallback<Target> = PATH_ENTRY.then(|| {
         let request = Request::Save {
             directory: directory.to_owned(),
             name: suggested_name.map(str::to_owned),
@@ -136,21 +188,32 @@ pub(crate) fn choose_new_path<V: FileDialogHost>(
     });
     #[allow(clippy::disallowed_methods)] // the gate
     let answer = cx.prompt_for_new_path(directory, suggested_name);
+    let answer = async move {
+        answer.await.map(|answer| {
+            answer.map(|path| {
+                path.map(|path| Target {
+                    path,
+                    agreed: Agreed::Unrecorded,
+                })
+            })
+        })
+    };
     deliver(
         window,
         answer,
         fallback,
         cx,
-        move |this, path, window, cx| {
-            let path = path.map(|mut path| {
+        move |this, target, window, cx| {
+            // The path entry has added it before asking about replacing.
+            let target = target.map(|mut target| {
                 if let Some(extension) = extension
-                    && path.extension().is_none()
+                    && target.path.extension().is_none()
                 {
-                    path.set_extension(extension);
+                    target.path.set_extension(extension);
                 }
-                path
+                target
             });
-            done(this, path, window, cx)
+            done(this, target, window, cx)
         },
     );
 }
@@ -162,12 +225,14 @@ pub(crate) fn choose_new_path<V: FileDialogHost>(
 /// (#1350). Links are followed. Unix opens with `O_NONBLOCK`, so a FIFO
 /// without a reader fails instead of waiting for one; it has no effect on
 /// writes to a regular file.
-pub(crate) fn open_regular(mut options: OpenOptions, path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular(options: OpenOptions, path: &Path) -> io::Result<File> {
     #[cfg(unix)]
-    {
+    let options = {
         use std::os::unix::fs::OpenOptionsExt;
+        let mut options = options;
         options.custom_flags(libc::O_NONBLOCK);
-    }
+        options
+    };
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("Not a regular file"));
@@ -175,12 +240,28 @@ pub(crate) fn open_regular(mut options: OpenOptions, path: &Path) -> io::Result<
     Ok(file)
 }
 
-/// Writes `contents` as the whole of the save destination at `path`, through
-/// `open_regular`. It is emptied only once it is known to be a regular file.
-pub(crate) fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+/// Writes `contents` as the whole of the save destination, through
+/// `open_regular`, holding it to what was agreed to (#1350): a new file is
+/// created only where nothing is there, a link included, and an agreed file
+/// is written over only if the opened handle is that file, so what was
+/// swapped in after the question, such as a link to another file, is left
+/// alone. It is emptied only once it is known to be the file to replace.
+pub(crate) fn replace_file(target: &Target, contents: &[u8]) -> io::Result<()> {
     let mut options = OpenOptions::new();
-    options.create(true).write(true).truncate(false);
-    let mut file = open_regular(options, path)?;
+    options.write(true).truncate(false);
+    match target.agreed {
+        Agreed::Unrecorded => options.create(true),
+        Agreed::New => options.create_new(true),
+        Agreed::File(_) => &mut options,
+    };
+    let mut file = open_regular(options, &target.path)?;
+    if let Agreed::File(agreed) = target.agreed
+        && FileId::of(&file.metadata()?) != agreed
+    {
+        return Err(io::Error::other(
+            "The file was replaced after it was chosen",
+        ));
+    }
     file.set_len(0)?;
     file.write_all(contents)
 }
@@ -190,7 +271,7 @@ pub(crate) fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
 /// closes or focuses cannot take the keyboard from the report of a failure.
 fn deliver<V: FileDialogHost, T: 'static, E: Display + 'static>(
     window: AnyWindowHandle,
-    answer: oneshot::Receiver<Result<Option<T>, E>>,
+    answer: impl Future<Output = Result<Result<Option<T>, E>, oneshot::Canceled>> + 'static,
     fallback: Fallback<T>,
     cx: &mut Context<V>,
     done: impl FnOnce(&mut V, Option<T>, &mut Window, &mut Context<V>) + 'static,
@@ -242,22 +323,97 @@ mod tests {
 
     type Answer = Result<Result<Option<u8>, String>, String>;
 
+    fn target(path: &Path, agreed: Agreed) -> Target {
+        Target {
+            path: path.to_owned(),
+            agreed,
+        }
+    }
+
+    /// What the path entry records for the regular file at `path`.
+    fn agreed_file(path: &Path) -> Agreed {
+        Agreed::File(FileId::of(&std::fs::metadata(path).unwrap()))
+    }
+
     #[test]
     fn replacing_writes_a_new_or_regular_file_whole() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("night.cayentheme");
-        replace_file(&path, b"first, longer contents").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"first, longer contents");
-        replace_file(&path, b"second").unwrap();
+        // As the system's chooser answers.
+        replace_file(&target(&path, Agreed::Unrecorded), b"first, longer").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first, longer");
+        replace_file(&target(&path, Agreed::Unrecorded), b"second").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        // As the path entry answers.
+        let new = directory.path().join("new.cayentheme");
+        replace_file(&target(&new, Agreed::New), b"new").unwrap();
+        assert_eq!(std::fs::read(&new).unwrap(), b"new");
+        replace_file(&target(&path, agreed_file(&path)), b"third").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"third");
         // A link is followed to the regular file it names, as the path entry
         // allows.
         #[cfg(unix)]
         {
             let link = directory.path().join("link.cayentheme");
             std::os::unix::fs::symlink(&path, &link).unwrap();
-            replace_file(&link, b"third").unwrap();
-            assert_eq!(std::fs::read(&path).unwrap(), b"third");
+            replace_file(&target(&link, Agreed::Unrecorded), b"fourth").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"fourth");
+            replace_file(&target(&link, agreed_file(&link)), b"fifth").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"fifth");
+        }
+    }
+
+    #[test]
+    fn what_was_swapped_in_after_the_question_is_left_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("night.cayentheme");
+        let other = directory.path().join("other.txt");
+        std::fs::write(&other, b"other").unwrap();
+
+        // Nothing was there, and now a file is.
+        let new = target(&path, Agreed::New);
+        std::fs::write(&path, b"kept").unwrap();
+        assert!(replace_file(&new, b"theme").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+
+        // The file agreed to is gone.
+        let agreed = target(&path, agreed_file(&path));
+        std::fs::remove_file(&path).unwrap();
+        assert!(replace_file(&agreed, b"theme").is_err());
+        assert!(!path.exists());
+
+        // Only Unix records which file it was (`FileId`).
+        #[cfg(unix)]
+        {
+            // Another file was moved into its place.
+            std::fs::write(&path, b"agreed").unwrap();
+            let agreed = target(&path, agreed_file(&path));
+            std::fs::rename(&other, &path).unwrap();
+            let error = replace_file(&agreed, b"theme").unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "The file was replaced after it was chosen"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"other");
+
+            // A link to another regular file (#1350's review).
+            std::fs::write(&path, b"agreed").unwrap();
+            std::fs::write(&other, b"other").unwrap();
+            let link = directory.path().join("link");
+            std::os::unix::fs::symlink(&other, &link).unwrap();
+            let agreed = target(&path, agreed_file(&path));
+            std::fs::rename(&link, &path).unwrap();
+            let error = replace_file(&agreed, b"theme").unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "The file was replaced after it was chosen"
+            );
+            assert_eq!(std::fs::read(&other).unwrap(), b"other");
+
+            let link = directory.path().join("link");
+            std::os::unix::fs::symlink(&other, &link).unwrap();
+            assert!(replace_file(&target(&link, Agreed::New), b"theme").is_err());
+            assert_eq!(std::fs::read(&other).unwrap(), b"other");
         }
     }
 
@@ -274,19 +430,32 @@ mod tests {
         // has become a FIFO, or a link to one, by the time it is written.
         let link = directory.path().join("link");
         std::os::unix::fs::symlink(&fifo, &link).unwrap();
+        let regular = directory.path().join("regular");
+        std::fs::write(&regular, b"x").unwrap();
+        let was_regular = agreed_file(&regular);
+        // A write that waits fails the test instead of hanging it.
+        let within_a_while = |target: Target| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || sender.send(replace_file(&target, b"x")));
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("writing waited for a reader")
+        };
         for path in [&fifo, &link] {
-            // Without a reader the open fails instead of waiting for one.
-            assert!(replace_file(path, b"x").is_err());
-            let _reader = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&fifo)
-                .unwrap();
-            // With one it opens, and the kind is refused before any write.
-            let error = replace_file(path, b"x").unwrap_err();
-            assert_eq!(error.to_string(), "Not a regular file");
+            for agreed in [Agreed::Unrecorded, was_regular] {
+                // Without a reader the open fails instead of waiting for one.
+                assert!(within_a_while(target(path, agreed)).is_err());
+                let _reader = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo)
+                    .unwrap();
+                // With one it opens, and the kind is refused before any write.
+                let error = within_a_while(target(path, agreed)).unwrap_err();
+                assert_eq!(error.to_string(), "Not a regular file");
+            }
         }
-        assert!(replace_file(directory.path(), b"x").is_err());
+        assert!(replace_file(&target(directory.path(), Agreed::Unrecorded), b"x").is_err());
     }
 
     #[test]

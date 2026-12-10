@@ -5744,6 +5744,18 @@ the original is never sent instead.
   chooser, or one replaced after the check, is held to the same rule. Links
   are followed. Settings export renames a temporary file over the destination
   instead, which writes through nothing.
+- `replace_file` also holds the destination to what the question was about.
+  The path entry records what its check saw (`file_dialog::Agreed`): nothing,
+  so a new file is created only where nothing is there, a link included; or a
+  regular file, by device and inode, which is emptied only if the opened handle
+  is that file. A file or a link to another file swapped in while the question
+  waits is left alone and the save fails. A link to nothing is asked about but
+  then refused, as nothing tells what it would create.
+- Accepted limits: the system's chooser asks about replacing on its own, so
+  its question is tied to no file and only the kind is checked. The identity
+  is read on Unix only, where the path entry runs. The debug log appends to a
+  path kept in the settings and reopened on every start, so it has no one
+  question to hold the file to and checks the kind only.
 - **Not the portal alone:** GPUI's chooser there is only the XDG desktop
   portal, which needs a D-Bus session bus, the portal and a backend with a file
   chooser. Lightweight window managers, for example, may start none of them,

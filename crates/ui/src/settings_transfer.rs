@@ -246,10 +246,11 @@ impl ChatWindow {
             Some(EXPORT_FILE_NAME),
             None,
             cx,
-            |this, path, window, cx| {
+            |this, target, window, cx| {
                 this.transfer_dialog.reading = false;
-                match path {
-                    Some(path) => this.write_export(&path, window, cx),
+                // Written by rename, which replaces a link, not what it names.
+                match target {
+                    Some(target) => this.write_export(&target.path, window, cx),
                     None => this.close_transfer(window, cx),
                 }
             },
