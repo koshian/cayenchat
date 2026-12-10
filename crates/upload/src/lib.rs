@@ -25,7 +25,7 @@ mod imgbb;
 pub mod strip;
 pub mod testing;
 
-pub use http::{outgoing, post_filehost};
+pub use http::{FileHostCredential, is_filehost_endpoint, outgoing, post_filehost};
 
 /// Static description of a hosting provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
