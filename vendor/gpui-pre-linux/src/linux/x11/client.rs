@@ -44,8 +44,8 @@ use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
     XimHandler, XimReconnect, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
-    get_reply, get_valuator_axis_index, handle_connection_error, handle_xim_error,
-    modifiers_from_state, pressed_button_from_mask, reconnect, xcb_flush,
+    get_reply, get_valuator_axis_index, give_up_stalled_xim, handle_connection_error,
+    handle_xim_error, modifiers_from_state, pressed_button_from_mask, reconnect, xcb_flush,
 };
 
 use crate::linux::{
@@ -743,6 +743,7 @@ impl X11Client {
             }
 
             for event in events.into_iter() {
+                self.give_up_stalled_xim();
                 let mut state = self.0.borrow_mut();
                 if !state.has_xim() {
                     drop(state);
@@ -829,9 +830,34 @@ impl X11Client {
             &mut state_fields.composing,
             &mut state_fields.pre_edit_text,
         );
-        if !gave_up {
-            return false;
+        drop(state);
+        if gave_up {
+            self.xim_given_up();
         }
+        gave_up
+    }
+
+    /// Gives XIM up when its server has not answered the handshake or
+    /// `CREATE_IC` in time (#1369). Checked on every event, so at the latest
+    /// on the next focus change or key.
+    fn give_up_stalled_xim(&self) {
+        let mut state = self.0.borrow_mut();
+        let state_fields = &mut *state;
+        let gave_up = give_up_stalled_xim(
+            Instant::now,
+            &mut state_fields.ximc,
+            &mut state_fields.xim_handler,
+            &mut state_fields.composing,
+            &mut state_fields.pre_edit_text,
+        );
+        drop(state);
+        if gave_up {
+            self.xim_given_up();
+        }
+    }
+
+    fn xim_given_up(&self) {
+        let mut state = self.0.borrow_mut();
         // The next `FocusIn` connects again, once this wait is over (#1358).
         let wait = state.xim_reconnect.failed(Instant::now());
         log::info!(
@@ -843,7 +869,6 @@ impl X11Client {
         if let Some(window) = focused_window.and_then(|window| self.get_window(window)) {
             window.handle_ime_unmark();
         }
-        true
     }
 
     pub fn enable_ime(&self) {

@@ -16,7 +16,15 @@ use core::fmt;
 #[non_exhaustive]
 pub enum ClientError {
     ReadProtocol(xim_parser::ReadError),
-    XimError(xim_parser::ErrorCode, String),
+    /// The server's `XIM_ERROR`, with the ids that say which request it is
+    /// about: each id counts only when `flag` marks it valid (CayenChat #1369).
+    XimError {
+        input_method_id: u16,
+        input_context_id: u16,
+        flag: xim_parser::ErrorFlag,
+        code: xim_parser::ErrorCode,
+        detail: String,
+    },
     UnsupportedTransport,
     InvalidReply,
     NoXimServer,
@@ -34,9 +42,17 @@ impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ClientError::ReadProtocol(e) => write!(f, "Can't read xim message: {}", e),
-            ClientError::XimError(code, detail) => {
-                write!(f, "Server send error code: {:?}, detail: {}", code, detail)
-            }
+            ClientError::XimError {
+                input_method_id,
+                input_context_id,
+                flag,
+                code,
+                detail,
+            } => write!(
+                f,
+                "Server send error code: {:?}, im: {}, ic: {}, flag: {:?}, detail: {}",
+                code, input_method_id, input_context_id, flag, detail
+            ),
             ClientError::UnsupportedTransport => write!(f, "Server Transport is not supported"),
             ClientError::InvalidReply => write!(f, "Invalid reply from server"),
             ClientError::NoXimServer => write!(f, "Can't connect xim server"),
@@ -141,7 +157,19 @@ pub fn handle_request<C: ClientCore>(
                 crate::ctext::decode(&preedit_string);
             handler.handle_reset_ic(client, input_method_id, input_context_id, &preedit_string)
         }
-        Request::Error { code, detail, .. } => Err(ClientError::XimError(code, detail)),
+        Request::Error {
+            input_method_id,
+            input_context_id,
+            flag,
+            code,
+            detail,
+        } => Err(ClientError::XimError {
+            input_method_id,
+            input_context_id,
+            flag,
+            code,
+            detail,
+        }),
         Request::ForwardEvent {
             xev,
             input_method_id,
@@ -599,5 +627,65 @@ pub trait ClientHandler<C: Client> {
         preedit_text: &str,
     ) -> Result<(), ClientError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoSend(AHashMap<AttributeName, u16>);
+
+    impl ClientCore for NoSend {
+        type XEvent = ();
+
+        fn set_attrs(&mut self, _ic_attrs: Vec<Attr>, _im_attrs: Vec<Attr>) {}
+        fn ic_attributes(&self) -> &AHashMap<AttributeName, u16> {
+            &self.0
+        }
+        fn im_attributes(&self) -> &AHashMap<AttributeName, u16> {
+            &self.0
+        }
+        fn serialize_event(&self, _xev: &()) -> xim_parser::XEvent {
+            unreachable!()
+        }
+        fn deserialize_event(&self, _xev: &xim_parser::XEvent) {}
+        fn send_req(&mut self, _req: Request) -> Result<(), ClientError> {
+            panic!("an error is not answered")
+        }
+    }
+
+    struct Defaults;
+
+    impl ClientHandler<NoSend> for Defaults {}
+
+    #[test]
+    fn an_xim_error_keeps_the_ids_and_the_flag() {
+        let error = handle_request(
+            &mut NoSend(AHashMap::default()),
+            &mut Defaults,
+            Request::Error {
+                input_method_id: 2,
+                input_context_id: 0,
+                flag: xim_parser::ErrorFlag::INPUT_METHOD_ID_VALID,
+                code: xim_parser::ErrorCode::BadStyle,
+                detail: "detail".into(),
+            },
+        )
+        .unwrap_err();
+        let ClientError::XimError {
+            input_method_id,
+            input_context_id,
+            flag,
+            code,
+            detail,
+        } = error
+        else {
+            panic!("an XIM error");
+        };
+        assert_eq!((input_method_id, input_context_id), (2, 0));
+        assert_eq!(flag, xim_parser::ErrorFlag::INPUT_METHOD_ID_VALID);
+        assert_eq!(code, xim_parser::ErrorCode::BadStyle);
+        assert_eq!(detail, "detail");
     }
 }
