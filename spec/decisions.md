@@ -4889,7 +4889,12 @@ stays in the app (D098); the command and any helper only hand text over.
   `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a program that took the name first makes
   the app fail to listen instead of being talked to. A socket nobody listens on
   (a crash) is replaced; a regular file at the path is never removed; a second
-  CayenChat finds the first listening and does not listen. The client does
+  CayenChat finds the first listening and does not listen. On Unix this holds
+  only when they do not start listening at the same moment: the check and the
+  removal are not atomic, so a second one that connects between the first's
+  `bind` and `listen` removes its socket and both listen (seen in 30 of 40
+  simultaneous starts; `spec/translate-shared-state-research-2026-12-10.md`,
+  #1382, which suggests a lock file beside the socket). The client does
   not trust the name: it opens the pipe with anonymous impersonation and,
   before sending anything, checks that the process serving it
   (`GetNamedPipeServerProcessId`) runs as the same user, else it refuses. A
@@ -5255,7 +5260,8 @@ the user's own.
   stays socket-only as in D102: with no running CayenChat it exits 1 with no
   output. A standalone path that loads the model itself is part of the design
   study #1192, which also says how `--model` follows there (its first part,
-  #1381: `spec/translate-cli-research-2026-12-10.md`).
+  #1381: `spec/translate-cli-research-2026-12-10.md`; the state shared by
+  several processes, #1382: `spec/translate-shared-state-research-2026-12-10.md`).
 - **Checked.** Hash, size, revision and license of all four from the
   repositories on 2026-12-02. The real 2B was downloaded (hash checked), loaded
   and translated with on Linux x86-64, CPU, release build: the four tests of
