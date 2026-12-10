@@ -204,7 +204,7 @@ impl ChatWindow {
 
     /// Sends a PART (`None`: the connection's part message) and marks the
     /// channel as being left until the server answers.
-    fn send_part(
+    pub(crate) fn send_part(
         &mut self,
         network: NetworkId,
         channel: &str,

@@ -561,6 +561,38 @@ fn a_parted_channels_place_survives_another_move() {
 }
 
 #[test]
+fn a_removed_channel_leaves_the_tree_the_order_and_its_group() {
+    let mut state = two_networks();
+    state.set_status(NetworkId(1), ConnectionStatus::Registered);
+    state.joined_channel(NetworkId(1), "#C");
+    state.set_channel_order(NetworkId(1), vec!["#c".into(), "#a".into(), "#b".into()]);
+    let c = state.channel_id(NetworkId(1), "#c").unwrap();
+    let group = state.create_group("g").unwrap();
+    assert!(state.move_to_group(c, group, None));
+    state.dispatch(Command::SelectChannel(c));
+    let bob = state
+        .private_conversation(NetworkId(1), "bob", "bob", Missing::Create)
+        .unwrap();
+    assert_eq!(state.remove_channel(bob), None, "not a channel");
+
+    assert_eq!(state.remove_channel(c), Some(NetworkId(1)));
+    assert_eq!(channel_names(&state, 1), ["#a", "#b", "bob"]);
+    assert_eq!(state.channel_order(NetworkId(1)), ["#a", "#b"]);
+    assert!(state.group(group).unwrap().members.is_empty());
+    assert_eq!(state.selection(), Selection::Server(NetworkId(1)));
+    assert!(state.channel_id(NetworkId(1), "#c").is_none());
+    assert!(!state.is_active_channel(c));
+    assert_eq!(state.remove_channel(c), None, "already gone");
+    // A later join comes back at the end, outside the group.
+    state.joined_channel(NetworkId(1), "#c");
+    assert_eq!(channel_names(&state, 1), ["#a", "#b", "#c", "bob"]);
+    let c = state.channel_id(NetworkId(1), "#c").unwrap();
+    assert!(!state.is_grouped(c));
+    // The other server's channel of the same name stays.
+    assert!(state.channel_id(NetworkId(2), "#a").is_some());
+}
+
+#[test]
 fn private_conversations_stay_after_channels() {
     let mut state = two_networks();
     let query = state
