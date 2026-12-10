@@ -226,8 +226,8 @@ fn exchange(
                         let body = Limited::new(response.into_body(), RESPONSE_LIMIT).collect();
                         let body = tokio::time::timeout(BODY_TIMEOUT, body)
                             .await
-                            .map_err(|_| invalid_response())?
-                            .map_err(|_| invalid_response())?
+                            .map_err(|_| Error::Server)?
+                            .map_err(|_| Error::Server)?
                             .to_bytes();
                         serde_json::from_slice(&body).map_err(|_| invalid_response())
                     })
@@ -278,7 +278,7 @@ pub enum ServerUrlError {
 }
 
 /// Checks a server address as [`OpenAiBackend`] uses it: `https`, or `http`
-/// only to this computer (`localhost`, `127.0.0.0/8`, `::1`). The backend
+/// only to a loopback IP literal (`127.0.0.0/8`, `::1`). The backend
 /// refuses any other address itself; this lets a caller say why first.
 pub fn check_server_url(server_url: &str) -> Result<(), ServerUrlError> {
     server_url_of(server_url).map(drop)
@@ -298,7 +298,9 @@ fn server_url_of(server_url: &str) -> Result<url::Url, ServerUrlError> {
         "https" => Ok(url),
         "http" => {
             let local = match host {
-                url::Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+                // Host names are intentionally excluded: DNS can resolve
+                // `localhost` to a non-loopback address.
+                url::Host::Domain(_) => false,
                 url::Host::Ipv4(address) => address.is_loopback(),
                 url::Host::Ipv6(address) => address.is_loopback(),
             };
@@ -801,8 +803,6 @@ mod tests {
         for local in [
             "http://127.0.0.1:8080",
             "http://127.1.2.3/v1",
-            "http://localhost:8080",
-            "http://LOCALHOST",
             "http://[::1]:8080",
             "https://translate.example",
             "https://192.0.2.1:8443/v1",
@@ -814,6 +814,8 @@ mod tests {
             "http://192.168.1.10:8080",
             "http://[2001:db8::1]",
             "http://localhost.example",
+            "http://localhost:8080",
+            "http://LOCALHOST",
         ] {
             assert_eq!(
                 check_server_url(remote),

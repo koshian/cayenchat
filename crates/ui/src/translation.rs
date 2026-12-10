@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use cayenchat_app::Selection;
@@ -107,20 +107,31 @@ impl Failure {
 pub(crate) struct Server {
     pub(crate) url: String,
     pub(crate) model: String,
+    usable: bool,
+    key_saved: bool,
 }
 
 impl Server {
     /// The server of the settings, `None` while the local model translates.
     pub(crate) fn of(settings: &Experimental) -> Option<Self> {
-        (settings.translation_backend == TranslationBackend::External).then(|| Self {
-            url: settings.translation_server_url.trim().to_owned(),
-            model: settings.translation_server_model.trim().to_owned(),
+        (settings.translation_backend == TranslationBackend::External).then(|| {
+            let url = settings.translation_server_url.trim().to_owned();
+            let model = settings.translation_server_model.trim().to_owned();
+            let usable = !model.is_empty() && openai::check_server_url(&url).is_ok();
+            Self {
+                url,
+                model,
+                usable,
+                key_saved: settings.translation_server_key_saved
+                    && settings.translation_server_key_url.trim()
+                        == settings.translation_server_url.trim(),
+            }
         })
     }
 
     /// Whether it can be asked: an address the backend accepts and a model.
     pub(crate) fn is_set_up(&self) -> bool {
-        !self.model.is_empty() && openai::check_server_url(&self.url).is_ok()
+        self.usable
     }
 }
 
@@ -604,57 +615,49 @@ impl Translations {
 /// display gate, [`display::shown_line`]).
 const SHOWN_LIMIT: usize = 1000;
 
-/// What an external translator knows of the server's API key.
-enum ServerKey {
-    /// Being read on the credential store's thread.
-    Reading(mpsc::Receiver<Result<Option<Secret>, CredentialError>>),
-    Read(Option<Secret>),
-    /// The store could not be read; the translator answers with an error
-    /// until it is made again (a change of the settings or of the key).
-    Failed,
-}
-
-/// A translator for `server`. Its API key is read once, on the credential
-/// store's thread (the UI thread never waits for the store), and the worker
-/// waits for it when the first request connects.
+/// A translator for `server`. Key reads use a dedicated background thread;
+/// failed reads are retried when the worker reconnects for the next request.
 fn server_translator(server: &Server, cx: &App) -> Translator {
-    let (sent, receiver) = mpsc::channel();
-    // The job is queued now; its result comes through `receiver`, so the
-    // future that would deliver it is not needed.
-    drop(crate::secrets::run(cx, move |store| {
-        let _ = sent.send(store.get(&SecretKey::TranslationServerKey));
-    }));
-    let key = Mutex::new(ServerKey::Reading(receiver));
-    let Server { url, model } = server.clone();
+    let Server {
+        url,
+        model,
+        key_saved,
+        ..
+    } = server.clone();
+    if !key_saved {
+        return Translator::external(move |_| {
+            Ok(openai::OpenAiBackend::new(&url, model.clone(), None))
+        });
+    }
+    let store = crate::secrets::store(cx);
+    let (sent, requests) = mpsc::channel::<mpsc::Sender<Result<Option<Secret>, CredentialError>>>();
+    let _ = std::thread::Builder::new()
+        .name("translation-key-reader".into())
+        .spawn(move || {
+            while let Ok(reply) = requests.recv() {
+                let _ = reply.send(store.get(&SecretKey::TranslationServerKey));
+            }
+        });
     Translator::external(move |cancel| {
-        let mut key = key.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let ServerKey::Reading(receiver) = &*key {
-            let read = loop {
-                if cancel.is_cancelled() {
-                    return Err(Error::Cancelled);
+        let (reply, result) = mpsc::channel();
+        sent.send(reply).map_err(|_| Error::Server)?;
+        let secret = loop {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            match result.recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok(secret)) => break secret.filter(|secret| !secret.is_empty()),
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Error::Server);
                 }
-                match receiver.recv_timeout(Duration::from_millis(50)) {
-                    Ok(read) => break read.ok(),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break None,
-                }
-            };
-            *key = match read {
-                Some(secret) => ServerKey::Read(secret.filter(|secret| !secret.is_empty())),
-                None => ServerKey::Failed,
-            };
-        }
-        match &*key {
-            ServerKey::Read(secret) => Ok(openai::OpenAiBackend::new(
-                &url,
-                model.clone(),
-                secret.as_ref().map(|secret| secret.expose().to_owned()),
-            )),
-            // Fixed text: nothing of the store's answer reaches a log.
-            _ => Err(Error::Engine(
-                "the API key of the translation server could not be read".into(),
-            )),
-        }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        };
+        Ok(openai::OpenAiBackend::new(
+            &url,
+            model.clone(),
+            secret.map(|secret| secret.expose().to_owned()),
+        ))
     })
 }
 
@@ -992,12 +995,28 @@ impl ChatWindow {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: it would bring GPUI's `test` attribute in.
-    use super::{Failure, Key, MAX_ENTRIES, Pressed, Translations, View};
+    use super::{Failure, Key, MAX_ENTRIES, Pressed, Server, Translations, View};
     use cayenchat_model::ConversationId;
+    use cayenchat_storage::{Experimental, TranslationBackend};
     use cayenchat_translate::{CancelToken, Error};
 
     fn key(sequence: u64) -> Key {
         (ConversationId(1), sequence)
+    }
+
+    #[test]
+    fn a_saved_key_is_only_enabled_for_the_address_where_it_was_saved() {
+        let mut settings = Experimental {
+            translation_backend: TranslationBackend::External,
+            translation_server_url: "https://one.example/v1".into(),
+            translation_server_model: "model".into(),
+            translation_server_key_saved: true,
+            translation_server_key_url: "https://one.example/v1".into(),
+            ..Experimental::default()
+        };
+        assert!(Server::of(&settings).unwrap().key_saved);
+        settings.translation_server_url = "https://one.example:8443/v1".into();
+        assert!(!Server::of(&settings).unwrap().key_saved);
     }
 
     fn started(translations: &mut Translations, key: Key) -> CancelToken {

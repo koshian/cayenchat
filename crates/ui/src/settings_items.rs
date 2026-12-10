@@ -595,7 +595,14 @@ pub(crate) const EXPERIMENTAL_TRANSLATION_SERVER: &[Item] = &[
         Key::TranslationServerUrlPlaceholder,
         |s| s.experimental.translation_server_url.clone(),
         |s, text| {
-            s.experimental.translation_server_url = text.trim().to_owned();
+            let text = text.trim();
+            if !text.is_empty()
+                && cayenchat_translate::openai::check_server_url(text)
+                    == Err(cayenchat_translate::openai::ServerUrlError::Invalid)
+            {
+                return Err("アドレスにユーザー情報、クエリ、フラグメントは指定できません".into());
+            }
+            s.experimental.translation_server_url = text.to_owned();
             Ok(())
         },
     )
@@ -1211,12 +1218,33 @@ pub(crate) fn kit_items(
 #[cfg(test)]
 mod tests {
     use super::{
-        Control, KEYBOARD_SEND, NOTIFICATIONS_DESKTOP, NOTIFICATIONS_KEYWORDS, Settings, TABLES,
-        kit_items,
+        Control, EXPERIMENTAL_TRANSLATION_SERVER, KEYBOARD_SEND, NOTIFICATIONS_DESKTOP,
+        NOTIFICATIONS_KEYWORDS, Settings, TABLES, kit_items,
     };
     use crate::localization::Key;
     use gpui_component::setting::SettingItem;
     use std::rc::Rc;
+
+    #[test]
+    fn the_server_address_field_does_not_save_embedded_credentials() {
+        let Control::Text { store, .. } = &EXPERIMENTAL_TRANSLATION_SERVER[0].control else {
+            panic!("the server address is a text field")
+        };
+        let mut settings = Settings::default();
+        assert!(
+            store(
+                &mut settings,
+                "https://user:secret@example.test/v1?key=secret"
+            )
+            .is_err()
+        );
+        assert!(settings.experimental.translation_server_url.is_empty());
+        assert!(store(&mut settings, "https://example.test/v1").is_ok());
+        assert_eq!(
+            settings.experimental.translation_server_url,
+            "https://example.test/v1"
+        );
+    }
 
     fn convert(settings: &Settings) -> Vec<SettingItem> {
         let i18n = crate::localization::Localizer::new(Default::default());

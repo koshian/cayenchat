@@ -4,6 +4,11 @@ use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
+#[test]
+fn a_server_model_mismatch_has_the_server_reason_for_cli_callers() {
+    assert_eq!(Reason::from(&Error::ModelMismatch), Reason::Server);
+}
+
 struct Echo(Mutex<Vec<Command>>);
 
 impl Handler for Echo {

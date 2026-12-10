@@ -5904,9 +5904,11 @@ selection of this backend are the next step (#1390).
 - One 120 s deadline covers the whole exchange (connect, waiting for the
   reply, reading it); inside it, connecting has 15 s and the whole response
   body 10 s after the headers. The body is capped at 64 KiB.
-- Timeouts, non-success HTTP status, and invalid bodies (including invalid
-  UTF-8) use fixed error messages. Neither the URL, server response body nor
-  the bearer key is included in an error or log. Redirects are not followed.
+- Connection failures, timeouts (including a stalled response body), and
+  non-success HTTP status are `Error::Server`; malformed bodies (including
+  invalid UTF-8) use a fixed `Error::Engine`. Neither the URL, server response
+  body nor the bearer key is included in an error or log. Redirects are not
+  followed.
 - HTTP uses Hyper rather than ureq, because `ureq-proto` traces the request
   bytes, `Authorization` header included, at trace level whatever logger the
   caller installs. The TLS provider (`ring`) is chosen per client, since the
@@ -5936,13 +5938,14 @@ settings files read as) or an external OpenAI-compatible server (D116).
   credential store (`SecretKey::TranslationServerKey`,
   `translation/server/api-key`), moved with the other secrets when the store
   changes. The field is emptied once saved and never shows a saved key. The
-  settings file holds only `translation_server_key_saved`, a note like the
-  upload token's (#642), so showing the tab never reads the store. The chat
-  window reads the key once per translator, on the store's thread, and the
-  translation worker waits for it when it first connects; a failed read is a
-  fixed error with nothing of the store's answer.
+  settings file holds only `translation_server_key_saved` and the exact
+  address for which the key was saved, so changing the address never sends
+  the old key. Showing the tab never reads the store. The chat
+  window gives the selected store to a dedicated background reader for the
+  translator. The translation worker waits there when it connects; a failed
+  read is a fixed server error, and the next translation retries the read.
 - **HTTPS.** `openai::check_server_url` accepts `https`, and `http` only to
-  this computer (`localhost`, `127.0.0.0/8`, `::1`), with no user name,
+  loopback IP literals (`127.0.0.0/8`, `::1`), with no user name,
   password, query or fragment. `OpenAiBackend` applies it itself, so an
   address read from a hand-edited file sends nothing; the settings window
   names the problem under the fields, and the uses are not offered until the
@@ -5961,7 +5964,8 @@ settings files read as) or an external OpenAI-compatible server (D116).
   server's translator, and releasing a model file does not touch it. A change
   of the backend or of the server's address or model drops the translator:
   what it ran or queued answers `Cancelled` and settles as for a removed
-  model. Saving or deleting the key does the same.
+  model. Saving or deleting the key does the same. With no key saved for the
+  current address, the server is contacted anonymously.
 - **Errors.** `Error::Server` (an address that is refused, no connection, no
   answer in time, an HTTP error status such as a wrong key) and a reply for
   another model are shown as "the translation server could not be reached or

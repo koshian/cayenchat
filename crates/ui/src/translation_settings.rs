@@ -633,11 +633,24 @@ impl SettingsWindow {
         let theme = settings_theme::palette(cx);
         let i18n = &self.i18n;
         // From the note: showing the row never reads the store (#642).
-        let saved = self
+        let has_saved = self
             .settings
             .values
             .experimental
             .translation_server_key_saved;
+        let saved = has_saved
+            && self
+                .settings
+                .values
+                .experimental
+                .translation_server_key_url
+                .trim()
+                == self
+                    .settings
+                    .values
+                    .experimental
+                    .translation_server_url
+                    .trim();
         let state = if saved {
             Key::TranslationServerKeySaved
         } else {
@@ -669,7 +682,7 @@ impl SettingsWindow {
                             .child(i18n.text(Key::TranslationServerKeySave))
                             .on_click(cx.listener(|this, _, _, cx| this.save_server_key(cx))),
                     )
-                    .when(saved, |row| {
+                    .when(has_saved, |row| {
                         row.child(
                             settings_theme::button("translation-server-key-delete", false, cx)
                                 .child(i18n.text(Key::TranslationServerKeyDelete))
@@ -685,15 +698,25 @@ impl SettingsWindow {
     /// an upload token.
     fn note_server_key(&mut self, saved: bool) -> Result<(), String> {
         let mut file = settings_file::load()?.unwrap_or_else(|| self.settings.values.clone());
+        if saved {
+            file.experimental.translation_server_key_url =
+                file.experimental.translation_server_url.trim().to_owned();
+        } else {
+            file.experimental.translation_server_key_url.clear();
+        }
         if file.experimental.translation_server_key_saved != saved {
             file.experimental.translation_server_key_saved = saved;
-            settings_file::save(&file)?;
         }
+        settings_file::save(&file)?;
         self.settings
             .values
             .experimental
             .translation_server_key_saved = saved;
+        self.settings.values.experimental.translation_server_key_url =
+            file.experimental.translation_server_key_url.clone();
         self.saved.experimental.translation_server_key_saved = saved;
+        self.saved.experimental.translation_server_key_url =
+            file.experimental.translation_server_key_url;
         Ok(())
     }
 

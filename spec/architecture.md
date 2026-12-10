@@ -229,7 +229,8 @@ ID and optional bearer key; the existing local `Translator` remains the default
 path. It uses the API contract in D116, maps transport and response failures to
 fixed `Error` messages, and checks cancellation before and after the bounded
 HTTP operation. The server address is gated where it is used
-(`openai::check_server_url`, D117): `https`, or `http` to this computer only;
+(`openai::check_server_url`, D117): `https`, or `http` to loopback IP
+literals only;
 any other address sends nothing. `Translator::external` puts the backend behind
 the same worker, queue, cancellation and result clean-up as the local model,
 so every use of the `ui` crate's one shared translator (received messages,

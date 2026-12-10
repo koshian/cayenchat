@@ -2347,6 +2347,9 @@ pub struct Experimental {
     /// may ask for the login password, #642). Never the key itself; the
     /// store decides when a translation uses it.
     pub translation_server_key_saved: bool,
+    /// The address for which the saved server key was explicitly entered.
+    /// A key is never sent after the configured address changes.
+    pub translation_server_key_url: String,
 }
 
 /// What translates (#1390).
@@ -2396,6 +2399,7 @@ impl Default for Experimental {
             translation_server_url: String::new(),
             translation_server_model: String::new(),
             translation_server_key_saved: false,
+            translation_server_key_url: String::new(),
         }
     }
 }
@@ -4150,6 +4154,7 @@ mod tests {
             translation_server_url: "https://translate.example/v1".into(),
             translation_server_model: "plamo-translate".into(),
             translation_server_key_saved: true,
+            translation_server_key_url: "https://translate.example/v1".into(),
         };
         save_to(&path, &settings).unwrap();
         assert_eq!(

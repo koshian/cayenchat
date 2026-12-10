@@ -2009,9 +2009,15 @@ fn server_settings(url: &str) -> Settings {
 /// model file on this computer and `key` in the credential store.
 fn open_server_chat<'a>(
     cx: &'a mut TestAppContext,
-    settings: Settings,
+    mut settings: Settings,
     key: Option<&str>,
 ) -> (Entity<ChatWindow>, &'a mut VisualTestContext) {
+    settings.experimental.translation_server_key_saved = key.is_some();
+    settings.experimental.translation_server_key_url = if key.is_some() {
+        settings.experimental.translation_server_url.clone()
+    } else {
+        String::new()
+    };
     cx.update(|cx| {
         let store = crate::secrets::install_memory(cx);
         if let Some(key) = key {
@@ -2137,7 +2143,8 @@ fn every_use_translates_with_the_external_server_without_a_model(cx: &mut TestAp
 fn a_new_api_key_is_used_from_the_next_request(cx: &mut TestAppContext) {
     use cayenchat_translate::ipc::Command;
     let server = FakeServer::start();
-    let (chat, cx) = open_server_chat(cx, server_settings(&server.url), None);
+    let mut settings = server_settings(&server.url);
+    let (chat, cx) = open_server_chat(cx, settings.clone(), None);
     ipc_answer(&chat, Command::Translate(ipc_request("一")), cx).unwrap();
     assert!(
         !server.last().0.contains("Authorization"),
@@ -2151,7 +2158,12 @@ fn a_new_api_key_is_used_from_the_next_request(cx: &mut TestAppContext) {
             )
             .unwrap();
     });
-    chat.update(cx, |chat, _| chat.translation_key_changed());
+    settings.experimental.translation_server_key_saved = true;
+    settings.experimental.translation_server_key_url = server.url.clone();
+    chat.update(cx, |chat, cx| {
+        chat.apply_translation_settings(&settings.experimental, cx);
+        chat.translation_key_changed();
+    });
     ipc_answer(&chat, Command::Translate(ipc_request("二")), cx).unwrap();
     assert!(server.last().0.contains("Bearer sk-new"));
 }
