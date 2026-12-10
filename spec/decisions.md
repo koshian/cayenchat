@@ -5901,9 +5901,20 @@ selection of this backend are the next step (#1390).
   requires an assistant message and the exact requested model ID in the
   response; malformed or oversized responses fail through `Error::Engine`,
   and a different model is `Error::ModelMismatch`.
-- Connection and response timeouts, non-success HTTP status, and invalid JSON
-  use fixed error messages. Neither the URL, server response body nor the
-  bearer key is included in an error or log. Redirects are not followed.
-- Cancellation is checked before sending and after the bounded HTTP operation;
-  a running synchronous request may take up to its 120 s request timeout to
-  return before cancellation is observed. The backend has no GPUI dependency.
+- One 120 s deadline covers the whole exchange (connect, waiting for the
+  reply, reading it); inside it, connecting has 15 s and the whole response
+  body 10 s after the headers. The body is capped at 64 KiB.
+- Timeouts, non-success HTTP status, and invalid bodies (including invalid
+  UTF-8) use fixed error messages. Neither the URL, server response body nor
+  the bearer key is included in an error or log. Redirects are not followed.
+- HTTP uses Hyper rather than ureq, because `ureq-proto` traces the request
+  bytes, `Authorization` header included, at trace level whatever logger the
+  caller installs. The TLS provider (`ring`) is chosen per client, since the
+  workspace enables two and sets no process default; plain `http://` does not
+  load the system CA store. Each request runs its own current-thread Tokio
+  runtime on a scoped thread, so the synchronous API may be called from any
+  thread, including a task of another Tokio runtime (which it blocks).
+- Cancellation is checked before sending and once after the bounded HTTP
+  operation, before any of its errors is reported; a running request may take
+  up to its deadline to return before cancellation is observed. The backend
+  has no GPUI dependency.
