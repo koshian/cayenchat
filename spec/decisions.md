@@ -5745,6 +5745,28 @@ the original is never sent instead.
   existing item of the asked kind with an accepted extension. To save, its
   folder exists, and only a regular file is replaced, after a question. One path
   is entered even where several could be chosen.
+- That check is early feedback only. The writer of a save destination guarantees
+  it (#1350): `file_dialog::open_regular` judges a regular file from the opened
+  handle, on Unix with `O_NONBLOCK` so a FIFO never makes it wait, and
+  `replace_file` empties the file only after that. A path from the system's
+  chooser, or one replaced after the check, is held to the same rule. Links
+  are followed. Settings export renames a temporary file over the destination
+  instead, which writes through nothing.
+- Accepted limits: the writer checks the kind only, not that the file written
+  is the one the question was about. Each case below needs a local process of
+  the same user to change the destination between the question and the
+  write; that process can write the file directly without swapping anything,
+  so tying the write to the question would protect next to nothing, and it
+  took recording and comparing device and inode, holding the file open,
+  `O_PATH` and per-OS branches (decided on #1400):
+  - Swapped, after the question, for a link to another regular file: that
+    file is written.
+  - Deleted while the question waits and made again under the same name,
+    its inode reused included: the new file is written over.
+  - No read permission is asked of the destination, as nothing is held open
+    to compare with, and no OS has a weaker branch of such a comparison.
+  A destination swapped for a FIFO, a device or anything else that is not a
+  regular file is still refused by the writer.
 - **Not the portal alone:** GPUI's chooser there is only the XDG desktop
   portal, which needs a D-Bus session bus, the portal and a backend with a file
   chooser. Lightweight window managers, for example, may start none of them,

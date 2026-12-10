@@ -3,12 +3,13 @@
 //! server, fonts) are visible. Without one, the `log` records are dropped and
 //! platform failures, especially on Linux, leave no trace.
 
+use crate::file_dialog;
 use cayenchat_storage::Experimental;
 use log::{LevelFilter, Log, Metadata, Record};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 
@@ -54,7 +55,7 @@ pub fn configure(settings: &Experimental) -> Result<(), String> {
         return Ok(());
     }
     let result = (|| -> io::Result<()> {
-        let file = path.map(open_log).transpose()?;
+        let file = path.map(|path| open_log(path)).transpose()?;
         let mut stderr = io::stderr().lock();
         stderr.flush()?;
         match (output.redirect.as_mut(), file) {
@@ -90,21 +91,16 @@ pub fn configure(settings: &Experimental) -> Result<(), String> {
 
 /// Opens a log file for appending. The path may be a saved setting whose file
 /// has since been replaced: startup must not wait for a FIFO's reader, and
-/// only a regular file, judged from the opened handle, may become stderr.
-fn open_log(path: &PathBuf) -> io::Result<File> {
+/// only a regular file may become stderr (`file_dialog::open_regular`).
+fn open_log(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NONBLOCK has no effect on writes to a regular file.
-        options.mode(0o600).custom_flags(libc::O_NONBLOCK);
+        options.mode(0o600);
     }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("Not a regular file"));
-    }
-    Ok(file)
+    file_dialog::open_regular(options, path)
 }
 
 fn environment_level() -> LevelFilter {
