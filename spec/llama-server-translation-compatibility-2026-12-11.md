@@ -12,7 +12,7 @@ OpenAI 互換 API の契約に限る。外部接続設定と UI は扱わない�
   `plamo-3-translate-0.8b-Q4_K_M.gguf`、revision
   `7de4409f84a9d70e3a5e87b81e84883d49f77b58`。
   SHA-256 は `70891ec70dc7ab4205745a38307867c2881b99239f20327927633abfe4bc9ec6`。
-- サーバ設定: CPU、`-c 2048 -np 1 -t 4 -tb 4 --temp 0 --jinja`。
+- サーバ設定: CPU、`--alias plamo-translate -c 2048 -np 1 -t 4 -tb 4 --temp 0 --jinja`。
   HTTP は loopback の `127.0.0.1:18931` で受けた。
 - モデルロード時に llama.cpp は `special_eos_id` / `special_eot_id` /
   `special_eom_id` と EOG の構成に警告を出したが、モデルはロードでき、
