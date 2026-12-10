@@ -27,29 +27,56 @@ CPU は必須の基準構成とする。CPU/GPU の翻訳比較では、同一�
 
 1. CayenChat の commit、OS/版、CPU 型とコア数、RAM、GPU 型と VRAM/共有メモリ、driver/runtime/SDK 版、Rust・C++ compiler、build profile と有効 Cargo features を記録する。測定前の空き・利用可能メモリも記録する。
 2. モデル ID に加え、GGUF の publisher revision、quantization 名、ファイル byte 数と SHA-256 を記録する。CPU/GPU で同一ファイルを使う。別モデルや再量子化版の値は同じ比較表に混ぜない。
-3. CayenChat の翻訳時間・メモリには、次の固定手順を使う。`LLAMA_CPP_SRC` は Cargo git checkout 内の当該 `llama-cpp-sys-2/llama.cpp` ソースディレクトリに設定する（Cargo.lock の Rust binding revision と同じ checkout）。`target/tmp` は worktree 内の一時領域とする。
+3. 新しい worktree の root で、次の順に実行する。`target/tmp` は worktree 内の一時領域とする。最初の `cargo test` がモデルを取得し、固定 SHA-256 と照合してから置く（`crates/translate/src/download.rs`）。`cargo metadata` は Cargo.lock が固定する `llama-cpp-sys-2` の git checkout を用意し、その同梱 llama.cpp ソースを `LLAMA_CPP_SRC` に設定する。
 
    ```sh
-   MODEL="$PWD/target/tmp/models/plamo-3-translate-2b-Q4_K_M.gguf"
+   export CAYENCHAT_TRANSLATE_MODEL=2b
+   export CAYENCHAT_TRANSLATE_DIR="$PWD/target/tmp/models"
+   MODEL="$CAYENCHAT_TRANSLATE_DIR/plamo-3-translate-2b-Q4_K_M.gguf"
+   # 1. モデル取得と hash 照合を含む CayenChat の CPU 測定
+   cargo test --locked -j 3 -p cayenchat-translate --features llama --release \
+     --test real_model -- --ignored --nocapture --test-threads=1
    sha256sum "$MODEL"
-   cmake -S "$LLAMA_CPP_SRC" -B target/tmp/llama-bench-build \
+   # 2. 固定版 llama.cpp の llama-bench (CPU)
+   LLAMA_CPP_SRC="$(dirname "$(cargo metadata --locked --format-version 1 \
+     --features cayenchat-translate/llama \
+     | jq -r '.packages[] | select(.name == "llama-cpp-sys-2") | .manifest_path')")/llama.cpp"
+   cmake -S "$LLAMA_CPP_SRC" -B target/tmp/llama-bench-cpu \
      -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF \
      -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON \
      -DLLAMA_BUILD_SERVER=OFF
-   cmake --build target/tmp/llama-bench-build --target llama-bench -j 6
-   target/tmp/llama-bench-build/bin/llama-bench -m "$MODEL" \
+   cmake --build target/tmp/llama-bench-cpu --target llama-bench -j 6
+   target/tmp/llama-bench-cpu/bin/llama-bench -m "$MODEL" \
      -p 64 -n 32 -t 6 -ngl 0 -r 5 -o json
-   CAYENCHAT_TRANSLATE_MODEL=2b CAYENCHAT_TRANSLATE_DIR="$PWD/target/tmp/models" \
-     cargo test --locked -j 3 -p cayenchat-translate --features llama --release \
-     --test real_model -- --ignored --nocapture --test-threads=1
    ```
 
-   ファイルはテスト起動前に SHA-256 と照合する。`real_model` の `translates_short_chat_lines` は各固定文の初回値を出した後、各文を1回ウォームアップし、各5回計測して生値と中央値を出す。初回応答はモデルの遅延ロードを含む submit から callback までの遅延で、モデルロード単体の時間ではない。`memory_before_during_and_after` の `before` と `loaded` は翻訳実行前と翻訳完了後のプロセス `VmRSS`。Linux では別途 `/proc/<pid>/status` の `VmHWM` と、必要に応じて PSS を採取する。OS の page cache を温めた初回ロードを測る場合は、モデルファイルを一度読み込んだ後に別プロセスで同じコマンドを実行し、cold run と分けて記録する。
+   `real_model` の `translates_short_chat_lines` は、`Translator::new` の後、各固定文の `submit` 直前から結果 callback までを計る。最初の文の初回値はモデルの遅延ロードを含み、プロセス起動、`Translator` 生成、モデル取得は含まない。これを「初回応答」の基準値とし、モデルロード単体の時間とは扱わない。続いて各文を1回ウォームアップし、各5回計測して生値と中央値を出す。`memory_before_during_and_after` の `before` と `loaded` は翻訳実行前と翻訳完了後のプロセス `VmRSS`。Linux では別途 `/proc/<pid>/status` の `VmHWM` と、必要に応じて PSS を採取する。OS の page cache を温めた初回応答を測る場合は、モデルファイルを一度読み込んだ後に同じ `cargo test` を再実行し、cold run と分けて記録する。
 
-   `llama-bench` は同じ GGUF と CPU backend で prompt processing (`-p 64`) と token generation (`-n 32`) を各5回測り、JSON の各 `samples_ts` を tokens/s の生値として出す。これは CayenChat の PLaMo 翻訳テンプレート・文別入力を通らないため、llama.cpp のエンジン基準であり、翻訳レイテンシの代用ではない。CayenChat のリクエスト別生成 tokens/s を比較するには、llama.cpp の timing をエンジンから取り出せる実装が必要であり、今回の現行コードでは取得不能である。GPU 比較でも同じ `llama-bench` 入力・モデル・スレッド数を使い、`-ngl` と `--device` を実測値として記録する。
-4. 同じ release build、同じ翻訳入力群（短文・中程度・長文、日本語方向を固定）、source/target、context 2048、最大入力 2000 bytes、最大生成 768 tokens、同じ greedy 設定を使う。CPU は `n_gpu_layers=0`、GPU は offload 層数・デバイスを記録する。スレッド数は同じ値を指定する。初回ロードを比較するときは、プロセス開始から初回 callback までを含む値として定義し、ウォーム済み page cache の試行とは分ける。
-5. アイドル時 baseline とロード後 peak/RSS (Linux では `VmRSS` と `VmHWM`)、可能なら PSS と GPU/共有 GPU メモリを記録する。OS が異なるメモリ指標は同じ尺度として比較しない。各測定時の空きメモリも記録する。
-6. 各条件の生値を保存し、中央値を比較する。モデルの hash、入力文、言語方向、コンテキスト、出力上限、sampling、スレッド数が一致しない測定は比較不可と明記する。backend・device・offload 層は結果欄に記録する。backend 初期化失敗、GPU 不在、CPU fallback が起きた場合は実際に使用した backend として記録し、GPU の集計から外す。
+   `llama-bench` は同じ GGUF で prompt processing (`-p 64`) と token generation (`-n 32`) を各5回測り、JSON の各 `samples_ts` を tokens/s の生値として出す。これは CayenChat の PLaMo 翻訳テンプレート・文別入力を通らないため、llama.cpp のエンジン基準であり、翻訳レイテンシの代用ではない。CayenChat のリクエスト別生成 tokens/s を比較するには、llama.cpp の timing をエンジンから取り出せる実装が必要であり、今回の現行コードでは取得不能である。
+4. GPU 試行。現行 engine は GPU を使えないため（`crates/translate/src/engine.rs`）、`real_model` による CayenChat の GPU 測定はバックエンド選択を入れる #1392 以降に行う。それまでの GPU 比較は `llama-bench` に限る。同じ `LLAMA_CPP_SRC`・モデル・入力・スレッド数で、対象 backend の CMake option を足した別のビルドディレクトリを作る（固定 checkout の `docs/build.md` と `ggml/CMakeLists.txt` による）。
+
+   | backend | 上記 CMake 設定に足す option | 必要な SDK |
+   |---|---|---|
+   | Vulkan | `-DGGML_VULKAN=ON` | Vulkan SDK（`glslc` を含む） |
+   | ROCm/HIP | `-DGGML_HIP=ON -DGPU_TARGETS=gfx1103`（Radeon 780M）、`HIPCXX`・`HIP_PATH` は `docs/build.md` の HIP 節に従う | ROCm |
+   | CUDA | `-DGGML_CUDA=ON` | CUDA Toolkit |
+   | Metal | macOS では既定で有効（`GGML_METAL`）。追加 option なし | Xcode |
+
+   ```sh
+   cmake -S "$LLAMA_CPP_SRC" -B target/tmp/llama-bench-vulkan \
+     -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF \
+     -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON \
+     -DLLAMA_BUILD_SERVER=OFF -DGGML_VULKAN=ON
+   cmake --build target/tmp/llama-bench-vulkan --target llama-bench -j 6
+   target/tmp/llama-bench-vulkan/bin/llama-bench --list-devices
+   target/tmp/llama-bench-vulkan/bin/llama-bench -m "$MODEL" \
+     -p 64 -n 32 -t 6 -ngl 99 -dev Vulkan0 -r 5 -o json
+   ```
+
+   `-dev` には `--list-devices` が表示した名前を渡し、`-ngl` と device を結果に記録する。同じ GPU ビルドで `-ngl 0` を実行すると、同一バイナリの CPU 値も得られる。GPU 用の option と実行例は固定版 llama.cpp の文書から写したもので、この環境では SDK・driver がなくビルドも実行もしていない（未検証）。
+5. 比較する翻訳入力群（短文・中程度・長文、日本語方向を固定）、source/target、context 2048、最大入力 2000 bytes、最大生成 768 tokens、greedy 設定、スレッド数、release build を CPU/GPU で揃える。CPU は `n_gpu_layers=0`、GPU は offload 層数・デバイスを記録する。初回応答は手順3の区間（`submit` 直前から初回 callback まで、遅延ロードを含む）で比較し、ウォーム済み page cache の試行とは分ける。
+6. アイドル時 baseline とロード後 peak/RSS (Linux では `VmRSS` と `VmHWM`)、可能なら PSS と GPU/共有 GPU メモリを記録する。OS が異なるメモリ指標は同じ尺度として比較しない。各測定時の空きメモリも記録する。
+7. 各条件の生値を保存し、中央値を比較する。モデルの hash、入力文、言語方向、コンテキスト、出力上限、sampling、スレッド数が一致しない測定は比較不可と明記する。backend・device・offload 層は結果欄に記録する。backend 初期化失敗、GPU 不在、CPU fallback が起きた場合は実際に使用した backend として記録し、GPU の集計から外す。
 
 CPU 基準の再測定（CayenChat engine `bf31f8e7ec6e9b563d3d8140fda064639f4c3b7d`、Debian GNU/Linux 13、Linux 6.12.115+deb13.1-amd64、AMD Ryzen 7 PRO 8840U / Radeon 780M、12論理 CPU、RAM 15 GiB、Rust 1.99.1、GCC/G++ 14.2.0、CMake 3.31.6、release、`llama` feature、binding commit `0364f5da1c6a6ee37f507031f116ce4a09b28594`）: PLaMo 3 Translate 2B Q4_K_M、1,807,203,040 bytes、SHA-256 `1ffd9073afcc70e35ccc942428aa2b73d7aa2b9ea779bf504b775369e0276c13`。実モデルの `VmRSS` は実行前217 MiB、翻訳後2,946 MiB。初回応答（遅延ロードを含む）は入力順に4,010、660、1,581、556 ms。ウォームアップ後の5回値と中央値は、英語→日本語 `it's out, check the changelog`: 753/763/669/663/697 ms（中央値697）、日本語→英語 `今日のリリースどうなった?`: 636/656/628/625/712 ms（中央値636）、英語→日本語 `lgtm, ship it. btw https://example.com/x?y=1 broke for me`: 1,880/1,938/1,879/2,015/2,411 ms（中央値1,938）、英語→日本語の予約トークンを含む固定文: 729/735/784/782/806 ms（中央値782）。固定版 llama.cpp 0.8.0-dev (`8642541b2`) の `llama-bench -p 64 -n 32 -t 6 -ngl 0 -r 5 -o json` は prompt processing が109.195–121.327 tokens/s（平均115.301）、generation が20.426–22.932 tokens/s（平均21.734）だった。後者は合成入力のエンジン基準であり、CayenChat 翻訳出力の生成速度ではない。記録時、メモリは15 GiB total、8.9 GiB available / 441 MiB free だった。これはCPU比較の再現可能な基準値で、GPU比較には同じ手順を各GPU環境でも実行する必要がある。
 
