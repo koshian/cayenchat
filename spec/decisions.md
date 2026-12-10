@@ -6037,3 +6037,42 @@ actual device (`Translator::active_device`) are separate. Changing preference
 takes effect on the next request; an already running request is not
 interrupted. Platform specific GPU build enablement and user settings remain
 follow-up work (#1393).
+
+## D119 — FILEHOST destination, credentials and approval per connection (#1395)
+
+**Status:** Accepted
+
+Each server profile chooses its FILEHOST destination: the endpoint the server
+announces (automatic, the default), an endpoint entered in the settings
+(manual, which wins over any announcement), or none. The choice, the manual
+URL and Basic user name, and the approval are saved with the profile
+(`ServerProfile::filehost`); `ServerProfile::filehost_plan` turns them and the
+current announcement into the endpoint, the HTTP authentication and the store
+entry its secret is read from.
+
+Credentials never go somewhere the user did not pick them for:
+
+- The manual endpoint gets HTTP Basic or Bearer from its own store entries,
+  `connection/<id>/filehost-basic` and `connection/<id>/filehost-bearer`.
+  They are separate entries, so a Basic password is never sent as a Bearer
+  token or the other way round, and they never go to an announced endpoint.
+- An announced endpoint gets only credentials whose SASL mechanism has an
+  HTTP counterpart: PLAIN's account and password as HTTP Basic, and
+  OAUTHBEARER's token as Bearer once the client has that mechanism (it has
+  none today). SCRAM and ECDSA-NIST256P-CHALLENGE never send their secret, so
+  nothing is derived from them; the settings say so, and the upload carries
+  no authentication.
+- An announced endpoint is used only after approval. The approval records
+  the endpoint, the authentication and the Basic user name; a different
+  announcement, SASL mechanism or account asks again. The prompt that shows
+  the destination and whether credentials go with it belongs to the upload
+  flow that uses FILEHOST (#1396); this decision fixes what it binds. The
+  manual endpoint needs no approval, since the user entered it.
+
+HTTP certificate verification does not follow the IRC
+`verify_tls_certificates` setting: `upload::post_filehost` always verifies
+against the Web PKI roots. A manual endpoint is checked as it is used, by the
+same `is_filehost_endpoint` the upload applies; the settings show the same
+check as a warning. Changing the manual URL keeps the saved credentials,
+like changing the password itself: it is the user's own choice of
+destination, made in the settings.
