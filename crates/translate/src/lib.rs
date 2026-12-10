@@ -236,6 +236,10 @@ pub enum Error {
     ModelDamaged,
     /// The server answered for a different model than the one requested.
     ModelMismatch,
+    /// The translation server is not usable: its address is refused, it
+    /// could not be reached or did not answer in time, or it refused the
+    /// request (an HTTP error status, such as a wrong API key).
+    Server,
 }
 
 impl fmt::Display for Error {
@@ -256,6 +260,9 @@ impl fmt::Display for Error {
             ),
             Error::ModelMismatch => {
                 f.write_str("the translation server answered for a different model")
+            }
+            Error::Server => {
+                f.write_str("the translation server could not be reached or refused the request")
             }
         }
     }

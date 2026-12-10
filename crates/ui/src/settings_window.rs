@@ -1290,6 +1290,9 @@ pub(crate) struct SettingsWindow {
     pub(crate) leftovers: Result<cayenchat_storage::credentials::leftovers::Leftovers, String>,
     /// Access token being entered to connect an image hosting account.
     pub(crate) upload_token: Entity<TextInput>,
+    /// API key of the external translation server being entered (#1390).
+    /// Emptied once saved; a saved key is never shown.
+    pub(crate) translation_key: Entity<TextInput>,
     pub(crate) upload_connected: bool,
     pub(crate) upload_token_open: bool,
     /// What the settings file last received from this window; edits that
@@ -1519,6 +1522,14 @@ impl SettingsWindow {
         let upload_token = cx.new(|cx| {
             TextInput::new_settings_field(&i18n.text(Key::ImageTokenPlaceholder), "", true, cx)
         });
+        let translation_key = cx.new(|cx| {
+            TextInput::new_settings_field(
+                &i18n.text(Key::TranslationServerKeyPlaceholder),
+                "",
+                true,
+                cx,
+            )
+        });
         let mut subscriptions = vec![cx.observe_self(|this, cx| this.schedule_autosave(cx))];
         let field_subscriptions = Self::observe_fields(&settings, window, cx);
         // The connection button follows the chat window's connections. The
@@ -1597,6 +1608,7 @@ impl SettingsWindow {
             system_store: None,
             leftovers: settings_file::load_leftovers(),
             upload_token,
+            translation_key,
             upload_connected: false,
             upload_token_open: false,
             saved,

@@ -386,7 +386,10 @@ impl SettingsWindow {
         let i18n = &self.i18n;
         let values = &self.settings.values;
         let mut sending = self.kit_table(settings_items::KEYBOARD_SEND, this);
-        let translate_send = values.experimental.translation && engine_available();
+        let translate_send = values.experimental.translation
+            && (engine_available()
+                || values.experimental.translation_backend
+                    == cayenchat_storage::TranslationBackend::External);
         if translate_send {
             // Right under the NOTICE key (#1167).
             sending.extend(self.kit_table(settings_items::KEYBOARD_TRANSLATE_SEND, this));

@@ -134,7 +134,16 @@ impl SettingsWindow {
                 ),
                 group(
                     i18n.text(Key::GroupExpTranslation),
-                    Some(i18n.text(Key::TranslationGroupHint)),
+                    // "Nothing is sent" holds only for the local model.
+                    Some(i18n.text(
+                        if self.settings.values.experimental.translation_backend
+                            == cayenchat_storage::TranslationBackend::External
+                        {
+                            Key::TranslationGroupHintExternal
+                        } else {
+                            Key::TranslationGroupHint
+                        },
+                    )),
                     self.translation_items(this),
                 ),
                 group(

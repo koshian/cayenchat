@@ -19,7 +19,7 @@ use cayenchat_storage::{
     ChannelNumberModifier, DEFAULT_LINE_HEIGHT_PERCENT, LinuxDisplay, MAX_BACKGROUND_BLUR_RADIUS,
     MAX_LINE_HEIGHT_PERCENT, MIN_BACKGROUND_BLUR_RADIUS, MIN_LINE_HEIGHT_PERCENT, MIN_PANE_OPACITY,
     MIN_URL_TOOLTIP_OPACITY, NoticeKey, SendKey, Settings, TextKeyTheme, ThemeMode,
-    TranslateSendKey, TranslationModel, TranslationTarget, UnreadLogPosition,
+    TranslateSendKey, TranslationBackend, TranslationModel, TranslationTarget, UnreadLogPosition,
 };
 use gpui::{prelude::*, *};
 
@@ -565,51 +565,105 @@ pub(crate) const EXPERIMENTAL: &[Item] = &[
     Item::note("auto-phrase-hint", Key::AutoPhraseHint),
 ];
 
-/// The target language row of the translation group (#1162) and the model
-/// that translates received messages (#1189), which the other two uses
-/// follow unless they name their own. The switch and the model list around
-/// them are their own widgets (`translation_settings`).
-pub(crate) const EXPERIMENTAL_TRANSLATION: &[Item] = &[
-    Item::select(
-        "translation-target",
-        Key::TranslationTarget,
-        &[
-            option!(
-                Key::TranslationLangJa,
-                experimental.translation_target = TranslationTarget::Japanese
-            ),
-            option!(
-                Key::TranslationLangEn,
-                experimental.translation_target = TranslationTarget::English
-            ),
-        ],
+/// What translates (#1390): the model on this computer or an external
+/// server. Shown first, also before any model is there and in a build
+/// without the engine.
+pub(crate) const EXPERIMENTAL_TRANSLATION_BACKEND: &[Item] = &[Item::select(
+    "translation-backend",
+    Key::TranslationBackend,
+    &[
+        option!(
+            Key::TranslationBackendLocal,
+            experimental.translation_backend = TranslationBackend::Local
+        ),
+        option!(
+            Key::TranslationBackendExternal,
+            experimental.translation_backend = TranslationBackend::External
+        ),
+    ],
+)
+.hint(Key::TranslationBackendHint)];
+
+/// The external server's address and model ID (#1390). Kept as typed
+/// (trimmed); whether the address can be used is said below them and
+/// checked again where it is used. The API key is its own widget
+/// (`translation_settings`): it goes to the credential store, never here.
+pub(crate) const EXPERIMENTAL_TRANSLATION_SERVER: &[Item] = &[
+    Item::text(
+        "translation-server-url",
+        Key::TranslationServerUrl,
+        Key::TranslationServerUrlPlaceholder,
+        |s| s.experimental.translation_server_url.clone(),
+        |s, text| {
+            let text = text.trim();
+            if !text.is_empty()
+                && cayenchat_translate::openai::check_server_url(text)
+                    == Err(cayenchat_translate::openai::ServerUrlError::Invalid)
+            {
+                return Err("アドレスにユーザー情報、クエリ、フラグメントは指定できません".into());
+            }
+            s.experimental.translation_server_url = text.to_owned();
+            Ok(())
+        },
     )
-    .hint(Key::TranslationTargetHint)
-    .enabled_when(|s| s.experimental.translation),
-    Item::select(
-        "translation-default-model",
-        Key::TranslationDefaultModel,
-        &[
-            option!(
-                Key::TranslationModelName08b,
-                experimental.translation_model = TranslationModel::Plamo0_8b
-            ),
-            option!(
-                Key::TranslationModelName2b,
-                experimental.translation_model = TranslationModel::Plamo2b
-            ),
-            option!(
-                Key::TranslationModelName8b,
-                experimental.translation_model = TranslationModel::Plamo8b
-            ),
-            option!(
-                Key::TranslationModelName31b,
-                experimental.translation_model = TranslationModel::Plamo31b
-            ),
-        ],
+    .hint(Key::TranslationServerUrlHint),
+    Item::text(
+        "translation-server-model",
+        Key::TranslationServerModel,
+        Key::TranslationServerModelPlaceholder,
+        |s| s.experimental.translation_server_model.clone(),
+        |s, text| {
+            s.experimental.translation_server_model = text.trim().to_owned();
+            Ok(())
+        },
     )
-    .hint(Key::TranslationDefaultModelHint),
+    .hint(Key::TranslationServerModelHint),
 ];
+
+/// The target language row of the translation group (#1162). The switch and
+/// the model list around it are their own widgets (`translation_settings`).
+pub(crate) const EXPERIMENTAL_TRANSLATION: &[Item] = &[Item::select(
+    "translation-target",
+    Key::TranslationTarget,
+    &[
+        option!(
+            Key::TranslationLangJa,
+            experimental.translation_target = TranslationTarget::Japanese
+        ),
+        option!(
+            Key::TranslationLangEn,
+            experimental.translation_target = TranslationTarget::English
+        ),
+    ],
+)
+.hint(Key::TranslationTargetHint)
+.enabled_when(|s| s.experimental.translation)];
+
+/// The model that translates received messages (#1189), which the other two
+/// uses follow unless they name their own. Only for the local model.
+pub(crate) const EXPERIMENTAL_TRANSLATION_MODEL: &[Item] = &[Item::select(
+    "translation-default-model",
+    Key::TranslationDefaultModel,
+    &[
+        option!(
+            Key::TranslationModelName08b,
+            experimental.translation_model = TranslationModel::Plamo0_8b
+        ),
+        option!(
+            Key::TranslationModelName2b,
+            experimental.translation_model = TranslationModel::Plamo2b
+        ),
+        option!(
+            Key::TranslationModelName8b,
+            experimental.translation_model = TranslationModel::Plamo8b
+        ),
+        option!(
+            Key::TranslationModelName31b,
+            experimental.translation_model = TranslationModel::Plamo31b
+        ),
+    ],
+)
+.hint(Key::TranslationDefaultModelHint)];
 
 /// The default languages of "translate and send" (#1167), separate from the
 /// target of received messages. The dialog opens with them and its own
@@ -647,35 +701,37 @@ pub(crate) const EXPERIMENTAL_TRANSLATE_SEND: &[Item] = &[
     )
     .hint(Key::TranslateSendTargetHint)
     .enabled_when(|s| s.experimental.translation),
-    Item::select(
-        "translate-send-model",
-        Key::TranslateSendModel,
-        &[
-            option!(
-                Key::TranslationModelFollowDefault,
-                experimental.translate_send_model = None
-            ),
-            option!(
-                Key::TranslationModelName08b,
-                experimental.translate_send_model = Some(TranslationModel::Plamo0_8b)
-            ),
-            option!(
-                Key::TranslationModelName2b,
-                experimental.translate_send_model = Some(TranslationModel::Plamo2b)
-            ),
-            option!(
-                Key::TranslationModelName8b,
-                experimental.translate_send_model = Some(TranslationModel::Plamo8b)
-            ),
-            option!(
-                Key::TranslationModelName31b,
-                experimental.translate_send_model = Some(TranslationModel::Plamo31b)
-            ),
-        ],
-    )
-    .hint(Key::TranslateSendModelHint)
-    .enabled_when(|s| s.experimental.translation),
 ];
+
+/// The model of "translate and send" (#1189). Only for the local model.
+pub(crate) const EXPERIMENTAL_TRANSLATE_SEND_MODEL: &[Item] = &[Item::select(
+    "translate-send-model",
+    Key::TranslateSendModel,
+    &[
+        option!(
+            Key::TranslationModelFollowDefault,
+            experimental.translate_send_model = None
+        ),
+        option!(
+            Key::TranslationModelName08b,
+            experimental.translate_send_model = Some(TranslationModel::Plamo0_8b)
+        ),
+        option!(
+            Key::TranslationModelName2b,
+            experimental.translate_send_model = Some(TranslationModel::Plamo2b)
+        ),
+        option!(
+            Key::TranslationModelName8b,
+            experimental.translate_send_model = Some(TranslationModel::Plamo8b)
+        ),
+        option!(
+            Key::TranslationModelName31b,
+            experimental.translate_send_model = Some(TranslationModel::Plamo31b)
+        ),
+    ],
+)
+.hint(Key::TranslateSendModelHint)
+.enabled_when(|s| s.experimental.translation)];
 
 /// The model the translation window starts with (#1189). Its own choice in
 /// the window changes that window only.
@@ -864,8 +920,12 @@ const TABLES: &[&[Item]] = &[
     NOTIFICATIONS_DESKTOP,
     NOTIFICATIONS_KEYWORDS,
     EXPERIMENTAL,
+    EXPERIMENTAL_TRANSLATION_BACKEND,
+    EXPERIMENTAL_TRANSLATION_SERVER,
     EXPERIMENTAL_TRANSLATION,
+    EXPERIMENTAL_TRANSLATION_MODEL,
     EXPERIMENTAL_TRANSLATE_SEND,
+    EXPERIMENTAL_TRANSLATE_SEND_MODEL,
     EXPERIMENTAL_TRANSLATE_PANEL,
     EXPERIMENTAL_COPY_HELPER,
     APPLICATION_WINDOW,
@@ -1158,12 +1218,33 @@ pub(crate) fn kit_items(
 #[cfg(test)]
 mod tests {
     use super::{
-        Control, KEYBOARD_SEND, NOTIFICATIONS_DESKTOP, NOTIFICATIONS_KEYWORDS, Settings, TABLES,
-        kit_items,
+        Control, EXPERIMENTAL_TRANSLATION_SERVER, KEYBOARD_SEND, NOTIFICATIONS_DESKTOP,
+        NOTIFICATIONS_KEYWORDS, Settings, TABLES, kit_items,
     };
     use crate::localization::Key;
     use gpui_component::setting::SettingItem;
     use std::rc::Rc;
+
+    #[test]
+    fn the_server_address_field_does_not_save_embedded_credentials() {
+        let Control::Text { store, .. } = &EXPERIMENTAL_TRANSLATION_SERVER[0].control else {
+            panic!("the server address is a text field")
+        };
+        let mut settings = Settings::default();
+        assert!(
+            store(
+                &mut settings,
+                "https://user:secret@example.test/v1?key=secret"
+            )
+            .is_err()
+        );
+        assert!(settings.experimental.translation_server_url.is_empty());
+        assert!(store(&mut settings, "https://example.test/v1").is_ok());
+        assert_eq!(
+            settings.experimental.translation_server_url,
+            "https://example.test/v1"
+        );
+    }
 
     fn convert(settings: &Settings) -> Vec<SettingItem> {
         let i18n = crate::localization::Localizer::new(Default::default());

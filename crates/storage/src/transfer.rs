@@ -244,7 +244,8 @@ pub fn replace_settings(settings: &Settings) -> Result<Option<PathBuf>, String> 
 mod tests {
     use super::*;
     use crate::{
-        CredentialBackendKind, SETTINGS_VERSION, TranslationModel, TranslationTarget, load_from,
+        CredentialBackendKind, SETTINGS_VERSION, TranslationBackend, TranslationModel,
+        TranslationTarget, load_from,
     };
 
     fn directory(name: &str) -> PathBuf {
@@ -444,6 +445,9 @@ mod tests {
             translation_target: TranslationTarget::English,
             translation_model: TranslationModel::Plamo31b,
             translate_panel_model: Some(TranslationModel::Plamo8b),
+            translation_backend: TranslationBackend::External,
+            translation_server_url: "https://other.example".into(),
+            translation_server_model: "other-model".into(),
             ..Experimental::default()
         };
         other.conversation_log.directory = Some(PathBuf::from("C:\\logs"));
@@ -469,6 +473,13 @@ mod tests {
             current.experimental.translation_model
         );
         assert_eq!(settings.experimental.translate_panel_model, None);
+        // An import never starts sending this machine's text to a server.
+        assert_eq!(
+            settings.experimental.translation_backend,
+            TranslationBackend::Local
+        );
+        assert_eq!(settings.experimental.translation_server_url, "");
+        assert_eq!(settings.experimental.translation_server_model, "");
         assert_eq!(
             settings.experimental.stderr_file,
             current.experimental.stderr_file

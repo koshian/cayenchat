@@ -5919,9 +5919,11 @@ selection of this backend are the next step (#1390).
 - One 120 s deadline covers the whole exchange (connect, waiting for the
   reply, reading it); inside it, connecting has 15 s and the whole response
   body 10 s after the headers. The body is capped at 64 KiB.
-- Timeouts, non-success HTTP status, and invalid bodies (including invalid
-  UTF-8) use fixed error messages. Neither the URL, server response body nor
-  the bearer key is included in an error or log. Redirects are not followed.
+- Connection failures, timeouts (including a stalled response body), and
+  non-success HTTP status are `Error::Server`; malformed bodies (including
+  invalid UTF-8) use a fixed `Error::Engine`. Neither the URL, server response
+  body nor the bearer key is included in an error or log. Redirects are not
+  followed.
 - HTTP uses Hyper rather than ureq, because `ureq-proto` traces the request
   bytes, `Authorization` header included, at trace level whatever logger the
   caller installs. The TLS provider (`ring`) is chosen per client, since the
@@ -5934,7 +5936,68 @@ selection of this backend are the next step (#1390).
   up to its deadline to return before cancellation is observed. The backend
   has no GPUI dependency.
 
-## D117 — CPU is the translation backend baseline (#1391)
+## D117 — Choosing the external translation server in the settings (#1390)
+
+**Status:** Accepted (experimental)
+
+The translation group of the Experimental tab starts with "Translate with":
+this computer (the PLaMo 3 Translate model, the default and what older
+settings files read as) or an external OpenAI-compatible server (D116).
+
+- **Settings.** `Experimental.translation_backend` (`local` / `external`),
+  `translation_server_url` and `translation_server_model`, kept as typed
+  (trimmed). Like the other translation settings they belong to this machine:
+  a settings import leaves them as they are, so an import never starts sending
+  text to a server. "Restore Defaults" goes back to the local model.
+- **API key.** Saved and deleted with its own buttons straight into the
+  credential store (`SecretKey::TranslationServerKey`,
+  `translation/server/api-key`), moved with the other secrets when the store
+  changes. The field is emptied once saved and never shows a saved key. A key
+  is saved only for the address in the field, and only when that address can
+  be used; nothing is written otherwise. The store entry holds that address
+  with the key, and the key is sent only to exactly that address: changing the
+  address never sends the old key, whatever the settings file says. The
+  address is saved together with the key. The settings file holds only
+  `translation_server_key_saved` and the address the key is for, so the tab
+  can say whether a key is saved for the address in use (or for another one)
+  without reading the store, and the chat window reads the store only when a
+  key is saved for its address. Saving or deleting the key reaches the chat
+  window at once (no restart). The translation worker reads the key when it
+  connects through the store thread (D087), so a move of the secrets to
+  another store is followed; a failed read is a fixed server error, and the
+  next translation reads again.
+- **HTTPS.** `openai::check_server_url` accepts `https`, and `http` only to
+  loopback IP literals (`127.0.0.0/8`, `::1`), with no user name,
+  password, query or fragment. `OpenAiBackend` applies it itself, so an
+  address read from a hand-edited file sends nothing; the settings window
+  names the problem under the fields, and the uses are not offered until the
+  address and a model ID are usable.
+- **No download.** With the external server the model list, the license and
+  the model choices of the uses are not shown; the switch, the languages,
+  the animation time and the copy helper are. The translation window has no
+  model button then. The text sent to the server is said in a warning line
+  above the fields. A build without the engine (FreeBSD, D098) can use the
+  server too; with the local choice it still says it has no engine.
+- **One shared backend.** `Translations::translator` makes the one translator
+  for the backend of the settings (`Translator::external` for the server), so
+  received messages, translate and send, the translation window (with the copy
+  helper) and `cayenslate` use the same queue, cancellation and result
+  clean-up as with the local model. The model a use names is ignored by the
+  server's translator, and releasing a model file does not touch it. A change
+  of the backend or of the server's address or model drops the translator:
+  what it ran or queued answers `Cancelled` and settles as for a removed
+  model. Saving or deleting the key does the same. With no key saved for the
+  current address, the server is contacted anonymously.
+- **Errors.** `Error::Server` (an address that is refused, no connection, no
+  answer in time, an HTTP error status such as a wrong key) and a reply for
+  another model are shown as "the translation server could not be reached or
+  refused the request"; `cayenslate` gets the reason `server`, also when the
+  server is not set up. The texts name no URL and no key.
+- **Not covered.** The model a server runs is not checked against PLaMo 3
+  Translate beyond its name in the reply; a server that is not PLaMo with its
+  chat template may translate badly or not at all (D116's contract).
+
+## D118 — CPU is the translation backend baseline (#1391)
 
 **Status:** Accepted (CPU remains the default; GPU remains opt-in)
 

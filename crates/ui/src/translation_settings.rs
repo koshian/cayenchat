@@ -16,12 +16,15 @@
 //! (or the app quit) before that leaves the partial file and changes nothing.
 
 use std::cell::Cell;
+use std::future::Future;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use cayenchat_storage::{CredentialError, SecretKey, TranslationBackend};
 use cayenchat_translate::download::{self, DownloadError, Phase, Progress};
 use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
+use cayenchat_translate::openai::{self, ServerUrlError};
 use cayenchat_translate::{CancelToken, ModelId, engine_available};
 use futures_util::StreamExt;
 use gpui::{prelude::*, *};
@@ -30,6 +33,7 @@ use gpui_component::setting::{NumberFieldOptions, SettingField, SettingItem};
 use crate::{
     SettingsWindow,
     localization::Key,
+    secrets, settings_file,
     settings_kit::{EnglishSearch as _, element_item, field_item},
     settings_theme::{self, switch_field},
     translation::{model_id, model_key, model_setting, models_on_disk},
@@ -148,6 +152,34 @@ fn size_text(bytes: u64) -> String {
         format!("{:.1} GB", bytes as f64 / 1e9)
     } else {
         format!("{:.0} MB", bytes as f64 / 1e6)
+    }
+}
+
+/// What keeps the external server of `settings` from being used, if
+/// anything: the same check the chat window and the backend make
+/// (`translation::Server::is_set_up`, `openai::check_server_url`).
+/// What is wrong with the address first, so it can be fixed before the
+/// model ID is typed.
+fn server_problem(settings: &cayenchat_storage::Experimental) -> Option<Key> {
+    url_problem(&settings.translation_server_url).or_else(|| {
+        settings
+            .translation_server_model
+            .trim()
+            .is_empty()
+            .then_some(Key::TranslationServerNotSetUp)
+    })
+}
+
+/// What keeps the server address `url` from being used, if anything.
+fn url_problem(url: &str) -> Option<Key> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Some(Key::TranslationServerNotSetUp);
+    }
+    match openai::check_server_url(url) {
+        Ok(()) => None,
+        Err(ServerUrlError::Insecure) => Some(Key::TranslationServerUrlInsecure),
+        Err(ServerUrlError::Invalid) => Some(Key::TranslationServerUrlInvalid),
     }
 }
 
@@ -480,29 +512,41 @@ impl SettingsWindow {
     /// The rows of the translation group, in order.
     pub(crate) fn translation_items(&self, this: &WeakEntity<Self>) -> Vec<SettingItem> {
         let i18n = &self.i18n;
+        // What translates comes first: an external server needs no model and
+        // no engine in this build (#1390).
+        let mut items = self.kit_table(
+            crate::settings_items::EXPERIMENTAL_TRANSLATION_BACKEND,
+            this,
+        );
+        if self.settings.values.experimental.translation_backend == TranslationBackend::External {
+            items.extend(self.translation_server_items(this));
+            items.extend(self.use_items(this, false));
+            #[cfg(target_os = "macos")]
+            items.push(self.command_item(this));
+            return items;
+        }
         if !engine_available() {
-            return vec![element_item(this, |this, _, cx| {
+            items.push(element_item(this, |this, _, cx| {
                 div()
                     .text_color(settings_theme::palette(cx).text_secondary)
                     .child(this.i18n.text(Key::TranslationNoEngine))
                     .into_any_element()
-            })];
+            }));
+            return items;
         }
         // With no model, only the list and what to do with it (#1232).
         let set_up = self.translation.any_installed();
-        let mut items = if set_up {
-            self.use_items(this)
+        if set_up {
+            items.extend(self.use_items(this, true));
         } else {
-            vec![
-                element_item(this, |this, _, _| {
-                    div()
-                        .debug_selector(|| "translation-needs-model".into())
-                        .child(this.i18n.text(Key::TranslationNeedsModel))
-                        .into_any_element()
-                })
-                .keywords([i18n.text(Key::TranslationSwitch)]),
-            ]
-        };
+            items.extend([element_item(this, |this, _, _| {
+                div()
+                    .debug_selector(|| "translation-needs-model".into())
+                    .child(this.i18n.text(Key::TranslationNeedsModel))
+                    .into_any_element()
+            })
+            .keywords([i18n.text(Key::TranslationSwitch)])]);
+        }
         // The models, one row each: file size, state and what can be done.
         items.push(element_item(this, |this, _, cx| {
             div()
@@ -544,19 +588,222 @@ impl SettingsWindow {
         // it from the package or a batch file.
         #[cfg(target_os = "macos")]
         if set_up {
-            items.push(field_item(
-                this,
-                i18n.text(Key::TranslationCommand),
-                i18n.text(Key::TranslationCommandHint),
-                |this, _, cx| this.command_row(cx),
-            ));
+            items.push(self.command_item(this));
         }
         items
     }
 
-    /// The switch and the settings of the uses, shown once there is a model,
-    /// whether the switch is on or off.
-    fn use_items(&self, this: &WeakEntity<Self>) -> Vec<SettingItem> {
+    #[cfg(target_os = "macos")]
+    fn command_item(&self, this: &WeakEntity<Self>) -> SettingItem {
+        field_item(
+            this,
+            self.i18n.text(Key::TranslationCommand),
+            self.i18n.text(Key::TranslationCommandHint),
+            |this, _, cx| this.command_row(cx),
+        )
+    }
+
+    /// The external server (#1390): its address and model, what is wrong
+    /// with them, its API key, and that the text goes to it.
+    fn translation_server_items(&self, this: &WeakEntity<Self>) -> Vec<SettingItem> {
+        let i18n = &self.i18n;
+        let mut items = vec![
+            element_item(this, |this, _, cx| {
+                div()
+                    .debug_selector(|| "translation-server-privacy".into())
+                    .text_color(settings_theme::palette(cx).warning)
+                    .child(this.i18n.text(Key::TranslationServerPrivacy))
+                    .into_any_element()
+            })
+            .keywords([i18n.text(Key::TranslationBackendExternal)]),
+        ];
+        items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATION_SERVER, this));
+        // From what was saved, which is what translates: the text fields
+        // are read into the settings only when they are saved.
+        if let Some(problem) = server_problem(&self.saved.experimental) {
+            items.push(
+                element_item(this, move |this, _, cx| {
+                    div()
+                        .debug_selector(|| "translation-server-problem".into())
+                        .text_color(settings_theme::palette(cx).warning)
+                        .child(this.i18n.text(problem))
+                        .into_any_element()
+                })
+                .keywords([i18n.text(Key::TranslationServerUrl)]),
+            );
+        }
+        items.push(field_item(
+            this,
+            i18n.text(Key::TranslationServerKey),
+            i18n.text(Key::TranslationServerKeyHint),
+            |this, _, cx| this.server_key_row(cx),
+        ));
+        items
+    }
+
+    /// The state of the API key, the field for a new one and its buttons.
+    /// The key is written to the credential store at once; the field is
+    /// emptied and never shows a saved key.
+    fn server_key_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = settings_theme::palette(cx);
+        let i18n = &self.i18n;
+        // From the note: showing the row never reads the store (#642). And
+        // from what was saved, as for the address above.
+        let saved = &self.saved.experimental;
+        let key_url = crate::translation::key_url(saved);
+        let has_saved = key_url.is_some();
+        let state = match key_url {
+            None => Key::TranslationServerKeyNone,
+            Some(url) if url == saved.translation_server_url.trim() => {
+                Key::TranslationServerKeySaved
+            }
+            Some(_) => Key::TranslationServerKeyOtherAddress,
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .debug_selector(|| "translation-server-key-state".into())
+                    // Wrapped at the field's width: the longer state would
+                    // widen the row past the window.
+                    .max_w(px(crate::settings_items::TEXT_FIELD_WIDTH))
+                    .text_color(theme.text_secondary)
+                    .child(i18n.text(state)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(crate::settings_items::TEXT_FIELD_WIDTH))
+                            .child(self.translation_key.clone()),
+                    )
+                    .child(
+                        settings_theme::button("translation-server-key-save", false, cx)
+                            .child(i18n.text(Key::TranslationServerKeySave))
+                            .on_click(cx.listener(|this, _, _, cx| this.save_server_key(cx))),
+                    )
+                    .when(has_saved, |row| {
+                        row.child(
+                            settings_theme::button("translation-server-key-delete", false, cx)
+                                .child(i18n.text(Key::TranslationServerKeyDelete))
+                                .on_click(cx.listener(|this, _, _, cx| this.delete_server_key(cx))),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Writes the note of a saved key to the settings file and, once that
+    /// worked, to the form and the copy this window saved, like the note of
+    /// an upload token.
+    /// Writes the note of a key saved for the address `key_url` (`None`: the
+    /// key was deleted) to the settings file. A key is saved for the address
+    /// in the field, so that address is saved with it. Once that worked, the
+    /// form and the copy this window saved take both, like the note of an
+    /// upload token.
+    fn note_server_key(&mut self, key_url: Option<String>) -> Result<(), String> {
+        let mut file = settings_file::load()?.unwrap_or_else(|| self.saved.clone());
+        let note = |experimental: &mut cayenchat_storage::Experimental| {
+            experimental.translation_server_key_saved = key_url.is_some();
+            experimental.translation_server_key_url = key_url.clone().unwrap_or_default();
+            if let Some(url) = &key_url {
+                experimental.translation_server_url = url.clone();
+            }
+        };
+        note(&mut file.experimental);
+        settings_file::save(&file)?;
+        note(&mut self.settings.values.experimental);
+        note(&mut self.saved.experimental);
+        Ok(())
+    }
+
+    /// Writes the typed API key to the credential store, together with the
+    /// address in the field, which must be one that can be used: the key is
+    /// only ever sent to that address. The chat window reads it again for
+    /// the next request.
+    pub(crate) fn save_server_key(&mut self, cx: &mut Context<Self>) {
+        let key = self.translation_key.read(cx).text().trim().to_owned();
+        if key.is_empty() {
+            self.feedback = Some(self.i18n.text(Key::TranslationServerKeyRequired));
+            cx.notify();
+            return;
+        }
+        let url = self
+            .settings
+            .item_field("translation-server-url")
+            .map(|field| field.read(cx).text().trim().to_owned())
+            .unwrap_or_default();
+        if let Some(problem) = url_problem(&url) {
+            // Nothing is written: not the key, and not the address.
+            self.feedback = Some(self.i18n.text(problem));
+            cx.notify();
+            return;
+        }
+        let secret = crate::translation::bind_key(&url, &key);
+        let writing = secrets::run(cx, move |store| {
+            store.set(&SecretKey::TranslationServerKey, &secret)
+        });
+        self.server_key_written(writing, Some(url), cx);
+    }
+
+    pub(crate) fn delete_server_key(&mut self, cx: &mut Context<Self>) {
+        let deleting = secrets::run(cx, |store| store.delete(&SecretKey::TranslationServerKey));
+        self.server_key_written(deleting, None, cx);
+    }
+
+    fn server_key_written(
+        &mut self,
+        writing: impl Future<Output = Option<Result<(), CredentialError>>> + 'static,
+        key_url: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = key_url.is_some();
+        self.store_wait(cx);
+        cx.spawn(async move |this, cx| {
+            let result = writing.await.unwrap_or_else(|| Err(secrets::stopped()));
+            let _ = this.update(cx, |this, cx| {
+                this.store_done(cx);
+                match result {
+                    Ok(()) => {
+                        if saved {
+                            this.translation_key
+                                .update(cx, |field, cx| field.set_text("", cx));
+                        }
+                        let noted = this.note_server_key(key_url);
+                        this.feedback = Some(match noted {
+                            Ok(()) => this.i18n.text(if saved {
+                                Key::TranslationServerKeySavedFeedback
+                            } else {
+                                Key::TranslationServerKeyDeletedFeedback
+                            }),
+                            Err(error) => error,
+                        });
+                        // Also when the note failed: the next request reads
+                        // the store again, and the key there is only sent to
+                        // the address saved with it.
+                        let experimental = this.saved.experimental.clone();
+                        let _ = this.owner.update(cx, |owner, _, cx| {
+                            owner.translation_key_changed(&experimental, cx)
+                        });
+                    }
+                    Err(error) => this.feedback = Some(secrets::error_text(&this.i18n, &error)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The switch and the settings of the uses, shown once there is a model
+    /// or an external server, whether the switch is on or off. `models`: the
+    /// rows of the local models (an external server has its own model).
+    fn use_items(&self, this: &WeakEntity<Self>, models: bool) -> Vec<SettingItem> {
         let i18n = &self.i18n;
         let on = self.settings.values.experimental.translation;
         let toggle = this.clone();
@@ -572,12 +819,20 @@ impl SettingsWindow {
         ])
         .description(i18n.text(Key::TranslationSwitchHint));
         let mut items = vec![switch];
-        items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATION, this));
-        items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATE_SEND, this));
-        items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATE_PANEL, this));
+        let mut table = |table| items.extend(self.kit_table(table, this));
+        use crate::settings_items as tables;
+        table(tables::EXPERIMENTAL_TRANSLATION);
+        if models {
+            table(tables::EXPERIMENTAL_TRANSLATION_MODEL);
+        }
+        table(tables::EXPERIMENTAL_TRANSLATE_SEND);
+        if models {
+            table(tables::EXPERIMENTAL_TRANSLATE_SEND_MODEL);
+            table(tables::EXPERIMENTAL_TRANSLATE_PANEL);
+        }
         // A model a use is set to and that is not downloaded: said right
         // here.
-        if on {
+        if on && models {
             for model in self.missing_selected_models() {
                 items.push(
                     element_item(this, move |this, _, cx| {
@@ -1238,8 +1493,9 @@ mod tests {
             let weak = form.downgrade();
             form.read_with(cx, |form, _| form.translation_items(&weak).len())
         };
-        // The guidance, the hint on the models and their four rows.
-        let without = 6;
+        // What translates, the guidance, the hint on the models and their
+        // four rows.
+        let without = 7;
         assert_eq!(rows(&form, cx), without);
         crate::support::scroll_settings_to(cx, "translation-needs-model");
         form.update(cx, |form, cx| finish(form, ModelId::Plamo2b, Ok(()), cx));
@@ -1378,5 +1634,138 @@ mod tests {
             assert!(entry.partial && !entry.installed);
             assert!(matches!(entry.state, Model::Idle));
         });
+    }
+
+    #[gpui::test]
+    fn an_external_server_needs_no_model_and_says_the_text_goes_to_it(cx: &mut TestAppContext) {
+        use crate::settings_window::SettingsTab;
+        use cayenchat_storage::TranslationBackend;
+        let (form, cx) = open_without_models(cx, M::Plamo0_8b, false);
+        form.update(cx, |form, cx| {
+            form.settings.values.experimental.translation_backend = TranslationBackend::External;
+            form.show_tab(SettingsTab::Experimental, cx);
+        });
+        cx.run_until_parked();
+        crate::support::scroll_settings_to(cx, "translation-server-privacy");
+        assert!(cx.debug_bounds("translation-server-privacy").is_some());
+        // Nothing to download: no guidance to get a model, no model list.
+        assert!(cx.debug_bounds("translation-needs-model").is_none());
+        assert!(cx.debug_bounds("translation-model-download-08b").is_none());
+        // The switch is there without a model and asks for none.
+        form.update(cx, |form, cx| form.toggle_translation(cx));
+        form.read_with(cx, |form, _| {
+            assert!(form.settings.values.experimental.translation);
+            assert_eq!(form.translation.consent, None);
+            assert!(
+                !form
+                    .settings
+                    .values
+                    .experimental
+                    .translation_server_key_saved
+            );
+        });
+    }
+
+    #[test]
+    fn what_keeps_the_server_from_being_used_is_named() {
+        use crate::localization::Key;
+        use cayenchat_storage::Experimental;
+        let server = |url: &str, model: &str| Experimental {
+            translation_server_url: url.into(),
+            translation_server_model: model.into(),
+            ..Experimental::default()
+        };
+        let problem = |url, model| super::server_problem(&server(url, model));
+        assert_eq!(problem("https://translate.example/v1", "m"), None);
+        assert_eq!(problem("http://127.0.0.1:8080", "m"), None);
+        assert_eq!(
+            problem("http://translate.example", "m"),
+            Some(Key::TranslationServerUrlInsecure)
+        );
+        assert_eq!(
+            problem("https://user:key@translate.example", "m"),
+            Some(Key::TranslationServerUrlInvalid)
+        );
+        assert_eq!(problem("", "m"), Some(Key::TranslationServerNotSetUp));
+        assert_eq!(
+            problem("https://translate.example", " "),
+            Some(Key::TranslationServerNotSetUp)
+        );
+    }
+
+    #[gpui::test]
+    fn the_api_key_is_kept_in_the_credential_store_and_never_in_the_settings_file(
+        cx: &mut TestAppContext,
+    ) {
+        use cayenchat_storage::SecretKey;
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, true);
+        let file = TestFile::with(&form.read_with(cx, |form, _| form.settings.values.clone()));
+        const KEY: &str = "sk-Zq7vK2xW9pLm4Rt8";
+        const URL: &str = "https://translate.example/v1";
+        let store = cx.update(|_, cx| crate::secrets::store(cx));
+        // Without an address the key could be used for, it is not saved.
+        form.update(cx, |form, cx| {
+            form.translation_key
+                .update(cx, |field, cx| field.set_text(KEY, cx));
+            form.save_server_key(cx);
+        });
+        cx.run_until_parked();
+        assert!(!store.contains(&SecretKey::TranslationServerKey).unwrap());
+        form.update(cx, |form, cx| {
+            form.settings
+                .item_field("translation-server-url")
+                .unwrap()
+                .update(cx, |field, cx| field.set_text(URL, cx));
+            form.save_server_key(cx);
+        });
+        cx.run_until_parked();
+        // With the address it is for.
+        assert_eq!(
+            store.get(&SecretKey::TranslationServerKey).unwrap(),
+            Some(crate::translation::bind_key(URL, KEY))
+        );
+        form.read_with(cx, |form, cx| {
+            assert!(
+                form.settings
+                    .values
+                    .experimental
+                    .translation_server_key_saved
+            );
+            // The field is emptied and never shows the saved key.
+            assert_eq!(form.translation_key.read(cx).text(), "");
+            assert!(!form.feedback.as_deref().unwrap_or("").contains(KEY));
+        });
+        // Whatever the autosave writes holds nothing of it.
+        form.update(cx, |form, cx| form.autosave_now(None, cx));
+        cx.run_until_parked();
+        let saved = crate::settings_file::load().unwrap().unwrap();
+        assert!(!serde_json::to_string(&saved).unwrap().contains(KEY));
+        // Only the note that there is one.
+        assert!(saved.experimental.translation_server_key_saved);
+
+        form.update(cx, |form, cx| form.delete_server_key(cx));
+        cx.run_until_parked();
+        assert!(!store.contains(&SecretKey::TranslationServerKey).unwrap());
+        let noted = |form: &Entity<SettingsWindow>, cx: &mut VisualTestContext| {
+            form.read_with(cx, |form, _| {
+                form.settings
+                    .values
+                    .experimental
+                    .translation_server_key_saved
+            })
+        };
+        assert!(!noted(&form, cx));
+        assert!(
+            !crate::settings_file::load()
+                .unwrap()
+                .unwrap()
+                .experimental
+                .translation_server_key_saved
+        );
+        // An empty field saves nothing.
+        form.update(cx, |form, cx| form.save_server_key(cx));
+        cx.run_until_parked();
+        assert!(!store.contains(&SecretKey::TranslationServerKey).unwrap());
+        drop(file);
     }
 }

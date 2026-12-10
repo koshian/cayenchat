@@ -26,6 +26,7 @@ pub fn all_secret_keys(settings: &Settings) -> Vec<SecretKey> {
             .iter()
             .map(|provider| SecretKey::uploader_token(provider.id)),
     );
+    keys.push(SecretKey::TranslationServerKey);
     keys
 }
 

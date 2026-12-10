@@ -2330,6 +2330,38 @@ pub struct Experimental {
     /// The model the translation window starts with; `None` follows
     /// `translation_model`.
     pub translate_panel_model: Option<TranslationModel>,
+    /// What translates: the model on this computer (the default) or an
+    /// external OpenAI-compatible server (#1390). Files without it read as
+    /// the local model. Like `translation`, a settings import leaves it and
+    /// the server below alone.
+    pub translation_backend: TranslationBackend,
+    /// The external server's root or `/v1` address, as typed. It is checked
+    /// where it is used (`https`, or `http` to this computer only). Its API
+    /// key is never here: it is in the credential store
+    /// (`SecretKey::TranslationServerKey`).
+    pub translation_server_url: String,
+    /// The model ID the external server is asked for.
+    pub translation_server_model: String,
+    /// A note that this app saved an API key of the server in the credential
+    /// store, so the settings can say so without reading the store (which
+    /// may ask for the login password, #642). Never the key itself; the
+    /// store decides when a translation uses it.
+    pub translation_server_key_saved: bool,
+    /// The address for which the saved server key was explicitly entered.
+    /// A key is never sent after the configured address changes.
+    pub translation_server_key_url: String,
+}
+
+/// What translates (#1390).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslationBackend {
+    /// PLaMo 3 Translate on this computer, the model files of the settings.
+    #[default]
+    Local,
+    /// An external OpenAI-compatible server; the text to translate is sent
+    /// to it.
+    External,
 }
 
 /// The default and the limits of [`Experimental::translate_animation_ms`].
@@ -2363,6 +2395,11 @@ impl Default for Experimental {
             translation_model: TranslationModel::default(),
             translate_send_model: None,
             translate_panel_model: None,
+            translation_backend: TranslationBackend::Local,
+            translation_server_url: String::new(),
+            translation_server_model: String::new(),
+            translation_server_key_saved: false,
+            translation_server_key_url: String::new(),
         }
     }
 }
@@ -4062,6 +4099,36 @@ mod tests {
     }
 
     #[test]
+    fn settings_from_before_the_external_server_translate_locally() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"version":15,"experimental":{"translation":true,"translation_model":"2b"}}"#,
+        )
+        .unwrap();
+        let experimental = load_from(&path).unwrap().unwrap().experimental;
+        assert!(experimental.translation);
+        assert_eq!(experimental.translation_model, TranslationModel::Plamo2b);
+        assert_eq!(experimental.translation_backend, TranslationBackend::Local);
+        assert_eq!(experimental.translation_server_url, "");
+        assert_eq!(experimental.translation_server_model, "");
+
+        fs::write(
+            &path,
+            r#"{"version":15,"experimental":{"translation_backend":"external","translation_server_url":"http://127.0.0.1:8080","translation_server_model":"m"}}"#,
+        )
+        .unwrap();
+        let experimental = load_from(&path).unwrap().unwrap().experimental;
+        assert_eq!(
+            experimental.translation_backend,
+            TranslationBackend::External
+        );
+        assert_eq!(experimental.translation_server_url, "http://127.0.0.1:8080");
+        assert_eq!(experimental.translation_server_model, "m");
+    }
+
+    #[test]
     fn experimental_logging_defaults_off_and_survives_reload() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
@@ -4083,6 +4150,11 @@ mod tests {
             translation_model: TranslationModel::Plamo2b,
             translate_send_model: Some(TranslationModel::Plamo8b),
             translate_panel_model: None,
+            translation_backend: TranslationBackend::External,
+            translation_server_url: "https://translate.example/v1".into(),
+            translation_server_model: "plamo-translate".into(),
+            translation_server_key_saved: true,
+            translation_server_key_url: "https://translate.example/v1".into(),
         };
         save_to(&path, &settings).unwrap();
         assert_eq!(

@@ -276,6 +276,43 @@ where
     }
 }
 
+/// Reads secrets from a thread other than the UI thread, through the same
+/// store thread and queue as `run` (D087): each read uses the store that is
+/// current at its place in the queue, so a move of the secrets to another
+/// store is followed. Without a worker (tests) it reads the installed store.
+#[derive(Clone)]
+pub struct Reader {
+    worker: Option<Worker>,
+    installed: CredentialStore,
+}
+
+impl Reader {
+    pub fn new(cx: &App) -> Self {
+        Self {
+            worker: cx.try_global::<Worker>().cloned(),
+            installed: store(cx),
+        }
+    }
+
+    /// Queues a read of `key`; the receiver closes without a value if the
+    /// store thread is gone or the read panicked.
+    pub fn get(
+        &self,
+        key: cayenchat_storage::SecretKey,
+    ) -> futures_channel::oneshot::Receiver<
+        Result<Option<cayenchat_storage::Secret>, CredentialError>,
+    > {
+        match &self.worker {
+            Some(worker) => worker.submit(false, move |store| (store.get(&key), None)),
+            None => {
+                let (done, result) = futures_channel::oneshot::channel();
+                let _ = done.send(self.installed.get(&key));
+                result
+            }
+        }
+    }
+}
+
 /// Whether a credential job is still outstanding: queued, running, or done
 /// but not yet taken in by its caller.
 pub fn pending(cx: &App) -> bool {
@@ -567,6 +604,32 @@ mod tests {
         use futures_util::FutureExt;
         assert!(matches!(panicking.now_or_never(), Some(Err(_))));
         assert_eq!(ok.now_or_never().and_then(Result::ok), Some(true));
+    }
+
+    #[test]
+    fn a_reader_made_before_a_switch_of_the_store_reads_the_new_store() {
+        let worker = worker();
+        let key = SecretKey::TranslationServerKey;
+        let reader = Reader {
+            worker: Some(worker.clone()),
+            installed: lock(&worker.current).clone(),
+        };
+        // As the real move does: the secret goes to the new store and the
+        // original is deleted.
+        let target = memory_store(CredentialBackendKind::LocalFile);
+        let switching = worker.submit(true, {
+            let (target, key) = (target.clone(), key.clone());
+            move |_| {
+                target.set(&key, &Secret::new("moved")).unwrap();
+                ((), Some(target))
+            }
+        });
+        let read = reader.get(key);
+        after_queue(&worker);
+        use futures_util::FutureExt;
+        assert!(matches!(switching.now_or_never(), Some(Ok(()))));
+        let secret = read.now_or_never().unwrap().unwrap().unwrap().unwrap();
+        assert_eq!(secret.expose(), "moved");
     }
 
     #[test]
