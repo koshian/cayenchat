@@ -229,6 +229,8 @@ pub enum Error {
     Cancelled,
     /// The model could not be loaded or the generation failed.
     Engine(String),
+    /// A GPU context could not be initialized; the worker may retry on CPU.
+    GpuContextInit(String),
     /// The model file does not match the SHA-256 of its [`ModelSpec`]: it is
     /// damaged or was replaced. It was not loaded and not deleted (#1205).
     ModelDamaged,
@@ -245,6 +247,9 @@ impl fmt::Display for Error {
             Error::BadInput => f.write_str("the text is empty or too long to translate"),
             Error::Cancelled => f.write_str("the translation was cancelled"),
             Error::Engine(message) => write!(f, "translation failed: {message}"),
+            Error::GpuContextInit(message) => {
+                write!(f, "translation GPU context failed: {message}")
+            }
             Error::ModelDamaged => f.write_str(
                 "the model file does not match its official SHA-256; delete it in the \
                  translation settings and download it again",

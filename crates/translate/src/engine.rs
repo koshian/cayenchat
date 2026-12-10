@@ -50,6 +50,7 @@ struct Engine {
     backend: &'static LlamaBackend,
     specials: [LlamaToken; Special::ALL.len()],
     threads: i32,
+    gpu: bool,
 }
 
 /// The GPUs (discrete or integrated) of the backends this build has. Empty in
@@ -65,6 +66,13 @@ fn gpus() -> Vec<usize> {
         })
         .map(|device| device.index)
         .collect()
+}
+
+/// The pinned binding writes a NULL terminator after its 16-entry device
+/// array, so at most 15 devices can be supplied.
+fn gpu_devices_for_binding(mut devices: Vec<usize>) -> Vec<usize> {
+    devices.truncate(15);
+    devices
 }
 
 /// Loads the model at `path` on `device`. Called on the worker thread. On a
@@ -83,7 +91,7 @@ pub(crate) fn load(path: &Path, device: Device) -> Result<Box<dyn Backend>, Erro
         // Every layer on the GPUs. Checked here: llama.cpp itself would load
         // on the CPU without a word when there is none.
         Device::Gpu => {
-            let gpus = gpus();
+            let gpus = gpu_devices_for_binding(gpus());
             if gpus.is_empty() {
                 return Err(Error::Engine("no GPU device".into()));
             }
@@ -111,12 +119,8 @@ pub(crate) fn load(path: &Path, device: Device) -> Result<Box<dyn Backend>, Erro
         backend,
         specials,
         threads,
+        gpu: device == Device::Gpu,
     };
-    // The context's KV cache lives on the GPU too: one made now shows that it
-    // fits, so a GPU too small for it falls back at load, not per request.
-    if device == Device::Gpu {
-        engine.context()?;
-    }
     Ok(Box::new(engine))
 }
 
@@ -130,7 +134,13 @@ impl Engine {
             .with_n_threads_batch(self.threads);
         self.model
             .new_context(self.backend, params)
-            .map_err(engine_error)
+            .map_err(|error| {
+                if self.gpu {
+                    Error::GpuContextInit(error.to_string())
+                } else {
+                    engine_error(error)
+                }
+            })
     }
 
     fn special(&self, special: Special) -> LlamaToken {
@@ -214,9 +224,18 @@ mod tests {
 
     #[test]
     fn a_gpu_that_cannot_be_used_is_an_engine_error() {
-        // No GPU in this build or machine, or no file on one that has: an
-        // error the worker falls back on either way, never a quiet CPU load.
-        let result = load(Path::new("no such model.gguf"), Device::Gpu);
+        // The binding debug-asserts that the path exists before parsing it.
+        // A real (empty) file makes this safe whether or not a GPU is present.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("invalid.gguf");
+        std::fs::write(&path, []).unwrap();
+        let result = load(&path, Device::Gpu);
         assert!(matches!(result, Err(Error::Engine(_))));
+    }
+
+    #[test]
+    fn gpu_device_list_leaves_room_for_the_binding_terminator() {
+        let devices = gpu_devices_for_binding((0..16).collect());
+        assert_eq!(devices, (0..15).collect::<Vec<_>>());
     }
 }
