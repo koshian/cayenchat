@@ -82,6 +82,7 @@ impl Failure {
             Error::NoModel => Some(Self::NoModel),
             Error::Unavailable => Some(Self::Unavailable),
             Error::Engine(_) => Some(Self::Engine),
+            Error::GpuContextInit(_) => Some(Self::Engine),
             Error::ModelMismatch | Error::Server => Some(Self::Server),
             Error::ModelDamaged => Some(Self::ModelDamaged),
         }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The llama.cpp engine (`llama` feature): loads the GGUF on the CPU and
-//! generates the translation greedily, token by token.
+//! The llama.cpp engine (`llama` feature): loads the GGUF on the CPU or the
+//! GPUs of this build and generates the translation greedily, token by token.
 //!
 //! One context is made per request: chat lines are short, so its cost is
 //! small next to the generation, and it spares a self-referential struct
@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use llama_cpp_2::LogOptions;
+use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
@@ -18,10 +18,11 @@ use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
+use llama_cpp_2::{LlamaBackendDeviceType, LogOptions, list_llama_ggml_backend_devices};
 
 use crate::prompt::{self, Segment, Special};
 use crate::worker::Backend;
-use crate::{CONTEXT_TOKENS, CancelToken, Error, MAX_OUTPUT_TOKENS, Request};
+use crate::{CONTEXT_TOKENS, CancelToken, Device, Error, MAX_OUTPUT_TOKENS, Request};
 
 fn engine_error(error: impl std::fmt::Display) -> Error {
     Error::Engine(error.to_string())
@@ -49,17 +50,57 @@ struct Engine {
     backend: &'static LlamaBackend,
     specials: [LlamaToken; Special::ALL.len()],
     threads: i32,
+    gpu: bool,
 }
 
-/// Loads the model at `path`. Called on the worker thread.
-pub(crate) fn load(path: &Path) -> Result<Box<dyn Backend>, Error> {
+/// The GPUs (discrete or integrated) of the backends this build has. Empty in
+/// a build without a GPU backend or on a machine without a usable GPU.
+fn gpus() -> Vec<usize> {
+    list_llama_ggml_backend_devices()
+        .into_iter()
+        .filter(|device| {
+            matches!(
+                device.device_type,
+                LlamaBackendDeviceType::Gpu | LlamaBackendDeviceType::IntegratedGpu
+            )
+        })
+        .map(|device| device.index)
+        .collect()
+}
+
+/// The pinned binding writes a NULL terminator after its 16-entry device
+/// array, so at most 15 devices can be supplied.
+fn gpu_devices_for_binding(mut devices: Vec<usize>) -> Vec<usize> {
+    devices.truncate(15);
+    devices
+}
+
+/// Loads the model at `path` on `device`. Called on the worker thread. On a
+/// GPU, anything that keeps it from being used (no GPU in this build or
+/// machine, the driver refuses, too little memory for the weights or the
+/// context) is an `Error::Engine`, so the worker can fall back to the CPU.
+pub(crate) fn load(path: &Path, device: Device) -> Result<Box<dyn Backend>, Error> {
     let backend = backend()?;
-    // CPU only: no devices at all, so no GPU is touched even where the build
-    // has a GPU backend (Metal on Apple silicon).
-    let params = LlamaModelParams::default()
-        .with_devices(&[])
-        .map_err(engine_error)?
-        .with_n_gpu_layers(0);
+    let params = match device {
+        // No devices at all, so no GPU is touched even where the build has a
+        // GPU backend (Metal on Apple silicon).
+        Device::Cpu => LlamaModelParams::default()
+            .with_devices(&[])
+            .map_err(engine_error)?
+            .with_n_gpu_layers(0),
+        // Every layer on the GPUs. Checked here: llama.cpp itself would load
+        // on the CPU without a word when there is none.
+        Device::Gpu => {
+            let gpus = gpu_devices_for_binding(gpus());
+            if gpus.is_empty() {
+                return Err(Error::Engine("no GPU device".into()));
+            }
+            LlamaModelParams::default()
+                .with_devices(&gpus)
+                .map_err(engine_error)?
+                .with_n_gpu_layers(u32::MAX)
+        }
+    };
     let model = LlamaModel::load_from_file(backend, path, &params).map_err(engine_error)?;
     let vocab = model.vocab();
     let mut specials = [LlamaToken(0); Special::ALL.len()];
@@ -73,15 +114,35 @@ pub(crate) fn load(path: &Path) -> Result<Box<dyn Backend>, Error> {
     // the logical processors, at most eight.
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let threads = (logical / 2).clamp(1, 8) as i32;
-    Ok(Box::new(Engine {
+    let engine = Engine {
         model,
         backend,
         specials,
         threads,
-    }))
+        gpu: device == Device::Gpu,
+    };
+    Ok(Box::new(engine))
 }
 
 impl Engine {
+    /// A fresh context for one request.
+    fn context(&self) -> Result<LlamaContext<'_>, Error> {
+        let params = LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(CONTEXT_TOKENS))
+            .with_n_batch(CONTEXT_TOKENS)
+            .with_n_threads(self.threads)
+            .with_n_threads_batch(self.threads);
+        self.model
+            .new_context(self.backend, params)
+            .map_err(|error| {
+                if self.gpu {
+                    Error::GpuContextInit(error.to_string())
+                } else {
+                    engine_error(error)
+                }
+            })
+    }
+
     fn special(&self, special: Special) -> LlamaToken {
         self.specials[special as usize]
     }
@@ -110,15 +171,7 @@ impl Backend for Engine {
         if tokens.len() >= n_ctx {
             return Err(Error::BadInput);
         }
-        let params = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(CONTEXT_TOKENS))
-            .with_n_batch(CONTEXT_TOKENS)
-            .with_n_threads(self.threads)
-            .with_n_threads_batch(self.threads);
-        let mut context = self
-            .model
-            .new_context(self.backend, params)
-            .map_err(engine_error)?;
+        let mut context = self.context()?;
         let mut batch = LlamaBatch::new(n_ctx, 1);
         let last = tokens.len() - 1;
         for (position, &token) in tokens.iter().enumerate() {
@@ -162,5 +215,27 @@ impl Backend for Engine {
             context.decode(&mut batch).map_err(engine_error)?;
         }
         Ok(String::from_utf8_lossy(&output).trim().to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gpu_that_cannot_be_used_is_an_engine_error() {
+        // The binding debug-asserts that the path exists before parsing it.
+        // A real (empty) file makes this safe whether or not a GPU is present.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("invalid.gguf");
+        std::fs::write(&path, []).unwrap();
+        let result = load(&path, Device::Gpu);
+        assert!(matches!(result, Err(Error::Engine(_))));
+    }
+
+    #[test]
+    fn gpu_device_list_leaves_room_for_the_binding_terminator() {
+        let devices = gpu_devices_for_binding((0..16).collect());
+        assert_eq!(devices, (0..15).collect::<Vec<_>>());
     }
 }

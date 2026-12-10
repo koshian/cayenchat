@@ -357,6 +357,7 @@ impl From<&Error> for Reason {
             Error::BadInput => Reason::BadInput,
             Error::Cancelled => Reason::Cancelled,
             Error::Engine(_) => Reason::Engine,
+            Error::GpuContextInit(_) => Reason::Engine,
             Error::ModelMismatch => Reason::Server,
             Error::ModelDamaged => Reason::ModelDamaged,
             Error::Server => Reason::Server,

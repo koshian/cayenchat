@@ -5977,16 +5977,17 @@ settings files read as) or an external OpenAI-compatible server (D116).
 
 ## D118 — CPU is the translation backend baseline (#1391)
 
-**Status:** Accepted (GPU adoption deferred pending comparable measurements)
+**Status:** Accepted (CPU remains the default; GPU remains opt-in)
 
-Keep CPU as both the adopted and default translation backend. The current
-engine explicitly selects no GPU devices. GPU performance, runtime requirements
-and distribution constraints are recorded in
+Keep CPU as the default translation backend. The current engine can load on a
+GPU when explicitly selected through `Translator::set_device`; a GPU load or
+context initialization error falls back to CPU, and `Translator::active_device`
+reports the device actually in use. GPU performance, runtime requirements and
+distribution constraints are recorded in
 `spec/translation-gpu-research-2026-12-11.md`; that study found no same-model,
 same-input GPU measurements to justify a different default. GPU use may be
-reconsidered after the follow-up work adds backend selection and records
-reproducible measurements. CPU remains the required baseline and is never
-silently replaced based on detected hardware.
+reconsidered as a default after reproducible measurements. CPU remains the
+required baseline and default, independent of detected hardware.
 
 The existing Linux x86-64 release measurement for 2B Q4_K_M is 2.9 GiB RSS
 after load and 0.5–2.3 seconds per short chat line (D098/D103). The CPU model
@@ -5994,3 +5995,23 @@ and RAM capacity were not preserved, and the record lacks a first-load
 breakdown and generation tokens/second, so it is reference data only, not a
 GPU comparison. The research spec gives the measurement protocol and records
 the GPU environments that remain unverified.
+
+## D118 — Explicit translation device selection and CPU fallback (#1392)
+
+**Status:** Accepted (CPU default; explicit GPU preference)
+
+The GPUI-free translation worker accepts a `Device` preference. It attempts a
+GPU model load when `Gpu` is selected and retries on CPU if GPU initialization
+or the context for a translation request fails. The worker retries that same
+request on CPU only for a GPU context initialization error; other inference
+errors are returned without retry. The GGUF hash is verified before every
+model open, including the CPU reload after a GPU context failure. It remembers a
+fallback per model only while the selection that started the GPU load remains
+current, avoiding
+repeated failed GPU initialization after idle unload without carrying an old
+attempt across a later selection. Cancellation before the CPU retry skips that
+load. The selected preference (`Translator::device`) and the loaded model's
+actual device (`Translator::active_device`) are separate. Changing preference
+takes effect on the next request; an already running request is not
+interrupted. Platform specific GPU build enablement and user settings remain
+follow-up work (#1393).
