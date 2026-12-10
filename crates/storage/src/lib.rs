@@ -2342,6 +2342,11 @@ pub struct Experimental {
     pub translation_server_url: String,
     /// The model ID the external server is asked for.
     pub translation_server_model: String,
+    /// A note that this app saved an API key of the server in the credential
+    /// store, so the settings can say so without reading the store (which
+    /// may ask for the login password, #642). Never the key itself; the
+    /// store decides when a translation uses it.
+    pub translation_server_key_saved: bool,
 }
 
 /// What translates (#1390).
@@ -2390,6 +2395,7 @@ impl Default for Experimental {
             translation_backend: TranslationBackend::Local,
             translation_server_url: String::new(),
             translation_server_model: String::new(),
+            translation_server_key_saved: false,
         }
     }
 }
@@ -4143,6 +4149,7 @@ mod tests {
             translation_backend: TranslationBackend::External,
             translation_server_url: "https://translate.example/v1".into(),
             translation_server_model: "plamo-translate".into(),
+            translation_server_key_saved: true,
         };
         save_to(&path, &settings).unwrap();
         assert_eq!(
