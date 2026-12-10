@@ -1,9 +1,30 @@
+# Categories for GitHub's generated release notes. A pull request goes into the
+# first category whose labels it carries, so Security comes first: a PR labelled
+# both `security` and `bug` is listed under Security. Unlabelled PRs fall
+# through to Other Changes.
 changelog:
   categories:
-    - title: Dependency updates
+    - title: Security
+      labels:
+        - security
+    - title: New Features
+      labels:
+        - feature
+    - title: Improvements
+      labels:
+        - improvement
+        - enhancement
+        - accessibility
+    - title: Bug Fixes
+      labels:
+        - bug
+    - title: Documentation
+      labels:
+        - documentation
+    - title: Dependency Updates
       labels:
         - dependencies
         - github_actions
-    - title: Changes
+    - title: Other Changes
       labels:
         - "*"
