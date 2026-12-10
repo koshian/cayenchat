@@ -35,3 +35,4 @@ jobs:
           scan-args: |-
             --lockfile=Cargo.lock
             --lockfile=Cargo.lock:scripts/gpui-component-test.Cargo.lock
+            --lockfile=Cargo.lock:scripts/zed-xim-test.Cargo.lock

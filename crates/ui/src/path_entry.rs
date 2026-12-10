@@ -111,8 +111,8 @@ struct Checked {
 enum Link {
     /// A regular file, by its resolved path.
     File(PathBuf),
-    /// Nothing; the path it names, made absolute from the link's folder.
-    Nothing(PathBuf),
+    /// Nothing. Saving through the link may create a new file.
+    Nothing,
 }
 
 impl Saving {
@@ -190,7 +190,9 @@ fn check(request: &Request, typed: &str, home: Option<&Path>) -> Result<Checked,
                 return Err(Problem::NoParent);
             }
             // Only a regular file is written over: opening a FIFO for writing
-            // blocks until someone reads it. Links are followed.
+            // blocks until someone reads it. Links are followed. This is early
+            // feedback only; the writer's `file_dialog::open_regular` is what
+            // guarantees it (#1350).
             let (replaces, link) = match std::fs::metadata(&path) {
                 // The question names the file the link leads to, whose
                 // contents may be what is lost.
@@ -204,20 +206,16 @@ fn check(request: &Request, typed: &str, home: Option<&Path>) -> Result<Checked,
                     false => (true, None),
                 },
                 Ok(_) => return Err(Problem::NotFile),
-                // A link to nothing is still something that is there, though
-                // nothing it leads to is lost. Saving through it may create
-                // that file, so the question names it.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => match path.is_symlink() {
-                    true => {
-                        let target = std::fs::read_link(&path).map_err(unreadable)?;
-                        let target = match path.parent() {
-                            Some(folder) => folder.join(target),
-                            None => target,
-                        };
-                        (true, Some(Link::Nothing(target)))
+                // A link to nothing is still asked about: saving through it
+                // may create a new file. Do not resolve or display its target;
+                // following a chain correctly would need our own link walker.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if path.is_symlink() {
+                        (true, Some(Link::Nothing))
+                    } else {
+                        (false, None)
                     }
-                    false => (false, None),
-                },
+                }
                 Err(error) => return Err(unreadable(error)),
             };
             Ok(Checked {
@@ -242,7 +240,7 @@ impl Request {
 /// The question about something already there and the button that answers
 /// yes. Through a link to nothing, saving that follows it creates a file.
 fn replace_question(saving: Saving, checked: &Checked) -> (Key, Key) {
-    if saving.follows_links() && matches!(checked.link, Some(Link::Nothing(_))) {
+    if saving.follows_links() && matches!(checked.link, Some(Link::Nothing)) {
         return (Key::PathEntryCreateQuestion, Key::PathEntryCreate);
     }
     match saving {
@@ -253,8 +251,8 @@ fn replace_question(saving: Saving, checked: &Checked) -> (Key, Key) {
     }
 }
 
-/// The lines under that question: the typed path and, when it is a link that
-/// saving goes through, which file it changes or creates there.
+/// The lines under that question: the typed path and, for links to existing
+/// files, the resolved file path.
 fn replace_details(saving: Saving, checked: &Checked, i18n: &Localizer) -> Vec<String> {
     let shown = |path: &Path| display::shown_line(&path.display().to_string(), None);
     let mut lines = vec![shown(&checked.path)];
@@ -267,11 +265,8 @@ fn replace_details(saving: Saving, checked: &Checked, i18n: &Localizer) -> Vec<S
                 Saving::ReplacesPath => i18n.path_entry_link_replaced(&target),
             });
         }
-        // Replacing the link itself leaves where it led alone.
-        Some(Link::Nothing(target)) if saving.follows_links() => {
-            lines.push(i18n.path_entry_link_created(&shown(target)));
-        }
-        Some(Link::Nothing(_)) | None => {}
+        // A dangling link's eventual target is intentionally not shown.
+        Some(Link::Nothing) | None => {}
     }
     lines
 }
@@ -785,13 +780,12 @@ mod tests {
         assert_eq!(check_in(&at("relative")), through_link("relative"));
         symlink(root.join("to-file"), root.join("to-link")).unwrap();
         assert_eq!(check_in(&at("to-link")), through_link("to-link"));
-        // A link to nothing is asked about too, naming where it leads, from
-        // its own folder when it is relative.
+        // A link to nothing is asked about without resolving its target.
         let to_nothing = |link: &str| {
             Ok(Checked {
                 path: root.join(link),
                 replaces: true,
-                link: Some(Link::Nothing(root.join("gone"))),
+                link: Some(Link::Nothing),
             })
         };
         symlink(root.join("gone"), root.join("dangling")).unwrap();
@@ -800,6 +794,23 @@ mod tests {
         assert_eq!(
             check_in(&at("relative-dangling")),
             to_nothing("relative-dangling")
+        );
+
+        // Do not report an intermediate link as the creation target. The
+        // confirmed input path still follows the whole chain when written.
+        symlink(root.join("final"), root.join("inner")).unwrap();
+        symlink(root.join("inner"), root.join("outer")).unwrap();
+        let checked = check_in(&at("outer")).unwrap();
+        assert_eq!(checked.link, Some(Link::Nothing));
+        let i18n = Localizer::new(Language::English);
+        assert_eq!(
+            replace_details(Saving::Appends, &checked, &i18n),
+            vec![display::shown_line(&at("outer"), None)]
+        );
+        std::fs::write(&checked.path, b"created through both links").unwrap();
+        assert_eq!(
+            std::fs::read(root.join("final")).unwrap(),
+            b"created through both links"
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -850,7 +861,7 @@ mod tests {
         };
         let plain = at(None);
         let linked = at(Some(Link::File(PathBuf::from(raw_target))));
-        let to_nothing = at(Some(Link::Nothing(PathBuf::from(raw_target))));
+        let to_nothing = at(Some(Link::Nothing));
         let replace = (Key::PathEntryReplaceQuestion, Key::PathEntryReplace);
         let append = (Key::PathEntryAppendQuestion, Key::PathEntryAppend);
         let create = (Key::PathEntryCreateQuestion, Key::PathEntryCreate);
@@ -859,8 +870,8 @@ mod tests {
             assert_eq!(replace_question(Saving::Appends, checked), append);
             assert_eq!(replace_question(Saving::ReplacesPath, checked), replace);
         }
-        // Through a link to nothing, a file is created where it leads, unless
-        // the link itself is replaced.
+        // Through a link to nothing, saving creates a file; replacing the
+        // link itself keeps the ordinary replace question.
         assert_eq!(replace_question(Saving::WritesOver, &to_nothing), create);
         assert_eq!(replace_question(Saving::Appends, &to_nothing), create);
         assert_eq!(replace_question(Saving::ReplacesPath, &to_nothing), replace);
@@ -872,13 +883,11 @@ mod tests {
             assert_eq!(replace_details(saving, &plain, &i18n), vec![shown.clone()]);
         }
 
-        // A link to nothing: where the new file is made, or only the path
-        // when the link itself is replaced.
-        let target = display::shown_line(raw_target, None);
+        // A link to nothing shows only the typed path for every operation.
         for saving in [Saving::WritesOver, Saving::Appends] {
             assert_eq!(
                 replace_details(saving, &to_nothing, &i18n),
-                vec![shown.clone(), i18n.path_entry_link_created(&target)]
+                vec![shown.clone()]
             );
         }
         assert_eq!(
@@ -887,6 +896,7 @@ mod tests {
         );
 
         // A link: the file it leads to, as safely shown, and what happens.
+        let target = display::shown_line(raw_target, None);
         let said = [
             (
                 Saving::WritesOver,
