@@ -7,7 +7,7 @@
 //! confirmed with its consequences. The storage crate does the work
 //! (`cayenchat_storage::transfer`); this module is the dialog around it.
 
-use crate::{file_dialog, localization::Key};
+use crate::{file_dialog, localization::Key, path_entry::Saving};
 use std::path::{Path, PathBuf};
 
 use cayenchat_model::display;
@@ -245,6 +245,8 @@ impl ChatWindow {
             &directory,
             Some(EXPORT_FILE_NAME),
             None,
+            // `transfer::export_to` renames a new file over the path.
+            Saving::ReplacesPath,
             cx,
             |this, path, window, cx| {
                 this.transfer_dialog.reading = false;
