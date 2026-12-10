@@ -293,6 +293,16 @@ impl XimHandler {
         }
     }
 
+    /// The connection took a message from the server. During the handshake
+    /// that answers a step, including those zed-xim takes on its own before
+    /// `handle_connect` (the transport and locale selections, `XIM_XCONNECT`),
+    /// so the time limit starts over. `CREATE_IC` is only answered by its reply.
+    pub fn heard_from_server(&mut self) {
+        if !self.ready && self.waiting_since.is_some() {
+            self.waiting_since = Some(std::time::Instant::now());
+        }
+    }
+
     /// A window got the keyboard focus (`self.window` is already that window).
     /// The input context is created on the first one and reused after that:
     /// later focus changes move `FocusWindow` and send `SET_IC_FOCUS`.
@@ -732,6 +742,33 @@ mod tests {
         let (mut ximc, mut held) = (Some(client), Some(handler));
         assert!(!stalled_after(XimHandler::ANSWER_TIMEOUT * 100, &mut ximc, &mut held));
         assert!(ximc.is_some() && held.is_some());
+    }
+
+    #[test]
+    fn any_message_of_the_handshake_restarts_the_time_limit_but_not_of_the_creation() {
+        let long_ago = |handler: &mut XimHandler| {
+            handler.waiting_since = std::time::Instant::now()
+                .checked_sub(XimHandler::ANSWER_TIMEOUT * 2)
+                .or(handler.waiting_since);
+        };
+        // A step zed-xim answers on its own, before `handle_connect`.
+        let mut handshaking = XimHandler::new();
+        long_ago(&mut handshaking);
+        handshaking.heard_from_server();
+        let (mut ximc, mut held) = (Some(Recording::default()), Some(handshaking));
+        assert!(!stalled_after(BEFORE, &mut ximc, &mut held));
+
+        // While creating, another message is no answer to `CREATE_IC`.
+        let (mut ximc, mut handler, _) = creating();
+        long_ago(handler.as_mut().unwrap());
+        handler.as_mut().unwrap().heard_from_server();
+        assert!(stalled_after(std::time::Duration::ZERO, &mut ximc, &mut handler));
+
+        // Nothing awaited stays so.
+        let mut client = Recording::default();
+        let mut ready = ready_handler(&mut client);
+        ready.heard_from_server();
+        assert!(ready.waiting_since.is_none());
     }
 
     /// A focused handler that sent `CREATE_IC` and waits for the reply.

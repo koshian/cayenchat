@@ -5781,8 +5781,10 @@ the original is never sent instead.
   `FocusWindow` when the window changed. Upstream created a new context on
   every `FocusIn` and never destroyed it.
 - The same connection never sends `CREATE_IC` twice. A connection whose
-  handshake step or `CREATE_IC` gets no answer for 5 s, checked at each X
-  event (so at the latest at the next focus change or key), is given up like a
+  handshake step or `CREATE_IC` gets no answer for 5 s, checked after
+  each batch of X events is handled (so at the latest at the next focus
+  change or key, and never before an answer already received; during the
+  handshake any message from the server restarts the 5 s), is given up like a
   lost one (D113) and made again after the wait of D115, with its own new input
   context (#1369). An `XIM_ERROR` received while waiting for `CREATE_IC` that
   names this input method and no input context is its refusal: the log says

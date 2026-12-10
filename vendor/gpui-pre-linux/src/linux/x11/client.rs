@@ -743,7 +743,6 @@ impl X11Client {
             }
 
             for event in events.into_iter() {
-                self.give_up_stalled_xim();
                 let mut state = self.0.borrow_mut();
                 if !state.has_xim() {
                     drop(state);
@@ -758,6 +757,9 @@ impl X11Client {
                 drop(state);
 
                 let xim_filtered = ximc.filter_event(&event, &mut xim_handler);
+                if matches!(xim_filtered, Ok(true)) {
+                    xim_handler.heard_from_server();
+                }
                 let xim_callback_event = xim_handler.last_callback_event.take();
 
                 let mut state = self.0.borrow_mut();
@@ -797,6 +799,7 @@ impl X11Client {
                     }
                 }
             }
+            self.give_up_stalled_xim();
 
             for x_window in windows_to_refresh {
                 let window = self
@@ -838,8 +841,11 @@ impl X11Client {
     }
 
     /// Gives XIM up when its server has not answered the handshake or
-    /// `CREATE_IC` in time (#1369). Checked on every event, so at the latest
-    /// on the next focus change or key.
+    /// `CREATE_IC` in time (#1369). Checked after each batch of X events, so
+    /// at the latest on the next focus change or key. Checked after the batch
+    /// is handled, not before, so an answer that came in time is not given up
+    /// because this thread was slow to read it; any handshake message the
+    /// connection took restarts the limit (`XimHandler::heard_from_server`).
     fn give_up_stalled_xim(&self) {
         let mut state = self.0.borrow_mut();
         let state_fields = &mut *state;

@@ -119,7 +119,10 @@ A server that does not answer a handshake step (from the connection to the
 `XNQueryInputStyle` reply) or `CREATE_IC`, or refuses `CREATE_IC`, used to
 leave the connection without an input context for good. `XimHandler` now
 records since when an answer is awaited (`waiting_since`), and
-`give_up_stalled_xim`, called by `X11Client` before each X event, gives the
+`give_up_stalled_xim`, called by `X11Client` after each batch of X events is
+handled (so an answer already received is handled first; during the
+handshake any message the connection takes, including the steps zed-xim
+answers on its own before `XIM_CONNECT_REPLY`, restarts the limit), gives the
 connection up after `XimHandler::ANSWER_TIMEOUT` (5 s). `handle_xim_error`
 treats an `XIM_ERROR` received while `creating` that has the IM id valid and
 equal to this connection's and no valid IC id as a refusal: a warning with the
