@@ -5254,7 +5254,8 @@ the user's own.
   stdout, stderr and the exit codes are otherwise those of D102. The command
   stays socket-only as in D102: with no running CayenChat it exits 1 with no
   output. A standalone path that loads the model itself is part of the design
-  study #1192, which also says how `--model` follows there.
+  study #1192, which also says how `--model` follows there (its first part,
+  #1381: `spec/translate-cli-research-2026-12-10.md`).
 - **Checked.** Hash, size, revision and license of all four from the
   repositories on 2026-12-02. The real 2B was downloaded (hash checked), loaded
   and translated with on Linux x86-64, CPU, release build: the four tests of
