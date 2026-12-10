@@ -18,8 +18,14 @@ use crate::{
     NETWORK_TIMEOUT, ProviderInfo, UploadError, strip::strip_metadata,
 };
 
-/// Upload raw bytes to a FILEHOST endpoint. When `check_accept_post` is set,
-/// an OPTIONS request must advertise the requested media type first.
+/// Uploads raw bytes to a FILEHOST endpoint and returns the public link the
+/// reply's `Location` names.
+///
+/// This blocks on network I/O, so call it off the UI thread. The endpoint
+/// must be a publishable HTTPS URL, which the current policy limits to the
+/// default port, and is connected to only at public addresses. When
+/// `check_accept_post` is set, an OPTIONS request goes first, and an
+/// `Accept-Post` in its reply must admit `content_type`.
 pub fn post_filehost(
     endpoint: &str,
     bytes: &[u8],
@@ -37,7 +43,7 @@ pub fn post_filehost(
             limit: MAX_ATTACHMENT_BYTES,
         });
     }
-    let agent = filehost_agent();
+    let agent = filehost_agent(PublicResolver, ureq::tls::RootCerts::WebPki);
     post_filehost_request(
         &agent,
         &parsed,
@@ -62,15 +68,15 @@ fn post_filehost_request(
             .options(endpoint_text)
             .call()
             .map_err(|error| UploadError::Network(network_error(&error)))?;
-        let accepted = response
-            .headers()
-            .get("Accept-Post")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
-                v.split(',')
-                    .any(|item| item.trim().eq_ignore_ascii_case(content_type))
-            });
-        if !accepted {
+        if !response.status().is_success() {
+            return Err(UploadError::Rejected(format!(
+                "unexpected upload check status (HTTP {})",
+                response.status().as_u16()
+            )));
+        }
+        // The header is optional: without it the server states no limit.
+        let mut ranges = response.headers().get_all("Accept-Post").iter().peekable();
+        if ranges.peek().is_some() && !accepts_media_type(ranges, content_type) {
             return Err(UploadError::Rejected(
                 "server does not accept this media type".into(),
             ));
@@ -100,22 +106,60 @@ fn post_filehost_request(
             response.status().as_u16()
         )));
     }
-    let location = response
-        .headers()
-        .get("Location")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| UploadError::Rejected("upload reply did not contain a location".into()))?;
-    let resolved = resolve_location(endpoint, location)?;
-    let text = resolved.as_str();
-    crate::checked_url(text).ok_or_else(|| {
+    let mut locations = response.headers().get_all("Location").iter();
+    let (Some(location), None) = (locations.next(), locations.next()) else {
+        return Err(UploadError::Rejected(
+            "upload reply did not contain one location".into(),
+        ));
+    };
+    let location = location
+        .to_str()
+        .ok()
+        .filter(|value| is_uri_reference(value))
+        .ok_or_else(|| UploadError::Rejected("invalid upload location".into()))?;
+    let resolved = endpoint
+        .join(location)
+        .map_err(|_| UploadError::Rejected("invalid upload location".into()))?;
+    crate::checked_url(resolved.as_str()).ok_or_else(|| {
         UploadError::Rejected("upload reply location is not a publishable URL".into())
     })
 }
 
-fn resolve_location(endpoint: &url::Url, location: &str) -> Result<url::Url, UploadError> {
-    endpoint
-        .join(location)
-        .map_err(|_| UploadError::Rejected("invalid upload location".into()))
+/// Whether one of the `Accept-Post` media ranges (`*/*`, `type/*` or a full
+/// type, parameters ignored) admits `content_type`.
+fn accepts_media_type<'a>(
+    headers: impl Iterator<Item = &'a ureq::http::HeaderValue>,
+    content_type: &str,
+) -> bool {
+    let essence = |media: &str| {
+        media
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+    };
+    let wanted = essence(content_type);
+    let kind = wanted.split_once('/').map_or("", |(kind, _)| kind);
+    headers
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(essence)
+        .any(|range| range == "*/*" || range == wanted || range.strip_suffix("/*") == Some(kind))
+}
+
+/// A non-empty RFC 3986 URI reference: only URI characters, and each `%`
+/// starting an escape. `Url::join` would otherwise quietly repair what the
+/// server sent (an empty value is the endpoint itself, a space gets escaped).
+fn is_uri_reference(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.iter().enumerate().all(|(at, &byte)| match byte {
+            b'%' => bytes
+                .get(at + 1..at + 3)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)),
+            _ => byte.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=".contains(&byte),
+        })
 }
 
 fn publish_endpoint(text: &str) -> Result<(), cayenchat_media::policy::PublishProblem> {
@@ -124,8 +168,17 @@ fn publish_endpoint(text: &str) -> Result<(), cayenchat_media::policy::PublishPr
 
 /// FILEHOST comes from an IRC server, so resolve once and connect only to
 /// public addresses. This prevents a server-provided hostname reaching local
-/// services, including when DNS returns a private address.
-fn filehost_agent() -> ureq::Agent {
+/// services, including when DNS returns a private address. Certificates are
+/// always verified against `roots`; tests pass their own resolver and roots
+/// but go through the same settings.
+fn filehost_agent(
+    resolver: impl ureq::unversioned::resolver::Resolver,
+    roots: ureq::tls::RootCerts,
+) -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(roots)
+        .disable_verification(false)
+        .build();
     let config = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(120)))
@@ -134,12 +187,13 @@ fn filehost_agent() -> ureq::Agent {
         .max_redirects_will_error(false)
         .proxy(None)
         .https_only(true)
+        .tls_config(tls)
         .user_agent(concat!("CayenChat/", env!("CARGO_PKG_VERSION")))
         .build();
     ureq::Agent::with_parts(
         config,
         ureq::unversioned::transport::DefaultConnector::default(),
-        PublicResolver,
+        resolver,
     )
 }
 
@@ -170,183 +224,7 @@ impl ureq::unversioned::resolver::Resolver for PublicResolver {
 }
 
 #[cfg(test)]
-mod filehost_tests {
-    use super::*;
-    use std::{
-        io::{BufRead, BufReader, Read, Write},
-        net::TcpListener,
-        thread,
-    };
-
-    #[test]
-    fn filehost_requires_a_public_https_endpoint_before_network_access() {
-        for endpoint in [
-            "http://files.example/upload",
-            "https://localhost/upload",
-            "https://user@files.example/upload",
-        ] {
-            assert!(
-                post_filehost(
-                    endpoint,
-                    b"raw",
-                    "application/octet-stream",
-                    "file.bin",
-                    false
-                )
-                .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn filehost_location_is_resolved_from_the_upload_uri_and_checked() {
-        let base = url::Url::parse("https://files.example/upload/path").unwrap();
-        assert_eq!(
-            resolve_location(&base, "object/1").unwrap().as_str(),
-            "https://files.example/upload/object/1"
-        );
-        assert!(crate::checked_url("https://127.0.0.1/object").is_none());
-    }
-
-    #[test]
-    fn raw_filehost_post_sends_exact_bytes_headers_and_optional_accept_post() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (mut options, _) = listener.accept().unwrap();
-            let options_request = read_request(&mut options);
-            options.write_all(b"HTTP/1.1 204 No Content\r\nAccept-Post: application/octet-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-            let (mut post, _) = listener.accept().unwrap();
-            let post_request = read_request(&mut post);
-            post.write_all(b"HTTP/1.1 201 Created\r\nLocation: https://files.example/files/1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-            (options_request, post_request)
-        });
-        let config = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .proxy(None)
-            .build();
-        let agent: ureq::Agent = config.into();
-        let endpoint = url::Url::parse(&format!("http://{address}/upload/path")).unwrap();
-        let result = post_filehost_request(
-            &agent,
-            &endpoint,
-            b"\0raw\xffbody",
-            "application/octet-stream",
-            "a\"b.bin",
-            true,
-        );
-        assert_eq!(result.unwrap(), "https://files.example/files/1");
-        let (options, post) = server.join().unwrap();
-        assert!(options.starts_with("OPTIONS /upload/path HTTP/1.1\r\n"));
-        assert!(post.starts_with("POST /upload/path HTTP/1.1\r\n"));
-        assert!(
-            post.to_ascii_lowercase()
-                .contains("content-type: application/octet-stream\r\n")
-        );
-        assert!(
-            post.to_ascii_lowercase()
-                .contains("content-disposition: attachment; filename=\"a_b.bin\"\r\n")
-        );
-        assert!(post.to_ascii_lowercase().contains("content-length: 9\r\n"));
-        assert!(!post.to_ascii_lowercase().contains("authorization:"));
-        assert!(post.ends_with("\r\n\r\n\0raw\u{fffd}body"));
-    }
-
-    #[test]
-    fn raw_filehost_post_skips_options_when_accept_post_check_is_off() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let request = read_request(&mut socket);
-            socket
-                .write_all(
-                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .unwrap();
-            request
-        });
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .proxy(None)
-            .build()
-            .into();
-        let endpoint = url::Url::parse(&format!("http://{address}/upload")).unwrap();
-        assert!(
-            post_filehost_request(
-                &agent,
-                &endpoint,
-                b"x",
-                "application/octet-stream",
-                "x.bin",
-                false
-            )
-            .is_err()
-        );
-        let request = server.join().unwrap();
-        assert!(request.starts_with("POST /upload HTTP/1.1\r\n"));
-        assert!(!request.to_ascii_lowercase().contains("authorization:"));
-    }
-
-    #[test]
-    fn raw_filehost_post_does_not_follow_redirects() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let request = read_request(&mut socket);
-            socket.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-            request
-        });
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .proxy(None)
-            .build()
-            .into();
-        let endpoint = url::Url::parse(&format!("http://{address}/upload")).unwrap();
-        assert!(matches!(
-            post_filehost_request(&agent, &endpoint, b"x", "application/octet-stream", "x", false),
-            Err(UploadError::Rejected(message)) if message.contains("HTTP 307")
-        ));
-        assert!(
-            server
-                .join()
-                .unwrap()
-                .starts_with("POST /upload HTTP/1.1\r\n")
-        );
-    }
-
-    fn read_request(socket: &mut std::net::TcpStream) -> String {
-        let mut reader = BufReader::new(socket.try_clone().unwrap());
-        let mut headers = String::new();
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            headers.push_str(&line);
-            if line == "\r\n" {
-                break;
-            }
-        }
-        let length = headers
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("Content-Length: ")
-                    .or_else(|| line.strip_prefix("content-length: "))
-            })
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or(0);
-        let mut body = vec![0; length];
-        reader.read_exact(&mut body).unwrap();
-        headers.push_str(&String::from_utf8_lossy(&body));
-        headers
-    }
-}
+mod filehost_tests;
 
 /// Replies are small JSON documents; anything larger is not trusted.
 pub(crate) const RESPONSE_LIMIT: u64 = 64 * 1024;
