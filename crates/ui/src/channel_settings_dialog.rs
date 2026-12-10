@@ -145,6 +145,36 @@ pub(crate) fn apply_auto_join(
     text
 }
 
+/// Whether the profile's auto-join list holds `channel`, on or off.
+pub(crate) fn auto_join_listed(
+    profile: &ServerProfile,
+    channel: &str,
+    mapping: CaseMapping,
+) -> bool {
+    profile
+        .auto_join_entries()
+        .iter()
+        .any(|entry| mapping.same(&entry.name, channel))
+}
+
+/// Takes every entry of `channel` out of the profile's auto-join list,
+/// rather than switching it off (#1375). Whether any was there; a list
+/// without it is left as written.
+pub(crate) fn remove_auto_join(
+    profile: &mut ServerProfile,
+    channel: &str,
+    mapping: CaseMapping,
+) -> bool {
+    let mut entries = profile.auto_join_entries();
+    let before = entries.len();
+    entries.retain(|entry| !mapping.same(&entry.name, channel));
+    if entries.len() == before {
+        return false;
+    }
+    profile.channels = format_auto_join(&entries).trim().to_owned();
+    true
+}
+
 /// Applies the dialog's `choices` for `channel` to the profile `profile_id`
 /// of `settings`: the encodings and the reference mode, then the auto-join
 /// choice. Returns a copy of the updated profile. It reads and writes no file
@@ -1645,13 +1675,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.transfer_dialog_busy() {
-            return Err(self.i18n.text(Key::ChannelSettingsBusy));
-        }
-        let mut settings = match settings_file::load()? {
-            Some(settings) if settings.profile(profile_id).is_some() => settings,
-            _ => self.saved.clone(),
-        };
+        let mut settings = self.channel_settings_source(profile_id)?;
         let utf8_only = self.channel_settings_context(profile_id).1;
         let job = SaveJob {
             owner: window.window_handle().downcast::<ChatWindow>().unwrap(),
@@ -1663,6 +1687,51 @@ impl ChatWindow {
             look,
         };
         merge_into_settings(&mut settings, &job, utf8_only, &self.i18n)?;
+        self.commit_channel_settings(settings, window, cx)
+    }
+
+    /// Takes `channel` out of the auto-join list of profile `profile_id`
+    /// (the channel tree's Remove, #1375), by the same path as
+    /// [`Self::apply_channel_settings`]. A channel not listed changes nothing.
+    pub(crate) fn remove_auto_join_channel(
+        &mut self,
+        profile_id: &str,
+        channel: &str,
+        mapping: CaseMapping,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let mut settings = self.channel_settings_source(profile_id)?;
+        let Some(profile) = settings.profile_mut(profile_id) else {
+            return Err(format!("unknown server profile: {profile_id}"));
+        };
+        if !remove_auto_join(profile, channel, mapping) {
+            return Ok(());
+        }
+        self.commit_channel_settings(settings, window, cx)
+    }
+
+    /// The settings a channel edit starts from: the file, which other windows
+    /// and `/charset` may have changed, or the saved copy when the file does
+    /// not hold the profile. Refused while a settings transfer runs.
+    fn channel_settings_source(&self, profile_id: &str) -> Result<Settings, String> {
+        if self.transfer_dialog_busy() {
+            return Err(self.i18n.text(Key::ChannelSettingsBusy));
+        }
+        Ok(match settings_file::load()? {
+            Some(settings) if settings.profile(profile_id).is_some() => settings,
+            _ => self.saved.clone(),
+        })
+    }
+
+    /// Saves a channel edit to the file and applies it as the settings
+    /// window's save does.
+    fn commit_channel_settings(
+        &mut self,
+        settings: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         settings_file::save(&settings)?;
         let previous = self.saved.clone();
         self.apply_settings_change(&previous, settings, true, window, cx);

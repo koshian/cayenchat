@@ -2818,7 +2818,9 @@ channel shortcuts (D009), so the user can change it.
   a damaged file reads as nothing saved). It maps a server profile ID to
   channel names, lowercased ASCII, and keeps the names of parted channels so
   a channel joined again returns to its place; they stay anchored after the
-  channel that preceded them. Channels it does not list go to the end in
+  channel that preceded them. The channel menu's Remove (#1375) takes the
+  name out of the list and out of its group (D075), so a channel joined after
+  that goes to the end. Channels it does not list go to the end in
   join order. The file is refused unparsed beyond 1 MiB and bounded in
   entries on load, the remembered names per server are capped in memory too,
   and entries of removed profiles are dropped on the next save. Tests write
