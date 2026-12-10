@@ -737,6 +737,7 @@
   "upload_not_sent_animation": "resizing would lose the animation; send it at the original size",
   "upload_not_sent_gif": "GIF images cannot be resized; send it at the original size",
   "upload_not_sent_sequence": "converting this HEIF would lose its animation; convert it to GIF or another format",
+  "upload_not_sent_brands": "this HEIF lists too many brands to tell whether it is an animation; convert it to JPEG, PNG or GIF",
   "upload_not_sent_resize": "the image could not be resized; send it at the original size or convert it to JPEG or PNG",
   "sasl_key_error_random": "The operating system could not provide random numbers.",
   "sasl_key_error_not_pem": "The file is not PEM text (or it is too large).",

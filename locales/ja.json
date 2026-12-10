@@ -737,6 +737,7 @@
   "upload_not_sent_animation": "縮小するとアニメーションが失われます。オリジナルサイズで送ってください",
   "upload_not_sent_gif": "GIF 画像は縮小できません。オリジナルサイズで送ってください",
   "upload_not_sent_sequence": "この HEIF を変換するとアニメーションが失われます。GIF などの形式に変換してください",
+  "upload_not_sent_brands": "この HEIF はブランドの数が多すぎて、アニメーションかどうかを判定できません。JPEG、PNG、GIF のいずれかに変換してください",
   "upload_not_sent_resize": "画像を縮小できませんでした。オリジナルサイズで送るか、JPEG か PNG に変換してください",
   "sasl_key_error_random": "OS が乱数を提供できませんでした。",
   "sasl_key_error_not_pem": "ファイルが PEM 形式のテキストではありません（または大きすぎます）。",
