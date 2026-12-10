@@ -14,14 +14,18 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use cayenchat_app::Selection;
 use cayenchat_model::{ConversationId, display};
-use cayenchat_storage::{Experimental, TranslationModel, TranslationTarget};
+use cayenchat_storage::{
+    CredentialError, Experimental, Secret, SecretKey, TranslationBackend, TranslationModel,
+    TranslationTarget,
+};
 #[cfg(not(test))]
 use cayenchat_translate::model::ModelStore;
-use cayenchat_translate::{CancelToken, Error, Language, ModelId, Request, Translator};
+use cayenchat_translate::{CancelToken, Error, Language, ModelId, Request, Translator, openai};
 use gpui::{prelude::*, *};
 
 use crate::ChatWindow;
@@ -64,6 +68,9 @@ pub(crate) enum Failure {
     Engine,
     /// The model file does not match its official SHA-256 (#1205).
     ModelDamaged,
+    /// The external server is not set up, cannot be reached, refused the
+    /// request or answered for another model (#1390).
+    Server,
 }
 
 impl Failure {
@@ -75,7 +82,7 @@ impl Failure {
             Error::NoModel => Some(Self::NoModel),
             Error::Unavailable => Some(Self::Unavailable),
             Error::Engine(_) => Some(Self::Engine),
-            Error::ModelMismatch => Some(Self::Engine),
+            Error::ModelMismatch | Error::Server => Some(Self::Server),
             Error::ModelDamaged => Some(Self::ModelDamaged),
         }
     }
@@ -89,7 +96,31 @@ impl Failure {
             Self::Unavailable => TextKey::TranslationErrorUnavailable,
             Self::Engine => TextKey::TranslationErrorEngine,
             Self::ModelDamaged => TextKey::TranslationErrorModelDamaged,
+            Self::Server => TextKey::TranslationErrorServer,
         }
+    }
+}
+
+/// The external server the settings name (#1390). The API key is not here:
+/// it is read from the credential store when a translator is made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Server {
+    pub(crate) url: String,
+    pub(crate) model: String,
+}
+
+impl Server {
+    /// The server of the settings, `None` while the local model translates.
+    pub(crate) fn of(settings: &Experimental) -> Option<Self> {
+        (settings.translation_backend == TranslationBackend::External).then(|| Self {
+            url: settings.translation_server_url.trim().to_owned(),
+            model: settings.translation_server_model.trim().to_owned(),
+        })
+    }
+
+    /// Whether it can be asked: an address the backend accepts and a model.
+    pub(crate) fn is_set_up(&self) -> bool {
+        !self.model.is_empty() && openai::check_server_url(&self.url).is_ok()
     }
 }
 
@@ -215,6 +246,9 @@ pub(crate) struct Translations {
     /// writes in, and what it is translated into.
     send_from: Language,
     send_into: Language,
+    /// The external server every use translates with instead of the local
+    /// model (#1390).
+    server: Option<Server>,
     translator: Option<Arc<Translator>>,
     /// The longest the translation window's update effects take (#1188).
     animation_ms: u32,
@@ -234,6 +268,7 @@ impl Translations {
             target: Language::Japanese,
             send_from: Language::Japanese,
             send_into: Language::English,
+            server: None,
             translator: None,
             animation_ms: cayenchat_storage::TRANSLATE_ANIMATION_DEFAULT_MS,
             entries: HashMap::new(),
@@ -264,8 +299,39 @@ impl Translations {
 
     /// Whether `model` can translate now: the switch is on and the model is
     /// there (and this build can run it, see `refresh_translation_model`).
+    /// With an external server, whatever the model: the switch is on and the
+    /// server is set up.
     pub(crate) fn usable(&self, model: ModelId) -> bool {
-        self.enabled && self.installed.contains(&model)
+        self.enabled
+            && match &self.server {
+                Some(server) => server.is_set_up(),
+                None => self.installed.contains(&model),
+            }
+    }
+
+    /// The external server, when one translates instead of the local model.
+    pub(crate) fn server(&self) -> Option<&Server> {
+        self.server.as_ref()
+    }
+
+    /// Applies the backend of the settings. A change ends what the old one
+    /// runs or queues (its requests answer `Cancelled`) and the next request
+    /// makes a translator for the new one. Returns whether it changed.
+    pub(crate) fn set_server(&mut self, server: Option<Server>) -> bool {
+        if self.server == server {
+            return false;
+        }
+        self.server = server;
+        self.translator = None;
+        true
+    }
+
+    /// The API key of the server was saved or deleted: the next request
+    /// reads it again. What runs with the old key is cancelled.
+    pub(crate) fn key_changed(&mut self) {
+        if self.server.is_some() {
+            self.translator = None;
+        }
     }
 
     /// Whether the file of `model` is there.
@@ -396,14 +462,17 @@ impl Translations {
         changed
     }
 
-    /// The translator, made on first use. The one translator serves every
-    /// use, so a model two uses share is loaded once and there is one queue.
+    /// The translator, made on first use by `make` for the backend of the
+    /// settings (`None` is the local model). The one translator serves every
+    /// use (received messages, translate and send, the translation window
+    /// and with it the copy helper, and `cayenslate`), so a model two uses
+    /// share is loaded once and there is one queue.
     pub(crate) fn translator(
         &mut self,
-        directory: impl FnOnce() -> Option<PathBuf>,
+        make: impl FnOnce(Option<&Server>) -> Option<Translator>,
     ) -> Option<Arc<Translator>> {
         if self.translator.is_none() {
-            self.translator = Some(Arc::new(Translator::new(directory()?)));
+            self.translator = Some(Arc::new(make(self.server.as_ref())?));
         }
         self.translator.clone()
     }
@@ -535,9 +604,71 @@ impl Translations {
 /// display gate, [`display::shown_line`]).
 const SHOWN_LIMIT: usize = 1000;
 
+/// What an external translator knows of the server's API key.
+enum ServerKey {
+    /// Being read on the credential store's thread.
+    Reading(mpsc::Receiver<Result<Option<Secret>, CredentialError>>),
+    Read(Option<Secret>),
+    /// The store could not be read; the translator answers with an error
+    /// until it is made again (a change of the settings or of the key).
+    Failed,
+}
+
+/// A translator for `server`. Its API key is read once, on the credential
+/// store's thread (the UI thread never waits for the store), and the worker
+/// waits for it when the first request connects.
+fn server_translator(server: &Server, cx: &App) -> Translator {
+    let (sent, receiver) = mpsc::channel();
+    // The job is queued now; its result comes through `receiver`, so the
+    // future that would deliver it is not needed.
+    drop(crate::secrets::run(cx, move |store| {
+        let _ = sent.send(store.get(&SecretKey::TranslationServerKey));
+    }));
+    let key = Mutex::new(ServerKey::Reading(receiver));
+    let Server { url, model } = server.clone();
+    Translator::external(move |cancel| {
+        let mut key = key.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let ServerKey::Reading(receiver) = &*key {
+            let read = loop {
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                match receiver.recv_timeout(Duration::from_millis(50)) {
+                    Ok(read) => break read.ok(),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+                }
+            };
+            *key = match read {
+                Some(secret) => ServerKey::Read(secret.filter(|secret| !secret.is_empty())),
+                None => ServerKey::Failed,
+            };
+        }
+        match &*key {
+            ServerKey::Read(secret) => Ok(openai::OpenAiBackend::new(
+                &url,
+                model.clone(),
+                secret.as_ref().map(|secret| secret.expose().to_owned()),
+            )),
+            // Fixed text: nothing of the store's answer reaches a log.
+            _ => Err(Error::Engine(
+                "the API key of the translation server could not be read".into(),
+            )),
+        }
+    })
+}
+
 impl ChatWindow {
     pub(crate) fn translation_directory() -> Option<PathBuf> {
         cayenchat_storage::translation_model_directory().ok()
+    }
+
+    /// The shared translator of every use, for the backend of the settings.
+    pub(crate) fn shared_translator(&mut self, cx: &App) -> Option<Arc<Translator>> {
+        self.translation.translator(|server| match server {
+            Some(server) => Some(server_translator(server, cx)),
+            None => Some(Translator::new(Self::translation_directory()?)),
+        })
     }
 
     /// Applies the switch and the target of the saved settings, and notes
@@ -564,6 +695,9 @@ impl ChatWindow {
             settings.translate_send_model.map(model_id),
             settings.translate_panel_model.map(model_id),
         );
+        // A change of the backend ends what the old one runs; those requests
+        // answer `Cancelled` and settle as they do for a removed model.
+        self.translation.set_server(Server::of(settings));
         let lost = self.refresh_translation_model();
         // The View menu offers the translation window only while it is on.
         self.refresh_menus(cx);
@@ -599,6 +733,12 @@ impl ChatWindow {
         if gone {
             self.translate_dialog = None;
         }
+    }
+
+    /// The API key of the translation server was saved or deleted in the
+    /// settings window: the next request uses the new one.
+    pub(crate) fn translation_key_changed(&mut self) {
+        self.translation.key_changed();
     }
 
     /// A model file was downloaded or deleted in the settings window.
@@ -697,7 +837,7 @@ impl ChatWindow {
     ) {
         let target = self.translation.target();
         let model = self.translation.model_for(Use::Received);
-        let Some(translator) = self.translation.translator(Self::translation_directory) else {
+        let Some(translator) = self.shared_translator(cx) else {
             self.translation_finished(key, &token, Err(Error::NoModel), cx);
             return;
         };

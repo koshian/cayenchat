@@ -14,6 +14,8 @@ use crate::{SettingsTab, SettingsWindow, os_text::WindowOsText, settings_theme};
 fn experimental_defaults(current: &Settings) -> Experimental {
     Experimental {
         translation_set_up: current.experimental.translation_set_up,
+        // The key stays in the store, and so does the note of it.
+        translation_server_key_saved: current.experimental.translation_server_key_saved,
         ..Experimental::default()
     }
 }
@@ -181,6 +183,14 @@ impl SettingsWindow {
             }
             SettingsTab::Experimental => {
                 self.settings.values.experimental = experimental_defaults(&self.settings.values);
+                // The server's fields are read into the settings again by
+                // the save: they must show the defaults too.
+                let values = self.settings.values.clone();
+                self.show_item_fields(
+                    crate::settings_items::EXPERIMENTAL_TRANSLATION_SERVER,
+                    &values,
+                    cx,
+                );
                 self.autosave_now(None, cx);
             }
         }

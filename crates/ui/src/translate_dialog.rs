@@ -101,8 +101,8 @@ impl Host for ChatWindow {
             .map(|dialog| &mut dialog.pair)
     }
 
-    fn translator(&mut self, _: &mut Context<Self>) -> Option<Arc<Translator>> {
-        self.translation.translator(Self::translation_directory)
+    fn translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>> {
+        self.shared_translator(cx)
     }
 }
 

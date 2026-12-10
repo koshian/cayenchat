@@ -194,6 +194,8 @@ impl ChatWindow {
         if !self.translation.usable(model) {
             let reason = if !self.translation.enabled() {
                 Reason::Disabled
+            } else if self.translation.server().is_some() {
+                Reason::Server
             } else if cayenchat_translate::engine_available() {
                 Reason::NoModel
             } else {
@@ -222,13 +224,19 @@ impl ChatWindow {
                     model: Some(model),
                     ..request
                 };
-                self.translate_for_ipc(request, cancel, answer);
+                self.translate_for_ipc(request, cancel, answer, cx);
             }
         }
     }
 
-    fn translate_for_ipc(&mut self, request: Request, cancel: CancelToken, answer: Answer) {
-        let Some(translator) = self.translation.translator(Self::translation_directory) else {
+    fn translate_for_ipc(
+        &mut self,
+        request: Request,
+        cancel: CancelToken,
+        answer: Answer,
+        cx: &App,
+    ) {
+        let Some(translator) = self.shared_translator(cx) else {
             let _ = answer.send(Err(Reason::NoModel));
             return;
         };
