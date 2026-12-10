@@ -80,6 +80,7 @@ mod previews;
 mod process_mta;
 mod quit_dialog;
 mod reiwa_group;
+mod remove_channel_dialog;
 mod render_image;
 mod scrollbar;
 mod secrets;
@@ -1104,6 +1105,8 @@ struct ChatWindow {
     setup_wizard: setup_wizard::SetupWizard,
     /// The question a double click on a joined channel row opens (#451).
     part_prompt: Option<part_dialog::PartPrompt>,
+    /// The question of the channel menu's Remove (#1375).
+    remove_channel_prompt: Option<remove_channel_dialog::RemoveChannelPrompt>,
     /// The channel settings windows that are open (#781, #950).
     channel_settings_windows: Vec<channel_settings_dialog::OpenChannelSettings>,
     /// The question a double click on a registered server row opens (#625).
@@ -1774,6 +1777,7 @@ impl ChatWindow {
             transfer_dialog: settings_transfer::TransferDialog::new(cx),
             setup_wizard: setup_wizard::SetupWizard::new(cx),
             part_prompt: None,
+            remove_channel_prompt: None,
             channel_settings_windows: Vec::new(),
             disconnect_prompt: None,
             confirm_server_dblclick_disconnect: saved.confirm_server_dblclick_disconnect,
@@ -2668,6 +2672,13 @@ impl ChatWindow {
                 self.part_prompt = None;
             }
             if self
+                .remove_channel_prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.network() == id)
+            {
+                self.remove_channel_prompt = None;
+            }
+            if self
                 .disconnect_prompt
                 .as_ref()
                 .is_some_and(|prompt| prompt.network() == id)
@@ -2806,6 +2817,13 @@ impl ChatWindow {
             .is_some_and(|prompt| prompt.network() == network)
         {
             self.part_prompt = None;
+        }
+        if self
+            .remove_channel_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.network() == network)
+        {
+            self.remove_channel_prompt = None;
         }
         if self
             .disconnect_prompt
@@ -5390,6 +5408,7 @@ impl ChatWindow {
         self.quit_prompt_open
             || self.quit_dialog.is_waiting()
             || self.part_prompt.is_some()
+            || self.remove_channel_prompt.is_some()
             || self.disconnect_prompt.is_some()
             || self.paste_prompt.is_some()
             || self.upload_dialog.is_some()
@@ -8966,6 +8985,18 @@ impl ChatWindow {
                                 this.open_channel_settings(window, cx)
                             })),
                     )
+                    .child(
+                        div()
+                            .id("channel-menu-remove")
+                            .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(theme.hover_strong))
+                            .child(self.i18n.text(Key::ChannelRemove))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_remove_channel_prompt(window, cx)
+                            })),
+                    )
                     .child(div().my_1().border_t_1().border_color(theme.separator))
                     .children(moves)
                     .into_any_element()
@@ -9347,6 +9378,7 @@ impl ChatWindow {
         let credential_prompts = self.render_credential_prompts(origin, window, cx);
         let quit_dialog = self.render_quit_dialog(window, cx);
         let part_prompt = self.render_part_prompt(window, cx);
+        let remove_channel_prompt = self.render_remove_channel_prompt(window, cx);
         let disconnect_prompt = self.render_disconnect_prompt(window, cx);
         if let Some((input, text)) = self.pending_paste.take() {
             self.open_paste_prompt(&input, &text, window, cx);
@@ -9475,6 +9507,7 @@ impl ChatWindow {
             .when_some(key_prompts, |d, prompts| d.child(prompts))
             .when_some(credential_prompts, |d, prompts| d.child(prompts))
             .when_some(part_prompt, |d, dialog| d.child(dialog))
+            .when_some(remove_channel_prompt, |d, dialog| d.child(dialog))
             .when_some(disconnect_prompt, |d, dialog| d.child(dialog))
             .when_some(paste_prompt, |d, dialog| d.child(dialog))
             .when_some(translate_dialog, |d, dialog| d.child(dialog))
@@ -12094,6 +12127,10 @@ mod join_switch_tests;
 #[cfg(test)]
 #[path = "main_tests/part_dialog_tests.rs"]
 mod part_dialog_tests;
+
+#[cfg(test)]
+#[path = "main_tests/remove_channel_dialog_tests.rs"]
+mod remove_channel_dialog_tests;
 
 #[cfg(test)]
 #[path = "main_tests/dblclick_confirm_tests.rs"]

@@ -64,3 +64,12 @@ conversion (`property` `None`) was ignored, so the half-made client waited for
 ever. Now `init` fails with `NoXimServer` when there is no owner and makes the
 window only after that. `Drop` destroys the window, and a `SelectionNotify`
 with property `None` is `NoXimServer`. Tests in `x11rb/tests.rs`.
+
+## `XIM_ERROR` keeps its ids (CayenChat #1369)
+
+Upstream turned `XIM_ERROR` into `ClientError::XimError(code, detail)` and
+dropped the IM id, the IC id and the flag that says which of them is valid, so
+a client could not tell which request was refused. `ClientError::XimError` is
+now a struct variant with `input_method_id`, `input_context_id`, `flag`,
+`code` and `detail`; `Display` names the ids too. A test in `client.rs`
+checks the conversion.

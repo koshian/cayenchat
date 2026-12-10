@@ -441,7 +441,8 @@ impl SettingsWindow {
                                 read_limited(Path::new(wallpaper), MAX_THEME_WALLPAPER_BYTES as u64)
                             },
                         )?;
-                        std::fs::write(&path, theme.to_gzip()?).map_err(|error| error.to_string())
+                        file_dialog::replace_file(&path, &theme.to_gzip()?)
+                            .map_err(|error| error.to_string())
                     }
                 });
                 cx.spawn(async move |this, cx| {

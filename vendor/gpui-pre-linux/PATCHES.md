@@ -108,14 +108,31 @@ before the `CREATE_IC` reply is applied by `handle_create_ic` if the window
 still has it, with `SET_IC_VALUES` of `FocusWindow` first when the focus moved
 to another window meanwhile. A `CREATE_IC` that could not be sent does not
 wait for a reply: the next `FocusIn` asks again on the same connection. The
-wait ends only with the success reply; no received error (`XIM_ERROR`, an
-unreadable or invalid message) ends it, so exactly one `CREATE_IC` is sent per
-connection. Accepted limitation: zed-xim turns `XIM_ERROR` into
-`ClientError::XimError` without the IM and IC ids, so a refused request cannot
-be told from an unrelated one. If the server refuses `CREATE_IC`, that
-connection gets no input context and no IME; handling this is left to later
-work. `ClientWindow` stays the first window. Tests in `xim_handler.rs` check
-the request sequences with a recording client.
+wait never sends a second `CREATE_IC` on the same connection; it ends with the
+success reply, or by giving the connection up (CayenChat #1369, below).
+`ClientWindow` stays the first window. Tests in `xim_handler.rs` check the
+request sequences with a recording client.
+
+## Stalled or refused XIM connections are given up (CayenChat #1369, D114)
+
+A server that does not answer a handshake step (from the connection to the
+`XNQueryInputStyle` reply) or `CREATE_IC`, or refuses `CREATE_IC`, used to
+leave the connection without an input context for good. `XimHandler` now
+records since when an answer is awaited (`waiting_since`), and
+`give_up_stalled_xim`, called by `X11Client` after each batch of X events is
+handled (so an answer already received is handled first; during the
+handshake any message the connection takes, including the steps zed-xim
+answers on its own before `XIM_CONNECT_REPLY`, restarts the limit), gives the
+connection up after `XimHandler::ANSWER_TIMEOUT` (5 s). `handle_xim_error`
+treats an `XIM_ERROR` received while `creating` that has the IM id valid and
+equal to this connection's and no valid IC id as a refusal: a warning with the
+code, then the connection is given up at once. Both go through the same
+teardown as a lost connection, which now also sends `DISCONNECT` once
+`XIM_CONNECT_REPLY` came, and through the reconnect waits of #1358, so the
+new connection makes its own input context. Other `XIM_ERROR`s are dropped as
+before, logged with the IM and IC ids and the flag but not the detail text.
+Needs `ClientError::XimError` with the ids (`vendor/zed-xim/PATCHES.md`).
+Tests in `xim_handler.rs`.
 
 ## XIM reconnects at the next focus (CayenChat #1358, D115)
 

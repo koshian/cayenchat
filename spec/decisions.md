@@ -2818,7 +2818,9 @@ channel shortcuts (D009), so the user can change it.
   a damaged file reads as nothing saved). It maps a server profile ID to
   channel names, lowercased ASCII, and keeps the names of parted channels so
   a channel joined again returns to its place; they stay anchored after the
-  channel that preceded them. Channels it does not list go to the end in
+  channel that preceded them. The channel menu's Remove (#1375) takes the
+  name out of the list and out of its group (D075), so a channel joined after
+  that goes to the end. Channels it does not list go to the end in
   join order. The file is refused unparsed beyond 1 MiB and bounded in
   entries on load, the remembered names per server are capped in memory too,
   and entries of removed profiles are dropped on the next save. Tests write
@@ -4889,7 +4891,12 @@ stays in the app (D098); the command and any helper only hand text over.
   `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a program that took the name first makes
   the app fail to listen instead of being talked to. A socket nobody listens on
   (a crash) is replaced; a regular file at the path is never removed; a second
-  CayenChat finds the first listening and does not listen. The client does
+  CayenChat finds the first listening and does not listen. On Unix this holds
+  only when they do not start listening at the same moment: the check and the
+  removal are not atomic, so a second one that connects between the first's
+  `bind` and `listen` removes its socket and both listen (seen in 30 of 40
+  simultaneous starts; `spec/translate-shared-state-research-2026-12-10.md`,
+  #1382, which suggests a lock file beside the socket). The client does
   not trust the name: it opens the pipe with anonymous impersonation and,
   before sending anything, checks that the process serving it
   (`GetNamedPipeServerProcessId`) runs as the same user, else it refuses. A
@@ -5254,7 +5261,9 @@ the user's own.
   stdout, stderr and the exit codes are otherwise those of D102. The command
   stays socket-only as in D102: with no running CayenChat it exits 1 with no
   output. A standalone path that loads the model itself is part of the design
-  study #1192, which also says how `--model` follows there.
+  study #1192, which also says how `--model` follows there (its first part,
+  #1381: `spec/translate-cli-research-2026-12-10.md`; the state shared by
+  several processes, #1382: `spec/translate-shared-state-research-2026-12-10.md`).
 - **Checked.** Hash, size, revision and license of all four from the
   repositories on 2026-12-02. The real 2B was downloaded (hash checked), loaded
   and translated with on Linux x86-64, CPU, release build: the four tests of
@@ -5711,6 +5720,14 @@ the original is never sent instead.
   within it they are sent as they are. A HEIF image sequence (by its major or
   any compatible brand, even beside a still picture) is refused at any size, as
   converting it keeps one picture.
+- Brands are read from the first 4 KiB of the `ftyp` box only, whatever size
+  it declares (a size of 0 included; #1352), so a crafted declared size cannot
+  make every check scan the whole file or read the picture's bytes as brands.
+  A HEIF whose box lists more brands past that, none of the read ones a
+  sequence brand, cannot be told from a sequence and is not converted for a
+  public host: it is refused with the advice to convert it. Accepted
+  limitation: an AVIF that names `avif` only past those 4 KiB is taken for a
+  HEIF, so it is not previewed; real files carry a handful of brands.
 - A PNG's colour chunks are taken from before its palette and pixels, the first
   of each with a right checksum and length. Accepted limitation: keeping colours
   is promised for normally made files. A crafted one (say, a repeated chunk whose
@@ -5737,6 +5754,28 @@ the original is never sent instead.
   existing item of the asked kind with an accepted extension. To save, its
   folder exists, and only a regular file is replaced, after a question. One path
   is entered even where several could be chosen.
+- That check is early feedback only. The writer of a save destination guarantees
+  it (#1350): `file_dialog::open_regular` judges a regular file from the opened
+  handle, on Unix with `O_NONBLOCK` so a FIFO never makes it wait, and
+  `replace_file` empties the file only after that. A path from the system's
+  chooser, or one replaced after the check, is held to the same rule. Links
+  are followed. Settings export renames a temporary file over the destination
+  instead, which writes through nothing.
+- Accepted limits: the writer checks the kind only, not that the file written
+  is the one the question was about. Each case below needs a local process of
+  the same user to change the destination between the question and the
+  write; that process can write the file directly without swapping anything,
+  so tying the write to the question would protect next to nothing, and it
+  took recording and comparing device and inode, holding the file open,
+  `O_PATH` and per-OS branches (decided on #1400):
+  - Swapped, after the question, for a link to another regular file: that
+    file is written.
+  - Deleted while the question waits and made again under the same name,
+    its inode reused included: the new file is written over.
+  - No read permission is asked of the destination, as nothing is held open
+    to compare with, and no OS has a weaker branch of such a comparison.
+  A destination swapped for a FIFO, a device or anything else that is not a
+  regular file is still refused by the writer.
 - **Not the portal alone:** GPUI's chooser there is only the XDG desktop
   portal, which needs a D-Bus session bus, the portal and a backend with a file
   chooser. Lightweight window managers, for example, may start none of them,
@@ -5763,8 +5802,10 @@ the original is never sent instead.
   reason in the log. The composition is ended: the text shown as preedit stays
   in the field as ordinary text, and a server that is still there is told to
   reset and destroy the input context and disconnect, without waiting.
-- The log gets the kind of error (and the `XIM_ERROR` code), never what was
-  typed or the server's detail text.
+- The log gets the kind of error (and the `XIM_ERROR` code, IM and IC ids and
+  their valid flag), never what was typed or the server's detail text. A
+  connection given up while the server can still hear us is told `DISCONNECT`
+  once `XIM_CONNECT_REPLY` has come, also before the input context exists.
 - The input context's focus handling is D114 (#1357) and reconnecting is D115
   (#1358). Between giving XIM up and a reconnect, input goes on without the
   input method.
@@ -5778,14 +5819,25 @@ the original is never sent instead.
   `UNSET_IC_FOCUS` (after `RESET_IC` during a composition), and moves
   `FocusWindow` when the window changed. Upstream created a new context on
   every `FocusIn` and never destroyed it.
-- Accepted limitation: a refused `CREATE_IC` leaves that connection without
-  an input context, as zed-xim's `XIM_ERROR` does not say which request failed.
+- The same connection never sends `CREATE_IC` twice. A connection whose
+  handshake step or `CREATE_IC` gets no answer for 5 s, checked after
+  each batch of X events is handled (so at the latest at the next focus
+  change or key, and never before an answer already received; during the
+  handshake any message from the server restarts the 5 s), is given up like a
+  lost one (D113) and made again after the wait of D115, with its own new input
+  context (#1369). An `XIM_ERROR` received while waiting for `CREATE_IC` that
+  names this input method and no input context is its refusal: the log says
+  so with the error code, and the connection is given up at once the same way.
+  Any other `XIM_ERROR` is dropped as in D113, its log now with the IM and IC
+  ids and the flag that marks them valid; zed-xim keeps them in
+  `ClientError::XimError`.
 
 ## D115 — XIM reconnects at the next focus, with growing waits (#1358)
 
 **Status:** Accepted
 
-- After XIM is given up (D113), or when it could not be connected at startup,
+- After XIM is given up (D113, or a stalled or refused input context, D114),
+  or when it could not be connected at startup,
   each `FocusIn` tries to connect again, unless the wait after the last failure
   is not over. The waits are 1 s, 2 s, 4 s and so on, doubling up to 60 s, one
   step per failure in a row (a failed attempt or a connection given up). The

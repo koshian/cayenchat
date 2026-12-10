@@ -99,6 +99,7 @@ impl Localizer {
             crate::image_upload::NOT_SENT_ANIMATION => Key::UploadNotSentAnimation,
             crate::image_upload::NOT_SENT_GIF => Key::UploadNotSentGif,
             crate::image_upload::NOT_SENT_SEQUENCE => Key::UploadNotSentSequence,
+            crate::image_upload::NOT_SENT_BRANDS => Key::UploadNotSentBrands,
             crate::image_upload::NOT_SENT_RESIZE => Key::UploadNotSentResize,
             _ => return reason,
         };
