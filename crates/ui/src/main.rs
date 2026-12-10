@@ -11501,6 +11501,8 @@ fn fixed_bindings(channel_modifier: ChannelNumberModifier, cx: &App) -> Vec<KeyB
         ),
         KeyBinding::new("tab", FocusNextField, Some("UploadDialog")),
         KeyBinding::new("shift-tab", FocusPreviousField, Some("UploadDialog")),
+        KeyBinding::new("tab", FocusNextField, Some("AboutWindow")),
+        KeyBinding::new("shift-tab", FocusPreviousField, Some("AboutWindow")),
         KeyBinding::new(secondary!(","), OpenSettings, None),
         // Replaced by F3 under the Emacs key theme on Linux (see
         // `rebind_shortcuts`).
