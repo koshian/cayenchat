@@ -14,7 +14,9 @@ use std::{
 };
 
 use futures_channel::oneshot;
-use gpui::{AnyWindowHandle, Context, PathPromptOptions, PromptButton, PromptLevel, Window};
+use gpui::{
+    AnyWindowHandle, AppContext as _, Context, PathPromptOptions, PromptButton, PromptLevel, Window,
+};
 
 use crate::{
     ChatWindow, SettingsWindow,
@@ -146,14 +148,59 @@ pub(crate) fn choose_new_path<V: FileDialogHost>(
         fallback,
         cx,
         move |this, path, window, cx| {
+            let Some(chosen) = path else {
+                return done(this, None, window, cx);
+            };
+            let mut path = chosen.clone();
+            path_entry::add_extension(&mut path, extension);
             // A typed path has it already, so it is the path asked about.
-            let path = path.map(|mut path| {
-                path_entry::add_extension(&mut path, extension);
-                path
-            });
-            done(this, path, window, cx)
+            if path == chosen {
+                return done(this, Some(path), window, cx);
+            }
+            // The chooser asked about the name without it (#1404).
+            confirm_unasked(path, saving, window, cx, done);
         },
     );
+}
+
+/// Asks about what saving to `path` replaces, which the chooser did not ask
+/// about, before `done` gets it; Cancel answers `None`. Nothing there to
+/// replace answers `path` at once.
+fn confirm_unasked<V: FileDialogHost>(
+    path: PathBuf,
+    saving: Saving,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    done: impl FnOnce(&mut V, Option<PathBuf>, &mut Window, &mut Context<V>) + 'static,
+) {
+    let found = cx.background_spawn({
+        let path = path.clone();
+        async move { path_entry::unasked_replacement(path) }
+    });
+    cx.spawn_in(window, async move |this, cx| {
+        let Some(replacement) = found.await else {
+            let _ = this.update_in(cx, |this, window, cx| done(this, Some(path), window, cx));
+            return;
+        };
+        let answer = this.update_in(cx, |this, window, cx| {
+            let (question, details, confirm) = replacement.question(saving, this.localizer());
+            let cancel = this.localizer().text(Key::Cancel);
+            window.os_prompt(
+                PromptLevel::Warning,
+                &question,
+                Some(&details),
+                &[PromptButton::new(confirm), PromptButton::cancel(cancel)],
+                cx,
+            )
+        });
+        let Ok(answer) = answer else {
+            return;
+        };
+        // A dialog replaced by another one is a cancel.
+        let chosen = (answer.await == Ok(0)).then(|| replacement.into_path());
+        let _ = this.update_in(cx, |this, window, cx| done(this, chosen, window, cx));
+    })
+    .detach();
 }
 
 /// Opens a save destination with `options` (which must not truncate; see
@@ -554,6 +601,190 @@ mod tests {
         field.simulate_keystrokes("escape");
         field.run_until_parked();
         assert_eq!(host.read_with(cx, |host, _| host.done.clone()), vec![None]);
+    }
+
+    struct Saver {
+        i18n: Localizer,
+        saved: Vec<Option<PathBuf>>,
+    }
+
+    impl FileDialogHost for Saver {
+        fn localizer(&self) -> &Localizer {
+            &self.i18n
+        }
+    }
+
+    impl Render for Saver {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[gpui::test]
+    fn a_name_given_the_extension_afterwards_is_asked_about(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let existing = directory.path().join("sample.cayentheme");
+        std::fs::write(&existing, b"keep").unwrap();
+        let i18n = Localizer::new(Language::English);
+        let question = (
+            i18n.text(Key::PathEntryReplaceQuestion),
+            existing.display().to_string(),
+        );
+        let (saver, cx) = cx.add_window_view(|_, _| Saver {
+            i18n: i18n.clone(),
+            saved: Vec::new(),
+        });
+        let window = cx.window_handle();
+        // The chooser answers `answered`, having asked about that name only.
+        let mut save = |answered: &str, answer: Option<&str>| {
+            saver.update(cx, |_, cx| {
+                choose_new_path(
+                    window,
+                    directory.path(),
+                    Some("sample.cayentheme"),
+                    Some("cayentheme"),
+                    Saving::WritesOver,
+                    cx,
+                    |saver: &mut Saver, path, _, _| saver.saved.push(path),
+                );
+            });
+            let answered = directory.path().join(answered);
+            cx.simulate_new_path_selection(|_| Some(answered));
+            cx.run_until_parked();
+            let asked = cx.pending_prompt();
+            if let Some(answer) = answer {
+                cx.simulate_prompt_answer(answer);
+                cx.run_until_parked();
+            }
+            let saved = saver.update(cx, |saver, _| std::mem::take(&mut saver.saved));
+            (asked, saved)
+        };
+
+        // `sample` is not there, so the chooser did not ask; saving to
+        // `sample.cayentheme` would write over it.
+        assert_eq!(
+            save("sample", Some("Cancel")),
+            (Some(question.clone()), vec![None])
+        );
+        assert_eq!(
+            save("sample", Some("Replace")),
+            (Some(question), vec![Some(existing.clone())])
+        );
+        // The chooser asked about the name saved to, or nothing is there.
+        assert_eq!(
+            save("sample.cayentheme", None),
+            (None, vec![Some(existing.clone())])
+        );
+        let new = directory.path().join("new.cayentheme");
+        assert_eq!(save("new", None), (None, vec![Some(new)]));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+    }
+
+    #[gpui::test]
+    fn fallback_confirmation_is_keyboard_operable(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_prompt_builder(gpui::fallback_prompt_renderer));
+        let (host, cx) = cx.add_window_view(|_, _| Saver {
+            i18n: Localizer::new(Language::English),
+            saved: Vec::new(),
+        });
+        let window = cx.window_handle();
+
+        let prompt = host.update(cx, |_, cx| {
+            window.update(cx, |_, window, cx| {
+                window.os_prompt(
+                    PromptLevel::Warning,
+                    "Replace?",
+                    None,
+                    &[PromptButton::new("Replace"), PromptButton::cancel("Cancel")],
+                    cx,
+                )
+            })
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window, cx);
+        visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert_eq!(prompt.unwrap().try_recv(), Ok(Some(1)));
+
+        let prompt = host.update(cx, |_, cx| {
+            window.update(cx, |_, window, cx| {
+                window.os_prompt(
+                    PromptLevel::Warning,
+                    "Replace?",
+                    None,
+                    &[PromptButton::new("Replace"), PromptButton::cancel("Cancel")],
+                    cx,
+                )
+            })
+        });
+        visual.run_until_parked();
+        // Cancel has the initial focus; Shift+Tab selects Replace.
+        visual.simulate_keystrokes("shift-tab space");
+        visual.run_until_parked();
+        assert_eq!(prompt.unwrap().try_recv(), Ok(Some(0)));
+
+        let prompt = host.update(cx, |_, cx| {
+            window.update(cx, |_, window, cx| {
+                window.os_prompt(
+                    PromptLevel::Warning,
+                    "Replace?",
+                    None,
+                    &[PromptButton::new("Replace"), PromptButton::cancel("Cancel")],
+                    cx,
+                )
+            })
+        });
+        visual.simulate_keystrokes("tab enter");
+        visual.run_until_parked();
+        assert_eq!(prompt.unwrap().try_recv(), Ok(Some(0)));
+
+        let prompt = host.update(cx, |_, cx| {
+            window.update(cx, |_, window, cx| {
+                window.os_prompt(
+                    PromptLevel::Warning,
+                    "Replace?",
+                    None,
+                    &[PromptButton::new("Replace"), PromptButton::cancel("Cancel")],
+                    cx,
+                )
+            })
+        });
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert_eq!(prompt.unwrap().try_recv(), Ok(Some(1)));
+
+        let prompt = host.update(cx, |_, cx| {
+            window.update(cx, |_, window, cx| {
+                window.os_prompt(
+                    PromptLevel::Warning,
+                    "Replace?",
+                    None,
+                    &[PromptButton::new("Replace"), PromptButton::cancel("Cancel")],
+                    cx,
+                )
+            })
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("tab");
+        let cancel = visual.debug_bounds("fallback-prompt-cancel").unwrap();
+        visual.simulate_mouse_down(
+            cancel.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_mouse_move(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_mouse_up(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert_eq!(prompt.unwrap().try_recv(), Ok(Some(1)));
     }
 
     #[gpui::test]

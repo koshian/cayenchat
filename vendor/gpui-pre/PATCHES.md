@@ -3,6 +3,12 @@
 Base: the published `gpui-pre` 0.3.12 without `benches/`, `docs/`, `examples/`
 and `tests/`.
 
+## Keyboard-operated fallback prompts (#1404)
+
+The fallback prompt focuses its Cancel button first. Tab and Shift+Tab cycle
+through the prompt actions, and Enter or Space activates the focused action;
+Escape still selects Cancel. Native prompts are unchanged.
+
 ## FreeBSD build (#1081)
 
 `gpui-pre-linux` serves FreeBSD too, and `gpui-kit` (through `native-theme-gpui`)
@@ -142,6 +148,9 @@ the window (tabs, accessibility, close) keep `log_err`.
 - The root occludes the mouse (`.occlude()`). Without it a click on the
   dialog's button (or on its backdrop) also reached the views behind it, so
   closing a CayenChat notice could select the channel tree row under it.
+- Button activation and Tab traversal use GPUI's current focus handle directly;
+  focused buttons have a visible border and background. This keeps keyboard
+  activation aligned with focus changes caused by pointer input.
 
 ## List content height (#1081)
 

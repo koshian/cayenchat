@@ -5766,6 +5766,14 @@ the original is never sent instead.
   naming a target; the settings export replaces the link itself and says so
   without naming a target. Displayed paths go through
   `display::shown_line`.
+- A name chosen in the system's chooser without the caller's extension gets
+  it afterwards, so the chooser asked about another name (#1404). When
+  something saving replaces is at the name with the extension, the same
+  question, with the same details, is asked in a dialog of the window that
+  asked for the path before the caller gets it; Cancel, or the dialog being
+  replaced by another, is a cancel. The check reads the disk off the UI
+  thread. A name chosen with the extension, or one typed in the path entry,
+  was already asked about.
 - **Not answering with the file a link leads to:** that path then reaches
   what each caller does after the question, which differ: an extension added
   later could name a different file, the debug log would keep the file
@@ -5812,6 +5820,13 @@ the original is never sent instead.
   completion are left out too.
 - Accepted limitation: GPUI reports a failing portal backend as a cancellation,
   so no dialog follows it (#1344).
+- **Keyboard operation of fallback prompts (#1404).** The fallback prompt
+  focuses Cancel first. Tab and Shift+Tab move between its buttons; Enter and
+  Space choose the focused button, and Escape remains Cancel. This lets the
+  extra overwrite question after a system chooser be completed without a
+  pointer, while preserving a safe default. The focused button is visibly
+  marked, and keyboard actions follow GPUI's actual focus so pointer focus
+  changes cannot leave a stale keyboard selection.
 
 ## D113 — XIM errors are sorted into a bad message and a lost connection (#1356)
 

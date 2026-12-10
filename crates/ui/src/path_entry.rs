@@ -189,41 +189,81 @@ fn check(request: &Request, typed: &str, home: Option<&Path>) -> Result<Checked,
             if !path.parent().is_some_and(Path::is_dir) {
                 return Err(Problem::NoParent);
             }
-            // Only a regular file is written over: opening a FIFO for writing
-            // blocks until someone reads it. Links are followed. This is early
-            // feedback only; the writer's `file_dialog::open_regular` is what
-            // guarantees it (#1350).
-            let (replaces, link) = match std::fs::metadata(&path) {
-                // The question names the file the link leads to, whose
-                // contents may be what is lost.
-                Ok(metadata) if metadata.is_file() => match path.is_symlink() {
-                    true => (
-                        true,
-                        Some(Link::File(
-                            std::fs::canonicalize(&path).map_err(unreadable)?,
-                        )),
-                    ),
-                    false => (true, None),
-                },
-                Ok(_) => return Err(Problem::NotFile),
-                // A link to nothing is still asked about: saving through it
-                // may create a new file. Do not resolve or display its target;
-                // following a chain correctly would need our own link walker.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if path.is_symlink() {
-                        (true, Some(Link::Nothing))
-                    } else {
-                        (false, None)
-                    }
-                }
-                Err(error) => return Err(unreadable(error)),
-            };
+            let (replaces, link) = found(&path)?;
             Ok(Checked {
                 path,
                 replaces,
                 link,
             })
         }
+    }
+}
+
+/// What is already at a save destination: whether saving replaces it, and
+/// where it leads when it is a link. Only a regular file is written over:
+/// opening a FIFO for writing blocks until someone reads it. Links are
+/// followed. This is early feedback only; the writer's
+/// `file_dialog::open_regular` is what guarantees it (#1350).
+fn found(path: &Path) -> Result<(bool, Option<Link>), Problem> {
+    let unreadable = |error: io::Error| Problem::Unreadable(error.to_string());
+    Ok(match std::fs::metadata(path) {
+        // The question names the file the link leads to, whose contents may
+        // be what is lost.
+        Ok(metadata) if metadata.is_file() => match path.is_symlink() {
+            true => (
+                true,
+                Some(Link::File(std::fs::canonicalize(path).map_err(unreadable)?)),
+            ),
+            false => (true, None),
+        },
+        Ok(_) => return Err(Problem::NotFile),
+        // A link to nothing is still asked about: saving through it may
+        // create a new file. Do not resolve or display its target; following
+        // a chain correctly would need our own link walker.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if path.is_symlink() {
+                (true, Some(Link::Nothing))
+            } else {
+                (false, None)
+            }
+        }
+        Err(error) => return Err(unreadable(error)),
+    })
+}
+
+/// What the system's chooser was not asked about: `path` is its answer with
+/// the extension added afterwards, a name the chooser did not check (#1404).
+/// `None` when saving replaces nothing there; a destination that cannot be
+/// written over is left to the writer, which refuses it. This reads the
+/// disk, so not on the UI thread.
+pub(crate) fn unasked_replacement(path: PathBuf) -> Option<Replacement> {
+    match found(&path) {
+        Ok((true, link)) => Some(Replacement(Checked {
+            path,
+            replaces: true,
+            link,
+        })),
+        _ => None,
+    }
+}
+
+/// Something at a chosen save destination that saving replaces.
+pub(crate) struct Replacement(Checked);
+
+impl Replacement {
+    /// The question asked about it, the same as the path entry's: its title,
+    /// the lines under it and the button that answers yes.
+    pub(crate) fn question(&self, saving: Saving, i18n: &Localizer) -> (String, String, String) {
+        let (question, confirm) = replace_question(saving, &self.0);
+        (
+            i18n.text(question),
+            replace_details(saving, &self.0, i18n).join("\n"),
+            i18n.text(confirm),
+        )
+    }
+
+    pub(crate) fn into_path(self) -> PathBuf {
+        self.0.path
     }
 }
 
