@@ -1152,6 +1152,7 @@
   "font_editing_hint": "Choose whether the font fields below set the light or the dark theme's fonts.",
   "group_exp_translation": "Translation (PLaMo 3 Translate)",
   "translation_group_hint": "Translates a received message on this computer; nothing is sent to a translation service. Built with PLaMo.",
+  "translation_group_hint_external": "Translates messages with PLaMo 3 Translate on the external server set below; the text is sent to that server. Built with PLaMo.",
   "translation_switch": "Translate messages",
   "translation_switch_hint": "Shows a button on the message under the pointer and a Translate item in its menu. Needs the default model below.",
   "translation_target": "Translate into",

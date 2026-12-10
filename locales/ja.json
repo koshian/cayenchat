@@ -1152,6 +1152,7 @@
   "font_editing_hint": "下のフォント欄で設定するのを、ライトとダークのどちらのテーマにするか選びます。",
   "group_exp_translation": "翻訳（PLaMo 3 Translate）",
   "translation_group_hint": "受信した発言を、このパソコンの中で翻訳します。翻訳サービスには何も送りません。Built with PLaMo。",
+  "translation_group_hint_external": "下で設定する外部サーバの PLaMo 3 Translate で発言を翻訳します。文章はそのサーバへ送られます。Built with PLaMo。",
   "translation_switch": "発言を翻訳する",
   "translation_switch_hint": "ポインターを乗せた発言に翻訳ボタンを出し、右クリックメニューに「翻訳」を足します。下の既定のモデルが必要です。",
   "translation_target": "翻訳先",
