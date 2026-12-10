@@ -118,18 +118,25 @@ impl ImageFormat {
     }
 }
 
-/// The major brand of a leading `ftyp` box, then every compatible brand of it:
-/// a brand left unread could be the one that says the file is a sequence. A
-/// size of 0 means the box runs to the end of the file.
+/// How far into a file a leading `ftyp` box is read for brands, whatever size
+/// it declares: room for about a thousand compatible brands, where real files
+/// carry a handful. Past it lie other boxes and the picture, whose bytes are
+/// not brands, and a declared size is no reason to scan up to 32 MiB.
+const FTYP_SCAN_LIMIT: usize = 4096;
+
+/// The major brand of a leading `ftyp` box, then every compatible brand of it
+/// within [`FTYP_SCAN_LIMIT`]: a brand left unread could be the one that says
+/// the file is a sequence. A size of 0 (to the end of the file, meant for a
+/// last box) is read up to the limit too.
 fn ftyp_brands(bytes: &[u8]) -> Option<impl Iterator<Item = &[u8; 4]>> {
     if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
         return None;
     }
     let size = match u32::from_be_bytes(bytes[..4].try_into().ok()?) {
-        0 => bytes.len(),
+        0 => FTYP_SCAN_LIMIT,
         size => size as usize,
     };
-    let end = size.clamp(16, bytes.len());
+    let end = size.min(FTYP_SCAN_LIMIT).clamp(16, bytes.len());
     // The compatible brands follow the minor version.
     let (compatible, _) = bytes[16..end].as_chunks();
     let major = bytes[8..].first_chunk::<4>().into_iter();
@@ -323,6 +330,24 @@ mod tests {
         let mut open = ftyp(b"mif1", &[b"msf1"]);
         open[..4].fill(0);
         assert!(sequence(&open));
+    }
+
+    #[test]
+    fn ftyp_brands_are_read_only_up_to_the_scan_limit() {
+        // A brand in the payload past the limit, under a box that claims to
+        // run to the end (size 0) or to cover the whole file.
+        let mut file = ftyp(b"mif1", &[b"mif1"]);
+        file.resize(FTYP_SCAN_LIMIT, 0);
+        file.extend_from_slice(b"msf1heic");
+        for size in [0, file.len() as u32, u32::MAX] {
+            file[..4].copy_from_slice(&size.to_be_bytes());
+            assert_eq!(ftyp_brands(&file).unwrap().count(), FTYP_SCAN_LIMIT / 4 - 3);
+            assert!(!ImageFormat::is_heif_sequence(&file));
+            assert_eq!(ImageFormat::sniff(&file), Some(ImageFormat::Heif));
+        }
+        // A brand just inside the limit is still read.
+        file[FTYP_SCAN_LIMIT - 4..FTYP_SCAN_LIMIT].copy_from_slice(b"msf1");
+        assert!(ImageFormat::is_heif_sequence(&file));
     }
 
     #[test]
