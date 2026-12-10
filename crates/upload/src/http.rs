@@ -38,9 +38,28 @@ pub fn post_filehost(
         });
     }
     let agent = filehost_agent();
+    post_filehost_request(
+        &agent,
+        &parsed,
+        bytes,
+        content_type,
+        filename,
+        check_accept_post,
+    )
+}
+
+fn post_filehost_request(
+    agent: &ureq::Agent,
+    endpoint: &url::Url,
+    bytes: &[u8],
+    content_type: &str,
+    filename: &str,
+    check_accept_post: bool,
+) -> Result<String, UploadError> {
+    let endpoint_text = endpoint.as_str();
     if check_accept_post {
         let response = agent
-            .options(endpoint)
+            .options(endpoint_text)
             .call()
             .map_err(|error| UploadError::Network(network_error(&error)))?;
         let accepted = response
@@ -69,7 +88,7 @@ pub fn post_filehost(
             .collect::<String>()
     );
     let response = agent
-        .post(endpoint)
+        .post(endpoint_text)
         .header("Content-Type", content_type)
         .header("Content-Disposition", &disposition)
         .header("Content-Length", bytes.len().to_string())
@@ -86,13 +105,17 @@ pub fn post_filehost(
         .get("Location")
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| UploadError::Rejected("upload reply did not contain a location".into()))?;
-    let resolved = parsed
-        .join(location)
-        .map_err(|_| UploadError::Rejected("invalid upload location".into()))?;
+    let resolved = resolve_location(endpoint, location)?;
     let text = resolved.as_str();
     crate::checked_url(text).ok_or_else(|| {
         UploadError::Rejected("upload reply location is not a publishable URL".into())
     })
+}
+
+fn resolve_location(endpoint: &url::Url, location: &str) -> Result<url::Url, UploadError> {
+    endpoint
+        .join(location)
+        .map_err(|_| UploadError::Rejected("invalid upload location".into()))
 }
 
 fn publish_endpoint(text: &str) -> Result<(), cayenchat_media::policy::PublishProblem> {
@@ -149,6 +172,11 @@ impl ureq::unversioned::resolver::Resolver for PublicResolver {
 #[cfg(test)]
 mod filehost_tests {
     use super::*;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        thread,
+    };
 
     #[test]
     fn filehost_requires_a_public_https_endpoint_before_network_access() {
@@ -174,10 +202,149 @@ mod filehost_tests {
     fn filehost_location_is_resolved_from_the_upload_uri_and_checked() {
         let base = url::Url::parse("https://files.example/upload/path").unwrap();
         assert_eq!(
-            base.join("object/1").unwrap().as_str(),
+            resolve_location(&base, "object/1").unwrap().as_str(),
             "https://files.example/upload/object/1"
         );
         assert!(crate::checked_url("https://127.0.0.1/object").is_none());
+    }
+
+    #[test]
+    fn raw_filehost_post_sends_exact_bytes_headers_and_optional_accept_post() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut options, _) = listener.accept().unwrap();
+            let options_request = read_request(&mut options);
+            options.write_all(b"HTTP/1.1 204 No Content\r\nAccept-Post: application/octet-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            let (mut post, _) = listener.accept().unwrap();
+            let post_request = read_request(&mut post);
+            post.write_all(b"HTTP/1.1 201 Created\r\nLocation: https://files.example/files/1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            (options_request, post_request)
+        });
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .proxy(None)
+            .build();
+        let agent: ureq::Agent = config.into();
+        let endpoint = url::Url::parse(&format!("http://{address}/upload/path")).unwrap();
+        let result = post_filehost_request(
+            &agent,
+            &endpoint,
+            b"\0raw\xffbody",
+            "application/octet-stream",
+            "a\"b.bin",
+            true,
+        );
+        assert_eq!(result.unwrap(), "https://files.example/files/1");
+        let (options, post) = server.join().unwrap();
+        assert!(options.starts_with("OPTIONS /upload/path HTTP/1.1\r\n"));
+        assert!(post.starts_with("POST /upload/path HTTP/1.1\r\n"));
+        assert!(
+            post.to_ascii_lowercase()
+                .contains("content-type: application/octet-stream\r\n")
+        );
+        assert!(
+            post.to_ascii_lowercase()
+                .contains("content-disposition: attachment; filename=\"a_b.bin\"\r\n")
+        );
+        assert!(post.to_ascii_lowercase().contains("content-length: 9\r\n"));
+        assert!(!post.to_ascii_lowercase().contains("authorization:"));
+        assert!(post.ends_with("\r\n\r\n\0raw\u{fffd}body"));
+    }
+
+    #[test]
+    fn raw_filehost_post_skips_options_when_accept_post_check_is_off() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let request = read_request(&mut socket);
+            socket
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            request
+        });
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .proxy(None)
+            .build()
+            .into();
+        let endpoint = url::Url::parse(&format!("http://{address}/upload")).unwrap();
+        assert!(
+            post_filehost_request(
+                &agent,
+                &endpoint,
+                b"x",
+                "application/octet-stream",
+                "x.bin",
+                false
+            )
+            .is_err()
+        );
+        let request = server.join().unwrap();
+        assert!(request.starts_with("POST /upload HTTP/1.1\r\n"));
+        assert!(!request.to_ascii_lowercase().contains("authorization:"));
+    }
+
+    #[test]
+    fn raw_filehost_post_does_not_follow_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let request = read_request(&mut socket);
+            socket.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            request
+        });
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .proxy(None)
+            .build()
+            .into();
+        let endpoint = url::Url::parse(&format!("http://{address}/upload")).unwrap();
+        assert!(matches!(
+            post_filehost_request(&agent, &endpoint, b"x", "application/octet-stream", "x", false),
+            Err(UploadError::Rejected(message)) if message.contains("HTTP 307")
+        ));
+        assert!(
+            server
+                .join()
+                .unwrap()
+                .starts_with("POST /upload HTTP/1.1\r\n")
+        );
+    }
+
+    fn read_request(socket: &mut std::net::TcpStream) -> String {
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            headers.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let length = headers
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Content-Length: ")
+                    .or_else(|| line.strip_prefix("content-length: "))
+            })
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        headers.push_str(&String::from_utf8_lossy(&body));
+        headers
     }
 }
 
