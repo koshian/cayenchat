@@ -1037,6 +1037,7 @@
   "path_entry_save": "Save",
   "path_entry_replace_question": "Replace the existing file?",
   "path_entry_replace": "Replace",
+  "path_entry_replace_link": "The path you typed, {link}, is a link to this file. The file is replaced and the link stays.",
   "path_entry_empty": "Type a path.",
   "path_entry_relative": "Type a full path that starts with / or ~/.",
   "path_entry_missing": "There is no file or folder at this path.",

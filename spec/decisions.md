@@ -5737,6 +5737,12 @@ the original is never sent instead.
   existing item of the asked kind with an accepted extension. To save, its
   folder exists, and only a regular file is replaced, after a question. One path
   is entered even where several could be chosen.
+- A typed save path that is a link to a regular file answers with that file
+  (#1351): the question shows the file and says the typed link leads to it, and
+  every caller then writes over the file and keeps the link, whether it writes
+  in place (theme export, debug log) or renames over the path (settings
+  export). A link to nothing is asked about by its own path and passed on as
+  it is, as nothing there is lost.
 - **Not the portal alone:** GPUI's chooser there is only the XDG desktop
   portal, which needs a D-Bus session bus, the portal and a backend with a file
   chooser. Lightweight window managers, for example, may start none of them,

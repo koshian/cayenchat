@@ -77,6 +77,8 @@ struct Checked {
     path: PathBuf,
     /// Saving would replace what is there, so it is asked first.
     replaces: bool,
+    /// The typed path, when it is a link and `path` the file it leads to.
+    link: Option<PathBuf>,
 }
 
 /// Checks `typed` against what was asked for. A leading `~` is `home`. This
@@ -126,6 +128,7 @@ fn check(request: &Request, typed: &str, home: Option<&Path>) -> Result<Checked,
             Ok(Checked {
                 path,
                 replaces: false,
+                link: None,
             })
         }
         Request::Save { extension, .. } => {
@@ -145,16 +148,53 @@ fn check(request: &Request, typed: &str, home: Option<&Path>) -> Result<Checked,
             }
             // Only a regular file is written over: opening a FIFO for writing
             // blocks until someone reads it. Links are followed.
-            let replaces = match std::fs::metadata(&path) {
-                Ok(metadata) if metadata.is_file() => true,
+            match std::fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => {}
                 Ok(_) => return Err(Problem::NotFile),
-                // A link to nothing is still something that is there.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => path.is_symlink(),
+                // A link to nothing is still something that is there; it is
+                // asked about by its own path, as nothing is lost.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let replaces = path.is_symlink();
+                    return Ok(Checked {
+                        path,
+                        replaces,
+                        link: None,
+                    });
+                }
                 Err(error) => return Err(unreadable(error)),
-            };
-            Ok(Checked { path, replaces })
+            }
+            // A link to a file: the file is what is asked about and answered,
+            // so every caller writes over it the same way, whether it writes
+            // in place or renames over the path it gets (D112).
+            if !path.is_symlink() {
+                return Ok(Checked {
+                    path,
+                    replaces: true,
+                    link: None,
+                });
+            }
+            let target = std::fs::canonicalize(&path).map_err(unreadable)?;
+            Ok(Checked {
+                path: target,
+                replaces: true,
+                link: Some(path),
+            })
         }
     }
+}
+
+/// The lines under the question about replacing: the file written over and,
+/// when a link was typed, that it leads there.
+fn replace_details(checked: &Checked, i18n: &Localizer) -> Vec<String> {
+    let shown = |path: &Path| display::shown_line(&path.display().to_string(), None);
+    let mut lines = vec![shown(&checked.path)];
+    lines.extend(
+        checked
+            .link
+            .as_deref()
+            .map(|link| i18n.path_entry_replace_link(&shown(link))),
+    );
+    lines
 }
 
 /// Opens the dialog. The receiver gets the entered path, or `None` on Cancel;
@@ -217,7 +257,7 @@ struct PathEntry {
     problem: Option<String>,
     /// The path asked about before it is replaced. The question is part of
     /// this window: GPUI's own prompt on Linux takes no keys but Escape.
-    replacing: Option<PathBuf>,
+    replacing: Option<Checked>,
     /// Cancel of that question, which has the focus when it is asked.
     keep_focus: FocusHandle,
     /// The Kit's Escape ended a composition; its key is not for the window.
@@ -310,9 +350,10 @@ impl PathEntry {
                     Ok(Checked {
                         path,
                         replaces: false,
+                        ..
                     }) => this.finish(Some(path), window),
-                    Ok(Checked { path, .. }) => {
-                        this.replacing = Some(path);
+                    Ok(checked) => {
+                        this.replacing = Some(checked);
                         this.keep_focus.focus(window, cx);
                     }
                 }
@@ -414,8 +455,7 @@ impl PathEntry {
             .flex_col()
             .gap_2();
         let buttons = button_order::row(div().flex().justify_end().gap_2().p_4());
-        if let Some(path) = &self.replacing {
-            let path = display::shown_line(&path.display().to_string(), None);
+        if let Some(checked) = &self.replacing {
             return frame
                 .child(
                     body.child(
@@ -423,7 +463,7 @@ impl PathEntry {
                             .debug_selector(|| "path-entry-question".into())
                             .child(self.i18n.text(Key::PathEntryReplaceQuestion)),
                     )
-                    .child(path),
+                    .children(replace_details(checked, &self.i18n)),
                 )
                 .child(
                     buttons
@@ -432,7 +472,7 @@ impl PathEntry {
                                 .primary()
                                 .label(self.i18n.text(Key::PathEntryReplace))
                                 .on_click(cx.listener(|this, _, window, _| {
-                                    let path = this.replacing.take();
+                                    let path = this.replacing.take().map(|checked| checked.path);
                                     this.finish(path, window);
                                 })),
                         )
@@ -501,7 +541,10 @@ impl Render for PathEntry {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's `test` would take the place of `#[test]`.
-    use super::{Checked, Problem, Request, check};
+    use super::{Checked, Problem, Request, check, replace_details};
+    use crate::localization::Localizer;
+    use cayenchat_model::display;
+    use cayenchat_storage::Language;
     use gpui::{PathPromptFilter, PathPromptOptions, SharedString};
     use std::path::PathBuf;
 
@@ -540,7 +583,33 @@ mod tests {
     }
 
     fn checked(path: PathBuf, replaces: bool) -> Result<Checked, Problem> {
-        Ok(Checked { path, replaces })
+        Ok(Checked {
+            path,
+            replaces,
+            link: None,
+        })
+    }
+
+    #[test]
+    fn the_question_shows_the_file_replaced_and_the_link_typed() {
+        let i18n = Localizer::new(Language::English);
+        let plain = Checked {
+            path: PathBuf::from("/home/a/note.txt"),
+            replaces: true,
+            link: None,
+        };
+        assert_eq!(replace_details(&plain, &i18n), vec!["/home/a/note.txt"]);
+        let linked = Checked {
+            link: Some(PathBuf::from("/home/a/to\u{202e}file")),
+            ..plain
+        };
+        let lines = replace_details(&linked, &i18n);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "/home/a/note.txt");
+        // The link is shown as safely as the file is.
+        let link = display::shown_line("/home/a/to\u{202e}file", None);
+        assert_eq!(lines[1], i18n.path_entry_replace_link(&link));
+        assert!(!lines[1].contains('\u{202e}'));
     }
 
     #[test]
@@ -639,11 +708,27 @@ mod tests {
             Err(Problem::NotFile)
         );
 
+        // A link to a file answers with the file, and tells the link.
+        let note = std::fs::canonicalize(root.join("note.txt")).unwrap();
+        let through_link = |link: &str| {
+            Ok(Checked {
+                path: note.clone(),
+                replaces: true,
+                link: Some(root.join(link)),
+            })
+        };
         symlink(root.join("note.txt"), root.join("to-file")).unwrap();
+        assert_eq!(check_in(&at("to-file")), through_link("to-file"));
+        symlink("note.txt", root.join("relative")).unwrap();
+        assert_eq!(check_in(&at("relative")), through_link("relative"));
+        symlink(root.join("to-file"), root.join("to-link")).unwrap();
+        assert_eq!(check_in(&at("to-link")), through_link("to-link"));
+        symlink(root.join("note.txt"), root.join("linked.cayentheme")).unwrap();
         assert_eq!(
-            check_in(&at("to-file")),
-            checked(root.join("to-file"), true)
+            check(&save_request(Some("cayentheme")), &at("linked"), None),
+            through_link("linked.cayentheme")
         );
+        // A link to nothing is asked about as it is.
         symlink(root.join("gone"), root.join("dangling")).unwrap();
         assert_eq!(
             check_in(&at("dangling")),

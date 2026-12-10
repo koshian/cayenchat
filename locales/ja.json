@@ -1037,6 +1037,7 @@
   "path_entry_save": "保存",
   "path_entry_replace_question": "既存のファイルを上書きしますか?",
   "path_entry_replace": "上書き",
+  "path_entry_replace_link": "入力したパス {link} はこのファイルへのリンクです。上書きされるのはこのファイルで、リンクはそのまま残ります。",
   "path_entry_empty": "パスを入力してください。",
   "path_entry_relative": "/ か ~/ で始まる完全なパスを入力してください。",
   "path_entry_missing": "このパスにはファイルもフォルダーもありません。",
