@@ -196,7 +196,13 @@ server without GPUI. Its caller supplies the server root (or `/v1` root), model
 ID and optional bearer key; the existing local `Translator` remains the default
 path. It uses the API contract in D116, maps transport and response failures to
 fixed `Error` messages, and checks cancellation before and after the bounded
-HTTP operation.
+HTTP operation. The server address is gated where it is used
+(`openai::check_server_url`, D117): `https`, or `http` to this computer only;
+any other address sends nothing. `Translator::external` puts the backend behind
+the same worker, queue, cancellation and result clean-up as the local model,
+so every use of the `ui` crate's one shared translator (received messages,
+translate and send, the translation window with the copy helper, and
+`cayenslate`) follows the backend the settings choose (#1390).
 
 Local translation of messages (#1162, D098), without GPUI or IRC types
 (MPL-2.0): the PFML3 prompt as segments (`prompt`), the model file and its
@@ -307,6 +313,7 @@ goes through its gate; a change that cannot should say why.
 | Translation typed into the "translate and send" dialog | Reduced to one plain line (`strip_formatting`) when put in the field; refused when it starts with `/`; sent through `send_text`, the draft's own gate (`translate_dialog.rs`, D099) | Done (#1167) |
 | Translation in the translation window (several lines, experimental) | Each line of the model's answer through `display::shown_line` (`translate_pair.rs`); the original is the user's own text, tokenized without special tokens (`translate::prompt`); nothing reaches IRC from it | Done (#1171, D100) |
 | Text from other programs over the translation socket / `cayenslate` standard input (experimental) | Over 2000 bytes, not UTF-8 or empty is refused before the model sees it (`translate::ipc`); only the owner can connect (0700 directory and 0600 socket, or a pipe limited to the user's SID); nothing else is sent to the model; the translation goes to the terminal through `display::terminal_text` (controls, formatting codes and bidi controls removed, not cut), to the window through `translate_pair::shown_lines` | Done (#1179, D102) |
+| External translation server (address from the settings file, its answers) | The address through `translate::openai::check_server_url` in `OpenAiBackend` itself (`https`, `http` only to this computer, no user name, query or fragment): anything else sends nothing; the settings window and the chat window use the same check only to say why. Answers are checked and bounded in `OpenAiBackend::translate` and drawn through the same gates as the local model's (D116, D117) | Done (#1390) |
 | Clipboard | Copies use the retained text and `sender_prefix`; the connection diagnostics are server log lines and copy as such. Windows paste reads only `GlobalSize` bytes, requires an in-range UTF-16 NUL and an even, nonzero length, and caps text and metadata at 16 MiB | Done (#683) |
 
 ## Platform boundary

@@ -5918,3 +5918,55 @@ selection of this backend are the next step (#1390).
   operation, before any of its errors is reported; a running request may take
   up to its deadline to return before cancellation is observed. The backend
   has no GPUI dependency.
+
+## D117 — Choosing the external translation server in the settings (#1390)
+
+**Status:** Accepted (experimental)
+
+The translation group of the Experimental tab starts with "Translate with":
+this computer (the PLaMo 3 Translate model, the default and what older
+settings files read as) or an external OpenAI-compatible server (D116).
+
+- **Settings.** `Experimental.translation_backend` (`local` / `external`),
+  `translation_server_url` and `translation_server_model`, kept as typed
+  (trimmed). Like the other translation settings they belong to this machine:
+  a settings import leaves them as they are, so an import never starts sending
+  text to a server. "Restore Defaults" goes back to the local model.
+- **API key.** Saved and deleted with its own buttons straight into the
+  credential store (`SecretKey::TranslationServerKey`,
+  `translation/server/api-key`), moved with the other secrets when the store
+  changes. The field is emptied once saved and never shows a saved key. The
+  settings file holds only `translation_server_key_saved`, a note like the
+  upload token's (#642), so showing the tab never reads the store. The chat
+  window reads the key once per translator, on the store's thread, and the
+  translation worker waits for it when it first connects; a failed read is a
+  fixed error with nothing of the store's answer.
+- **HTTPS.** `openai::check_server_url` accepts `https`, and `http` only to
+  this computer (`localhost`, `127.0.0.0/8`, `::1`), with no user name,
+  password, query or fragment. `OpenAiBackend` applies it itself, so an
+  address read from a hand-edited file sends nothing; the settings window
+  names the problem under the fields, and the uses are not offered until the
+  address and a model ID are usable.
+- **No download.** With the external server the model list, the license and
+  the model choices of the uses are not shown; the switch, the languages,
+  the animation time and the copy helper are. The translation window has no
+  model button then. The text sent to the server is said in a warning line
+  above the fields. A build without the engine (FreeBSD, D098) can use the
+  server too; with the local choice it still says it has no engine.
+- **One shared backend.** `Translations::translator` makes the one translator
+  for the backend of the settings (`Translator::external` for the server), so
+  received messages, translate and send, the translation window (with the copy
+  helper) and `cayenslate` use the same queue, cancellation and result
+  clean-up as with the local model. The model a use names is ignored by the
+  server's translator, and releasing a model file does not touch it. A change
+  of the backend or of the server's address or model drops the translator:
+  what it ran or queued answers `Cancelled` and settles as for a removed
+  model. Saving or deleting the key does the same.
+- **Errors.** `Error::Server` (an address that is refused, no connection, no
+  answer in time, an HTTP error status such as a wrong key) and a reply for
+  another model are shown as "the translation server could not be reached or
+  refused the request"; `cayenslate` gets the reason `server`, also when the
+  server is not set up. The texts name no URL and no key.
+- **Not covered.** The model a server runs is not checked against PLaMo 3
+  Translate beyond its name in the reply; a server that is not PLaMo with its
+  chat template may translate badly or not at all (D116's contract).
