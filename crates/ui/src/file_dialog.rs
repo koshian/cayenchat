@@ -18,7 +18,7 @@ use crate::{
     ChatWindow, SettingsWindow,
     localization::{Key, Localizer},
     os_text::WindowOsText,
-    path_entry::{self, Request},
+    path_entry::{self, Request, Saving},
 };
 
 /// Whether a path is typed where the chooser does not open.
@@ -115,12 +115,15 @@ pub(crate) fn choose_paths<V: FileDialogHost>(
 }
 
 /// Asks where to save, starting in `directory`. A path chosen without
-/// `extension` gets it. `done` gets `None` when nothing was chosen.
+/// `extension` gets it. `saving` is what the caller does to a file already
+/// there, for the typed path's question about it. `done` gets `None` when
+/// nothing was chosen.
 pub(crate) fn choose_new_path<V: FileDialogHost>(
     window: AnyWindowHandle,
     directory: &Path,
     suggested_name: Option<&str>,
     extension: Option<&'static str>,
+    saving: Saving,
     cx: &mut Context<V>,
     done: impl FnOnce(&mut V, Option<PathBuf>, &mut Window, &mut Context<V>) + 'static,
 ) {
@@ -129,6 +132,7 @@ pub(crate) fn choose_new_path<V: FileDialogHost>(
             directory: directory.to_owned(),
             name: suggested_name.map(str::to_owned),
             extension,
+            saving,
         };
         (request, std::convert::identity as _)
     });
@@ -140,12 +144,9 @@ pub(crate) fn choose_new_path<V: FileDialogHost>(
         fallback,
         cx,
         move |this, path, window, cx| {
+            // A typed path has it already, so it is the path asked about.
             let path = path.map(|mut path| {
-                if let Some(extension) = extension
-                    && path.extension().is_none()
-                {
-                    path.set_extension(extension);
-                }
+                path_entry::add_extension(&mut path, extension);
                 path
             });
             done(this, path, window, cx)
@@ -410,6 +411,7 @@ mod tests {
             directory,
             name: Some("Cargo.toml".into()),
             extension: None,
+            saving: Saving::WritesOver,
         };
         let (host, mut field) = entry_for(request, cx);
         let done = |cx: &mut TestAppContext| host.read_with(cx, |host, _| host.done.clone());
@@ -441,6 +443,7 @@ mod tests {
             directory: PathBuf::from("/"),
             name: None,
             extension: None,
+            saving: Saving::WritesOver,
         };
         let (host, mut field) = entry_for(request, cx);
         field.update(|window, cx| window.mark_focused_input_text("あ", cx));

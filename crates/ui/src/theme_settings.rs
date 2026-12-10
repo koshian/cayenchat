@@ -7,7 +7,7 @@
 //! was edited since; imported themes are listed to apply or delete, and the
 //! current light or dark appearance can be exported.
 
-use crate::{file_dialog, localization::Key};
+use crate::{file_dialog, localization::Key, path_entry::Saving};
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -423,6 +423,8 @@ impl SettingsWindow {
             &directory,
             Some(&file_name),
             Some(THEME_EXTENSION),
+            // `std::fs::write` follows a link and writes over the file.
+            Saving::WritesOver,
             cx,
             move |this, path, _, cx| {
                 let Some(path) = path else {
