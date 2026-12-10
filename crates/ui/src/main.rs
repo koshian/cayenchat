@@ -99,6 +99,7 @@ mod shortcuts;
 mod signals;
 mod slider;
 mod splitter;
+mod system_info;
 mod theme;
 mod theme_settings;
 mod toolbar;
