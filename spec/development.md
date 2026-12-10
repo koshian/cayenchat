@@ -172,7 +172,9 @@ grid's GHSA-38c5-483c-4qqp) are absent, and unmaintained or unsound
 transitive crates pass on purpose. The weekly "OSV advisories" workflow
 (`.github/workflows/osv.yml`, also runnable by hand) scans `Cargo.lock` and
 `scripts/gpui-component-test.Cargo.lock` (the scratch tests of
-`vendor/gpui-component`, `scripts/test-gpui-component.sh`, #1245)
+`vendor/gpui-component`, `scripts/test-gpui-component.sh`, #1245) and
+`scripts/zed-xim-test.Cargo.lock` (the scratch tests of `vendor/zed-xim`,
+`scripts/test-zed-xim.sh`, run in CI on Linux, #1372)
 against OSV, which includes GHSA (it also scanned a separate GPUI 0.2.2
 workspace lock file until `vendor/gpui` was removed, #1144). It is not a pull request check, so a
 finding in a transitive GPUI dependency does not block unrelated changes. When
@@ -193,8 +195,13 @@ while a developer runs the scratch tests by hand. For the latter, update the
 lock through its usual path,
 `UPDATE_LOCK=1 UPDATE_ARGS="-p crate@old --precise x.y.z" scripts/test-gpui-component.sh`
 (naming the version, since the lock may hold several; a bare re-resolve can pick
-releases that need a newer rustc), and commit the new lock. If no update can
-remove it, record the finding and why it is accepted in the issue.
+releases that need a newer rustc), and commit the new lock. One listed only
+for `scripts/zed-xim-test.Cargo.lock` is a test-only crate of the zed-xim
+tests (such as `x11-dl`), run on the CI runner; its crates shared with the
+workspace always have `Cargo.lock`'s versions, so update the workspace first
+when needed, then run `UPDATE_LOCK=1 scripts/test-zed-xim.sh`, which
+re-resolves the test-only crates to their newest compatible release, and
+commit the new lock. If no update can remove it, record the finding and why it is accepted in the issue.
 
 OSV triage of 2026-11-18 (#1062; run on the lock files of #1059, 36 packages,
 39 reports: 22 in `Cargo.lock` and 17 in `vendor/gpui/Cargo.lock`, the GPUI
