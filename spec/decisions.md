@@ -5946,9 +5946,16 @@ the GPU environments that remain unverified.
 
 The GPUI-free translation worker accepts a `Device` preference. It attempts a
 GPU model load when `Gpu` is selected and retries on CPU if GPU initialization
-fails. It remembers a fallback per model until the preference is selected
-again, avoiding repeated failed GPU initialization after idle unload. The
-selected preference (`Translator::device`) and the loaded model's actual device
-(`Translator::active_device`) are separate. Changing preference takes effect
-on the next request; an already running request is not interrupted. Platform
-specific GPU build enablement and user settings remain follow-up work (#1393).
+or the context for a translation request fails. The worker retries that same
+request on CPU only for a GPU context initialization error; other inference
+errors are returned without retry. The GGUF hash is verified once before the
+GPU load and that verification covers its CPU context retry. It remembers a
+fallback per model only while the selection that started the GPU load remains
+current, avoiding
+repeated failed GPU initialization after idle unload without carrying an old
+attempt across a later selection. Cancellation before the CPU retry skips that
+load. The selected preference (`Translator::device`) and the loaded model's
+actual device (`Translator::active_device`) are separate. Changing preference
+takes effect on the next request; an already running request is not
+interrupted. Platform specific GPU build enablement and user settings remain
+follow-up work (#1393).
