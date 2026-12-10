@@ -1178,6 +1178,68 @@ fn casemapping_is_read_from_isupport_and_withdrawn_by_its_removal() {
     assert_eq!(read(":srv 001 alice :CASEMAPPING=ascii"), None);
 }
 
+#[test]
+fn filehost_isupport_tracks_both_spellings_and_withdrawals() {
+    let read = |line: &str| {
+        let message: IrcMessage = line.parse().unwrap();
+        advertised_filehost(&message)
+    };
+    assert_eq!(
+        read(":srv 005 alice FILEHOST=https://ignored.example/u :supported"),
+        None
+    );
+    assert_eq!(
+        read(":srv 005 alice soju.im/FILEHOST=https://soju.example/u :supported"),
+        Some(FileHostUpdate {
+            draft: None,
+            soju: Some(Some("https://soju.example/u".into()))
+        })
+    );
+    assert_eq!(
+        read(
+            ":srv 005 alice draft/FILEHOST=https://draft.example/u soju.im/FILEHOST=https://soju.example/u :supported"
+        ),
+        Some(FileHostUpdate {
+            draft: Some(Some("https://draft.example/u".into())),
+            soju: Some(Some("https://soju.example/u".into())),
+        })
+    );
+    assert_eq!(
+        read(":srv 005 alice -draft/FILEHOST :supported"),
+        Some(FileHostUpdate {
+            draft: Some(None),
+            soju: None
+        })
+    );
+}
+
+#[test]
+fn filehost_state_prefers_draft_and_falls_back_after_withdrawal() {
+    let mut state = FileHostState::default();
+    let update = |draft, soju| FileHostUpdate { draft, soju };
+    assert_eq!(
+        state.update(update(None, Some(Some("https://soju.example/u".into())))),
+        Some(Some("https://soju.example/u".into()))
+    );
+    assert_eq!(
+        state.update(update(Some(Some("https://draft.example/u".into())), None)),
+        Some(Some("https://draft.example/u".into()))
+    );
+    assert_eq!(
+        state.update(update(
+            None,
+            Some(Some("https://new-soju.example/u".into()))
+        )),
+        None
+    );
+    assert_eq!(
+        state.update(update(Some(None), None)),
+        Some(Some("https://new-soju.example/u".into()))
+    );
+    let reconnected = FileHostState::default();
+    assert_eq!(reconnected.active, None);
+}
+
 /// IRC lines reach the transcript during registration, and afterwards
 /// only while the UI asks for them.
 #[test]
