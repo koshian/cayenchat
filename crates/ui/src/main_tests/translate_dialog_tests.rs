@@ -2012,19 +2012,24 @@ fn open_server_chat<'a>(
     mut settings: Settings,
     key: Option<&str>,
 ) -> (Entity<ChatWindow>, &'a mut VisualTestContext) {
-    settings.experimental.translation_server_key_saved = key.is_some();
-    settings.experimental.translation_server_key_url = if key.is_some() {
-        settings.experimental.translation_server_url.clone()
-    } else {
-        String::new()
-    };
+    if key.is_some() {
+        settings.experimental.translation_server_key_saved = true;
+        settings.experimental.translation_server_key_url = settings
+            .experimental
+            .translation_server_url
+            .trim()
+            .to_owned();
+    }
     cx.update(|cx| {
         let store = crate::secrets::install_memory(cx);
         if let Some(key) = key {
             store
                 .set(
                     &cayenchat_storage::SecretKey::TranslationServerKey,
-                    &cayenchat_storage::Secret::new(key),
+                    &crate::translation::bind_key(
+                        settings.experimental.translation_server_url.trim(),
+                        key,
+                    ),
                 )
                 .unwrap();
         }
@@ -2139,33 +2144,147 @@ fn every_use_translates_with_the_external_server_without_a_model(cx: &mut TestAp
     assert_eq!(server.count(), 4, "one request for each use");
 }
 
+/// The settings window of `chat`, opened on `settings`.
+fn open_server_settings(
+    settings: &Settings,
+    cx: &mut VisualTestContext,
+) -> gpui::WindowHandle<crate::SettingsWindow> {
+    let owner = cx.update(|window, _| window.window_handle().downcast::<ChatWindow>().unwrap());
+    let settings = settings.clone();
+    let form =
+        cx.add_window(move |window, cx| crate::SettingsWindow::new(owner, settings, window, cx));
+    cx.run_until_parked();
+    form
+}
+
+/// Types `url` into the address field and `key` into the key field and
+/// presses "Save Key", as a person does; returns what the window says.
+fn save_key_in_settings(
+    form: gpui::WindowHandle<crate::SettingsWindow>,
+    url: &str,
+    key: &str,
+    cx: &mut VisualTestContext,
+) -> Option<String> {
+    form.update(cx, |form, _, cx| {
+        form.settings
+            .item_field("translation-server-url")
+            .unwrap()
+            .update(cx, |field, cx| field.set_text(url, cx));
+        form.translation_key
+            .update(cx, |field, cx| field.set_text(key, cx));
+        form.save_server_key(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    form.update(cx, |form, _, _| form.feedback.clone()).unwrap()
+}
+
 #[gpui::test]
-fn a_new_api_key_is_used_from_the_next_request(cx: &mut TestAppContext) {
+fn a_key_saved_in_the_settings_is_used_from_the_next_request(cx: &mut TestAppContext) {
     use cayenchat_translate::ipc::Command;
     let server = FakeServer::start();
-    let mut settings = server_settings(&server.url);
+    let settings = server_settings(&server.url);
+    let _file = crate::settings_file::TestFile::with(&settings);
     let (chat, cx) = open_server_chat(cx, settings.clone(), None);
     ipc_answer(&chat, Command::Translate(ipc_request("一")), cx).unwrap();
     assert!(
         !server.last().0.contains("Authorization"),
         "no key, no header"
     );
+    // The first key, saved in the settings window: used at once, without
+    // a restart.
+    let form = open_server_settings(&settings, cx);
+    save_key_in_settings(form, &server.url, "sk-first", cx);
+    ipc_answer(&chat, Command::Translate(ipc_request("二")), cx).unwrap();
+    assert!(server.last().0.contains("Bearer sk-first"));
+    // And a new one from the next request.
+    save_key_in_settings(form, &server.url, "sk-new", cx);
+    ipc_answer(&chat, Command::Translate(ipc_request("三")), cx).unwrap();
+    assert!(server.last().0.contains("Bearer sk-new"));
+    // Deleted: no header any more.
+    form.update(cx, |form, _, cx| form.delete_server_key(cx))
+        .unwrap();
+    cx.run_until_parked();
+    ipc_answer(&chat, Command::Translate(ipc_request("四")), cx).unwrap();
+    assert!(!server.last().0.contains("Authorization"));
+}
+
+#[gpui::test]
+fn a_key_is_only_saved_for_an_address_that_can_be_used_and_only_sent_there(
+    cx: &mut TestAppContext,
+) {
+    use cayenchat_storage::SecretKey;
+    use cayenchat_translate::ipc::Command;
+    let (one, two) = (FakeServer::start(), FakeServer::start());
+    let settings = server_settings(&two.url);
+    let _file = crate::settings_file::TestFile::with(&settings);
+    let (chat, cx) = open_server_chat(cx, settings.clone(), Some("sk-two"));
+    let form = open_server_settings(&settings, cx);
+    let stored = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| crate::secrets::store(cx))
+            .get(&SecretKey::TranslationServerKey)
+            .unwrap()
+            .unwrap()
+            .expose()
+            .to_owned()
+    };
+    let before = stored(cx);
+    // An address the settings refuse: neither the key nor the address is
+    // saved.
+    let rejected = format!("{}?api_key=x", one.url);
+    let said = save_key_in_settings(form, &rejected, "sk-new", cx);
+    assert!(said.is_some_and(|said| !said.contains("sk-new")));
+    assert_eq!(stored(cx), before);
+    let file = crate::settings_file::load().unwrap().unwrap();
+    assert_eq!(file.experimental.translation_server_url, two.url);
+    // Back at the address the old key was saved for: that key goes there,
+    // never the one typed for the rejected address.
+    ipc_answer(&chat, Command::Translate(ipc_request("一")), cx).unwrap();
+    let headers = two.last().0;
+    assert!(headers.contains("Bearer sk-two"), "{headers}");
+    assert!(!headers.contains("sk-new"));
+
+    // Saved for a usable address: the address is saved with it and the
+    // chat window translates there with that key.
+    save_key_in_settings(form, &one.url, "sk-one", cx);
+    let file = crate::settings_file::load().unwrap().unwrap();
+    assert_eq!(file.experimental.translation_server_url, one.url);
+    assert_eq!(file.experimental.translation_server_key_url, one.url);
+    ipc_answer(&chat, Command::Translate(ipc_request("二")), cx).unwrap();
+    assert!(one.last().0.contains("Bearer sk-one"));
+    // Moved to the other address afterwards: no key goes there.
+    let mut moved = settings.clone();
+    moved.experimental = file.experimental.clone();
+    moved.experimental.translation_server_url = two.url.clone();
+    chat.update(cx, |chat, cx| {
+        chat.apply_translation_settings(&moved.experimental, cx)
+    });
+    let asked = two.count();
+    ipc_answer(&chat, Command::Translate(ipc_request("三")), cx).unwrap();
+    assert_eq!(two.count(), asked + 1);
+    assert!(!two.last().0.contains("Authorization"));
+}
+
+#[gpui::test]
+fn a_key_stored_for_another_address_is_not_sent(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::Command;
+    // The note in the settings says a key is saved for this address, but
+    // the store holds one saved with another: the store decides.
+    let server = FakeServer::start();
+    let mut settings = server_settings(&server.url);
+    settings.experimental.translation_server_key_saved = true;
+    settings.experimental.translation_server_key_url = server.url.clone();
+    let (chat, cx) = open_server_chat(cx, settings, None);
     cx.update(|_, cx| {
         crate::secrets::store(cx)
             .set(
                 &cayenchat_storage::SecretKey::TranslationServerKey,
-                &cayenchat_storage::Secret::new("sk-new"),
+                &crate::translation::bind_key("https://elsewhere.example/v1", "sk-other"),
             )
             .unwrap();
     });
-    settings.experimental.translation_server_key_saved = true;
-    settings.experimental.translation_server_key_url = server.url.clone();
-    chat.update(cx, |chat, cx| {
-        chat.apply_translation_settings(&settings.experimental, cx);
-        chat.translation_key_changed();
-    });
-    ipc_answer(&chat, Command::Translate(ipc_request("二")), cx).unwrap();
-    assert!(server.last().0.contains("Bearer sk-new"));
+    ipc_answer(&chat, Command::Translate(ipc_request("一")), cx).unwrap();
+    assert!(!server.last().0.contains("Authorization"));
 }
 
 #[gpui::test]

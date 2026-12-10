@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use cayenchat_storage::{CredentialError, Secret, SecretKey, TranslationBackend};
+use cayenchat_storage::{CredentialError, SecretKey, TranslationBackend};
 use cayenchat_translate::download::{self, DownloadError, Phase, Progress};
 use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
 use cayenchat_translate::openai::{self, ServerUrlError};
@@ -158,9 +158,22 @@ fn size_text(bytes: u64) -> String {
 /// What keeps the external server of `settings` from being used, if
 /// anything: the same check the chat window and the backend make
 /// (`translation::Server::is_set_up`, `openai::check_server_url`).
+/// What is wrong with the address first, so it can be fixed before the
+/// model ID is typed.
 fn server_problem(settings: &cayenchat_storage::Experimental) -> Option<Key> {
-    let url = settings.translation_server_url.trim();
-    if url.is_empty() || settings.translation_server_model.trim().is_empty() {
+    url_problem(&settings.translation_server_url).or_else(|| {
+        settings
+            .translation_server_model
+            .trim()
+            .is_empty()
+            .then_some(Key::TranslationServerNotSetUp)
+    })
+}
+
+/// What keeps the server address `url` from being used, if anything.
+fn url_problem(url: &str) -> Option<Key> {
+    let url = url.trim();
+    if url.is_empty() {
         return Some(Key::TranslationServerNotSetUp);
     }
     match openai::check_server_url(url) {
@@ -605,7 +618,9 @@ impl SettingsWindow {
             .keywords([i18n.text(Key::TranslationBackendExternal)]),
         ];
         items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATION_SERVER, this));
-        if let Some(problem) = server_problem(&self.settings.values.experimental) {
+        // From what was saved, which is what translates: the text fields
+        // are read into the settings only when they are saved.
+        if let Some(problem) = server_problem(&self.saved.experimental) {
             items.push(
                 element_item(this, move |this, _, cx| {
                     div()
@@ -632,29 +647,17 @@ impl SettingsWindow {
     fn server_key_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = settings_theme::palette(cx);
         let i18n = &self.i18n;
-        // From the note: showing the row never reads the store (#642).
-        let has_saved = self
-            .settings
-            .values
-            .experimental
-            .translation_server_key_saved;
-        let saved = has_saved
-            && self
-                .settings
-                .values
-                .experimental
-                .translation_server_key_url
-                .trim()
-                == self
-                    .settings
-                    .values
-                    .experimental
-                    .translation_server_url
-                    .trim();
-        let state = if saved {
-            Key::TranslationServerKeySaved
-        } else {
-            Key::TranslationServerKeyNone
+        // From the note: showing the row never reads the store (#642). And
+        // from what was saved, as for the address above.
+        let saved = &self.saved.experimental;
+        let key_url = crate::translation::key_url(saved);
+        let has_saved = key_url.is_some();
+        let state = match key_url {
+            None => Key::TranslationServerKeyNone,
+            Some(url) if url == saved.translation_server_url.trim() => {
+                Key::TranslationServerKeySaved
+            }
+            Some(_) => Key::TranslationServerKeyOtherAddress,
         };
         div()
             .flex()
@@ -663,6 +666,9 @@ impl SettingsWindow {
             .child(
                 div()
                     .debug_selector(|| "translation-server-key-state".into())
+                    // Wrapped at the field's width: the longer state would
+                    // widen the row past the window.
+                    .max_w(px(crate::settings_items::TEXT_FIELD_WIDTH))
                     .text_color(theme.text_secondary)
                     .child(i18n.text(state)),
             )
@@ -696,32 +702,31 @@ impl SettingsWindow {
     /// Writes the note of a saved key to the settings file and, once that
     /// worked, to the form and the copy this window saved, like the note of
     /// an upload token.
-    fn note_server_key(&mut self, saved: bool) -> Result<(), String> {
-        let mut file = settings_file::load()?.unwrap_or_else(|| self.settings.values.clone());
-        if saved {
-            file.experimental.translation_server_key_url =
-                file.experimental.translation_server_url.trim().to_owned();
-        } else {
-            file.experimental.translation_server_key_url.clear();
-        }
-        if file.experimental.translation_server_key_saved != saved {
-            file.experimental.translation_server_key_saved = saved;
-        }
+    /// Writes the note of a key saved for the address `key_url` (`None`: the
+    /// key was deleted) to the settings file. A key is saved for the address
+    /// in the field, so that address is saved with it. Once that worked, the
+    /// form and the copy this window saved take both, like the note of an
+    /// upload token.
+    fn note_server_key(&mut self, key_url: Option<String>) -> Result<(), String> {
+        let mut file = settings_file::load()?.unwrap_or_else(|| self.saved.clone());
+        let note = |experimental: &mut cayenchat_storage::Experimental| {
+            experimental.translation_server_key_saved = key_url.is_some();
+            experimental.translation_server_key_url = key_url.clone().unwrap_or_default();
+            if let Some(url) = &key_url {
+                experimental.translation_server_url = url.clone();
+            }
+        };
+        note(&mut file.experimental);
         settings_file::save(&file)?;
-        self.settings
-            .values
-            .experimental
-            .translation_server_key_saved = saved;
-        self.settings.values.experimental.translation_server_key_url =
-            file.experimental.translation_server_key_url.clone();
-        self.saved.experimental.translation_server_key_saved = saved;
-        self.saved.experimental.translation_server_key_url =
-            file.experimental.translation_server_key_url;
+        note(&mut self.settings.values.experimental);
+        note(&mut self.saved.experimental);
         Ok(())
     }
 
-    /// Writes the typed API key to the credential store; the chat window
-    /// reads it again for the next request.
+    /// Writes the typed API key to the credential store, together with the
+    /// address in the field, which must be one that can be used: the key is
+    /// only ever sent to that address. The chat window reads it again for
+    /// the next request.
     pub(crate) fn save_server_key(&mut self, cx: &mut Context<Self>) {
         let key = self.translation_key.read(cx).text().trim().to_owned();
         if key.is_empty() {
@@ -729,23 +734,36 @@ impl SettingsWindow {
             cx.notify();
             return;
         }
+        let url = self
+            .settings
+            .item_field("translation-server-url")
+            .map(|field| field.read(cx).text().trim().to_owned())
+            .unwrap_or_default();
+        if let Some(problem) = url_problem(&url) {
+            // Nothing is written: not the key, and not the address.
+            self.feedback = Some(self.i18n.text(problem));
+            cx.notify();
+            return;
+        }
+        let secret = crate::translation::bind_key(&url, &key);
         let writing = secrets::run(cx, move |store| {
-            store.set(&SecretKey::TranslationServerKey, &Secret::new(key))
+            store.set(&SecretKey::TranslationServerKey, &secret)
         });
-        self.server_key_written(writing, true, cx);
+        self.server_key_written(writing, Some(url), cx);
     }
 
     pub(crate) fn delete_server_key(&mut self, cx: &mut Context<Self>) {
         let deleting = secrets::run(cx, |store| store.delete(&SecretKey::TranslationServerKey));
-        self.server_key_written(deleting, false, cx);
+        self.server_key_written(deleting, None, cx);
     }
 
     fn server_key_written(
         &mut self,
         writing: impl Future<Output = Option<Result<(), CredentialError>>> + 'static,
-        saved: bool,
+        key_url: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let saved = key_url.is_some();
         self.store_wait(cx);
         cx.spawn(async move |this, cx| {
             let result = writing.await.unwrap_or_else(|| Err(secrets::stopped()));
@@ -757,7 +775,7 @@ impl SettingsWindow {
                             this.translation_key
                                 .update(cx, |field, cx| field.set_text("", cx));
                         }
-                        let noted = this.note_server_key(saved);
+                        let noted = this.note_server_key(key_url);
                         this.feedback = Some(match noted {
                             Ok(()) => this.i18n.text(if saved {
                                 Key::TranslationServerKeySavedFeedback
@@ -766,9 +784,13 @@ impl SettingsWindow {
                             }),
                             Err(error) => error,
                         });
-                        let _ = this
-                            .owner
-                            .update(cx, |owner, _, _| owner.translation_key_changed());
+                        // Also when the note failed: the next request reads
+                        // the store again, and the key there is only sent to
+                        // the address saved with it.
+                        let experimental = this.saved.experimental.clone();
+                        let _ = this.owner.update(cx, |owner, _, cx| {
+                            owner.translation_key_changed(&experimental, cx)
+                        });
                     }
                     Err(error) => this.feedback = Some(secrets::error_text(&this.i18n, &error)),
                 }
@@ -1679,20 +1701,28 @@ mod tests {
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, true);
         let file = TestFile::with(&form.read_with(cx, |form, _| form.settings.values.clone()));
         const KEY: &str = "sk-Zq7vK2xW9pLm4Rt8";
+        const URL: &str = "https://translate.example/v1";
+        let store = cx.update(|_, cx| crate::secrets::store(cx));
+        // Without an address the key could be used for, it is not saved.
         form.update(cx, |form, cx| {
             form.translation_key
                 .update(cx, |field, cx| field.set_text(KEY, cx));
             form.save_server_key(cx);
         });
         cx.run_until_parked();
-        let store = cx.update(|_, cx| crate::secrets::store(cx));
+        assert!(!store.contains(&SecretKey::TranslationServerKey).unwrap());
+        form.update(cx, |form, cx| {
+            form.settings
+                .item_field("translation-server-url")
+                .unwrap()
+                .update(cx, |field, cx| field.set_text(URL, cx));
+            form.save_server_key(cx);
+        });
+        cx.run_until_parked();
+        // With the address it is for.
         assert_eq!(
-            store
-                .get(&SecretKey::TranslationServerKey)
-                .unwrap()
-                .unwrap()
-                .expose(),
-            KEY
+            store.get(&SecretKey::TranslationServerKey).unwrap(),
+            Some(crate::translation::bind_key(URL, KEY))
         );
         form.read_with(cx, |form, cx| {
             assert!(

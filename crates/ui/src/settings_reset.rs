@@ -14,8 +14,10 @@ use crate::{SettingsTab, SettingsWindow, os_text::WindowOsText, settings_theme};
 fn experimental_defaults(current: &Settings) -> Experimental {
     Experimental {
         translation_set_up: current.experimental.translation_set_up,
-        // The key stays in the store, and so does the note of it.
+        // The key stays in the store, and so does the note of it, with the
+        // address it was saved for.
         translation_server_key_saved: current.experimental.translation_server_key_saved,
+        translation_server_key_url: current.experimental.translation_server_key_url.clone(),
         ..Experimental::default()
     }
 }

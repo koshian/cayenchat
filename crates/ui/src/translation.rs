@@ -14,14 +14,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::Duration;
 
 use cayenchat_app::Selection;
 use cayenchat_model::{ConversationId, display};
 use cayenchat_storage::{
-    CredentialError, Experimental, Secret, SecretKey, TranslationBackend, TranslationModel,
-    TranslationTarget,
+    Experimental, Secret, SecretKey, TranslationBackend, TranslationModel, TranslationTarget,
 };
 #[cfg(not(test))]
 use cayenchat_translate::model::ModelStore;
@@ -109,7 +108,16 @@ pub(crate) struct Server {
     pub(crate) url: String,
     pub(crate) model: String,
     usable: bool,
-    key_saved: bool,
+    /// The address the saved API key was saved for, if one is saved.
+    key_url: Option<String>,
+}
+
+/// The address the saved API key of the settings is for, `None` without a
+/// saved key.
+pub(crate) fn key_url(settings: &Experimental) -> Option<String> {
+    settings
+        .translation_server_key_saved
+        .then(|| settings.translation_server_key_url.trim().to_owned())
 }
 
 impl Server {
@@ -123,9 +131,7 @@ impl Server {
                 url,
                 model,
                 usable,
-                key_saved: settings.translation_server_key_saved
-                    && settings.translation_server_key_url.trim()
-                        == settings.translation_server_url.trim(),
+                key_url: key_url(settings),
             }
         })
     }
@@ -133,6 +139,12 @@ impl Server {
     /// Whether it can be asked: an address the backend accepts and a model.
     pub(crate) fn is_set_up(&self) -> bool {
         self.usable
+    }
+
+    /// Whether the saved key goes to it: only to the address it was saved
+    /// for, never to one the address was changed to afterwards.
+    fn sends_key(&self) -> bool {
+        self.key_url.as_deref() == Some(self.url.as_str())
     }
 }
 
@@ -338,10 +350,12 @@ impl Translations {
         true
     }
 
-    /// The API key of the server was saved or deleted: the next request
-    /// reads it again. What runs with the old key is cancelled.
-    pub(crate) fn key_changed(&mut self) {
-        if self.server.is_some() {
+    /// The API key of the server was saved (for the address `key_url`) or
+    /// deleted (`None`): the next request reads it again. What runs with the
+    /// old key is cancelled.
+    pub(crate) fn key_changed(&mut self, key_url: Option<String>) {
+        if let Some(server) = &mut self.server {
+            server.key_url = key_url;
             self.translator = None;
         }
     }
@@ -616,49 +630,51 @@ impl Translations {
 /// display gate, [`display::shown_line`]).
 const SHOWN_LIMIT: usize = 1000;
 
-/// A translator for `server`. Key reads use a dedicated background thread;
-/// failed reads are retried when the worker reconnects for the next request.
+/// What the credential store holds for the API key saved for `url`: the
+/// address and the key, so the key cannot be taken for another address,
+/// whatever the settings file says.
+pub(crate) fn bind_key(url: &str, key: &str) -> Secret {
+    Secret::new(format!("{url}\n{key}"))
+}
+
+/// The key in `secret` if it was saved for `url`.
+fn key_for<'a>(secret: &'a Secret, url: &str) -> Option<&'a str> {
+    let (saved_for, key) = secret.expose().split_once('\n')?;
+    (saved_for == url && !key.is_empty()).then_some(key)
+}
+
+/// A translator for `server`. Without a key saved for its address, nothing
+/// is read from the store. With one, the key is read each time the worker
+/// connects, through the store thread (D087), so a failed read is tried
+/// again with the next request, and it is sent only if it was saved for this
+/// address.
 fn server_translator(server: &Server, cx: &App) -> Translator {
-    let Server {
-        url,
-        model,
-        key_saved,
-        ..
-    } = server.clone();
-    if !key_saved {
+    let sends_key = server.sends_key();
+    let Server { url, model, .. } = server.clone();
+    if !sends_key {
         return Translator::external(move |_| {
             Ok(openai::OpenAiBackend::new(&url, model.clone(), None))
         });
     }
-    let store = crate::secrets::store(cx);
-    let (sent, requests) = mpsc::channel::<mpsc::Sender<Result<Option<Secret>, CredentialError>>>();
-    let _ = std::thread::Builder::new()
-        .name("translation-key-reader".into())
-        .spawn(move || {
-            while let Ok(reply) = requests.recv() {
-                let _ = reply.send(store.get(&SecretKey::TranslationServerKey));
-            }
-        });
+    let reader = crate::secrets::Reader::new(cx);
     Translator::external(move |cancel| {
-        let (reply, result) = mpsc::channel();
-        sent.send(reply).map_err(|_| Error::Server)?;
+        let mut reading = reader.get(SecretKey::TranslationServerKey);
         let secret = loop {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            match result.recv_timeout(Duration::from_millis(50)) {
-                Ok(Ok(secret)) => break secret.filter(|secret| !secret.is_empty()),
-                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(Error::Server);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            match reading.try_recv() {
+                Ok(Some(Ok(secret))) => break secret,
+                // The read failed, or the store thread is gone.
+                Ok(Some(Err(_))) | Err(_) => return Err(Error::Server),
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             }
         };
-        Ok(openai::OpenAiBackend::new(
-            &url,
-            model.clone(),
-            secret.map(|secret| secret.expose().to_owned()),
-        ))
+        let key = secret
+            .as_ref()
+            .and_then(|secret| key_for(secret, &url))
+            .map(str::to_owned);
+        Ok(openai::OpenAiBackend::new(&url, model.clone(), key))
     })
 }
 
@@ -740,9 +756,15 @@ impl ChatWindow {
     }
 
     /// The API key of the translation server was saved or deleted in the
-    /// settings window: the next request uses the new one.
-    pub(crate) fn translation_key_changed(&mut self) {
-        self.translation.key_changed();
+    /// settings window, which saved `settings` with the note of it (and the
+    /// address the key is for): the next request uses the new key.
+    pub(crate) fn translation_key_changed(
+        &mut self,
+        settings: &Experimental,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_translation_settings(settings, cx);
+        self.translation.key_changed(key_url(settings));
     }
 
     /// A model file was downloaded or deleted in the settings window.
@@ -1015,9 +1037,23 @@ mod tests {
             translation_server_key_url: "https://one.example/v1".into(),
             ..Experimental::default()
         };
-        assert!(Server::of(&settings).unwrap().key_saved);
+        assert!(Server::of(&settings).unwrap().sends_key());
         settings.translation_server_url = "https://one.example:8443/v1".into();
-        assert!(!Server::of(&settings).unwrap().key_saved);
+        assert!(!Server::of(&settings).unwrap().sends_key());
+    }
+
+    #[test]
+    fn the_stored_key_is_only_given_for_the_address_it_was_saved_with() {
+        let secret = super::bind_key("https://one.example/v1", "sk-one");
+        assert_eq!(
+            super::key_for(&secret, "https://one.example/v1"),
+            Some("sk-one")
+        );
+        assert_eq!(super::key_for(&secret, "https://two.example/v1"), None);
+        assert_eq!(super::key_for(&secret, "https://one.example"), None);
+        // A key stored without an address is never sent.
+        let bare = cayenchat_storage::Secret::new("sk-one");
+        assert_eq!(super::key_for(&bare, "https://one.example/v1"), None);
     }
 
     fn started(translations: &mut Translations, key: Key) -> CancelToken {
