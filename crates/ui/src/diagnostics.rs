@@ -199,9 +199,10 @@ struct StderrLogger;
 /// Crates that handle credentials or authenticated requests. Their debug
 /// output describes requests, raw IRC commands and credential entries, so it
 /// stays off even with `RUST_LOG=trace`; warnings and errors still appear.
-const QUIET_TARGETS: [&str; 9] = [
+const QUIET_TARGETS: [&str; 10] = [
     "irc",
     "ureq",
+    "ureq_proto",
     "keyring_core",
     "rustls",
     "keyring",
@@ -412,6 +413,7 @@ mod tests {
     #[test]
     fn credential_and_http_crates_are_quiet() {
         assert!(quiet("ureq::run"));
+        assert!(quiet("ureq_proto::util"));
         assert!(quiet("keyring_core"));
         assert!(quiet("keyring"));
         assert!(!quiet("gpui::window"));

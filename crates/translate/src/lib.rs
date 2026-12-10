@@ -25,6 +25,7 @@
 pub mod download;
 pub mod ipc;
 pub mod model;
+pub mod openai;
 pub mod prompt;
 
 mod entities;
@@ -229,6 +230,8 @@ pub enum Error {
     /// The model file does not match the SHA-256 of its [`ModelSpec`]: it is
     /// damaged or was replaced. It was not loaded and not deleted (#1205).
     ModelDamaged,
+    /// The server answered for a different model than the one requested.
+    ModelMismatch,
 }
 
 impl fmt::Display for Error {
@@ -244,6 +247,9 @@ impl fmt::Display for Error {
                 "the model file does not match its official SHA-256; delete it in the \
                  translation settings and download it again",
             ),
+            Error::ModelMismatch => {
+                f.write_str("the translation server answered for a different model")
+            }
         }
     }
 }

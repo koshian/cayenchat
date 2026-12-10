@@ -349,6 +349,7 @@ impl From<&Error> for Reason {
             Error::BadInput => Reason::BadInput,
             Error::Cancelled => Reason::Cancelled,
             Error::Engine(_) => Reason::Engine,
+            Error::ModelMismatch => Reason::Engine,
             Error::ModelDamaged => Reason::ModelDamaged,
         }
     }
