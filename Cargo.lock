@@ -948,7 +948,7 @@ checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
 name = "cayenchat-app"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "cayenchat-model",
  "jiff",
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "cayenchat-irc-core"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "base64 0.22.1",
  "cayenchat-model",
@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "cayenchat-media"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "cayenchat-model",
  "crc32fast",
@@ -996,14 +996,14 @@ dependencies = [
 
 [[package]]
 name = "cayenchat-model"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "cayenchat-storage"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "base64 0.22.1",
  "cayenchat-model",
@@ -1023,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "cayenchat-translate"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "libc",
  "llama-cpp-2",
@@ -1037,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "cayenchat-ui"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "ashpd 0.11.1",
  "block2 0.6.2",
@@ -1086,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "cayenchat-upload"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "cayenchat-media",
  "cayenchat-model",
