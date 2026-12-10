@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use super::{ChatWindow, Worker};
+use cayenchat_irc_core::Event;
+use cayenchat_model::{ConversationId, NetworkId};
+use gpui::{TestAppContext, VisualTestContext};
+
+fn id(chat: &ChatWindow, name: &str) -> ConversationId {
+    chat.state.channel_id(NetworkId(1), name).unwrap()
+}
+
+/// Opens the channel menu on `name` and chooses Remove.
+fn ask_to_remove(
+    chat: &mut ChatWindow,
+    name: &str,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<ChatWindow>,
+) {
+    chat.channel_menu = Some(crate::ChannelMenu {
+        position: gpui::point(gpui::px(0.), gpui::px(0.)),
+        network: NetworkId(1),
+        conversation: id(chat, name),
+        channel: name.into(),
+        joined: false,
+        private: false,
+        grouped: false,
+        groups_open: false,
+    });
+    chat.open_remove_channel_prompt(window, cx);
+    assert!(chat.channel_menu.is_none());
+}
+
+fn new_chat<'a>(
+    cx: &'a mut TestAppContext,
+    channels: &str,
+) -> (
+    gpui::Entity<ChatWindow>,
+    &'a mut VisualTestContext,
+    crate::settings_file::TestFile,
+) {
+    crate::support::install_test_globals(cx);
+    let settings = crate::settings_with_channels(channels);
+    let file = crate::settings_file::TestFile::with(&settings);
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    (chat, cx, file)
+}
+
+fn file_channels() -> String {
+    crate::settings_file::load()
+        .unwrap()
+        .unwrap()
+        .selected_profile()
+        .unwrap()
+        .channels
+        .clone()
+}
+
+#[gpui::test]
+fn the_auto_join_choice_is_offered_only_for_listed_channels(cx: &mut TestAppContext) {
+    let (chat, cx, _file) = new_chat(cx, "#a,-#B,#c");
+    chat.update_in(cx, |chat, window, cx| {
+        chat.state
+            .set_status(NetworkId(1), cayenchat_app::ConnectionStatus::Registered);
+        // A switched-off entry is not in the tree until joined by hand.
+        for name in ["#B", "#d"] {
+            chat.state.joined_channel(NetworkId(1), name);
+            chat.state.parted_channel(NetworkId(1), name);
+        }
+        // Listed off counts as listed.
+        ask_to_remove(chat, "#B", window, cx);
+        let prompt = chat.remove_channel_prompt.as_ref().unwrap();
+        assert!(prompt.listed && !prompt.drop_auto_join);
+        chat.close_remove_channel_prompt(window, cx);
+        assert!(chat.state.channel_id(NetworkId(1), "#B").is_some());
+
+        ask_to_remove(chat, "#d", window, cx);
+        assert!(!chat.remove_channel_prompt.as_ref().unwrap().listed);
+        // The tick of an unlisted channel cannot change the list.
+        chat.toggle_remove_channel_auto_join(cx);
+        chat.confirm_remove_channel_prompt(window, cx);
+        assert!(chat.remove_channel_prompt.is_none());
+        assert!(chat.state.channel_id(NetworkId(1), "#d").is_none());
+    });
+    assert_eq!(file_channels(), "#a,-#B,#c");
+
+    chat.update_in(cx, |chat, window, cx| {
+        // Unticked: the channel leaves the tree but stays listed.
+        ask_to_remove(chat, "#a", window, cx);
+        chat.confirm_remove_channel_prompt(window, cx);
+        assert!(chat.state.channel_id(NetworkId(1), "#a").is_none());
+        // Ticked: the entry is taken out, not switched off.
+        ask_to_remove(chat, "#B", window, cx);
+        chat.toggle_remove_channel_auto_join(cx);
+        chat.confirm_remove_channel_prompt(window, cx);
+        assert!(chat.state.channel_id(NetworkId(1), "#B").is_none());
+        assert_eq!(chat.saved.selected_profile().unwrap().channels, "#a,#c");
+    });
+    assert_eq!(file_channels(), "#a,#c");
+
+    // A failed save keeps the question and the channel.
+    crate::settings_file::fail_saves(true);
+    chat.update_in(cx, |chat, window, cx| {
+        ask_to_remove(chat, "#c", window, cx);
+        chat.toggle_remove_channel_auto_join(cx);
+        chat.confirm_remove_channel_prompt(window, cx);
+        assert!(chat.remove_channel_prompt.as_ref().unwrap().error.is_some());
+        assert!(chat.state.channel_id(NetworkId(1), "#c").is_some());
+        chat.close_remove_channel_prompt(window, cx);
+    });
+    crate::settings_file::fail_saves(false);
+}
+
+#[gpui::test]
+fn removing_a_joined_channel_parts_it_and_forgets_its_place(cx: &mut TestAppContext) {
+    let (chat, cx, _file) = new_chat(cx, "#a,#b");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config =
+        cayenchat_irc_core::ConnectionConfig::tls("127.0.0.1".into(), "me".into(), Vec::new());
+    config.port = listener.local_addr().unwrap().port();
+    config.use_tls = false;
+    let connection = cayenchat_irc_core::Connection::connect(config.clone()).unwrap();
+    chat.update(cx, |chat, cx| {
+        let session = chat.sessions.get_mut(&NetworkId(1)).unwrap();
+        session.irc = Some(connection);
+        session.active_config = Some(config);
+        chat.handle_events(
+            NetworkId(1),
+            vec![
+                Event::Registered {
+                    nickname: "me".into(),
+                },
+                Event::Joined {
+                    channel: "#a".into(),
+                },
+                Event::Joined {
+                    channel: "#c".into(),
+                },
+            ],
+            Worker::Running,
+            cx,
+        );
+    });
+    chat.update_in(cx, |chat, window, cx| {
+        let c = id(chat, "#c");
+        chat.state
+            .move_conversation(c, cayenchat_app::MoveTo::First);
+        let group = chat.state.create_group("g").unwrap();
+        assert!(chat.state.move_to_group(c, group, None));
+        chat.state
+            .dispatch(cayenchat_app::Command::SelectChannel(c));
+        chat.save_channel_layout(Some(NetworkId(1)), cx);
+        assert!(
+            chat.state
+                .channel_order(NetworkId(1))
+                .contains(&"#c".to_owned())
+        );
+
+        ask_to_remove(chat, "#c", window, cx);
+        chat.confirm_remove_channel_prompt(window, cx);
+        // PART was sent; the row is gone from the tree, its order and group.
+        assert!(
+            chat.sessions[&NetworkId(1)]
+                .pending_parts
+                .contains_key("#c")
+        );
+        assert!(chat.state.channel_id(NetworkId(1), "#c").is_none());
+        assert!(
+            !chat
+                .state
+                .channel_order(NetworkId(1))
+                .contains(&"#c".to_owned())
+        );
+        assert!(chat.state.group(group).unwrap().members.is_empty());
+        assert!(chat.channel_orders.groups[0].members.is_empty());
+        assert_eq!(
+            chat.state.selection(),
+            cayenchat_app::Selection::Server(NetworkId(1))
+        );
+        assert!(
+            !chat
+                .inputs
+                .contains_key(&cayenchat_app::Selection::Channel(c))
+        );
+
+        // A channel not joined is removed without a PART.
+        ask_to_remove(chat, "#b", window, cx);
+        chat.confirm_remove_channel_prompt(window, cx);
+        assert!(
+            !chat.sessions[&NetworkId(1)]
+                .pending_parts
+                .contains_key("#b")
+        );
+        assert!(chat.state.channel_id(NetworkId(1), "#b").is_none());
+    });
+    // The server's answer to the PART does not bring the row back.
+    chat.update(cx, |chat, cx| {
+        chat.handle_events(
+            NetworkId(1),
+            vec![Event::Parted {
+                channel: "#c".into(),
+            }],
+            Worker::Running,
+            cx,
+        );
+        assert!(chat.state.channel_id(NetworkId(1), "#c").is_none());
+    });
+}
+
+#[test]
+fn auto_join_entries_are_matched_under_the_case_mapping_and_taken_out() {
+    use crate::channel_settings_dialog::{auto_join_listed, remove_auto_join};
+    use cayenchat_model::names::CaseMapping;
+    let mut profile = crate::settings_with_channels("#a,-#Foo[1],#b")
+        .selected_profile()
+        .unwrap()
+        .clone();
+    let rfc = CaseMapping::Rfc1459;
+    assert!(auto_join_listed(&profile, "#foo{1}", rfc));
+    assert!(!auto_join_listed(&profile, "#foo{1}", CaseMapping::Ascii));
+    assert!(!remove_auto_join(&mut profile, "#c", rfc));
+    assert_eq!(profile.channels, "#a,-#Foo[1],#b");
+    assert!(remove_auto_join(&mut profile, "#FOO{1}", rfc));
+    assert_eq!(profile.channels, "#a,#b");
+    assert!(remove_auto_join(&mut profile, "#A", rfc));
+    assert!(remove_auto_join(&mut profile, "#b", rfc));
+    assert_eq!(profile.channels, "");
+}

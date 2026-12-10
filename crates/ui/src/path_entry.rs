@@ -144,7 +144,9 @@ fn check(request: &Request, typed: &str, home: Option<&Path>) -> Result<Checked,
                 return Err(Problem::NoParent);
             }
             // Only a regular file is written over: opening a FIFO for writing
-            // blocks until someone reads it. Links are followed.
+            // blocks until someone reads it. Links are followed. This is early
+            // feedback only; the writer's `file_dialog::open_regular` is what
+            // guarantees it (#1350).
             let replaces = match std::fs::metadata(&path) {
                 Ok(metadata) if metadata.is_file() => true,
                 Ok(_) => return Err(Problem::NotFile),

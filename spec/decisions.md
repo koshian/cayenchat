@@ -2818,7 +2818,9 @@ channel shortcuts (D009), so the user can change it.
   a damaged file reads as nothing saved). It maps a server profile ID to
   channel names, lowercased ASCII, and keeps the names of parted channels so
   a channel joined again returns to its place; they stay anchored after the
-  channel that preceded them. Channels it does not list go to the end in
+  channel that preceded them. The channel menu's Remove (#1375) takes the
+  name out of the list and out of its group (D075), so a channel joined after
+  that goes to the end. Channels it does not list go to the end in
   join order. The file is refused unparsed beyond 1 MiB and bounded in
   entries on load, the remembered names per server are capped in memory too,
   and entries of removed profiles are dropped on the next save. Tests write
@@ -5254,7 +5256,8 @@ the user's own.
   stdout, stderr and the exit codes are otherwise those of D102. The command
   stays socket-only as in D102: with no running CayenChat it exits 1 with no
   output. A standalone path that loads the model itself is part of the design
-  study #1192, which also says how `--model` follows there.
+  study #1192, which also says how `--model` follows there (its first part,
+  #1381: `spec/translate-cli-research-2026-12-10.md`).
 - **Checked.** Hash, size, revision and license of all four from the
   repositories on 2026-12-02. The real 2B was downloaded (hash checked), loaded
   and translated with on Linux x86-64, CPU, release build: the four tests of
@@ -5711,6 +5714,14 @@ the original is never sent instead.
   within it they are sent as they are. A HEIF image sequence (by its major or
   any compatible brand, even beside a still picture) is refused at any size, as
   converting it keeps one picture.
+- Brands are read from the first 4 KiB of the `ftyp` box only, whatever size
+  it declares (a size of 0 included; #1352), so a crafted declared size cannot
+  make every check scan the whole file or read the picture's bytes as brands.
+  A HEIF whose box lists more brands past that, none of the read ones a
+  sequence brand, cannot be told from a sequence and is not converted for a
+  public host: it is refused with the advice to convert it. Accepted
+  limitation: an AVIF that names `avif` only past those 4 KiB is taken for a
+  HEIF, so it is not previewed; real files carry a handful of brands.
 - A PNG's colour chunks are taken from before its palette and pixels, the first
   of each with a right checksum and length. Accepted limitation: keeping colours
   is promised for normally made files. A crafted one (say, a repeated chunk whose
@@ -5737,6 +5748,28 @@ the original is never sent instead.
   existing item of the asked kind with an accepted extension. To save, its
   folder exists, and only a regular file is replaced, after a question. One path
   is entered even where several could be chosen.
+- That check is early feedback only. The writer of a save destination guarantees
+  it (#1350): `file_dialog::open_regular` judges a regular file from the opened
+  handle, on Unix with `O_NONBLOCK` so a FIFO never makes it wait, and
+  `replace_file` empties the file only after that. A path from the system's
+  chooser, or one replaced after the check, is held to the same rule. Links
+  are followed. Settings export renames a temporary file over the destination
+  instead, which writes through nothing.
+- Accepted limits: the writer checks the kind only, not that the file written
+  is the one the question was about. Each case below needs a local process of
+  the same user to change the destination between the question and the
+  write; that process can write the file directly without swapping anything,
+  so tying the write to the question would protect next to nothing, and it
+  took recording and comparing device and inode, holding the file open,
+  `O_PATH` and per-OS branches (decided on #1400):
+  - Swapped, after the question, for a link to another regular file: that
+    file is written.
+  - Deleted while the question waits and made again under the same name,
+    its inode reused included: the new file is written over.
+  - No read permission is asked of the destination, as nothing is held open
+    to compare with, and no OS has a weaker branch of such a comparison.
+  A destination swapped for a FIFO, a device or anything else that is not a
+  regular file is still refused by the writer.
 - **Not the portal alone:** GPUI's chooser there is only the XDG desktop
   portal, which needs a D-Bus session bus, the portal and a backend with a file
   chooser. Lightweight window managers, for example, may start none of them,
