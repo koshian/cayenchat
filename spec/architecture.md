@@ -88,6 +88,12 @@ IRC transport, protocol handling, capability negotiation, TLS, reconnect behavio
 
 Must not depend on GPUI.
 
+`RPL_ISUPPORT` `draft/FILEHOST` and `soju.im/FILEHOST` are tracked per
+connection. The draft token takes precedence when both are present; `-TOKEN`
+withdraws only that spelling, allowing the other to take over. Unprefixed
+`FILEHOST` is ignored. The effective endpoint is emitted as `Event::FileHost`
+only when it changes, and no endpoint survives a reconnect.
+
 No line with a CR, LF or NUL reaches the socket (CRLF injection, #554), however
 it was made. The checks where a line is made (`checked_command`,
 `validate_message_text`, `valid_channel`, ...) stay for their clear errors, but
@@ -152,6 +158,13 @@ get the bytes and the name as they are. The same function holds every provider
 to `max_bytes` on the bytes about to be sent, since a PNG made from a BMP or
 TIFF can be larger than the original (`UploadError::TooLarge`, shown as the
 usual size message).
+`post_filehost` sends raw bytes with `Content-Type`, `Content-Disposition`,
+and `Content-Length`; it requires HTTPS and a 201 response, resolves relative
+`Location` values against the upload endpoint, then applies `checked_url` to
+the resulting public link. Optional `Accept-Post` checking uses OPTIONS.
+Redirects are disabled, TLS certificate verification stays enabled, and the
+endpoint resolver permits only public IP addresses. Requests are bounded by
+`MAX_ATTACHMENT_BYTES`.
 `strip::strip_metadata` (#1277, #1278,
 #1279, #1289) removes metadata from JPEG, PNG, WebP and GIF without re-encoding,
 and from BMP and TIFF by converting them

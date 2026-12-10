@@ -4,11 +4,12 @@
 
 use std::{
     borrow::Cow,
+    net::SocketAddr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use cayenchat_model::{
-    attachment::{Attachment, ImageFormat},
+    attachment::{Attachment, ImageFormat, MAX_ATTACHMENT_BYTES},
     display,
 };
 
@@ -16,6 +17,169 @@ use crate::{
     NETWORK_CONNECTION_FAILED, NETWORK_HOST_NOT_FOUND, NETWORK_OTHER, NETWORK_REPLY_TOO_LARGE,
     NETWORK_TIMEOUT, ProviderInfo, UploadError, strip::strip_metadata,
 };
+
+/// Upload raw bytes to a FILEHOST endpoint. When `check_accept_post` is set,
+/// an OPTIONS request must advertise the requested media type first.
+pub fn post_filehost(
+    endpoint: &str,
+    bytes: &[u8],
+    content_type: &str,
+    filename: &str,
+    check_accept_post: bool,
+) -> Result<String, UploadError> {
+    let parsed = url::Url::parse(endpoint)
+        .map_err(|_| UploadError::Rejected("invalid upload endpoint".into()))?;
+    if parsed.scheme() != "https" || publish_endpoint(endpoint).is_err() {
+        return Err(UploadError::Rejected("invalid upload endpoint".into()));
+    }
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(UploadError::TooLarge {
+            limit: MAX_ATTACHMENT_BYTES,
+        });
+    }
+    let agent = filehost_agent();
+    if check_accept_post {
+        let response = agent
+            .options(endpoint)
+            .call()
+            .map_err(|error| UploadError::Network(network_error(&error)))?;
+        let accepted = response
+            .headers()
+            .get("Accept-Post")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(',')
+                    .any(|item| item.trim().eq_ignore_ascii_case(content_type))
+            });
+        if !accepted {
+            return Err(UploadError::Rejected(
+                "server does not accept this media type".into(),
+            ));
+        }
+    }
+    let disposition = format!(
+        "attachment; filename=\"{}\"",
+        filename
+            .chars()
+            .map(|c| if c.is_control() || matches!(c, '"' | '\\') {
+                '_'
+            } else {
+                c
+            })
+            .collect::<String>()
+    );
+    let response = agent
+        .post(endpoint)
+        .header("Content-Type", content_type)
+        .header("Content-Disposition", &disposition)
+        .header("Content-Length", bytes.len().to_string())
+        .send(bytes)
+        .map_err(|error| UploadError::Network(network_error(&error)))?;
+    if response.status().as_u16() != 201 {
+        return Err(UploadError::Rejected(format!(
+            "unexpected upload status (HTTP {})",
+            response.status().as_u16()
+        )));
+    }
+    let location = response
+        .headers()
+        .get("Location")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| UploadError::Rejected("upload reply did not contain a location".into()))?;
+    let resolved = parsed
+        .join(location)
+        .map_err(|_| UploadError::Rejected("invalid upload location".into()))?;
+    let text = resolved.as_str();
+    crate::checked_url(text).ok_or_else(|| {
+        UploadError::Rejected("upload reply location is not a publishable URL".into())
+    })
+}
+
+fn publish_endpoint(text: &str) -> Result<(), cayenchat_media::policy::PublishProblem> {
+    cayenchat_media::policy::publishable_url(text)
+}
+
+/// FILEHOST comes from an IRC server, so resolve once and connect only to
+/// public addresses. This prevents a server-provided hostname reaching local
+/// services, including when DNS returns a private address.
+fn filehost_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(120)))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .proxy(None)
+        .https_only(true)
+        .user_agent(concat!("CayenChat/", env!("CARGO_PKG_VERSION")))
+        .build();
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        PublicResolver,
+    )
+}
+
+#[derive(Debug)]
+struct PublicResolver;
+
+impl ureq::unversioned::resolver::Resolver for PublicResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        use ureq::unversioned::resolver::DefaultResolver;
+        let resolved = DefaultResolver::default().resolve(uri, config, timeout)?;
+        let mut allowed = self.empty();
+        for address in resolved
+            .iter()
+            .filter(|address: &&SocketAddr| cayenchat_media::policy::is_public_ip(address.ip()))
+        {
+            allowed.push(*address);
+        }
+        if allowed.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(allowed)
+    }
+}
+
+#[cfg(test)]
+mod filehost_tests {
+    use super::*;
+
+    #[test]
+    fn filehost_requires_a_public_https_endpoint_before_network_access() {
+        for endpoint in [
+            "http://files.example/upload",
+            "https://localhost/upload",
+            "https://user@files.example/upload",
+        ] {
+            assert!(
+                post_filehost(
+                    endpoint,
+                    b"raw",
+                    "application/octet-stream",
+                    "file.bin",
+                    false
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn filehost_location_is_resolved_from_the_upload_uri_and_checked() {
+        let base = url::Url::parse("https://files.example/upload/path").unwrap();
+        assert_eq!(
+            base.join("object/1").unwrap().as_str(),
+            "https://files.example/upload/object/1"
+        );
+        assert!(crate::checked_url("https://127.0.0.1/object").is_none());
+    }
+}
 
 /// Replies are small JSON documents; anything larger is not trusted.
 pub(crate) const RESPONSE_LIMIT: u64 = 64 * 1024;
