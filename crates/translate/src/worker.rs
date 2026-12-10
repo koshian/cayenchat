@@ -31,16 +31,8 @@ pub(crate) trait Backend {
 }
 
 /// Loads a model on a device and says which one it ended up on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verification {
-    Required,
-    AlreadyVerified,
-}
-
-type Loader = Box<
-    dyn Fn(ModelId, Device, &CancelToken, Verification) -> Result<(Box<dyn Backend>, Device), Error>
-        + Send,
->;
+type Loader =
+    Box<dyn Fn(ModelId, Device, &CancelToken) -> Result<(Box<dyn Backend>, Device), Error> + Send>;
 
 /// Loads with `load` on `device`. A GPU that cannot be used (an
 /// [`Error::Engine`]) falls back to the CPU; other errors (cancelled, no
@@ -179,17 +171,15 @@ impl Translator {
         let directory = directory.into();
         let loader: Loader = {
             let directory = directory.clone();
-            Box::new(move |model, device, cancel, verification| {
+            Box::new(move |model, device, cancel| {
                 // Before the file is opened: a model the machine cannot hold
                 // is refused without loading anything.
                 crate::memory::check(model)?;
                 // The size alone is not enough (#1205): the content must be
                 // the pinned file's before llama.cpp's GGUF parser sees it.
                 let store = ModelStore::for_model(&directory, model);
-                if verification == Verification::Required {
-                    store.verify(cancel)?;
-                }
-                // Verified once, whichever device it ends up on.
+                store.verify(cancel)?;
+                // Check the bytes before opening them on either device.
                 let path = store.path();
                 load_on(device, cancel, |device| crate::engine_loader(&path, device))
             })
@@ -214,7 +204,7 @@ impl Translator {
         }
         let translate = Arc::new(translate);
         let loader: Loader =
-            Box::new(move |_, device, _, _| Ok((Box::new(Function(translate.clone())), device)));
+            Box::new(move |_, device, _| Ok((Box::new(Function(translate.clone())), device)));
         Self::build(None, loader, IDLE_UNLOAD, Box::leak(Box::new(Slot::new())))
     }
 
@@ -529,10 +519,9 @@ fn translate<'a>(
         // A panic while loading is an error for this request too. `slot` is
         // outside the caught closure: the `?` below returns early and drops
         // it, so the place is free and nothing is kept.
-        let (loaded, active) = catch_unwind(AssertUnwindSafe(|| {
-            loader(model, device, &job.cancel, Verification::Required)
-        }))
-        .unwrap_or_else(|_| Err(Error::Engine("the engine stopped unexpectedly".into())))?;
+        let (loaded, active) =
+            catch_unwind(AssertUnwindSafe(|| loader(model, device, &job.cancel)))
+                .unwrap_or_else(|_| Err(Error::Engine("the engine stopped unexpectedly".into())))?;
         if active != device {
             // The GPU fell back: this model stays on the CPU until the device
             // is chosen again, unless it was chosen while this one loaded.
@@ -570,15 +559,9 @@ fn translate<'a>(
             return Err(Error::Cancelled);
         }
         let slot_guard = slot.take();
-        let (cpu_backend, active) = catch_unwind(AssertUnwindSafe(|| {
-            loader(
-                model,
-                Device::Cpu,
-                &job.cancel,
-                Verification::AlreadyVerified,
-            )
-        }))
-        .unwrap_or_else(|_| Err(Error::Engine("the engine stopped unexpectedly".into())))?;
+        let (cpu_backend, active) =
+            catch_unwind(AssertUnwindSafe(|| loader(model, Device::Cpu, &job.cancel)))
+                .unwrap_or_else(|_| Err(Error::Engine("the engine stopped unexpectedly".into())))?;
         if job.cancel.is_cancelled() {
             drop(cpu_backend);
             return Err(Error::Cancelled);
@@ -667,7 +650,7 @@ mod tests {
     }
 
     fn echo(loads: Arc<AtomicUsize>, gate: Option<Arc<(Mutex<bool>, Condvar)>>) -> Loader {
-        Box::new(move |_, device, _, _| {
+        Box::new(move |_, device, _| {
             loads.fetch_add(1, Ordering::SeqCst);
             Ok((Box::new(Echo { gate: gate.clone() }), device))
         })
@@ -790,7 +773,7 @@ mod tests {
         let loads = Arc::new(AtomicUsize::new(0));
         let loader: Loader = {
             let loads = loads.clone();
-            Box::new(move |_, device, _, _| {
+            Box::new(move |_, device, _| {
                 if loads.fetch_add(1, Ordering::SeqCst) == 0 {
                     panic!("load failed badly");
                 }
@@ -923,7 +906,7 @@ mod tests {
     }
 
     fn named(memory: Arc<Memory>, fail: Option<ModelId>) -> Loader {
-        Box::new(move |model, device, _, _| {
+        Box::new(move |model, device, _| {
             // The fallback of the real loader, on a GPU that works unless
             // `no_gpu` is set.
             load_on(device, &CancelToken::new(), |device| {
@@ -1059,8 +1042,8 @@ mod tests {
         let loader: Loader = {
             let (memory, gate) = (memory.clone(), gate.clone());
             let inner = named(memory.clone(), None);
-            Box::new(move |model, device, cancel, _| {
-                let (backend, device) = inner(model, device, cancel, Verification::Required)?;
+            Box::new(move |model, device, cancel| {
+                let (backend, device) = inner(model, device, cancel)?;
                 drop(backend);
                 // `named` counted one live model; hand out a gated one that
                 // counts the same way.
@@ -1207,26 +1190,91 @@ mod tests {
         }
     }
 
+    struct FailsContextOnSecondRequest {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Backend for FailsContextOnSecondRequest {
+        fn translate(&mut self, _: &Request, _: &CancelToken) -> Result<String, Error> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok("gpu first request".into())
+            } else {
+                Err(Error::GpuContextInit("context unavailable".into()))
+            }
+        }
+    }
+
+    #[test]
+    fn context_fallback_reverifies_the_model_before_loading_cpu() {
+        use crate::model::{ModelSpec, ModelStore};
+        use sha2::{Digest, Sha256};
+
+        const BODY: &[u8] = b"synthetic model";
+        let directory = tempfile::tempdir().unwrap();
+        let digest = Sha256::digest(BODY)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let spec = ModelSpec {
+            bytes: BODY.len() as u64,
+            sha256: Box::leak(digest.into_boxed_str()),
+            ..ModelId::Plamo0_8b.spec()
+        };
+        let store = ModelStore::with_spec(directory.path(), spec);
+        std::fs::write(store.path(), BODY).unwrap();
+        let path = store.path();
+        let model_directory = directory.path().to_path_buf();
+        let backend_calls = Arc::new(AtomicUsize::new(0));
+        let engine_loads = Arc::new(Mutex::new(Vec::new()));
+        let loader: Loader = {
+            let (backend_calls, engine_loads) = (backend_calls.clone(), engine_loads.clone());
+            Box::new(move |_, device, cancel| {
+                ModelStore::with_spec(&model_directory, spec).verify(cancel)?;
+                load_on(device, cancel, |attempt| {
+                    engine_loads.lock().unwrap().push(attempt);
+                    if attempt == Device::Gpu {
+                        Ok(Box::new(FailsContextOnSecondRequest {
+                            calls: backend_calls.clone(),
+                        }) as Box<dyn Backend>)
+                    } else {
+                        Ok(Box::new(ContextFailure(Device::Cpu)) as Box<dyn Backend>)
+                    }
+                })
+            })
+        };
+        let translator = Translator::with_loader(loader, IDLE_UNLOAD);
+        translator.set_device(Device::Gpu);
+        assert_eq!(
+            ask_model(&translator, "first", None),
+            Ok("gpu first request".into())
+        );
+        assert_eq!(translator.active_device(), Some((M, Device::Gpu)));
+
+        let mut damaged = BODY.to_vec();
+        damaged[0] ^= 1;
+        std::fs::write(path, damaged).unwrap();
+        assert_eq!(
+            ask_model(&translator, "second", None),
+            Err(Error::ModelDamaged)
+        );
+        assert_eq!(*engine_loads.lock().unwrap(), [Device::Gpu]);
+        assert_eq!(translator.active_device(), None);
+    }
+
     #[test]
     fn a_request_context_failure_retries_the_same_request_on_cpu() {
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let loader: Loader = {
             let attempts = attempts.clone();
-            Box::new(move |_, device, _, verification| {
-                attempts.lock().unwrap().push((device, verification));
+            Box::new(move |_, device, _| {
+                attempts.lock().unwrap().push(device);
                 Ok((Box::new(ContextFailure(device)), device))
             })
         };
         let translator = Translator::with_loader(loader, IDLE_UNLOAD);
         translator.set_device(Device::Gpu);
         assert_eq!(ask_model(&translator, "a", None), Ok("cpu fallback".into()));
-        assert_eq!(
-            *attempts.lock().unwrap(),
-            [
-                (Device::Gpu, Verification::Required),
-                (Device::Cpu, Verification::AlreadyVerified)
-            ]
-        );
+        assert_eq!(*attempts.lock().unwrap(), [Device::Gpu, Device::Cpu]);
         assert_eq!(translator.active_device(), Some((M, Device::Cpu)));
     }
 
@@ -1243,7 +1291,7 @@ mod tests {
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let loader: Loader = {
             let attempts = attempts.clone();
-            Box::new(move |_, device, _, _| {
+            Box::new(move |_, device, _| {
                 attempts.lock().unwrap().push(device);
                 Ok((Box::new(InferenceFailure), device))
             })
@@ -1270,7 +1318,7 @@ mod tests {
                 attempts.clone(),
                 gpu_attempts.clone(),
             );
-            Box::new(move |_, device, cancel, _| {
+            Box::new(move |_, device, cancel| {
                 load_on(device, cancel, |attempt| {
                     attempts.lock().unwrap().push(attempt);
                     if attempt == Device::Gpu {

@@ -5948,8 +5948,8 @@ The GPUI-free translation worker accepts a `Device` preference. It attempts a
 GPU model load when `Gpu` is selected and retries on CPU if GPU initialization
 or the context for a translation request fails. The worker retries that same
 request on CPU only for a GPU context initialization error; other inference
-errors are returned without retry. The GGUF hash is verified once before the
-GPU load and that verification covers its CPU context retry. It remembers a
+errors are returned without retry. The GGUF hash is verified before every
+model open, including the CPU reload after a GPU context failure. It remembers a
 fallback per model only while the selection that started the GPU load remains
 current, avoiding
 repeated failed GPU initialization after idle unload without carrying an old
