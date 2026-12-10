@@ -755,6 +755,25 @@ for every line before queuing anything. NAMES entries without a nickname
 (servers padding with spaces) are dropped from rosters in `names_snapshot`.
 The channel tree context menu sends `/join` or `/part` for the clicked channel;
 only the action matching its current joined state is enabled while registered.
+A channel row's menu also offers Remove (issue #1375; not on server rows or
+private conversations, which have Close). It asks first
+(`remove_channel_dialog`, focus on Cancel like the part question, the channel
+and server names through `neutralize_bidi`). When the server profile's
+auto-join list holds the channel, on or off, compared under the network's
+case mapping, the question shows "Also remove from auto-join channels",
+unticked, with a note that a channel left in the list is joined and back on
+the next connection; otherwise neither is shown. Confirming sends PART with
+the profile's part message when the channel is joined (none while
+disconnected, nor again while an earlier PART is unanswered), then, when
+ticked, takes the entry out of the list (not switched off) through the
+channel settings save path (D076: from the file, `apply_settings_change`;
+an open settings window is not written back), then `AppState::remove_channel`
+drops the conversation, its name from the remembered channel order and its
+group membership, and the layout file is saved; a selected channel leaves its
+server selected, as Close of a private conversation does. A step that fails
+keeps the question open with the reason and the channel in the tree. Log
+files, stored history and per-channel settings (encodings, look) stay; a
+later join puts the channel at the end of its server.
 Server, channel and member context menus open at the pointer but are snapped back
 inside the window, so a short pane never cuts off their lower items (issue #144).
 They also block the mouse for what lies under them, so a menu item that has moved
@@ -1743,8 +1762,8 @@ avatars, scroll state, unread/highlight and combined log
 A conversation is a channel or a private conversation; the server log is
 not a conversation (`Selection::Server`). The UI renders conversations by
 `ConversationId` and never branches on IRC target syntax to draw them; the
-kind only changes what the tree's context menu offers (Join/Part or
-Close), who the draft sends to (`send_message` for a channel,
+kind only changes what the tree's context menu offers (Join/Part and
+Remove, or Close), who the draft sends to (`send_message` for a channel,
 `send_private_message` for a peer) and what the right-hand list shows: a
 channel's members, but for a private conversation a participant list of two
 rows, our nickname then the peer's (issue #288). The participants are derived
