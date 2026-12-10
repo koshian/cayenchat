@@ -5754,6 +5754,29 @@ the original is never sent instead.
   existing item of the asked kind with an accepted extension. To save, its
   folder exists, and only a regular file is replaced, after a question. One path
   is entered even where several could be chosen.
+- The question about a file already there says what the caller does to it
+  (#1351): the theme export writes over it, the debug log adds to its end and
+  the settings export renames a new file over the path. The typed path is
+  what the caller gets, so the question is about the path that is saved to.
+  When that path is a link to a regular file, the question also names the
+  file it leads to and says whether that file is written over, added to, or
+  left as it is while the link itself is replaced. A link to nothing is asked
+  about too: the theme export and the debug log go through it and create a new
+  file, so the question asks to follow the link and create a file without
+  naming a target; the settings export replaces the link itself and says so
+  without naming a target. Displayed paths go through
+  `display::shown_line`.
+- **Not answering with the file a link leads to:** that path then reaches
+  what each caller does after the question, which differ: an extension added
+  later could name a different file, the debug log would keep the file
+  instead of the link in the settings (and a name that is not UTF-8 cannot be
+  saved there), the settings export could replace the settings file in use
+  through a link to it (against D059), and the path would be shown afterwards
+  without the question's care. A dangling link's eventual destination is not
+  shown: correctly resolving a chain would require following links ourselves,
+  which is disproportionate for this low-severity display issue. If its parent
+  folder does not exist, saving fails after confirmation through the existing
+  error handling.
 - That check is early feedback only. The writer of a save destination guarantees
   it (#1350): `file_dialog::open_regular` judges a regular file from the opened
   handle, on Unix with `O_NONBLOCK` so a FIFO never makes it wait, and
