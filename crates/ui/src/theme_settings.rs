@@ -424,13 +424,13 @@ impl SettingsWindow {
             Some(&file_name),
             Some(THEME_EXTENSION),
             cx,
-            move |this, target, _, cx| {
-                let Some(target) = target else {
+            move |this, path, _, cx| {
+                let Some(path) = path else {
                     return;
                 };
                 this.themes.busy = true;
                 let writing = cx.background_spawn({
-                    let target = target.clone();
+                    let path = path.clone();
                     async move {
                         let theme = ThemeFile::capture(
                             &appearance,
@@ -441,7 +441,7 @@ impl SettingsWindow {
                                 read_limited(Path::new(wallpaper), MAX_THEME_WALLPAPER_BYTES as u64)
                             },
                         )?;
-                        file_dialog::replace_file(&target, &theme.to_gzip()?)
+                        file_dialog::replace_file(&path, &theme.to_gzip()?)
                             .map_err(|error| error.to_string())
                     }
                 });
@@ -452,8 +452,7 @@ impl SettingsWindow {
                         match result {
                             Ok(()) => {
                                 this.themes.export = None;
-                                let message =
-                                    this.i18n.theme_exported(&target.path.display().to_string());
+                                let message = this.i18n.theme_exported(&path.display().to_string());
                                 this.theme_message(message, cx);
                             }
                             Err(error) => this.theme_error(&error, cx),

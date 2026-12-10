@@ -31,11 +31,11 @@ impl SettingsWindow {
             Some(name),
             None,
             cx,
-            move |this, target, _, cx| {
-                let Some(target) = target else {
+            move |this, path, _, cx| {
+                let Some(path) = path else {
                     return;
                 };
-                this.settings.values.experimental.stderr_file = Some(target.path);
+                this.settings.values.experimental.stderr_file = Some(path);
                 if enable {
                     this.settings.values.experimental.debug_logging = true;
                 }

@@ -5744,25 +5744,21 @@ the original is never sent instead.
   chooser, or one replaced after the check, is held to the same rule. Links
   are followed. Settings export renames a temporary file over the destination
   instead, which writes through nothing.
-- `replace_file` also holds the destination to what the question was about.
-  The path entry records what its check saw (`file_dialog::Agreed`): nothing,
-  so a new file is created only where nothing is there, a link included; or a
-  regular file, by device and inode, which is emptied only if the opened handle
-  is that file. That file is held open from the check until the target is
-  dropped, so its inode is not freed and a file made where it was deleted
-  cannot take its number. Holding it asks for no permission on the file that
-  writing over it does not: Linux holds it with `O_PATH`, which reads nothing.
-  A file or a link to another file swapped in while the question waits is left
-  alone and the save fails. A link to nothing is asked about but then refused,
-  as nothing tells what it would create.
-- Accepted limits: the system's chooser asks about replacing on its own, so
-  its question is tied to no file and only the kind is checked. The identity
-  is read on Unix only, where the path entry runs. The debug log appends to a
-  path kept in the settings and reopened on every start, so it has no one
-  question to hold the file to and checks the kind only. Without `O_PATH`
-  (FreeBSD) the file is held open for reading; one the user may not read is
-  recorded by device and inode without being held, so if it is deleted while
-  the question waits a new file could take its number.
+- Accepted limits: the writer checks the kind only, not that the file written
+  is the one the question was about. Each case below needs a local process of
+  the same user to change the destination between the question and the
+  write; that process can write the file directly without swapping anything,
+  so tying the write to the question would protect next to nothing, and it
+  took recording and comparing device and inode, holding the file open,
+  `O_PATH` and per-OS branches (decided on #1400):
+  - Swapped, after the question, for a link to another regular file: that
+    file is written.
+  - Deleted while the question waits and made again under the same name,
+    its inode reused included: the new file is written over.
+  - No read permission is asked of the destination, as nothing is held open
+    to compare with, and no OS has a weaker branch of such a comparison.
+  A destination swapped for a FIFO, a device or anything else that is not a
+  regular file is still refused by the writer.
 - **Not the portal alone:** GPUI's chooser there is only the XDG desktop
   portal, which needs a D-Bus session bus, the portal and a backend with a file
   chooser. Lightweight window managers, for example, may start none of them,
