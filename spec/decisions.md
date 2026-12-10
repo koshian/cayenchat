@@ -5744,8 +5744,11 @@ the original is never sent instead.
   When that path is a link to a regular file, the question also names the
   file it leads to and says whether that file is written over, added to, or
   left as it is while the link itself is replaced. A link to nothing is asked
-  about by its own path only, as nothing there is lost. Both paths are shown
-  through `display::shown_line`.
+  about too: the theme export and the debug log go through it and create a new
+  file where it leads, so the question asks to create it and names that path
+  (relative to the link's folder when the link is relative); the settings
+  export replaces the link itself, so its question is about the typed path
+  only. All these paths are shown through `display::shown_line`.
 - **Not answering with the file a link leads to:** that path then reaches
   what each caller does after the question, which differ: an extension added
   later could name a different file, the debug log would keep the file

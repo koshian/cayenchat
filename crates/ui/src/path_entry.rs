@@ -100,10 +100,30 @@ struct Checked {
     path: PathBuf,
     /// Saving would replace what is there, so it is asked first.
     replaces: bool,
-    /// The file `path` leads to, when it is a link to a regular file. `path`
-    /// is still what is answered: what saving does through it is the
-    /// caller's, and the question tells it.
-    link_to: Option<PathBuf>,
+    /// Where `path` leads, when it is a link. `path` is still what is
+    /// answered: what saving does through it is the caller's, and the
+    /// question tells it.
+    link: Option<Link>,
+}
+
+/// Where a typed link leads.
+#[derive(Debug, PartialEq)]
+enum Link {
+    /// A regular file, by its resolved path.
+    File(PathBuf),
+    /// Nothing; the path it names, made absolute from the link's folder.
+    Nothing(PathBuf),
+}
+
+impl Saving {
+    /// Whether saving goes through a link to what it leads to, so a link to
+    /// nothing gets a new file there.
+    fn follows_links(self) -> bool {
+        match self {
+            Self::WritesOver | Self::Appends => true,
+            Self::ReplacesPath => false,
+        }
+    }
 }
 
 /// Checks `typed` against what was asked for. A leading `~` is `home`. This
@@ -153,7 +173,7 @@ fn check(request: &Request, typed: &str, home: Option<&Path>) -> Result<Checked,
             Ok(Checked {
                 path,
                 replaces: false,
-                link_to: None,
+                link: None,
             })
         }
         Request::Save { extension, .. } => {
@@ -171,26 +191,39 @@ fn check(request: &Request, typed: &str, home: Option<&Path>) -> Result<Checked,
             }
             // Only a regular file is written over: opening a FIFO for writing
             // blocks until someone reads it. Links are followed.
-            let (replaces, link_to) = match std::fs::metadata(&path) {
+            let (replaces, link) = match std::fs::metadata(&path) {
                 // The question names the file the link leads to, whose
                 // contents may be what is lost.
                 Ok(metadata) if metadata.is_file() => match path.is_symlink() {
                     true => (
                         true,
-                        Some(std::fs::canonicalize(&path).map_err(unreadable)?),
+                        Some(Link::File(
+                            std::fs::canonicalize(&path).map_err(unreadable)?,
+                        )),
                     ),
                     false => (true, None),
                 },
                 Ok(_) => return Err(Problem::NotFile),
                 // A link to nothing is still something that is there, though
-                // nothing it leads to is lost.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (path.is_symlink(), None),
+                // nothing it leads to is lost. Saving through it may create
+                // that file, so the question names it.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => match path.is_symlink() {
+                    true => {
+                        let target = std::fs::read_link(&path).map_err(unreadable)?;
+                        let target = match path.parent() {
+                            Some(folder) => folder.join(target),
+                            None => target,
+                        };
+                        (true, Some(Link::Nothing(target)))
+                    }
+                    false => (false, None),
+                },
                 Err(error) => return Err(unreadable(error)),
             };
             Ok(Checked {
                 path,
                 replaces,
-                link_to,
+                link,
             })
         }
     }
@@ -206,8 +239,12 @@ impl Request {
     }
 }
 
-/// The question about a file already there and the button that answers yes.
-fn replace_question(saving: Saving) -> (Key, Key) {
+/// The question about something already there and the button that answers
+/// yes. Through a link to nothing, saving that follows it creates a file.
+fn replace_question(saving: Saving, checked: &Checked) -> (Key, Key) {
+    if saving.follows_links() && matches!(checked.link, Some(Link::Nothing(_))) {
+        return (Key::PathEntryCreateQuestion, Key::PathEntryCreate);
+    }
     match saving {
         Saving::Appends => (Key::PathEntryAppendQuestion, Key::PathEntryAppend),
         Saving::WritesOver | Saving::ReplacesPath => {
@@ -216,18 +253,25 @@ fn replace_question(saving: Saving) -> (Key, Key) {
     }
 }
 
-/// The lines under that question: the typed path and, when it is a link to a
-/// file, which file saving changes through it.
+/// The lines under that question: the typed path and, when it is a link that
+/// saving goes through, which file it changes or creates there.
 fn replace_details(saving: Saving, checked: &Checked, i18n: &Localizer) -> Vec<String> {
     let shown = |path: &Path| display::shown_line(&path.display().to_string(), None);
     let mut lines = vec![shown(&checked.path)];
-    if let Some(target) = &checked.link_to {
-        let target = shown(target);
-        lines.push(match saving {
-            Saving::WritesOver => i18n.path_entry_link_written_over(&target),
-            Saving::Appends => i18n.path_entry_link_appended(&target),
-            Saving::ReplacesPath => i18n.path_entry_link_replaced(&target),
-        });
+    match &checked.link {
+        Some(Link::File(target)) => {
+            let target = shown(target);
+            lines.push(match saving {
+                Saving::WritesOver => i18n.path_entry_link_written_over(&target),
+                Saving::Appends => i18n.path_entry_link_appended(&target),
+                Saving::ReplacesPath => i18n.path_entry_link_replaced(&target),
+            });
+        }
+        // Replacing the link itself leaves where it led alone.
+        Some(Link::Nothing(target)) if saving.follows_links() => {
+            lines.push(i18n.path_entry_link_created(&shown(target)));
+        }
+        Some(Link::Nothing(_)) | None => {}
     }
     lines
 }
@@ -492,7 +536,7 @@ impl PathEntry {
         let buttons = button_order::row(div().flex().justify_end().gap_2().p_4());
         if let Some(checked) = &self.replacing {
             let saving = self.request.saving();
-            let (question, confirm) = replace_question(saving);
+            let (question, confirm) = replace_question(saving, checked);
             return frame
                 .child(
                     body.child(
@@ -579,7 +623,7 @@ impl Render for PathEntry {
 mod tests {
     // Not `super::*`: GPUI's `test` would take the place of `#[test]`.
     use super::{
-        Checked, Problem, Request, Saving, add_extension, check, replace_details, replace_question,
+        Checked, Link, Problem, Request, Saving, check, replace_details, replace_question,
     };
     use crate::localization::{Key, Localizer};
     use cayenchat_model::display;
@@ -626,7 +670,7 @@ mod tests {
         Ok(Checked {
             path,
             replaces,
-            link_to: None,
+            link: None,
         })
     }
 
@@ -732,7 +776,7 @@ mod tests {
             Ok(Checked {
                 path: root.join(link),
                 replaces: true,
-                link_to: Some(note.clone()),
+                link: Some(Link::File(note.clone())),
             })
         };
         symlink(root.join("note.txt"), root.join("to-file")).unwrap();
@@ -741,11 +785,21 @@ mod tests {
         assert_eq!(check_in(&at("relative")), through_link("relative"));
         symlink(root.join("to-file"), root.join("to-link")).unwrap();
         assert_eq!(check_in(&at("to-link")), through_link("to-link"));
-        // A link to nothing is asked about as it is.
+        // A link to nothing is asked about too, naming where it leads, from
+        // its own folder when it is relative.
+        let to_nothing = |link: &str| {
+            Ok(Checked {
+                path: root.join(link),
+                replaces: true,
+                link: Some(Link::Nothing(root.join("gone"))),
+            })
+        };
         symlink(root.join("gone"), root.join("dangling")).unwrap();
+        assert_eq!(check_in(&at("dangling")), to_nothing("dangling"));
+        symlink("gone", root.join("relative-dangling")).unwrap();
         assert_eq!(
-            check_in(&at("dangling")),
-            checked(root.join("dangling"), true)
+            check_in(&at("relative-dangling")),
+            to_nothing("relative-dangling")
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -769,10 +823,10 @@ mod tests {
         .unwrap();
         let target = std::fs::canonicalize(root.join("theme-target")).unwrap();
         assert_eq!(answer.path, link);
-        assert_eq!(answer.link_to, Some(target.clone()));
+        assert_eq!(answer.link, Some(Link::File(target.clone())));
         // `file_dialog` adds the extension to what it gets; this has it.
         let mut saved = answer.path.clone();
-        add_extension(&mut saved, Some("cayentheme"));
+        super::add_extension(&mut saved, Some("cayentheme"));
         assert_eq!(saved, link);
         // Written in place as the theme export does, the shown file changes
         // and the other one is left alone.
@@ -788,35 +842,51 @@ mod tests {
     #[test]
     fn the_question_says_what_saving_does_to_the_file() {
         let i18n = Localizer::new(Language::English);
-        assert_eq!(
-            replace_question(Saving::Appends),
-            (Key::PathEntryAppendQuestion, Key::PathEntryAppend)
-        );
-        for saving in [Saving::WritesOver, Saving::ReplacesPath] {
-            assert_eq!(
-                replace_question(saving),
-                (Key::PathEntryReplaceQuestion, Key::PathEntryReplace)
-            );
-        }
-
-        // A file that is not a link, or a link to nothing: only the path.
-        let plain = Checked {
+        let raw_target = "/home/a/real\u{202e}\nlog";
+        let at = |link: Option<Link>| Checked {
             path: PathBuf::from("/home/a/to\u{202e}file"),
             replaces: true,
-            link_to: None,
+            link,
         };
+        let plain = at(None);
+        let linked = at(Some(Link::File(PathBuf::from(raw_target))));
+        let to_nothing = at(Some(Link::Nothing(PathBuf::from(raw_target))));
+        let replace = (Key::PathEntryReplaceQuestion, Key::PathEntryReplace);
+        let append = (Key::PathEntryAppendQuestion, Key::PathEntryAppend);
+        let create = (Key::PathEntryCreateQuestion, Key::PathEntryCreate);
+        for checked in [&plain, &linked] {
+            assert_eq!(replace_question(Saving::WritesOver, checked), replace);
+            assert_eq!(replace_question(Saving::Appends, checked), append);
+            assert_eq!(replace_question(Saving::ReplacesPath, checked), replace);
+        }
+        // Through a link to nothing, a file is created where it leads, unless
+        // the link itself is replaced.
+        assert_eq!(replace_question(Saving::WritesOver, &to_nothing), create);
+        assert_eq!(replace_question(Saving::Appends, &to_nothing), create);
+        assert_eq!(replace_question(Saving::ReplacesPath, &to_nothing), replace);
+
+        // A file that is not a link: only the path.
         let shown = display::shown_line("/home/a/to\u{202e}file", None);
         assert!(!shown.contains('\u{202e}'));
         for saving in [Saving::WritesOver, Saving::Appends, Saving::ReplacesPath] {
             assert_eq!(replace_details(saving, &plain, &i18n), vec![shown.clone()]);
         }
 
+        // A link to nothing: where the new file is made, or only the path
+        // when the link itself is replaced.
+        let target = display::shown_line(raw_target, None);
+        for saving in [Saving::WritesOver, Saving::Appends] {
+            assert_eq!(
+                replace_details(saving, &to_nothing, &i18n),
+                vec![shown.clone(), i18n.path_entry_link_created(&target)]
+            );
+        }
+        assert_eq!(
+            replace_details(Saving::ReplacesPath, &to_nothing, &i18n),
+            vec![shown.clone()]
+        );
+
         // A link: the file it leads to, as safely shown, and what happens.
-        let linked = Checked {
-            link_to: Some(PathBuf::from("/home/a/real\u{202e}\nlog")),
-            ..plain
-        };
-        let target = display::shown_line("/home/a/real\u{202e}\nlog", None);
         let said = [
             (
                 Saving::WritesOver,
