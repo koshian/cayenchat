@@ -15,7 +15,9 @@
 //! - [`Translator`]: a background worker that owns the model, loads the one a
 //!   request names when it is first needed (a request for another model
 //!   releases the loaded one first, so one model is in memory at a time),
-//!   releases it after a while without use, and runs one request at a time. A request names its source and target language and can
+//!   releases it after a while without use, and runs one request at a time.
+//!   It loads on the CPU, or on a GPU when [`Device::Gpu`] is chosen and one
+//!   can be used (else on the CPU, #1392). A request names its source and target language and can
 //!   be cancelled at any moment (the second pull request, "translate and
 //!   send", uses both).
 //!
@@ -298,12 +300,25 @@ impl CancelToken {
     }
 }
 
+/// Where the local engine runs a model (#1392). The CPU is the default and the
+/// baseline (D117). `Gpu` is a preference: a GPU that cannot be used falls
+/// back to the CPU, and [`Translator::active_device`] says which one runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Device {
+    #[default]
+    Cpu,
+    Gpu,
+}
+
 #[cfg(feature = "llama")]
-fn engine_loader(path: &std::path::Path) -> Result<Box<dyn worker::Backend>, Error> {
-    engine::load(path)
+fn engine_loader(
+    path: &std::path::Path,
+    device: Device,
+) -> Result<Box<dyn worker::Backend>, Error> {
+    engine::load(path, device)
 }
 
 #[cfg(not(feature = "llama"))]
-fn engine_loader(_: &std::path::Path) -> Result<Box<dyn worker::Backend>, Error> {
+fn engine_loader(_: &std::path::Path, _: Device) -> Result<Box<dyn worker::Backend>, Error> {
     Err(Error::Unavailable)
 }

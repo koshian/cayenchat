@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use cayenchat_translate::download::download;
 use cayenchat_translate::model::ModelStore;
-use cayenchat_translate::{CancelToken, Language, ModelId, Request, Translator};
+use cayenchat_translate::{CancelToken, Device, Language, ModelId, Request, Translator};
 
 /// The model of `CAYENCHAT_TRANSLATE_MODEL` (`0.8b`, `2b`, `8b` or `31b`;
 /// `0.8b` when not set), which the tests translate with.
@@ -24,6 +24,28 @@ fn model() -> ModelId {
     std::env::var("CAYENCHAT_TRANSLATE_MODEL").map_or(ModelId::default(), |code| {
         ModelId::from_code(&code).expect("CAYENCHAT_TRANSLATE_MODEL")
     })
+}
+
+/// A translator of the downloaded model on the device of
+/// `CAYENCHAT_TRANSLATE_DEVICE` (`cpu` or `gpu`; `cpu` when not set), for the
+/// measurements of `spec/translation-gpu-research-2026-12-11.md`.
+fn measured_translator() -> Translator {
+    let translator = Translator::new(installed_store().directory());
+    match std::env::var("CAYENCHAT_TRANSLATE_DEVICE").as_deref() {
+        Ok("gpu") => translator.set_device(Device::Gpu),
+        Ok("cpu") | Err(_) => {}
+        Ok(other) => panic!("CAYENCHAT_TRANSLATE_DEVICE: {other}"),
+    }
+    translator
+}
+
+/// The device the model runs on, for the measurement record.
+fn print_device(translator: &Translator) {
+    println!(
+        "chosen {:?}, runs on {:?}",
+        translator.device(),
+        translator.active_device()
+    );
 }
 
 /// The store of `CAYENCHAT_TRANSLATE_DIR`, with the model downloaded when it
@@ -86,7 +108,7 @@ fn a_new_translator_right_after_dropping_the_old_one_works() {
 #[test]
 #[ignore = "downloads and runs the real model"]
 fn translates_short_chat_lines() {
-    let translator = Translator::new(installed_store().directory());
+    let translator = measured_translator();
     let cases = [
         ("it's out, check the changelog", Language::Japanese),
         ("今日のリリースどうなった?", Language::English),
@@ -123,6 +145,7 @@ fn translates_short_chat_lines() {
         );
         assert!(result.is_ok());
     }
+    print_device(&translator);
 
     for (text, target) in cases {
         translate_to(&translator, text, Some(target)).unwrap();
@@ -156,10 +179,11 @@ fn rss_mib() -> u64 {
 #[test]
 #[ignore = "runs the real model"]
 fn memory_before_during_and_after() {
-    let translator = Translator::new(installed_store().directory());
+    let translator = measured_translator();
     println!("before: {} MiB", rss_mib());
     translate_once(&translator, "ok").unwrap();
     println!("loaded: {} MiB", rss_mib());
+    print_device(&translator);
 }
 
 /// Japanese/English switching follows the official template: the input says
@@ -193,4 +217,18 @@ fn switches_between_japanese_and_english() {
     assert!(!has_kana(&to_english), "{to_english}");
     let short = ask("Thank you");
     assert!(has_kana(&short), "{short}");
+}
+
+/// A GPU that cannot be used (none in this build or machine, or too small)
+/// falls back to the CPU, and the translator says which one runs.
+#[test]
+#[ignore = "runs the real model"]
+fn a_gpu_choice_translates_and_says_where_it_runs() {
+    let translator = Translator::new(installed_store().directory());
+    translator.set_device(Device::Gpu);
+    translate_once(&translator, "ok").unwrap();
+    let (loaded, device) = translator.active_device().unwrap();
+    println!("chosen GPU, runs on {device:?}");
+    assert_eq!(loaded, model());
+    assert_eq!(translator.device(), Device::Gpu);
 }

@@ -8,6 +8,12 @@
 //! loaded one first, so the memory never holds two (a 31B next to an 8B would
 //! be more than most machines have), and requests for the same model, from
 //! whichever use, share the one that is loaded (#1189).
+//!
+//! A model is loaded on the chosen [`Device`] (#1392). A GPU that cannot be
+//! used falls back to the CPU; the worker then loads that model on the CPU
+//! until the device is chosen again, so each reload does not try the GPU
+//! anew. Which device the loaded model runs on is
+//! [`Translator::active_device`].
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -17,14 +23,35 @@ use std::thread;
 use std::time::Duration;
 
 use crate::model::{ModelId, ModelStore};
-use crate::{CancelToken, Error, IDLE_UNLOAD, MAX_QUEUED, Request, prompt};
+use crate::{CancelToken, Device, Error, IDLE_UNLOAD, MAX_QUEUED, Request, prompt};
 
 /// A loaded model that can translate. Dropped when it has been idle.
 pub(crate) trait Backend {
     fn translate(&mut self, request: &Request, cancel: &CancelToken) -> Result<String, Error>;
 }
 
-type Loader = Box<dyn Fn(ModelId, &CancelToken) -> Result<Box<dyn Backend>, Error> + Send>;
+/// Loads a model on a device and says which one it ended up on.
+type Loader =
+    Box<dyn Fn(ModelId, Device, &CancelToken) -> Result<(Box<dyn Backend>, Device), Error> + Send>;
+
+/// Loads with `load` on `device`. A GPU that cannot be used (an
+/// [`Error::Engine`]) falls back to the CPU; other errors (cancelled, no
+/// engine) are not about the device and are returned as they are.
+pub(crate) fn load_on(
+    device: Device,
+    load: impl Fn(Device) -> Result<Box<dyn Backend>, Error>,
+) -> Result<(Box<dyn Backend>, Device), Error> {
+    if device == Device::Gpu {
+        match load(Device::Gpu) {
+            Ok(backend) => return Ok((backend, Device::Gpu)),
+            Err(Error::Engine(message)) => {
+                log::warn!("translation runs on the CPU, the GPU failed: {message}");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    load(Device::Cpu).map(|backend| (backend, Device::Cpu))
+}
 type Done = Box<dyn FnOnce(Result<String, Error>) + Send>;
 
 struct Job {
@@ -43,6 +70,22 @@ struct Queue {
     /// Models whose files are going away: the thread drops them if loaded.
     /// Each with what to call once the thread has let go of it.
     release: Vec<(ModelId, Box<dyn FnOnce() + Send>)>,
+    /// The device chosen for the next load.
+    device: Device,
+    /// Models whose GPU load failed since `device` was last chosen: they load
+    /// on the CPU without trying the GPU again.
+    gpu_failed: Vec<ModelId>,
+}
+
+impl Queue {
+    /// The device to load `model` on.
+    fn device_for(&self, model: ModelId) -> Device {
+        if self.gpu_failed.contains(&model) {
+            Device::Cpu
+        } else {
+            self.device
+        }
+    }
 }
 
 /// The one place in memory for a model, for the whole process. A worker that
@@ -87,6 +130,10 @@ static SLOT: Slot = Slot::new();
 struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
+    /// The loaded model and the device it runs on; set and cleared by
+    /// [`Loaded`] itself. Not in `queue`: the worker drops a model while it
+    /// holds that lock.
+    active: Mutex<Option<(ModelId, Device)>>,
 }
 
 /// Translates in the background. Cheap to create: nothing runs and nothing is
@@ -118,7 +165,7 @@ impl Translator {
         let directory = directory.into();
         let loader: Loader = {
             let directory = directory.clone();
-            Box::new(move |model, cancel| {
+            Box::new(move |model, device, cancel| {
                 // Before the file is opened: a model the machine cannot hold
                 // is refused without loading anything.
                 crate::memory::check(model)?;
@@ -126,7 +173,9 @@ impl Translator {
                 // the pinned file's before llama.cpp's GGUF parser sees it.
                 let store = ModelStore::for_model(&directory, model);
                 store.verify(cancel)?;
-                crate::engine_loader(&store.path())
+                // Verified once, whichever device it ends up on.
+                let path = store.path();
+                load_on(device, |device| crate::engine_loader(&path, device))
             })
         };
         Self::build(Some(directory), loader, IDLE_UNLOAD, &SLOT)
@@ -148,7 +197,8 @@ impl Translator {
             }
         }
         let translate = Arc::new(translate);
-        let loader: Loader = Box::new(move |_, _| Ok(Box::new(Function(translate.clone()))));
+        let loader: Loader =
+            Box::new(move |_, device, _| Ok((Box::new(Function(translate.clone())), device)));
         Self::build(None, loader, IDLE_UNLOAD, Box::leak(Box::new(Slot::new())))
     }
 
@@ -167,12 +217,33 @@ impl Translator {
             shared: Arc::new(Shared {
                 queue: Mutex::default(),
                 wake: Condvar::new(),
+                active: Mutex::default(),
             }),
             directory,
             loader: Arc::new(Mutex::new(Some((loader, idle)))),
             slot,
             spawn: spawn_thread,
         }
+    }
+
+    /// Chooses the device models load on; [`Device::Cpu`] until then. A model
+    /// loaded on another device is loaded again for the next request; one
+    /// whose GPU load failed tries the GPU again. Returns at once.
+    pub fn set_device(&self, device: Device) {
+        let mut queue = self.shared.queue.lock().unwrap();
+        queue.device = device;
+        queue.gpu_failed.clear();
+    }
+
+    /// The device chosen with [`Translator::set_device`].
+    pub fn device(&self) -> Device {
+        self.shared.queue.lock().unwrap().device
+    }
+
+    /// The model in memory and the device it actually runs on, which is the
+    /// CPU after a GPU fell back; `None` while nothing is loaded.
+    pub fn active_device(&self) -> Option<(ModelId, Device)> {
+        *self.shared.active.lock().unwrap()
     }
 
     /// The file of `model` is going away: what waits for it or runs with it
@@ -325,19 +396,20 @@ fn run(shared: &Shared, loader: Loader, idle: Duration, slot: &'static Slot) {
     let _exit = Exit(shared);
     let mut backend: Option<Loaded> = None;
     loop {
-        let (job, released) = {
+        let (job, device, released) = {
             let mut queue = shared.queue.lock().unwrap();
             loop {
                 if queue.closed {
                     return;
                 }
                 if !queue.release.is_empty() {
-                    break (None, std::mem::take(&mut queue.release));
+                    break (None, Device::Cpu, std::mem::take(&mut queue.release));
                 }
                 if let Some(job) = queue.jobs.pop_front() {
-                    queue.running =
-                        Some((job.request.model.unwrap_or_default(), job.cancel.clone()));
-                    break (Some(job), Vec::new());
+                    let model = job.request.model.unwrap_or_default();
+                    let device = queue.device_for(model);
+                    queue.running = Some((model, job.cancel.clone()));
+                    break (Some(job), device, Vec::new());
                 }
                 if backend.is_none() {
                     queue = shared.wake.wait(queue).unwrap();
@@ -363,29 +435,55 @@ fn run(shared: &Shared, loader: Loader, idle: Duration, slot: &'static Slot) {
         let result = if job.cancel.is_cancelled() {
             Err(Error::Cancelled)
         } else {
-            translate(&mut backend, &loader, &job, slot)
+            translate(&mut backend, &loader, &job, device, shared, slot)
         };
         shared.queue.lock().unwrap().running = None;
         (job.done)(result);
     }
 }
 
-/// The model in memory and which one it is.
-struct Loaded {
+/// The model in memory, which one it is and the device it runs on.
+struct Loaded<'a> {
     model: ModelId,
+    /// The device it runs on.
+    device: Device,
     backend: Box<dyn Backend>,
+    // After the model, so `Translator::active_device` says it is gone only
+    // once it is.
+    _active: Active<'a>,
     // Last, so the place is free again only once the model is dropped.
     _slot: SlotGuard,
 }
 
-fn translate(
-    backend: &mut Option<Loaded>,
+/// What [`Translator::active_device`] reads, for as long as this lives.
+struct Active<'a>(&'a Mutex<Option<(ModelId, Device)>>);
+
+impl<'a> Active<'a> {
+    fn new(cell: &'a Mutex<Option<(ModelId, Device)>>, model: ModelId, device: Device) -> Self {
+        *cell.lock().unwrap() = Some((model, device));
+        Self(cell)
+    }
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+fn translate<'a>(
+    backend: &mut Option<Loaded<'a>>,
     loader: &Loader,
     job: &Job,
+    device: Device,
+    shared: &'a Shared,
     slot: &'static Slot,
 ) -> Result<String, Error> {
     let model = job.request.model.unwrap_or_default();
-    if backend.as_ref().is_some_and(|loaded| loaded.model != model) {
+    if backend
+        .as_ref()
+        .is_some_and(|loaded| loaded.model != model || loaded.device != device)
+    {
         // Freed before the next one is read, so the two are never in memory
         // together, and a failed load leaves nothing half loaded.
         *backend = None;
@@ -399,11 +497,22 @@ fn translate(
         // A panic while loading is an error for this request too. `slot` is
         // outside the caught closure: the `?` below returns early and drops
         // it, so the place is free and nothing is kept.
-        let loaded = catch_unwind(AssertUnwindSafe(|| loader(model, &job.cancel)))
-            .unwrap_or_else(|_| Err(Error::Engine("the engine stopped unexpectedly".into())))?;
+        let (loaded, active) =
+            catch_unwind(AssertUnwindSafe(|| loader(model, device, &job.cancel)))
+                .unwrap_or_else(|_| Err(Error::Engine("the engine stopped unexpectedly".into())))?;
+        if active != device {
+            // The GPU fell back: this model stays on the CPU until the device
+            // is chosen again, unless it was chosen while this one loaded.
+            let mut queue = shared.queue.lock().unwrap();
+            if queue.device == device {
+                queue.gpu_failed.push(model);
+            }
+        }
         *backend = Some(Loaded {
             model,
+            device: active,
             backend: loaded,
+            _active: Active::new(&shared.active, model, active),
             _slot: slot,
         });
     }
@@ -426,7 +535,7 @@ fn translate(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
 
     use super::*;
@@ -470,9 +579,9 @@ mod tests {
     }
 
     fn echo(loads: Arc<AtomicUsize>, gate: Option<Arc<(Mutex<bool>, Condvar)>>) -> Loader {
-        Box::new(move |_, _| {
+        Box::new(move |_, device, _| {
             loads.fetch_add(1, Ordering::SeqCst);
-            Ok(Box::new(Echo { gate: gate.clone() }))
+            Ok((Box::new(Echo { gate: gate.clone() }), device))
         })
     }
 
@@ -593,11 +702,11 @@ mod tests {
         let loads = Arc::new(AtomicUsize::new(0));
         let loader: Loader = {
             let loads = loads.clone();
-            Box::new(move |_, _| {
+            Box::new(move |_, device, _| {
                 if loads.fetch_add(1, Ordering::SeqCst) == 0 {
                     panic!("load failed badly");
                 }
-                Ok(Box::new(Echo { gate: None }))
+                Ok((Box::new(Echo { gate: None }), device))
             })
         };
         let translator = Translator::with_loader(loader, IDLE_UNLOAD);
@@ -698,11 +807,14 @@ mod tests {
     }
 
     /// A loader that records which models were loaded and how many are in
-    /// memory at once, and a backend that says which model answered.
+    /// memory at once, and a backend that says which model answered. Each
+    /// load on a device, failed or not, is an attempt.
     struct Memory {
         loaded: Mutex<Vec<ModelId>>,
         live: AtomicUsize,
         most_live: AtomicUsize,
+        attempts: Mutex<Vec<(ModelId, Device)>>,
+        no_gpu: AtomicBool,
     }
 
     struct Named {
@@ -723,17 +835,24 @@ mod tests {
     }
 
     fn named(memory: Arc<Memory>, fail: Option<ModelId>) -> Loader {
-        Box::new(move |model, _| {
-            if fail == Some(model) {
-                return Err(Error::Engine("out of memory".into()));
-            }
-            memory.loaded.lock().unwrap().push(model);
-            let live = memory.live.fetch_add(1, Ordering::SeqCst) + 1;
-            memory.most_live.fetch_max(live, Ordering::SeqCst);
-            Ok(Box::new(Named {
-                model,
-                memory: memory.clone(),
-            }))
+        Box::new(move |model, device, _| {
+            // The fallback of the real loader, on a GPU that works unless
+            // `no_gpu` is set.
+            load_on(device, |device| {
+                memory.attempts.lock().unwrap().push((model, device));
+                if fail == Some(model)
+                    || device == Device::Gpu && memory.no_gpu.load(Ordering::SeqCst)
+                {
+                    return Err(Error::Engine("out of memory".into()));
+                }
+                memory.loaded.lock().unwrap().push(model);
+                let live = memory.live.fetch_add(1, Ordering::SeqCst) + 1;
+                memory.most_live.fetch_max(live, Ordering::SeqCst);
+                Ok(Box::new(Named {
+                    model,
+                    memory: memory.clone(),
+                }))
+            })
         })
     }
 
@@ -742,6 +861,8 @@ mod tests {
             loaded: Mutex::default(),
             live: AtomicUsize::new(0),
             most_live: AtomicUsize::new(0),
+            attempts: Mutex::default(),
+            no_gpu: AtomicBool::new(false),
         })
     }
 
@@ -850,19 +971,22 @@ mod tests {
         let loader: Loader = {
             let (memory, gate) = (memory.clone(), gate.clone());
             let inner = named(memory.clone(), None);
-            Box::new(move |model, cancel| {
-                let backend = inner(model, cancel)?;
+            Box::new(move |model, device, cancel| {
+                let (backend, device) = inner(model, device, cancel)?;
                 drop(backend);
                 // `named` counted one live model; hand out a gated one that
                 // counts the same way.
                 memory.live.fetch_add(1, Ordering::SeqCst);
-                Ok(Box::new(Gated {
-                    inner: Named {
-                        model,
-                        memory: memory.clone(),
-                    },
-                    gate: gate.clone(),
-                }))
+                Ok((
+                    Box::new(Gated {
+                        inner: Named {
+                            model,
+                            memory: memory.clone(),
+                        },
+                        gate: gate.clone(),
+                    }),
+                    device,
+                ))
             })
         };
         let translator = Translator::with_loader(loader, IDLE_UNLOAD);
@@ -949,6 +1073,130 @@ mod tests {
             Ok("2b>b".into())
         );
         assert_eq!(memory.most_live.load(Ordering::SeqCst), 1);
+    }
+
+    fn attempts(memory: &Memory) -> Vec<(ModelId, Device)> {
+        memory.attempts.lock().unwrap().clone()
+    }
+
+    const M: ModelId = ModelId::Plamo0_8b;
+
+    #[test]
+    fn the_cpu_is_the_default_and_the_running_device_is_reported() {
+        let memory = memory();
+        let translator = Translator::with_loader(named(memory.clone(), None), IDLE_UNLOAD);
+        assert_eq!(translator.device(), Device::Cpu);
+        assert_eq!(translator.active_device(), None);
+        assert_eq!(ask_model(&translator, "a", None), Ok("0.8b>a".into()));
+        assert_eq!(attempts(&memory), [(M, Device::Cpu)]);
+        assert_eq!(translator.active_device(), Some((M, Device::Cpu)));
+        // Released: nothing runs any more once the model is dropped.
+        let (tx, rx) = mpsc::channel();
+        translator.release_then(M, move || tx.send(()).unwrap());
+        rx.recv().unwrap();
+        assert_eq!(translator.active_device(), None);
+    }
+
+    #[test]
+    fn a_working_gpu_runs_the_model() {
+        let memory = memory();
+        let translator = Translator::with_loader(named(memory.clone(), None), IDLE_UNLOAD);
+        translator.set_device(Device::Gpu);
+        assert_eq!(ask_model(&translator, "a", None), Ok("0.8b>a".into()));
+        assert_eq!(attempts(&memory), [(M, Device::Gpu)]);
+        assert_eq!(translator.active_device(), Some((M, Device::Gpu)));
+    }
+
+    #[test]
+    fn choosing_another_device_loads_the_model_again() {
+        let memory = memory();
+        let translator = Translator::with_loader(named(memory.clone(), None), IDLE_UNLOAD);
+        assert_eq!(ask_model(&translator, "a", None), Ok("0.8b>a".into()));
+        translator.set_device(Device::Gpu);
+        // Nothing happens until the next request needs the model.
+        assert_eq!(translator.active_device(), Some((M, Device::Cpu)));
+        assert_eq!(ask_model(&translator, "b", None), Ok("0.8b>b".into()));
+        assert_eq!(translator.active_device(), Some((M, Device::Gpu)));
+        translator.set_device(Device::Cpu);
+        assert_eq!(ask_model(&translator, "c", None), Ok("0.8b>c".into()));
+        assert_eq!(
+            attempts(&memory),
+            [(M, Device::Cpu), (M, Device::Gpu), (M, Device::Cpu)]
+        );
+        assert_eq!(memory.most_live.load(Ordering::SeqCst), 1);
+    }
+
+    /// Waits for the idle release of the model.
+    fn wait_unloaded(translator: &Translator) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while translator.active_device().is_some() {
+            assert!(std::time::Instant::now() < deadline, "never unloaded");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_failing_gpu_falls_back_to_the_cpu_also_after_a_reload() {
+        let memory = memory();
+        memory.no_gpu.store(true, Ordering::SeqCst);
+        let translator =
+            Translator::with_loader(named(memory.clone(), None), Duration::from_millis(20));
+        translator.set_device(Device::Gpu);
+        assert_eq!(ask_model(&translator, "a", None), Ok("0.8b>a".into()));
+        // Chosen and running are told apart.
+        assert_eq!(translator.device(), Device::Gpu);
+        assert_eq!(translator.active_device(), Some((M, Device::Cpu)));
+        assert_eq!(attempts(&memory), [(M, Device::Gpu), (M, Device::Cpu)]);
+        // Released when idle and loaded again on the CPU, without trying the
+        // GPU anew.
+        wait_unloaded(&translator);
+        assert_eq!(ask_model(&translator, "b", None), Ok("0.8b>b".into()));
+        assert_eq!(translator.active_device(), Some((M, Device::Cpu)));
+        assert_eq!(
+            attempts(&memory),
+            [(M, Device::Gpu), (M, Device::Cpu), (M, Device::Cpu)]
+        );
+        // Choosing the GPU again tries it again, here with success.
+        memory.no_gpu.store(false, Ordering::SeqCst);
+        translator.set_device(Device::Gpu);
+        assert_eq!(ask_model(&translator, "c", None), Ok("0.8b>c".into()));
+        assert_eq!(translator.active_device(), Some((M, Device::Gpu)));
+        assert_eq!(memory.most_live.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_gpu_fallback_is_kept_per_model() {
+        let memory = memory();
+        memory.no_gpu.store(true, Ordering::SeqCst);
+        let translator = Translator::with_loader(named(memory.clone(), None), IDLE_UNLOAD);
+        translator.set_device(Device::Gpu);
+        assert_eq!(ask_model(&translator, "a", None), Ok("0.8b>a".into()));
+        // Another model may fit the GPU where this one did not.
+        memory.no_gpu.store(false, Ordering::SeqCst);
+        let two = Some(ModelId::Plamo2b);
+        assert_eq!(ask_model(&translator, "b", two), Ok("2b>b".into()));
+        assert_eq!(
+            translator.active_device(),
+            Some((ModelId::Plamo2b, Device::Gpu))
+        );
+    }
+
+    #[test]
+    fn only_engine_errors_fall_back() {
+        let tried = Mutex::new(Vec::new());
+        let result = load_on(Device::Gpu, |device| {
+            tried.lock().unwrap().push(device);
+            Err(Error::Cancelled)
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(*tried.lock().unwrap(), [Device::Gpu]);
+        // A CPU that fails has nothing to fall back to.
+        let result = load_on(Device::Cpu, |device| {
+            tried.lock().unwrap().push(device);
+            Err(Error::Engine("broken".into()))
+        });
+        assert!(matches!(result, Err(Error::Engine(_))));
+        assert_eq!(*tried.lock().unwrap(), [Device::Gpu, Device::Cpu]);
     }
 
     #[test]
