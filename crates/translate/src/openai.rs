@@ -3,15 +3,23 @@
 
 use std::time::Duration;
 
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::Request as HttpRequest;
+use hyper::body::Incoming;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
 use serde_json::{Value, json};
 
 use crate::{CancelToken, Error, MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS, Request};
 
 const RESPONSE_LIMIT: u64 = 64 * 1024;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const NEXT_PFML_TOKEN: &str = "<|plamo:";
+type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
 /// A configured OpenAI-compatible chat-completions backend.
 ///
@@ -22,7 +30,8 @@ pub struct OpenAiBackend {
     endpoint: Option<String>,
     model: String,
     api_key: Option<String>,
-    agent: ureq::Agent,
+    client: Option<HttpClient>,
+    timeout: Duration,
 }
 
 impl OpenAiBackend {
@@ -56,22 +65,21 @@ impl OpenAiBackend {
                 url.set_path(&path);
                 url.to_string()
             });
-        let agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_recv_response(Some(timeout))
-            .timeout_recv_body(Some(BODY_TIMEOUT))
-            .timeout_global(Some(timeout))
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .max_redirects_will_error(false)
-            .user_agent(concat!("CayenChat/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .into();
+        let client = HttpsConnectorBuilder::new()
+            .with_native_roots()
+            .ok()
+            .map(|builder| {
+                let connector = builder.https_or_http().enable_http1().build();
+                Client::builder(TokioExecutor::new())
+                    .pool_max_idle_per_host(0)
+                    .build(connector)
+            });
         Self {
             endpoint,
             model,
             api_key,
-            agent,
+            client,
+            timeout,
         }
     }
 
@@ -81,6 +89,10 @@ impl OpenAiBackend {
             return Err(Error::Cancelled);
         }
         let endpoint = self.endpoint.as_deref().ok_or(Error::BadInput)?;
+        let client = self
+            .client
+            .as_ref()
+            .ok_or_else(|| Error::Engine("could not reach the translation server".into()))?;
         validate(request)?;
 
         let mut body = json!({
@@ -105,19 +117,31 @@ impl OpenAiBackend {
             kwargs.insert("chat_template_kwargs".into(), Value::Object(template));
         }
 
-        let mut call = self
-            .agent
-            .post(endpoint)
+        let mut http_request = HttpRequest::post(endpoint)
             .header("Content-Type", "application/json")
-            .header("Accept", "application/json");
+            .header("Accept", "application/json")
+            .header(
+                "User-Agent",
+                concat!("CayenChat/", env!("CARGO_PKG_VERSION")),
+            );
         if let Some(api_key) = self.api_key.as_deref() {
-            call = call.header("Authorization", &format!("Bearer {api_key}"));
+            http_request = http_request.header("Authorization", format!("Bearer {api_key}"));
         }
         let request_body = serde_json::to_vec(&body)
             .map_err(|_| Error::Engine("could not encode translation request".into()))?;
-        let response = call
-            .send(&request_body[..])
-            .map_err(|error| transport_error(&error, cancel))?;
+        let http_request = http_request
+            .body(Full::new(Bytes::from(request_body)))
+            .map_err(|_| Error::BadInput)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| Error::Engine("could not reach the translation server".into()))?;
+        let response = runtime
+            .block_on(async {
+                tokio::time::timeout(self.timeout, client.request(http_request)).await
+            })
+            .map_err(|_| transport_error(cancel))?
+            .map_err(|_| transport_error(cancel))?;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -126,20 +150,13 @@ impl OpenAiBackend {
                 "translation server rejected the request".into(),
             ));
         }
-        let body = response
-            .into_body()
-            .with_config()
-            .limit(RESPONSE_LIMIT)
-            .read_to_string();
+        let body = runtime.block_on(read_body(response.into_body(), RESPONSE_LIMIT));
         let body = match body {
             Ok(body) => body,
             Err(_) if cancel.is_cancelled() => return Err(Error::Cancelled),
-            Err(_) => {
-                return Err(Error::Engine(
-                    "translation server returned an invalid response".into(),
-                ));
-            }
+            Err(_) => return Err(invalid_response()),
         };
+        let body = String::from_utf8(body).map_err(|_| invalid_response())?;
         let value: Value = match serde_json::from_str(&body) {
             Ok(value) => value,
             Err(_) if cancel.is_cancelled() => return Err(Error::Cancelled),
@@ -194,12 +211,29 @@ fn invalid_response() -> Error {
     Error::Engine("translation server returned an invalid response".into())
 }
 
-fn transport_error(_: &ureq::Error, cancel: &CancelToken) -> Error {
+fn transport_error(cancel: &CancelToken) -> Error {
     if cancel.is_cancelled() {
         Error::Cancelled
     } else {
         Error::Engine("could not reach the translation server".into())
     }
+}
+
+async fn read_body(mut body: Incoming, limit: u64) -> Result<Vec<u8>, ()> {
+    let mut bytes = Vec::new();
+    while let Some(frame) = tokio::time::timeout(BODY_TIMEOUT, body.frame())
+        .await
+        .map_err(|_| ())?
+    {
+        let frame = frame.map_err(|_| ())?;
+        if let Ok(data) = frame.into_data() {
+            if bytes.len() as u64 + data.len() as u64 > limit {
+                return Err(());
+            }
+            bytes.extend_from_slice(&data);
+        }
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -210,6 +244,37 @@ mod tests {
 
     use super::*;
     use crate::Language;
+
+    struct TraceCapture;
+
+    static TRACE_OUTPUT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    static TRACE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    impl log::Log for TraceCapture {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Trace
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                use std::fmt::Write as _;
+                let mut output = TRACE_OUTPUT.lock().unwrap();
+                let _ = writeln!(output, "{}: {}", record.target(), record.args());
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    static TRACE_CAPTURE: TraceCapture = TraceCapture;
+
+    fn capture_trace() -> std::sync::MutexGuard<'static, ()> {
+        let guard = TRACE_TEST_LOCK.lock().unwrap();
+        let _ = log::set_logger(&TRACE_CAPTURE);
+        log::set_max_level(log::LevelFilter::Trace);
+        TRACE_OUTPUT.lock().unwrap().clear();
+        guard
+    }
 
     fn request() -> Request {
         Request {
@@ -288,6 +353,7 @@ mod tests {
 
     #[test]
     fn sends_optional_credentials_without_exposing_them_in_errors() {
+        let _trace_guard = capture_trace();
         let (url, server) = serve("not-json");
         let secret = "private-test-key";
         let backend = OpenAiBackend::new(url, "plamo-translate", Some(secret.into()));
@@ -297,6 +363,7 @@ mod tests {
         let (headers, _) = server.join().unwrap();
         assert!(headers.contains(&format!("Bearer {secret}")));
         assert!(!error.to_string().contains(secret));
+        assert!(!TRACE_OUTPUT.lock().unwrap().contains(secret));
     }
 
     #[test]
