@@ -309,6 +309,10 @@ fn a_bad_location_is_an_error() {
         created("https://files.example/bad path"),
         created("https://files.example/bad%zz"),
         created("https://127.0.0.1/file"),
+        // Each would be repaired into a working link by `Url::join`.
+        created("https:/file"),
+        created("https:///cdn.example/f"),
+        created("/file#one#two"),
         "HTTP/1.1 201 Created\r\nLocation: /a\r\nLocation: /b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     ];
     let (fixture, server) = serve(&replies);
@@ -339,8 +343,38 @@ fn an_untrusted_certificate_stops_the_upload_before_the_request() {
     assert!(matches!(&served[..], [Err(_)]), "{served:?}");
 }
 
+/// Parameters a range names must match, and a comma inside a quoted value
+/// separates nothing: only the OPTIONS is sent.
 #[test]
-fn accept_post_ranges_and_uri_references() {
+fn accept_post_parameters_and_quoted_values_are_respected() {
+    let cases = [
+        ("text/plain; charset=US-ASCII", "text/plain; charset=UTF-16"),
+        (
+            "application/example; profile=\"https://example.com/profile,image/png,text\"",
+            "image/png",
+        ),
+    ];
+    for (range, content_type) in cases {
+        let reply: &'static str = format!(
+            "HTTP/1.1 204 No Content\r\nAccept-Post: {range}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .leak();
+        let (fixture, server) = serve(&[reply]);
+        assert!(
+            matches!(
+                upload(&trusted_agent(fixture), content_type, true),
+                Err(UploadError::Rejected(_))
+            ),
+            "{range:?}"
+        );
+        let requests = requests(server);
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].head.starts_with("OPTIONS "));
+    }
+}
+
+#[test]
+fn accept_post_ranges() {
     let accepts = |header: &str, content_type: &str| {
         accepts_media_type(
             [ureq::http::HeaderValue::from_str(header).unwrap()].iter(),
@@ -352,8 +386,20 @@ fn accept_post_ranges_and_uri_references() {
     assert!(accepts("text/plain;charset=utf-8, image/png", "IMAGE/PNG"));
     assert!(!accepts("image/*", "imagex/png"));
     assert!(!accepts("", "image/png"));
-    assert!(is_uri_reference("/files/1?x=%2F#frag"));
-    for bad in ["", "a b", "%", "%4", "\u{e9}", "a\"b", "a<b"] {
-        assert!(!is_uri_reference(bad), "{bad:?}");
+    assert!(accepts(
+        "text/plain; charset=utf-8",
+        "text/plain;charset=\"UTF-8\""
+    ));
+    assert!(accepts("text/plain;q=0.5;charset=x", "text/plain"));
+    assert!(accepts("*/*;", "image/png"));
+    let quoted = "application/x; p=\"a,b\\\"c\"";
+    assert!(accepts(quoted, quoted));
+    assert!(!accepts(quoted, "application/x; p=a; other=1"));
+    assert!(accepts(&format!("{quoted}, image/png"), "image/png"));
+    assert!(!accepts("application/x; p=Abc", "application/x; p=abc"));
+    // Malformed: admits nothing, even with a matching range beside it.
+    for bad in ["image/png, text", "image/png; p=\"open", "image/png; =x"] {
+        assert!(!accepts(bad, "image/png"), "{bad:?}");
     }
+    assert!(!accepts("*/*", "not a type"));
 }

@@ -115,7 +115,10 @@ fn post_filehost_request(
     let location = location
         .to_str()
         .ok()
-        .filter(|value| is_uri_reference(value))
+        // Checked before `Url::join`, which would quietly repair what the
+        // server sent (an empty value is the endpoint itself, `https:/x`
+        // gets a host, a space gets escaped).
+        .filter(|value| cayenchat_model::uri::is_https_reference(value))
         .ok_or_else(|| UploadError::Rejected("invalid upload location".into()))?;
     let resolved = endpoint
         .join(location)
@@ -125,41 +128,118 @@ fn post_filehost_request(
     })
 }
 
-/// Whether one of the `Accept-Post` media ranges (`*/*`, `type/*` or a full
-/// type, parameters ignored) admits `content_type`.
+/// Whether one of the `Accept-Post` media ranges admits `content_type`: its
+/// type matches (`*/*`, `type/*` or the type), and so does every parameter it
+/// names, up to a `q` weight. A header line or content type that does not
+/// parse admits nothing.
 fn accepts_media_type<'a>(
     headers: impl Iterator<Item = &'a ureq::http::HeaderValue>,
     content_type: &str,
 ) -> bool {
-    let essence = |media: &str| {
-        media
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
+    let wanted = media_types(content_type);
+    let Some([wanted]) = wanted.as_deref() else {
+        return false;
     };
-    let wanted = essence(content_type);
-    let kind = wanted.split_once('/').map_or("", |(kind, _)| kind);
-    headers
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(essence)
-        .any(|range| range == "*/*" || range == wanted || range.strip_suffix("/*") == Some(kind))
+    let mut ranges = Vec::new();
+    for value in headers {
+        match value.to_str().ok().and_then(media_types) {
+            Some(list) => ranges.extend(list),
+            None => return false,
+        }
+    }
+    ranges.iter().any(|range| {
+        let type_matches = (range.kind == "*" && range.subtype == "*")
+            || (range.kind == wanted.kind
+                && (range.subtype == "*" || range.subtype == wanted.subtype));
+        type_matches
+            && range
+                .parameters
+                .iter()
+                .take_while(|(name, _)| name != "q")
+                .all(|(name, value)| {
+                    wanted.parameters.iter().any(|(own, own_value)| {
+                        own == name
+                            && (own_value == value
+                                || (name == "charset" && own_value.eq_ignore_ascii_case(value)))
+                    })
+                })
+    })
 }
 
-/// A non-empty RFC 3986 URI reference: only URI characters, and each `%`
-/// starting an escape. `Url::join` would otherwise quietly repair what the
-/// server sent (an empty value is the endpoint itself, a space gets escaped).
-fn is_uri_reference(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    !bytes.is_empty()
-        && bytes.iter().enumerate().all(|(at, &byte)| match byte {
-            b'%' => bytes
-                .get(at + 1..at + 3)
-                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)),
-            _ => byte.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=".contains(&byte),
-        })
+/// A media type or range: lowercase type, subtype and parameter names, and
+/// parameter values with quoting removed.
+struct MediaType {
+    kind: String,
+    subtype: String,
+    parameters: Vec<(String, String)>,
+}
+
+/// Parses a comma-separated list of media types (RFC 9110, sections 5.6.1
+/// and 8.3.1), with commas inside quoted strings kept in their value.
+fn media_types(text: &str) -> Option<Vec<MediaType>> {
+    const OWS: [char; 2] = [' ', '\t'];
+    let mut rest = text;
+    let mut list = Vec::new();
+    loop {
+        rest = rest.trim_start_matches(OWS);
+        if let Some(after) = rest.strip_prefix(',') {
+            rest = after;
+            continue;
+        }
+        if rest.is_empty() {
+            return Some(list);
+        }
+        let kind = http_token(&mut rest)?.to_ascii_lowercase();
+        rest = rest.strip_prefix('/')?;
+        let subtype = http_token(&mut rest)?.to_ascii_lowercase();
+        let mut parameters = Vec::new();
+        while let Some(after) = rest.trim_start_matches(OWS).strip_prefix(';') {
+            rest = after.trim_start_matches(OWS);
+            if rest.is_empty() || rest.starts_with([';', ',']) {
+                continue;
+            }
+            let name = http_token(&mut rest)?.to_ascii_lowercase();
+            rest = rest.strip_prefix('=')?;
+            let value = match rest.strip_prefix('"') {
+                Some(quoted) => {
+                    let mut value = String::new();
+                    let mut chars = quoted.char_indices();
+                    loop {
+                        match chars.next()? {
+                            (at, '"') => {
+                                rest = &quoted[at + 1..];
+                                break;
+                            }
+                            (_, '\\') => value.push(chars.next()?.1),
+                            (_, c) => value.push(c),
+                        }
+                    }
+                    value
+                }
+                None => http_token(&mut rest)?.to_owned(),
+            };
+            parameters.push((name, value));
+        }
+        list.push(MediaType {
+            kind,
+            subtype,
+            parameters,
+        });
+        rest = rest.trim_start_matches(OWS);
+        if !rest.is_empty() {
+            rest = rest.strip_prefix(',')?;
+        }
+    }
+}
+
+/// Takes a non-empty RFC 9110 token from the front of `rest`.
+fn http_token<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)))
+        .unwrap_or(rest.len());
+    let (token, after) = rest.split_at(end);
+    *rest = after;
+    (!token.is_empty()).then_some(token)
 }
 
 fn publish_endpoint(text: &str) -> Result<(), cayenchat_media::policy::PublishProblem> {
