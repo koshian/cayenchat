@@ -255,6 +255,12 @@ always match the commit the other jobs build; `scripts/test-ci-jobs.sh` checks
 the selection and runs in the same job. Platform-specific code under `crates/` is not detected by path
 and runs everywhere.
 
+The separate `wasm32 model and app` job runs whenever the normal build matrix
+runs, including `crates/model/`, `crates/app/` and workspace Cargo manifest /
+lockfile changes. It checks only those two crates with
+`wasm32-unknown-unknown`; it does not claim that the GPUI UI builds or runs in a
+browser. `scripts/test-ci-jobs.sh` checks this selection too.
+
 UI tests enable GPUI's `test-support` through a dev dependency. The menu regression
 test renders the Linux/Windows in-window menu on every test host, including macOS,
 and exercises the first frame and Alt reveal/hide without a display server or

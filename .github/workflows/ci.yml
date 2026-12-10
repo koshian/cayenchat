@@ -26,6 +26,7 @@ jobs:
       gui: ${{ steps.choose.outputs.gui }}
       windows: ${{ steps.choose.outputs.windows }}
       freebsd: ${{ steps.choose.outputs.freebsd }}
+      wasm: ${{ steps.choose.outputs.wasm }}
 
     steps:
       - name: Check out repository
@@ -368,3 +369,26 @@ jobs:
           run: |
             . "$HOME/.cargo/env"
             cargo check --workspace --all-targets --locked
+
+  wasm-check:
+    name: wasm32 model and app
+    needs: changes
+    if: needs.changes.outputs.wasm == 'true'
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust with wasm32 target
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: Check model and app
+        run: |
+          cargo check --target wasm32-unknown-unknown -p cayenchat-model --locked
+          cargo check --target wasm32-unknown-unknown -p cayenchat-app --locked
