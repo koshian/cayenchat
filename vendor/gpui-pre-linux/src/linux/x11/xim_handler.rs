@@ -24,7 +24,16 @@ impl XimFailure {
             // the parser's reason can quote the message, so neither is kept.
             ClientError::InvalidReply => Self::Message("invalid reply".into()),
             ClientError::ReadProtocol(_) => Self::Message("unreadable message".into()),
-            ClientError::XimError(code, _) => Self::Message(format!("XIM_ERROR {code:?}")),
+            ClientError::XimError {
+                input_method_id,
+                input_context_id,
+                flag,
+                code,
+                ..
+            } => Self::Message(format!(
+                "XIM_ERROR {code:?} (im {input_method_id}, ic {input_context_id}, \
+                 valid {flag:?})"
+            )),
             // The window of the XIM server no longer exists.
             ClientError::NoXimServer => Self::ServerGone(error.to_string()),
             ClientError::Other(source) => {
@@ -67,28 +76,85 @@ pub fn handle_xim_error<C: Client>(
 ) -> bool {
     let (reason, server_alive) = match XimFailure::of(error) {
         XimFailure::Message(reason) => {
-            log::warn!("Dropped an XIM message: {reason}");
-            // The wait for the `CREATE_IC` reply (`creating`) is never ended
-            // here, only by the reply: `ClientError::XimError` does not carry
-            // the IM and IC ids, so we cannot tell which request was refused,
-            // and ending the wait would send a second `CREATE_IC`. Accepted
-            // limitation: if the server refuses `CREATE_IC`, this connection
-            // gets no input context and no IME.
-            return false;
+            // A refused `CREATE_IC` gives the connection up, and the
+            // reconnect makes a new one with its own input context (#1369):
+            // the same connection never sends `CREATE_IC` twice.
+            let Some(code) = xim_handler
+                .as_ref()
+                .and_then(|handler| handler.refused_creation(error))
+            else {
+                log::warn!("Dropped an XIM message: {reason}");
+                return false;
+            };
+            log::warn!("The XIM server refused to create the input context: {code:?}");
+            ("input context refused".into(), true)
         }
         XimFailure::ServerGone(reason) => (reason, false),
         XimFailure::Connection(reason) => (reason, true),
     };
+    give_up(
+        &reason,
+        server_alive,
+        ximc,
+        xim_handler,
+        composing,
+        pre_edit_text,
+    )
+}
+
+/// Gives the connection up when the server has not answered the handshake or
+/// `CREATE_IC` for `XimHandler::ANSWER_TIMEOUT` (#1369), as `handle_xim_error`
+/// does for a lost connection. `now` is only asked for while an answer is
+/// awaited. Returns whether XIM was given up.
+pub fn give_up_stalled_xim<C: Client>(
+    now: impl FnOnce() -> std::time::Instant,
+    ximc: &mut Option<C>,
+    xim_handler: &mut Option<XimHandler>,
+    composing: &mut bool,
+    pre_edit_text: &mut Option<String>,
+) -> bool {
+    let Some(since) = xim_handler
+        .as_ref()
+        .and_then(|handler| handler.waiting_since)
+    else {
+        return false;
+    };
+    if now().saturating_duration_since(since) < XimHandler::ANSWER_TIMEOUT {
+        return false;
+    }
+    log::warn!(
+        "The XIM server did not answer within {} s",
+        XimHandler::ANSWER_TIMEOUT.as_secs()
+    );
+    give_up(
+        "no answer",
+        true,
+        ximc,
+        xim_handler,
+        composing,
+        pre_edit_text,
+    )
+}
+
+fn give_up<C: Client>(
+    reason: &str,
+    server_alive: bool,
+    ximc: &mut Option<C>,
+    xim_handler: &mut Option<XimHandler>,
+    composing: &mut bool,
+    pre_edit_text: &mut Option<String>,
+) -> bool {
     let (Some(mut client), Some(handler)) = (ximc.take(), xim_handler.take()) else {
         return false;
     };
     log::error!("Giving up XIM: {reason}");
-    // Before the input context exists there is nothing to take down, and the
-    // client may not know the server's window yet.
+    // The connection already failed, so a send that fails adds nothing.
     if server_alive && handler.connected {
-        // The connection already failed, so a send that fails adds nothing.
         client.reset_ic(handler.im_id, handler.ic_id).ok();
         client.destroy_ic(handler.im_id, handler.ic_id).ok();
+    }
+    // Before `XIM_CONNECT_REPLY` the client may not know the server's window.
+    if server_alive && handler.server_connected {
         client.disconnect().ok();
     }
     *composing = false;
@@ -185,6 +251,12 @@ pub struct XimHandler {
     pub input_style: InputStyle,
     /// The input context exists (the one of this connection, created once).
     pub connected: bool,
+    /// `XIM_CONNECT_REPLY` came, so the server is told `DISCONNECT` when the
+    /// connection is given up.
+    server_connected: bool,
+    /// Since when the server owes an answer to the handshake or to
+    /// `CREATE_IC`; `None` once it is ready and not creating (#1369).
+    waiting_since: Option<std::time::Instant>,
     pub window: xproto::Window,
     pub last_callback_event: Option<XimCallbackEvent>,
     /// The input method is open and the style is chosen, so the input context
@@ -199,18 +271,35 @@ pub struct XimHandler {
 }
 
 impl XimHandler {
+    /// How long the server may take to answer one step of the handshake, or
+    /// `CREATE_IC`, before the connection is given up and made again (#1369).
+    pub const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Made with the connection, whose handshake has just started.
     pub fn new() -> Self {
         Self {
             im_id: Default::default(),
             ic_id: Default::default(),
             input_style: InputStyle::PREEDIT_CALLBACKS,
             connected: false,
+            server_connected: false,
+            waiting_since: Some(std::time::Instant::now()),
             window: Default::default(),
             last_callback_event: None,
             ready: false,
             creating: false,
             focused: false,
             focus_window: Default::default(),
+        }
+    }
+
+    /// The connection took a message from the server. During the handshake
+    /// that answers a step, including those zed-xim takes on its own before
+    /// `handle_connect` (the transport and locale selections, `XIM_XCONNECT`),
+    /// so the time limit starts over. `CREATE_IC` is only answered by its reply.
+    pub fn heard_from_server(&mut self) {
+        if !self.ready && self.waiting_since.is_some() {
+            self.waiting_since = Some(std::time::Instant::now());
         }
     }
 
@@ -242,12 +331,42 @@ impl XimHandler {
         } else if self.ready && !self.creating {
             // `handle_create_ic` sends `SET_IC_FOCUS` when the reply comes.
             let attributes = self.create_ic_attributes(client, spot);
-            client.create_ic(self.im_id, attributes)?;
-            self.creating = true;
-            self.focus_window = self.window;
-            Ok(())
+            self.create_ic(client, attributes)
         } else {
             Ok(())
+        }
+    }
+
+    /// Sends the one `CREATE_IC` of this connection and waits for its reply.
+    fn create_ic<C: Client>(
+        &mut self,
+        client: &mut C,
+        attributes: Vec<Attribute>,
+    ) -> Result<(), ClientError> {
+        client.create_ic(self.im_id, attributes)?;
+        self.creating = true;
+        self.waiting_since = Some(std::time::Instant::now());
+        self.focus_window = self.window;
+        Ok(())
+    }
+
+    /// The error code when `error` refuses the `CREATE_IC` being waited for:
+    /// it names this input method and no input context (#1369).
+    fn refused_creation(&self, error: &ClientError) -> Option<xim::ErrorCode> {
+        match error {
+            ClientError::XimError {
+                input_method_id,
+                flag,
+                code,
+                ..
+            } if self.creating
+                && flag.contains(xim::ErrorFlag::INPUT_METHOD_ID_VALID)
+                && !flag.contains(xim::ErrorFlag::INPUT_CONTEXT_ID_VALID)
+                && *input_method_id == self.im_id =>
+            {
+                Some(*code)
+            }
+            _ => None,
         }
     }
 
@@ -303,19 +422,21 @@ impl XimHandler {
 
 impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler {
     fn handle_connect(&mut self, client: &mut C) -> Result<(), ClientError> {
+        self.server_connected = true;
+        self.waiting_since = Some(std::time::Instant::now());
         client.open("C")
     }
 
     fn handle_open(&mut self, client: &mut C, input_method_id: u16) -> Result<(), ClientError> {
         self.im_id = input_method_id;
-
+        self.waiting_since = Some(std::time::Instant::now());
         client.get_im_values(input_method_id, &[AttributeName::QueryInputStyle])
     }
 
     fn handle_get_im_values(
         &mut self,
         client: &mut C,
-        input_method_id: u16,
+        _input_method_id: u16,
         attributes: AHashMap<AttributeName, Vec<u8>>,
     ) -> Result<(), ClientError> {
         self.input_style = xim::choose_input_style(
@@ -326,11 +447,10 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         // The one input context of this connection is created when a window
         // has the focus (`focus_in`), or now if one already has.
         self.ready = true;
+        self.waiting_since = None;
         if self.focused {
             let ic_attributes = self.create_ic_attributes(client, None);
-            client.create_ic(input_method_id, ic_attributes)?;
-            self.creating = true;
-            self.focus_window = self.window;
+            self.create_ic(client, ic_attributes)?;
         }
         Ok(())
     }
@@ -343,6 +463,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
     ) -> Result<(), ClientError> {
         self.connected = true;
         self.creating = false;
+        self.waiting_since = None;
         self.ic_id = input_context_id;
         // `focus_window` is the window the request was made with; the focus
         // may have moved to another window while waiting for the reply.
@@ -484,6 +605,7 @@ mod tests {
             let sent = client.sent.clone();
             let mut handler = XimHandler::new();
             handler.connected = connected;
+            handler.server_connected = connected;
             Self {
                 ximc: Some(client),
                 handler: Some(handler),
@@ -527,14 +649,189 @@ mod tests {
     /// A handler whose input method is open, driven like the event loop does.
     fn ready_handler(client: &mut Recording) -> XimHandler {
         let mut handler = XimHandler::new();
-        handler.im_id = 1;
-        ClientHandler::<Recording>::handle_open(&mut handler, client, 1).ok();
-        handler.ready = true;
+        handshake(&mut handler, client);
         handler
+    }
+
+    /// The server's answers to the handshake: connect, open (IM 1), styles.
+    fn handshake(handler: &mut XimHandler, client: &mut Recording) {
+        ClientHandler::<Recording>::handle_connect(handler, client).unwrap();
+        ClientHandler::<Recording>::handle_open(handler, client, 1).unwrap();
+        ClientHandler::<Recording>::handle_get_im_values(handler, client, 1, AHashMap::default())
+            .unwrap();
+        assert!(handler.ready);
     }
 
     fn created(handler: &mut XimHandler, client: &mut Recording, ic: u16) {
         ClientHandler::<Recording>::handle_create_ic(handler, client, 1, ic).unwrap();
+    }
+
+    /// The server's `XIM_ERROR`; the detail stands for text it must not log.
+    fn xim_error(im: u16, ic: u16, flag: xim::ErrorFlag) -> ClientError {
+        ClientError::XimError {
+            input_method_id: im,
+            input_context_id: ic,
+            flag,
+            code: xim::ErrorCode::BadStyle,
+            detail: "typed".into(),
+        }
+    }
+
+    /// Whether the connection was given up as stalled, `after` from now.
+    fn stalled_after(
+        after: std::time::Duration,
+        ximc: &mut Option<Recording>,
+        handler: &mut Option<XimHandler>,
+    ) -> bool {
+        let (mut composing, mut text) = (false, None);
+        give_up_stalled_xim(
+            || std::time::Instant::now() + after,
+            ximc,
+            handler,
+            &mut composing,
+            &mut text,
+        )
+    }
+
+    const BEFORE: std::time::Duration = std::time::Duration::from_secs(4);
+
+    #[test]
+    fn a_handshake_without_answer_is_given_up_after_the_time_limit() {
+        // No answer to the start of the handshake: nothing can be sent yet.
+        let client = Recording::default();
+        let sent = client.sent.clone();
+        let (mut ximc, mut handler) = (Some(client), Some(XimHandler::new()));
+        assert!(!stalled_after(BEFORE, &mut ximc, &mut handler));
+        assert!(stalled_after(XimHandler::ANSWER_TIMEOUT, &mut ximc, &mut handler));
+        assert!(ximc.is_none() && handler.is_none());
+        assert!(sent.borrow().is_empty());
+
+        // Connected, but `XIM_OPEN` is not answered: disconnect.
+        let mut client = Recording::default();
+        let sent = client.sent.clone();
+        let mut open = XimHandler::new();
+        ClientHandler::<Recording>::handle_connect(&mut open, &mut client).unwrap();
+        let (mut ximc, mut handler) = (Some(client), Some(open));
+        assert!(!stalled_after(BEFORE, &mut ximc, &mut handler));
+        assert!(stalled_after(XimHandler::ANSWER_TIMEOUT, &mut ximc, &mut handler));
+        assert_eq!(*sent.borrow(), ["Open", "Disconnect"]);
+    }
+
+    #[test]
+    fn answers_in_time_create_the_context_and_end_the_time_limit() {
+        let mut client = Recording::default();
+        let sent = client.sent.clone();
+        let mut handler = XimHandler::new();
+        handshake(&mut handler, &mut client);
+        // Ready and nobody focused: nothing is awaited.
+        let (mut ximc, mut held) = (Some(client), Some(handler));
+        assert!(!stalled_after(XimHandler::ANSWER_TIMEOUT * 100, &mut ximc, &mut held));
+        let (mut client, mut handler) = (ximc.unwrap(), held.unwrap());
+
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+        let (mut ximc, mut held) = (Some(client), Some(handler));
+        assert!(!stalled_after(BEFORE, &mut ximc, &mut held));
+        let (mut client, mut handler) = (ximc.unwrap(), held.unwrap());
+        created(&mut handler, &mut client, 7);
+        assert!(handler.connected);
+        assert_eq!(
+            *sent.borrow(),
+            ["Open", "GetImValues", "CreateIc", "SetIcFocus"]
+        );
+        let (mut ximc, mut held) = (Some(client), Some(handler));
+        assert!(!stalled_after(XimHandler::ANSWER_TIMEOUT * 100, &mut ximc, &mut held));
+        assert!(ximc.is_some() && held.is_some());
+    }
+
+    #[test]
+    fn any_message_of_the_handshake_restarts_the_time_limit_but_not_of_the_creation() {
+        let long_ago = |handler: &mut XimHandler| {
+            handler.waiting_since = std::time::Instant::now()
+                .checked_sub(XimHandler::ANSWER_TIMEOUT * 2)
+                .or(handler.waiting_since);
+        };
+        // A step zed-xim answers on its own, before `handle_connect`.
+        let mut handshaking = XimHandler::new();
+        long_ago(&mut handshaking);
+        handshaking.heard_from_server();
+        let (mut ximc, mut held) = (Some(Recording::default()), Some(handshaking));
+        assert!(!stalled_after(BEFORE, &mut ximc, &mut held));
+
+        // While creating, another message is no answer to `CREATE_IC`.
+        let (mut ximc, mut handler, _) = creating();
+        long_ago(handler.as_mut().unwrap());
+        handler.as_mut().unwrap().heard_from_server();
+        assert!(stalled_after(std::time::Duration::ZERO, &mut ximc, &mut handler));
+
+        // Nothing awaited stays so.
+        let mut client = Recording::default();
+        let mut ready = ready_handler(&mut client);
+        ready.heard_from_server();
+        assert!(ready.waiting_since.is_none());
+    }
+
+    /// A focused handler that sent `CREATE_IC` and waits for the reply.
+    fn creating() -> (Option<Recording>, Option<XimHandler>, SentLog) {
+        let mut client = Recording::default();
+        let sent = client.sent.clone();
+        let mut handler = ready_handler(&mut client);
+        sent.borrow_mut().clear();
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+        assert_eq!(*sent.borrow(), ["CreateIc"]);
+        (Some(client), Some(handler), sent)
+    }
+
+    type SentLog = std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>;
+
+    /// After giving up, the wait of #1358 passes and a new connection makes
+    /// its own single input context.
+    fn reconnects_with_one_new_context(ximc: &mut Option<Recording>, handler: &mut Option<XimHandler>) {
+        use std::time::{Duration, Instant};
+        let mut retry = XimReconnect::default();
+        let now = Instant::now();
+        // What `X11Client::xim_given_up` does.
+        assert_eq!(retry.failed(now), XimReconnect::FIRST_INTERVAL);
+        assert!(!reconnect(&mut retry, now, ximc, handler, || -> Result<Recording, _> {
+            panic!("connected during the wait")
+        }));
+        let client = Recording::default();
+        let sent = client.sent.clone();
+        assert!(reconnect(&mut retry, now + Duration::from_secs(1), ximc, handler, || Ok(client)));
+        let (mut client, mut handler) = (ximc.take().unwrap(), handler.take().unwrap());
+        handshake(&mut handler, &mut client);
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+        created(&mut handler, &mut client, 2);
+        assert_eq!(sent.borrow().iter().filter(|r| **r == "CreateIc").count(), 1);
+    }
+
+    #[test]
+    fn a_creation_without_reply_is_given_up_and_connected_again() {
+        let (mut ximc, mut handler, sent) = creating();
+        assert!(!stalled_after(BEFORE, &mut ximc, &mut handler));
+        assert!(stalled_after(XimHandler::ANSWER_TIMEOUT, &mut ximc, &mut handler));
+        assert!(ximc.is_none() && handler.is_none());
+        // No second `CREATE_IC` on this connection, and it is let go.
+        assert_eq!(*sent.borrow(), ["CreateIc", "Disconnect"]);
+        reconnects_with_one_new_context(&mut ximc, &mut handler);
+    }
+
+    #[test]
+    fn a_refused_creation_is_given_up_at_once_and_connected_again() {
+        let (mut ximc, mut handler, sent) = creating();
+        let (mut composing, mut text) = (false, None);
+        assert!(handle_xim_error(
+            &xim_error(1, 0, xim::ErrorFlag::INPUT_METHOD_ID_VALID),
+            &mut ximc,
+            &mut handler,
+            &mut composing,
+            &mut text,
+        ));
+        assert!(ximc.is_none() && handler.is_none());
+        assert_eq!(*sent.borrow(), ["CreateIc", "Disconnect"]);
+        reconnects_with_one_new_context(&mut ximc, &mut handler);
     }
 
     #[test]
@@ -671,10 +968,15 @@ mod tests {
         let mut ximc = Some(client);
         let mut handler = Some(handler);
         let (mut composing, mut text) = (false, None);
+        let valid = xim::ErrorFlag::INPUT_METHOD_ID_VALID | xim::ErrorFlag::INPUT_CONTEXT_ID_VALID;
         for error in [
             ClientError::InvalidReply,
             ClientError::ReadProtocol(xim::ReadError::EndOfStream),
-            ClientError::XimError(xim::ErrorCode::BadProtocol, String::new()),
+            // About an input context, about another input method, or about
+            // none: not the refusal of this `CREATE_IC`.
+            xim_error(1, 3, valid),
+            xim_error(2, 0, xim::ErrorFlag::INPUT_METHOD_ID_VALID),
+            xim_error(1, 0, xim::ErrorFlag::empty()),
         ] {
             assert!(!handle_xim_error(
                 &error,
@@ -699,7 +1001,7 @@ mod tests {
         let errors = [
             ClientError::InvalidReply,
             ClientError::ReadProtocol(xim::ReadError::EndOfStream),
-            ClientError::XimError(xim::ErrorCode::BadProtocol, "typed".into()),
+            xim_error(1, 0, xim::ErrorFlag::INPUT_METHOD_ID_VALID),
             ClientError::from(ReplyError::X11Error(x11_error())),
             ClientError::from(ReplyOrIdError::X11Error(x11_error())),
             ClientError::from(x11rb::errors::ParseError::InvalidValue),
@@ -717,11 +1019,15 @@ mod tests {
 
     #[test]
     fn the_reason_of_a_bad_message_leaves_out_what_the_server_sent() {
-        let error = ClientError::XimError(xim::ErrorCode::BadProtocol, "typed".into());
+        let error = xim_error(1, 0, xim::ErrorFlag::INPUT_METHOD_ID_VALID);
         let XimFailure::Message(reason) = XimFailure::of(&error) else {
             panic!("a message failure");
         };
         assert!(!reason.contains("typed"));
+        assert_eq!(
+            reason,
+            "XIM_ERROR BadStyle (im 1, ic 0, valid ErrorFlag(INPUT_METHOD_ID_VALID))"
+        );
     }
 
     #[test]

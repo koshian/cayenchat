@@ -5802,8 +5802,10 @@ the original is never sent instead.
   reason in the log. The composition is ended: the text shown as preedit stays
   in the field as ordinary text, and a server that is still there is told to
   reset and destroy the input context and disconnect, without waiting.
-- The log gets the kind of error (and the `XIM_ERROR` code), never what was
-  typed or the server's detail text.
+- The log gets the kind of error (and the `XIM_ERROR` code, IM and IC ids and
+  their valid flag), never what was typed or the server's detail text. A
+  connection given up while the server can still hear us is told `DISCONNECT`
+  once `XIM_CONNECT_REPLY` has come, also before the input context exists.
 - The input context's focus handling is D114 (#1357) and reconnecting is D115
   (#1358). Between giving XIM up and a reconnect, input goes on without the
   input method.
@@ -5817,14 +5819,25 @@ the original is never sent instead.
   `UNSET_IC_FOCUS` (after `RESET_IC` during a composition), and moves
   `FocusWindow` when the window changed. Upstream created a new context on
   every `FocusIn` and never destroyed it.
-- Accepted limitation: a refused `CREATE_IC` leaves that connection without
-  an input context, as zed-xim's `XIM_ERROR` does not say which request failed.
+- The same connection never sends `CREATE_IC` twice. A connection whose
+  handshake step or `CREATE_IC` gets no answer for 5 s, checked after
+  each batch of X events is handled (so at the latest at the next focus
+  change or key, and never before an answer already received; during the
+  handshake any message from the server restarts the 5 s), is given up like a
+  lost one (D113) and made again after the wait of D115, with its own new input
+  context (#1369). An `XIM_ERROR` received while waiting for `CREATE_IC` that
+  names this input method and no input context is its refusal: the log says
+  so with the error code, and the connection is given up at once the same way.
+  Any other `XIM_ERROR` is dropped as in D113, its log now with the IM and IC
+  ids and the flag that marks them valid; zed-xim keeps them in
+  `ClientError::XimError`.
 
 ## D115 — XIM reconnects at the next focus, with growing waits (#1358)
 
 **Status:** Accepted
 
-- After XIM is given up (D113), or when it could not be connected at startup,
+- After XIM is given up (D113, or a stalled or refused input context, D114),
+  or when it could not be connected at startup,
   each `FocusIn` tries to connect again, unless the wait after the last failure
   is not over. The waits are 1 s, 2 s, 4 s and so on, doubling up to 60 s, one
   step per failure in a row (a failed attempt or a connection given up). The
