@@ -686,6 +686,50 @@ pub fn thumbnail(
     })
 }
 
+/// Gives each fully transparent pixel next to a visible one (in all eight
+/// directions) the colour of its visible neighbours, weighted by their alpha;
+/// alpha stays 0 (alpha bleed). GPUI interpolates straight alpha, colour and
+/// alpha apart, when it draws an image at another size, so the colour of a
+/// transparent pixel would otherwise darken or tint the edge next to it
+/// (#1303). One pixel is enough: a linear sample mixes only adjacent pixels.
+/// Only transparent pixels are written and only visible ones read, so it
+/// works in place. Not for wallpapers, which draw the colour without alpha.
+pub(crate) fn bleed_alpha(mut thumbnail: Thumbnail) -> Thumbnail {
+    let width = thumbnail.width as usize;
+    let height = thumbnail.height as usize;
+    let pixels = thumbnail.bgra.as_chunks_mut::<4>().0;
+    if pixels.len() != width * height {
+        return thumbnail;
+    }
+    for y in 0..height {
+        for x in 0..width {
+            if pixels[y * width + x][3] != 0 {
+                continue;
+            }
+            let mut sums = [0u32; 3];
+            let mut weight = 0u32;
+            for row in y.saturating_sub(1)..(y + 2).min(height) {
+                for column in x.saturating_sub(1)..(x + 2).min(width) {
+                    let neighbour = pixels[row * width + column];
+                    let alpha = u32::from(neighbour[3]);
+                    for (sum, color) in sums.iter_mut().zip(neighbour) {
+                        *sum += u32::from(color) * alpha;
+                    }
+                    weight += alpha;
+                }
+            }
+            let pixel = &mut pixels[y * width + x];
+            for (color, sum) in pixel.iter_mut().zip(sums) {
+                // No visible neighbour: the colour stays.
+                if let Some(average) = (sum + weight / 2).checked_div(weight) {
+                    *color = average as u8;
+                }
+            }
+        }
+    }
+    thumbnail
+}
+
 /// The pixels of `image` in the BGRA order GPUI draws.
 pub(crate) fn into_bgra(image: DynamicImage) -> Vec<u8> {
     let mut pixels = image.into_rgba8().into_raw();
@@ -1134,6 +1178,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(thumb.bgra, expected);
+    }
+
+    #[test]
+    fn alpha_bleed_colours_only_transparent_pixels_next_to_visible_ones() {
+        // One row, BGRA: transparent, red at alpha 255, transparent, blue at
+        // alpha 85, transparent, transparent, transparent.
+        let bgra = [
+            [9, 9, 9, 0],
+            [0, 0, 255, 255],
+            [9, 9, 9, 0],
+            [255, 0, 0, 85],
+            [9, 9, 9, 0],
+            [9, 9, 9, 0],
+            [7, 7, 7, 0],
+        ];
+        let thumbnail = bleed_alpha(Thumbnail {
+            width: 7,
+            height: 1,
+            source_width: 7,
+            source_height: 1,
+            bgra: bgra.concat(),
+        });
+        assert_eq!(
+            thumbnail.bgra.as_chunks::<4>().0,
+            [
+                [0, 0, 255, 0],
+                [0, 0, 255, 255],
+                // Weighted by alpha: three parts red, one part blue.
+                [64, 0, 191, 0],
+                [255, 0, 0, 85],
+                [255, 0, 0, 0],
+                // Not next to a visible pixel: left as it was.
+                [9, 9, 9, 0],
+                [7, 7, 7, 0],
+            ]
+        );
     }
 
     #[test]
