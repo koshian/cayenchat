@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use std::time::Duration;
+
 use crate::{
-    input,
+    FocusNextField, FocusPreviousField, input,
     localization::{Key, Localizer},
     os_text::WindowOsText,
+    settings_theme, system_info,
+    tooltip::TextTooltip,
 };
 use gpui::{prelude::*, *};
 use gpui_base::{SelectableText, TextSelection, TextSelectionHandle, TextSelectionLayer};
+use gpui_component::button::Button;
 
 const REPOSITORY_URL: &str = "https://github.com/koshian/cayenchat";
+
+/// How long "Copy Info" reads "Copied" after a press.
+const COPIED_FOR: Duration = Duration::from_secs(2);
 
 /// Version, commit and build kind of the running binary, all fixed when it was
 /// built. `commit` is absent when the build had no repository to ask.
@@ -69,12 +77,45 @@ pub fn rows(info: &BuildInfo, i18n: &Localizer) -> Vec<(String, String)> {
     rows
 }
 
-/// The text shown for each row; what is copied into a bug report keeps its
-/// labels.
-fn details_lines(rows: &[(String, String)]) -> Vec<String> {
-    rows.iter()
+/// What "Copy Info" adds to the rows shown: nothing that names the user, the
+/// machine or a server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SystemDetails {
+    /// The operating system and its version (`system_info::os_version`).
+    pub os: String,
+    /// The CPU type the binary runs as, such as `x86_64` or `aarch64`.
+    pub architecture: &'static str,
+    /// `Wayland` or `X11` on Linux and FreeBSD; absent elsewhere.
+    pub display: Option<&'static str>,
+}
+
+/// The display server GPUI connected to. Only the Linux and FreeBSD backends
+/// name one; the others give an empty name.
+fn display_server(cx: &App) -> Option<&'static str> {
+    Some(cx.compositor_name()).filter(|name| matches!(*name, "Wayland" | "X11"))
+}
+
+/// The text "Copy Info" puts on the clipboard for a bug report: the rows as
+/// `label: value` lines, then the system details.
+pub(crate) fn report(
+    rows: &[(String, String)],
+    system: &SystemDetails,
+    i18n: &Localizer,
+) -> String {
+    let mut lines: Vec<String> = rows
+        .iter()
         .map(|(label, value)| format!("{label}: {value}"))
-        .collect()
+        .collect();
+    lines.push(format!("{}: {}", i18n.text(Key::AboutOs), system.os));
+    lines.push(format!(
+        "{}: {}",
+        i18n.text(Key::AboutArchitecture),
+        system.architecture
+    ));
+    if let Some(display) = system.display {
+        lines.push(format!("{}: {display}", i18n.text(Key::AboutDisplay)));
+    }
+    lines.join("\n")
 }
 
 /// Height of the macOS title bar. GPUI's macOS backend takes the opening
@@ -107,7 +148,8 @@ pub fn open(i18n: &Localizer, cx: &mut App) {
         return;
     }
     let i18n = i18n.clone();
-    let bounds = Bounds::centered(None, frame_size(size(px(420.), px(360.))), cx);
+    settings_theme::ensure_kit(cx);
+    let bounds = Bounds::centered(None, frame_size(size(px(420.), px(400.))), cx);
     let title = i18n.text(Key::AboutTitle);
     let opened = cx.open_window(
         WindowOptions {
@@ -148,8 +190,14 @@ pub struct AboutWindow {
     info: BuildInfo,
     i18n: Localizer,
     focus: FocusHandle,
-    /// One selection participant for each row, with its redraw subscription.
+    /// One selection participant for each row's value, with its redraw
+    /// subscription.
     selections: Vec<(TextSelectionHandle, Subscription)>,
+    /// The press of "Copy Info" being handled: reading the system, then the
+    /// "Copied" time. A new press drops (cancels) the one before.
+    copying: Option<Task<()>>,
+    /// Whether the button reads "Copied".
+    copied: bool,
 }
 
 impl AboutWindow {
@@ -172,7 +220,41 @@ impl AboutWindow {
             i18n,
             focus,
             selections,
+            copying: None,
+            copied: false,
         }
+    }
+
+    /// "Copy Info": the rows and the system details on the clipboard, then
+    /// "Copied" on the button for a moment. The system is read off the UI
+    /// thread.
+    fn copy_info(&mut self, cx: &mut Context<Self>) {
+        let display = display_server(cx);
+        let os = cx.background_spawn(async { system_info::os_version() });
+        self.copied = false;
+        self.copying = Some(cx.spawn(async move |this, cx| {
+            let os = os.await;
+            let copied = this.update(cx, |this, cx| {
+                let system = SystemDetails {
+                    os,
+                    architecture: std::env::consts::ARCH,
+                    display,
+                };
+                let text = report(&rows(&this.info, &this.i18n), &system, &this.i18n);
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                this.copied = true;
+                cx.notify();
+            });
+            if copied.is_err() {
+                return;
+            }
+            cx.background_executor().timer(COPIED_FOR).await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied = false;
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn escape_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
@@ -194,20 +276,65 @@ impl AboutWindow {
 
 impl Render for AboutWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        settings_theme::sync_kit(cx);
         let theme = crate::theme::current(cx);
-        // One element for each row: `SelectableText` paints a selection that
-        // spans lines of one element out to its edges, over the blank space.
-        let lines = details_lines(&rows(&self.info, &self.i18n));
-        let details =
-            div()
-                .cursor_text()
-                .children(lines.into_iter().zip(&self.selections).enumerate().map(
-                    |(index, (line, (selection, _)))| {
-                        SelectableText::with_handle(("about-line", index), selection.clone(), line)
-                            .document_order(index as u64)
-                            .selection_color(theme.text_selection.into())
-                    },
-                ));
+        // A plain label and a selectable value in two columns, like "About
+        // This Mac". Each value is its own `SelectableText`, as wide as its
+        // text, so the highlight stays on the text and a double click selects
+        // a word of it. The selection is the window's one, so a drag can
+        // still go on into the next value.
+        let rows = rows(&self.info, &self.i18n);
+        let details = div().flex().flex_col().gap_1().children(
+            rows.into_iter().zip(&self.selections).enumerate().map(
+                |(index, ((label, value), (selection, _)))| {
+                    // `min_w_0` lets a value too long for a narrow window
+                    // wrap instead of running past the box.
+                    let value = div().min_w_0().cursor_text().child(
+                        SelectableText::with_handle(
+                            ("about-value", index),
+                            selection.clone(),
+                            value,
+                        )
+                        .document_order(index as u64)
+                        .selection_color(theme.text_selection.into()),
+                    );
+                    #[cfg(test)]
+                    let value = value.debug_selector(move || format!("about-value-{index}"));
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w(px(90.))
+                                .flex_shrink_0()
+                                .text_color(theme.text_secondary)
+                                .child(label),
+                        )
+                        .child(div().flex_1().min_w_0().flex().child(value))
+                },
+            ),
+        );
+        let copy_label = self.i18n.text(if self.copied {
+            Key::AboutCopied
+        } else {
+            Key::AboutCopyInfo
+        });
+        let copy_tooltip: SharedString = self.i18n.text(Key::AboutCopyInfoTooltip).into();
+        // The Kit's own tooltip needs its `Root`, which these windows do not
+        // have; the app's tooltip is on the button's box instead.
+        let copy_info = div()
+            .id("about-copy-info-tip")
+            .flex()
+            // As wide as the button, so the tooltip is the button's alone.
+            .self_start()
+            .tooltip(move |_, cx| cx.new(|_| TextTooltip(copy_tooltip.clone())).into())
+            .child(
+                Button::new("about-copy-info")
+                    .label(copy_label)
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_info(cx))),
+            );
+        #[cfg(test)]
+        let copy_info = copy_info.debug_selector(|| "about-copy-info".into());
         #[cfg(test)]
         let details = details.debug_selector(|| "about-details".into());
         let content = div()
@@ -218,6 +345,9 @@ impl Render for AboutWindow {
                 cx.listener(|this, event, window, cx| this.escape_key_down(event, window, cx)),
             )
             .on_action(cx.listener(Self::copy))
+            // Tab reaches "Copy Info", which Enter or Space then presses.
+            .on_action(cx.listener(|_, _: &FocusNextField, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &FocusPreviousField, window, cx| window.focus_prev(cx)))
             // Enables mouse selection of `SelectableText` in this window.
             .child(TextSelectionLayer)
             .size_full()
@@ -254,6 +384,7 @@ impl Render for AboutWindow {
                             .bg(theme.surface)
                             .child(details),
                     )
+                    .child(copy_info)
                     .child(
                         div()
                             .text_sm()
@@ -292,10 +423,13 @@ impl Render for AboutWindow {
 mod tests {
     // Named imports: `super::*` would bring in `gpui::test`, which shadows
     // the `#[test]` attribute.
-    use super::{AboutWindow, BuildInfo, BuildKind, rows};
+    use super::{AboutWindow, BuildInfo, BuildKind, COPIED_FOR, SystemDetails, report, rows};
     use crate::localization::{Key, Localizer};
     use cayenchat_storage::Language;
-    use gpui::{Modifiers, MouseButton, point, px};
+    use gpui::{
+        KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+        Pixels, Point, point, px,
+    };
     use gpui_base::TextSelection;
 
     fn info(commit: Option<&'static str>, kind: BuildKind) -> BuildInfo {
@@ -334,15 +468,11 @@ mod tests {
         assert_eq!(rows[1].1, i18n.text(Key::AboutBuildDebug));
     }
 
-    #[gpui::test]
-    fn dragging_over_the_build_information_copies_every_line(cx: &mut gpui::TestAppContext) {
-        let i18n = Localizer::new(Language::Japanese);
-        // Written out rather than built from the code under test, so a change
-        // of row order, label, separator or line break fails here.
-        let expected = "バージョン: 1.2.3\n\
-                        コミット: abc123def456\n\
-                        ビルド: リリース\n\
-                        ライセンス: GPL-3.0-only（LICENSE を参照）";
+    /// The About window of `build` in Japanese, drawn once.
+    fn open_window(
+        build: BuildInfo,
+        cx: &mut gpui::TestAppContext,
+    ) -> (gpui::Entity<AboutWindow>, &mut gpui::VisualTestContext) {
         cx.update(|cx| {
             crate::theme::apply(
                 cayenchat_storage::ThemeMode::Light,
@@ -351,41 +481,240 @@ mod tests {
             );
             crate::rebind_shortcuts(cx);
         });
-        let build = info(Some("abc123def456"), BuildKind::Release);
-        let (_, cx) = cx.add_window_view(|window, cx| AboutWindow::new(build, i18n, window, cx));
+        let i18n = Localizer::new(Language::Japanese);
+        let (view, cx) = cx.add_window_view(|window, cx| AboutWindow::new(build, i18n, window, cx));
         cx.run_until_parked();
-        let bounds = cx.debug_bounds("about-details").unwrap();
-        let start = bounds.origin + point(px(0.), px(1.));
-        let end = bounds.bottom_right() - point(px(1.), px(1.));
+        (view, cx)
+    }
+
+    fn copy_selection(cx: &mut gpui::VisualTestContext) -> Option<String> {
+        cx.simulate_keystrokes(secondary!("c"));
+        cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    fn drag(from: Point<Pixels>, to: Point<Pixels>, cx: &mut gpui::VisualTestContext) {
         let none = Modifiers::default();
-        cx.simulate_mouse_down(start, MouseButton::Left, none);
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
         cx.run_until_parked();
-        // The highlight follows the pointer while the button is held: the
-        // selected text is only known once the new selection has been painted.
-        let first_line = expected.lines().next().unwrap();
-        let middle = start + point(px(40.), px(0.));
-        cx.simulate_mouse_move(middle, Some(MouseButton::Left), none);
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), none);
         cx.run_until_parked();
+        cx.simulate_mouse_up(to, MouseButton::Left, none);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn selecting_part_of_a_value_copies_only_that_part(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = open_window(info(Some("abc123def456"), BuildKind::Release), cx);
+        let commit = cx.debug_bounds("about-value-1").unwrap();
+        let license = cx.debug_bounds("about-value-3").unwrap();
+        // Each value is as wide as its text, so a highlight cannot reach the
+        // blank space after it.
+        assert!(
+            commit.size.width < license.size.width,
+            "{commit:?} {license:?}"
+        );
+        let start = commit.origin + point(px(0.), commit.size.height / 2.);
+        let middle = start + point(commit.size.width / 2., px(0.));
+        drag(start, middle, cx);
         let held = cx.update(TextSelection::selected_text);
         assert!(
-            !held.is_empty() && held.len() < first_line.len() && first_line.starts_with(&held),
+            !held.is_empty()
+                && held.len() < "abc123def456".len()
+                && "abc123def456".starts_with(&held),
             "{held:?}"
         );
-        cx.simulate_mouse_move(end, Some(MouseButton::Left), none);
-        cx.simulate_mouse_up(end, MouseButton::Left, none);
+        assert_eq!(copy_selection(cx), Some(held));
+        // Dragging past the end of the value takes no blank space or line
+        // break, and no label.
+        let past_end = point(commit.right() + px(200.), start.y);
+        drag(start, past_end, cx);
+        assert_eq!(copy_selection(cx).as_deref(), Some("abc123def456"));
+    }
+
+    #[gpui::test]
+    fn a_double_click_selects_the_commit(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = open_window(info(Some("abc123def456"), BuildKind::Release), cx);
+        let commit = cx.debug_bounds("about-value-1").unwrap();
+        let position = commit.center();
+        let modifiers = Modifiers::default();
+        for click_count in [1, 2] {
+            cx.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count,
+            });
+        }
         cx.run_until_parked();
-        cx.simulate_keystrokes(secondary!("c"));
-        let copied = cx.read_from_clipboard().and_then(|item| item.text());
-        assert_eq!(copied.as_deref(), Some(expected));
-        // Dragging past the end of a row selects no blank space or line break.
-        let past_end = point(end.x, start.y);
-        cx.simulate_mouse_down(start, MouseButton::Left, none);
-        cx.simulate_mouse_move(past_end, Some(MouseButton::Left), none);
-        cx.simulate_mouse_up(past_end, MouseButton::Left, none);
+        assert_eq!(copy_selection(cx).as_deref(), Some("abc123def456"));
+    }
+
+    #[test]
+    fn the_report_lists_the_rows_and_the_system() {
+        let i18n = Localizer::new(Language::Japanese);
+        let system = SystemDetails {
+            os: "Debian GNU/Linux 13 (trixie), Linux 6.12.0-amd64".to_owned(),
+            architecture: "x86_64",
+            display: Some("Wayland"),
+        };
+        let build = info(Some("abc123def456"), BuildKind::Release);
+        // Written out rather than built from the code under test, so a change
+        // of row order, label, separator or line break fails here.
+        assert_eq!(
+            report(&rows(&build, &i18n), &system, &i18n),
+            "バージョン: 1.2.3\n\
+             コミット: abc123def456\n\
+             ビルド: リリース\n\
+             ライセンス: GPL-3.0-only（LICENSE を参照）\n\
+             OS: Debian GNU/Linux 13 (trixie), Linux 6.12.0-amd64\n\
+             CPU: x86_64\n\
+             ディスプレイ: Wayland"
+        );
+        let i18n = Localizer::new(Language::English);
+        let system = SystemDetails {
+            os: "macOS 15.1".to_owned(),
+            architecture: "aarch64",
+            display: None,
+        };
+        let build = info(None, BuildKind::Debug);
+        assert_eq!(
+            report(&rows(&build, &i18n), &system, &i18n),
+            "Version: 1.2.3\n\
+             Build: Development (debug)\n\
+             License: GPL-3.0-only (see LICENSE)\n\
+             OS: macOS 15.1\n\
+             CPU: aarch64"
+        );
+    }
+
+    /// This machine's host name, which the report must not hold.
+    #[cfg(unix)]
+    fn host_name() -> String {
+        let mut buffer = [0u8; 256];
+        // SAFETY: the buffer and its length describe the same memory.
+        let code = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
+        assert_eq!(code, 0);
+        let end = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+        String::from_utf8_lossy(&buffer[..end]).into_owned()
+    }
+
+    #[cfg(not(unix))]
+    fn host_name() -> String {
+        std::env::var("COMPUTERNAME").unwrap_or_default()
+    }
+
+    #[gpui::test]
+    fn copy_info_copies_the_report_and_says_so(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = open_window(info(Some("abc123def456"), BuildKind::Release), cx);
+        let button = cx.debug_bounds("about-copy-info").unwrap();
+        cx.simulate_click(button.center(), Modifiers::default());
         cx.run_until_parked();
-        cx.simulate_keystrokes(secondary!("c"));
-        let copied = cx.read_from_clipboard().and_then(|item| item.text());
-        assert_eq!(copied.as_deref(), expected.lines().next());
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap();
+        let lines: Vec<&str> = copied.lines().collect();
+        assert_eq!(
+            lines[..4],
+            [
+                "バージョン: 1.2.3",
+                "コミット: abc123def456",
+                "ビルド: リリース",
+                "ライセンス: GPL-3.0-only（LICENSE を参照）",
+            ]
+        );
+        let os = lines[4].strip_prefix("OS: ").unwrap();
+        assert!(!os.trim().is_empty(), "{copied}");
+        // The OS line is the public name `os_version` reads, which never asks
+        // for the host name (see its tests).
+        assert_eq!(os, crate::system_info::os_version());
+        assert_eq!(lines[5], format!("CPU: {}", std::env::consts::ARCH));
+        // The test platform names no display server.
+        assert_eq!(lines.len(), 6, "{copied}");
+        // Nothing else names the user or the machine. The OS line is left
+        // out: a user named after the OS (`USER=Linux`) would match its
+        // public name. Short names could match a label by chance, so only
+        // longer ones are looked for.
+        let rest = copied.replace(os, "");
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_default();
+        let home = std::env::home_dir().unwrap_or_default();
+        for name in [user, host_name(), home.display().to_string()] {
+            if name.len() >= 4 {
+                assert!(!rest.contains(&name), "{name:?} in {copied:?}");
+            }
+        }
+        assert!(view.read_with(cx, |view, _| view.copied));
+        cx.executor().advance_clock(COPIED_FOR);
+        cx.run_until_parked();
+        assert!(!view.read_with(cx, |view, _| view.copied));
+    }
+
+    #[gpui::test]
+    fn tab_and_enter_or_space_copy_the_report(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = open_window(info(Some("abc123def456"), BuildKind::Release), cx);
+        let window_focus = view.read_with(cx, |view, _| view.focus.clone());
+        for key in ["enter", "space"] {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("marker".into()));
+            // From the window's own focus, Tab reaches the only stop: the
+            // button. Shift+Tab comes back to it too.
+            cx.simulate_keystrokes("tab");
+            cx.update(|window, _| assert!(!window_focus.is_focused(window)));
+            cx.simulate_keystrokes("shift-tab");
+            cx.update(|window, _| assert!(!window_focus.is_focused(window)));
+            // The Kit's button is pressed when the key comes up.
+            let keystroke = Keystroke::parse(key).unwrap();
+            cx.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            cx.simulate_event(KeyUpEvent { keystroke });
+            cx.run_until_parked();
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            let copied = copied.unwrap_or_default();
+            assert!(
+                copied.starts_with(
+                    "バージョン: 1.2.3\n\
+                     コミット: abc123def456\n\
+                     ビルド: リリース\n\
+                     ライセンス: GPL-3.0-only（LICENSE を参照）\n\
+                     OS: "
+                ),
+                "{key}: {copied:?}"
+            );
+            assert!(view.read_with(cx, |view, _| view.copied));
+            // Back to the window's focus for the next key.
+            cx.update(|window, cx| window_focus.focus(window, cx));
+        }
+    }
+
+    #[gpui::test]
+    fn the_narrowest_window_shows_and_selects_whole_values(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = open_window(info(Some("abc123def456"), BuildKind::Release), cx);
+        cx.simulate_resize(gpui::size(px(360.), px(400.)));
+        cx.run_until_parked();
+        let box_right = cx.debug_bounds("about-details").unwrap().right();
+        let license = cx.debug_bounds("about-value-3").unwrap();
+        // The longest value wraps inside the box instead of running past it.
+        assert!(license.right() <= box_right, "{license:?} {box_right:?}");
+        let top = cx.debug_bounds("about-value-2").unwrap();
+        assert!(license.size.height > top.size.height, "{license:?}");
+        let start = license.origin + point(px(1.), px(2.));
+        let end = license.bottom_right() - point(px(1.), px(2.));
+        drag(start, end, cx);
+        assert_eq!(
+            copy_selection(cx).as_deref(),
+            Some("GPL-3.0-only（LICENSE を参照）")
+        );
     }
 
     #[test]
