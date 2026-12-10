@@ -10,7 +10,7 @@ use crate::{CancelToken, Error, MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS, Request};
 const RESPONSE_LIMIT: u64 = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const NEXT_PFML_TOKEN: &str = "<|plamo:";
 
 /// A configured OpenAI-compatible chat-completions backend.
@@ -19,7 +19,7 @@ const NEXT_PFML_TOKEN: &str = "<|plamo:";
 /// key is sent only as a bearer authorization header and is never included in
 /// errors. This type intentionally has no `Debug` implementation.
 pub struct OpenAiBackend {
-    endpoint: String,
+    endpoint: Option<String>,
     model: String,
     api_key: Option<String>,
     agent: ureq::Agent,
@@ -43,16 +43,23 @@ impl OpenAiBackend {
         api_key: Option<String>,
         timeout: Duration,
     ) -> Self {
-        let root = server_url.trim_end_matches('/');
-        let endpoint = if root.ends_with("/v1") {
-            format!("{root}/chat/completions")
-        } else {
-            format!("{root}/v1/chat/completions")
-        };
+        let endpoint = url::Url::parse(server_url.trim())
+            .ok()
+            .filter(|url| url.query().is_none() && url.fragment().is_none())
+            .map(|mut url| {
+                let path = url.path().trim_end_matches('/');
+                let path = if path == "/v1" || path.ends_with("/v1") {
+                    format!("{path}/chat/completions")
+                } else {
+                    format!("{path}/v1/chat/completions")
+                };
+                url.set_path(&path);
+                url.to_string()
+            });
         let agent = ureq::Agent::config_builder()
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_recv_response(Some(timeout))
-            .timeout_per_read(Some(READ_TIMEOUT))
+            .timeout_recv_body(Some(BODY_TIMEOUT))
             .timeout_global(Some(timeout))
             .http_status_as_error(false)
             .max_redirects(0)
@@ -73,6 +80,7 @@ impl OpenAiBackend {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        let endpoint = self.endpoint.as_deref().ok_or(Error::BadInput)?;
         validate(request)?;
 
         let mut body = json!({
@@ -99,7 +107,7 @@ impl OpenAiBackend {
 
         let mut call = self
             .agent
-            .post(&self.endpoint)
+            .post(endpoint)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json");
         if let Some(api_key) = self.api_key.as_deref() {
@@ -122,9 +130,21 @@ impl OpenAiBackend {
             .into_body()
             .with_config()
             .limit(RESPONSE_LIMIT)
-            .read_to_string()
-            .map_err(|_| Error::Engine("translation server returned an invalid response".into()))?;
-        let value: Value = serde_json::from_str(&body).map_err(|_| invalid_response())?;
+            .read_to_string();
+        let body = match body {
+            Ok(body) => body,
+            Err(_) if cancel.is_cancelled() => return Err(Error::Cancelled),
+            Err(_) => {
+                return Err(Error::Engine(
+                    "translation server returned an invalid response".into(),
+                ));
+            }
+        };
+        let value: Value = match serde_json::from_str(&body) {
+            Ok(value) => value,
+            Err(_) if cancel.is_cancelled() => return Err(Error::Cancelled),
+            Err(_) => return Err(invalid_response()),
+        };
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -367,5 +387,50 @@ mod tests {
         cancelling.cancel();
         assert_eq!(client.join().unwrap(), Err(Error::Cancelled));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn cancellation_during_a_truncated_response_wins_over_the_read_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (partial_tx, partial_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{")
+                .unwrap();
+            partial_tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(50));
+        });
+        let backend = OpenAiBackend::new(format!("http://{address}"), "model", None);
+        let cancel = CancelToken::new();
+        let cancelling = cancel.clone();
+        let client = thread::spawn(move || backend.translate(&request(), &cancel));
+        partial_rx.recv().unwrap();
+        cancelling.cancel();
+        assert_eq!(client.join().unwrap(), Err(Error::Cancelled));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn joins_api_path_without_touching_host_or_query_components() {
+        let host_named_v1 = OpenAiBackend::new("http://v1", "model", None);
+        assert_eq!(
+            host_named_v1.endpoint.as_deref(),
+            Some("http://v1/v1/chat/completions")
+        );
+
+        let existing_v1 = OpenAiBackend::new("http://example.test/proxy/v1/", "model", None);
+        assert_eq!(
+            existing_v1.endpoint.as_deref(),
+            Some("http://example.test/proxy/v1/chat/completions")
+        );
+
+        let with_query = OpenAiBackend::new("http://example.test?probe=1", "model", None);
+        assert_eq!(
+            with_query.translate(&request(), &CancelToken::new()),
+            Err(Error::BadInput)
+        );
     }
 }

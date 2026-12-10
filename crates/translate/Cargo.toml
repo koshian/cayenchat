@@ -16,6 +16,7 @@ llama = ["dep:llama-cpp-2"]
 [dependencies]
 # Same blocking client and settings as `media` and `upload`.
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+url = "2.5.8"
 sha2 = "0.10"
 # The HTML standard's named character reference table (#1175); already in the lockfile.
 markup5ever = "0.12"
