@@ -5711,6 +5711,14 @@ the original is never sent instead.
   within it they are sent as they are. A HEIF image sequence (by its major or
   any compatible brand, even beside a still picture) is refused at any size, as
   converting it keeps one picture.
+- Brands are read from the first 4 KiB of the `ftyp` box only, whatever size
+  it declares (a size of 0 included; #1352), so a crafted declared size cannot
+  make every check scan the whole file or read the picture's bytes as brands.
+  A HEIF whose box lists more brands past that, none of the read ones a
+  sequence brand, cannot be told from a sequence and is not converted for a
+  public host: it is refused with the advice to convert it. Accepted
+  limitation: an AVIF that names `avif` only past those 4 KiB is taken for a
+  HEIF, so it is not previewed; real files carry a handful of brands.
 - A PNG's colour chunks are taken from before its palette and pixels, the first
   of each with a right checksum and length. Accepted limitation: keeping colours
   is promised for normally made files. A crafted one (say, a repeated chunk whose
