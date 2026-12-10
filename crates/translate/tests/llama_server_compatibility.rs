@@ -12,7 +12,6 @@
 #[test]
 #[ignore = "requires a running llama-server with PLaMo 3 Translate"]
 fn openai_chat_completion_translates_with_the_model_chat_template() {
-    use cayenchat_translate::prompt::{self, Segment};
     use cayenchat_translate::{Language, Request};
 
     let base_url = std::env::var("CAYENCHAT_LLAMA_SERVER_URL")
@@ -23,17 +22,12 @@ fn openai_chat_completion_translates_with_the_model_chat_template() {
         target: Some(Language::Japanese),
         model: None,
     };
-    let prompt: String = prompt::segments(&translation)
-        .expect("built-in prompt")
-        .into_iter()
-        .map(|segment| match segment {
-            Segment::Special(special) => special.as_str(),
-            Segment::Text(text) => text,
-        })
-        .collect();
     let request = serde_json::json!({
         "model": "plamo-translate",
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [{"role": "user", "content": translation.text}],
+        "chat_template_kwargs": {
+            "target_lang": translation.target.expect("target language").code()
+        },
         "max_tokens": 768,
         "temperature": 0,
         "top_k": 1,

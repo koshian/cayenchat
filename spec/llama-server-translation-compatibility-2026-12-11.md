@@ -20,16 +20,19 @@ OpenAI 互換 API の契約に限る。外部接続設定と UI は扱わない�
 
 ## API 契約
 
-`POST /v1/chat/completions` を使い、`messages` の user content に
-`cayenchat_translate::prompt::segments` が生成した PFML3 全文を置く。モデル同梱の
-`tokenizer.chat_template` は先頭が PFML3 翻訳プロンプトの user content を
-pass-through し、BOS を1つ付ける。これで `source` / `target` の全組合せを現在の
-内蔵プロンプトどおりに渡せる。
+`POST /v1/chat/completions` を使い、`messages` に通常の user message を置く。
+モデル同梱の `tokenizer.chat_template` が内蔵 `prompt::segments` と同じ PFML3
+プロンプトを作る:
 
-通常文に `chat_template_kwargs.target_lang` を指定する形式も応答した。ただし、
-アプリが `source` 未指定・`target=ja` で作るプロンプトは入力側に `lang=ja/en` も
-含む一方、そのテンプレート引数形式では入力側の言語タグが省かれる。内蔵プロンプト
-と同じモデル入力を得る API 契約としては pass-through 形式を採用する。
+- `source` と `target` が両方ある場合は `chat_template_kwargs.source_lang` と
+  `target_lang` にそれぞれ `Language::code()` を渡す。
+- `source` がなく `target` がある場合は `target_lang` だけを渡す。たとえば
+  `target=ja` は入力側に言語タグを付けず、出力に `lang=ja` を付ける。
+- 両方ない場合は `target_lang` を省き、テンプレートの `ja/en` 自動切替を使う。
+- `source` のみは内蔵 prompt が拒否するため要求しない。
+
+テンプレート引数を使うことで、PFML3 のタグ文字列をアプリから直接本文へ
+組み立てずに済む。
 
 `temperature: 0`, `top_k: 1`, `top_p: 1`, `repeat_penalty: 1` は内蔵エンジンの
 greedy sampling に合わせる。生成上限は `max_tokens: 768`。PFML3 の次要素を表す
@@ -43,7 +46,8 @@ greedy sampling に合わせる。生成上限は `max_tokens: 768`。PFML3 の�
 ```json
 {
   "model": "plamo-translate",
-  "messages": [{"role": "user", "content": "<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>ja/en<|plamo:msg|>Hello, how are you?<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>ja<|plamo:msg|>"}],
+  "messages": [{"role": "user", "content": "Hello, how are you?"}],
+  "chat_template_kwargs": {"target_lang": "ja"},
   "max_tokens": 768,
   "temperature": 0,
   "top_k": 1,
@@ -55,15 +59,16 @@ greedy sampling に合わせる。生成上限は `max_tokens: 768`。PFML3 の�
 
 この実行では `choices[0].message` が
 `{"role":"assistant","content":"こんにちは、お元気ですか？"}`、
-`finish_reason` が `stop`、トークン使用量が prompt 27 / completion 4 だった。
+`finish_reason` が `stop`、トークン使用量が prompt 21 / completion 4 だった。
 
 ## 制約と安全上の条件
 
-- ユーザー本文に `<|plamo:` で始まる予約トークンを含めない。サーバのテンプレート
-  は本文文字列をモデル入力へ結合するため、トークナイザーが本文中の特殊トークンを
-  制御トークンとして解釈し得る。実験では本文に `<|plamo:tag|>` を入れると、その
-  位置で入力が閉じて出力の意味が変わった。後続実装は prompt text に予約トークンを
-  埋め込ませないよう送信前に無害化するか、要求を拒否する必要がある。
+- ユーザー本文に `<|plamo:` で始まる予約トークンを含めない。テンプレートは本文を
+  PFML3 の入力テキストへ結合する。実証した llama-server の同梱テンプレートは通常
+  chat message の本文を検査し、この形式を含む要求を HTTP 400 で拒否する。後続実装
+  は通常 message 形式とこの検査を使い、PFML3 全文を本文に入れる pass-through 形式を
+  使わないこと。pass-through は本文検査を迂回でき、予約トークンで入力を変えられる。
+  別モデルやサーバ版でこの検査がない場合も、送信前に拒否または無害化する必要がある。
 - 実証したのは 0.8B Q4_K_M、CPU、上記 llama.cpp commit の組み合わせである。
   他サイズ、別ビルド、GPU、別サーバ実装の互換性は未確認。
 - `max_tokens: 768` は内蔵上限を合わせるが、内蔵エンジンの追加上限
