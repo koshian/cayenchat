@@ -953,14 +953,46 @@ impl AppState {
         Some(id)
     }
 
-    /// Closes a private conversation (channels are left with PART instead).
-    /// Returns whether it was removed; the caller drops its UI state.
+    /// Closes a private conversation (channels are removed with
+    /// [`Self::remove_channel`]). Returns whether it was removed; the caller
+    /// drops its UI state.
     pub fn close_private(&mut self, id: ConversationId) -> bool {
-        let Some(index) = self
-            .conversations
-            .iter()
-            .position(|c| c.id == id && c.is_private())
-        else {
+        self.conversation(id).is_some_and(Conversation::is_private) && self.drop_conversation(id)
+    }
+
+    /// Removes a channel from the tree (#1375): its conversation, its name
+    /// in the remembered channel order and its place in a group, so a later
+    /// join puts it at the end of its server. Nothing is sent and no log
+    /// file is touched. Returns its network, whose layout the caller saves,
+    /// and drops the channel's UI state.
+    pub fn remove_channel(&mut self, id: ConversationId) -> Option<NetworkId> {
+        let conversation = self.conversation(id).filter(|c| !c.is_private())?.clone();
+        let network = conversation.network;
+        self.leave_group(&conversation);
+        let key = conversation.name.to_ascii_lowercase();
+        if let Some(order) = self.channel_orders.get(&network) {
+            let order = order.iter().filter(|name| **name != key).cloned().collect();
+            self.store_channel_order(network, order);
+        }
+        self.drop_conversation(id);
+        // Another channel of the same folded name (configured before the
+        // server's case mapping was known) takes the index over.
+        self.channel_ids.retain(|_, channel| *channel != id);
+        let mapping = self.casemapping(network);
+        for channel in &self.conversations {
+            if channel.network == network && channel.kind == ConversationKind::Channel {
+                self.channel_ids
+                    .entry((network, mapping.fold(&channel.name)))
+                    .or_insert(channel.id);
+            }
+        }
+        Some(network)
+    }
+
+    /// Takes conversation `id` and the state kept for it away; selects its
+    /// server when it was selected. Whether it existed.
+    fn drop_conversation(&mut self, id: ConversationId) -> bool {
+        let Some(index) = self.conversations.iter().position(|c| c.id == id) else {
             return false;
         };
         let network = self.conversations.remove(index).network;

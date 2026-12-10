@@ -310,7 +310,7 @@ impl AppState {
     }
 
     /// Takes the channel out of the group that holds it. Whether it was in one.
-    fn leave_group(&mut self, conversation: &Conversation) -> bool {
+    pub(crate) fn leave_group(&mut self, conversation: &Conversation) -> bool {
         let Some(at) = self.group_index_of(conversation) else {
             return false;
         };
