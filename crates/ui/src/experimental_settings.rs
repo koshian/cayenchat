@@ -8,7 +8,9 @@ use gpui::{prelude::*, *};
 use gpui_component::setting::{SettingGroup, SettingItem, SettingPage};
 
 use crate::{
-    SettingsTab, SettingsWindow, diagnostics, file_dialog, settings_items,
+    SettingsTab, SettingsWindow, diagnostics, file_dialog,
+    path_entry::Saving,
+    settings_items,
     settings_kit::{EnglishSearch as _, element_item, field_item, footer_item, group, page},
     settings_theme::{self, switch_field},
 };
@@ -30,6 +32,8 @@ impl SettingsWindow {
             &directory,
             Some(name),
             None,
+            // The log is opened for appending (`diagnostics::open_log`).
+            Saving::Appends,
             cx,
             move |this, path, _, cx| {
                 let Some(path) = path else {
