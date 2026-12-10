@@ -90,6 +90,10 @@ pub enum SecretKey {
     SaslKey { profile: String },
     /// Token authenticating an external image uploader account.
     UploaderToken { provider: String, account: String },
+    /// HTTP Basic password for a FILEHOST endpoint on a connection profile.
+    FileHostBasic { profile: String },
+    /// HTTP Bearer token for a FILEHOST endpoint on a connection profile.
+    FileHostBearer { profile: String },
     /// The `+k` key of a channel on a server profile. `channel` is the name
     /// folded by [`SecretKey::channel_key`].
     ChannelKey { profile: String, channel: String },
@@ -123,6 +127,18 @@ impl SecretKey {
         }
     }
 
+    pub fn filehost_basic(profile: &str) -> Self {
+        Self::FileHostBasic {
+            profile: profile.to_owned(),
+        }
+    }
+
+    pub fn filehost_bearer(profile: &str) -> Self {
+        Self::FileHostBearer {
+            profile: profile.to_owned(),
+        }
+    }
+
     /// The `+k` key of `channel` on a server profile. The name is lowercased
     /// (ASCII) so the entry does not depend on a server's case mapping, which
     /// is unknown when a connection starts; a server that folds more than
@@ -143,6 +159,8 @@ impl SecretKey {
             Self::UploaderToken { provider, account } => {
                 format!("uploader/{provider}/{account}/credential")
             }
+            Self::FileHostBasic { profile } => format!("connection/{profile}/filehost-basic"),
+            Self::FileHostBearer { profile } => format!("connection/{profile}/filehost-bearer"),
             Self::ChannelKey { profile, channel } => {
                 format!("connection/{profile}/channel-key/{channel}")
             }
@@ -921,6 +939,14 @@ mod tests {
         assert_ne!(
             SecretKey::channel_key("a", "#x"),
             SecretKey::channel_key("b", "#x")
+        );
+        assert_eq!(
+            SecretKey::filehost_basic("ircnet").name(),
+            "connection/ircnet/filehost-basic"
+        );
+        assert_eq!(
+            SecretKey::filehost_bearer("ircnet").name(),
+            "connection/ircnet/filehost-bearer"
         );
     }
 
