@@ -8,6 +8,8 @@
 
 use std::{
     fmt::Display,
+    fs::{File, OpenOptions},
+    io::{self, Write as _},
     path::{Path, PathBuf},
 };
 
@@ -153,6 +155,36 @@ pub(crate) fn choose_new_path<V: FileDialogHost>(
     );
 }
 
+/// Opens a save destination with `options` (which must not truncate; see
+/// `replace_file`). The guarantee that only a regular file is written is
+/// here, judged from the opened handle, not in the chooser or the path
+/// entry's check: those may be passed by or outdated by the time of writing
+/// (#1350). Links are followed. Unix opens with `O_NONBLOCK`, so a FIFO
+/// without a reader fails instead of waiting for one; it has no effect on
+/// writes to a regular file.
+pub(crate) fn open_regular(mut options: OpenOptions, path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("Not a regular file"));
+    }
+    Ok(file)
+}
+
+/// Writes `contents` as the whole of the save destination at `path`, through
+/// `open_regular`. It is emptied only once it is known to be a regular file.
+pub(crate) fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.create(true).write(true).truncate(false);
+    let mut file = open_regular(options, path)?;
+    file.set_len(0)?;
+    file.write_all(contents)
+}
+
 /// Waits for the chooser's answer, or for the path entry's when the chooser
 /// does not open and there is a `fallback`. `done` runs first, so what it
 /// closes or focuses cannot take the keyboard from the report of a failure.
@@ -209,6 +241,53 @@ mod tests {
     use gpui::{IntoElement, Render, TestAppContext, VisualContext as _, div};
 
     type Answer = Result<Result<Option<u8>, String>, String>;
+
+    #[test]
+    fn replacing_writes_a_new_or_regular_file_whole() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("night.cayentheme");
+        replace_file(&path, b"first, longer contents").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first, longer contents");
+        replace_file(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        // A link is followed to the regular file it names, as the path entry
+        // allows.
+        #[cfg(unix)]
+        {
+            let link = directory.path().join("link.cayentheme");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            replace_file(&link, b"third").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"third");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_regular_file_is_written_and_a_fifo_never_waits() {
+        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a NUL-terminated string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // What a check made before writing saw as a regular file, or nothing,
+        // has become a FIFO, or a link to one, by the time it is written.
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&fifo, &link).unwrap();
+        for path in [&fifo, &link] {
+            // Without a reader the open fails instead of waiting for one.
+            assert!(replace_file(path, b"x").is_err());
+            let _reader = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo)
+                .unwrap();
+            // With one it opens, and the kind is refused before any write.
+            let error = replace_file(path, b"x").unwrap_err();
+            assert_eq!(error.to_string(), "Not a regular file");
+        }
+        assert!(replace_file(directory.path(), b"x").is_err());
+    }
 
     #[test]
     fn each_answer_of_the_chooser_has_its_kind() {

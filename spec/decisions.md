@@ -5737,6 +5737,13 @@ the original is never sent instead.
   existing item of the asked kind with an accepted extension. To save, its
   folder exists, and only a regular file is replaced, after a question. One path
   is entered even where several could be chosen.
+- That check is early feedback only. The writer of a save destination guarantees
+  it (#1350): `file_dialog::open_regular` judges a regular file from the opened
+  handle, on Unix with `O_NONBLOCK` so a FIFO never makes it wait, and
+  `replace_file` empties the file only after that. A path from the system's
+  chooser, or one replaced after the check, is held to the same rule. Links
+  are followed. Settings export renames a temporary file over the destination
+  instead, which writes through nothing.
 - **Not the portal alone:** GPUI's chooser there is only the XDG desktop
   portal, which needs a D-Bus session bus, the portal and a backend with a file
   chooser. Lightweight window managers, for example, may start none of them,

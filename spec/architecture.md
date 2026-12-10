@@ -236,7 +236,7 @@ GPUI desktop interface.
 
 Consumes application state and emits application commands. Protocol details should not leak into UI components unless they are genuinely user-visible IRC concepts.
 
-Choosing files, folders and save destinations goes through one entry, `file_dialog` (D112). It handles a system chooser that could not be opened (on Linux and FreeBSD by asking for the path, `path_entry`), so callers only learn whether something was chosen. `clippy.toml` disallows GPUI's own path prompts elsewhere.
+Choosing files, folders and save destinations goes through one entry, `file_dialog` (D112). It handles a system chooser that could not be opened (on Linux and FreeBSD by asking for the path, `path_entry`), so callers only learn whether something was chosen. `clippy.toml` disallows GPUI's own path prompts elsewhere. A chosen save destination that is written in place (theme export, the debug log) is opened through `file_dialog::open_regular`, which refuses anything but a regular file from the opened handle and never waits on a FIFO; the path entry's own check is only early feedback (#1350).
 
 ## Event flow
 
@@ -2455,7 +2455,7 @@ background logging thread, timer or in-memory log queue; disk writes are
 synchronous, and logs grow until disabled (no rotation).
 Only a regular file is accepted, judged from the opened handle; Unix opens
 with `O_NONBLOCK` so that a FIFO without a reader fails instead of blocking
-startup (#1345).
+startup (#1345), through `file_dialog::open_regular` (#1350).
 
 Startup applies saved logging preferences before GPUI initialization. Failures
 are shown as a startup notice without stopping the app. Settings changes apply
