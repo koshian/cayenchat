@@ -1102,8 +1102,10 @@ dependencies = [
  "cayenchat-model",
  "cayenchat-storage",
  "image",
+ "rustls",
  "serde_json",
  "ureq",
+ "url",
 ]
 
 [[package]]

@@ -5926,3 +5926,23 @@ selection of this backend are the next step (#1390).
   operation, before any of its errors is reported; a running request may take
   up to its deadline to return before cancellation is observed. The backend
   has no GPUI dependency.
+
+## D117 — CPU is the translation backend baseline (#1391)
+
+**Status:** Accepted (GPU adoption deferred pending comparable measurements)
+
+Keep CPU as both the adopted and default translation backend. The current
+engine explicitly selects no GPU devices. GPU performance, runtime requirements
+and distribution constraints are recorded in
+`spec/translation-gpu-research-2026-12-11.md`; that study found no same-model,
+same-input GPU measurements to justify a different default. GPU use may be
+reconsidered after the follow-up work adds backend selection and records
+reproducible measurements. CPU remains the required baseline and is never
+silently replaced based on detected hardware.
+
+The existing Linux x86-64 release measurement for 2B Q4_K_M is 2.9 GiB RSS
+after load and 0.5–2.3 seconds per short chat line (D098/D103). The CPU model
+and RAM capacity were not preserved, and the record lacks a first-load
+breakdown and generation tokens/second, so it is reference data only, not a
+GPU comparison. The research spec gives the measurement protocol and records
+the GPU environments that remain unverified.
