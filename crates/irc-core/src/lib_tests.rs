@@ -1226,6 +1226,16 @@ fn filehost_isupport_tracks_both_spellings_and_withdrawals() {
             soju: Some(Some("HTTPS://soju.example/u".into())),
         })
     );
+    // Nor does an HTTPS URI without a host.
+    assert_eq!(
+        read(
+            ":srv 005 alice draft/FILEHOST=https:/// soju.im/FILEHOST=https:/files.example/u :supported"
+        ),
+        Some(FileHostUpdate {
+            draft: Some(None),
+            soju: Some(None),
+        })
+    );
 }
 
 #[test]
@@ -1261,7 +1271,7 @@ fn filehost_state_prefers_draft_and_falls_back_after_withdrawal() {
 #[test]
 fn filehost_is_announced_per_connection_and_not_carried_over() {
     const FIRST: &[u8] = b":server 005 alice NETWORK=Sample :see draft/FILEHOST=https://docs.example/u for help\r\n\
-:server 005 alice FILEHOST=https://plain.example/u draft/FILEHOST=ftp://files.example/u soju.im/FILEHOST=https://soju.example/u :are supported\r\n\
+:server 005 alice FILEHOST=https://plain.example/u draft/FILEHOST=https:/// soju.im/FILEHOST=https://soju.example/u :are supported\r\n\
 :server 005 alice draft/FILEHOST=https://draft.example/u :are supported\r\n\
 :server 005 alice -draft/FILEHOST :are supported\r\n";
     const SECOND: &[u8] =

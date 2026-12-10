@@ -5,6 +5,7 @@ pub mod attachment;
 pub mod display;
 pub mod names;
 pub mod phrase;
+pub mod uri;
 
 use std::ops::Range;
 

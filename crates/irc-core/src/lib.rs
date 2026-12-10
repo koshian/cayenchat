@@ -853,20 +853,14 @@ fn advertised_filehost(message: &IrcMessage) -> Option<FileHostUpdate> {
         } else {
             continue;
         };
-        // A URI we cannot upload to is ignored, as both specifications say,
-        // so the other spelling can take over.
-        *target = Some((!removed && supported_filehost_uri(value)).then(|| value.to_owned()));
+        // A URI we cannot upload to (not an absolute HTTPS URI with a host)
+        // is ignored, as both specifications say, so the other spelling can
+        // take over. The upload code checks the endpoint policy again right
+        // before it connects.
+        *target =
+            Some((!removed && cayenchat_model::uri::is_https_uri(value)).then(|| value.to_owned()));
     }
     (draft.is_some() || soju.is_some()).then_some(FileHostUpdate { draft, soju })
-}
-
-/// Uploads go over HTTPS only. The upload code validates the whole URI again
-/// right before it connects.
-fn supported_filehost_uri(value: &str) -> bool {
-    value
-        .get(..8)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
-        && value.len() > 8
 }
 
 /// The FILEHOST URIs of one connection; the draft spelling wins when both
