@@ -1057,6 +1057,7 @@
   "path_entry_link_written_over": "これは {target} へのリンクです。そのファイルの内容が上書きされ、リンクは残ります。",
   "path_entry_link_appended": "これは {target} へのリンクです。そのファイルの末尾に追記されます。",
   "path_entry_link_replaced": "これは {target} へのリンクです。リンク自体が新しいファイルで置き換えられ、リンク先のファイルは変更されません。",
+  "path_entry_dangling_link_replaced": "リンク自体が新しいファイルで置き換えられます。",
   "path_entry_empty": "パスを入力してください。",
   "path_entry_relative": "/ か ~/ で始まる完全なパスを入力してください。",
   "path_entry_missing": "このパスにはファイルもフォルダーもありません。",

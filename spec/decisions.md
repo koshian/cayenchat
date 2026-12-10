@@ -5763,8 +5763,8 @@ the original is never sent instead.
   left as it is while the link itself is replaced. A link to nothing is asked
   about too: the theme export and the debug log go through it and create a new
   file, so the question asks to follow the link and create a file without
-  naming a target; the settings export replaces the link itself, so its
-  question is about the typed path only. Displayed paths go through
+  naming a target; the settings export replaces the link itself and says so
+  without naming a target. Displayed paths go through
   `display::shown_line`.
 - **Not answering with the file a link leads to:** that path then reaches
   what each caller does after the question, which differ: an extension added

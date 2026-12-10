@@ -1057,6 +1057,7 @@
   "path_entry_link_written_over": "This is a link to {target}. That file is written over, and the link stays.",
   "path_entry_link_appended": "This is a link to {target}. The text is added to the end of that file.",
   "path_entry_link_replaced": "This is a link to {target}. The link itself is replaced by a new file, and the file it leads to is not changed.",
+  "path_entry_dangling_link_replaced": "The link itself is replaced by a new file.",
   "path_entry_empty": "Type a path.",
   "path_entry_relative": "Type a full path that starts with / or ~/.",
   "path_entry_missing": "There is no file or folder at this path.",

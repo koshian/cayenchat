@@ -252,7 +252,8 @@ fn replace_question(saving: Saving, checked: &Checked) -> (Key, Key) {
 }
 
 /// The lines under that question: the typed path and, for links to existing
-/// files, the resolved file path.
+/// files, the resolved file path or, for a replaced dangling link, what is
+/// replaced.
 fn replace_details(saving: Saving, checked: &Checked, i18n: &Localizer) -> Vec<String> {
     let shown = |path: &Path| display::shown_line(&path.display().to_string(), None);
     let mut lines = vec![shown(&checked.path)];
@@ -264,6 +265,9 @@ fn replace_details(saving: Saving, checked: &Checked, i18n: &Localizer) -> Vec<S
                 Saving::Appends => i18n.path_entry_link_appended(&target),
                 Saving::ReplacesPath => i18n.path_entry_link_replaced(&target),
             });
+        }
+        Some(Link::Nothing) if saving == Saving::ReplacesPath => {
+            lines.push(i18n.text(Key::PathEntryDanglingLinkReplaced));
         }
         // A dangling link's eventual target is intentionally not shown.
         Some(Link::Nothing) | None => {}
@@ -883,7 +887,8 @@ mod tests {
             assert_eq!(replace_details(saving, &plain, &i18n), vec![shown.clone()]);
         }
 
-        // A link to nothing shows only the typed path for every operation.
+        // A link to nothing shows creation through the link, or its
+        // replacement for settings export.
         for saving in [Saving::WritesOver, Saving::Appends] {
             assert_eq!(
                 replace_details(saving, &to_nothing, &i18n),
@@ -892,7 +897,15 @@ mod tests {
         }
         assert_eq!(
             replace_details(Saving::ReplacesPath, &to_nothing, &i18n),
-            vec![shown.clone()]
+            vec![shown.clone(), i18n.text(Key::PathEntryDanglingLinkReplaced)]
+        );
+        let japanese = Localizer::new(Language::Japanese);
+        assert_eq!(
+            replace_details(Saving::ReplacesPath, &to_nothing, &japanese),
+            vec![
+                shown.clone(),
+                japanese.text(Key::PathEntryDanglingLinkReplaced)
+            ]
         );
 
         // A link: the file it leads to, as safely shown, and what happens.
