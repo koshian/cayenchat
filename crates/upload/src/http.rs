@@ -4,11 +4,12 @@
 
 use std::{
     borrow::Cow,
+    net::SocketAddr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use cayenchat_model::{
-    attachment::{Attachment, ImageFormat},
+    attachment::{Attachment, ImageFormat, MAX_ATTACHMENT_BYTES},
     display,
 };
 
@@ -16,6 +17,294 @@ use crate::{
     NETWORK_CONNECTION_FAILED, NETWORK_HOST_NOT_FOUND, NETWORK_OTHER, NETWORK_REPLY_TOO_LARGE,
     NETWORK_TIMEOUT, ProviderInfo, UploadError, strip::strip_metadata,
 };
+
+/// Uploads raw bytes to a FILEHOST endpoint and returns the public link the
+/// reply's `Location` names.
+///
+/// This blocks on network I/O, so call it off the UI thread. The endpoint
+/// must be a publishable HTTPS URL, which the current policy limits to the
+/// default port, and is connected to only at public addresses. When
+/// `check_accept_post` is set, an OPTIONS request goes first, and an
+/// `Accept-Post` in its reply must admit `content_type`.
+pub fn post_filehost(
+    endpoint: &str,
+    bytes: &[u8],
+    content_type: &str,
+    filename: &str,
+    check_accept_post: bool,
+) -> Result<String, UploadError> {
+    let parsed = url::Url::parse(endpoint)
+        .map_err(|_| UploadError::Rejected("invalid upload endpoint".into()))?;
+    if parsed.scheme() != "https" || publish_endpoint(endpoint).is_err() {
+        return Err(UploadError::Rejected("invalid upload endpoint".into()));
+    }
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(UploadError::TooLarge {
+            limit: MAX_ATTACHMENT_BYTES,
+        });
+    }
+    let agent = filehost_agent(PublicResolver, ureq::tls::RootCerts::WebPki);
+    post_filehost_request(
+        &agent,
+        &parsed,
+        bytes,
+        content_type,
+        filename,
+        check_accept_post,
+    )
+}
+
+fn post_filehost_request(
+    agent: &ureq::Agent,
+    endpoint: &url::Url,
+    bytes: &[u8],
+    content_type: &str,
+    filename: &str,
+    check_accept_post: bool,
+) -> Result<String, UploadError> {
+    let endpoint_text = endpoint.as_str();
+    if check_accept_post {
+        let response = agent
+            .options(endpoint_text)
+            .call()
+            .map_err(|error| UploadError::Network(network_error(&error)))?;
+        if !response.status().is_success() {
+            return Err(UploadError::Rejected(format!(
+                "unexpected upload check status (HTTP {})",
+                response.status().as_u16()
+            )));
+        }
+        // The header is optional: without it the server states no limit.
+        let mut ranges = response.headers().get_all("Accept-Post").iter().peekable();
+        if ranges.peek().is_some() && !accepts_media_type(ranges, content_type) {
+            return Err(UploadError::Rejected(
+                "server does not accept this media type".into(),
+            ));
+        }
+    }
+    let disposition = format!(
+        "attachment; filename=\"{}\"",
+        filename
+            .chars()
+            .map(|c| if c.is_control() || matches!(c, '"' | '\\') {
+                '_'
+            } else {
+                c
+            })
+            .collect::<String>()
+    );
+    let response = agent
+        .post(endpoint_text)
+        .header("Content-Type", content_type)
+        .header("Content-Disposition", &disposition)
+        .header("Content-Length", bytes.len().to_string())
+        .send(bytes)
+        .map_err(|error| UploadError::Network(network_error(&error)))?;
+    if response.status().as_u16() != 201 {
+        return Err(UploadError::Rejected(format!(
+            "unexpected upload status (HTTP {})",
+            response.status().as_u16()
+        )));
+    }
+    let mut locations = response.headers().get_all("Location").iter();
+    let (Some(location), None) = (locations.next(), locations.next()) else {
+        return Err(UploadError::Rejected(
+            "upload reply did not contain one location".into(),
+        ));
+    };
+    let location = location
+        .to_str()
+        .ok()
+        // Checked before `Url::join`, which would quietly repair what the
+        // server sent (an empty value is the endpoint itself, `https:/x`
+        // gets a host, a space gets escaped).
+        .filter(|value| cayenchat_model::uri::is_https_reference(value))
+        .ok_or_else(|| UploadError::Rejected("invalid upload location".into()))?;
+    let resolved = endpoint
+        .join(location)
+        .map_err(|_| UploadError::Rejected("invalid upload location".into()))?;
+    crate::checked_url(resolved.as_str()).ok_or_else(|| {
+        UploadError::Rejected("upload reply location is not a publishable URL".into())
+    })
+}
+
+/// Whether one of the `Accept-Post` media ranges admits `content_type`: its
+/// type matches (`*/*`, `type/*` or the type), and so does every parameter it
+/// names, up to a `q` weight. A header line or content type that does not
+/// parse admits nothing.
+fn accepts_media_type<'a>(
+    headers: impl Iterator<Item = &'a ureq::http::HeaderValue>,
+    content_type: &str,
+) -> bool {
+    let wanted = media_types(content_type);
+    let Some([wanted]) = wanted.as_deref() else {
+        return false;
+    };
+    let mut ranges = Vec::new();
+    for value in headers {
+        match value.to_str().ok().and_then(media_types) {
+            Some(list) => ranges.extend(list),
+            None => return false,
+        }
+    }
+    ranges.iter().any(|range| {
+        let type_matches = (range.kind == "*" && range.subtype == "*")
+            || (range.kind == wanted.kind
+                && (range.subtype == "*" || range.subtype == wanted.subtype));
+        type_matches
+            && range
+                .parameters
+                .iter()
+                .take_while(|(name, _)| name != "q")
+                .all(|(name, value)| {
+                    wanted.parameters.iter().any(|(own, own_value)| {
+                        own == name
+                            && (own_value == value
+                                || (name == "charset" && own_value.eq_ignore_ascii_case(value)))
+                    })
+                })
+    })
+}
+
+/// A media type or range: lowercase type, subtype and parameter names, and
+/// parameter values with quoting removed.
+struct MediaType {
+    kind: String,
+    subtype: String,
+    parameters: Vec<(String, String)>,
+}
+
+/// Parses a comma-separated list of media types (RFC 9110, sections 5.6.1
+/// and 8.3.1), with commas inside quoted strings kept in their value.
+fn media_types(text: &str) -> Option<Vec<MediaType>> {
+    const OWS: [char; 2] = [' ', '\t'];
+    let mut rest = text;
+    let mut list = Vec::new();
+    loop {
+        rest = rest.trim_start_matches(OWS);
+        if let Some(after) = rest.strip_prefix(',') {
+            rest = after;
+            continue;
+        }
+        if rest.is_empty() {
+            return Some(list);
+        }
+        let kind = http_token(&mut rest)?.to_ascii_lowercase();
+        rest = rest.strip_prefix('/')?;
+        let subtype = http_token(&mut rest)?.to_ascii_lowercase();
+        let mut parameters = Vec::new();
+        while let Some(after) = rest.trim_start_matches(OWS).strip_prefix(';') {
+            rest = after.trim_start_matches(OWS);
+            if rest.is_empty() || rest.starts_with([';', ',']) {
+                continue;
+            }
+            let name = http_token(&mut rest)?.to_ascii_lowercase();
+            rest = rest.strip_prefix('=')?;
+            let value = match rest.strip_prefix('"') {
+                Some(quoted) => {
+                    let mut value = String::new();
+                    let mut chars = quoted.char_indices();
+                    loop {
+                        match chars.next()? {
+                            (at, '"') => {
+                                rest = &quoted[at + 1..];
+                                break;
+                            }
+                            (_, '\\') => value.push(chars.next()?.1),
+                            (_, c) => value.push(c),
+                        }
+                    }
+                    value
+                }
+                None => http_token(&mut rest)?.to_owned(),
+            };
+            parameters.push((name, value));
+        }
+        list.push(MediaType {
+            kind,
+            subtype,
+            parameters,
+        });
+        rest = rest.trim_start_matches(OWS);
+        if !rest.is_empty() {
+            rest = rest.strip_prefix(',')?;
+        }
+    }
+}
+
+/// Takes a non-empty RFC 9110 token from the front of `rest`.
+fn http_token<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)))
+        .unwrap_or(rest.len());
+    let (token, after) = rest.split_at(end);
+    *rest = after;
+    (!token.is_empty()).then_some(token)
+}
+
+fn publish_endpoint(text: &str) -> Result<(), cayenchat_media::policy::PublishProblem> {
+    cayenchat_media::policy::publishable_url(text)
+}
+
+/// FILEHOST comes from an IRC server, so resolve once and connect only to
+/// public addresses. This prevents a server-provided hostname reaching local
+/// services, including when DNS returns a private address. Certificates are
+/// always verified against `roots`; tests pass their own resolver and roots
+/// but go through the same settings.
+fn filehost_agent(
+    resolver: impl ureq::unversioned::resolver::Resolver,
+    roots: ureq::tls::RootCerts,
+) -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(roots)
+        .disable_verification(false)
+        .build();
+    let config = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(120)))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .proxy(None)
+        .https_only(true)
+        .tls_config(tls)
+        .user_agent(concat!("CayenChat/", env!("CARGO_PKG_VERSION")))
+        .build();
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        resolver,
+    )
+}
+
+#[derive(Debug)]
+struct PublicResolver;
+
+impl ureq::unversioned::resolver::Resolver for PublicResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        use ureq::unversioned::resolver::DefaultResolver;
+        let resolved = DefaultResolver::default().resolve(uri, config, timeout)?;
+        let mut allowed = self.empty();
+        for address in resolved
+            .iter()
+            .filter(|address: &&SocketAddr| cayenchat_media::policy::is_public_ip(address.ip()))
+        {
+            allowed.push(*address);
+        }
+        if allowed.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(allowed)
+    }
+}
+
+#[cfg(test)]
+mod filehost_tests;
 
 /// Replies are small JSON documents; anything larger is not trusted.
 pub(crate) const RESPONSE_LIMIT: u64 = 64 * 1024;

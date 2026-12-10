@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: MPL-2.0
+//! FILEHOST uploads against a local HTTPS fixture. The client is the agent
+//! `post_filehost` builds, with only the name resolution (to the fixture's
+//! loopback port) and the trusted roots (a test CA) swapped in.
+
+use super::*;
+use std::{
+    io::{ErrorKind, Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::Arc,
+    thread,
+    time::Instant,
+};
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use ureq::{
+    tls::{Certificate, RootCerts},
+    unversioned::{
+        resolver::{ResolvedSocketAddrs, Resolver},
+        transport::NextTimeout,
+    },
+};
+
+/// A test CA, and a certificate it issued for `files.example` with its key.
+/// They secure nothing but this fixture.
+const CA: &[u8] = include_bytes!("../testdata/filehost-ca.der");
+const LEAF: &[u8] = include_bytes!("../testdata/filehost-leaf.der");
+const LEAF_KEY: &[u8] = include_bytes!("../testdata/filehost-leaf.key.der");
+
+const ENDPOINT: &str = "https://files.example/upload/path";
+const DEADLINE: Duration = Duration::from_secs(10);
+const HEAD_LIMIT: usize = 64 * 1024;
+
+/// Sends every connection to the fixture, whatever the host.
+#[derive(Debug)]
+struct Fixture(SocketAddr);
+
+impl Resolver for Fixture {
+    fn resolve(
+        &self,
+        _uri: &ureq::http::Uri,
+        _config: &ureq::config::Config,
+        _timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let mut addresses = self.empty();
+        addresses.push(self.0);
+        Ok(addresses)
+    }
+}
+
+/// One request as the fixture received it.
+#[derive(Debug)]
+struct Request {
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Request {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.head.lines().skip(1).find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+}
+
+/// Serves one connection per reply, in order, over TLS with the test
+/// certificate. Each connection yields its request, or the error that ended
+/// it before a whole request arrived (such as a refused handshake).
+fn serve(replies: &[&'static str]) -> (Fixture, thread::JoinHandle<Vec<Result<Request, String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(LEAF.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(LEAF_KEY.to_vec())),
+        )
+        .unwrap(),
+    );
+    let replies = replies.to_vec();
+    let server = thread::spawn(move || {
+        replies
+            .into_iter()
+            .map(|reply| {
+                let socket = accept(&listener)?;
+                let connection = rustls::ServerConnection::new(config.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(connection, socket);
+                let request = read_request(&mut stream)?;
+                stream
+                    .write_all(reply.as_bytes())
+                    .and_then(|()| stream.flush())
+                    .map_err(|error| error.to_string())?;
+                stream.conn.send_close_notify();
+                let _ = stream.flush();
+                Ok(request)
+            })
+            .collect()
+    });
+    (Fixture(address), server)
+}
+
+fn accept(listener: &TcpListener) -> Result<TcpStream, String> {
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        match listener.accept() {
+            Ok((socket, _)) => {
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(DEADLINE)).unwrap();
+                socket.set_write_timeout(Some(DEADLINE)).unwrap();
+                return Ok(socket);
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(format!("no connection: {error}")),
+        }
+    }
+}
+
+/// Reads the head up to the blank line, then as many body bytes as
+/// `Content-Length` says. Ends at EOF or the socket's read timeout.
+fn read_request(stream: &mut impl Read) -> Result<Request, String> {
+    let mut head = Vec::new();
+    let mut byte = [0];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() > HEAD_LIMIT {
+            return Err("request head too large".into());
+        }
+        match stream.read(&mut byte) {
+            Ok(0) => return Err("closed before the request ended".into()),
+            Ok(_) => head.push(byte[0]),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let mut request = Request {
+        head: String::from_utf8(head).map_err(|error| error.to_string())?,
+        body: Vec::new(),
+    };
+    let length = request
+        .header("Content-Length")
+        .map_or(Ok(0), str::parse::<usize>)
+        .map_err(|error| error.to_string())?;
+    request.body = vec![0; length];
+    stream
+        .read_exact(&mut request.body)
+        .map_err(|error| error.to_string())?;
+    Ok(request)
+}
+
+fn trusted_agent(fixture: Fixture) -> ureq::Agent {
+    filehost_agent(
+        fixture,
+        RootCerts::new_with_certs(&[Certificate::from_der(CA)]),
+    )
+}
+
+fn upload(
+    agent: &ureq::Agent,
+    content_type: &str,
+    check_accept_post: bool,
+) -> Result<String, UploadError> {
+    post_filehost_request(
+        agent,
+        &url::Url::parse(ENDPOINT).unwrap(),
+        b"\0raw\xffbody",
+        content_type,
+        "a\"b.bin",
+        check_accept_post,
+    )
+}
+
+fn created(location: &str) -> &'static str {
+    format!(
+        "HTTP/1.1 201 Created\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .leak()
+}
+
+fn requests(server: thread::JoinHandle<Vec<Result<Request, String>>>) -> Vec<Request> {
+    server
+        .join()
+        .unwrap()
+        .into_iter()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn filehost_requires_a_public_https_endpoint_before_network_access() {
+    for endpoint in [
+        "http://files.example/upload",
+        "https://localhost/upload",
+        "https://user@files.example/upload",
+        "https://files.example:8443/upload",
+    ] {
+        assert!(
+            post_filehost(
+                endpoint,
+                b"raw",
+                "application/octet-stream",
+                "file.bin",
+                false
+            )
+            .is_err()
+        );
+    }
+}
+
+/// The body goes byte for byte with its headers and no credential, after
+/// an OPTIONS whose `Accept-Post` lines admit the type by a wildcard, and a
+/// relative `Location` is resolved against the upload URI.
+#[test]
+fn raw_post_sends_exact_bytes_and_resolves_a_relative_location() {
+    let (fixture, server) = serve(&[
+        "HTTP/1.1 204 No Content\r\nAccept-Post: text/plain\r\nAccept-Post: image/*; q=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        created("../files/1?name=a%20b"),
+    ]);
+    let result = upload(&trusted_agent(fixture), "image/jpeg", true);
+    assert_eq!(result.unwrap(), "https://files.example/files/1?name=a%20b");
+    let requests = requests(server);
+    let [options, post] = &requests[..] else {
+        panic!("{requests:?}")
+    };
+    assert!(
+        options
+            .head
+            .starts_with("OPTIONS /upload/path HTTP/1.1\r\n")
+    );
+    assert!(post.head.starts_with("POST /upload/path HTTP/1.1\r\n"));
+    assert_eq!(post.header("Host"), Some("files.example"));
+    assert_eq!(post.header("Content-Type"), Some("image/jpeg"));
+    assert_eq!(
+        post.header("Content-Disposition"),
+        Some("attachment; filename=\"a_b.bin\"")
+    );
+    assert_eq!(post.header("Content-Length"), Some("9"));
+    assert_eq!(post.header("Authorization"), None);
+    assert_eq!(post.body, b"\0raw\xffbody");
+}
+
+#[test]
+fn an_options_reply_without_accept_post_lets_the_upload_go_ahead() {
+    let (fixture, server) = serve(&[
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        created("https://cdn.example/f/1"),
+    ]);
+    let result = upload(&trusted_agent(fixture), "application/octet-stream", true);
+    assert_eq!(result.unwrap(), "https://cdn.example/f/1");
+    assert_eq!(requests(server).len(), 2);
+}
+
+#[test]
+fn a_type_outside_accept_post_is_not_sent() {
+    let (fixture, server) = serve(&[
+        "HTTP/1.1 204 No Content\r\nAccept-Post: image/*, text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ]);
+    assert!(matches!(
+        upload(&trusted_agent(fixture), "application/pdf", true),
+        Err(UploadError::Rejected(_))
+    ));
+    let requests = requests(server);
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].head.starts_with("OPTIONS "));
+}
+
+/// Without the check, only the POST goes; a refusal (here for want of
+/// authentication, which this part never sends) is an error.
+#[test]
+fn without_the_check_only_the_post_goes_and_a_refusal_is_an_error() {
+    let (fixture, server) = serve(&[
+        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"u\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ]);
+    assert!(matches!(
+        upload(&trusted_agent(fixture), "application/octet-stream", false),
+        Err(UploadError::Rejected(message)) if message.contains("HTTP 401")
+    ));
+    let requests = requests(server);
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].head.starts_with("POST "));
+    assert_eq!(requests[0].header("Authorization"), None);
+}
+
+#[test]
+fn redirects_are_not_followed() {
+    let (fixture, server) = serve(&[
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ]);
+    assert!(matches!(
+        upload(&trusted_agent(fixture), "application/octet-stream", false),
+        Err(UploadError::Rejected(message)) if message.contains("HTTP 307")
+    ));
+    assert_eq!(requests(server).len(), 1);
+}
+
+/// A missing, empty, malformed or unpublishable `Location` is no link, even
+/// though `Url::join` would make one of each.
+#[test]
+fn a_bad_location_is_an_error() {
+    let replies = [
+        "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        created(""),
+        created("https://files.example/bad path"),
+        created("https://files.example/bad%zz"),
+        created("https://127.0.0.1/file"),
+        // Each would be repaired into a working link by `Url::join`.
+        created("https:/file"),
+        created("https:///cdn.example/f"),
+        created("/file#one#two"),
+        "HTTP/1.1 201 Created\r\nLocation: /a\r\nLocation: /b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ];
+    let (fixture, server) = serve(&replies);
+    let agent = trusted_agent(fixture);
+    for reply in replies {
+        assert!(
+            matches!(
+                upload(&agent, "application/octet-stream", false),
+                Err(UploadError::Rejected(_))
+            ),
+            "{reply:?}"
+        );
+    }
+    assert_eq!(requests(server).len(), replies.len());
+}
+
+/// With the production roots the test certificate is untrusted: the
+/// handshake fails and the body is never sent.
+#[test]
+fn an_untrusted_certificate_stops_the_upload_before_the_request() {
+    let (fixture, server) = serve(&["HTTP/1.1 201 Created\r\n\r\n"]);
+    let agent = filehost_agent(fixture, RootCerts::WebPki);
+    assert!(matches!(
+        upload(&agent, "application/octet-stream", false),
+        Err(UploadError::Network(_))
+    ));
+    let served = server.join().unwrap();
+    assert!(matches!(&served[..], [Err(_)]), "{served:?}");
+}
+
+/// Parameters a range names must match, and a comma inside a quoted value
+/// separates nothing: only the OPTIONS is sent.
+#[test]
+fn accept_post_parameters_and_quoted_values_are_respected() {
+    let cases = [
+        ("text/plain; charset=US-ASCII", "text/plain; charset=UTF-16"),
+        (
+            "application/example; profile=\"https://example.com/profile,image/png,text\"",
+            "image/png",
+        ),
+    ];
+    for (range, content_type) in cases {
+        let reply: &'static str = format!(
+            "HTTP/1.1 204 No Content\r\nAccept-Post: {range}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .leak();
+        let (fixture, server) = serve(&[reply]);
+        assert!(
+            matches!(
+                upload(&trusted_agent(fixture), content_type, true),
+                Err(UploadError::Rejected(_))
+            ),
+            "{range:?}"
+        );
+        let requests = requests(server);
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].head.starts_with("OPTIONS "));
+    }
+}
+
+#[test]
+fn accept_post_ranges() {
+    let accepts = |header: &str, content_type: &str| {
+        accepts_media_type(
+            [ureq::http::HeaderValue::from_str(header).unwrap()].iter(),
+            content_type,
+        )
+    };
+    assert!(accepts("*/*", "application/pdf"));
+    assert!(accepts("Image/*", "image/png; charset=binary"));
+    assert!(accepts("text/plain;charset=utf-8, image/png", "IMAGE/PNG"));
+    assert!(!accepts("image/*", "imagex/png"));
+    assert!(!accepts("", "image/png"));
+    assert!(accepts(
+        "text/plain; charset=utf-8",
+        "text/plain;charset=\"UTF-8\""
+    ));
+    assert!(accepts("text/plain;q=0.5;charset=x", "text/plain"));
+    assert!(accepts("*/*;", "image/png"));
+    let quoted = "application/x; p=\"a,b\\\"c\"";
+    assert!(accepts(quoted, quoted));
+    assert!(!accepts(quoted, "application/x; p=a; other=1"));
+    assert!(accepts(&format!("{quoted}, image/png"), "image/png"));
+    assert!(!accepts("application/x; p=Abc", "application/x; p=abc"));
+    // Malformed: admits nothing, even with a matching range beside it.
+    for bad in ["image/png, text", "image/png; p=\"open", "image/png; =x"] {
+        assert!(!accepts(bad, "image/png"), "{bad:?}");
+    }
+    assert!(!accepts("*/*", "not a type"));
+}

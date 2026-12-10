@@ -5940,6 +5940,8 @@ impl ChatWindow {
                     .append_diagnostic_message(network, format!("{arrow} {line}"));
             }
             Event::CaseMapping(mapping) => self.state.set_casemapping(network, mapping),
+            // Uploading to the advertised endpoint comes in a later part (#1328).
+            Event::FileHost(_) => {}
             Event::TransportConnected => {
                 // A new connection compares names as RFC 1459 until the
                 // server advertises otherwise.
