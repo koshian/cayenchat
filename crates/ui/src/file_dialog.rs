@@ -11,6 +11,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Write as _},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use futures_channel::oneshot;
@@ -38,7 +39,7 @@ pub(crate) struct Target {
 
 /// What a save destination held when it was chosen, which `replace_file`
 /// holds it to (#1350).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Agreed {
     /// The system's chooser asks about replacing on its own, and nothing ties
     /// its question to a file; a path to open has nothing to agree to.
@@ -46,13 +47,42 @@ pub(crate) enum Agreed {
     /// Nothing was there, so nothing may be written over.
     New,
     /// This regular file was there, and replacing it was agreed to.
-    File(FileId),
+    File(AgreedFile),
+}
+
+/// The regular file a question to replace was about, held open from the
+/// check until the target is dropped (written, cancelled or closed). While
+/// it is open its inode is not freed, so no file made after the question,
+/// such as one created where it was deleted, can have its identity.
+#[derive(Clone, Debug)]
+pub(crate) struct AgreedFile {
+    id: FileId,
+    _held: Arc<File>,
+}
+
+impl AgreedFile {
+    /// Opens the regular file at `path` for reading, as `open_regular` does.
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        let file = open_regular(options, path)?;
+        Ok(Self {
+            id: FileId::of(&file.metadata()?),
+            _held: Arc::new(file),
+        })
+    }
+}
+
+impl PartialEq for AgreedFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
 }
 
 /// Which file a regular file is. Only the path entry records one, and it
 /// runs on Linux and FreeBSD; elsewhere every `FileId` is the same.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct FileId {
+struct FileId {
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
@@ -60,7 +90,7 @@ pub(crate) struct FileId {
 }
 
 impl FileId {
-    pub(crate) fn of(metadata: &std::fs::Metadata) -> Self {
+    fn of(metadata: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -243,9 +273,9 @@ pub(crate) fn open_regular(options: OpenOptions, path: &Path) -> io::Result<File
 /// Writes `contents` as the whole of the save destination, through
 /// `open_regular`, holding it to what was agreed to (#1350): a new file is
 /// created only where nothing is there, a link included, and an agreed file
-/// is written over only if the opened handle is that file, so what was
-/// swapped in after the question, such as a link to another file, is left
-/// alone. It is emptied only once it is known to be the file to replace.
+/// is written over only if the opened handle is that file (still held open,
+/// see `AgreedFile`), so what was swapped in after the question, such as a
+/// link to another file or a file made where it was deleted, is left alone. It is emptied only once it is known to be the file to replace.
 pub(crate) fn replace_file(target: &Target, contents: &[u8]) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).truncate(false);
@@ -255,8 +285,8 @@ pub(crate) fn replace_file(target: &Target, contents: &[u8]) -> io::Result<()> {
         Agreed::File(_) => &mut options,
     };
     let mut file = open_regular(options, &target.path)?;
-    if let Agreed::File(agreed) = target.agreed
-        && FileId::of(&file.metadata()?) != agreed
+    if let Agreed::File(agreed) = &target.agreed
+        && FileId::of(&file.metadata()?) != agreed.id
     {
         return Err(io::Error::other(
             "The file was replaced after it was chosen",
@@ -332,7 +362,7 @@ mod tests {
 
     /// What the path entry records for the regular file at `path`.
     fn agreed_file(path: &Path) -> Agreed {
-        Agreed::File(FileId::of(&std::fs::metadata(path).unwrap()))
+        Agreed::File(AgreedFile::open(path).unwrap())
     }
 
     #[test]
@@ -396,6 +426,20 @@ mod tests {
             );
             assert_eq!(std::fs::read(&path).unwrap(), b"other");
 
+            // It was deleted and another file made under its name. The file
+            // agreed to is still held, so the new one cannot reuse its inode
+            // (#1350's second review).
+            std::fs::write(&path, b"agreed").unwrap();
+            let agreed = target(&path, agreed_file(&path));
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, b"remade").unwrap();
+            let error = replace_file(&agreed, b"theme").unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "The file was replaced after it was chosen"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"remade");
+
             // A link to another regular file (#1350's review).
             std::fs::write(&path, b"agreed").unwrap();
             std::fs::write(&other, b"other").unwrap();
@@ -442,9 +486,9 @@ mod tests {
                 .expect("writing waited for a reader")
         };
         for path in [&fifo, &link] {
-            for agreed in [Agreed::Unrecorded, was_regular] {
+            for agreed in [Agreed::Unrecorded, was_regular.clone()] {
                 // Without a reader the open fails instead of waiting for one.
-                assert!(within_a_while(target(path, agreed)).is_err());
+                assert!(within_a_while(target(path, agreed.clone())).is_err());
                 let _reader = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NONBLOCK)

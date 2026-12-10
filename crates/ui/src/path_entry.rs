@@ -20,7 +20,7 @@ use gpui_component::{
 
 use crate::{
     FocusNextField, FocusPreviousField, button_order, decorations,
-    file_dialog::{Agreed, FileId, Target},
+    file_dialog::{Agreed, AgreedFile, Target},
     localization::{Key, Localizer},
     os_text::WindowOsText,
     settings_theme,
@@ -150,10 +150,13 @@ fn check(request: &Request, typed: &str, home: Option<&Path>) -> Result<Checked,
             // Only a regular file is written over: opening a FIFO for writing
             // blocks until someone reads it. Links are followed. This is early
             // feedback only; the writer's `file_dialog::open_regular` is what
-            // guarantees it (#1350). The file asked about is recorded, so the
+            // guarantees it (#1350). The file asked about is held, so the
             // writer can refuse another one swapped in after the question.
             let (agreed, replaces) = match std::fs::metadata(&path) {
-                Ok(metadata) if metadata.is_file() => (Agreed::File(FileId::of(&metadata)), true),
+                Ok(metadata) if metadata.is_file() => (
+                    Agreed::File(AgreedFile::open(&path).map_err(unreadable)?),
+                    true,
+                ),
                 Ok(_) => return Err(Problem::NotFile),
                 // A link to nothing is still something that is there. It is
                 // not a file to replace, so `replace_file` refuses it.
@@ -514,7 +517,7 @@ impl Render for PathEntry {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's `test` would take the place of `#[test]`.
-    use super::{Agreed, Checked, FileId, Problem, Request, Target, check};
+    use super::{Agreed, AgreedFile, Checked, Problem, Request, Target, check};
     use gpui::{PathPromptFilter, PathPromptOptions, SharedString};
     use std::path::PathBuf;
 
@@ -556,7 +559,9 @@ mod tests {
     /// save, the regular file there now, or nothing.
     fn checked(path: PathBuf, replaces: bool) -> Result<Checked, Problem> {
         let agreed = match std::fs::metadata(&path) {
-            Ok(metadata) if metadata.is_file() && replaces => Agreed::File(FileId::of(&metadata)),
+            Ok(metadata) if metadata.is_file() && replaces => {
+                Agreed::File(AgreedFile::open(&path).unwrap())
+            }
             Ok(_) => Agreed::Unrecorded,
             Err(_) => Agreed::New,
         };
