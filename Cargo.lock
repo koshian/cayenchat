@@ -1029,6 +1029,7 @@ dependencies = [
  "llama-cpp-2",
  "log",
  "markup5ever",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "ureq",
