@@ -89,10 +89,14 @@ IRC transport, protocol handling, capability negotiation, TLS, reconnect behavio
 Must not depend on GPUI.
 
 `RPL_ISUPPORT` `draft/FILEHOST` and `soju.im/FILEHOST` are tracked per
-connection. The draft token takes precedence when both are present; `-TOKEN`
-withdraws only that spelling, allowing the other to take over. Unprefixed
-`FILEHOST` is ignored. The effective endpoint is emitted as `Event::FileHost`
-only when it changes, and no endpoint survives a reconnect.
+connection, read only from the token parameters (never the trailing
+description). A value that is not an `https://` URI counts as no endpoint for
+that spelling, as both specifications say to ignore unsupported schemes. The
+draft token takes precedence when both are set; `-TOKEN` withdraws only that
+spelling, allowing the other to take over. Unprefixed `FILEHOST` is ignored.
+The effective endpoint is emitted as `Event::FileHost` only when it changes,
+and no endpoint survives a reconnect: a new connection starts with none until
+the server announces one again.
 
 No line with a CR, LF or NUL reaches the socket (CRLF injection, #554), however
 it was made. The checks where a line is made (`checked_command`,
@@ -159,12 +163,17 @@ to `max_bytes` on the bytes about to be sent, since a PNG made from a BMP or
 TIFF can be larger than the original (`UploadError::TooLarge`, shown as the
 usual size message).
 `post_filehost` sends raw bytes with `Content-Type`, `Content-Disposition`,
-and `Content-Length`; it requires HTTPS and a 201 response, resolves relative
-`Location` values against the upload endpoint, then applies `checked_url` to
-the resulting public link. Optional `Accept-Post` checking uses OPTIONS.
-Redirects are disabled, TLS certificate verification stays enabled, and the
-endpoint resolver permits only public IP addresses. Requests are bounded by
-`MAX_ATTACHMENT_BYTES`.
+and `Content-Length`; it requires HTTPS and a 201 response with exactly one
+`Location`. That value must be a valid URI reference before it is resolved
+(relative ones against the upload endpoint), and `checked_url` is applied to
+the resulting public link. Optional `Accept-Post` checking uses OPTIONS: the
+reply must succeed, and when it carries `Accept-Post` (any number of lines),
+one of its media ranges (`*/*`, `type/*` or the type) must admit the content
+type; without the header the upload goes ahead. Redirects are disabled, TLS
+certificate verification stays enabled, and the endpoint resolver permits only
+public IP addresses. Requests are bounded by `MAX_ATTACHMENT_BYTES`. The call
+blocks, and the endpoint must pass `publishable_url`, which allows only the
+default port.
 `strip::strip_metadata` (#1277, #1278,
 #1279, #1289) removes metadata from JPEG, PNG, WebP and GIF without re-encoding,
 and from BMP and TIFF by converting them
