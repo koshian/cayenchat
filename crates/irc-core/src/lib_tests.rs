@@ -1211,6 +1211,21 @@ fn filehost_isupport_tracks_both_spellings_and_withdrawals() {
             soju: None
         })
     );
+    // The trailing description is text, not tokens.
+    assert_eq!(
+        read(":srv 005 alice NETWORK=Sample :see draft/FILEHOST=https://docs.example/u for help"),
+        None
+    );
+    // A URI that is not HTTPS counts as no endpoint for that spelling.
+    assert_eq!(
+        read(
+            ":srv 005 alice draft/FILEHOST=ftp://files.example/u soju.im/FILEHOST=HTTPS://soju.example/u :supported"
+        ),
+        Some(FileHostUpdate {
+            draft: Some(None),
+            soju: Some(Some("HTTPS://soju.example/u".into())),
+        })
+    );
 }
 
 #[test]
@@ -1236,8 +1251,78 @@ fn filehost_state_prefers_draft_and_falls_back_after_withdrawal() {
         state.update(update(Some(None), None)),
         Some(Some("https://new-soju.example/u".into()))
     );
-    let reconnected = FileHostState::default();
-    assert_eq!(reconnected.active, None);
+    assert_eq!(state.update(update(None, Some(None))), Some(None));
+    assert_eq!(state.update(update(None, Some(None))), None);
+}
+
+/// Over real connections: the description and unsupported URIs announce
+/// nothing, withdrawal falls back, and the next connection starts empty, so
+/// the same endpoint is announced again.
+#[test]
+fn filehost_is_announced_per_connection_and_not_carried_over() {
+    const FIRST: &[u8] = b":server 005 alice NETWORK=Sample :see draft/FILEHOST=https://docs.example/u for help\r\n\
+:server 005 alice FILEHOST=https://plain.example/u draft/FILEHOST=ftp://files.example/u soju.im/FILEHOST=https://soju.example/u :are supported\r\n\
+:server 005 alice draft/FILEHOST=https://draft.example/u :are supported\r\n\
+:server 005 alice -draft/FILEHOST :are supported\r\n";
+    const SECOND: &[u8] =
+        b":server 005 alice soju.im/FILEHOST=https://soju.example/u :are supported\r\n";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        for script in [FIRST, SECOND] {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            read_line_starting(&mut reader, b"USER ");
+            socket
+                .write_all(b":server 001 alice :Welcome\r\n:server 376 alice :End\r\n")
+                .unwrap();
+            socket.write_all(script).unwrap();
+            socket.write_all(b":server NOTICE alice :sent\r\n").unwrap();
+            // Until the client quits.
+            let mut rest = Vec::new();
+            while matches!(reader.read_until(b'\n', &mut rest), Ok(n) if n > 0) {}
+        }
+    });
+    let announced = |events: &[Event]| -> Vec<Option<String>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::FileHost(uri) => Some(uri.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let sent = |events: &[Event]| {
+        events
+            .iter()
+            .any(|event| matches!(event, Event::PrivateMessage { text, .. } if text == "sent"))
+    };
+    let options = Ircv3Options {
+        message_tags: false,
+        server_time: false,
+        batch: false,
+        metadata: false,
+        peer_avatars: false,
+        chathistory: false,
+        confirmed_sending: false,
+        accounts: false,
+    };
+    let soju = Some("https://soju.example/u".to_owned());
+    let first = run_fixture(plain_config(port, options), sent);
+    assert_eq!(
+        announced(&first),
+        [
+            soju.clone(),
+            Some("https://draft.example/u".into()),
+            soju.clone()
+        ]
+    );
+    let second = run_fixture(plain_config(port, options), sent);
+    assert_eq!(announced(&second), [soju]);
+    server.join().unwrap();
 }
 
 /// IRC lines reach the transcript during registration, and afterwards

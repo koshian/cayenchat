@@ -823,8 +823,8 @@ fn advertised_casemapping(message: &IrcMessage) -> Option<CaseMapping> {
         .next_back()
 }
 
-/// The FILEHOST URI announced by either supported ISUPPORT spelling. The
-/// draft spelling wins when both are present.
+/// The FILEHOST URIs one RPL_ISUPPORT line sets for each supported spelling:
+/// `Some(None)` when it withdraws the token or names an unsupported URI.
 #[derive(Debug, PartialEq, Eq)]
 struct FileHostUpdate {
     draft: Option<Option<String>>,
@@ -835,8 +835,13 @@ fn advertised_filehost(message: &IrcMessage) -> Option<FileHostUpdate> {
     let IrcCommand::Response(Response::RPL_ISUPPORT, args) = &message.command else {
         return None;
     };
+    // Only the parameters between our nickname and the trailing description
+    // are tokens; the description is free text that may mention one.
+    let tokens = args
+        .get(1..args.len().saturating_sub(1))
+        .unwrap_or_default();
     let (mut draft, mut soju) = (None, None);
-    for token in args.iter().skip(1).flat_map(|arg| arg.split_whitespace()) {
+    for token in tokens {
         let (raw_name, value) = token.split_once('=').unwrap_or((token, ""));
         let (removed, name) = raw_name
             .strip_prefix('-')
@@ -848,15 +853,24 @@ fn advertised_filehost(message: &IrcMessage) -> Option<FileHostUpdate> {
         } else {
             continue;
         };
-        *target = Some(if removed || value.is_empty() {
-            None
-        } else {
-            Some(value.to_owned())
-        });
+        // A URI we cannot upload to is ignored, as both specifications say,
+        // so the other spelling can take over.
+        *target = Some((!removed && supported_filehost_uri(value)).then(|| value.to_owned()));
     }
     (draft.is_some() || soju.is_some()).then_some(FileHostUpdate { draft, soju })
 }
 
+/// Uploads go over HTTPS only. The upload code validates the whole URI again
+/// right before it connects.
+fn supported_filehost_uri(value: &str) -> bool {
+    value
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+        && value.len() > 8
+}
+
+/// The FILEHOST URIs of one connection; the draft spelling wins when both
+/// are set. Each worker starts with its own, so nothing survives a reconnect.
 #[derive(Default)]
 struct FileHostState {
     active: Option<String>,
