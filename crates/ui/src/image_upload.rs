@@ -231,6 +231,8 @@ pub(crate) const NOT_SENT_ANIMATION: &str =
 pub(crate) const NOT_SENT_GIF: &str = "GIF images cannot be resized; send it at the original size";
 pub(crate) const NOT_SENT_SEQUENCE: &str =
     "converting this HEIF would lose its animation; convert it to GIF or another format";
+pub(crate) const NOT_SENT_BRANDS: &str = "this HEIF lists too many brands to tell whether \
+    it is an animation; convert it to JPEG, PNG or GIF";
 pub(crate) const NOT_SENT_RESIZE: &str = "the image could not be resized; \
     send it at the original size or convert it to JPEG or PNG";
 
@@ -250,11 +252,13 @@ fn prepare(
     let public = uploader.provider().public_image_host;
     let converted = match attachment.format {
         ImageFormat::Heic | ImageFormat::Heif if public => {
-            // Converting a sequence would leave a still picture.
-            if ImageFormat::is_heif_sequence(&attachment.bytes) {
-                return Err(not_sent(NOT_SENT_SEQUENCE));
+            // Converting a sequence would leave a still picture, so only a
+            // HEIF known not to be one is converted.
+            match ImageFormat::is_heif_sequence(&attachment.bytes) {
+                Some(false) => to_jpeg(&attachment.bytes, options),
+                Some(true) => return Err(not_sent(NOT_SENT_SEQUENCE)),
+                None => return Err(not_sent(NOT_SENT_BRANDS)),
             }
-            to_jpeg(&attachment.bytes, options)
         }
         ImageFormat::Avif if public => None,
         _ => resize::shrink(&attachment.bytes, options).map_err(|error| {
@@ -1245,6 +1249,26 @@ mod tests {
                 Err(UploadFailure::NotSent(super::NOT_SENT_SEQUENCE.into()))
             );
         }
+    }
+
+    #[test]
+    fn a_heif_whose_brands_run_past_the_scan_limit_is_not_converted() {
+        let fake = FakeUploader::public_image_host(URL);
+        // The sequence brands only past the first 4 KiB the brands are read
+        // from, in a box of 4,104 bytes.
+        let mut long = b"\0\0\x10\x08ftypmif1\0\0\0\0".to_vec();
+        long.extend_from_slice(&b"mif1".repeat(1020));
+        long.extend_from_slice(b"msf1hevc");
+        assert_eq!(long.len(), 4104);
+        let mut sequence = heic_attachment();
+        sequence.bytes = long.into();
+        let result = super::prepare(&fake, sequence, Options::default(), |_, _| {
+            panic!("not converted")
+        });
+        assert_eq!(
+            result,
+            Err(UploadFailure::NotSent(super::NOT_SENT_BRANDS.into()))
+        );
     }
 
     #[gpui::test]
