@@ -148,6 +148,9 @@ the window (tabs, accessibility, close) keep `log_err`.
 - The root occludes the mouse (`.occlude()`). Without it a click on the
   dialog's button (or on its backdrop) also reached the views behind it, so
   closing a CayenChat notice could select the channel tree row under it.
+- Button activation and Tab traversal use GPUI's current focus handle directly;
+  focused buttons have a visible border and background. This keeps keyboard
+  activation aligned with focus changes caused by pointer input.
 
 ## List content height (#1081)
 

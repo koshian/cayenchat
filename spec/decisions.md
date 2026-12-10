@@ -5824,7 +5824,9 @@ the original is never sent instead.
   focuses Cancel first. Tab and Shift+Tab move between its buttons; Enter and
   Space choose the focused button, and Escape remains Cancel. This lets the
   extra overwrite question after a system chooser be completed without a
-  pointer, while preserving a safe default.
+  pointer, while preserving a safe default. The focused button is visibly
+  marked, and keyboard actions follow GPUI's actual focus so pointer focus
+  changes cannot leave a stale keyboard selection.
 
 ## D113 — XIM errors are sorted into a bad message and a lost connection (#1356)
 

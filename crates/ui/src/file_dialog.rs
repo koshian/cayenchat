@@ -702,6 +702,22 @@ mod tests {
         });
         let mut visual = gpui::VisualTestContext::from_window(window, cx);
         visual.run_until_parked();
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        assert_eq!(prompt.unwrap().try_recv(), Ok(Some(1)));
+
+        let prompt = host.update(cx, |_, cx| {
+            window.update(cx, |_, window, cx| {
+                window.os_prompt(
+                    PromptLevel::Warning,
+                    "Replace?",
+                    None,
+                    &[PromptButton::new("Replace"), PromptButton::cancel("Cancel")],
+                    cx,
+                )
+            })
+        });
+        visual.run_until_parked();
         // Cancel has the initial focus; Shift+Tab selects Replace.
         visual.simulate_keystrokes("shift-tab space");
         visual.run_until_parked();
@@ -734,6 +750,39 @@ mod tests {
             })
         });
         visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert_eq!(prompt.unwrap().try_recv(), Ok(Some(1)));
+
+        let prompt = host.update(cx, |_, cx| {
+            window.update(cx, |_, window, cx| {
+                window.os_prompt(
+                    PromptLevel::Warning,
+                    "Replace?",
+                    None,
+                    &[PromptButton::new("Replace"), PromptButton::cancel("Cancel")],
+                    cx,
+                )
+            })
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("tab");
+        let cancel = visual.debug_bounds("fallback-prompt-cancel").unwrap();
+        visual.simulate_mouse_down(
+            cancel.center(),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_mouse_move(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_mouse_up(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        visual.simulate_keystrokes("enter");
         visual.run_until_parked();
         assert_eq!(prompt.unwrap().try_recv(), Ok(Some(1)));
     }
