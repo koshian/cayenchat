@@ -12,8 +12,8 @@
 # also compiled into the ui tests on every platform.
 set -euo pipefail
 
-linux=false windows=false macos=false gui=false
-all() { linux=true windows=true macos=true gui=true; }
+linux=false windows=false macos=false gui=false wasm=false
+all() { linux=true windows=true macos=true gui=true wasm=true; }
 
 if [[ ${1-} == --all ]]; then
   all
@@ -36,5 +36,6 @@ $macos && entries+=('{"name":"macOS ARM64","os":"macos-latest"}')
 (IFS=,; echo "matrix=[${entries[*]}]")
 echo "windows=$windows"
 echo "gui=$gui"
+echo "wasm=$wasm"
 # FreeBSD builds the Linux platform code, so it runs whenever the Linux job does.
 echo "freebsd=$linux"

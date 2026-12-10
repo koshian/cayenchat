@@ -10,3 +10,9 @@ license = "MPL-2.0"
 cayenchat-model.workspace = true
 jiff.workspace = true
 url = "2.5.8"
+
+# In a browser (wasm32-unknown-unknown) the standard library has no clock or
+# time zone, and `jiff::Zoned::now` panics there. Jiff's `js` feature reads
+# them from the browser; native builds are unchanged (#1384).
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+jiff = { workspace = true, features = ["js"] }
