@@ -39,6 +39,11 @@ use crate::{CancelFlag, Limits, LoadError};
 /// Serializes decoding so full-size images never coexist.
 pub(crate) static DECODE: Mutex<()> = Mutex::new(());
 
+/// The TIFF decoder keeps at most one additional raster-sized buffer. The
+/// measured 16-bit path exceeded this estimate, so leave one raster's worth
+/// of decoder allocation beside the source raster.
+const TIFF_DECODE_BUDGET_MULTIPLIER: u64 = 2;
+
 /// Waits for the decode gate, for a decoder outside this crate (the system's
 /// HEIC decoders in `ui`). Hold the result while any full-size picture is
 /// alive, and call nothing of this crate that decodes meanwhile: the gate is
@@ -381,8 +386,8 @@ pub(crate) fn decode_own_file(
     if format == ImageFormat::Tiff {
         // `tiff` fills a buffer of its own before the raster, and holds each
         // strip's length (a whole raster when there is one strip) to what is
-        // left: without room for all three, screenshots would be refused.
-        limits.max_decode_bytes *= 3;
+        // left. Keep its allocation to one raster beside the decoded image.
+        limits.max_decode_bytes *= TIFF_DECODE_BUDGET_MULTIPLIER;
     }
     reserve_source_image(&mut decoder, limits, copy_bytes).map_err(failed)?;
     let orientation = decoder.orientation().map_err(failed)?;
@@ -700,6 +705,14 @@ mod tests {
     use super::*;
     use crate::format_fixtures::*;
     use crate::testing::{encode, gif_two_frames};
+
+    #[test]
+    fn tiff_gets_one_raster_of_decoder_allocation() {
+        assert_eq!(
+            Limits::own_file().max_decode_bytes * TIFF_DECODE_BUDGET_MULTIPLIER,
+            512 * 1024 * 1024
+        );
+    }
 
     fn ihdr_png(width: u32, height: u32, depth: u8, color_type: u8) -> Vec<u8> {
         let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();

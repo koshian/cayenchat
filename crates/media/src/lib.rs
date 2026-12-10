@@ -296,6 +296,14 @@ mod tests {
     }
 
     #[test]
+    fn own_file_limits_are_fixed_at_the_measured_boundaries() {
+        let limits = Limits::own_file();
+        assert_eq!(limits.max_source_pixels, 8192 * 8192);
+        assert_eq!(limits.max_source_side, 16384);
+        assert_eq!(limits.max_decode_bytes, 256 * 1024 * 1024);
+    }
+
+    #[test]
     fn loads_small_and_large_images_and_reports_malformed_content() {
         let large = encode(ImageFormat::Png, 3000, 2000);
         let mut routes = HashMap::new();

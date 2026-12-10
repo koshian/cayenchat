@@ -113,9 +113,7 @@ pub(crate) fn to_jpeg(bytes: &[u8], options: Options) -> Option<super::Converted
     })?;
     // libheif refuses larger pictures itself, including any whose real size
     // turns out larger than the one declared and checked below.
-    let side = cayenchat_media::Limits::own_file()
-        .max_source_pixels
-        .isqrt();
+    let side = cayenchat_media::Limits::own_file().max_source_side;
     // SAFETY: `context` is a live context.
     unsafe {
         (api.heif_context_set_maximum_image_size_limit)(context.object, c_int::try_from(side).ok()?)
