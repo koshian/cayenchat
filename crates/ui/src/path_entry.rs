@@ -677,6 +677,17 @@ mod tests {
             check_in(&at("dangling")),
             checked(root.join("dangling"), true)
         );
+
+        // No permission on the file is needed to ask about replacing it
+        // (#1350's third review): the theme and the log write over one that
+        // may not be read, and settings export renames over one with none.
+        use std::os::unix::fs::PermissionsExt;
+        for (name, mode) in [("write-only", 0o200), ("closed", 0o000)] {
+            std::fs::write(root.join(name), b"x").unwrap();
+            std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+            assert_eq!(check_in(&at(name)), checked(root.join(name), true));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

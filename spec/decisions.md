@@ -5748,18 +5748,21 @@ the original is never sent instead.
   The path entry records what its check saw (`file_dialog::Agreed`): nothing,
   so a new file is created only where nothing is there, a link included; or a
   regular file, by device and inode, which is emptied only if the opened handle
-  is that file. That file is held open for reading from the check until the
-  target is dropped, so its inode is not freed and a file made where it was
-  deleted cannot take its number. A file or a link to another file swapped in
-  while the question waits is left alone and the save fails. A link to nothing is asked about but
-  then refused, as nothing tells what it would create.
+  is that file. That file is held open from the check until the target is
+  dropped, so its inode is not freed and a file made where it was deleted
+  cannot take its number. Holding it asks for no permission on the file that
+  writing over it does not: Linux holds it with `O_PATH`, which reads nothing.
+  A file or a link to another file swapped in while the question waits is left
+  alone and the save fails. A link to nothing is asked about but then refused,
+  as nothing tells what it would create.
 - Accepted limits: the system's chooser asks about replacing on its own, so
   its question is tied to no file and only the kind is checked. The identity
   is read on Unix only, where the path entry runs. The debug log appends to a
   path kept in the settings and reopened on every start, so it has no one
-  question to hold the file to and checks the kind only. A file the user may
-  write but not read cannot be replaced from the path entry, as it cannot be
-  held.
+  question to hold the file to and checks the kind only. Without `O_PATH`
+  (FreeBSD) the file is held open for reading; one the user may not read is
+  recorded by device and inode without being held, so if it is deleted while
+  the question waits a new file could take its number.
 - **Not the portal alone:** GPUI's chooser there is only the XDG desktop
   portal, which needs a D-Bus session bus, the portal and a backend with a file
   chooser. Lightweight window managers, for example, may start none of them,

@@ -57,18 +57,40 @@ pub(crate) enum Agreed {
 #[derive(Clone, Debug)]
 pub(crate) struct AgreedFile {
     id: FileId,
-    _held: Arc<File>,
+    _held: Option<Arc<File>>,
 }
 
 impl AgreedFile {
-    /// Opens the regular file at `path` for reading, as `open_regular` does.
+    /// Holds the regular file at `path`, needing no more permission on it
+    /// than writing over it does. Linux holds it with `O_PATH`, which reads
+    /// nothing and never waits on a FIFO. Elsewhere it is opened for reading
+    /// as `open_regular` does, and a file that may not be read is recorded
+    /// without being held.
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
         let mut options = OpenOptions::new();
         options.read(true);
-        let file = open_regular(options, path)?;
+        #[cfg(target_os = "linux")]
+        let held = {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_PATH);
+            Some(options.open(path)?)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let held = match open_regular(options, path) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => None,
+            Err(error) => return Err(error),
+        };
+        let metadata = match &held {
+            Some(file) => file.metadata()?,
+            None => std::fs::metadata(path)?,
+        };
+        if !metadata.is_file() {
+            return Err(io::Error::other("Not a regular file"));
+        }
         Ok(Self {
-            id: FileId::of(&file.metadata()?),
-            _held: Arc::new(file),
+            id: FileId::of(&metadata),
+            _held: held.map(Arc::new),
         })
     }
 }
@@ -275,7 +297,8 @@ pub(crate) fn open_regular(options: OpenOptions, path: &Path) -> io::Result<File
 /// created only where nothing is there, a link included, and an agreed file
 /// is written over only if the opened handle is that file (still held open,
 /// see `AgreedFile`), so what was swapped in after the question, such as a
-/// link to another file or a file made where it was deleted, is left alone. It is emptied only once it is known to be the file to replace.
+/// link to another file or a file made where it was deleted, is left alone.
+/// It is emptied only once it is known to be the file to replace.
 pub(crate) fn replace_file(target: &Target, contents: &[u8]) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).truncate(false);
@@ -500,6 +523,39 @@ mod tests {
             }
         }
         assert!(replace_file(&target(directory.path(), Agreed::Unrecorded), b"x").is_err());
+    }
+
+    /// Asking about a file needs no permission writing over it does not
+    /// (#1350's third review): one that may be written but not read is held
+    /// and replaced, and one that may not even be written is still held, so
+    /// a writer that renames over it (settings export) can go on.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_may_not_be_read_is_still_agreed_to() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let write_only = directory.path().join("write-only.cayentheme");
+        std::fs::write(&write_only, b"old").unwrap();
+        std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o200)).unwrap();
+        replace_file(&target(&write_only, agreed_file(&write_only)), b"new").unwrap();
+        std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&write_only).unwrap(), b"new");
+        std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o200)).unwrap();
+        let closed = directory.path().join("closed.json");
+        std::fs::write(&closed, b"old").unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(AgreedFile::open(&closed).is_ok());
+
+        // What was held is still told from a file made where it was deleted.
+        // Elsewhere a file that may not be read is not held.
+        #[cfg(target_os = "linux")]
+        {
+            let agreed = target(&write_only, agreed_file(&write_only));
+            std::fs::remove_file(&write_only).unwrap();
+            std::fs::write(&write_only, b"remade").unwrap();
+            assert!(replace_file(&agreed, b"theme").is_err());
+            assert_eq!(std::fs::read(&write_only).unwrap(), b"remade");
+        }
     }
 
     #[test]
