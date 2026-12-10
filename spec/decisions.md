@@ -5937,13 +5937,20 @@ settings files read as) or an external OpenAI-compatible server (D116).
 - **API key.** Saved and deleted with its own buttons straight into the
   credential store (`SecretKey::TranslationServerKey`,
   `translation/server/api-key`), moved with the other secrets when the store
-  changes. The field is emptied once saved and never shows a saved key. The
-  settings file holds only `translation_server_key_saved` and the exact
-  address for which the key was saved, so changing the address never sends
-  the old key. Showing the tab never reads the store. The chat
-  window gives the selected store to a dedicated background reader for the
-  translator. The translation worker waits there when it connects; a failed
-  read is a fixed server error, and the next translation retries the read.
+  changes. The field is emptied once saved and never shows a saved key. A key
+  is saved only for the address in the field, and only when that address can
+  be used; nothing is written otherwise. The store entry holds that address
+  with the key, and the key is sent only to exactly that address: changing the
+  address never sends the old key, whatever the settings file says. The
+  address is saved together with the key. The settings file holds only
+  `translation_server_key_saved` and the address the key is for, so the tab
+  can say whether a key is saved for the address in use (or for another one)
+  without reading the store, and the chat window reads the store only when a
+  key is saved for its address. Saving or deleting the key reaches the chat
+  window at once (no restart). The translation worker reads the key when it
+  connects through the store thread (D087), so a move of the secrets to
+  another store is followed; a failed read is a fixed server error, and the
+  next translation reads again.
 - **HTTPS.** `openai::check_server_url` accepts `https`, and `http` only to
   loopback IP literals (`127.0.0.0/8`, `::1`), with no user name,
   password, query or fragment. `OpenAiBackend` applies it itself, so an
