@@ -88,7 +88,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | Ready thumbnails | 32 MiB charged, least recently used evicted | application | Each thumbnail is charged twice its BGRA bytes (the `RenderImage` copy and its GPU atlas tile); at the largest size (400×200) that is 640,000 bytes, so about 52 thumbnails. Evicted ones are removed from the atlas. |
 | Preview response | 8 MiB, 3 redirects, 5 s connect, 15 s total | per load | At most 16 MiB of response buffers at once (two loads). |
 | Preview decoding (PNG, JPEG, GIF, WebP, AVIF, BMP, ICO) | one at a time; ≤ 8192 px a side, ≤ 16.7 MP, decoder allocation ≤ 48 MiB | process | The decode gate covers decoder construction and header parsing as well as pixel decoding; one limited decoder supplies both dimensions and pixels. PNG iCCP/text metadata is discarded before decoding; its full input length is conservatively charged before making the filtered copy, and twice any eXIf length is charged because `png` keeps it twice under a limit fixed at construction, and the raster declared by IHDR is also taken off that limit (PNG only; a PNG not starting with a valid IHDR is rejected before stripping, and 512 KiB is kept aside for `png` buffers outside its limit, measured 283–299 KiB plain/Adam7 near the limit). The source raster and copy are charged before decoder intermediate buffers, including partial GIF frames, use the remaining budget. BMP and ICO (D018): BMP ignores `max_alloc` but allocates only the charged raster; ICO is reduced to its one chosen entry first (directory read once), a PNG entry going through the PNG handling above and a DIB entry being repacked with its copy charged. AVIF (D018, `avif.rs`, `rav1d` has no allocation limit): the sequence headers (primary and alpha item, each required to hold one header and one frame) are parsed first and the frame is refused unless an estimate (padded planes at their sample size and layout, the alpha item likewise with the primary planes held, 1 byte a pixel of working memory, two copies of the file) fits the budget, so 4096 × 4096 4:2:0 8-bit fits (measured peak 32 MiB, planes 24 MiB, working memory 0.6–0.7 B/px at 2048², 3000² and 4096²) and 4:4:4 10-bit (107 MiB) is refused up front; the picture is averaged straight down to the thumbnail with no full RGBA copy, film grain is off, one thread. Decoding 4096 × 4096 takes about 0.35 s (release, no assembly; plasma test image). TIFF is not previewed (nested JPEG strips escape the budget). Peaks are measured in `decode_allocations.rs`. The full image is freed once the thumbnail exists. |
-| Conversion of a chosen file for upload (HEIC/HEIF, BMP, TIFF; D109) | one at a time, under the preview decode gate; ≤ 16384 px a side, ≤ 67 MP, decoded raster ≤ 256 MiB (`Limits::own_file`); input file ≤ 32 MiB | process | Bounds for a local file the user chose, apart from the preview's, so that 24 MP (iPhone 15 and later) to 50 MP photos can be sent (#1325). Peaks exceed the raster and are not measured at these sizes. See "Upload conversion memory and time" below. |
+| Conversion of a chosen file for upload (HEIC/HEIF, BMP, TIFF; D109) | one at a time, under the preview decode gate; ≤ 16384 px a side, ≤ 67 MP, decoded raster ≤ 256 MiB (`Limits::own_file`); input file ≤ 32 MiB | process | Bounds for a local file the user chose, apart from the preview's, so that 24 MP (iPhone 15 and later) to 50 MP photos can be sent (#1325). Peaks exceed the raster: measured near these limits up to 229 MiB for BMP, 493 MiB for HEIC and 621 MiB for TIFF (#1399). See "Upload conversion memory and time" below. |
 | Preview retries | transient failures (network, 408/429/5xx) once more after 5 min; others never | per record | While the record is retained; redraws never retry. |
 | Avatar image retries (ui) | transient failures (same classification) every 5 min with no attempt limit; others never | per record | The failed avatar shows the default icon. A retry starts only when a visible row asks after the 5 minutes; one timer (none while nothing waits) redraws the avatar panes at the earliest due time so visible rows retry without input, and rows off screen cause no request. Ready images are never refreshed. A changed URL is a new record. |
 | Avatar metadata (irc-core) | 2,048 users with an avatar; values ≤ 2,048 bytes; 16 deferred channel syncs, 3 per channel | per connection | Only the `avatar` key is kept; later users get none. Reset on reconnect or lost capability. |
@@ -1756,8 +1756,8 @@ the user chose. The standard photos of the iPhone 15 and later are 24 MP
   copy.
 - The peak is above the raster: the system decoder's own buffers, and for BMP
   and TIFF the PNG being written, a turned copy for a TIFF's orientation and
-  `tiff`'s buffers (its budget is three times the raster's). It is not measured
-  above 16.7 MP (#1325).
+  `tiff`'s buffers (its budget is three times the raster's). See "Peaks near
+  the limits" below (#1399).
 
 The measurements below are of #1312, with libheif up to the 16.7 MP then
 allowed.
@@ -1789,7 +1789,7 @@ The depth is not told apart before decoding. A review of #1312 also measured
 about 55 MiB for a 4032 × 3024 picture made of 48 tiles.
 
 Time. The size limits and the gate bound the work to one picture of at most
-67 MP at a time (about 1 s at 16.7 MP above; larger ones are not measured),
+67 MP at a time (about 1 s at 16.7 MP above, up to about 5 s at 67 MP below),
 during which other decodes wait. There is no
 watchdog: the system's decoding calls cannot be interrupted, so a timer could
 only stop waiting, and releasing the gate then would let a second decode run
@@ -1797,6 +1797,78 @@ beside the stuck one. A decoder that never returned would therefore hold back
 previews, avatars and wallpapers until a restart; accepted for the user's own
 file. Cancelling an upload does not stop its conversion, and a later one waits
 for it. Not measured: ImageIO, WIC, grid images.
+
+### Peaks near the limits (2026-12-11, #1399)
+
+Measured at the limits of `Limits::own_file` as they stood (≤ 67 MP, raster
+≤ 256 MiB, TIFF's decoder given 768 MiB, input file ≤ 32 MiB); the limits were
+not changed.
+
+Method: Linux x86_64, AMD Ryzen 7 PRO 8840U, 16 GB, `cargo test --release`, a
+temporary ignored test (not committed), one conversion per process run with the
+file already read into memory. "Heap" is the rise of the live Rust heap (a
+counting global allocator, as in `decode_allocations.rs`); "RSS" the rise of
+the peak RSS (`VmHWM`, reset through `/proc/self/clear_refs` just before the
+conversion), which also counts libheif's own `malloc`. BMP and TIFF go through
+`media::decode::to_png` (original size) and `media::resize::shrink` with a
+longest side of 2048; HEIC through `ui::heic::to_jpeg` at both sizes, after one
+small conversion that loads libheif. Inputs made with ImageMagick 7.1.1-43.
+Heap figures repeat exactly; RSS and time within about 2 % over two runs.
+
+BMP. Within 32 MiB a full-size picture is only possible palette-coded: 1-bit or
+RLE8 at 67 MP, which `image` gives as an 8-bit RGB raster (192 MiB).
+Uncompressed 24- and 32-bit files reach only 11.2 and 8.4 MP.
+
+| Input (file size) | `to_png` heap / RSS, time | `shrink` 2048 heap / RSS, time |
+|---|---:|---:|
+| 8192 × 8192 1-bit (8.0 MiB) | 205 / 200 MiB, 0.50 s | 204 / 205 MiB, 0.52 s |
+| 16384 × 4096 1-bit (8.0 MiB) | 199 / 196 MiB, 0.33 s | 195 / 196 MiB, 0.66 s |
+| 8192 × 8192 RLE8 gradient (10.6 MiB) | 229 / 217 MiB, 0.29 s | 204 / 205 MiB, 0.46 s |
+| 3872 × 2888 24-bit (32.0 MiB) | 90 / 64 MiB, 0.16 s | 41 / 41 MiB, 0.23 s |
+| 2896 × 2896 32-bit with alpha (32.0 MiB) | 86 / 61 MiB, 0.12 s | 48 / 48 MiB, 0.20 s |
+
+TIFF. Deflate with a horizontal predictor unless stated; "gradient" is a smooth
+bilinear gradient (a few MiB), "mixed" the same with the top 54 % replaced by
+plasma so the file nears 32 MiB. `tiff`'s own buffer holds a second raster of
+the file's own layout, so the peak is about twice the raster; strips, a single
+strip, tiles, separate planes, the content and the Orientation tag (a quarter
+turn) made no difference at 8 bits. Of the 768 MiB budget, which leaves `tiff`
+512 MiB beside a 256 MiB raster, `tiff` used about one raster (256 MiB); the
+rest of the budget was not reached.
+
+| Input (raster) | `to_png` heap / RSS, time | `shrink` 2048 heap / RSS, time |
+|---|---:|---:|
+| 8192 × 8192 RGBA 8-bit gradient (256 MiB) | 512 / 513 MiB, 0.60 s | 512 / 513 MiB, 0.78 s |
+| the same, one strip / 256² tiles / planar | 512 / 513 MiB, 0.56–0.62 s | 512 / 513 MiB, 0.66–1.55 s |
+| the same, turned a quarter | 512 / 513 MiB, 1.84 s | 512 / 513 MiB, 0.83 s |
+| 8192 × 8192 RGBA 8-bit mixed (28.6 MiB file) | 512 / 513 MiB, 2.08 s | 512 / 513 MiB, 2.03 s |
+| the same, one strip / tiles / turned | 512 / 513 MiB, 2.07–4.08 s | 512 / 513 MiB, 1.86–2.28 s |
+| 8192 × 8192 RGB 8-bit gradient / mixed (192 MiB) | 384 / 385 MiB, 1.17 / 1.51 s | 384 / 385 MiB, 1.41 / 1.56 s |
+| 8192 × 8192 RGB JPEG-compressed (192 MiB) | 385 / 386 MiB, 0.76 s | 385 / 386 MiB, 1.27 s |
+| 8192 × 8192 CMYK 8-bit (192 MiB as RGB) | 448 / 449 MiB, 0.84 s | 448 / 449 MiB, 0.96 s |
+| 8192 × 8192 gray 16-bit (128 MiB) | 273 / 267 MiB, 0.46 s | 256 / 257 MiB, 0.34 s |
+| 5792 × 5792 RGBA 16-bit (256 MiB) | 621 / 569 MiB, 1.20 s | 512 / 513 MiB, 0.76 s |
+| the same, turned a quarter | 575 / 550 MiB, 1.13 s | 512 / 513 MiB, 0.76 s |
+| 7720 × 5792 RGB 16-bit (256 MiB) | 621 / 569 MiB, 1.00 s | 512 / 513 MiB, 0.75 s |
+| 4096 × 4096 RGBA 32-bit float (256 MiB) | 512 / 513 MiB, 0.70 s, then refused | 512 / 513 MiB, 0.83 s, then refused |
+
+The highest, 621 MiB, is a 16-bit raster written to a 16-bit PNG. A float
+TIFF is decoded in full before it is refused as unsupported; a palette TIFF is
+refused before decoding.
+
+HEIC with libheif 1.23.6 (libde265), each one HEVC image (not a grid of
+tiles), RSS only; 8-bit unless stated. The RSS is for the JPEG at the
+original size; with a longest side of 2048 it is the same within 1 MiB except
+for noise (383 MiB), whose large JPEG (85 MiB) is then not written.
+
+| Input (file size) | RSS, time | Longest side 2048, time |
+|---|---:|---:|
+| 5712 × 4284 plasma (1.9 MiB) | 114 MiB, 0.99 s | 0.74 s |
+| 8064 × 6048 plasma (3.7 MiB) | 228 MiB, 1.90 s | 1.25 s |
+| 8192 × 8192 plasma (5.2 MiB) | 317 MiB, 2.70 s | 1.70 s |
+| 8192 × 8192 noise, quality 30 (23.9 MiB) | 404 MiB, 5.04 s | 3.32 s |
+| 8192 × 8192 plasma with alpha (5.3 MiB) | 449 MiB, 3.06 s | 2.20 s |
+| 8192 × 8192 plasma 12-bit (5.6 MiB) | 493 MiB, 5.02 s | 4.00 s |
 
 ## Upload resize (2026-12-08, #1331)
 
