@@ -5970,3 +5970,23 @@ settings files read as) or an external OpenAI-compatible server (D116).
 - **Not covered.** The model a server runs is not checked against PLaMo 3
   Translate beyond its name in the reply; a server that is not PLaMo with its
   chat template may translate badly or not at all (D116's contract).
+
+## D118 — CPU is the translation backend baseline (#1391)
+
+**Status:** Accepted (GPU adoption deferred pending comparable measurements)
+
+Keep CPU as both the adopted and default translation backend. The current
+engine explicitly selects no GPU devices. GPU performance, runtime requirements
+and distribution constraints are recorded in
+`spec/translation-gpu-research-2026-12-11.md`; that study found no same-model,
+same-input GPU measurements to justify a different default. GPU use may be
+reconsidered after the follow-up work adds backend selection and records
+reproducible measurements. CPU remains the required baseline and is never
+silently replaced based on detected hardware.
+
+The existing Linux x86-64 release measurement for 2B Q4_K_M is 2.9 GiB RSS
+after load and 0.5–2.3 seconds per short chat line (D098/D103). The CPU model
+and RAM capacity were not preserved, and the record lacks a first-load
+breakdown and generation tokens/second, so it is reference data only, not a
+GPU comparison. The research spec gives the measurement protocol and records
+the GPU environments that remain unverified.
