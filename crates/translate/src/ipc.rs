@@ -287,6 +287,9 @@ pub enum Reason {
     Engine,
     /// The model file is damaged or was replaced (#1205).
     ModelDamaged,
+    /// The external translation server is not set up, could not be reached
+    /// or refused the request (#1390).
+    Server,
 }
 
 impl Reason {
@@ -301,6 +304,7 @@ impl Reason {
             Reason::Cancelled => "cancelled",
             Reason::Engine => "engine",
             Reason::ModelDamaged => "model-damaged",
+            Reason::Server => "server",
         }
     }
 
@@ -315,6 +319,7 @@ impl Reason {
             Reason::Cancelled,
             Reason::Engine,
             Reason::ModelDamaged,
+            Reason::Server,
         ]
         .into_iter()
         .find(|reason| reason.code() == code)
@@ -332,6 +337,9 @@ impl Reason {
             Reason::Cancelled => "the translation was cancelled",
             Reason::ModelDamaged => {
                 "the translation model file does not match the official file (it is damaged or was replaced) and was not loaded; delete it in the translation settings of CayenChat and download it again"
+            }
+            Reason::Server => {
+                "the translation server is not set up, could not be reached or refused the request; check the translation settings of CayenChat"
             }
             Reason::Engine => {
                 "the translation failed (if the model could not be loaded, for example for lack of memory, choose a smaller one)"
@@ -351,6 +359,7 @@ impl From<&Error> for Reason {
             Error::Engine(_) => Reason::Engine,
             Error::ModelMismatch => Reason::Engine,
             Error::ModelDamaged => Reason::ModelDamaged,
+            Error::Server => Reason::Server,
         }
     }
 }

@@ -28,7 +28,9 @@ type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
 /// A configured OpenAI-compatible chat-completions backend.
 ///
-/// `server_url` is the server root or its `/v1` API root. The optional API
+/// `server_url` is the server root or its `/v1` API root, `https` or `http`
+/// to this computer only ([`check_server_url`]); any other address fails every
+/// request with [`Error::Server`] without sending anything. The optional API
 /// key is sent only as a bearer authorization header and is never included in
 /// errors. This type intentionally has no `Debug` implementation.
 pub struct OpenAiBackend {
@@ -57,11 +59,7 @@ impl OpenAiBackend {
         api_key: Option<String>,
         timeout: Duration,
     ) -> Self {
-        let url = url::Url::parse(server_url.trim()).ok().filter(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url.query().is_none()
-                && url.fragment().is_none()
-        });
+        let url = server_url_of(server_url).ok();
         let client = url.as_ref().and_then(client);
         let endpoint = url.map(|mut url| {
             let path = url.path().trim_end_matches('/');
@@ -91,7 +89,7 @@ impl OpenAiBackend {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let endpoint = self.endpoint.as_deref().ok_or(Error::BadInput)?;
+        let endpoint = self.endpoint.as_deref().ok_or(Error::Server)?;
         validate(request)?;
         let client = self.client.as_ref().ok_or_else(unreachable)?;
 
@@ -223,9 +221,7 @@ fn exchange(
                     tokio::time::timeout(timeout, async {
                         let response = client.request(request).await.map_err(|_| unreachable())?;
                         if !response.status().is_success() {
-                            return Err(Error::Engine(
-                                "translation server rejected the request".into(),
-                            ));
+                            return Err(Error::Server);
                         }
                         let body = Limited::new(response.into_body(), RESPONSE_LIMIT).collect();
                         let body = tokio::time::timeout(BODY_TIMEOUT, body)
@@ -260,7 +256,60 @@ fn invalid_response() -> Error {
 }
 
 fn unreachable() -> Error {
-    Error::Engine("could not reach the translation server".into())
+    Error::Server
+}
+
+impl crate::worker::Backend for OpenAiBackend {
+    fn translate(&mut self, request: &Request, cancel: &CancelToken) -> Result<String, Error> {
+        OpenAiBackend::translate(self, request, cancel)
+    }
+}
+
+/// Why a server address cannot be used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerUrlError {
+    /// Not an `http` or `https` address of a host, or it has a query, a
+    /// fragment or a user name or password (which would be kept in the
+    /// settings file in the clear).
+    Invalid,
+    /// Plain `http` to a host other than this computer: the text and the API
+    /// key would cross the network unencrypted.
+    Insecure,
+}
+
+/// Checks a server address as [`OpenAiBackend`] uses it: `https`, or `http`
+/// only to this computer (`localhost`, `127.0.0.0/8`, `::1`). The backend
+/// refuses any other address itself; this lets a caller say why first.
+pub fn check_server_url(server_url: &str) -> Result<(), ServerUrlError> {
+    server_url_of(server_url).map(drop)
+}
+
+fn server_url_of(server_url: &str) -> Result<url::Url, ServerUrlError> {
+    let url = url::Url::parse(server_url.trim()).map_err(|_| ServerUrlError::Invalid)?;
+    let host = url.host().ok_or(ServerUrlError::Invalid)?;
+    if url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(ServerUrlError::Invalid);
+    }
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" => {
+            let local = match host {
+                url::Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
+                url::Host::Ipv4(address) => address.is_loopback(),
+                url::Host::Ipv6(address) => address.is_loopback(),
+            };
+            if local {
+                Ok(url)
+            } else {
+                Err(ServerUrlError::Insecure)
+            }
+        }
+        _ => Err(ServerUrlError::Invalid),
+    }
 }
 
 #[cfg(test)]
@@ -534,7 +583,7 @@ mod tests {
             .unwrap_err();
         let (headers, _) = server.join().unwrap();
         assert!(headers.contains(&format!("Bearer {SECRET}")));
-        assert!(matches!(error, Error::Engine(_)));
+        assert!(matches!(error, Error::Server));
         assert!(!reveals(&error.to_string(), SECRET));
         assert!(!reveals(&format!("{error:?}"), SECRET));
         assert!(!reveals(&CAPTURED.lock().unwrap(), SECRET));
@@ -576,7 +625,7 @@ mod tests {
         let error = backend
             .translate(&request(), &CancelToken::new())
             .unwrap_err();
-        assert!(matches!(error, Error::Engine(_)));
+        assert!(matches!(error, Error::Server));
         assert!(!error.to_string().contains("secret"));
         server.join().unwrap();
 
@@ -586,7 +635,7 @@ mod tests {
         let backend = OpenAiBackend::new(format!("http://{address}"), "model", None);
         assert!(matches!(
             backend.translate(&request(), &CancelToken::new()),
-            Err(Error::Engine(_))
+            Err(Error::Server)
         ));
     }
 
@@ -602,7 +651,7 @@ mod tests {
         let elapsed = started.elapsed();
         go.send(()).unwrap();
         server.join().unwrap();
-        assert!(matches!(result, Err(Error::Engine(_))));
+        assert!(matches!(result, Err(Error::Server)));
         assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
     }
 
@@ -687,23 +736,104 @@ mod tests {
 
     #[test]
     fn joins_api_path_without_touching_host_or_query_components() {
-        let host_named_v1 = OpenAiBackend::new("http://v1", "model", None);
+        let host_named_v1 = OpenAiBackend::new("https://v1", "model", None);
         assert_eq!(
             host_named_v1.endpoint.as_deref(),
-            Some("http://v1/v1/chat/completions")
+            Some("https://v1/v1/chat/completions")
         );
 
-        let existing_v1 = OpenAiBackend::new("http://example.test/proxy/v1/", "model", None);
+        let existing_v1 = OpenAiBackend::new("https://example.test/proxy/v1/", "model", None);
         assert_eq!(
             existing_v1.endpoint.as_deref(),
-            Some("http://example.test/proxy/v1/chat/completions")
+            Some("https://example.test/proxy/v1/chat/completions")
         );
 
-        for rejected in ["http://example.test?probe=1", "ftp://example.test"] {
+        for rejected in [
+            "https://example.test?probe=1",
+            "ftp://example.test",
+            "http://example.test",
+        ] {
             let backend = OpenAiBackend::new(rejected, "model", None);
+            assert_eq!(backend.endpoint, None);
             assert_eq!(
                 backend.translate(&request(), &CancelToken::new()),
-                Err(Error::BadInput)
+                Err(Error::Server)
+            );
+        }
+    }
+
+    #[test]
+    fn an_external_translator_sends_every_model_to_its_server() {
+        use crate::{ModelId, Translator};
+
+        let (url, server) = serve("200 OK", reply("model", "訳 &amp; 文"));
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = connects.clone();
+        let translator = Translator::external(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(OpenAiBackend::new(&url, "model", None))
+        });
+        // No file of this model is there, and losing it touches nothing.
+        let mut asked = request();
+        asked.model = Some(ModelId::Plamo31b);
+        let (tx, rx) = mpsc::channel();
+        translator
+            .submit(asked, CancelToken::new(), move |result| {
+                let _ = tx.send(result);
+            })
+            .unwrap();
+        let (released_tx, released_rx) = mpsc::channel();
+        translator.release_then(ModelId::Plamo31b, move || {
+            let _ = released_tx.send(());
+        });
+        released_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The shared clean-up of a result applies as for the local model.
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap().as_deref(),
+            Ok("訳 & 文")
+        );
+        server.join().unwrap();
+        assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn plain_http_is_only_for_this_computer() {
+        for local in [
+            "http://127.0.0.1:8080",
+            "http://127.1.2.3/v1",
+            "http://localhost:8080",
+            "http://LOCALHOST",
+            "http://[::1]:8080",
+            "https://translate.example",
+            "https://192.0.2.1:8443/v1",
+        ] {
+            assert_eq!(check_server_url(local), Ok(()), "{local}");
+        }
+        for remote in [
+            "http://translate.example",
+            "http://192.168.1.10:8080",
+            "http://[2001:db8::1]",
+            "http://localhost.example",
+        ] {
+            assert_eq!(
+                check_server_url(remote),
+                Err(ServerUrlError::Insecure),
+                "{remote}"
+            );
+        }
+        for invalid in [
+            "",
+            "127.0.0.1:8080",
+            "file:///tmp/server",
+            "https://user:pass@translate.example",
+            "https://key@translate.example",
+            "https://translate.example/#x",
+            "https://translate.example/?x=1",
+        ] {
+            assert_eq!(
+                check_server_url(invalid),
+                Err(ServerUrlError::Invalid),
+                "{invalid}"
             );
         }
     }

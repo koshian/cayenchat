@@ -99,7 +99,11 @@ pub struct Translator {
     // Taken by the thread when it starts, so a thread that could not be
     // spawned leaves it here for the next request.
     loader: Arc<Mutex<Option<(Loader, Duration)>>>,
-    slot: &'static Slot,
+    /// The process's place for a model in memory; `None` for a backend that
+    /// holds no model (an external server, [`Translator::external`]): every
+    /// request goes to it whatever model it names, and releasing a model
+    /// touches none of them.
+    slot: Option<&'static Slot>,
     /// Starts the thread; the system's, except in a test that makes it fail.
     spawn: fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
 }
@@ -129,7 +133,7 @@ impl Translator {
                 crate::engine_loader(&store.path())
             })
         };
-        Self::build(Some(directory), loader, IDLE_UNLOAD, &SLOT)
+        Self::build(Some(directory), loader, IDLE_UNLOAD, Some(&SLOT))
     }
 
     /// A translator that answers with `translate` instead of a model, for a
@@ -149,19 +153,41 @@ impl Translator {
         }
         let translate = Arc::new(translate);
         let loader: Loader = Box::new(move |_, _| Ok(Box::new(Function(translate.clone()))));
-        Self::build(None, loader, IDLE_UNLOAD, Box::leak(Box::new(Slot::new())))
+        Self::build(
+            None,
+            loader,
+            IDLE_UNLOAD,
+            Some(Box::leak(Box::new(Slot::new()))),
+        )
+    }
+
+    /// A translator that sends every request to an external server (#1390):
+    /// `connect` makes the backend when the first request needs it, and again
+    /// after it was dropped for being idle. It runs on the worker thread, so
+    /// it may block (reading the API key from the credential store) and
+    /// should return early once its token is cancelled. The same queue,
+    /// cancellation and clean-up of the result as the local model; no model
+    /// file is needed, the model a request names is ignored (the server has
+    /// its own), and no local model is held in memory meanwhile.
+    pub fn external(
+        connect: impl Fn(&CancelToken) -> Result<crate::openai::OpenAiBackend, Error> + Send + 'static,
+    ) -> Self {
+        let loader: Loader = Box::new(move |_, cancel| {
+            connect(cancel).map(|backend| Box::new(backend) as Box<dyn Backend>)
+        });
+        Self::build(None, loader, IDLE_UNLOAD, None)
     }
 
     #[cfg(test)]
     fn with_loader(loader: Loader, idle: Duration) -> Self {
-        Self::build(None, loader, idle, Box::leak(Box::new(Slot::new())))
+        Self::build(None, loader, idle, Some(Box::leak(Box::new(Slot::new()))))
     }
 
     fn build(
         directory: Option<PathBuf>,
         loader: Loader,
         idle: Duration,
-        slot: &'static Slot,
+        slot: Option<&'static Slot>,
     ) -> Self {
         Self {
             shared: Arc::new(Shared {
@@ -188,7 +214,13 @@ impl Translator {
     /// removed on Windows (#1201). It is called at once when nothing can hold
     /// the model (no thread started, or the translator closed); it is dropped
     /// uncalled if the thread ends first, which also means the model is gone.
+    /// An external translator holds no model file: nothing is cancelled and
+    /// `done` is called at once.
     pub fn release_then(&self, model: ModelId, done: impl FnOnce() + Send + 'static) {
+        if self.slot.is_none() {
+            done();
+            return;
+        }
         let mut queue = self.shared.queue.lock().unwrap();
         let (waiting, kept): (Vec<_>, Vec<_>) = queue
             .jobs
@@ -220,10 +252,15 @@ impl Translator {
     /// [`MAX_QUEUED`] requests already waiting.
     pub fn submit(
         &self,
-        request: Request,
+        mut request: Request,
         cancel: CancelToken,
         done: impl FnOnce(Result<String, Error>) + Send + 'static,
     ) -> Result<(), Error> {
+        if self.slot.is_none() {
+            // One server for every use: a model named by a use must not make
+            // the worker drop and connect the backend again.
+            request.model = None;
+        }
         if let Some(directory) = &self.directory {
             if !crate::engine_available() {
                 return Err(Error::Unavailable);
@@ -321,7 +358,7 @@ fn isolate(f: impl FnOnce()) {
     }
 }
 
-fn run(shared: &Shared, loader: Loader, idle: Duration, slot: &'static Slot) {
+fn run(shared: &Shared, loader: Loader, idle: Duration, slot: Option<&'static Slot>) {
     let _exit = Exit(shared);
     let mut backend: Option<Loaded> = None;
     loop {
@@ -375,14 +412,14 @@ struct Loaded {
     model: ModelId,
     backend: Box<dyn Backend>,
     // Last, so the place is free again only once the model is dropped.
-    _slot: SlotGuard,
+    _slot: Option<SlotGuard>,
 }
 
 fn translate(
     backend: &mut Option<Loaded>,
     loader: &Loader,
     job: &Job,
-    slot: &'static Slot,
+    slot: Option<&'static Slot>,
 ) -> Result<String, Error> {
     let model = job.request.model.unwrap_or_default();
     if backend.as_ref().is_some_and(|loaded| loaded.model != model) {
@@ -391,7 +428,7 @@ fn translate(
         *backend = None;
     }
     if backend.is_none() {
-        let slot = slot.take();
+        let slot = slot.map(Slot::take);
         // The wait for another worker's model may have been long.
         if job.cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -939,7 +976,7 @@ mod tests {
     fn a_dropped_translator_and_the_next_one_never_hold_two_models() {
         let memory = memory();
         let slot: &'static Slot = Box::leak(Box::new(Slot::new()));
-        let make = || Translator::build(None, named(memory.clone(), None), IDLE_UNLOAD, slot);
+        let make = || Translator::build(None, named(memory.clone(), None), IDLE_UNLOAD, Some(slot));
         let first = make();
         assert_eq!(ask_model(&first, "a", None), Ok("0.8b>a".into()));
         drop(first);
