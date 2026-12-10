@@ -31,7 +31,14 @@ the difference from upstream. Keep local fixes warning-free all the same.
 
 Run the copies' own tests with `scripts/test-zed-xim.sh` (needs `xvfb-run`; a
 scratch copy, since `cargo test -p zed-xim` cannot enable the transports)
-and `cargo test -p irc-proto` (CI does both on Linux).
+and `cargo test -p irc-proto` (CI does both on Linux). The zed-xim test's
+dependencies are pinned by `scripts/zed-xim-test.Cargo.lock` and it runs with
+`--locked`; the script also fails when a crate the lock shares with the
+workspace's `Cargo.lock` has another version there. After updating the
+workspace's dependencies or changing `vendor/zed-xim/Cargo.toml`, run
+`UPDATE_LOCK=1 scripts/test-zed-xim.sh` and commit the new lock: it starts
+from the workspace's `Cargo.lock`, so only the test-only crates (`x11-dl`)
+are resolved.
 
 The `gpui-component` settings tests run with `scripts/test-gpui-component.sh`
 (a scratch copy; the crate is not a workspace member). Its dependencies are
