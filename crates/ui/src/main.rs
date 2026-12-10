@@ -726,6 +726,8 @@ fn removed_secret_keys(previous: &Settings, next: &Settings) -> Vec<SecretKey> {
                 (server.server_password_saved(), server.server_password_key()),
                 (server.sasl_password_saved(), server.sasl_password_key()),
                 (server.sasl_key_saved, server.sasl_key_key()),
+                (server.filehost.basic_saved, server.filehost_basic_key()),
+                (server.filehost.bearer_saved, server.filehost_bearer_key()),
             ];
             keys.extend(
                 noted

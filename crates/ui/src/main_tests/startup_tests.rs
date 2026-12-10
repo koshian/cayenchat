@@ -291,6 +291,36 @@ fn removed_profiles_lose_their_saved_passwords() {
     assert!(store.get(&kept).unwrap().is_some());
 }
 
+/// The FILEHOST credentials go with their profile, and another profile's
+/// stay (#1395).
+#[test]
+fn removed_profiles_lose_their_filehost_credentials() {
+    let store = memory_store();
+    let mut previous = Settings::default();
+    let kept_id = previous.add_server("kept.example").id.clone();
+    let removed = previous.add_server("removed.example");
+    removed.filehost.basic_saved = true;
+    removed.filehost.bearer_saved = true;
+    let removed = removed.clone();
+    let kept = previous.profile_mut(&kept_id).unwrap();
+    kept.filehost.bearer_saved = true;
+    let kept = kept.clone();
+    for key in [
+        removed.filehost_basic_key(),
+        removed.filehost_bearer_key(),
+        kept.filehost_bearer_key(),
+    ] {
+        store.set(&key, &Secret::new("x")).unwrap();
+    }
+    let mut next = previous.clone();
+    next.selected_server = removed.id.clone();
+    next.remove_selected_server();
+    forget_removed_profiles(&previous, &next, &store).unwrap();
+    assert!(store.get(&removed.filehost_basic_key()).unwrap().is_none());
+    assert!(store.get(&removed.filehost_bearer_key()).unwrap().is_none());
+    assert!(store.get(&kept.filehost_bearer_key()).unwrap().is_some());
+}
+
 /// Settings with a kept profile and a second, removable one, both holding a
 /// key for `#shared`. Returns them with the removed profile's id and the kept
 /// profile's key.

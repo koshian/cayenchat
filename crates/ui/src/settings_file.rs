@@ -1853,7 +1853,12 @@ mod tests {
         let a_id = profile.id.clone();
         let file = TestFile::with(&settings);
         let (form, cx) = open(&settings, cx);
-        for which in [Credential::Server, Credential::Sasl] {
+        for which in [
+            Credential::Server,
+            Credential::Sasl,
+            Credential::FileHostBasic,
+            Credential::FileHostBearer,
+        ] {
             for saved in [true, false] {
                 form.update(cx, |form, cx| {
                     // Saving or deleting a password, then an ordinary change
@@ -1868,6 +1873,8 @@ mod tests {
                 let noted = match which {
                     Credential::Server => profile.server_password_saved(),
                     Credential::Sasl => profile.sasl_password_saved(),
+                    Credential::FileHostBasic => profile.filehost.basic_saved,
+                    Credential::FileHostBearer => profile.filehost.bearer_saved,
                 };
                 assert_eq!(noted, saved);
             }
