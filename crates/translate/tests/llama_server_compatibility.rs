@@ -12,7 +12,7 @@
 #[test]
 #[ignore = "requires a running llama-server with PLaMo 3 Translate"]
 fn openai_chat_completion_translates_with_the_model_chat_template() {
-    use cayenchat_translate::{Language, Request};
+    use cayenchat_translate::{CancelToken, Language, Request, openai::OpenAiBackend};
 
     let base_url = std::env::var("CAYENCHAT_LLAMA_SERVER_URL")
         .expect("set CAYENCHAT_LLAMA_SERVER_URL to the llama-server base URL");
@@ -22,38 +22,10 @@ fn openai_chat_completion_translates_with_the_model_chat_template() {
         target: Some(Language::Japanese),
         model: None,
     };
-    let request = serde_json::json!({
-        "model": "plamo-translate",
-        "messages": [{"role": "user", "content": translation.text}],
-        "chat_template_kwargs": {
-            "target_lang": translation.target.expect("target language").code()
-        },
-        "max_tokens": 768,
-        "temperature": 0,
-        "top_k": 1,
-        "top_p": 1,
-        "repeat_penalty": 1,
-        "stop": ["<|plamo:tag|>"]
-    });
-    let response = ureq::post(format!(
-        "{}/v1/chat/completions",
-        base_url.trim_end_matches('/')
-    ))
-    .header("Content-Type", "application/json")
-    .send(request.to_string())
-    .expect("llama-server chat completion request");
-    let body = response
-        .into_body()
-        .read_to_string()
-        .expect("llama-server response body");
-    let response: serde_json::Value = serde_json::from_str(&body).expect("JSON response");
-
-    let choice = &response["choices"][0];
-    assert_eq!(choice["message"]["role"], "assistant");
-    assert_eq!(choice["finish_reason"], "stop");
-    let translation = choice["message"]["content"]
-        .as_str()
-        .expect("assistant content is a string");
+    let backend = OpenAiBackend::new(base_url, "plamo-translate", None);
+    let translation = backend
+        .translate(&translation, &CancelToken::new())
+        .expect("llama-server translation");
     assert!(!translation.trim().is_empty());
     assert!(
         translation

@@ -191,6 +191,13 @@ Protocols with native media must not route through it.
 
 ### translate
 
+`openai::OpenAiBackend` sends requests to an OpenAI-compatible chat-completions
+server without GPUI. Its caller supplies the server root (or `/v1` root), model
+ID and optional bearer key; the existing local `Translator` remains the default
+path. It uses the API contract in D116, maps transport and response failures to
+fixed `Error` messages, and checks cancellation before and after the bounded
+HTTP operation.
+
 Local translation of messages (#1162, D098), without GPUI or IRC types
 (MPL-2.0): the PFML3 prompt as segments (`prompt`), the model file and its
 store (`model`), a resumable SHA-256 checked download (`download`; one writer
