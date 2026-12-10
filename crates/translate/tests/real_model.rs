@@ -44,13 +44,21 @@ fn translate_once(
     translator: &Translator,
     text: &str,
 ) -> Result<String, cayenchat_translate::Error> {
+    translate_to(translator, text, Some(Language::Japanese))
+}
+
+fn translate_to(
+    translator: &Translator,
+    text: &str,
+    target: Option<Language>,
+) -> Result<String, cayenchat_translate::Error> {
     let (tx, rx) = mpsc::channel();
     translator
         .submit(
             Request {
                 text: text.into(),
                 source: None,
-                target: Some(Language::Japanese),
+                target,
                 model: Some(model()),
             },
             CancelToken::new(),
@@ -114,6 +122,21 @@ fn translates_short_chat_lines() {
             started.elapsed().as_millis()
         );
         assert!(result.is_ok());
+    }
+
+    for (text, target) in cases {
+        translate_to(&translator, text, Some(target)).unwrap();
+    }
+    for (text, target) in cases {
+        let mut samples = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let started = Instant::now();
+            translate_to(&translator, text, Some(target)).unwrap();
+            samples.push(started.elapsed().as_millis());
+        }
+        let mut ordered = samples.clone();
+        ordered.sort_unstable();
+        println!("samples {text:?}: {samples:?} ms; median {} ms", ordered[2]);
     }
 }
 
