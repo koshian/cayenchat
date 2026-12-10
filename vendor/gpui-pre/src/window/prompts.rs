@@ -85,9 +85,19 @@ pub fn fallback_prompt_renderer(
         detail: detail.map(ToString::to_string),
         actions: actions.to_vec(),
         focus: cx.focus_handle(),
+        action_focus: actions
+            .iter()
+            .enumerate()
+            .map(|(index, _)| cx.focus_handle().tab_index(index as isize).tab_stop(true))
+            .collect(),
+        focused_action: actions.iter().position(PromptButton::is_cancel).unwrap_or(0),
     });
-
-    handle.with_view(renderer, window, cx)
+    let focused_action = renderer.read(cx).action_focus.get(renderer.read(cx).focused_action).cloned();
+    let prompt = handle.with_view(renderer, window, cx);
+    if let Some(focused_action) = focused_action {
+        focused_action.focus(window, cx);
+    }
+    prompt
 }
 
 /// The default GPUI fallback for rendering prompts, when the platform doesn't support it.
@@ -97,6 +107,8 @@ pub struct FallbackPromptRenderer {
     detail: Option<String>,
     actions: Vec<PromptButton>,
     focus: FocusHandle,
+    action_focus: Vec<FocusHandle>,
+    focused_action: usize,
 }
 
 impl Render for FallbackPromptRenderer {
@@ -104,11 +116,27 @@ impl Render for FallbackPromptRenderer {
         let prompt = div()
             .cursor_default()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape"
-                    && let Some(ix) = this.actions.iter().position(PromptButton::is_cancel)
-                {
-                    cx.emit(PromptResponse(ix));
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        if let Some(ix) = this.actions.iter().position(PromptButton::is_cancel) {
+                            cx.emit(PromptResponse(ix));
+                            cx.stop_propagation();
+                        }
+                    }
+                    "tab" if !this.action_focus.is_empty() => {
+                        let step = if event.keystroke.modifiers.shift { -1 } else { 1 };
+                        let count = this.action_focus.len() as isize;
+                        this.focused_action = (this.focused_action as isize + step)
+                            .rem_euclid(count) as usize;
+                        window.focus(&this.action_focus[this.focused_action], cx);
+                        cx.stop_propagation();
+                    }
+                    "enter" | "space" if !this.action_focus.is_empty() => {
+                        cx.emit(PromptResponse(this.focused_action));
+                        cx.stop_propagation();
+                    }
+                    _ => {}
                 }
             }))
             .w_96()
@@ -147,6 +175,7 @@ impl Render for FallbackPromptRenderer {
                     .text_sm()
                     .child(action.label().clone())
                     .id(ix)
+                    .track_focus(&self.action_focus[ix])
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(PromptResponse(ix));
                         cx.stop_propagation();

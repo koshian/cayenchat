@@ -5820,6 +5820,11 @@ the original is never sent instead.
   completion are left out too.
 - Accepted limitation: GPUI reports a failing portal backend as a cancellation,
   so no dialog follows it (#1344).
+- **Keyboard operation of fallback prompts (#1404).** The fallback prompt
+  focuses Cancel first. Tab and Shift+Tab move between its buttons; Enter and
+  Space choose the focused button, and Escape remains Cancel. This lets the
+  extra overwrite question after a system chooser be completed without a
+  pointer, while preserving a safe default.
 
 ## D113 — XIM errors are sorted into a bad message and a lost connection (#1356)
 

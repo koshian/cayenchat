@@ -3,6 +3,12 @@
 Base: the published `gpui-pre` 0.3.12 without `benches/`, `docs/`, `examples/`
 and `tests/`.
 
+## Keyboard-operated fallback prompts (#1404)
+
+The fallback prompt focuses its Cancel button first. Tab and Shift+Tab cycle
+through the prompt actions, and Enter or Space activates the focused action;
+Escape still selects Cancel. Native prompts are unchanged.
+
 ## FreeBSD build (#1081)
 
 `gpui-pre-linux` serves FreeBSD too, and `gpui-kit` (through `native-theme-gpui`)

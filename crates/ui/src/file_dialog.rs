@@ -681,6 +681,64 @@ mod tests {
     }
 
     #[gpui::test]
+    fn fallback_confirmation_is_keyboard_operable(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_prompt_builder(gpui::fallback_prompt_renderer));
+        let (host, cx) = cx.add_window_view(|_, _| Saver {
+            i18n: Localizer::new(Language::English),
+            saved: Vec::new(),
+        });
+        let window = cx.window_handle();
+
+        let prompt = host.update(cx, |_, cx| {
+            window.update(cx, |_, window, cx| {
+                window.os_prompt(
+                    PromptLevel::Warning,
+                    "Replace?",
+                    None,
+                    &[PromptButton::new("Replace"), PromptButton::cancel("Cancel")],
+                    cx,
+                )
+            })
+        });
+        let mut visual = gpui::VisualTestContext::from_window(window, cx);
+        visual.run_until_parked();
+        // Cancel has the initial focus; Shift+Tab selects Replace.
+        visual.simulate_keystrokes("shift-tab space");
+        visual.run_until_parked();
+        assert_eq!(prompt.unwrap().try_recv(), Ok(Some(0)));
+
+        let prompt = host.update(cx, |_, cx| {
+            window.update(cx, |_, window, cx| {
+                window.os_prompt(
+                    PromptLevel::Warning,
+                    "Replace?",
+                    None,
+                    &[PromptButton::new("Replace"), PromptButton::cancel("Cancel")],
+                    cx,
+                )
+            })
+        });
+        visual.simulate_keystrokes("tab enter");
+        visual.run_until_parked();
+        assert_eq!(prompt.unwrap().try_recv(), Ok(Some(0)));
+
+        let prompt = host.update(cx, |_, cx| {
+            window.update(cx, |_, window, cx| {
+                window.os_prompt(
+                    PromptLevel::Warning,
+                    "Replace?",
+                    None,
+                    &[PromptButton::new("Replace"), PromptButton::cancel("Cancel")],
+                    cx,
+                )
+            })
+        });
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert_eq!(prompt.unwrap().try_recv(), Ok(Some(1)));
+    }
+
+    #[gpui::test]
     fn an_entered_path_answers_in_place_of_the_chooser(cx: &mut TestAppContext) {
         let here = std::env::current_dir().unwrap();
         assert_eq!(entered(here.to_str().unwrap(), "enter", cx), vec![Some(7)]);
