@@ -44,8 +44,8 @@ mod tests {
 
     #[test]
     fn classified_reasons_are_translated_and_other_reasons_kept() {
-        let japanese = Localizer::new(Language::Japanese);
-        let english = Localizer::new(Language::English);
+        let japanese = Localizer::bundled_only(Language::Japanese);
+        let english = Localizer::bundled_only(Language::English);
         assert_eq!(
             localized(&japanese, irc::REASON_LOST.into()),
             "サーバーとの接続が切れました。"

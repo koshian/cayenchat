@@ -46,6 +46,23 @@ impl Localizer {
         }
     }
 
+    /// The bundled catalog of `language` only, whatever catalog lies beside
+    /// the executable, so a test can expect the bundled wording.
+    #[cfg(test)]
+    pub fn bundled_only(language: Language) -> Self {
+        let fallback = Arc::new(parse(ENGLISH));
+        let bundled = if language == Language::Japanese {
+            Arc::new(parse(JAPANESE))
+        } else {
+            fallback.clone()
+        };
+        Self {
+            strings: bundled.clone(),
+            bundled,
+            fallback,
+        }
+    }
+
     pub fn text(&self, key: Key) -> String {
         let name = key.as_str();
         self.strings
