@@ -6,7 +6,7 @@
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -70,6 +70,43 @@ pub(super) struct Listener {
     path: PathBuf,
     /// The inode of our socket: only that file is removed at the end.
     inode: u64,
+    /// The lock beside the socket, held while we listen. Declared last, so it
+    /// is let go only after the socket is removed and closed.
+    _lock: fs::File,
+}
+
+/// Takes the lock file beside the socket (`translate.lock` for
+/// `translate.sock`), so that of two processes that start listening at the
+/// same moment only one goes on to look at the socket: checking the socket
+/// and replacing a stale one is not atomic (#1411). The lock is an advisory
+/// `flock`, given back by the system when the process ends, crashed or not.
+/// The file itself is left in place: removing it would let a third process
+/// lock a new file while the second still holds the old one.
+fn lock_beside(path: &Path) -> io::Result<fs::File> {
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        // Not through a link, and never blocked opening a FIFO put there.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path.with_extension("lock"))?;
+    if !lock.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "the lock path is taken by another file",
+        ));
+    }
+    // SAFETY: flock on a descriptor the file owns.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = io::Error::last_os_error();
+        return Err(if error.kind() == io::ErrorKind::WouldBlock {
+            io::Error::new(io::ErrorKind::AddrInUse, "another CayenChat is listening")
+        } else {
+            error
+        });
+    }
+    Ok(lock)
 }
 
 /// The directory of the socket, made private to the owner.
@@ -98,6 +135,7 @@ pub(super) fn bind(path: &Path) -> io::Result<Listener> {
         .parent()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
     private_directory(directory)?;
+    let lock = lock_beside(path)?;
     if let Ok(metadata) = fs::symlink_metadata(path) {
         if !metadata.file_type().is_socket() {
             return Err(io::Error::new(
@@ -105,13 +143,15 @@ pub(super) fn bind(path: &Path) -> io::Result<Listener> {
                 "the socket path is taken by another file",
             ));
         }
+        // A CayenChat from before the lock listens without taking it.
         if UnixStream::connect(path).is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
                 "another CayenChat is listening",
             ));
         }
-        // A socket nobody listens on is what a crashed run left.
+        // With the lock held, a socket nobody listens on is what a crashed
+        // run left.
         fs::remove_file(path)?;
     }
     let listener = UnixListener::bind(path)?;
@@ -121,6 +161,7 @@ pub(super) fn bind(path: &Path) -> io::Result<Listener> {
         listener,
         path: path.to_owned(),
         inode,
+        _lock: lock,
     })
 }
 
