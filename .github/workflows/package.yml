@@ -527,13 +527,17 @@ jobs:
     name: Package FreeBSD x86_64
     if: inputs.platform == 'all' || inputs.platform == 'freebsd-x86_64'
     runs-on: ubuntu-24.04
+    # The dist build (fat LTO) takes about 18 minutes on Linux; in the VM,
+    # with its boot and package installs, allow several times that.
     timeout-minutes: 90
     env:
       FEATURES: ${{ inputs.isolated && 'cayenchat-ui/test-build' || '' }}
       # The packages of the libraries the binary links, sorted. The VM step
       # fails unless they are exactly what `ldd` resolves, so README.txt
       # never names a package the binary does not use or misses one.
-      LINKED_PKGS: fontconfig freetype2 libxcb libxkbcommon
+      # fontconfig and freetype2 are only needed to build: the linker drops
+      # them as unused (as on Linux).
+      LINKED_PKGS: libxcb libxkbcommon
 
     steps:
       - name: Check out requested ref
