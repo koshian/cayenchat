@@ -1558,11 +1558,7 @@ where
                 capslock: current_capslock(),
             }))
         }
-        // The IME uses VK_PROCESSKEY for keys it wants to handle itself (for
-        // example, arrows while choosing a conversion candidate). Let the
-        // message loop pass these to TranslateMessage and DefWindowProcW
-        // instead of turning them into application shortcuts.
-        VK_PACKET | VK_PROCESSKEY => None,
+        VK_PACKET => None,
         VK_CAPITAL => {
             let capslock = current_capslock();
             if state
