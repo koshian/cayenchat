@@ -239,6 +239,12 @@ impl Log for StderrLogger {
     }
 
     fn log(&self, record: &Record) {
+        // The Windows backend's IME measurement goes to its own file (#1430).
+        #[cfg(feature = "test-build")]
+        if record.target() == crate::ime_trace::TARGET {
+            crate::ime_trace::record(record.args());
+            return;
+        }
         if self.enabled(record.metadata()) {
             // A full disk must not panic while reporting another error.
             let _ = writeln!(

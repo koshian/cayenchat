@@ -85,6 +85,8 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        #[cfg(feature = "ime-trace")]
+        let trace = crate::ime_trace::before(handle, msg, wparam, lparam);
         let handled = match msg {
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
@@ -162,6 +164,8 @@ impl WindowsWindowInner {
             | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         };
+        #[cfg(feature = "ime-trace")]
+        crate::ime_trace::after(trace, handled, self.state.discarding_ime_commit.get());
         if let Some(n) = handled {
             LRESULT(n)
         } else {
@@ -701,6 +705,8 @@ impl WindowsWindowInner {
         self.state.ime_enabled.set(ime_enabled);
         unsafe {
             if ime_enabled {
+                #[cfg(feature = "ime-trace")]
+                crate::ime_trace::ime_enabled(handle, true, None, false);
                 ImmAssociateContextEx(handle, HIMC::default(), IACE_DEFAULT)
                     .ok()
                     .log_err();
@@ -717,11 +723,21 @@ impl WindowsWindowInner {
                 if GetFocus() == handle
                     && let Some(ctx) = ImeContext::get(handle)
                 {
+                    #[cfg(feature = "ime-trace")]
+                    crate::ime_trace::ime_enabled(
+                        handle,
+                        false,
+                        Some(crate::ime_trace::composing(*ctx)),
+                        true,
+                    );
                     self.state.discarding_ime_commit.set(true);
                     ImmNotifyIME(*ctx, NI_COMPOSITIONSTR, CPS_COMPLETE, 0)
                         .ok()
                         .log_err();
                     self.state.discarding_ime_commit.set(false);
+                } else {
+                    #[cfg(feature = "ime-trace")]
+                    crate::ime_trace::ime_enabled(handle, false, None, false);
                 }
                 ImmAssociateContextEx(handle, HIMC::default(), 0)
                     .ok()

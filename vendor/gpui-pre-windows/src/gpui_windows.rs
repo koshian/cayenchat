@@ -12,6 +12,8 @@ mod directx_renderer;
 mod dispatcher;
 mod display;
 mod events;
+#[cfg(feature = "ime-trace")]
+mod ime_trace;
 mod keyboard;
 mod platform;
 mod system_notifications;

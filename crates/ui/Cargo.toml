@@ -101,7 +101,7 @@ zeroize = "1"
 # everywhere and the Experimental tab says the build has no translation engine.
 translation = ["cayenchat-translate/llama"]
 # See cayenchat-storage's `test-build`; also marks the window title.
-test-build = ["cayenchat-storage/test-build"]
+test-build = ["cayenchat-storage/test-build", "gpui-pre-windows/ime-trace"]
 # Measurement and GUI checks only: links to images.cayenchat.test are read
 # from $CAYENCHAT_PREVIEW_FIXTURE_DIR instead of the network, and no other
 # link is fetched. Never enabled in release builds.
@@ -144,6 +144,8 @@ zbus = "5"
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# Only to turn on its `ime-trace` measurement in test builds (#1430).
+gpui-pre-windows = { version = "=0.3.12", default-features = false }
 raw-window-handle = "0.6.2"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",

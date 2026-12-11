@@ -1964,6 +1964,16 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
+        #[cfg(feature = "test-build")]
+        if focus_handle.is_focused(window) {
+            let input = self.input.read(cx);
+            let field = match (input.secret, input.multiline) {
+                (true, _) => "secret",
+                (false, true) => "multiline",
+                (false, false) => "single-line",
+            };
+            crate::ime_trace::focus(window, field, self.input.entity_id());
+        }
         crate::focus_reveal::note(&focus_handle, bounds, window, cx);
         if let Some(wrapped) = prepaint.wrapped.take() {
             self.paint_multiline(bounds, wrapped, prepaint, window, cx);
