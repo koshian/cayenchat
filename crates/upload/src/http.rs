@@ -4,20 +4,22 @@
 
 use std::{
     borrow::Cow,
+    io::Read,
     net::SocketAddr,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use cayenchat_storage::Secret;
 
 use cayenchat_model::{
-    attachment::{Attachment, ImageFormat, MAX_ATTACHMENT_BYTES},
+    attachment::{Attachment, FILE_MEDIA_TYPE, ImageFormat, MAX_ATTACHMENT_BYTES, MAX_FILE_BYTES},
     display,
 };
 
 use crate::{
     NETWORK_CONNECTION_FAILED, NETWORK_HOST_NOT_FOUND, NETWORK_OTHER, NETWORK_REPLY_TOO_LARGE,
-    NETWORK_TIMEOUT, ProviderInfo, UploadError, strip::strip_metadata,
+    NETWORK_TIMEOUT, ProviderInfo, REJECTED_TOO_LARGE, UploadError, strip::strip_metadata,
 };
 
 /// The HTTP authentication of a FILEHOST upload (#1395). Its `Debug` output
@@ -98,7 +100,7 @@ pub fn post_filehost(
     post_filehost_request(
         &agent,
         &parsed,
-        bytes,
+        Body::new(&mut &bytes[..], bytes.len() as u64, None),
         content_type,
         filename,
         check_accept_post,
@@ -106,10 +108,84 @@ pub fn post_filehost(
     )
 }
 
+/// [`post_filehost`] for a file that is not held in memory: `len` bytes of
+/// `body` are streamed, up to [`MAX_FILE_BYTES`]. Sending stops with an
+/// error once `cancelled` is set. The body may take as long as it needs at a
+/// slow but moving pace ([`send_time`]); the rest of the request keeps the
+/// usual time limits.
+pub fn post_filehost_file(
+    endpoint: &str,
+    body: &mut dyn Read,
+    len: u64,
+    filename: &str,
+    credential: Option<&FileHostCredential>,
+    cancelled: &AtomicBool,
+) -> Result<String, UploadError> {
+    if !is_filehost_endpoint(endpoint) {
+        return Err(UploadError::Rejected("invalid upload endpoint".into()));
+    }
+    let parsed = url::Url::parse(endpoint)
+        .map_err(|_| UploadError::Rejected("invalid upload endpoint".into()))?;
+    if len > MAX_FILE_BYTES {
+        return Err(UploadError::TooLarge {
+            limit: usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX),
+        });
+    }
+    let agent = filehost_agent(PublicResolver, ureq::tls::RootCerts::WebPki);
+    post_filehost_request(
+        &agent,
+        &parsed,
+        Body::new(body, len, Some(cancelled)),
+        FILE_MEDIA_TYPE,
+        filename,
+        false,
+        credential,
+    )
+}
+
+/// What a FILEHOST request sends: `len` bytes read from `reader`, stopping
+/// once `cancelled` is set.
+struct Body<'a> {
+    reader: &'a mut dyn Read,
+    len: u64,
+    cancelled: Option<&'a AtomicBool>,
+}
+
+impl<'a> Body<'a> {
+    fn new(reader: &'a mut dyn Read, len: u64, cancelled: Option<&'a AtomicBool>) -> Self {
+        Self {
+            reader,
+            len,
+            cancelled,
+        }
+    }
+}
+
+impl Read for Body<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self
+            .cancelled
+            .is_some_and(|cancelled| cancelled.load(Ordering::Relaxed))
+        {
+            return Err(std::io::Error::other("upload cancelled"));
+        }
+        self.reader.read(buf)
+    }
+}
+
+/// The slowest pace a body may be sent at before the upload times out.
+const MIN_SEND_BYTES_PER_SECOND: u64 = 32 * 1024;
+
+/// How long sending `len` body bytes may take: the usual two minutes, and
+/// as long again as [`MIN_SEND_BYTES_PER_SECOND`] needs for them.
+fn send_time(len: u64) -> Duration {
+    Duration::from_secs(120 + len / MIN_SEND_BYTES_PER_SECOND)
+}
+
 fn post_filehost_request(
     agent: &ureq::Agent,
     endpoint: &url::Url,
-    bytes: &[u8],
+    mut body: Body<'_>,
     content_type: &str,
     filename: &str,
     check_accept_post: bool,
@@ -150,12 +226,22 @@ fn post_filehost_request(
     if let Some(value) = &authorization {
         request = request.header("Authorization", value);
     }
+    let len = body.len;
     let response = request
         .header("Content-Type", content_type)
         .header("Content-Disposition", &disposition)
-        .header("Content-Length", bytes.len().to_string())
-        .send(bytes)
+        .header("Content-Length", len.to_string())
+        .config()
+        .timeout_global(None)
+        .timeout_send_request(Some(Duration::from_secs(120)))
+        .timeout_send_body(Some(send_time(len)))
+        .timeout_recv_response(Some(Duration::from_secs(120)))
+        .build()
+        .send(ureq::SendBody::from_reader(&mut body))
         .map_err(|error| UploadError::Network(network_error(&error)))?;
+    if response.status().as_u16() == 413 {
+        return Err(UploadError::Rejected(REJECTED_TOO_LARGE.into()));
+    }
     if response.status().as_u16() != 201 {
         return Err(UploadError::Rejected(format!(
             "unexpected upload status (HTTP {})",

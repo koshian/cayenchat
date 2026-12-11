@@ -191,10 +191,11 @@ fn upload_named_as(
     credential: Option<&FileHostCredential>,
     filename: &str,
 ) -> Result<String, UploadError> {
+    let body = b"\0raw\xffbody";
     post_filehost_request(
         agent,
         &url::Url::parse(ENDPOINT).unwrap(),
-        b"\0raw\xffbody",
+        Body::new(&mut &body[..], body.len() as u64, None),
         content_type,
         filename,
         check_accept_post,
@@ -304,7 +305,11 @@ fn an_attachment_keeps_its_name_type_and_bytes_on_the_wire() {
     let result = post_filehost_request(
         &trusted_agent(fixture),
         &url::Url::parse(ENDPOINT).unwrap(),
-        &attachment.bytes,
+        Body::new(
+            &mut &attachment.bytes[..],
+            attachment.bytes.len() as u64,
+            None,
+        ),
         attachment.format.media_type(),
         &attachment.name,
         false,
@@ -454,6 +459,94 @@ fn credentials_that_could_split_the_header_are_not_sent() {
             "{error:?}"
         );
     }
+}
+
+/// A file that is not an image is streamed from its reader as it is, larger
+/// than one read, named as it was read and typed as bytes, and only the
+/// length it was opened with goes.
+#[test]
+fn a_file_is_streamed_with_its_name_and_length() {
+    let content: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+    let mut source = std::io::Cursor::new([&content[..], b"grown later"].concat());
+    let mut reader = (&mut source).take(content.len() as u64);
+    let (fixture, server) = serve(&[created("/f/1")]);
+    let cancelled = AtomicBool::new(false);
+    let result = post_filehost_request(
+        &trusted_agent(fixture),
+        &url::Url::parse(ENDPOINT).unwrap(),
+        Body::new(&mut reader, content.len() as u64, Some(&cancelled)),
+        FILE_MEDIA_TYPE,
+        "議事録 2026.tar.gz",
+        false,
+        None,
+    );
+    assert_eq!(result.unwrap(), "https://files.example/f/1");
+    let requests = requests(server);
+    assert_eq!(
+        requests[0].header("Content-Type"),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        requests[0].header("Content-Length"),
+        Some(&*content.len().to_string())
+    );
+    assert!(
+        requests[0]
+            .header("Content-Disposition")
+            .unwrap()
+            .ends_with("filename*=UTF-8''%E8%AD%B0%E4%BA%8B%E9%8C%B2%202026.tar.gz"),
+        "{:?}",
+        requests[0].header("Content-Disposition")
+    );
+    assert!(requests[0].body == content, "the bytes arrive unchanged");
+}
+
+/// A cancelled upload stops sending its body, and the host gets no whole
+/// request.
+#[test]
+fn a_cancelled_file_stops_sending() {
+    let (fixture, server) = serve(&[created("/f/1")]);
+    let cancelled = AtomicBool::new(true);
+    let content = vec![7u8; 100_000];
+    let result = post_filehost_request(
+        &trusted_agent(fixture),
+        &url::Url::parse(ENDPOINT).unwrap(),
+        Body::new(&mut &content[..], content.len() as u64, Some(&cancelled)),
+        FILE_MEDIA_TYPE,
+        "big.bin",
+        false,
+        None,
+    );
+    assert!(matches!(result, Err(UploadError::Network(_))), "{result:?}");
+    let served = server.join().unwrap();
+    assert!(matches!(&served[..], [Err(_)]), "{served:?}");
+}
+
+/// 413 says the host refuses the size, which is told as such.
+#[test]
+fn a_host_refusing_the_size_says_so() {
+    let (fixture, server) = serve(&[
+        "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ]);
+    assert_eq!(
+        upload(&trusted_agent(fixture), "application/octet-stream", false),
+        Err(UploadError::Rejected(crate::REJECTED_TOO_LARGE.into()))
+    );
+    assert_eq!(requests(server).len(), 1);
+}
+
+/// A file over the local limit is refused before any connection.
+#[test]
+fn a_file_over_the_limit_is_not_sent() {
+    let result = post_filehost_file(
+        "https://files.example/upload",
+        &mut std::io::empty(),
+        MAX_FILE_BYTES + 1,
+        "huge.iso",
+        None,
+        &AtomicBool::new(false),
+    );
+    assert!(matches!(result, Err(UploadError::TooLarge { .. })));
 }
 
 #[test]
