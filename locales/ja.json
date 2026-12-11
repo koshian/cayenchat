@@ -204,7 +204,7 @@
   "filehost_prefer_images": "画像に FILEHOST を優先する",
   "filehost_prefer_images_desc": "利用可能で承認済みの場合、画像サービスの代わりにこの送信先へ画像をアップロードします。",
   "filehost_strip_metadata": "画像のメタデータを削除する",
-  "filehost_strip_metadata_desc": "位置情報などを削除してからアップロードします。OFF にすると今回のアップロードに限り原本のバイト列を保持します。",
+  "filehost_strip_metadata_desc": "アップロード前に画像メタデータを削除する既定値を設定します。",
   "filehost_credential_missing": "保存済みの FILEHOST 資格情報を利用できません。このサーバーの接続設定を確認してください。",
   "filehost_url": "アップロード URL",
   "filehost_url_desc": "サーバーの通知の代わりに使う HTTPS のアドレスです。",

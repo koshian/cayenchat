@@ -204,7 +204,7 @@
   "filehost_prefer_images": "Prefer FILEHOST for images",
   "filehost_prefer_images_desc": "When available and approved, upload images here instead of the image hosting service.",
   "filehost_strip_metadata": "Remove image metadata",
-  "filehost_strip_metadata_desc": "Remove location and other metadata before upload. Turn off for a one-time upload to keep the original bytes.",
+  "filehost_strip_metadata_desc": "Set whether image metadata is removed by default before upload.",
   "filehost_credential_missing": "The saved FILEHOST credential is unavailable. Check this server's FILEHOST credentials in its connection settings.",
   "filehost_url": "Upload URL",
   "filehost_url_desc": "The HTTPS address used instead of the server's announcement.",

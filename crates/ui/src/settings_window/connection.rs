@@ -1167,26 +1167,36 @@ mod tests {
             cx.debug_bounds("connection-footer").is_none(),
             "the last group is already painted"
         );
+        let mut stops = Vec::new();
         let mut reached = false;
-        for _ in 0..80 {
+        for _ in 0..200 {
             cx.simulate_keystrokes("tab");
             settle(cx);
             if cx.debug_bounds("connection-footer").is_some() {
                 reached = true;
+            }
+            let focused = cx.update(|window, cx| window.focused(cx));
+            if stops.contains(&focused) {
                 break;
             }
+            stops.push(focused);
         }
         assert!(reached, "Tab never reached the groups below");
 
         // Shift+Tab goes back up through the groups above.
         let mut back = false;
-        for _ in 0..120 {
+        let mut reverse_stops = Vec::new();
+        for _ in 0..200 {
             cx.simulate_keystrokes("shift-tab");
             settle(cx);
             if cx.debug_bounds("connection-footer").is_none() {
                 back = true;
+            }
+            let focused = cx.update(|window, cx| window.focused(cx));
+            if reverse_stops.contains(&focused) {
                 break;
             }
+            reverse_stops.push(focused);
         }
         assert!(back, "Shift+Tab never left the groups below");
     }
