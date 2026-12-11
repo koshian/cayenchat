@@ -858,6 +858,32 @@ Changes, measured in three alternating runs each:
 Then the worker still built a whole roster per change; membership changes
 are sent as deltas since #1463 (see "Member deltas instead of rosters").
 
+## Member deltas instead of rosters (2026-12-12, #1463)
+
+The worker keeps the member lists itself (`MemberTable`) and sends JOIN, PART,
+KICK, QUIT, NICK and MODE as one small event each; the whole list goes out
+only at the end of NAMES. The `irc` client no longer builds channel lists (its
+`channel-lists` feature is off), so there is one copy less in the worker.
+Measured against `4739be9d` (parent) in the Linux x86_64 container under Xvfb
+(not a visible desktop window, so CPU is only comparable between these builds),
+both `cargo build --release --locked -p cayenchat-ui`, three alternating runs
+each:
+
+```sh
+run_baseline.py --runs 1 --load-only --channels 3 --members 2000 --history 200 --churn-rate 100
+```
+
+| CPU % | S2 idle | S4a flood | S7 member churn |
+|---|---|---|---|
+| parent | 0.69, 0.62, 0.55 | 108.7, 109.2, 109.6 | 123.6, 124.2, 123.0 |
+| branch | 0.55, 0.65, 0.69 | 107.0, 106.1, 109.0 | 106.5, 104.1, 107.2 |
+
+S2 and S4a are the same within the spread; S7 fell by about 17 points (about
+14 %), which is the cost of republishing 2,000-member rosters 100 times a
+second. In this container the S4a/S7 level is much higher than the 2026-10-09
+figures above (a different machine and run order after the flood scenarios),
+so only the difference is meaningful. RSS stayed at 189–191 MiB.
+
 ## Mentions and keywords once per message (2026-10-09, PR #255)
 
 `ChatWindow::find_mentions` now runs on the UI thread once per live message
