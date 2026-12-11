@@ -34,7 +34,7 @@ struct Socket {
 }
 
 fn socket(answer: Result<String, Reason>, listening: bool) -> Socket {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = crate::support::tempdir().unwrap();
     #[cfg(unix)]
     let path = directory.path().join("ipc").join("translate.sock");
     #[cfg(windows)]
