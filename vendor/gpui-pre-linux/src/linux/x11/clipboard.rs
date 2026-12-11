@@ -48,9 +48,9 @@ use x11rb::{
 };
 
 use gpui::{ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, Image, ImageFormat, hash};
-use http_client::Url;
-use smallvec::SmallVec;
 use strum::IntoEnumIterator;
+
+use crate::linux::platform::file_paths_from_uri_list;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -1200,53 +1200,6 @@ fn shut_down(inner: Arc<Inner>, global_cb: GlobalClipboard) {
 fn into_unknown<E: std::fmt::Display>(error: E) -> Error {
     Error::Unknown {
         description: error.to_string(),
-    }
-}
-
-/// The local files in a `text/uri-list` (RFC 2483), as the clipboard and Xdnd
-/// offer them. Comment and blank lines are skipped; a URI that is not a local
-/// `file:` URI (another scheme, or a host other than `localhost`) is left out.
-pub(crate) fn file_paths_from_uri_list(bytes: &[u8]) -> SmallVec<[std::path::PathBuf; 2]> {
-    let Ok(list) = std::str::from_utf8(bytes) else {
-        log::debug!("text/uri-list is not UTF-8");
-        return SmallVec::new();
-    };
-    list.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter_map(|line| match Url::parse(line) {
-            Ok(url) if url.scheme() == "file" => url.to_file_path().ok(),
-            Ok(_) => None,
-            Err(error) => {
-                log::debug!("Skipping an unparsable entry of text/uri-list: {error}");
-                None
-            }
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::file_paths_from_uri_list;
-    use std::path::PathBuf;
-
-    #[test]
-    fn uri_list_gives_local_file_paths() {
-        let list = b"# copied\r\nfile:///home/me/a%20b.png\r\n\r\nfile://localhost/tmp/c.txt\r\n";
-        assert_eq!(
-            file_paths_from_uri_list(list).as_slice(),
-            [PathBuf::from("/home/me/a b.png"), PathBuf::from("/tmp/c.txt")]
-        );
-    }
-
-    #[test]
-    fn uri_list_leaves_out_remote_and_malformed_entries() {
-        let list = b"https://example.com/a.png\nfile://server/share/b.png\nnot a uri\nfile:///ok.png";
-        assert_eq!(
-            file_paths_from_uri_list(list).as_slice(),
-            [PathBuf::from("/ok.png")]
-        );
-        assert!(file_paths_from_uri_list(b"\xff\xfe").is_empty());
     }
 }
 
