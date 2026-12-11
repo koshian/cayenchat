@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use irc::proto::mode::Mode;
+use irc::proto::mode::{ChannelMode, Mode};
 use irc::proto::{Command, Message, Response};
 
 use crate::{CaseMapping, valid_channel};
@@ -24,11 +24,22 @@ const MAX_IN_FLIGHT: usize = 4;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// List modes (type A) when the server announces no `CHANMODES`, and the
 /// membership modes when it announces no `PREFIX`.
-const DEFAULT_LIST_MODES: &str = "beI";
 const DEFAULT_PREFIX_MODES: &str = "ov";
+/// `CHANMODES` types A, B, C and D when the server announces none: the
+/// letters RFC 2811 and the common servers share.
+const DEFAULT_CHANMODES: [&str; 4] = ["beI", "k", "l", "imnprst"];
+
+/// One change of a `MODE` line, its argument paired by the server's rules.
+pub(crate) struct ModeChange {
+    pub(crate) granted: bool,
+    pub(crate) letter: char,
+    pub(crate) argument: Option<String>,
+}
 
 pub(crate) struct ChannelModes {
-    list_modes: String,
+    /// `CHANMODES` by type: A (list, argument always), B (argument always),
+    /// C (argument only when set), D (none).
+    chanmodes: [String; 4],
     prefix_modes: String,
     /// The letters that are not channel flags: they take a list entry or a
     /// member as argument.
@@ -50,9 +61,9 @@ pub(crate) struct ChannelModes {
 impl Default for ChannelModes {
     fn default() -> Self {
         Self {
-            list_modes: DEFAULT_LIST_MODES.into(),
+            chanmodes: DEFAULT_CHANMODES.map(String::from),
             prefix_modes: DEFAULT_PREFIX_MODES.into(),
-            not_flags: DEFAULT_LIST_MODES
+            not_flags: DEFAULT_CHANMODES[0]
                 .chars()
                 .chain(DEFAULT_PREFIX_MODES.chars())
                 .collect(),
@@ -73,14 +84,15 @@ impl ChannelModes {
         let mut changed = false;
         for token in args.iter().skip(1).flat_map(|arg| arg.split_whitespace()) {
             if token.eq_ignore_ascii_case("-CHANMODES") {
-                self.list_modes = DEFAULT_LIST_MODES.into();
+                self.chanmodes = DEFAULT_CHANMODES.map(String::from);
                 changed = true;
             } else if token.eq_ignore_ascii_case("-PREFIX") {
                 self.prefix_modes = DEFAULT_PREFIX_MODES.into();
                 changed = true;
             } else if let Some((name, value)) = token.split_once('=') {
                 if name.eq_ignore_ascii_case("CHANMODES") {
-                    self.list_modes = value.split(',').next().unwrap_or("").to_owned();
+                    let mut types = value.split(',');
+                    self.chanmodes = std::array::from_fn(|_| types.next().unwrap_or("").to_owned());
                     changed = true;
                 } else if name.eq_ignore_ascii_case("PREFIX") {
                     // `(ov)@+`
@@ -94,12 +106,59 @@ impl ChannelModes {
             }
         }
         if changed {
-            self.not_flags = self
-                .list_modes
+            self.not_flags = self.chanmodes[0]
                 .chars()
                 .chain(self.prefix_modes.chars())
                 .collect();
         }
+    }
+
+    /// The changes of a `MODE` line with each argument paired once, by sign,
+    /// `CHANMODES` and `PREFIX`; the parser's own pairing is not trusted (a
+    /// `-l` takes none). `None` when the line cannot be understood: an
+    /// unknown letter, a missing or a surplus argument, or no sign.
+    pub(crate) fn changes(&self, modes: &[Mode<ChannelMode>]) -> Option<Vec<ModeChange>> {
+        let mut arguments = modes.iter().filter_map(Mode::arg);
+        let mut changes = Vec::new();
+        for mode in modes {
+            let (granted, mode) = match mode {
+                Mode::Plus(mode, _) => (true, mode),
+                Mode::Minus(mode, _) => (false, mode),
+                Mode::Extra(_) => continue,
+                Mode::NoPrefix(_) => return None,
+            };
+            let letter = mode.to_string().chars().next()?;
+            let [list, always, when_set, none] = &self.chanmodes;
+            let takes_argument = if self.prefix_modes.contains(letter)
+                || list.contains(letter)
+                || always.contains(letter)
+            {
+                true
+            } else if when_set.contains(letter) {
+                granted
+            } else if none.contains(letter) {
+                false
+            } else {
+                return None;
+            };
+            // A `k` the server announces without an argument cannot be told
+            // from a nick: no privilege is read from such a line, so a key
+            // never reaches the conversation log as a target.
+            if letter == 'k' && !takes_argument {
+                return None;
+            }
+            let argument = if takes_argument {
+                Some(arguments.next()?.to_owned())
+            } else {
+                None
+            };
+            changes.push(ModeChange {
+                granted,
+                letter,
+                argument,
+            });
+        }
+        arguments.next().is_none().then_some(changes)
     }
 
     /// The channel's flags after `message`, when it is a `324` or a `MODE`
@@ -139,7 +198,7 @@ impl ChannelModes {
                     let (plus, mode) = match mode {
                         Mode::Plus(mode, _) => (true, mode),
                         Mode::Minus(mode, _) => (false, mode),
-                        Mode::NoPrefix(_) => continue,
+                        Mode::Extra(_) | Mode::NoPrefix(_) => continue,
                     };
                     if let Some(letter) = mode.to_string().chars().next() {
                         self.set(&mut updated, plus, letter);
