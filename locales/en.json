@@ -568,7 +568,7 @@
   "toolbar_mode": "Change channel mode…",
   "toolbar_nick": "Change my nickname…",
   "toolbar_whois": "Whois",
-  "toolbar_upload": "Upload image…",
+  "toolbar_upload": "Upload file…",
   "toolbar_search": "Search logs",
   "search_placeholder": "Search logs held in memory",
   "search_scope_channel": "This channel",

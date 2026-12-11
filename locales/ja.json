@@ -568,7 +568,7 @@
   "toolbar_mode": "チャンネルのモードを変更…",
   "toolbar_nick": "自分のニックネームを変更…",
   "toolbar_whois": "Whois",
-  "toolbar_upload": "画像をアップロード…",
+  "toolbar_upload": "ファイルをアップロード…",
   "toolbar_search": "ログを検索",
   "search_placeholder": "メモリ上のログを検索",
   "search_scope_channel": "このチャンネル",

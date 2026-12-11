@@ -3305,7 +3305,7 @@ mod tests {
         let (draft, cx) = cx.add_window_view(|_, cx| TextInput::new_live("", cx));
         let all = menu_state(&draft, cx);
         assert_eq!(all.len(), 9);
-        assert_eq!(enabled(&all), ["Paste", "Upload image…"]);
+        assert_eq!(enabled(&all), ["Paste", "Upload file…"]);
     }
 
     #[gpui::test]

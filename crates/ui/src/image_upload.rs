@@ -637,7 +637,17 @@ impl ChatWindow {
         } else if let Some(text) = item.text()
             && let Some(input) = self.inputs.get(&target).cloned()
         {
-            input.update(cx, |input, cx| input.insert_pasted(&text, window, cx));
+            input.update(cx, |input, cx| {
+                if text.trim().contains(['\r', '\n'])
+                    && cx
+                        .try_global::<input::ConfirmMultilinePaste>()
+                        .is_some_and(|setting| setting.0)
+                {
+                    cx.emit(input::MultilinePaste(text));
+                } else {
+                    input.insert_pasted(&text, window, cx);
+                }
+            });
         }
     }
 
@@ -663,6 +673,18 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let target = self.state.selection();
+        self.read_paths_for(paths, keep, source, target, window, cx);
+    }
+
+    fn read_paths_for(
+        &mut self,
+        paths: &[PathBuf],
+        keep: Option<Arc<PromisedFiles>>,
+        source: AttachmentSource,
+        target: Selection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let read = read_with(file_outgoing, paths.to_vec(), keep, source, cx);
         // Replacing the task drops an earlier read that is still running.
         self.file_read = Some(cx.spawn_in(window, async move |this, cx| {
@@ -767,13 +789,13 @@ impl ChatWindow {
     pub(crate) fn toolbar_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.state.selection();
         if self.target_filehost(target, false).is_some() {
-            return self.choose_upload_file(None, window, cx);
+            return self.choose_upload_file(None, target, window, cx);
         }
         let configured = self.uploader_for(target, cx);
         cx.spawn_in(window, async move |this, cx| {
             let configured = configured.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.toolbar_upload_ready(configured, window, cx)
+                this.toolbar_upload_ready(configured, target, window, cx)
             });
         })
         .detach();
@@ -783,6 +805,7 @@ impl ChatWindow {
     fn toolbar_upload_ready(
         &mut self,
         configured: Result<ConfiguredUploader, String>,
+        target: Selection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -808,7 +831,7 @@ impl ChatWindow {
                 ..
             }) => {}
         }
-        self.choose_upload_file(Some(image_file_filter(&self.i18n)), window, cx);
+        self.choose_upload_file(Some(image_file_filter(&self.i18n)), target, window, cx);
     }
 
     /// The system's file dialog, offering the files `filter` names (any file
@@ -816,6 +839,7 @@ impl ChatWindow {
     fn choose_upload_file(
         &mut self,
         filter: Option<PathPromptFilter>,
+        target: Selection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -830,12 +854,20 @@ impl ChatWindow {
             window.window_handle(),
             options,
             cx,
-            |this, paths, window, cx| {
-                if let Some(paths) = paths {
-                    this.drop_paths(&paths, None, window, cx)
-                }
-            },
+            move |this, paths, window, cx| this.upload_paths_chosen(paths, target, window, cx),
         );
+    }
+
+    fn upload_paths_chosen(
+        &mut self,
+        paths: Option<Vec<PathBuf>>,
+        target: Selection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(paths) = paths {
+            self.read_paths_for(&paths, None, AttachmentSource::Drop, target, window, cx);
+        }
     }
 
     fn prompt_configure_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1038,6 +1070,7 @@ pub(crate) fn file_outgoing(
     paths: &[PathBuf],
     source: AttachmentSource,
 ) -> Result<Result<Outgoing, AttachmentError>, FileReadError> {
+    use std::io::{Read, Seek};
     let [path] = paths else {
         return Err(if paths.is_empty() {
             FileReadError::NoFile
@@ -1048,14 +1081,40 @@ pub(crate) fn file_outgoing(
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned());
-    let (mut file, len) = open_regular(path).map_err(FileReadError::Io)?;
+    let (mut source_file, len) = open_regular(path).map_err(FileReadError::Io)?;
     let mut bytes = Vec::new();
-    read_more(&mut file, SNIFF_BYTES, &mut bytes).map_err(FileReadError::Io)?;
-    if ImageFormat::sniff(&bytes).is_none() {
-        return Ok(FileAttachment::new(name.as_deref(), file, len, source).map(Outgoing::File));
+    read_more(&mut source_file, SNIFF_BYTES, &mut bytes).map_err(FileReadError::Io)?;
+    if ImageFormat::sniff(&bytes).is_some() {
+        read_more(&mut source_file, MAX_ATTACHMENT_BYTES + 1, &mut bytes)
+            .map_err(FileReadError::Io)?;
+        return Ok(Attachment::image(name.as_deref(), bytes, source).map(Outgoing::Image));
     }
-    read_more(&mut file, MAX_ATTACHMENT_BYTES + 1, &mut bytes).map_err(FileReadError::Io)?;
-    Ok(Attachment::image(name.as_deref(), bytes, source).map(Outgoing::Image))
+    if len > cayenchat_model::attachment::MAX_FILE_BYTES {
+        return Ok(
+            FileAttachment::new(name.as_deref(), source_file, len, source).map(Outgoing::File),
+        );
+    }
+    source_file
+        .rewind()
+        .map_err(|error| FileReadError::Io(error.kind().to_string()))?;
+    // Work from a private snapshot so the preview/classification and the
+    // bytes sent after confirmation cannot diverge if the original changes.
+    let mut file =
+        tempfile::tempfile().map_err(|error| FileReadError::Io(error.kind().to_string()))?;
+    let copied = std::io::copy(&mut (&mut source_file).take(len), &mut file)
+        .map_err(|error| FileReadError::Io(error.kind().to_string()))?;
+    if copied != len {
+        return Err(FileReadError::Io("unexpected end of file".into()));
+    }
+    file.rewind()
+        .map_err(|error| FileReadError::Io(error.kind().to_string()))?;
+    bytes.clear();
+    read_more(&mut file, SNIFF_BYTES, &mut bytes).map_err(FileReadError::Io)?;
+    if ImageFormat::sniff(&bytes).is_some() {
+        read_more(&mut file, MAX_ATTACHMENT_BYTES + 1, &mut bytes).map_err(FileReadError::Io)?;
+        return Ok(Attachment::image(name.as_deref(), bytes, source).map(Outgoing::Image));
+    }
+    Ok(FileAttachment::new(name.as_deref(), file, len, source).map(Outgoing::File))
 }
 
 #[cfg(test)]
@@ -1388,6 +1447,31 @@ mod tests {
         assert!(!cx.has_pending_prompt());
         assert!(draft(&input, cx).contains("a.png"));
         assert_eq!(fake.calls(), 0);
+    }
+
+    #[gpui::test]
+    fn a_file_list_with_multiline_text_keeps_the_paste_confirmation(cx: &mut TestAppContext) {
+        let (chat, draft_input, _, cx) = open_chat(cx, None, None);
+        cx.set_global(crate::input::ConfirmMultilinePaste(true));
+        let mut item = files_clipboard(&["notes.txt".into()]);
+        item.entries.push(gpui::ClipboardEntry::String(
+            "first\nsecond".to_owned().into(),
+        ));
+        chat.update_in(cx, |chat, window, cx| chat.paste_image(&item, window, cx));
+        cx.run_until_parked();
+        let (text, prompt_open) = chat.read_with(cx, |chat, _| {
+            (
+                chat.paste_prompt
+                    .as_ref()
+                    .map(|prompt| prompt.quote.clone()),
+                chat.pending_paste.is_some(),
+            )
+        });
+        assert!(
+            text.is_some() || prompt_open,
+            "the multi-line paste is deferred"
+        );
+        assert_eq!(draft(&draft_input, cx), "");
     }
 
     #[test]
@@ -1732,7 +1816,8 @@ mod tests {
             title.contains("file") && title.contains("FILEHOST"),
             "{title}"
         );
-        assert!(detail.contains("議事録 \"v2\".tar.gz"), "{detail}");
+        let shown_name = crate::display::shown_line(&name, Some(80));
+        assert!(detail.contains(&shown_name), "{detail}");
         assert!(detail.contains("68.4 KB"), "{detail}");
         assert!(detail.contains("#a"), "the draft it goes to: {detail}");
         assert!(detail.contains("Anyone who knows the link"), "{detail}");
@@ -1896,6 +1981,51 @@ mod tests {
                 cayenchat_model::attachment::AttachmentError::TooLarge { .. }
             ))
         ));
+    }
+
+    #[test]
+    fn file_classification_and_upload_use_the_same_private_snapshot() {
+        use std::io::Read;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("document.bin");
+        let original = b"not an image".to_vec();
+        std::fs::write(&path, &original).unwrap();
+        let outgoing =
+            super::file_outgoing(std::slice::from_ref(&path), AttachmentSource::Drop).unwrap();
+        let Ok(cayenchat_model::attachment::Outgoing::File(file)) = outgoing else {
+            panic!("non-image file should use FILEHOST");
+        };
+        std::fs::write(&path, PNG).unwrap();
+        let mut sent = Vec::new();
+        file.reader().unwrap().read_to_end(&mut sent).unwrap();
+        assert_eq!(sent, original);
+        assert_eq!(sent.len() as u64, file.len);
+    }
+
+    #[gpui::test]
+    fn a_chosen_file_keeps_the_conversation_that_opened_the_chooser(cx: &mut TestAppContext) {
+        let (chat, _, _, cx) = open_chat_with_channels(cx, None, None, "#a,#b");
+        let files = Arc::new(FakeUploader::succeeding("https://files.example/f/1"));
+        manual_filehost(&chat, files, cx);
+        let directory = tempfile::tempdir().unwrap();
+        let (path, _, _) = write_file(&directory);
+        let target = chat.read_with(cx, |chat, _| chat.state.selection());
+        chat.update_in(cx, |chat, window, cx| {
+            chat.state
+                .dispatch(cayenchat_app::Command::SelectChannelAt(1));
+            chat.upload_paths_chosen(Some(vec![path]), target, window, cx);
+        });
+        cx.run_until_parked();
+        let [_, detail] = asked(&chat, cx).expect("FILEHOST confirmation");
+        assert!(
+            detail.contains("#a"),
+            "the chooser's original channel: {detail}"
+        );
+        assert!(
+            !detail.contains("#b"),
+            "the newly selected channel: {detail}"
+        );
     }
 
     #[gpui::test]
