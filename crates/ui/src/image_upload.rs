@@ -900,23 +900,19 @@ impl ChatWindow {
 /// FIFO or device) cannot exhaust memory.
 fn read_limited(path: &std::path::Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    // Opening a FIFO blocks until a writer appears, so refuse anything but
-    // a regular file before opening it.
+    // Refuse anything but a regular file early, so a device is not opened.
     if !std::fs::metadata(path)
         .map_err(|error| error.kind().to_string())?
         .is_file()
     {
         return Err(std::io::ErrorKind::InvalidInput.to_string());
     }
-    let file = std::fs::File::open(path).map_err(|error| error.kind().to_string())?;
-    // The path may have been replaced since the check above.
-    if !file
-        .metadata()
-        .map_err(|error| error.kind().to_string())?
-        .is_file()
-    {
-        return Err(std::io::ErrorKind::InvalidInput.to_string());
-    }
+    // The path may be swapped after that check. `open_regular` judges the
+    // opened handle and never waits for a FIFO's writer (#1450).
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    let file =
+        file_dialog::open_regular(options, path).map_err(|error| error.kind().to_string())?;
     let mut bytes = Vec::new();
     file.take(MAX_ATTACHMENT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
