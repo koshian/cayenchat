@@ -1299,7 +1299,13 @@ average) like previews; `smooth_resize` and `downscale` are removed. Accepted
 limitation: transparent pixels are no longer premultiplied, so the color of
 fully transparent pixels can tint an edge slightly, as in previews. The tests
 `avatars_use_the_area_average_of_previews_*` pin the result to
-`thumbnail_exact`. The text below is the earlier record.
+`thumbnail_exact`. **#1296 (2026-12-11)** lifted that limitation: `thumbnail`
+still uses `thumbnail_exact` for previews and avatars alike, but multiplies
+colors by alpha around it (`avatar_edit::scaled_to`, in place, no extra
+copy), so a white shape on transparent black keeps white edges; the test is
+`shrinking_weights_colours_by_alpha`. Wallpapers, drawn without alpha, keep
+the plain average (`wallpaper_thumbnail`). The text below is the earlier
+record.
 
 `media::decode::thumbnail` shrank avatars (`Limits::smooth_resize`, set by
 `Limits::avatar`) with Lanczos3 instead of `thumbnail_exact`, premultiplying
