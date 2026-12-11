@@ -221,6 +221,22 @@ the host as U+FFFD: `filename*` carries UTF-8 only. When on, `strip::strip_metad
 removes metadata from supported formats, converts BMP/TIFF using the bounded
 `media` decoder, and refuses unsupported or malformed formats before the
 request. FILEHOST uploads do not use the ImgBB resize settings.
+A file that is not an image (#1397) goes only to FILEHOST, whenever the draft's
+connection has one, whatever the image preference: `model::FileAttachment`
+holds the file opened when it was chosen (an image is told by its first
+`SNIFF_BYTES`, and only an image is read into memory, under
+`MAX_ATTACHMENT_BYTES`; a larger image is refused, never sent as a file that
+skips metadata removal), and `ExternalUploader::upload_file` streams it with
+`post_filehost_file`: the original name, `application/octet-stream`, the length
+it was opened with as `Content-Length`, up to `MAX_FILE_BYTES` (1 GiB, a local
+guard; a 413 reply is reported as the host's size refusal). The body has a
+send time that grows with its length instead of the two-minute total, and the
+attachment flow's per-job `cancelled` flag stops it between reads. Image
+metadata handling does not apply to such files. The chat window's flow holds
+`model::Outgoing` (an image or a file); the confirmation also names the size,
+the conversation whose draft receives the link, and that anyone with the link
+may fetch the file, and the link goes into the draft fixed when the file was
+read. A copied single file pastes as text where there is no FILEHOST.
 `strip::strip_metadata` (#1277, #1278,
 #1279, #1289) removes metadata from JPEG, PNG, WebP and GIF without re-encoding,
 and from BMP and TIFF by converting them

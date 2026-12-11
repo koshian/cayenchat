@@ -413,6 +413,24 @@ with, control characters included, and each sink makes it safe (the dialog's
 `display::shown_line`, the HTTP header encoding). A name that is not UTF-8
 reaches the host with U+FFFD in place of its invalid bytes.
 
+**Any file through FILEHOST (2026-12-11, #1397).** A file that is not an image
+can go only to the draft connection's FILEHOST, never to the application-wide
+image host, and it goes there whenever that connection has one: the image
+preference decides only where images go. Whether it is an image is told by its
+content, so an image keeps the image path (its preference, metadata removal
+and size limit) even when named otherwise, and an image too large for memory
+is refused rather than sent unstripped as a file. Other files are sent byte
+for byte, with their original name and `application/octet-stream`: the host
+is told nothing about the content that the name does not already say. They
+are streamed from the file opened when it was chosen, so promised or replaced
+files still send what was chosen, and memory does not limit their size; the
+local limit is 1 GiB, as the host's own (soju's 50 MiB) may be lower and is
+reported from its 413. Cancelling stops sending the body. The confirmation
+says the size, the conversation whose draft receives the link and that anyone
+with the link may fetch the file, and the link goes into that draft only.
+Without a FILEHOST, a dropped file is refused with that reason and a copied
+one pastes as text, as before.
+
 Boundaries: `model::Attachment` is protocol-neutral; `app::attachments` is the
 GPUI-free flow shared by paste and drop; `upload::ExternalUploader` is the IRC
 transport only. The UI refers to providers by registry ID. A future Matrix
