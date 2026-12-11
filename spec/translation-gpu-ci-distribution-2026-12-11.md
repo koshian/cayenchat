@@ -48,3 +48,7 @@ Issue #1439（親 #1428 の 3/3）の設計記録。根拠となる PoC と互�
 - [Issue #1393](https://github.com/koshian/cayenchat/issues/1393) は設定と通常配布を仕上げる。通常 workflow は GPU SDK/module build から独立させ、CPU 標準 package と macOS Metal、手動 GPU artifact workflow、manifest/key/checksum による成果物再利用をこの spec に沿って実装する。CUDA/ROCm は runtime 前提とライセンス確認を満たす独立 package に限定する。Rust binding は固定版のまま選択肢 A で実装し、C++ core は通常 build で従来どおりビルドする（上の「C++ core の扱いと Rust binding」）。Windows ARM64 は静的リンクを維持する。
 
 workflow・配布物・コードへの反映は後続の実装とレビューを経て行う。この spec の提案だけでは GPU backend の実機サポートを宣言しない。
+
+## 実装状況（#1467）
+
+manifest を検証してから module をロードする部分は実装済み（`crates/translate/src/backends.rs`、D121）。manifest は `manifest.json`（`schema`、`key`、`modules[{backend, path, sha256}]`）で、信頼ディレクトリは実行ファイルの隣の `backends`。key は build 時の環境変数 `CAYENCHAT_BACKEND_KEY` で、packaging（#1469）がここに記録した全項目を渡す。manifest が欠落・不一致・CPU module が検証できないときは、CPU も module のため何もロードせず、ローカル engine は `Error::Engine` を返す（外部サーバー backend は影響を受けない）。

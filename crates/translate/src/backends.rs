@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The manifest of the backend modules the engine may load (#1467).
+//!
+//! With llama.cpp's dynamic backends the CPU and every GPU backend are shared
+//! libraries, and loading one runs its code. llama.cpp would search the
+//! executable's and the current directory for them; the engine instead loads
+//! only the files this module has checked against `manifest.json` in one
+//! trusted directory: the manifest's key must equal the key of this build, and
+//! each file's SHA-256 must equal the manifest's. A file that does not match is
+//! left alone (the others are still used), and without a verified CPU module
+//! nothing is loaded at all (`spec/translation-gpu-ci-distribution-2026-12-11.md`).
+//!
+//! The manifest is written by the packaging step that builds the modules
+//! (#1469) and sits in the directory with them:
+//!
+//! ```json
+//! {"schema": 1, "key": "<key>", "modules": [
+//!   {"backend": "cpu", "path": "libggml-cpu-zen4.so", "sha256": "<64 hex>"},
+//!   {"backend": "vulkan", "path": "libggml-vulkan.so", "sha256": "<64 hex>"}]}
+//! ```
+//!
+//! This is not a defence against someone who can write to the trusted
+//! directory between the check and the load: the directory belongs to the
+//! installation, like the executable.
+
+// The engine (`llama` feature) is the only user outside the tests.
+#![cfg_attr(not(feature = "llama"), allow(dead_code))]
+
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+pub(crate) const MANIFEST_FILE: &str = "manifest.json";
+const SCHEMA: u64 = 1;
+const MAX_MANIFEST_BYTES: u64 = 1 << 20;
+const MAX_MODULES: usize = 64;
+pub(crate) const CPU: &str = "cpu";
+
+/// The llama-cpp-rs revision this build links (the pin in the workspace
+/// `Cargo.toml`, which a test compares).
+const LLAMA_CPP_RS_REV: &str = "8540b18eca093ea9b938ec36b07afffb1857b9e3";
+
+/// The key a manifest must carry to be used by this build. Modules built
+/// for another llama.cpp, target or profile are not compatible, and nothing
+/// short of an exact match says they are. The packaging step sets
+/// `CAYENCHAT_BACKEND_KEY` when it builds the app; without it the key is made
+/// of what this crate knows about its own build.
+pub(crate) fn expected_key() -> String {
+    match option_env!("CAYENCHAT_BACKEND_KEY") {
+        Some(key) => key.to_owned(),
+        None => format!(
+            "llama-cpp-rs={LLAMA_CPP_RS_REV};target={}-{};debug={}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            cfg!(debug_assertions)
+        ),
+    }
+}
+
+static DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Sets the trusted directory instead of the default (`backends` next to the
+/// executable). Only the first call before the engine starts counts.
+pub fn set_directory(directory: PathBuf) {
+    let _ = DIRECTORY.set(directory);
+}
+
+/// The one directory modules are loaded from: never the current directory,
+/// and no search path.
+pub(crate) fn directory() -> Result<PathBuf, String> {
+    if let Some(directory) = DIRECTORY.get() {
+        return Ok(directory.clone());
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("executable path: {e}"))?;
+    let parent = exe.parent().ok_or("executable has no directory")?;
+    Ok(parent.join("backends"))
+}
+
+/// A module whose file matched the manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Module {
+    pub backend: String,
+    pub path: PathBuf,
+}
+
+impl Module {
+    /// Whether the file is the backend's plain `[lib]ggml-<backend>.<ext>`
+    /// rather than one of its CPU variants (`ggml-cpu-zen4`).
+    fn is_base_file(&self) -> bool {
+        let Some(stem) = self.path.file_stem().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        let stem = stem.strip_prefix("lib").unwrap_or(stem);
+        stem.strip_prefix("ggml-") == Some(self.backend.as_str())
+    }
+}
+
+/// The modules of `directory` that match its manifest, CPU first. An error
+/// means nothing may be loaded: the manifest is missing, broken or for
+/// another build, or no CPU module matched.
+pub(crate) fn verify(directory: &Path, key: &str) -> Result<Vec<Module>, String> {
+    let manifest = read_manifest(directory)?;
+    if manifest.get("schema").and_then(Value::as_u64) != Some(SCHEMA) {
+        return Err("unsupported manifest schema".into());
+    }
+    if manifest.get("key").and_then(Value::as_str) != Some(key) {
+        return Err("manifest is for another build".into());
+    }
+    let entries = manifest
+        .get("modules")
+        .and_then(Value::as_array)
+        .ok_or("manifest has no module list")?;
+    if entries.len() > MAX_MODULES {
+        return Err("manifest lists too many modules".into());
+    }
+    let mut modules: Vec<Module> = Vec::new();
+    for entry in entries {
+        let (backend, relative, sha256) = parse_entry(entry)?;
+        let path = directory.join(&relative);
+        if modules.iter().any(|m| m.path == path) {
+            continue;
+        }
+        match file_sha256(&path) {
+            Ok(actual) if actual == sha256 => modules.push(Module { backend, path }),
+            Ok(_) => log::warn!("backend module {relative:?} does not match its checksum"),
+            Err(error) => log::warn!("backend module {relative:?} cannot be read: {error}"),
+        }
+    }
+    if !modules.iter().any(|m| m.backend == CPU) {
+        return Err("no verified CPU module".into());
+    }
+    // Stable: the CPU first, the others in manifest order.
+    modules.sort_by_key(|m| m.backend != CPU);
+    Ok(modules)
+}
+
+fn read_manifest(directory: &Path) -> Result<Value, String> {
+    let path = directory.join(MANIFEST_FILE);
+    let metadata = std::fs::symlink_metadata(&path).map_err(|e| format!("manifest: {e}"))?;
+    if !metadata.is_file() || metadata.len() > MAX_MANIFEST_BYTES {
+        return Err("manifest is not a regular file of a sane size".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .and_then(|file| file.take(MAX_MANIFEST_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("manifest: {e}"))?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err("manifest is too large".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| format!("manifest: {e}"))
+}
+
+/// A malformed entry makes the whole manifest untrustworthy.
+fn parse_entry(entry: &Value) -> Result<(String, PathBuf, String), String> {
+    let field = |name: &str| entry.get(name).and_then(Value::as_str);
+    let backend = field("backend").ok_or("module without backend")?;
+    let valid_backend = !backend.is_empty()
+        && backend.len() <= 32
+        && backend
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if !valid_backend {
+        return Err("module with an invalid backend name".into());
+    }
+    let relative = PathBuf::from(field("path").ok_or("module without path")?);
+    let confined = !relative.as_os_str().is_empty()
+        && relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)));
+    if !confined {
+        return Err("module path leaves the backend directory".into());
+    }
+    let sha256 = field("sha256").ok_or("module without sha256")?;
+    let valid_hash = sha256.len() == 64
+        && sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !valid_hash {
+        return Err("module with an invalid sha256".into());
+    }
+    Ok((backend.to_owned(), relative, sha256.to_owned()))
+}
+
+fn file_sha256(path: &Path) -> std::io::Result<String> {
+    // A link could point out of the directory.
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 16];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// What llama.cpp's own search does with a directory: per backend, the module
+/// with the highest positive score (a CPU variant the processor can run), and
+/// failing that the backend's plain file. `score` is the module's
+/// `ggml_backend_score`, `None` where it has none. Several CPU variants must
+/// not all be registered: one the processor lacks the instructions for would
+/// crash.
+pub(crate) fn select(
+    modules: &[Module],
+    mut score: impl FnMut(&Module) -> Option<i32>,
+) -> Vec<&Module> {
+    let mut backends: Vec<&str> = Vec::new();
+    for module in modules {
+        if !backends.contains(&module.backend.as_str()) {
+            backends.push(&module.backend);
+        }
+    }
+    backends
+        .into_iter()
+        .filter_map(|backend| {
+            let of_backend = || modules.iter().filter(|m| m.backend == backend);
+            let mut best: Option<(i32, &Module)> = None;
+            for module in of_backend() {
+                if let Some(s) = score(module).filter(|s| *s > best.map_or(0, |b| b.0)) {
+                    best = Some((s, module));
+                }
+            }
+            best.map(|b| b.1)
+                .or_else(|| of_backend().find(|m| m.is_base_file()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: &str = "test-key";
+
+    fn sha(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// A directory with `files` and a manifest listing `(backend, file)`.
+    fn directory(files: &[(&str, &[u8])], listed: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes) in files {
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+        }
+        let modules: Vec<Value> = listed
+            .iter()
+            .map(|(backend, name)| {
+                let bytes = std::fs::read(dir.path().join(name)).unwrap_or_default();
+                serde_json::json!({"backend": backend, "path": name, "sha256": sha(&bytes)})
+            })
+            .collect();
+        let manifest = serde_json::json!({"schema": 1, "key": KEY, "modules": modules});
+        std::fs::write(dir.path().join(MANIFEST_FILE), manifest.to_string()).unwrap();
+        dir
+    }
+
+    fn names(modules: &[Module]) -> Vec<String> {
+        modules
+            .iter()
+            .map(|m| m.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn matching_modules_are_returned_with_the_cpu_first() {
+        let dir = directory(
+            &[("libggml-vulkan.so", b"v"), ("libggml-cpu-x.so", b"c")],
+            &[("vulkan", "libggml-vulkan.so"), ("cpu", "libggml-cpu-x.so")],
+        );
+        let modules = verify(dir.path(), KEY).unwrap();
+        assert_eq!(names(&modules), ["libggml-cpu-x.so", "libggml-vulkan.so"]);
+    }
+
+    #[test]
+    fn a_missing_manifest_loads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("libggml-cpu-x.so"), b"c").unwrap();
+        assert!(verify(dir.path(), KEY).is_err());
+    }
+
+    #[test]
+    fn a_broken_manifest_loads_nothing() {
+        for text in [
+            "",
+            "{",
+            "[]",
+            r#"{"schema":1,"key":"test-key"}"#,
+            r#"{"schema":2,"key":"test-key","modules":[]}"#,
+        ] {
+            let dir = directory(&[("libggml-cpu-x.so", b"c")], &[]);
+            std::fs::write(dir.path().join(MANIFEST_FILE), text).unwrap();
+            assert!(verify(dir.path(), KEY).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_for_another_build_loads_nothing() {
+        let dir = directory(
+            &[("libggml-cpu-x.so", b"c")],
+            &[("cpu", "libggml-cpu-x.so")],
+        );
+        assert!(verify(dir.path(), "another-key").is_err());
+        assert!(verify(dir.path(), "test-key ").is_err());
+    }
+
+    #[test]
+    fn an_entry_that_leaves_the_directory_or_is_malformed_voids_the_manifest() {
+        let hash = sha(b"c");
+        let bad = [
+            serde_json::json!({"backend": "cpu", "path": "../x.so", "sha256": hash}),
+            serde_json::json!({"backend": "cpu", "path": "/etc/x.so", "sha256": hash}),
+            serde_json::json!({"backend": "cpu", "path": "", "sha256": hash}),
+            serde_json::json!({"backend": "cpu", "path": "./x.so", "sha256": hash}),
+            serde_json::json!({"backend": "CPU/..", "path": "x.so", "sha256": hash}),
+            serde_json::json!({"backend": "cpu", "path": "x.so", "sha256": "ABC"}),
+            serde_json::json!({"backend": "cpu", "path": "x.so", "sha256": hash.to_uppercase()}),
+            serde_json::json!({"backend": "cpu", "path": "x.so"}),
+        ];
+        for entry in bad {
+            let dir = directory(&[("x.so", b"c")], &[]);
+            let manifest = serde_json::json!({"schema": 1, "key": KEY, "modules": [entry]});
+            std::fs::write(dir.path().join(MANIFEST_FILE), manifest.to_string()).unwrap();
+            assert!(verify(dir.path(), KEY).is_err(), "{manifest}");
+        }
+    }
+
+    #[test]
+    fn a_module_with_another_checksum_is_left_out() {
+        let dir = directory(
+            &[("libggml-vulkan.so", b"v"), ("libggml-cpu-x.so", b"c")],
+            &[("vulkan", "libggml-vulkan.so"), ("cpu", "libggml-cpu-x.so")],
+        );
+        std::fs::write(dir.path().join("libggml-vulkan.so"), b"tampered").unwrap();
+        let modules = verify(dir.path(), KEY).unwrap();
+        assert_eq!(names(&modules), ["libggml-cpu-x.so"]);
+    }
+
+    #[test]
+    fn a_listed_but_missing_module_is_left_out() {
+        let dir = directory(
+            &[("libggml-cpu-x.so", b"c")],
+            &[("cpu", "libggml-cpu-x.so")],
+        );
+        let manifest = std::fs::read_to_string(dir.path().join(MANIFEST_FILE)).unwrap();
+        let mut value: Value = serde_json::from_str(&manifest).unwrap();
+        value["modules"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!(
+            {"backend": "vulkan", "path": "libggml-vulkan.so", "sha256": sha(b"v")}));
+        std::fs::write(dir.path().join(MANIFEST_FILE), value.to_string()).unwrap();
+        assert_eq!(
+            names(&verify(dir.path(), KEY).unwrap()),
+            ["libggml-cpu-x.so"]
+        );
+    }
+
+    #[test]
+    fn without_a_verified_cpu_module_nothing_is_loaded() {
+        let dir = directory(
+            &[("libggml-vulkan.so", b"v"), ("libggml-cpu-x.so", b"c")],
+            &[("vulkan", "libggml-vulkan.so"), ("cpu", "libggml-cpu-x.so")],
+        );
+        std::fs::write(dir.path().join("libggml-cpu-x.so"), b"tampered").unwrap();
+        assert!(verify(dir.path(), KEY).is_err());
+        let only_gpu = directory(
+            &[("libggml-vulkan.so", b"v")],
+            &[("vulkan", "libggml-vulkan.so")],
+        );
+        assert!(verify(only_gpu.path(), KEY).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_module_is_left_out() {
+        let dir = directory(
+            &[("libggml-cpu-x.so", b"c"), ("real.so", b"v")],
+            &[("cpu", "libggml-cpu-x.so")],
+        );
+        std::os::unix::fs::symlink("real.so", dir.path().join("libggml-vulkan.so")).unwrap();
+        let manifest = std::fs::read_to_string(dir.path().join(MANIFEST_FILE)).unwrap();
+        let mut value: Value = serde_json::from_str(&manifest).unwrap();
+        value["modules"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!(
+            {"backend": "vulkan", "path": "libggml-vulkan.so", "sha256": sha(b"v")}));
+        std::fs::write(dir.path().join(MANIFEST_FILE), value.to_string()).unwrap();
+        assert_eq!(
+            names(&verify(dir.path(), KEY).unwrap()),
+            ["libggml-cpu-x.so"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_whose_name_is_not_utf8_works() {
+        use std::os::unix::ffi::OsStrExt;
+        let parent = tempfile::tempdir().unwrap();
+        let odd = parent.path().join(std::ffi::OsStr::from_bytes(b"b\xFFd"));
+        std::fs::create_dir(&odd).unwrap();
+        let source = directory(
+            &[("libggml-cpu-x.so", b"c")],
+            &[("cpu", "libggml-cpu-x.so")],
+        );
+        for name in ["libggml-cpu-x.so", MANIFEST_FILE] {
+            std::fs::copy(source.path().join(name), odd.join(name)).unwrap();
+        }
+        let modules = verify(&odd, KEY).unwrap();
+        assert_eq!(modules[0].path, odd.join("libggml-cpu-x.so"));
+    }
+
+    fn module(backend: &str, file: &str) -> Module {
+        Module {
+            backend: backend.into(),
+            path: PathBuf::from(file),
+        }
+    }
+
+    #[test]
+    fn the_best_scoring_cpu_variant_is_the_only_one_chosen() {
+        let modules = [
+            module("cpu", "libggml-cpu-avx512.so"),
+            module("cpu", "libggml-cpu-avx2.so"),
+            module("cpu", "libggml-cpu-sse42.so"),
+            module("vulkan", "libggml-vulkan.so"),
+        ];
+        let chosen = select(&modules, |m| match m.path.to_str().unwrap() {
+            "libggml-cpu-avx512.so" => Some(0),
+            "libggml-cpu-avx2.so" => Some(9),
+            "libggml-cpu-sse42.so" => Some(3),
+            _ => None,
+        });
+        let files: Vec<_> = chosen.iter().map(|m| m.path.to_str().unwrap()).collect();
+        // The Vulkan module has no score and is not the plain file of "vulkan"
+        // under another name: here it is, so it is used.
+        assert_eq!(files, ["libggml-cpu-avx2.so", "libggml-vulkan.so"]);
+    }
+
+    #[test]
+    fn a_module_without_score_is_used_only_as_the_plain_file() {
+        let modules = [
+            module("cpu", "libggml-cpu-a.so"),
+            module("vulkan", "libggml-vulkan-extra.so"),
+        ];
+        assert!(select(&modules, |_| None).is_empty());
+    }
+
+    #[test]
+    fn the_pinned_revision_is_the_one_of_the_workspace() {
+        let manifest = include_str!("../../../Cargo.toml");
+        assert!(manifest.contains(&format!("rev = \"{LLAMA_CPP_RS_REV}\"")));
+    }
+}

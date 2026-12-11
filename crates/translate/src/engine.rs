@@ -28,6 +28,75 @@ fn engine_error(error: impl std::fmt::Display) -> Error {
     Error::Engine(error.to_string())
 }
 
+/// Registers the backend modules before llama.cpp is initialised (#1467). When
+/// no backend is registered, `llama_backend_init` would load whatever modules
+/// it finds in its embedded build path, the executable's directory and the
+/// current directory; so this loads the files of the trusted directory that
+/// match its manifest (`backends.rs`), one by one, and the engine does not
+/// start unless a CPU module is among them. GPU modules that fail to match or
+/// to load are skipped: the CPU runs the model.
+#[cfg(not(all(windows, target_arch = "aarch64")))]
+fn load_modules() -> Result<(), Error> {
+    use crate::backends;
+
+    // SAFETY: plain query of ggml's registry.
+    if unsafe { llama_cpp_sys_2::ggml_backend_reg_count() } > 0 {
+        return Ok(());
+    }
+    let unavailable = |why: String| Error::Engine(format!("no backend modules: {why}"));
+    let directory = backends::directory().map_err(unavailable)?;
+    let modules = backends::verify(&directory, &backends::expected_key()).map_err(unavailable)?;
+    let mut cpu = false;
+    for module in backends::select(&modules, module_score) {
+        let Some(path) = c_path(&module.path) else {
+            log::warn!("backend module {:?} has no usable path", module.path);
+            continue;
+        };
+        // SAFETY: `path` is a NUL-terminated file whose SHA-256 matched.
+        let registered = unsafe { llama_cpp_sys_2::ggml_backend_load(path.as_ptr()) };
+        if !registered.is_null() {
+            cpu |= module.backend == backends::CPU;
+        } else {
+            log::warn!("backend module {:?} could not be loaded", module.path);
+        }
+    }
+    if cpu {
+        Ok(())
+    } else {
+        Err(unavailable("no CPU module could be loaded".into()))
+    }
+}
+
+/// With llama.cpp linked statically (Windows ARM64) the backends are built in.
+#[cfg(all(windows, target_arch = "aarch64"))]
+fn load_modules() -> Result<(), Error> {
+    Ok(())
+}
+
+/// The module's `ggml_backend_score`: what llama.cpp asks of every CPU variant
+/// to find the best one for this processor (0: it cannot run here).
+#[cfg(not(all(windows, target_arch = "aarch64")))]
+fn module_score(module: &crate::backends::Module) -> Option<i32> {
+    // SAFETY: the module matched its checksum; the symbol has this signature.
+    unsafe {
+        let library = libloading::Library::new(&module.path).ok()?;
+        let score: libloading::Symbol<unsafe extern "C" fn() -> std::os::raw::c_int> =
+            library.get(b"ggml_backend_score\0").ok()?;
+        Some(score())
+    }
+}
+
+/// The path as ggml takes it: bytes on Unix, UTF-8 on Windows (a path that is
+/// not valid UTF-8 has no spelling there). `None` when it holds a NUL.
+#[cfg(not(all(windows, target_arch = "aarch64")))]
+fn c_path(path: &Path) -> Option<std::ffi::CString> {
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    let bytes = path.to_str()?.as_bytes().to_vec();
+    std::ffi::CString::new(bytes).ok()
+}
+
 /// llama.cpp's backend is process-wide: `LlamaBackend::init` fails while
 /// another one lives, and a worker dropped by `Translator::drop` may still be
 /// running when the next `Translator` starts. So the backend is initialised
@@ -37,6 +106,7 @@ fn backend() -> Result<&'static LlamaBackend, Error> {
     static BACKEND: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
     BACKEND
         .get_or_init(|| {
+            load_modules().map_err(|error| error.to_string())?;
             // llama.cpp prints a lot to stderr; the app has its own diagnostics.
             llama_cpp_2::send_logs_to_tracing(LogOptions::default().with_logs_enabled(false));
             LlamaBackend::init().map_err(|error| error.to_string())

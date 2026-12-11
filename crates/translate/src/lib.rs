@@ -30,6 +30,9 @@ pub mod model;
 pub mod openai;
 pub mod prompt;
 
+pub use backends::set_directory as set_backend_directory;
+
+mod backends;
 mod entities;
 mod memory;
 mod worker;

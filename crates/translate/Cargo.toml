@@ -11,7 +11,12 @@ license = "MPL-2.0"
 # `Translator` answers every request with `Error::Unavailable`, so the app runs
 # on every system without a C++ toolchain. It is the only thing that pulls in
 # the git dependency below.
-llama = ["dep:llama-cpp-2"]
+#
+# Except on Windows ARM64, the engine is built with llama.cpp's dynamic
+# backends (#1467): the CPU and GPU backends are modules loaded from a trusted
+# directory after their manifest and SHA-256 checks (`backends.rs`). Windows
+# ARM64 cannot build them and keeps llama.cpp linked statically.
+llama = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2", "dep:libloading"]
 
 [dependencies]
 hyper = { version = "1.11", features = ["client", "http1"] }
@@ -29,9 +34,19 @@ url = "2.5.8"
 sha2 = "0.10"
 # The HTML standard's named character reference table (#1175); already in the lockfile.
 markup5ever = "0.12"
-llama-cpp-2 = { workspace = true, optional = true }
 log = "0.4"
 serde_json.workspace = true
+
+[target.'cfg(not(all(windows, target_arch = "aarch64")))'.dependencies]
+llama-cpp-2 = { workspace = true, optional = true, features = ["dynamic-backends"] }
+# The same checkout as llama-cpp-2: `ggml_backend_load` and
+# `ggml_backend_reg_count`, which the binding does not wrap.
+llama-cpp-sys-2 = { workspace = true, optional = true }
+# Reads a module's `ggml_backend_score` to choose a CPU variant.
+libloading = { version = "0.8", optional = true }
+
+[target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
+llama-cpp-2 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
