@@ -50,7 +50,7 @@ use crate::linux::{
     DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
     is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
     log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
-    platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
+    platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES, file_paths_from_uri_list},
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
@@ -1065,7 +1065,7 @@ impl X11Client {
                     return Some(());
                 };
                 if str::from_utf8(&reply.value).is_ok() {
-                    let paths = clipboard::file_paths_from_uri_list(&reply.value);
+                    let paths = file_paths_from_uri_list(&reply.value);
                     let input = PlatformInput::FileDrop(FileDropEvent::Entered {
                         position: state.xdnd_state.position,
                         paths: gpui::ExternalPaths(paths, None),
