@@ -466,8 +466,13 @@ the way the CI check is (`vmactions/freebsd-vm`, rustup's toolchain). FreeBSD
 14.4 is currently the oldest supported 14.x release. Keep using the oldest
 supported 14.x release as it changes, and move the build baseline to 15 only
 after FreeBSD 14 support ends (2028-11-30).
-The exact binary is then checked in a FreeBSD 15.0 VM for shared-library
-resolution and argument parsing. The build uses
+The uploaded archive is then unpacked by a second job (`freebsd-15-check`)
+on a runner of its own, in a FreeBSD 15.1 VM with that release's packages,
+for shared-library resolution and argument parsing; the pinned VM action
+gives two VMs on one runner the same SSH alias, so the second would reach
+the first. That job checks the VM's version and that the binary's SHA-256 is
+the one the build job packaged. A failure there fails the workflow, so the
+beta and releases do not publish. The build uses
 `cargo build --profile "$BUILD_PROFILE" --locked` and only `test-build` for
 `isolated`. Cargo's target directory is kept outside the synced sources, so
 `copyback` brings back the binary alone. In the VM the job checks that the
@@ -486,7 +491,8 @@ and SVG icon, the license files below and `README.txt`, which the job writes
 with the package list and the unpack, start and menu steps (written there, not
 read from the ref, so older refs can be packaged too). README.md repeats the
 package list; change it with `LINKED_PKGS`. `THIRD_PARTY_LICENSES.html` is
-generated on the Linux runner (cargo-about reads only the metadata). The VM
+generated on the Linux runner (cargo-about reads only the metadata) with
+`--target x86_64-unknown-freebsd`, which replaces `about.toml`'s targets. The VM
 has 12 GB of memory for fat LTO, and the job a 90-minute timeout (the Linux
 dist build takes about 18 minutes; adjust it from the FreeBSD job's own runs).
 The beta and releases publish the archive with the other packages.

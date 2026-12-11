@@ -43,7 +43,7 @@ Add a server in the settings window that opens at startup (`Cmd+,` / `Ctrl+,`), 
 
 ## FreeBSD
 
-The beta and the releases include `cayenchat-<version>-freebsd-x86_64.tar.xz`, built on FreeBSD 14.4 as the ABI baseline for supported FreeBSD 14 releases. The packaging workflow also checks the same binary on FreeBSD 15. It runs through argument parsing in the VMs; whether the GUI works on real machines is still for testers to confirm, so please report what you find in an issue. It has no local translation yet ([#1377](https://github.com/koshian/cayenchat/issues/1377)) and runs on X11 only.
+The beta and the releases include `cayenchat-<version>-freebsd-x86_64.tar.xz`, built on FreeBSD 14.4 as the ABI baseline for supported FreeBSD 14 releases. The packaging workflow also checks that exact binary on a separate FreeBSD 15.1 VM. It runs through argument parsing in both VMs; whether the GUI works on real machines is still for testers to confirm, so please report what you find in an issue. It has no local translation yet ([#1377](https://github.com/koshian/cayenchat/issues/1377)) and runs on X11 only.
 
 Install the packages it uses and a Vulkan driver for your GPU, then unpack it and start `cayenchat` from the unpacked directory:
 

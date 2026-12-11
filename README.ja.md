@@ -43,7 +43,7 @@ open target/CayenChat.app
 
 ## FreeBSD
 
-ベータと正式リリースには `cayenchat-<version>-freebsd-x86_64.tar.xz` があります。サポート中の FreeBSD 14 系の ABI 基準として、14.4 でビルドします。同じバイナリを FreeBSD 15 でも確認します。VM では引数の解析まで動くことを確かめますが、実機で GUI が動くかはテスターによる確認が必要です。試した結果を Issue で知らせてください。ローカル翻訳はまだ入っておらず([#1377](https://github.com/koshian/cayenchat/issues/1377))、X11 でだけ動きます。
+ベータと正式リリースには `cayenchat-<version>-freebsd-x86_64.tar.xz` があります。サポート中の FreeBSD 14 系の ABI 基準として、14.4 でビルドします。同じバイナリを独立した FreeBSD 15.1 VM でも確認します。両方の VM で引数の解析まで動くことを確かめますが、実機で GUI が動くかはテスターによる確認が必要です。試した結果を Issue で知らせてください。ローカル翻訳はまだ入っておらず([#1377](https://github.com/koshian/cayenchat/issues/1377))、X11 でだけ動きます。
 
 使うパッケージと GPU に合った Vulkan ドライバーを入れてから、展開したディレクトリの `cayenchat` を起動します。
 
