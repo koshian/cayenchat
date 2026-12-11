@@ -461,8 +461,13 @@ asset GitHub stores under a different name.
 assets that are not in `dist/` (for example a previous version's `.deb`), so the
 release only holds the latest build and is never empty if an upload fails.
 
-The FreeBSD package (`freebsd-x86_64`, #1410) is built in a FreeBSD 15.0 VM
-the way the CI check is (`vmactions/freebsd-vm`, rustup's toolchain), with
+The FreeBSD package (`freebsd-x86_64`, #1410) is built in a FreeBSD 14.4 VM
+the way the CI check is (`vmactions/freebsd-vm`, rustup's toolchain). FreeBSD
+14.4 is currently the oldest supported 14.x release. Keep using the oldest
+supported 14.x release as it changes, and move the build baseline to 15 only
+after FreeBSD 14 support ends (2028-11-30).
+The exact binary is then checked in a FreeBSD 15.0 VM for shared-library
+resolution and argument parsing. The build uses
 `cargo build --profile "$BUILD_PROFILE" --locked` and only `test-build` for
 `isolated`. Cargo's target directory is kept outside the synced sources, so
 `copyback` brings back the binary alone. In the VM the job checks that the
@@ -472,8 +477,9 @@ from `pkg which`; base system libraries left out) are exactly `LINKED_PKGS`
 in the job. It then checks that the packages named for what is loaded at run
 time exist (`vulkan-loader` with `libvulkan.so.1`, `libheif`,
 `xdg-desktop-portal`, `xdg-desktop-portal-gtk`) and runs
-`cayenchat translate --help`, which loads the libraries and parses the
-arguments without a display. The archive is made outside the VM:
+`cayenchat translate --help` in both VMs, which loads the libraries and parses
+the arguments without a display. CI's `freebsd-check` uses the same 14.4 build
+baseline. The archive is made outside the VM:
 `cayenchat-<version>-freebsd-x86_64.tar.xz` (or the Test Build name) holds one
 directory of that name with `cayenchat`, `locales/`, the `.deb`'s desktop file
 and SVG icon, the license files below and `README.txt`, which the job writes

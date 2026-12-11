@@ -575,15 +575,15 @@ jobs:
       - name: Build and check in a FreeBSD VM
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
-          release: "15.0"
+          # Use the oldest supported FreeBSD 14 release as the ABI baseline.
+          release: "14.4"
           usesh: true
           # Fat LTO (the dist profile) needs more than the default 6 GB.
           mem: "12288"
           copyback: true
           envs: BUILD_PROFILE FEATURES LINKED_PKGS
           prepare: |
-            # The pkg `rust` is built for a newer FreeBSD than the 15.0 VM
-            # (its cargo needs libc FBSD_1.9), so take the toolchain from rustup.
+            # Use rustup's toolchain so its host binaries match this VM.
             pkg install -y curl ca_root_nss pkgconf cmake libxcb libxkbcommon wayland fontconfig freetype2
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           run: |
@@ -626,6 +626,28 @@ jobs:
             mkdir -p freebsd-out
             cp "$BIN" freebsd-out/
 
+      # Check that the exact FreeBSD 14.4 binary also resolves its shared
+      # libraries and reaches argument parsing on FreeBSD 15.
+      - name: Check FreeBSD 14 binary on FreeBSD 15
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        with:
+          release: "15.0"
+          usesh: true
+          copyback: false
+          prepare: |
+            pkg install -y libxcb libxkbcommon vulkan-loader
+          run: |
+            set -eu
+            BIN=freebsd-out/cayenchat
+            file "$BIN"
+            file "$BIN" | grep -q 'ELF 64-bit LSB .*x86-64.*FreeBSD'
+            ldd "$BIN"
+            if ldd "$BIN" | grep -q 'not found'; then
+              echo '::error::A shared library required by the FreeBSD 14 binary is missing on FreeBSD 15'
+              exit 1
+            fi
+            "$BIN" translate --help
+
       - name: Package
         shell: bash
         run: |
@@ -641,7 +663,8 @@ jobs:
           cat > "$PACKAGE/README.txt" <<EOF_README
           CayenChat for FreeBSD x86_64 (${PACKAGE})
 
-          Built on FreeBSD 15.0 for FreeBSD 15. It has not yet been tried on a
+          Built on FreeBSD 14.4 as the supported FreeBSD 14 ABI baseline. The
+          same binary is checked on FreeBSD 15. It has not yet been tried on a
           real FreeBSD machine; please report what you find at
           https://github.com/koshian/cayenchat/issues
           The local translation is not included (it does not build on FreeBSD yet).
