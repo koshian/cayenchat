@@ -1061,6 +1061,23 @@ fn read_more(file: &mut std::fs::File, limit: usize, bytes: &mut Vec<u8>) -> Res
         .map_err(|error| error.kind().to_string())
 }
 
+/// Copies exactly the length recorded at open time. A shorter read means the
+/// source changed during the snapshot and must not produce a sendable file.
+fn snapshot_file(source: &mut impl std::io::Read, len: u64) -> Result<std::fs::File, String> {
+    use std::io::{Read, Seek};
+
+    let mut snapshot = tempfile::tempfile().map_err(|error| error.kind().to_string())?;
+    let copied = std::io::copy(&mut (&mut *source).take(len), &mut snapshot)
+        .map_err(|error| error.kind().to_string())?;
+    if copied != len {
+        return Err("unexpected end of file".into());
+    }
+    snapshot
+        .rewind()
+        .map_err(|error| error.kind().to_string())?;
+    Ok(snapshot)
+}
+
 /// Reads the one file in `paths` for a chat draft: an image into memory, as
 /// [`file_attachment`] does, and any other file only opened, to be streamed
 /// when it is sent. Whether it is an image is told by its content, read no
@@ -1070,7 +1087,7 @@ pub(crate) fn file_outgoing(
     paths: &[PathBuf],
     source: AttachmentSource,
 ) -> Result<Result<Outgoing, AttachmentError>, FileReadError> {
-    use std::io::{Read, Seek};
+    use std::io::Seek;
     let [path] = paths else {
         return Err(if paths.is_empty() {
             FileReadError::NoFile
@@ -1099,15 +1116,7 @@ pub(crate) fn file_outgoing(
         .map_err(|error| FileReadError::Io(error.kind().to_string()))?;
     // Work from a private snapshot so the preview/classification and the
     // bytes sent after confirmation cannot diverge if the original changes.
-    let mut file =
-        tempfile::tempfile().map_err(|error| FileReadError::Io(error.kind().to_string()))?;
-    let copied = std::io::copy(&mut (&mut source_file).take(len), &mut file)
-        .map_err(|error| FileReadError::Io(error.kind().to_string()))?;
-    if copied != len {
-        return Err(FileReadError::Io("unexpected end of file".into()));
-    }
-    file.rewind()
-        .map_err(|error| FileReadError::Io(error.kind().to_string()))?;
+    let mut file = snapshot_file(&mut source_file, len).map_err(FileReadError::Io)?;
     bytes.clear();
     read_more(&mut file, SNIFF_BYTES, &mut bytes).map_err(FileReadError::Io)?;
     if ImageFormat::sniff(&bytes).is_some() {
@@ -2001,6 +2010,13 @@ mod tests {
         file.reader().unwrap().read_to_end(&mut sent).unwrap();
         assert_eq!(sent, original);
         assert_eq!(sent.len() as u64, file.len);
+    }
+
+    #[test]
+    fn a_short_file_cannot_become_a_sendable_snapshot() {
+        let mut source = std::io::Cursor::new(b"short".as_slice());
+        let error = super::snapshot_file(&mut source, 10).unwrap_err();
+        assert_eq!(error, "unexpected end of file");
     }
 
     #[gpui::test]
