@@ -17,6 +17,16 @@ Issue #1439（親 #1428 の 3/3）の設計記録。根拠となる PoC と互�
 - GPU build は同一 revision の llama.cpp source から CPU module と GPU module を作る。module だけを別の llama.cpp revision で作らない。CMake options は記録し、Linux module に build-directory RUNPATH を残さない。互換条件は matrix spec の「再利用キーに入れる固定条件」をそのまま使う。
 - module が CPU 本体と安全にロードできることを確認できない OS/arch は artifact を公開しない。GitHub-hosted runner が SDK または実 GPU を持たない場合、ビルド成功を実機確認と扱わず、実機検証手順を記録して成果物を experimental と表示する。
 
+## C++ core の扱いと Rust binding
+
+ここでいう C++ core は、本体がリンクする llama.cpp（`dynamic-backends` 採用時は `libllama`・`libggml`・`libggml-base` と必須の CPU module、現行は静的リンクの llama.cpp）を指す。
+
+- **GPU module は通常 CI から切り離せ、Rust binding の変更は要らない。** 固定版 llama-cpp-rs（commit `0364f5da1c6a6ee37f507031f116ce4a09b28594`）のまま、`dynamic-backends` の本体に別 CMake build の module をロードできた（#1437 の実測、Linux x86_64）。
+- **C++ core はこの設計では通常 CI から切り離さない。** beta/Test Build/release の build は従来どおり `llama-cpp-sys-2` の build script が固定版同梱の llama.cpp を CMake でビルドする。固定版の build.rs は常に同梱ソースを CMake でビルドし（`config.build()`）、ビルド済みの `libllama` を指定してリンクする入力を持たない（コード読み）。`system-ggml` feature（`LLAMA_USE_SYSTEM_GGML=ON`）は外部の ggml を `find_package(ggml)` で使うが、`libllama` は毎回ビルドする。`dynamic-backends` の CPU variant や `GGML_BACKEND_DIR` との組み合わせは確かめていない（未検証）。FFI binding は生成済みのファイルを使うため、build 時に bindgen や libclang は要らない。毎回のコストは C++ のビルドだけである。
+- C++ core まで切り離すには binding の変更が要る。build.rs に、ビルド済み core の場所を受け取り CMake build を飛ばす入力を足す。これは #1437 の選択肢 C の拡張で、上流への提案か fork になる。その場合は core もこの spec の互換キー・manifest・checksum の対象になる。短縮できるのは matrix の測定で `llama-cpp-sys-2` の build script 150.0 s（現行構成）または 170.9 s（14 variant）で、クリーンビルド全体 351.5 s のクリティカルパス上にある。固定版の更新と上流の採否に依存するため、この設計の前提にしない。通常 build の時間が問題になった場合は、binding を変えない cargo build キャッシュ（`target` の再利用など）と比べてから決める。matrix の再利用ビルドでは `llama-cpp-sys-2` は再ビルドされなかった。
+- **採用する binding 方針は #1437 の選択肢 A。** 固定版の `llama-cpp-2` に `dynamic-backends` feature を足し、同じ rev の `llama-cpp-sys-2` を直接の依存に加える。binding のソースと固定版は変えない。必要な変更は CayenChat 側（`cayenchat-translate`）にある。`ggml_backend_reg_count()` が 0 なら `LlamaBackend::init` を呼ばない。manifest で照合したファイルだけを sys 関数 `ggml_backend_load(path)` で個別にロードする。これで `load_backends_from_path` の非 UTF-8 パスでの panic とディレクトリ走査も避けられる。選択肢 C の上流修正は A の回避コードを減らす改善として、必要になった時点で検討する。B（本体 build ごとに GPU SDK が要る）と D（本体が GPU runtime にリンクする）は採らない。
+- target ごとの制約: Windows ARM64 では固定版の `dynamic-backends` がビルドできない（matrix）。binding を変えない方針のもとでは、Windows ARM64 は現行の静的リンクのままとし、GPU module を提供しない。`GGML_BACKEND_DL=ON` を環境変数で渡す回避は未検証で、成立を確かめるまで採らない。FreeBSD は #1377 の後に再検討する。
+
 ## 再利用成果物、互換キー、再生成
 
 - 成果物は同一 key のものを immutable artifact として永続保管し、beta/Test Build/release の build は key から取得して再ビルドを省略する。通常配布物への取り込みは、対象 OS/arch と runtime 条件を明記できる場合に限る。GitHub Actions の短期 run artifact は永続保管先にしない。将来の実装ではバージョン付き GitHub Release asset または同等の永続保管を使い、削除・差し替えを避ける。
@@ -35,6 +45,6 @@ Issue #1439（親 #1428 の 3/3）の設計記録。根拠となる PoC と互�
 ## 既存 Issue との接続
 
 - [Issue #1392](https://github.com/koshian/cayenchat/issues/1392) は Translator の選択 backend と実動 backend、GPU 初期化失敗時の CPU fallback を実装する。CPU backend を常に利用可能とし、信頼した backend directory からのロードに必要な境界を提供する。
-- [Issue #1393](https://github.com/koshian/cayenchat/issues/1393) は設定と通常配布を仕上げる。通常 workflow は GPU SDK/module build から独立させ、CPU 標準 package と macOS Metal、手動 GPU artifact workflow、manifest/key/checksum による成果物再利用をこの spec に沿って実装する。CUDA/ROCm は runtime 前提とライセンス確認を満たす独立 package に限定する。
+- [Issue #1393](https://github.com/koshian/cayenchat/issues/1393) は設定と通常配布を仕上げる。通常 workflow は GPU SDK/module build から独立させ、CPU 標準 package と macOS Metal、手動 GPU artifact workflow、manifest/key/checksum による成果物再利用をこの spec に沿って実装する。CUDA/ROCm は runtime 前提とライセンス確認を満たす独立 package に限定する。Rust binding は固定版のまま選択肢 A で実装し、C++ core は通常 build で従来どおりビルドする（上の「C++ core の扱いと Rust binding」）。Windows ARM64 は静的リンクを維持する。
 
 workflow・配布物・コードへの反映は後続の実装とレビューを経て行う。この spec の提案だけでは GPU backend の実機サポートを宣言しない。
