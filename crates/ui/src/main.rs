@@ -11731,9 +11731,10 @@ fn main() {
             });
             // AppKit targets the key window (which can be a settings or About
             // window); its performClose: follows the same should-close path as
-            // the red button. Defer until action dispatch has finished.
+            // the red button. GPUI schedules it after the action update releases
+            // its AppCell borrow, then rechecks which window is key.
             cx.on_action(|_: &CloseWindow, cx| {
-                cx.defer(|cx| cx.perform_close_on_key_window());
+                cx.perform_close_on_key_window();
             });
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

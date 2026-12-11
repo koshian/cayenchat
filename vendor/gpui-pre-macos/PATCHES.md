@@ -35,7 +35,10 @@ app, the Japanese-titled Window menu lists the windows.
 `performClose:` when its `WindowKind` is `Normal` or `Floating`. This targets
 the key window rather than GPUI's `active_window()` (which uses `mainWindow`)
 and sends the request through AppKit's `windowShouldClose:` callback, preserving
-the application's save and confirmation checks. Dialogs and popups are ignored.
+the application's save and confirmation checks. It dispatches the request to
+the main queue so the GPUI action update releases its `AppCell` borrow first,
+then rechecks the key window. Both regular windows and panels are recognized;
+dialogs and popups are ignored.
 
 Not compiled on Linux; check on macOS that Cmd+W from settings, translation,
 About and the main window matches the red close button, including save failures

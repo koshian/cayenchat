@@ -1171,7 +1171,7 @@ impl MacWindow {
             let metal_frames = MetalFrameSource::is_available().then(Rc::<MetalFrames>::default);
             let state = Rc::new(Mutex::new(MacWindowState {
                 handle,
-                kind,
+                kind: kind.clone(),
                 foreground_executor,
                 background_executor,
                 native_window,
@@ -1417,10 +1417,17 @@ impl MacWindow {
     }
 
     pub fn perform_close_on_key_window() {
+        // `performClose:` invokes GPUI's should-close callback synchronously. Schedule it after
+        // the current action update has released its AppCell borrow, then select the key window
+        // again so a changed focus or a closed window cannot leave us with a stale target.
+        DispatchQueue::main().exec_async_f(ptr::null_mut(), perform_close_on_key_window);
+    }
+
+    fn perform_close_on_key_window(_: *mut c_void) {
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let key_window: *mut AnyObject = msg_send![app, keyWindow];
-            if key_window.is_null() || !msg_send![key_window, isKindOfClass: WINDOW_CLASS] {
+            if key_window.is_null() || !is_gpui_window(key_window) {
                 return;
             }
             let window_state = get_window_state(&*key_window);
