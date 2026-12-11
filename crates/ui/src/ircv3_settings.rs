@@ -779,7 +779,11 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) {
         match configured {
-            Ok((UploaderReadiness::Ready { .. }, Some(_))) => {
+            Ok(crate::image_upload::ConfiguredUploader {
+                readiness: UploaderReadiness::Ready { .. },
+                uploader: Some(_),
+                ..
+            }) => {
                 self.open_avatar_editor(profile, attachment.bytes.clone(), attachment.source, cx);
             }
             Ok(_) => self.warn_avatar_upload(Key::Ircv3AvatarUploadNeedsSetup, None, cx),
@@ -855,9 +859,10 @@ impl SettingsWindow {
         registers: bool,
         cx: &mut Context<Self>,
     ) {
-        let checked = configured.and_then(|(readiness, uploader)| {
-            let attachment = acceptable_attachment(Ok(attachment), uploader.as_ref(), &self.i18n)?;
-            Ok((attachment, readiness, uploader))
+        let checked = configured.and_then(|configured| {
+            let attachment =
+                acceptable_attachment(Ok(attachment), configured.uploader.as_ref(), &self.i18n)?;
+            Ok((attachment, configured.readiness, configured.uploader))
         });
         let (attachment, readiness, uploader) = match checked {
             Ok(checked) => checked,
@@ -2193,7 +2198,11 @@ mod avatar_editor_upload_tests {
                 form.offer_avatar_upload(
                     editor.profile.clone(),
                     attachment.unwrap(),
-                    Ok((readiness, Some(uploader))),
+                    Ok(crate::image_upload::ConfiguredUploader {
+                        readiness,
+                        uploader: Some(uploader),
+                        filehost: None,
+                    }),
                     registers,
                     cx,
                 );

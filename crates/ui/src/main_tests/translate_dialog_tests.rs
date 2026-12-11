@@ -957,7 +957,7 @@ fn a_program_translates_through_the_real_socket_and_closing_it_removes_it(cx: &m
         settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
         calls.clone(),
     );
-    let directory = tempfile::tempdir().unwrap();
+    let directory = crate::support::tempdir().unwrap();
     let path = directory.path().join("ipc").join("translate.sock");
     chat.update(cx, |chat, cx| chat.listen_translate_ipc(&path, cx));
     // The door opens on its own thread.
@@ -1013,7 +1013,7 @@ fn a_second_panel_request_through_the_socket_within_the_interval_is_refused(
         settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
         calls.clone(),
     );
-    let directory = tempfile::tempdir().unwrap();
+    let directory = crate::support::tempdir().unwrap();
     let path = directory.path().join("ipc").join("translate.sock");
     chat.update(cx, |chat, cx| chat.listen_translate_ipc(&path, cx));
     for _ in 0..1000 {

@@ -167,7 +167,10 @@ get the bytes and the name as they are. The same function holds every provider
 to `max_bytes` on the bytes about to be sent, since a PNG made from a BMP or
 TIFF can be larger than the original (`UploadError::TooLarge`, shown as the
 usual size message).
-`post_filehost` sends raw bytes with `Content-Type`, `Content-Disposition`,
+`post_filehost` sends raw bytes with `Content-Type`, `Content-Disposition` (an
+ASCII `filename` fallback and UTF-8 `filename*`, percent-encoding the original
+name so quotes, non-ASCII characters and control characters cannot split the
+header),
 and `Content-Length`; it requires HTTPS and a 201 response with exactly one
 `Location`. Before `Url::join` can repair it, that value must pass
 `model::uri::is_https_reference`: a non-empty RFC 3986 reference that is
@@ -183,7 +186,41 @@ ranges admits nothing; without the header the upload goes ahead. Redirects are d
 certificate verification stays enabled, and the endpoint resolver permits only
 public IP addresses. Requests are bounded by `MAX_ATTACHMENT_BYTES`. The call
 blocks, and the endpoint must pass `publishable_url`, which allows only the
-default port.
+default port (`is_filehost_endpoint`, which the settings also use to warn
+about a manual endpoint). An optional `FileHostCredential` adds an
+`Authorization` header (Basic per RFC 7617, Bearer per RFC 6750) to the
+OPTIONS and the POST; a user name with a colon or a control character, or a
+token outside the `b64token` syntax, is turned away before any connection,
+and no error or `Debug` output contains the secret. Certificate verification
+never follows the IRC connection's `verify_tls_certificates` (D119).
+The UI's per-server **Prefer FILEHOST for images** choice uses that
+connection's manual or currently announced endpoint when one exists. The
+connection's announcement is cleared when it ends, closes or a replacement starts.
+The confirmation holds for the connection state it was offered in: the
+session's generation, whether it had an IRC connection, and the FILEHOST plan.
+A connection that ends, whether closed by the user or by the server, starts or
+is replaced, or a destination that changes or is withdrawn, ends it, for a
+manual endpoint as for an announced one. On confirming, the UI checks this,
+then reads the plan's credential from the store (none is held while the dialog
+is open, so one removed meanwhile is not sent and the upload stops with the
+missing-credential message), and checks again before it saves an approval or
+sends. A confirmation that no longer holds approves and sends nothing: the
+original attachment is offered again against the current plan. Other
+connections do not affect it. An
+unannounced or disabled FILEHOST leaves the existing ImgBB path available.
+A FILEHOST failure is reported as that failure and is never retried at another
+host. The image confirmation shows the endpoint and whether credentials will
+be sent; confirming an unapproved announced endpoint records approval for that
+endpoint and authentication identity. Metadata removal defaults on and can be
+turned off for this upload alone. When off, FILEHOST receives the original
+image bytes, format and name. `Attachment::image` keeps the name as given,
+control characters included; the dialog shows it through
+`display::shown_line` and the HTTP layer encodes it as above. A file name that
+is not valid UTF-8 is read with `to_string_lossy`, so its invalid bytes reach
+the host as U+FFFD: `filename*` carries UTF-8 only. When on, `strip::strip_metadata` is the gate: it
+removes metadata from supported formats, converts BMP/TIFF using the bounded
+`media` decoder, and refuses unsupported or malformed formats before the
+request. FILEHOST uploads do not use the ImgBB resize settings.
 `strip::strip_metadata` (#1277, #1278,
 #1279, #1289) removes metadata from JPEG, PNG, WebP and GIF without re-encoding,
 and from BMP and TIFF by converting them
@@ -2296,6 +2333,8 @@ Secrets are addressed by `SecretKey`, whose names come from stable internal
 IDs: `connection/<profile-id>/server-password`,
 `connection/<profile-id>/sasl-password`,
 `connection/<profile-id>/sasl-key` (the SASL ECDSA private key, D072),
+`connection/<profile-id>/filehost-basic` and
+`connection/<profile-id>/filehost-bearer` (manual FILEHOST credentials),
 `connection/<profile-id>/channel-key/<channel>` (D052) and
 `uploader/<provider-id>/<account>/credential`. Profile IDs are the existing
 `ircnet`, `ircnet-ipv6` and legacy `custom-N` IDs remain unchanged. New custom
@@ -2309,7 +2348,15 @@ bytes, are dropped. The settings file records only the backend choice
 store (`server_saved`, `sasl_saved`, and `sasl_key_saved` for the SASL key;
 the old `remember_passwords` counts as both passwords). Settings shows the saved state from the note, so opening it, picking or
 adding a server never reads the store (D068); a connection reads the store and
-corrects the note.
+corrects the note. The manual FILEHOST Basic password and Bearer token have
+the same kind of notes (`filehost.basic_saved`, `filehost.bearer_saved`) and
+the same Save, Change and Delete buttons on the Connection tab, without the
+"save password" box: they are not used to connect, so only a registered
+server can save them. Removing a profile deletes them with its other
+secrets, and a backend switch moves them (`connection_secret_keys`). The
+profile's FILEHOST mode, manual URL, Basic user name and approval are in the
+settings file (D119); the settings window takes the approval over from the
+file, as it does the notes, since only an upload writes it.
 
 **Threads (D087, #640).** The UI thread never calls the store. Every read,
 write, deletion, probe and backend copy is a job for `ui::secrets::run`, which
@@ -2551,7 +2598,8 @@ image paste (draft TextInput propagates image-only Paste)   file drop on draft r
              confirm -> UploadJob (once) ; finish -> InsertLink | Failed | Ignored
                           |
                           v   (IRC only)
-           upload::ExternalUploader (background executor, blocking HTTPS)
+           upload::ExternalUploader (background executor, blocking HTTPS;
+             ImgBB, or this connection's FILEHOST)
                           |
                           v
            link inserted at the originating draft's cursor; never sent
@@ -2657,7 +2705,8 @@ media::cache::PreviewCache  (one per app: dedupe, bounded queue/in-flight,
         v
 GPUI background executor: media::load_thumbnail
         |   Fetcher (HttpFetcher: checked redirects, public addresses only)
-        |   decode: sniff, header dimensions, capped decode, resize, BGRA
+        |   decode: sniff, header dimensions, capped decode, resize, BGRA,
+        |   alpha bleed (not for wallpapers, #1303)
         v
 ui::previews: RenderImage in the cache; the row draws `img` below its text;
 evicted images are removed from the GPU sprite atlas (Window::drop_image)

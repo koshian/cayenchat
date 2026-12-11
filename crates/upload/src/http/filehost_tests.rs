@@ -166,13 +166,39 @@ fn upload(
     content_type: &str,
     check_accept_post: bool,
 ) -> Result<String, UploadError> {
+    upload_as(agent, content_type, check_accept_post, None)
+}
+
+fn upload_as(
+    agent: &ureq::Agent,
+    content_type: &str,
+    check_accept_post: bool,
+    credential: Option<&FileHostCredential>,
+) -> Result<String, UploadError> {
+    upload_named_as(
+        agent,
+        content_type,
+        check_accept_post,
+        credential,
+        "a\"b.bin",
+    )
+}
+
+fn upload_named_as(
+    agent: &ureq::Agent,
+    content_type: &str,
+    check_accept_post: bool,
+    credential: Option<&FileHostCredential>,
+    filename: &str,
+) -> Result<String, UploadError> {
     post_filehost_request(
         agent,
         &url::Url::parse(ENDPOINT).unwrap(),
         b"\0raw\xffbody",
         content_type,
-        "a\"b.bin",
+        filename,
         check_accept_post,
+        credential,
     )
 }
 
@@ -206,7 +232,8 @@ fn filehost_requires_a_public_https_endpoint_before_network_access() {
                 b"raw",
                 "application/octet-stream",
                 "file.bin",
-                false
+                false,
+                None
             )
             .is_err()
         );
@@ -238,11 +265,70 @@ fn raw_post_sends_exact_bytes_and_resolves_a_relative_location() {
     assert_eq!(post.header("Content-Type"), Some("image/jpeg"));
     assert_eq!(
         post.header("Content-Disposition"),
-        Some("attachment; filename=\"a_b.bin\"")
+        Some("attachment; filename=\"a_b.bin\"; filename*=UTF-8''a%22b.bin")
     );
     assert_eq!(post.header("Content-Length"), Some("9"));
     assert_eq!(post.header("Authorization"), None);
     assert_eq!(post.body, b"\0raw\xffbody");
+}
+
+#[test]
+fn raw_post_preserves_quoted_and_non_ascii_filename_in_filename_star() {
+    let (fixture, server) = serve(&[created("https://cdn.example/f/1")]);
+    let result = upload_named_as(
+        &trusted_agent(fixture),
+        "image/png",
+        false,
+        None,
+        "a\"猫.png",
+    );
+    assert_eq!(result.unwrap(), "https://cdn.example/f/1");
+    let requests = requests(server);
+    assert_eq!(
+        requests[0].header("Content-Disposition"),
+        Some("attachment; filename=\"a__.png\"; filename*=UTF-8''a%22%E7%8C%AB.png")
+    );
+    assert_eq!(requests[0].body, b"\0raw\xffbody");
+}
+
+/// An image read as a file is sent as `FileHostUploader` sends it: the
+/// receiver decodes the name it was read with, tab included, and gets the
+/// same bytes and type.
+#[test]
+fn an_attachment_keeps_its_name_type_and_bytes_on_the_wire() {
+    use cayenchat_model::attachment::{Attachment, AttachmentSource};
+    let name = "a\tb\"猫.png";
+    let png = b"\x89PNG\r\n\x1a\n\0rest\xff".to_vec();
+    let attachment = Attachment::image(Some(name), png.clone(), AttachmentSource::Drop).unwrap();
+    let (fixture, server) = serve(&[created("https://cdn.example/f/1")]);
+    let result = post_filehost_request(
+        &trusted_agent(fixture),
+        &url::Url::parse(ENDPOINT).unwrap(),
+        &attachment.bytes,
+        attachment.format.media_type(),
+        &attachment.name,
+        false,
+        None,
+    );
+    assert_eq!(result.unwrap(), "https://cdn.example/f/1");
+    let requests = requests(server);
+    let disposition = requests[0].header("Content-Disposition").unwrap();
+    let encoded = disposition.split("filename*=UTF-8''").nth(1).unwrap();
+    let mut decoded = Vec::new();
+    let mut bytes = encoded.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let hex = [bytes.next().unwrap(), bytes.next().unwrap()];
+            let hex = std::str::from_utf8(&hex).unwrap();
+            decoded.push(u8::from_str_radix(hex, 16).unwrap());
+        } else {
+            decoded.push(byte);
+        }
+    }
+    assert_eq!(String::from_utf8(decoded).unwrap(), name);
+    assert!(!disposition.contains('\t'), "{disposition}");
+    assert_eq!(requests[0].header("Content-Type"), Some("image/png"));
+    assert_eq!(requests[0].body, png);
 }
 
 #[test]
@@ -271,7 +357,7 @@ fn a_type_outside_accept_post_is_not_sent() {
 }
 
 /// Without the check, only the POST goes; a refusal (here for want of
-/// authentication, which this part never sends) is an error.
+/// authentication, none being given) is an error.
 #[test]
 fn without_the_check_only_the_post_goes_and_a_refusal_is_an_error() {
     let (fixture, server) = serve(&[
@@ -285,6 +371,89 @@ fn without_the_check_only_the_post_goes_and_a_refusal_is_an_error() {
     assert_eq!(requests.len(), 1);
     assert!(requests[0].head.starts_with("POST "));
     assert_eq!(requests[0].header("Authorization"), None);
+}
+
+/// A Basic credential goes with the OPTIONS and the POST, encoded as RFC
+/// 7617 says, and a refusal does not repeat it in the error.
+#[test]
+fn basic_credentials_go_with_both_requests_and_stay_out_of_errors() {
+    let (fixture, server) = serve(&[
+        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ]);
+    let credential = FileHostCredential::Basic {
+        username: "Aladdin".into(),
+        password: Secret::new("open sesame"),
+    };
+    let error = upload_as(
+        &trusted_agent(fixture),
+        "application/octet-stream",
+        true,
+        Some(&credential),
+    )
+    .unwrap_err();
+    for shown in [
+        error.to_string(),
+        format!("{error:?}"),
+        format!("{credential:?}"),
+    ] {
+        assert!(!shown.contains("open sesame"), "{shown}");
+        assert!(!shown.contains("QWxhZGRpbjpvcGVuIHNlc2FtZQ"), "{shown}");
+    }
+    for request in requests(server) {
+        assert_eq!(
+            request.header("Authorization"),
+            Some("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==")
+        );
+    }
+}
+
+#[test]
+fn a_bearer_token_is_sent_as_is() {
+    let (fixture, server) = serve(&[created("https://cdn.example/f/1")]);
+    let credential = FileHostCredential::Bearer(Secret::new("mF_9.B5f-4.1JqM/+~=="));
+    let result = upload_as(
+        &trusted_agent(fixture),
+        "application/octet-stream",
+        false,
+        Some(&credential),
+    );
+    assert_eq!(result.unwrap(), "https://cdn.example/f/1");
+    let requests = requests(server);
+    assert_eq!(
+        requests[0].header("Authorization"),
+        Some("Bearer mF_9.B5f-4.1JqM/+~==")
+    );
+}
+
+/// What cannot be one header value is turned away before any connection,
+/// without naming it.
+#[test]
+fn credentials_that_could_split_the_header_are_not_sent() {
+    let bad = [
+        FileHostCredential::Basic {
+            username: "a:b".into(),
+            password: Secret::new("p"),
+        },
+        FileHostCredential::Basic {
+            username: "a".into(),
+            password: Secret::new("p\r\nX-Evil: 1"),
+        },
+        FileHostCredential::Bearer(Secret::new("tok en")),
+        FileHostCredential::Bearer(Secret::new("tok\r\nX-Evil: 1")),
+        FileHostCredential::Bearer(Secret::new("=")),
+        FileHostCredential::Bearer(Secret::new("")),
+    ];
+    // No fixture is listening: a request would fail as a network error.
+    let agent = filehost_agent(PublicResolver, RootCerts::WebPki);
+    for credential in &bad {
+        let error =
+            upload_as(&agent, "application/octet-stream", true, Some(credential)).unwrap_err();
+        assert!(
+            matches!(&error, UploadError::Rejected(message) if message == "invalid upload credentials"),
+            "{error:?}"
+        );
+    }
 }
 
 #[test]

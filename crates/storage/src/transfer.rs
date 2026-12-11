@@ -136,6 +136,11 @@ fn import_from_bytes(bytes: &[u8]) -> Result<Import, String> {
         server.server_saved = false;
         server.sasl_saved = false;
         server.sasl_key_saved = false;
+        // So do the FILEHOST credentials, and an approval is given on this
+        // computer only, not by the file.
+        server.filehost.basic_saved = false;
+        server.filehost.bearer_saved = false;
+        server.filehost.approval = None;
     }
     if let Some((_, id)) = ids.iter().find(|(old, _)| *old == settings.selected_server) {
         settings.selected_server = id.clone();
@@ -307,6 +312,33 @@ mod tests {
         let without_note = import_from_bytes(value.to_string().as_bytes()).unwrap();
         assert_eq!(without_note.settings.image_upload.token_saved, Some(vec![]));
         assert!(!without_note.settings.image_upload.token_noted("imgbb"));
+    }
+
+    #[test]
+    fn an_import_clears_filehost_notes_and_approval_but_keeps_the_destination() {
+        let mut marked = sample();
+        let filehost = &mut marked.servers[0].filehost;
+        filehost.mode = crate::FileHostMode::Manual;
+        filehost.url = "https://files.example/up".into();
+        filehost.auth = crate::FileHostAuth::Bearer;
+        filehost.username = "alice".into();
+        filehost.basic_saved = true;
+        filehost.bearer_saved = true;
+        filehost.approval = Some(crate::FileHostApproval {
+            endpoint: "https://announced.example/up".into(),
+            auth: crate::FileHostAuth::Basic,
+            username: "alice".into(),
+        });
+        let bytes = serde_json::to_vec(&marked).unwrap();
+        let imported = import_from_bytes(&bytes).unwrap().settings;
+        let filehost = &imported.servers[0].filehost;
+        assert!(!filehost.basic_saved);
+        assert!(!filehost.bearer_saved);
+        assert_eq!(filehost.approval, None);
+        assert_eq!(filehost.mode, crate::FileHostMode::Manual);
+        assert_eq!(filehost.url, "https://files.example/up");
+        assert_eq!(filehost.auth, crate::FileHostAuth::Bearer);
+        assert_eq!(filehost.username, "alice");
     }
 
     #[test]

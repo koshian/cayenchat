@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod chatlog;
 pub mod credentials;
+pub mod filehost;
 pub mod layout;
 pub mod order;
 mod private_file;
@@ -23,6 +24,9 @@ pub use theme_file::{
 };
 
 pub use credentials::{CredentialBackendKind, CredentialError, CredentialStore, Secret, SecretKey};
+pub use filehost::{
+    FileHostApproval, FileHostAuth, FileHostMode, FileHostPlan, FileHostSettings, sasl_http_auth,
+};
 
 const SETTINGS_VERSION: u32 = 15;
 const MIN_SETTINGS_VERSION: u64 = 11;
@@ -1631,6 +1635,11 @@ pub struct ServerProfile {
     /// change; files without it read as empty.
     #[serde(default)]
     pub peer_avatar_url: String,
+    /// The FILEHOST mode, manual endpoint and approval (#1395). The
+    /// credentials are in the store, under `filehost_basic_key` and
+    /// `filehost_bearer_key`.
+    #[serde(default)]
+    pub filehost: FileHostSettings,
     /// Channels whose text uses another encoding than `encoding` or its own
     /// numeric character reference mode, set with `/charset` or in the
     /// channel settings (#680). A setting that is not set follows the
@@ -1697,6 +1706,7 @@ impl ServerProfile {
             ircv3: Ircv3Preferences::default(),
             avatar_url: String::new(),
             peer_avatar_url: String::new(),
+            filehost: FileHostSettings::default(),
             channel_charsets: Vec::new(),
             keyed_channels: Some(Vec::new()),
             early_keyed_channels: Vec::new(),
@@ -2575,6 +2585,8 @@ impl Settings {
                     server.server_password_key(),
                     server.sasl_password_key(),
                     server.sasl_key_key(),
+                    server.filehost_basic_key(),
+                    server.filehost_bearer_key(),
                 ]
                 .into_iter()
                 .chain(server.channel_key_secret_keys())
@@ -2658,6 +2670,8 @@ impl Settings {
                     || s.server_password_saved()
                     || s.sasl_password_saved()
                     || s.sasl_key_saved
+                    || s.filehost.basic_saved
+                    || s.filehost.bearer_saved
             });
             self.servers.sort_by_key(is_preset);
         }
@@ -2669,6 +2683,7 @@ impl Settings {
                 server.verify_tls_certificates = true;
             }
             server.clean_channel_charsets();
+            server.filehost.clean();
             server.clean_keyed_channels();
         }
         // The server that versions 11–12 connected with: the saved selection,

@@ -198,7 +198,7 @@ pub fn load_thumbnail_confirmed(
     if cancel.is_cancelled() {
         return Err(LoadError::Cancelled);
     }
-    decode::thumbnail(&bytes, limits, cancel)
+    decode::thumbnail(&bytes, limits, cancel).map(decode::bleed_alpha)
 }
 
 /// Avatar originals kept for resizing are at most this many bytes...
@@ -268,7 +268,7 @@ pub fn load_avatar_thumbnail(
     if cancel.is_cancelled() {
         return Err(LoadError::Cancelled);
     }
-    decode::thumbnail(&bytes, limits, cancel)
+    decode::thumbnail(&bytes, limits, cancel).map(decode::bleed_alpha)
 }
 
 #[cfg(test)]
@@ -293,6 +293,98 @@ mod tests {
         };
         assert_eq!(source(Limits::default()), (4096 * 4096, 8192, 48 << 20));
         assert_eq!(source(Limits::avatar(32)), (2048 * 2048, 4096, 24 << 20));
+    }
+
+    /// #1303: a white rectangle on transparent black, its edges on the
+    /// thumbnail's pixel boundaries (so shrinking mixes nothing, #1296), drawn
+    /// at half the thumbnail's size the way GPUI does at 1× (straight alpha,
+    /// colour and alpha interpolated apart), keeps white edges.
+    #[test]
+    fn thumbnails_drawn_smaller_keep_the_colour_of_edges_on_transparency() {
+        let png = |width: u32, height: u32, inside: [std::ops::Range<u32>; 2]| {
+            let image = image::RgbaImage::from_fn(width, height, |x, y| {
+                image::Rgba(
+                    [if inside[0].contains(&x) && inside[1].contains(&y) {
+                        255
+                    } else {
+                        0
+                    }; 4],
+                )
+            });
+            let mut bytes = Vec::new();
+            image
+                .write_to(&mut std::io::Cursor::new(&mut bytes), ImageFormat::Png)
+                .unwrap();
+            bytes
+        };
+        // The preview is 400×200 and the avatar 32×32, the rectangle starting
+        // on an odd thumbnail pixel.
+        let server = FixtureServer::start(HashMap::from([
+            (
+                "/preview.png".to_string(),
+                Route::image("image/png", png(800, 400, [202..598, 82..318])),
+            ),
+            (
+                "/avatar.png".to_string(),
+                Route::image("image/png", png(128, 128, [36..92, 36..92])),
+            ),
+        ]));
+        let source = |path: &str| MediaRef::Link(url::Url::parse(&server.url(path)).unwrap());
+        let limits = Limits::default();
+        let fetcher = HttpFetcher::for_local_fixture(&limits);
+        let preview = load_thumbnail(
+            &source("/preview.png"),
+            &fetcher,
+            &limits,
+            &CancelFlag::default(),
+        )
+        .unwrap();
+        assert_eq!((preview.width, preview.height), (400, 200));
+        let limits = Limits::avatar(32);
+        let fetcher = HttpFetcher::for_local_fixture(&limits);
+        let avatar = load_avatar_thumbnail(
+            &source("/avatar.png"),
+            &fetcher,
+            &limits,
+            &CancelFlag::default(),
+            &Original::default(),
+        )
+        .unwrap();
+        for thumbnail in [preview, avatar] {
+            let width = thumbnail.width as usize;
+            let pixel = |x: usize, y: usize| &thumbnail.bgra[(y * width + x) * 4..][..4];
+            let mut edges = 0;
+            for y in (0..thumbnail.height as usize - 1).step_by(2) {
+                for x in (0..width - 1).step_by(2) {
+                    let block = [
+                        pixel(x, y),
+                        pixel(x + 1, y),
+                        pixel(x, y + 1),
+                        pixel(x + 1, y + 1),
+                    ];
+                    let alpha: u32 = block.iter().map(|p| u32::from(p[3])).sum();
+                    if alpha == 0 {
+                        continue;
+                    }
+                    if alpha < 4 * 255 {
+                        edges += 1;
+                    }
+                    for channel in 0..3 {
+                        let color: u32 = block.iter().map(|p| u32::from(p[channel])).sum();
+                        assert_eq!(color, 4 * 255, "{width} at {x},{y}: {block:?}");
+                    }
+                }
+            }
+            assert!(edges > 0, "{width}");
+        }
+    }
+
+    #[test]
+    fn own_file_limits_are_fixed_at_the_measured_boundaries() {
+        let limits = Limits::own_file();
+        assert_eq!(limits.max_source_pixels, 8192 * 8192);
+        assert_eq!(limits.max_source_side, 16384);
+        assert_eq!(limits.max_decode_bytes, 256 * 1024 * 1024);
     }
 
     #[test]

@@ -219,6 +219,83 @@ fn a_regular_file_at_the_path_is_not_removed() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_fifo_at_the_lock_path_is_refused_without_blocking() {
+    let directory = tempdir().unwrap();
+    let path = endpoint(directory.path());
+    std::fs::create_dir(path.parent().unwrap()).unwrap();
+    use std::os::unix::ffi::OsStrExt;
+    let mut lock_name = path.file_name().unwrap().to_os_string();
+    lock_name.push(".cayenchat-translate.lock");
+    let lock = path.parent().unwrap().join(lock_name);
+    let lock = std::ffi::CString::new(lock.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(lock.as_ptr(), 0o600) }, 0);
+    assert!(Server::start(&path, Arc::new(Echo(Mutex::default()))).is_err());
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn different_socket_names_in_one_directory_have_independent_locks() {
+    let directory = tempdir().unwrap();
+    let first = directory.path().join("sample.sock");
+    let second = directory.path().join("sample.other");
+    let first_server = Server::start(&first, Arc::new(Echo(Mutex::default()))).unwrap();
+    let second_server = Server::start(&second, Arc::new(Echo(Mutex::default()))).unwrap();
+    assert_eq!(translate(&first, &request("a")).unwrap(), "A");
+    assert_eq!(translate(&second, &request("b")).unwrap(), "B");
+    drop((first_server, second_server));
+    assert!(!first.exists());
+    assert!(!second.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_socket_named_like_the_old_lock_suffix_can_listen() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("other.lock");
+    let server = Server::start(&path, Arc::new(Echo(Mutex::default()))).unwrap();
+    assert_eq!(translate(&path, &request("a")).unwrap(), "A");
+    drop(server);
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn of_two_doors_started_at_once_exactly_one_listens() {
+    use std::sync::Barrier;
+    // Each thread opens the lock file anew. `flock` contends across these
+    // separate open file descriptions even within one process.
+    for _ in 0..50 {
+        let directory = tempdir().unwrap();
+        let path = endpoint(directory.path());
+        let barrier = Arc::new(Barrier::new(2));
+        let starts: Vec<_> = (0..2)
+            .map(|_| {
+                let (path, barrier) = (path.clone(), barrier.clone());
+                thread::spawn(move || {
+                    barrier.wait();
+                    Server::start(&path, Arc::new(Echo(Mutex::default())))
+                })
+            })
+            .collect();
+        let mut servers: Vec<_> = starts
+            .into_iter()
+            .filter_map(|start| start.join().unwrap().ok())
+            .collect();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(translate(&path, &request("a")).unwrap(), "A");
+        drop(servers.pop());
+        assert!(!path.exists());
+        assert!(matches!(
+            translate(&path, &request("x")),
+            Err(ClientError::NotRunning(_))
+        ));
+    }
+}
+
 #[test]
 fn connections_over_the_limit_are_told_busy() {
     use std::sync::atomic::AtomicUsize;

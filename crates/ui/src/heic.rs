@@ -162,6 +162,8 @@ mod tests {
             assert!(within_limits(8064, 6048, bytes_per_pixel));
             assert!(within_limits(8192, 8192, bytes_per_pixel));
             assert!(within_limits(16384, 1, bytes_per_pixel));
+            assert!(within_limits(16384, 4096, bytes_per_pixel));
+            assert!(!within_limits(16384, 4097, bytes_per_pixel));
             assert!(!within_limits(8193, 8192, bytes_per_pixel));
             assert!(!within_limits(16385, 1, bytes_per_pixel));
             assert!(!within_limits(1, 16385, bytes_per_pixel));

@@ -346,6 +346,7 @@ actions!(
         Disconnect,
         Reconnect,
         MinimizeWindow,
+        CloseWindow,
         ZoomWindow,
         ToggleDebug,
         ToggleToolbar,
@@ -726,6 +727,8 @@ fn removed_secret_keys(previous: &Settings, next: &Settings) -> Vec<SecretKey> {
                 (server.server_password_saved(), server.server_password_key()),
                 (server.sasl_password_saved(), server.sasl_password_key()),
                 (server.sasl_key_saved, server.sasl_key_key()),
+                (server.filehost.basic_saved, server.filehost_basic_key()),
+                (server.filehost.bearer_saved, server.filehost_bearer_key()),
             ];
             keys.extend(
                 noted
@@ -5899,6 +5902,7 @@ impl ChatWindow {
             if let Some(session) = self.sessions.get_mut(&network) {
                 session.irc = None;
                 session.join_switch = None;
+                session.filehost = None;
                 // Only a refused password uses them again (taken there).
                 if password_refusal.is_none() {
                     session.sent_secrets = (None, None);
@@ -5940,8 +5944,11 @@ impl ChatWindow {
                     .append_diagnostic_message(network, format!("{arrow} {line}"));
             }
             Event::CaseMapping(mapping) => self.state.set_casemapping(network, mapping),
-            // Uploading to the advertised endpoint comes in a later part (#1328).
-            Event::FileHost(_) => {}
+            Event::FileHost(endpoint) => {
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    session.filehost = endpoint;
+                }
+            }
             Event::TransportConnected => {
                 // A new connection compares names as RFC 1459 until the
                 // server advertises otherwise.
@@ -5949,6 +5956,7 @@ impl ChatWindow {
                     .set_casemapping(network, names::CaseMapping::default());
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.connection_started = None;
+                    session.filehost = None;
                 }
                 self.state
                     .set_status(network, ConnectionStatus::TransportConnected);
@@ -6648,6 +6656,7 @@ impl ChatWindow {
                 }
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.user_accounts.clear();
+                    session.filehost = None;
                 }
                 self.state.end_avatars(network);
                 self.update_own_avatar(network, OwnAvatar::connection_ended);
@@ -11287,6 +11296,8 @@ fn app_menus(
     menus.push(Menu {
         name: i18n.text(Key::MenuWindow).into(),
         items: vec![
+            MenuItem::action(i18n.text(Key::MenuCloseWindow), CloseWindow),
+            MenuItem::separator(),
             MenuItem::action(i18n.text(Key::MenuMinimize), MinimizeWindow),
             MenuItem::action(i18n.text(Key::MenuZoom), ZoomWindow),
         ],
@@ -11550,7 +11561,10 @@ fn fixed_bindings(channel_modifier: ChannelNumberModifier, cx: &App) -> Vec<KeyB
         KeyBinding::new(secondary!("q"), Quit, None),
     ];
     #[cfg(target_os = "macos")]
-    bindings.push(KeyBinding::new(secondary!("m"), MinimizeWindow, None));
+    bindings.extend([
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new(secondary!("m"), MinimizeWindow, None),
+    ]);
 
     for index in 0..10 {
         let digit = (index + 1) % 10;
@@ -11720,6 +11734,13 @@ fn main() {
                         let _ = window.update(cx, |_, window, _| window.zoom_window());
                     }
                 });
+            });
+            // AppKit targets the key window (which can be a settings or About
+            // window); its performClose: follows the same should-close path as
+            // the red button. GPUI schedules it after the action update releases
+            // its AppCell borrow, then rechecks which window is key.
+            cx.on_action(|_: &CloseWindow, cx| {
+                cx.perform_close_on_key_window();
             });
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

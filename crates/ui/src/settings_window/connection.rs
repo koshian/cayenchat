@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The Connection tab as Kit groups (#622): the server, how to sign in, who
-//! you are, the messages, the character encoding, what happens on connect
-//! and the avatars. Each row has a name and a one-sentence description; the
+//! you are, the messages, the character encoding, what happens on connect,
+//! the avatars and the FILEHOST uploads (#1395). Each row has a name and a
+//! one-sentence description; the
 //! switches are `widgets::Switch` (#1237), the dropdowns the Kit's. What the
 //! Kit has no part for (the
 //! password and key controls, the auto-join summary, the
@@ -95,6 +96,11 @@ impl SettingsWindow {
                     self.i18n.text(Key::GroupConnAvatars),
                     None,
                     self.avatar_items(profile, this),
+                ),
+                group(
+                    self.i18n.text(Key::GroupConnFilehost),
+                    None,
+                    self.filehost_items(profile, this),
                 ),
             ]);
         }
@@ -523,6 +529,134 @@ impl SettingsWindow {
         items
     }
 
+    /// Where FILEHOST uploads go and what they carry (#1395). An announced
+    /// endpoint gets only SASL credentials whose kind HTTP has; the manual
+    /// endpoint gets its own, which never go to an announced one.
+    fn filehost_items(&self, profile: &ServerProfile, this: &WeakEntity<Self>) -> Vec<SettingItem> {
+        let i18n = &self.i18n;
+        let settings = &profile.filehost;
+        let modes = FileHostMode::ALL;
+        let mut items = vec![
+            self.index_dropdown(
+                this,
+                Key::FilehostMode,
+                Key::FilehostModeDesc,
+                modes
+                    .iter()
+                    .map(|mode| {
+                        i18n.text(match mode {
+                            FileHostMode::Automatic => Key::FilehostModeAutomatic,
+                            FileHostMode::Manual => Key::FilehostModeManual,
+                            FileHostMode::Disabled => Key::FilehostModeDisabled,
+                        })
+                    })
+                    .collect(),
+                modes
+                    .iter()
+                    .position(|mode| *mode == settings.mode)
+                    .unwrap_or(0),
+                move |this, index, cx| {
+                    if let Some(mode) = modes.get(index) {
+                        this.choose_filehost_mode(*mode, cx);
+                    }
+                },
+            ),
+            self.profile_switch(
+                this,
+                Key::FilehostPreferImages,
+                Key::FilehostPreferImagesDesc,
+                settings.prefer_for_images,
+                |profile, value| profile.filehost.prefer_for_images = value,
+            ),
+            self.profile_switch(
+                this,
+                Key::FilehostStripMetadata,
+                Key::FilehostStripMetadataDesc,
+                settings.strip_image_metadata,
+                |profile, value| profile.filehost.strip_image_metadata = value,
+            ),
+        ];
+        match settings.mode {
+            FileHostMode::Disabled => {}
+            FileHostMode::Automatic => {
+                items.push(self.note_item(this, Key::FilehostAutomaticNote, false));
+                if profile.sasl_enabled
+                    && cayenchat_storage::sasl_http_auth(profile.sasl_mechanism).is_none()
+                {
+                    items.push(self.note_text_item(
+                        this,
+                        i18n.format(
+                            Key::FilehostSaslUnsupported,
+                            &[("mechanism", profile.sasl_mechanism.name())],
+                        ),
+                        true,
+                    ));
+                }
+            }
+            FileHostMode::Manual => {
+                items.push(
+                    self.text_item(this, Key::FilehostUrl, Key::FilehostUrlDesc, |form| {
+                        &form.filehost_url
+                    }),
+                );
+                if !cayenchat_upload::is_filehost_endpoint(settings.url.trim()) {
+                    items.push(self.note_item(this, Key::FilehostUrlInvalid, true));
+                }
+                let auths = FileHostAuth::ALL;
+                items.push(
+                    self.index_dropdown(
+                        this,
+                        Key::FilehostAuth,
+                        Key::FilehostAuthDesc,
+                        auths
+                            .iter()
+                            .map(|auth| {
+                                i18n.text(match auth {
+                                    FileHostAuth::None => Key::FilehostAuthNone,
+                                    FileHostAuth::Basic => Key::FilehostAuthBasic,
+                                    FileHostAuth::Bearer => Key::FilehostAuthBearer,
+                                })
+                            })
+                            .collect(),
+                        auths
+                            .iter()
+                            .position(|auth| *auth == settings.auth)
+                            .unwrap_or(0),
+                        move |this, index, cx| {
+                            if let Some(auth) = auths.get(index) {
+                                this.choose_filehost_auth(*auth, cx);
+                            }
+                        },
+                    ),
+                );
+                match settings.auth {
+                    FileHostAuth::None => {}
+                    FileHostAuth::Basic => items.extend([
+                        self.text_item(
+                            this,
+                            Key::FilehostUsername,
+                            Key::FilehostUsernameDesc,
+                            |form| &form.filehost_username,
+                        ),
+                        self.credential_item(
+                            this,
+                            Credential::FileHostBasic,
+                            Key::FilehostBasicPassword,
+                            Key::FilehostBasicPasswordDesc,
+                        ),
+                    ]),
+                    FileHostAuth::Bearer => items.push(self.credential_item(
+                        this,
+                        Credential::FileHostBearer,
+                        Key::FilehostBearerToken,
+                        Key::FilehostBearerTokenDesc,
+                    )),
+                }
+            }
+        }
+        items
+    }
+
     /// The nickname, the nicknames to fall back on, the USER and real name.
     fn identity_items(&self, profile: &ServerProfile, this: &WeakEntity<Self>) -> Vec<SettingItem> {
         let collisions = NickCollision::ALL;
@@ -836,7 +970,12 @@ impl SettingsWindow {
                 .w(px(crate::settings_items::TEXT_FIELD_WIDTH))
                 .child(self.settings.credential_field(which).clone()),
         );
-        if !changing && !self.shown_server_registered() {
+        // A FILEHOST credential has no box: it is not used to connect, and
+        // its Save asks for the server to be saved first.
+        if !changing
+            && !self.shown_server_registered()
+            && matches!(which, Credential::Server | Credential::Sasl)
+        {
             // A draft server: the box makes its own Save write the password.
             return row.child(
                 div()
@@ -996,7 +1135,12 @@ mod tests {
                 cx,
             ));
         });
-        let settings = crate::settings_with_channels("#a");
+        let mut settings = crate::settings_with_channels("#a");
+        // No FILEHOST note below the last control: in a language with a
+        // long note, Tab to that control would leave the footer unpainted.
+        for profile in &mut settings.servers {
+            profile.filehost.mode = cayenchat_storage::FileHostMode::Disabled;
+        }
         let owner = cx.add_window(|window, cx| {
             crate::ChatWindow::with_settings(settings.clone(), None, window, cx)
         });
@@ -1028,27 +1172,46 @@ mod tests {
             cx.debug_bounds("connection-footer").is_none(),
             "the last group is already painted"
         );
-        let mut reached = false;
-        for _ in 0..80 {
-            cx.simulate_keystrokes("tab");
-            settle(cx);
-            if cx.debug_bounds("connection-footer").is_some() {
-                reached = true;
-                break;
-            }
-        }
-        assert!(reached, "Tab never reached the groups below");
+        // Tab until the last group is painted: focus is then on a control
+        // in the groups below. A press may only scroll, so focus can stay.
+        let forward = press_until(cx, "tab", |cx| {
+            cx.debug_bounds("connection-footer").is_some()
+        })
+        .unwrap_or_else(|stops| panic!("Tab never reached the groups below: {stops}"));
 
-        // Shift+Tab goes back up through the groups above.
-        let mut back = false;
-        for _ in 0..120 {
-            cx.simulate_keystrokes("shift-tab");
+        // From there, Shift+Tab goes back up through the groups above.
+        if let Err(stops) = press_until(cx, "shift-tab", |cx| {
+            cx.debug_bounds("connection-footer").is_none()
+        }) {
+            panic!("Shift+Tab never left the groups below: {stops} (Tab: {forward})");
+        }
+    }
+
+    /// Presses `key` until `done`, at most 300 times, and tells how many
+    /// presses it took, how many different controls had the focus and which
+    /// had it last.
+    fn press_until(
+        cx: &mut gpui::VisualTestContext,
+        key: &str,
+        done: impl Fn(&mut gpui::VisualTestContext) -> bool,
+    ) -> Result<String, String> {
+        let mut seen = Vec::new();
+        let mut report = String::new();
+        for presses in 1..=300 {
+            cx.simulate_keystrokes(key);
             settle(cx);
-            if cx.debug_bounds("connection-footer").is_none() {
-                back = true;
-                break;
+            let focused = cx.update(|window, cx| window.focused(cx));
+            if !seen.contains(&focused) {
+                seen.push(focused.clone());
+            }
+            report = format!(
+                "{presses} presses, {} controls, last focus {focused:?}",
+                seen.len()
+            );
+            if done(cx) {
+                return Ok(report);
             }
         }
-        assert!(back, "Shift+Tab never left the groups below");
+        Err(report)
     }
 }

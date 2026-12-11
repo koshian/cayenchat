@@ -8,6 +8,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use cayenchat_storage::Secret;
+
 use cayenchat_model::{
     attachment::{Attachment, ImageFormat, MAX_ATTACHMENT_BYTES},
     display,
@@ -18,26 +20,75 @@ use crate::{
     NETWORK_TIMEOUT, ProviderInfo, UploadError, strip::strip_metadata,
 };
 
+/// The HTTP authentication of a FILEHOST upload (#1395). Its `Debug` output
+/// shows no secret.
+#[derive(Debug)]
+pub enum FileHostCredential {
+    Basic { username: String, password: Secret },
+    Bearer(Secret),
+}
+
+impl FileHostCredential {
+    /// The `Authorization` value, or `None` when the credential cannot be
+    /// sent as one: a Basic user name with a colon (RFC 7617 reads up to the
+    /// first) or any control character, which could split the header, or a
+    /// Bearer token outside the `b64token` syntax of RFC 6750.
+    fn header(&self) -> Option<String> {
+        use base64::Engine as _;
+        match self {
+            Self::Basic { username, password } => {
+                let password = password.expose();
+                if username.contains(':')
+                    || username
+                        .chars()
+                        .chain(password.chars())
+                        .any(char::is_control)
+                {
+                    return None;
+                }
+                let pair = format!("{username}:{password}");
+                Some(format!(
+                    "Basic {}",
+                    base64::engine::general_purpose::STANDARD.encode(pair)
+                ))
+            }
+            Self::Bearer(token) => {
+                let token = token.expose();
+                let body = token.trim_end_matches('=');
+                (!body.is_empty()
+                    && body.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+                    }))
+                .then(|| format!("Bearer {token}"))
+            }
+        }
+    }
+}
+
 /// Uploads raw bytes to a FILEHOST endpoint and returns the public link the
 /// reply's `Location` names.
 ///
 /// This blocks on network I/O, so call it off the UI thread. The endpoint
 /// must be a publishable HTTPS URL, which the current policy limits to the
-/// default port, and is connected to only at public addresses. When
-/// `check_accept_post` is set, an OPTIONS request goes first, and an
-/// `Accept-Post` in its reply must admit `content_type`.
+/// default port, and is connected to only at public addresses. Certificates
+/// are always verified against the Web PKI roots, whatever the connection's
+/// IRC TLS setting is. When `check_accept_post` is set, an OPTIONS request
+/// goes first, and an `Accept-Post` in its reply must admit `content_type`.
+/// `credential` goes with both requests, and no error names it.
 pub fn post_filehost(
     endpoint: &str,
     bytes: &[u8],
     content_type: &str,
     filename: &str,
     check_accept_post: bool,
+    credential: Option<&FileHostCredential>,
 ) -> Result<String, UploadError> {
-    let parsed = url::Url::parse(endpoint)
-        .map_err(|_| UploadError::Rejected("invalid upload endpoint".into()))?;
-    if parsed.scheme() != "https" || publish_endpoint(endpoint).is_err() {
+    if !is_filehost_endpoint(endpoint) {
         return Err(UploadError::Rejected("invalid upload endpoint".into()));
     }
+    let parsed = url::Url::parse(endpoint)
+        .map_err(|_| UploadError::Rejected("invalid upload endpoint".into()))?;
     if bytes.len() > MAX_ATTACHMENT_BYTES {
         return Err(UploadError::TooLarge {
             limit: MAX_ATTACHMENT_BYTES,
@@ -51,6 +102,7 @@ pub fn post_filehost(
         content_type,
         filename,
         check_accept_post,
+        credential,
     )
 }
 
@@ -61,11 +113,22 @@ fn post_filehost_request(
     content_type: &str,
     filename: &str,
     check_accept_post: bool,
+    credential: Option<&FileHostCredential>,
 ) -> Result<String, UploadError> {
+    let authorization = credential
+        .map(|credential| {
+            credential
+                .header()
+                .ok_or_else(|| UploadError::Rejected("invalid upload credentials".into()))
+        })
+        .transpose()?;
     let endpoint_text = endpoint.as_str();
     if check_accept_post {
-        let response = agent
-            .options(endpoint_text)
+        let mut request = agent.options(endpoint_text);
+        if let Some(value) = &authorization {
+            request = request.header("Authorization", value);
+        }
+        let response = request
             .call()
             .map_err(|error| UploadError::Network(network_error(&error)))?;
         if !response.status().is_success() {
@@ -82,19 +145,12 @@ fn post_filehost_request(
             ));
         }
     }
-    let disposition = format!(
-        "attachment; filename=\"{}\"",
-        filename
-            .chars()
-            .map(|c| if c.is_control() || matches!(c, '"' | '\\') {
-                '_'
-            } else {
-                c
-            })
-            .collect::<String>()
-    );
-    let response = agent
-        .post(endpoint_text)
+    let disposition = content_disposition(filename);
+    let mut request = agent.post(endpoint_text);
+    if let Some(value) = &authorization {
+        request = request.header("Authorization", value);
+    }
+    let response = request
         .header("Content-Type", content_type)
         .header("Content-Disposition", &disposition)
         .header("Content-Length", bytes.len().to_string())
@@ -126,6 +182,46 @@ fn post_filehost_request(
     crate::checked_url(resolved.as_str()).ok_or_else(|| {
         UploadError::Rejected("upload reply location is not a publishable URL".into())
     })
+}
+
+fn content_disposition(filename: &str) -> String {
+    let fallback = filename
+        .chars()
+        .map(|character| {
+            if character.is_ascii() && !character.is_control() && !matches!(character, '"' | '\\') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let encoded = filename
+        .as_bytes()
+        .iter()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric()
+                || matches!(
+                    *byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'&'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+            {
+                char::from(*byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect::<String>();
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
 }
 
 /// Whether one of the `Accept-Post` media ranges admits `content_type`: its
@@ -240,6 +336,14 @@ fn http_token<'a>(rest: &mut &'a str) -> Option<&'a str> {
     let (token, after) = rest.split_at(end);
     *rest = after;
     (!token.is_empty()).then_some(token)
+}
+
+/// Whether `post_filehost` would send to `text`: an absolute `https` URL
+/// other users could fetch, on the default port and without credentials.
+/// The settings check a manual endpoint with it as it is typed.
+pub fn is_filehost_endpoint(text: &str) -> bool {
+    url::Url::parse(text).is_ok_and(|parsed| parsed.scheme() == "https")
+        && publish_endpoint(text).is_ok()
 }
 
 fn publish_endpoint(text: &str) -> Result<(), cayenchat_media::policy::PublishProblem> {

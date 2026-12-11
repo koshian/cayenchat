@@ -1,6 +1,6 @@
 # 翻訳エンジンの GPU 方針と測定基準（2026-12-11）
 
-Issue #1391 の調査記録。ユーザー向けのバックエンド選択、実行時の選択、OS 別配布変更は後続 Issue #1392・#1393 の範囲とする。
+Issue #1391 の調査記録。ユーザー向けのバックエンド選択、実行時の選択、OS 別配布変更は後続 Issue #1392・#1393 の範囲とする。CPU の本体に別ビルドの GPU module を後から追加する構成の PoC は `spec/translation-dynamic-backends-poc-2026-12-11.md`（#1437）、OS/arch 別の可否・ABI 互換条件・配置の制約・サイズとビルド時間は `spec/translation-gpu-backend-matrix-2026-12-11.md`（#1438）にある。
 
 ## 採用方針
 
@@ -73,7 +73,7 @@ CPU は必須の基準構成とする。CPU/GPU の翻訳比較では、同一�
      -p 64 -n 32 -t 6 -ngl 99 -dev Vulkan0 -r 5 -o json
    ```
 
-   `-dev` には `--list-devices` が表示した名前を渡し、`-ngl` と device を結果に記録する。同じ GPU ビルドで `-ngl 0` を実行すると、同一バイナリの CPU 値も得られる。GPU 用の option と実行例は固定版 llama.cpp の文書から写したもので、この環境では SDK・driver がなくビルドも実行もしていない（未検証）。
+   `-dev` には `--list-devices` が表示した名前を渡し、`-ngl` と device を結果に記録する。GPU ビルドで CPU 値を測る場合は、`-ngl 0` だけでは KV cache や大きな batch op が GPU にオフロードされる可能性があるため、`-dev none` を指定する。例: `llama-bench -m "$MODEL" -p 64 -n 32 -t 6 -ngl 0 -dev none -r 5 -o json`。GPU 用の option と実行例は固定版 llama.cpp の文書から写したもので、この環境では SDK・driver がなくビルドも実行もしていない（未検証）。
 5. 比較する翻訳入力群（短文・中程度・長文、日本語方向を固定）、source/target、context 2048、最大入力 2000 bytes、最大生成 768 tokens、greedy 設定、スレッド数、release build を CPU/GPU で揃える。CPU は `n_gpu_layers=0`、GPU は offload 層数・デバイスを記録する。初回応答は手順3の区間（`submit` 直前から初回 callback まで、遅延ロードを含む）で比較し、ウォーム済み page cache の試行とは分ける。
 6. アイドル時 baseline とロード後 peak/RSS (Linux では `VmRSS` と `VmHWM`)、可能なら PSS と GPU/共有 GPU メモリを記録する。OS が異なるメモリ指標は同じ尺度として比較しない。各測定時の空きメモリも記録する。
 7. 各条件の生値を保存し、中央値を比較する。モデルの hash、入力文、言語方向、コンテキスト、出力上限、sampling、スレッド数が一致しない測定は比較不可と明記する。backend・device・offload 層は結果欄に記録する。backend 初期化失敗、GPU 不在、CPU fallback が起きた場合は実際に使用した backend として記録し、GPU の集計から外す。

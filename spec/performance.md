@@ -88,7 +88,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | Ready thumbnails | 32 MiB charged, least recently used evicted | application | Each thumbnail is charged twice its BGRA bytes (the `RenderImage` copy and its GPU atlas tile); at the largest size (400×200) that is 640,000 bytes, so about 52 thumbnails. Evicted ones are removed from the atlas. |
 | Preview response | 8 MiB, 3 redirects, 5 s connect, 15 s total | per load | At most 16 MiB of response buffers at once (two loads). |
 | Preview decoding (PNG, JPEG, GIF, WebP, AVIF, BMP, ICO) | one at a time; ≤ 8192 px a side, ≤ 16.7 MP, decoder allocation ≤ 48 MiB | process | The decode gate covers decoder construction and header parsing as well as pixel decoding; one limited decoder supplies both dimensions and pixels. PNG iCCP/text metadata is discarded before decoding; its full input length is conservatively charged before making the filtered copy, and twice any eXIf length is charged because `png` keeps it twice under a limit fixed at construction, and the raster declared by IHDR is also taken off that limit (PNG only; a PNG not starting with a valid IHDR is rejected before stripping, and 512 KiB is kept aside for `png` buffers outside its limit, measured 283–299 KiB plain/Adam7 near the limit). The source raster and copy are charged before decoder intermediate buffers, including partial GIF frames, use the remaining budget. BMP and ICO (D018): BMP ignores `max_alloc` but allocates only the charged raster; ICO is reduced to its one chosen entry first (directory read once), a PNG entry going through the PNG handling above and a DIB entry being repacked with its copy charged. AVIF (D018, `avif.rs`, `rav1d` has no allocation limit): the sequence headers (primary and alpha item, each required to hold one header and one frame) are parsed first and the frame is refused unless an estimate (padded planes at their sample size and layout, the alpha item likewise with the primary planes held, 1 byte a pixel of working memory, two copies of the file) fits the budget, so 4096 × 4096 4:2:0 8-bit fits (measured peak 32 MiB, planes 24 MiB, working memory 0.6–0.7 B/px at 2048², 3000² and 4096²) and 4:4:4 10-bit (107 MiB) is refused up front; the picture is averaged straight down to the thumbnail with no full RGBA copy, film grain is off, one thread. Decoding 4096 × 4096 takes about 0.35 s (release, no assembly; plasma test image). TIFF is not previewed (nested JPEG strips escape the budget). Peaks are measured in `decode_allocations.rs`. The full image is freed once the thumbnail exists. |
-| Conversion of a chosen file for upload (HEIC/HEIF, BMP, TIFF; D109) | one at a time, under the preview decode gate; ≤ 16384 px a side, ≤ 67 MP, decoded raster ≤ 256 MiB (`Limits::own_file`); input file ≤ 32 MiB | process | Bounds for a local file the user chose, apart from the preview's, so that 24 MP (iPhone 15 and later) to 50 MP photos can be sent (#1325). Peaks exceed the raster: measured near these limits up to 229 MiB for BMP, 493 MiB for HEIC and 621 MiB for TIFF (#1399). See "Upload conversion memory and time" below. |
+| Conversion of a chosen file for upload (HEIC/HEIF, BMP, TIFF; D109) | one at a time, under the preview decode gate; ≤ 16384 px a side, ≤ 67 MP, decoded raster ≤ 256 MiB (`Limits::own_file`); input file ≤ 32 MiB | process | Bounds for a local file the user chose, apart from the preview's, so that 24 MP (iPhone 15 and later) to 50 MP photos can be sent (#1325). Peaks exceed the raster: measured near these limits up to 229 MiB for BMP, 493 MiB for HEIC and 621 MiB for TIFF (#1399), so the limits were kept (#1401). See "Upload conversion memory and time" below. |
 | Preview retries | transient failures (network, 408/429/5xx) once more after 5 min; others never | per record | While the record is retained; redraws never retry. |
 | Avatar image retries (ui) | transient failures (same classification) every 5 min with no attempt limit; others never | per record | The failed avatar shows the default icon. A retry starts only when a visible row asks after the 5 minutes; one timer (none while nothing waits) redraws the avatar panes at the earliest due time so visible rows retry without input, and rows off screen cause no request. Ready images are never refreshed. A changed URL is a new record. |
 | Avatar metadata (irc-core) | 2,048 users with an avatar; values ≤ 2,048 bytes; 16 deferred channel syncs, 3 per channel | per connection | Only the `avatar` key is kept; later users get none. Reset on reconnect or lost capability. |
@@ -1869,6 +1869,31 @@ for noise (383 MiB), whose large JPEG (85 MiB) is then not written.
 | 8192 × 8192 noise, quality 30 (23.9 MiB) | 404 MiB, 5.04 s | 3.32 s |
 | 8192 × 8192 plasma with alpha (5.3 MiB) | 449 MiB, 3.06 s | 2.20 s |
 | 8192 × 8192 plasma 12-bit (5.6 MiB) | 493 MiB, 5.02 s | 4.00 s |
+
+### Limits kept (2026-12-11, #1401)
+
+Every peak above stays near or below 2.5 rasters, so `Limits::own_file`
+(16384 px a side, 67 MP, a 256 MiB raster) and its TIFF and HEIC handling are
+kept as they were:
+
+- TIFF's budget stays three rasters (768 MiB). `tiff` used about one raster
+  beside the decoded one, but `image`'s `TiffDecoder::set_limits` takes the
+  raster off `max_alloc` once more before handing the rest to `tiff`, so with
+  two rasters nothing is left and an 8192 × 8192 RGBA 8-bit TIFF, exactly at
+  the limit, is refused. The 621 MiB of 16-bit TIFF is the 16-bit PNG being
+  written, which grows with how badly the picture compresses; it is outside the
+  decoder's budget, so a smaller budget would not lower it.
+- libheif's own limit stays the root of the pixel limit (8192):
+  `heif_context_set_maximum_image_size_limit` is an area (its square) in
+  libheif 1.23.6, so 16384 would let libheif decode up to 268 MP before our
+  check of the decoded size. 16384 × 4096 is within it and decodes.
+
+`decode_allocations.rs` converts blank TIFFs at the limits: 8192 × 8192 RGBA
+8-bit in PackBits strips and as one uncompressed strip, and 5792 × 5792 RGBA
+16-bit, each within three rasters of heap; 8193 × 8192 RGBA 8-bit (over the
+pixels) and 5793 × 5793 RGBA 16-bit (over the raster) are refused from the
+header with under 1 MiB allocated. `ui::heic` tests the size check before
+decoding, including 16384 × 4096 (accepted) and 16384 × 4097 (refused).
 
 ## Upload resize (2026-12-08, #1331)
 

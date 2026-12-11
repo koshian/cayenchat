@@ -374,11 +374,44 @@ Sources: [keyring 4.2 crate](https://crates.io/crates/keyring),
 
 **Status:** Accepted
 
-IRC carries only text, so images are uploaded to a hosting account the user
-owns and the link is inserted into the draft; the user sends it. Uploading is
-disabled until a provider is chosen and an account connected, always asks
-before an image leaves the computer, and never sends the IRC message.
-Anonymous public upload services are not offered.
+IRC carries only text, so images are uploaded to a configured host and the link
+is inserted into the draft; the user sends it. The application-wide provider
+is disabled until chosen and connected to an account; a server's FILEHOST is
+available only with its per-connection preference and destination. Both paths
+always ask before an image leaves the computer and never send the IRC message.
+
+**Per-server FILEHOST images (2026-12-11, #1396).** A server may opt into
+preferring its configured FILEHOST over the application-wide image provider.
+The preference defaults off so existing ImgBB users keep their chosen
+destination. A manual or currently announced FILEHOST is selected only when
+available; no announcement or an explicitly disabled destination leaves the
+existing provider eligible. A failed FILEHOST request is shown to the user and
+is never silently sent to ImgBB. The upload confirmation names the endpoint
+and whether credentials accompany the request; confirming an unapproved
+announced endpoint records the approval scoped to that endpoint and its
+authentication identity. Metadata removal defaults on and the confirmation
+can disable it for one upload. With removal off, the original image bytes,
+format and file name go to FILEHOST. With it on, only `upload::strip`'s safe
+formats are accepted, with BMP/TIFF going through the existing bounded image
+conversion; unsupported and malformed formats are refused. This applies only
+to image attachments. Existing ImgBB conversion, metadata stripping, account
+credential handling and request format stay unchanged.
+
+The confirmation is bound to the connection state it was offered in (the
+session's generation, whether it was connected) and the FILEHOST plan. Any end
+or start of that connection, by the user or by the server, and any change or
+withdrawal of its destination ends it, for manual and announced endpoints
+alike; confirming then re-offers the original attachment against the current
+plan without saving approval or sending to the old host. The credential is
+read from the store only once the upload is confirmed, and the binding is
+checked again after that read, so a credential removed during the dialog is
+never sent. Other connections do not invalidate the confirmation. FILEHOST
+names use RFC 6266 `filename*` with UTF-8 percent encoding and an ASCII
+fallback, so quotes, control and non-ASCII characters survive without placing
+controls in the header. To that end attachments keep the name they were read
+with, control characters included, and each sink makes it safe (the dialog's
+`display::shown_line`, the HTTP header encoding). A name that is not UTF-8
+reaches the host with U+FFFD in place of its invalid bytes.
 
 Boundaries: `model::Attachment` is protocol-neutral; `app::attachments` is the
 GPUI-free flow shared by paste and drop; `upload::ExternalUploader` is the IRC
@@ -1988,6 +2021,9 @@ does the work, `settings_transfer` draws the questions in the chat window
   empty list (also for old files without the note, which loading would read
   as "saved"), so the Image Upload tab shows "not connected", and the
   guidance after the import asks to register the upload token again (#970).
+  FILEHOST settings keep their destination, method and user name, but the
+  notes that a password or token is saved and any approval of an announced
+  endpoint are cleared (D119, #1395).
 - **Machine-specific values** stay as this computer has them: the
   credential backend, the debug log file, and the conversation log folder
   (the choice to log is imported).
@@ -4891,12 +4927,15 @@ stays in the app (D098); the command and any helper only hand text over.
   `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a program that took the name first makes
   the app fail to listen instead of being talked to. A socket nobody listens on
   (a crash) is replaced; a regular file at the path is never removed; a second
-  CayenChat finds the first listening and does not listen. On Unix this holds
-  only when they do not start listening at the same moment: the check and the
-  removal are not atomic, so a second one that connects between the first's
-  `bind` and `listen` removes its socket and both listen (seen in 30 of 40
-  simultaneous starts; `spec/translate-shared-state-research-2026-12-10.md`,
-  #1382, which suggests a lock file beside the socket). The client does
+  CayenChat finds the first listening and does not listen. On Unix, a
+  sidecar named by appending `.cayenchat-translate.lock` to the full socket
+  filename is opened as a regular file without following symlinks or blocking
+  on a FIFO, and held with a nonblocking exclusive lock for the lifetime of the
+  listener. Different socket filenames therefore have different locks. A
+  second process that cannot take its lock leaves the socket alone; the lock
+  makes checking and replacing a stale socket safe when two new processes start
+  together. The lock file stays in place so another process cannot lock a
+  different inode. The client does
   not trust the name: it opens the pipe with anonymous impersonation and,
   before sending anything, checks that the process serving it
   (`GetNamedPipeServerProcessId`) runs as the same user, else it refuses. A
@@ -6018,7 +6057,47 @@ breakdown and generation tokens/second, so it is reference data only, not a
 GPU comparison. The research spec gives the measurement protocol and records
 the GPU environments that remain unverified.
 
-## D118 — Explicit translation device selection and CPU fallback (#1392)
+## D119 — FILEHOST destination, credentials and approval per connection (#1395)
+
+**Status:** Accepted
+
+Each server profile chooses its FILEHOST destination: the endpoint the server
+announces (automatic, the default), an endpoint entered in the settings
+(manual, which wins over any announcement), or none. The choice, the manual
+URL and Basic user name, and the approval are saved with the profile
+(`ServerProfile::filehost`); `ServerProfile::filehost_plan` turns them and the
+current announcement into the endpoint, the HTTP authentication and the store
+entry its secret is read from.
+
+Credentials never go somewhere the user did not pick them for:
+
+- The manual endpoint gets HTTP Basic or Bearer from its own store entries,
+  `connection/<id>/filehost-basic` and `connection/<id>/filehost-bearer`.
+  They are separate entries, so a Basic password is never sent as a Bearer
+  token or the other way round, and they never go to an announced endpoint.
+- An announced endpoint gets only credentials whose SASL mechanism has an
+  HTTP counterpart: PLAIN's account and password as HTTP Basic, and
+  OAUTHBEARER's token as Bearer once the client has that mechanism (it has
+  none today). SCRAM and ECDSA-NIST256P-CHALLENGE never send their secret, so
+  nothing is derived from them; the settings say so, and the upload carries
+  no authentication.
+- An announced endpoint is used only after approval. The approval records
+  the endpoint, the authentication and the Basic user name; a different
+  announcement, SASL mechanism or account asks again. The prompt that shows
+  the destination and whether credentials go with it belongs to the upload
+  flow that uses FILEHOST (#1396); this decision fixes what it binds. The
+  manual endpoint needs no approval, since the user entered it. An imported
+  settings file carries no approval and no saved-credential notes (D059).
+
+HTTP certificate verification does not follow the IRC
+`verify_tls_certificates` setting: `upload::post_filehost` always verifies
+against the Web PKI roots. A manual endpoint is checked as it is used, by the
+same `is_filehost_endpoint` the upload applies; the settings show the same
+check as a warning. Changing the manual URL keeps the saved credentials,
+like changing the password itself: it is the user's own choice of
+destination, made in the settings.
+
+## D120 — Explicit translation device selection and CPU fallback (#1392)
 
 **Status:** Accepted (CPU default; explicit GPU preference)
 
