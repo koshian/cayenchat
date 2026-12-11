@@ -103,9 +103,11 @@ pub(crate) fn saved_options(saved: &cayenchat_storage::ImageUpload) -> Options {
 }
 
 /// What the upload service is ready for, and the uploader when it can be used.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct FileHostUpload {
     pub profile_id: String,
+    pub network: cayenchat_model::NetworkId,
+    pub generation: u64,
     pub plan: Option<FileHostPlan>,
     pub strip_metadata: bool,
     pub needs_approval: bool,
@@ -119,6 +121,8 @@ pub(crate) struct ConfiguredUploader {
 
 fn configured_filehost(
     profile: ServerProfile,
+    network: cayenchat_model::NetworkId,
+    generation: u64,
     plan: FileHostPlan,
     strip_metadata: bool,
     i18n: &Localizer,
@@ -155,6 +159,8 @@ fn configured_filehost(
         let needs_approval = !profile.filehost_approved(&plan);
         let filehost = FileHostUpload {
             profile_id: profile.id,
+            network,
+            generation,
             plan: Some(plan),
             strip_metadata,
             needs_approval,
@@ -509,38 +515,55 @@ impl ChatWindow {
         &self,
         target: Selection,
         cx: &App,
-    ) -> impl Future<Output = Result<ConfiguredUploader, String>> + use<> {
-        let profile = match target {
-            Selection::Server(network) => self.sessions.get(&network),
-            Selection::Channel(channel) => self
-                .state
-                .conversation(channel)
-                .and_then(|conversation| self.sessions.get(&conversation.network)),
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<ConfiguredUploader, String>>>> {
+        let selected = match target {
+            Selection::Server(network) => self
+                .sessions
+                .get(&network)
+                .map(|session| (network, session)),
+            Selection::Channel(channel) => {
+                self.state.conversation(channel).and_then(|conversation| {
+                    self.sessions
+                        .get(&conversation.network)
+                        .map(|session| (conversation.network, session))
+                })
+            }
             Selection::None => None,
-        }
-        .and_then(|session| {
+        };
+        let selected = selected.and_then(|(network, session)| {
             self.saved.profile(&session.profile_id).and_then(|profile| {
                 (profile.filehost.prefer_for_images)
                     .then(|| {
                         profile
                             .filehost_plan(session.filehost.as_deref())
                             .map(|plan| {
-                                (profile.clone(), plan, profile.filehost.strip_image_metadata)
+                                (
+                                    profile.clone(),
+                                    network,
+                                    session.generation,
+                                    plan,
+                                    profile.filehost.strip_image_metadata,
+                                )
                             })
                     })
                     .flatten()
             })
         });
-        let selected = profile.map(|(profile, plan, strip_metadata)| {
-            configured_filehost(profile, plan, strip_metadata, &self.i18n, cx)
+        let selected = selected.map(|(profile, network, generation, plan, strip_metadata)| {
+            configured_filehost(
+                profile,
+                network,
+                generation,
+                plan,
+                strip_metadata,
+                &self.i18n,
+                cx,
+            )
         });
-        let fallback = self.uploader(cx);
-        async move {
-            if let Some(selected) = selected {
-                selected.await
-            } else {
-                fallback.await
-            }
+        if let Some(selected) = selected {
+            Box::pin(selected)
+        } else {
+            Box::pin(self.uploader(cx))
         }
     }
 
@@ -602,7 +625,7 @@ impl ChatWindow {
         }));
     }
 
-    fn accept_attachment(
+    pub(crate) fn accept_attachment(
         &mut self,
         attachment: Result<Attachment, AttachmentError>,
         target: Selection,
@@ -647,12 +670,12 @@ impl ChatWindow {
             .attachments
             .offer(attachment.clone(), target, configured.readiness)
         {
-            Offer::Confirm { provider, .. } => match configured.uploader {
+            Offer::Confirm { .. } => match configured.uploader {
                 Some(uploader) => self.open_upload_dialog(
                     uploader,
-                    provider,
                     attachment,
                     configured.filehost,
+                    target,
                     window,
                     cx,
                 ),
@@ -1326,6 +1349,47 @@ mod tests {
             }),
             "a result for the earlier metadata choice must be discarded"
         );
+        dismiss(cx);
+    }
+
+    #[gpui::test]
+    fn withdrawing_filehost_during_confirmation_reoffers_for_the_current_host(
+        cx: &mut TestAppContext,
+    ) {
+        let fake = Arc::new(FakeUploader::succeeding(URL));
+        let (chat, _, _, cx) = open_chat(cx, Some(fake.clone()), None);
+        chat.update(cx, |chat, _| {
+            let session = chat.sessions.values_mut().next().unwrap();
+            let profile = chat.saved.profile_mut(&session.profile_id).unwrap();
+            session.filehost = Some("https://files.example/upload".into());
+            profile.filehost.prefer_for_images = true;
+        });
+        cx.write_to_clipboard(image_clipboard());
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        let [title, _] = asked(&chat, cx).expect("FILEHOST confirmation");
+        assert!(title.contains("FILEHOST"), "{title}");
+        let options = chat.read_with(cx, |chat, _| chat.upload_dialog.as_ref().unwrap().options);
+        chat.update(cx, |chat, cx| {
+            chat.upload_converted(
+                options,
+                true,
+                super::Preview {
+                    original: None,
+                    made: Some((None, 1)),
+                    ready: Ok(png_attachment(1, 1)),
+                },
+                cx,
+            )
+        });
+
+        chat.update(cx, |chat, _| {
+            chat.sessions.values_mut().next().unwrap().filehost = None;
+        });
+        accept(cx);
+        let [title, _] = asked(&chat, cx).expect("confirmation for current provider");
+        assert!(title.contains("Fake Host"), "{title}");
+        assert_eq!(fake.calls(), 0, "re-offering does not upload");
         dismiss(cx);
     }
 

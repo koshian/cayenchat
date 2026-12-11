@@ -6655,6 +6655,7 @@ impl ChatWindow {
                 }
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.user_accounts.clear();
+                    session.filehost = None;
                 }
                 self.state.end_avatars(network);
                 self.update_own_avatar(network, OwnAvatar::connection_ended);

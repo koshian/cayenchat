@@ -181,6 +181,7 @@ impl ServerSession {
     pub fn connection_starting(&mut self, config: &ConnectionConfig) {
         self.pending_sends.clear();
         self.user_accounts.clear();
+        self.filehost = None;
         self.metadata_requested = config.ircv3.metadata;
         self.peer_avatars = PeerAvatarConnection {
             enabled: config.ircv3.peer_avatars,
@@ -215,6 +216,7 @@ impl ServerSession {
         self.retry_pending = false;
         self.retry_token += 1;
         self.generation += 1;
+        self.filehost = None;
         self.own_avatar.connection_ended();
         let connection = self.irc.take()?;
         let _ = connection.disconnect();

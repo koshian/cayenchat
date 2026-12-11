@@ -397,6 +397,14 @@ conversion; unsupported and malformed formats are refused. This applies only
 to image attachments. Existing ImgBB conversion, metadata stripping, account
 credential handling and request format stay unchanged.
 
+The confirmation is bound to the selected connection generation and FILEHOST
+plan. Closing/replacing that connection or changing/withdrawing its destination
+clears the plan; confirming a stale dialog re-offers the original attachment
+against the current plan without saving approval or sending to the old host.
+Other connections do not invalidate the confirmation. FILEHOST names use
+RFC 6266 `filename*` with UTF-8 percent encoding and an ASCII fallback, so
+quotes and non-ASCII names survive without placing controls in the header.
+
 Boundaries: `model::Attachment` is protocol-neutral; `app::attachments` is the
 GPUI-free flow shared by paste and drop; `upload::ExternalUploader` is the IRC
 transport only. The UI refers to providers by registry ID. A future Matrix

@@ -44,6 +44,7 @@ pub(crate) struct UploadDialog {
     /// The choices of this upload.
     pub(crate) options: Options,
     pub(crate) filehost: Option<FileHostUpload>,
+    target: cayenchat_app::Selection,
     pub(crate) strip_metadata: bool,
     sizes: Choices,
     qualities: Choices,
@@ -77,13 +78,14 @@ impl ChatWindow {
     pub(crate) fn open_upload_dialog(
         &mut self,
         uploader: Arc<dyn ExternalUploader>,
-        provider: String,
         attachment: Attachment,
         filehost: Option<FileHostUpload>,
+        target: cayenchat_app::Selection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         settings_theme::ensure_kit(cx);
+        let provider = uploader.provider().name.to_owned();
         let options = self.upload_options;
         let labels: Vec<SharedString> = long_edges()
             .map(|edge| match edge {
@@ -130,6 +132,7 @@ impl ChatWindow {
                 .as_ref()
                 .is_none_or(|filehost| filehost.strip_metadata),
             filehost,
+            target,
             options,
             sizes,
             qualities: quality,
@@ -244,6 +247,19 @@ impl ChatWindow {
             return;
         };
         if let Some(filehost) = dialog.filehost.as_ref()
+            && !self.filehost_upload_is_current(filehost)
+        {
+            let attachment = dialog.attachment;
+            let target = dialog.target;
+            self.attachments.decline();
+            if let Some(handle) = &dialog.previous {
+                window.focus(handle, cx);
+            }
+            self.open_next_notice(window, cx);
+            self.accept_attachment(Ok(attachment), target, window, cx);
+            return;
+        }
+        if let Some(filehost) = dialog.filehost.as_ref()
             && filehost.needs_approval
             && let Some(plan) = filehost.plan.as_ref()
         {
@@ -268,6 +284,21 @@ impl ChatWindow {
         if let Some(Ok(attachment)) = dialog.ready {
             self.start_upload(dialog.uploader, attachment, window, cx);
         }
+    }
+
+    fn filehost_upload_is_current(&self, filehost: &FileHostUpload) -> bool {
+        let Some(session) = self.sessions.get(&filehost.network) else {
+            return false;
+        };
+        if session.generation != filehost.generation {
+            return false;
+        }
+        self.saved
+            .profile(&filehost.profile_id)
+            .is_some_and(|profile| {
+                profile.filehost.prefer_for_images
+                    && profile.filehost_plan(session.filehost.as_deref()) == filehost.plan
+            })
     }
 
     /// Closes the dialog; nothing is uploaded and the draft stays as it is.

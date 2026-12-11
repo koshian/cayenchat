@@ -167,7 +167,10 @@ get the bytes and the name as they are. The same function holds every provider
 to `max_bytes` on the bytes about to be sent, since a PNG made from a BMP or
 TIFF can be larger than the original (`UploadError::TooLarge`, shown as the
 usual size message).
-`post_filehost` sends raw bytes with `Content-Type`, `Content-Disposition`,
+`post_filehost` sends raw bytes with `Content-Type`, `Content-Disposition` (an
+ASCII `filename` fallback and UTF-8 `filename*`, percent-encoding the original
+name so quotes, non-ASCII characters and control characters cannot split the
+header),
 and `Content-Length`; it requires HTTPS and a 201 response with exactly one
 `Location`. Before `Url::join` can repair it, that value must pass
 `model::uri::is_https_reference`: a non-empty RFC 3986 reference that is
@@ -191,7 +194,13 @@ token outside the `b64token` syntax, is turned away before any connection,
 and no error or `Debug` output contains the secret. Certificate verification
 never follows the IRC connection's `verify_tls_certificates` (D119).
 The UI's per-server **Prefer FILEHOST for images** choice uses that
-connection's manual or currently announced endpoint when one exists; an
+connection's manual or currently announced endpoint when one exists. The
+connection's announcement is cleared when it ends, closes or a replacement starts.
+The confirmation retains the selected connection and generation; immediately
+before approval or upload, the UI compares that connection's generation and
+current FILEHOST plan with the retained values. A changed, withdrawn or ended
+destination is not approved or used: the original attachment is offered again
+against the current plan. Other connections do not invalidate it. An
 unannounced or disabled FILEHOST leaves the existing ImgBB path available.
 A FILEHOST failure is reported as that failure and is never retried at another
 host. The image confirmation shows the endpoint and whether credentials will
