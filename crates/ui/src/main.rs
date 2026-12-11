@@ -48,6 +48,7 @@ mod dialog;
 mod disconnect_dialog;
 mod double_enter;
 mod experimental_settings;
+mod failure_reason;
 mod file_dialog;
 mod focus_reveal;
 mod heic;
@@ -69,6 +70,7 @@ mod notifier;
 mod os_text;
 mod part_dialog;
 mod paste_dialog;
+mod paste_hooks;
 mod path_entry;
 #[cfg(test)]
 mod perf_baseline;
@@ -1665,6 +1667,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.set_global(paste_hooks::hooks());
         cx.set_global(input::ShortenPastedAmazon(saved.shorten_amazon_urls));
         cx.set_global(input::ConfirmMultilinePaste(saved.confirm_multiline_paste));
         let i18n = Localizer::new(saved.language);
@@ -3404,7 +3407,7 @@ impl ChatWindow {
             session.push_diagnostic(&mut self.state, network, format!("Disconnected: {reason}"));
             session.pending_whois.clear();
         }
-        let reason = self.i18n.reason(reason);
+        let reason = failure_reason::localized(&self.i18n, reason);
         // Only a lost registered connection marks the conversations; failed
         // retries would repeat the line in every log.
         let was_registered = self.state.is_registered(network);
@@ -6437,7 +6440,7 @@ impl ChatWindow {
                 } else {
                     Key::EventSendFailed
                 };
-                let reason = self.i18n.reason(reason);
+                let reason = failure_reason::localized(&self.i18n, reason);
                 let line = self.i18n.format(key, &[("reason", &reason)]);
                 self.state.append_server_message(network, line);
             }
@@ -6478,7 +6481,7 @@ impl ChatWindow {
                     RealNameFailure::Unsupported => self.i18n.text(Key::EventRealnameUnsupported),
                     RealNameFailure::Busy => self.i18n.text(Key::EventRealnameBusy),
                     RealNameFailure::Rejected(reason) => {
-                        let reason = self.i18n.reason(reason);
+                        let reason = failure_reason::localized(&self.i18n, reason);
                         self.i18n.event_realname_rejected(&reason)
                     }
                 };
@@ -6629,7 +6632,7 @@ impl ChatWindow {
                 if let Some((id, sequence, _)) = pending {
                     self.state.fail_message(id, sequence);
                 }
-                let reason = self.i18n.reason(reason);
+                let reason = failure_reason::localized(&self.i18n, reason);
                 let line = self.i18n.event_message_failed(&reason);
                 self.state.append_server_message(network, line);
             }
