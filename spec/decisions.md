@@ -6149,8 +6149,9 @@ follow-up work (#1393).
 
 **Status:** Accepted
 
-`cayenchat-translate` has an opt-in `dynamic-backends` feature (on top of
-`llama`): it builds llama.cpp with the `dynamic-backends` feature of the pinned
+`cayenchat-translate` has an opt-in dynamic build (`RUSTFLAGS="--cfg
+cayenchat_dynamic_backends"` on top of the `llama` feature; not a Cargo feature,
+so `--all-features` cannot enable it): it builds llama.cpp with the `dynamic-backends` feature of the pinned
 `llama-cpp-2` (the binding itself is unchanged) and depends directly on
 `llama-cpp-sys-2` of the same rev. The CPU and every GPU backend are then
 shared libraries, and loading one runs its code. When `ggml_backend_reg_count()`
@@ -6181,14 +6182,18 @@ by `ggml_backend_load`:
   module's dependencies. These two Windows parts are not yet exercised on
   Windows.
 
-The feature is opt-in because the pinned binding's `build.rs` finds the cargo
+The build is opt-in because the pinned binding's `build.rs` finds the cargo
 target directory from `OUT_DIR` by a fixed depth and fails with Cargo 1.100's
 new layout when it builds shared libraries, and because the CPU is a module
 too: a build with it needs a verified CPU module, or no module is loaded and
 the local engine reports an `Error::Engine`. The default `llama` build stays
 statically linked, so the CPU always translates and nothing is searched or
-loaded. The packaging (#1469) turns the feature on together with the manifest,
+loaded. The packaging (#1469) turns the cfg on together with the manifest,
 the key and a build layout the binding accepts; settings are #1468. The check
 does not cover someone who can write to the trusted directory after it; the
-directory belongs to the installation. Windows ARM64 stays statically linked
-and must not enable the feature.
+directory belongs to the installation. Windows ARM64 stays statically linked: the cfg adds no dependency there. The
+DLL search limit is process-wide and lasts until exit, and when it cannot be set
+no module is loaded. `set_backend_directory` must be absolute (a relative path
+is refused), so the checked and the loaded path are the same. Falling back to
+a CPU without a manifest is not possible in this build (accepted limitation,
+asked of the maintainer in #1472).

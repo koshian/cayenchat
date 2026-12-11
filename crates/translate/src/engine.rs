@@ -39,10 +39,7 @@ fn backend() -> Result<&'static LlamaBackend, Error> {
         .get_or_init(|| {
             // The dynamic build loads its modules first (#1467, D121); the
             // static one has its backends built in.
-            #[cfg(all(
-                feature = "dynamic-backends",
-                not(all(windows, target_arch = "aarch64"))
-            ))]
+            #[cfg(all(cayenchat_dynamic_backends, not(all(windows, target_arch = "aarch64"))))]
             crate::modules::load().map_err(|error| error.to_string())?;
             // llama.cpp prints a lot to stderr; the app has its own diagnostics.
             llama_cpp_2::send_logs_to_tracing(LogOptions::default().with_logs_enabled(false));

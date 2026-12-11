@@ -29,10 +29,7 @@
 
 // The dynamic engine (`modules.rs`) is the only user outside the tests.
 #![cfg_attr(
-    not(all(
-        feature = "dynamic-backends",
-        not(all(windows, target_arch = "aarch64"))
-    )),
+    not(all(cayenchat_dynamic_backends, not(all(windows, target_arch = "aarch64")))),
     allow(dead_code)
 )]
 
@@ -69,12 +66,21 @@ pub fn set_directory(directory: PathBuf) {
 /// The one directory modules are loaded from: never the current directory,
 /// and no search path.
 pub(crate) fn directory() -> Result<PathBuf, String> {
-    if let Some(directory) = DIRECTORY.get() {
-        return Ok(directory.clone());
+    let directory = match DIRECTORY.get() {
+        Some(directory) => directory.clone(),
+        None => {
+            let exe = std::env::current_exe().map_err(|e| format!("executable path: {e}"))?;
+            let parent = exe.parent().ok_or("executable has no directory")?;
+            parent.join("backends")
+        }
+    };
+    // The files are checked and then handed to the loader by this very path;
+    // a relative one (or an empty one, which would pass a bare file name to
+    // `dlopen`'s library search) could name different files to the two.
+    if !directory.is_absolute() {
+        return Err("backend directory is not an absolute path".into());
     }
-    let exe = std::env::current_exe().map_err(|e| format!("executable path: {e}"))?;
-    let parent = exe.parent().ok_or("executable has no directory")?;
-    Ok(parent.join("backends"))
+    Ok(directory)
 }
 
 /// A module whose file matched the manifest.

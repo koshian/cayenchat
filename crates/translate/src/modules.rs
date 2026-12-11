@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Registers the verified backend modules with ggml (`dynamic-backends`,
+//! Registers the verified backend modules with ggml (dynamic backends,
 //! #1467). The checks are in `backends.rs`; this is the part that calls into
 //! the native libraries, so it holds no policy beyond the order.
 
@@ -26,8 +26,10 @@ pub(crate) fn load() -> Result<(), Error> {
         backends::expected_key().ok_or_else(|| unavailable("this build has no key".into()))?;
     let directory = backends::directory().map_err(unavailable)?;
     let modules = backends::verify(&directory, key).map_err(unavailable)?;
+    // Before any module is opened: without the restriction a module's
+    // dependent DLLs may come from the current directory, so stop here.
     #[cfg(windows)]
-    restrict_dll_search(&directory);
+    restrict_dll_search(&directory).map_err(unavailable)?;
     backends::register_all(&modules, &mut Ggml).map_err(unavailable)
 }
 
@@ -77,9 +79,11 @@ fn c_path(path: &Path) -> Option<CString> {
 
 /// `LoadLibraryW` of the pinned loader looks for a module's dependent DLLs in
 /// the current directory too. Limit the process to its application directory,
-/// System32 and the trusted module directory.
+/// System32 and the trusted module directory. This is process-wide and lasts
+/// until exit (Windows has no way to scope it to one load): it is the cost of
+/// the dynamic build, and it applies to the DLLs the app loads later too.
 #[cfg(windows)]
-fn restrict_dll_search(directory: &Path) {
+fn restrict_dll_search(directory: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
         AddDllDirectory, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, SetDefaultDllDirectories,
@@ -88,12 +92,13 @@ fn restrict_dll_search(directory: &Path) {
     // SAFETY: `wide` is a NUL-terminated wide string that outlives both calls.
     unsafe {
         if SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) == 0 {
-            log::warn!("could not restrict the DLL search path");
+            return Err("could not restrict the DLL search path".into());
         }
         if AddDllDirectory(wide.as_ptr()).is_null() {
-            log::warn!("could not add the backend directory to the DLL search path");
+            return Err("could not add the backend directory to the DLL search path".into());
         }
     }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]

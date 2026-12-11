@@ -8,7 +8,7 @@
 //! for s in ok no-manifest bad-checksum no-cpu gpu-garbage; do
 //!   CAYENCHAT_TEST_SCENARIO=$s CAYENCHAT_TEST_MODULES=$PWD/$MODULES \
 //!   CAYENCHAT_TRANSLATE_DIR=<model directory> CAYENCHAT_TRANSLATE_MODEL=2b \
-//!   cargo test -p cayenchat-translate --features dynamic-backends --test dynamic_backends \
+//!   RUSTFLAGS="--cfg cayenchat_dynamic_backends" cargo test -p cayenchat-translate --features llama --test dynamic_backends \
 //!   -- --ignored --nocapture; done
 //! ```
 //!
@@ -17,10 +17,7 @@
 //! directory of its own, with a manifest or without, and points the engine
 //! there. The model needs no network when it is installed already.
 
-#![cfg(all(
-    feature = "dynamic-backends",
-    not(all(windows, target_arch = "aarch64"))
-))]
+#![cfg(all(cayenchat_dynamic_backends, not(all(windows, target_arch = "aarch64"))))]
 
 use std::path::Path;
 use std::sync::mpsc;
