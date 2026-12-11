@@ -1420,10 +1420,10 @@ impl MacWindow {
         // `performClose:` invokes GPUI's should-close callback synchronously. Schedule it after
         // the current action update has released its AppCell borrow, then select the key window
         // again so a changed focus or a closed window cannot leave us with a stale target.
-        DispatchQueue::main().exec_async_f(ptr::null_mut(), perform_close_on_key_window);
+        DispatchQueue::main().exec_async(Self::close_key_window);
     }
 
-    fn perform_close_on_key_window(_: *mut c_void) {
+    fn close_key_window() {
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let key_window: *mut AnyObject = msg_send![app, keyWindow];
