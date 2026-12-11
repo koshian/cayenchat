@@ -2126,16 +2126,17 @@ fn rejoining_after_a_kick_lists_each_member_once() {
     let mut connection = Connection::connect(config).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut rosters = Vec::new();
-    while Instant::now() < deadline && rosters.len() < 4 {
+    while Instant::now() < deadline && rosters.len() < 2 {
         match connection.try_recv() {
             Some(Event::Names { users, .. }) => rosters.push(users),
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(5)),
         }
     }
-    // Each JOIN also publishes a snapshot; the last one follows the final NAMES.
-    assert_eq!(rosters.len(), 4, "{rosters:?}");
-    let mut last = rosters[3].clone();
+    // Only the end of each NAMES publishes a snapshot; the KICK between them
+    // dropped the first list, so the second holds nobody from it.
+    assert_eq!(rosters.len(), 2, "{rosters:?}");
+    let mut last = rosters[1].clone();
     last.sort();
     assert_eq!(last, ["@bob", "alice"], "{rosters:?}");
     server.join().unwrap();
@@ -2257,6 +2258,58 @@ fn a_join_burst_sends_only_a_few_mode_queries_until_they_are_answered() {
     server.join().unwrap();
 }
 
+/// Applies a member event of `channel` to `list`, the way the application
+/// keeps its member list: NAMES replaces it, the deltas edit it.
+fn follow_members(list: &mut Vec<String>, channel: &str, event: &Event) {
+    fn nickname(entry: &str) -> &str {
+        entry.trim_start_matches(['~', '&', '@', '%', '+'])
+    }
+    match event {
+        Event::Names { channel: c, users } if c == channel => *list = users.clone(),
+        Event::Parted { channel: c } if c == channel => list.clear(),
+        Event::MemberJoined {
+            channel: c,
+            nickname: n,
+        } if c == channel => list.push(n.clone()),
+        Event::MemberLeft {
+            channel: c,
+            nickname: n,
+        } if c == channel => {
+            list.retain(|entry| nickname(entry) != n);
+        }
+        Event::MemberRenamed {
+            channel: c,
+            from,
+            to,
+        } if c == channel => {
+            for entry in list.iter_mut().filter(|entry| nickname(entry) == from) {
+                *entry = format!("{}{to}", &entry[..entry.len() - from.len()]);
+            }
+        }
+        Event::MemberRole {
+            channel: c,
+            nickname: n,
+            role,
+        } if c == channel => {
+            for entry in list.iter_mut().filter(|entry| nickname(entry) == n) {
+                *entry = format!("{}{n}", role.prefix().map(String::from).unwrap_or_default());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_member_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Names { .. }
+            | Event::MemberJoined { .. }
+            | Event::MemberLeft { .. }
+            | Event::MemberRenamed { .. }
+            | Event::MemberRole { .. }
+    )
+}
+
 #[test]
 fn modes_after_rejoining_from_a_kick_reach_the_roster() {
     let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
@@ -2283,21 +2336,25 @@ fn modes_after_rejoining_from_a_kick_reach_the_roster() {
     let mut modes = 0;
     while Instant::now() < deadline && modes < 2 {
         match connection.try_recv() {
-            Some(Event::Names { users, .. }) => last = users,
-            Some(Event::ChannelActivity {
-                kind: ChannelActivityKind::ModeChanged { .. },
-                ..
-            }) => modes += 1,
-            Some(_) => {}
+            Some(event) => {
+                follow_members(&mut last, "#a", &event);
+                if matches!(
+                    event,
+                    Event::ChannelActivity {
+                        kind: ChannelActivityKind::ModeChanged { .. },
+                        ..
+                    }
+                ) {
+                    modes += 1;
+                }
+            }
             None => thread::sleep(Duration::from_millis(5)),
         }
     }
-    // A roster snapshot may follow the last mode change.
+    // The role changes come before their mode lines; nothing follows.
     thread::sleep(Duration::from_millis(100));
     while let Some(event) = connection.try_recv() {
-        if let Event::Names { users, .. } = event {
-            last = users;
-        }
+        follow_members(&mut last, "#a", &event);
     }
     last.sort();
     assert_eq!(last, ["+bob", "@alice", "@op", "me"], "modes: {modes}");
@@ -2337,23 +2394,121 @@ fn roster_after_script_as(
     let mut seen = 0;
     while Instant::now() < deadline && seen < settle_events {
         match connection.try_recv() {
-            Some(Event::Names { users, .. }) => {
-                last = users;
-                seen += 1;
+            Some(event) => {
+                follow_members(&mut last, "#a", &event);
+                seen += usize::from(is_member_event(&event));
             }
-            Some(_) => {}
             None => thread::sleep(Duration::from_millis(5)),
         }
     }
     thread::sleep(Duration::from_millis(100));
     while let Some(event) = connection.try_recv() {
-        if let Event::Names { users, .. } = event {
-            last = users;
-        }
+        follow_members(&mut last, "#a", &event);
     }
     last.sort();
     server.join().unwrap();
     last
+}
+
+/// The member list is published once per NAMES; JOIN, PART, NICK, MODE and
+/// KICK arrive as deltas, a rename keeps the role, and nothing of the stay
+/// that ended with our KICK is in the list after rejoining.
+#[test]
+fn member_changes_arrive_as_deltas_and_a_kick_leaves_nothing_behind() {
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
+        let FakeServerIo { mut socket, reader } = io;
+        let mut lines = reader.lines();
+        while !lines.next().unwrap().unwrap().starts_with("USER ") {}
+        socket
+            .write_all(b":server 001 me :Welcome\r\n:server 376 me :End of MOTD\r\n")
+            .unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "JOIN #a");
+        socket.write_all(b":me!u@h JOIN #a\r\n:server 353 me = #a :@op bob alice me\r\n:server 366 me #a :End of NAMES\r\n:carol!u@h JOIN #a\r\n:op!o@h MODE #a +o bob\r\n:bob!u@h NICK bobby\r\n:op!o@h MODE #a +v alice\r\n:op!o@h MODE #a -o bobby\r\n:alice!u@h PART #a\r\n:op!o@h KICK #a carol :out\r\n:op!o@h KICK #a me :out\r\n:me!u@h JOIN #a\r\n:server 353 me = #a :me dave\r\n:server 366 me #a :End of NAMES\r\n:dave!u@h QUIT :bye\r\nPING :done\r\n").unwrap();
+        for line in lines {
+            if line.unwrap().starts_with("PONG") {
+                break;
+            }
+        }
+    });
+    let mut config = ConnectionConfig::tls("127.0.0.1".into(), "me".into(), vec!["#a".into()]);
+    config.port = port;
+    config.use_tls = false;
+    let mut connection = Connection::connect(config).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen = Vec::new();
+    while Instant::now() < deadline
+        && !seen.contains(&Event::MemberLeft {
+            channel: "#a".into(),
+            nickname: "dave".into(),
+        })
+    {
+        match connection.try_recv() {
+            Some(Event::Names { channel, mut users }) => {
+                users.sort();
+                seen.push(Event::Names { channel, users });
+            }
+            Some(event @ (Event::Parted { .. } | Event::Joined { .. })) => seen.push(event),
+            Some(event) if is_member_event(&event) => seen.push(event),
+            Some(_) => {}
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    let channel = || "#a".to_owned();
+    let nick = |name: &str| name.to_owned();
+    assert_eq!(
+        seen,
+        [
+            Event::Joined { channel: channel() },
+            Event::Names {
+                channel: channel(),
+                users: vec!["@op".into(), "alice".into(), "bob".into(), "me".into()],
+            },
+            Event::MemberJoined {
+                channel: channel(),
+                nickname: nick("carol")
+            },
+            Event::MemberRole {
+                channel: channel(),
+                nickname: nick("bob"),
+                role: Role::Oper
+            },
+            Event::MemberRenamed {
+                channel: channel(),
+                from: nick("bob"),
+                to: nick("bobby")
+            },
+            Event::MemberRole {
+                channel: channel(),
+                nickname: nick("alice"),
+                role: Role::Voice
+            },
+            Event::MemberRole {
+                channel: channel(),
+                nickname: nick("bobby"),
+                role: Role::Member
+            },
+            Event::MemberLeft {
+                channel: channel(),
+                nickname: nick("alice")
+            },
+            Event::MemberLeft {
+                channel: channel(),
+                nickname: nick("carol")
+            },
+            Event::Parted { channel: channel() },
+            Event::Joined { channel: channel() },
+            Event::Names {
+                channel: channel(),
+                users: vec!["dave".into(), "me".into()]
+            },
+            Event::MemberLeft {
+                channel: channel(),
+                nickname: nick("dave")
+            },
+        ]
+    );
+    connection.disconnect().unwrap();
+    server.join().unwrap();
 }
 
 #[test]
@@ -2413,12 +2568,16 @@ fn unjoined_names_are_ignored_and_a_repeated_names_rebuilds_the_roster() {
     assert!(joins.is_empty(), "joined again: {joins:?}");
     thread::sleep(Duration::from_millis(100));
     let mut last = Vec::new();
+    let mut snapshots = 0;
     while let Some(event) = connection.try_recv() {
-        if let Event::Names { channel, users } = event {
+        if let Event::Names { channel, .. } | Event::MemberLeft { channel, .. } = &event {
             assert_eq!(channel, "#a", "roster published for an unjoined channel");
-            last = users;
         }
+        snapshots += usize::from(matches!(event, Event::Names { .. }));
+        follow_members(&mut last, "#a", &event);
     }
+    // One snapshot per end of NAMES of the joined channel, none for #ghost1.
+    assert_eq!(snapshots, 2);
     last.sort();
     assert_eq!(last, ["@bob", "@op", "me"]);
 }
@@ -2653,6 +2812,8 @@ fn local_server_registration_join_receive_and_send() {
     let mut activities = Vec::new();
     let mut people = Vec::new();
     let mut rosters = Vec::new();
+    let mut roster = Vec::new();
+    let mut snapshots: Vec<String> = Vec::new();
     let mut transcript = Vec::new();
     while Instant::now() < deadline
         && !(seen_registered
@@ -2675,31 +2836,44 @@ fn local_server_registration_join_receive_and_send() {
                 } => {
                     seen_message = channel == "#test" && sender == "alice" && text == "hello";
                 }
-                Event::Names { channel, users } => {
+                event @ (Event::Names { .. }
+                | Event::MemberJoined { .. }
+                | Event::MemberLeft { .. }
+                | Event::MemberRenamed { .. }
+                | Event::MemberRole { .. }) => {
+                    if let Event::Names { channel, users } = &event {
+                        // Extra spaces in NAMES must not become members.
+                        assert!(
+                            users.iter().all(|user| !display_nickname(user).is_empty()),
+                            "empty roster entry in {users:?}"
+                        );
+                        // The snapshot comes once per end of NAMES.
+                        assert!(
+                            !snapshots.contains(channel),
+                            "{channel} published twice: {snapshots:?}"
+                        );
+                        snapshots.push(channel.clone());
+                    }
                     // charlie only ever joins #test, so its NICK and QUIT
-                    // must not republish #other.
-                    assert!(
-                        channel != "#other"
-                            || !activities.iter().any(|(actor, _)| actor == "charlie"),
-                        "#other roster republished for an unrelated user"
-                    );
-                    // Extra spaces in NAMES must not become members.
-                    assert!(
-                        users.iter().all(|user| !display_nickname(user).is_empty()),
-                        "empty roster entry in {users:?}"
-                    );
-                    rosters.push(users.clone());
-                    seen_names |= channel == "#test"
-                        && users.contains(&"@alice".to_owned())
-                        && users.contains(&"bob".to_owned());
-                    seen_roster_updated |= channel == "#test"
-                        && users.contains(&"@alice".to_owned())
+                    // must not change #other.
+                    if let Event::MemberJoined { channel, .. }
+                    | Event::MemberLeft { channel, .. }
+                    | Event::MemberRenamed { channel, .. }
+                    | Event::MemberRole { channel, .. } = &event
+                    {
+                        assert_eq!(channel, "#test", "#other changed for an unrelated user");
+                    }
+                    follow_members(&mut roster, "#test", &event);
+                    rosters.push(roster.clone());
+                    let users = &roster;
+                    seen_names |=
+                        users.contains(&"@alice".to_owned()) && users.contains(&"bob".to_owned());
+                    seen_roster_updated |= users.contains(&"@alice".to_owned())
                         && users.contains(&"@charlie".to_owned())
                         && !users.contains(&"bob".to_owned());
-                    seen_nick_update |= channel == "#test"
-                        && users.contains(&"@dave".to_owned())
+                    seen_nick_update |= users.contains(&"@dave".to_owned())
                         && !users.contains(&"@charlie".to_owned());
-                    seen_quit_update |= channel == "#test" && users == ["@alice"];
+                    seen_quit_update |= *users == ["@alice"];
                 }
                 Event::ChannelActivity {
                     channel,
@@ -8827,22 +9001,31 @@ fn iso2022jp_passwords_and_ctcp_arguments_are_not_replaced() {
 #[test]
 fn surplus_mode_argument_keeps_renamed_role() {
     let mut roster = RosterTracker::default();
-    let channels = vec!["#c".to_owned()];
-    roster
-        .ranked
-        .insert("#c".to_owned(), vec!["@old".to_owned()]);
-    roster.rename(&channels, "old", "renamed");
-    let key = ("#c".to_owned(), "renamed".to_owned());
-    // An argument the CHANMODES table does not tie to a user is no role change.
-    roster.clear_mode_targets("#c", &[Mode::Extra("renamed".into())]);
-    assert!(roster.renamed_roles.contains_key(&key));
-    // A real `-o` clears the carried role.
-    roster.clear_mode_targets(
-        "#c",
-        &[Mode::Minus(
-            irc::proto::mode::ChannelMode::Oper,
-            Some("renamed".into()),
-        )],
+    let modes = chanmodes::ChannelModes::default();
+    let mut feed = |line: &str| {
+        let message: IrcMessage = line.parse().unwrap();
+        roster.apply(&message, &modes, |nickname| nickname == "me")
+    };
+    feed(":me!u@h JOIN #c");
+    feed(":irc 353 me = #c :@old me");
+    feed(":irc 366 me #c :End of /NAMES list.");
+    assert_eq!(
+        feed(":old!u@h NICK renamed"),
+        [Event::MemberRenamed {
+            channel: "#c".into(),
+            from: "old".into(),
+            to: "renamed".into(),
+        }]
     );
-    assert!(!roster.renamed_roles.contains_key(&key));
+    // An argument the CHANMODES table does not tie to a user is no role change.
+    assert!(feed(":irc MODE #c +v renamed extra").is_empty());
+    // A real `-o` takes the role away.
+    assert_eq!(
+        feed(":irc MODE #c -o renamed"),
+        [Event::MemberRole {
+            channel: "#c".into(),
+            nickname: "renamed".into(),
+            role: Role::Member,
+        }]
+    );
 }
