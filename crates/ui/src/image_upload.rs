@@ -20,7 +20,7 @@ use cayenchat_media::resize::{self, Options, ResizeError};
 use cayenchat_model::attachment::{
     Attachment, AttachmentError, AttachmentSource, ImageFormat, MAX_ATTACHMENT_BYTES, format_size,
 };
-use cayenchat_storage::SecretKey;
+use cayenchat_storage::{FileHostAuth, FileHostPlan, SecretKey, ServerProfile};
 use cayenchat_upload::{ExternalUploader, UploadError};
 use gpui::{prelude::*, *};
 
@@ -54,10 +54,18 @@ pub(crate) fn configured_uploader(
     async move {
         if let Some(uploader) = replacement {
             let provider = uploader.provider().name.to_owned();
-            return Ok((UploaderReadiness::Ready { provider }, Some(uploader)));
+            return Ok(ConfiguredUploader {
+                readiness: UploaderReadiness::Ready { provider },
+                uploader: Some(uploader),
+                filehost: None,
+            });
         }
         let (Some(info), Some(reading)) = (info, reading) else {
-            return Ok((UploaderReadiness::NotConfigured, None));
+            return Ok(ConfiguredUploader {
+                readiness: UploaderReadiness::NotConfigured,
+                uploader: None,
+                filehost: None,
+            });
         };
         let provider = info.name.to_owned();
         // The store decides here; the settings' note of a saved token follows
@@ -67,14 +75,19 @@ pub(crate) fn configured_uploader(
             // An empty value is no token: it would only fail at the upload.
             Ok(Some(token)) if !token.is_empty() => {
                 let _ = settings_file::note_upload_token(info.id, true);
-                Ok((
-                    UploaderReadiness::Ready { provider },
-                    cayenchat_upload::connect(info.id, token),
-                ))
+                Ok(ConfiguredUploader {
+                    readiness: UploaderReadiness::Ready { provider },
+                    uploader: cayenchat_upload::connect(info.id, token),
+                    filehost: None,
+                })
             }
             Ok(Some(_) | None) => {
                 let _ = settings_file::note_upload_token(info.id, false);
-                Ok((UploaderReadiness::NeedsAccount { provider }, None))
+                Ok(ConfiguredUploader {
+                    readiness: UploaderReadiness::NeedsAccount { provider },
+                    uploader: None,
+                    filehost: None,
+                })
             }
             Err(error) => Err(secrets::error_text(&i18n, &error)),
         }
@@ -90,7 +103,72 @@ pub(crate) fn saved_options(saved: &cayenchat_storage::ImageUpload) -> Options {
 }
 
 /// What the upload service is ready for, and the uploader when it can be used.
-pub(crate) type ConfiguredUploader = (UploaderReadiness, Option<Arc<dyn ExternalUploader>>);
+#[derive(Clone, Default)]
+pub(crate) struct FileHostUpload {
+    pub profile_id: String,
+    pub plan: Option<FileHostPlan>,
+    pub strip_metadata: bool,
+    pub needs_approval: bool,
+}
+
+pub(crate) struct ConfiguredUploader {
+    pub readiness: UploaderReadiness,
+    pub uploader: Option<Arc<dyn ExternalUploader>>,
+    pub filehost: Option<FileHostUpload>,
+}
+
+fn configured_filehost(
+    profile: ServerProfile,
+    plan: FileHostPlan,
+    strip_metadata: bool,
+    i18n: &Localizer,
+    cx: &App,
+) -> impl Future<Output = Result<ConfiguredUploader, String>> + use<> {
+    let i18n = i18n.clone();
+    let reading = plan
+        .secret
+        .clone()
+        .map(|key| secrets::run(cx, move |store| store.get(&key)));
+    async move {
+        let secret = match reading {
+            Some(reading) => Some(
+                reading
+                    .await
+                    .unwrap_or_else(|| Err(secrets::stopped()))
+                    .map_err(|error| secrets::error_text(&i18n, &error))?
+                    .filter(|secret| !secret.is_empty())
+                    .ok_or_else(|| i18n.text(Key::FilehostCredentialMissing))?,
+            ),
+            None => None,
+        };
+        let credential = match plan.auth {
+            FileHostAuth::None => None,
+            FileHostAuth::Basic => Some(cayenchat_upload::FileHostCredential::Basic {
+                username: plan.username.clone(),
+                password: secret.ok_or_else(|| i18n.text(Key::FilehostCredentialMissing))?,
+            }),
+            FileHostAuth::Bearer => Some(cayenchat_upload::FileHostCredential::Bearer(
+                secret.ok_or_else(|| i18n.text(Key::FilehostCredentialMissing))?,
+            )),
+        };
+        let endpoint = plan.endpoint.clone();
+        let needs_approval = !profile.filehost_approved(&plan);
+        let filehost = FileHostUpload {
+            profile_id: profile.id,
+            plan: Some(plan),
+            strip_metadata,
+            needs_approval,
+        };
+        let uploader = cayenchat_upload::connect_filehost(endpoint, credential);
+        Ok(ConfiguredUploader {
+            readiness: UploaderReadiness::Ready {
+                provider: uploader.provider().name.to_owned(),
+            },
+            uploader: Some(uploader),
+            filehost: Some(filehost),
+        })
+    }
+}
 
 /// What a file dialog offers when an image is wanted: the extensions of the
 /// formats the attachment check accepts. Where a dialog cannot filter, that
@@ -209,7 +287,7 @@ pub(crate) fn upload_in_background<V: 'static>(
 ) -> Task<Option<Result<String, UploadFailure>>> {
     let host = uploader.clone();
     let prepared =
-        cx.background_spawn(async move { prepare(&*host, job.attachment, options, to_jpeg) });
+        cx.background_spawn(async move { prepare(&*host, job.attachment, options, true, to_jpeg) });
     cx.spawn(async move |view, cx| {
         let prepared = prepared.await;
         if !view.read_with(cx, |view, _| wanted(view)).unwrap_or(false) {
@@ -246,10 +324,30 @@ fn prepare(
     uploader: &dyn ExternalUploader,
     mut attachment: Attachment,
     options: Options,
+    strip_filehost_metadata: bool,
     to_jpeg: impl FnOnce(&[u8], Options) -> Option<Vec<u8>>,
 ) -> Result<Attachment, UploadFailure> {
     let not_sent = |reason: &str| UploadFailure::NotSent(reason.into());
     let public = uploader.provider().public_image_host;
+    if uploader.provider().id == "filehost" {
+        if !strip_filehost_metadata {
+            return Ok(attachment);
+        }
+        let bytes = cayenchat_upload::strip::strip_metadata(&attachment.bytes)
+            .map_err(|error| failure(attachment.format, UploadError::from(error)))?;
+        if let Some(format) = ImageFormat::sniff(&bytes) {
+            if format != attachment.format {
+                attachment.name = Path::new(&attachment.name)
+                    .with_extension(format.extension())
+                    .to_string_lossy()
+                    .into_owned();
+            }
+            attachment.format = format;
+            attachment.bytes = bytes.into();
+            return Ok(attachment);
+        }
+        return Err(not_sent(NOT_SENT_RESIZE));
+    }
     let converted = match attachment.format {
         ImageFormat::Heic | ImageFormat::Heif if public => {
             // Converting a sequence would leave a still picture, so only a
@@ -297,19 +395,36 @@ pub(crate) struct Preview {
 }
 
 /// [`prepare`] and then the host's gate, without sending, blocking.
+#[cfg(test)]
 pub(crate) fn preview(
     uploader: &dyn ExternalUploader,
     attachment: Attachment,
     options: Options,
     to_jpeg: impl FnOnce(&[u8], Options) -> Option<heic::Converted>,
 ) -> Preview {
+    preview_with_metadata_policy(uploader, attachment, options, true, to_jpeg)
+}
+
+pub(crate) fn preview_with_metadata_policy(
+    uploader: &dyn ExternalUploader,
+    attachment: Attachment,
+    options: Options,
+    strip_filehost_metadata: bool,
+    to_jpeg: impl FnOnce(&[u8], Options) -> Option<heic::Converted>,
+) -> Preview {
     // The system's converter also tells the size of a HEIC/HEIF.
     let mut original = resize::dimensions(&attachment.bytes);
-    let prepared = prepare(uploader, attachment, options, |bytes, options| {
-        let (jpeg, size) = to_jpeg(bytes, options)?;
-        original = Some(size);
-        Some(jpeg)
-    });
+    let prepared = prepare(
+        uploader,
+        attachment,
+        options,
+        strip_filehost_metadata,
+        |bytes, options| {
+            let (jpeg, size) = to_jpeg(bytes, options)?;
+            original = Some(size);
+            Some(jpeg)
+        },
+    );
     let mut made = None;
     let ready = prepared.and_then(|attachment| {
         let provider = uploader.provider();
@@ -390,6 +505,45 @@ impl ChatWindow {
         )
     }
 
+    fn uploader_for(
+        &self,
+        target: Selection,
+        cx: &App,
+    ) -> impl Future<Output = Result<ConfiguredUploader, String>> + use<> {
+        let profile = match target {
+            Selection::Server(network) => self.sessions.get(&network),
+            Selection::Channel(channel) => self
+                .state
+                .conversation(channel)
+                .and_then(|conversation| self.sessions.get(&conversation.network)),
+            Selection::None => None,
+        }
+        .and_then(|session| {
+            self.saved.profile(&session.profile_id).and_then(|profile| {
+                (profile.filehost.prefer_for_images)
+                    .then(|| {
+                        profile
+                            .filehost_plan(session.filehost.as_deref())
+                            .map(|plan| {
+                                (profile.clone(), plan, profile.filehost.strip_image_metadata)
+                            })
+                    })
+                    .flatten()
+            })
+        });
+        let selected = profile.map(|(profile, plan, strip_metadata)| {
+            configured_filehost(profile, plan, strip_metadata, &self.i18n, cx)
+        });
+        let fallback = self.uploader(cx);
+        async move {
+            if let Some(selected) = selected {
+                selected.await
+            } else {
+                fallback.await
+            }
+        }
+    }
+
     /// Paste in a draft whose clipboard has an image, or one image file in
     /// the system's file list. Any text with it is not inserted.
     pub(crate) fn paste_image(
@@ -462,7 +616,7 @@ impl ChatWindow {
                 return;
             }
         };
-        let configured = self.uploader(cx);
+        let configured = self.uploader_for(target, cx);
         cx.spawn_in(window, async move |this, cx| {
             let configured = configured.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -482,7 +636,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (readiness, uploader) = match configured {
+        let configured = match configured {
             Ok(configured) => configured,
             Err(error) => {
                 self.show_upload_notice(Key::UploadProblemTitle, &error, window, cx);
@@ -491,12 +645,17 @@ impl ChatWindow {
         };
         match self
             .attachments
-            .offer(attachment.clone(), target, readiness)
+            .offer(attachment.clone(), target, configured.readiness)
         {
-            Offer::Confirm { provider, .. } => match uploader {
-                Some(uploader) => {
-                    self.open_upload_dialog(uploader, provider, attachment, window, cx)
-                }
+            Offer::Confirm { provider, .. } => match configured.uploader {
+                Some(uploader) => self.open_upload_dialog(
+                    uploader,
+                    provider,
+                    attachment,
+                    configured.filehost,
+                    window,
+                    cx,
+                ),
                 None => self.attachments.decline(),
             },
             Offer::Configure => self.prompt_configure_upload(window, cx),
@@ -512,7 +671,7 @@ impl ChatWindow {
     /// upload service is ready; otherwise the user is told first, with the way
     /// to the settings. The chosen file then goes the way a dropped one does.
     pub(crate) fn toolbar_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let configured = self.uploader(cx);
+        let configured = self.uploader_for(self.state.selection(), cx);
         cx.spawn_in(window, async move |this, cx| {
             let configured = configured.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -534,13 +693,22 @@ impl ChatWindow {
                 self.show_upload_notice(Key::UploadProblemTitle, &error, window, cx);
                 return;
             }
-            Ok((UploaderReadiness::NotConfigured, _)) => {
+            Ok(ConfiguredUploader {
+                readiness: UploaderReadiness::NotConfigured,
+                ..
+            }) => {
                 return self.prompt_configure_upload(window, cx);
             }
-            Ok((UploaderReadiness::NeedsAccount { provider }, _)) => {
+            Ok(ConfiguredUploader {
+                readiness: UploaderReadiness::NeedsAccount { provider },
+                ..
+            }) => {
                 return self.prompt_reconnect_upload(&provider, window, cx);
             }
-            Ok((UploaderReadiness::Ready { .. }, _)) => {}
+            Ok(ConfiguredUploader {
+                readiness: UploaderReadiness::Ready { .. },
+                ..
+            }) => {}
         }
         let options = PathPromptOptions {
             files: true,
@@ -746,10 +914,15 @@ mod tests {
 
     use cayenchat_app::{Selection, attachments::UploadFailure};
     use cayenchat_media::resize::Options;
+    use cayenchat_model::attachment::{
+        Attachment, AttachmentSource, ImageFormat as ModelImageFormat,
+    };
     use cayenchat_storage::{
         CredentialBackendKind, CredentialStore, Secret, SecretKey, credentials::MemoryBackend,
     };
-    use cayenchat_upload::{ExternalUploader, UploadError, testing::FakeUploader};
+    use cayenchat_upload::{
+        ExternalUploader, ProviderInfo, UploadError, UploadedImage, testing::FakeUploader,
+    };
     use gpui::{
         ClipboardItem, Entity, Focusable, Image, ImageFormat, TestAppContext, VisualTestContext,
     };
@@ -758,6 +931,103 @@ mod tests {
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n-test-image-";
     const URL: &str = "https://img.example/abc.png";
+
+    const FILEHOST: ProviderInfo = ProviderInfo {
+        id: "filehost",
+        name: "FILEHOST",
+        setup_url: "",
+        max_bytes: cayenchat_model::attachment::MAX_ATTACHMENT_BYTES,
+        public_image_host: false,
+    };
+
+    struct FileHostPreview;
+
+    impl ExternalUploader for FileHostPreview {
+        fn provider(&self) -> &'static ProviderInfo {
+            &FILEHOST
+        }
+
+        fn upload(&self, _: &Attachment) -> Result<UploadedImage, UploadError> {
+            unreachable!("preview never uploads")
+        }
+    }
+
+    fn jpeg_with_exif() -> Vec<u8> {
+        use image::{ImageFormat as RasterFormat, RgbImage};
+
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        RgbImage::new(2, 2)
+            .write_to(&mut cursor, RasterFormat::Jpeg)
+            .unwrap();
+        let jpeg = cursor.into_inner();
+        let payload = b"Exif\0\0private GPS coordinates";
+        let mut marked = jpeg[..2].to_vec();
+        marked.extend_from_slice(&[0xff, 0xe1]);
+        marked.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        marked.extend_from_slice(payload);
+        marked.extend_from_slice(&jpeg[2..]);
+        marked
+    }
+
+    #[test]
+    fn filehost_metadata_off_preserves_original_bytes_type_and_name() {
+        use sha2::{Digest, Sha256};
+
+        let bytes = jpeg_with_exif();
+        let original_hash = Sha256::digest(&bytes);
+        let attachment = Attachment::image(
+            Some("photo-original.jpg"),
+            bytes.clone(),
+            AttachmentSource::Drop,
+        )
+        .unwrap();
+        let preview = super::preview_with_metadata_policy(
+            &FileHostPreview,
+            attachment,
+            Options::default(),
+            false,
+            |_, _| None,
+        );
+        let sent = preview.ready.unwrap();
+        assert_eq!(Sha256::digest(&sent.bytes), original_hash);
+        assert_eq!(&sent.bytes[..], bytes);
+        assert_eq!(sent.format, ModelImageFormat::Jpeg);
+        assert_eq!(sent.name, "photo-original.jpg");
+    }
+
+    #[test]
+    fn filehost_metadata_on_strips_supported_image_metadata() {
+        let bytes = jpeg_with_exif();
+        let attachment =
+            Attachment::image(Some("photo-original.jpg"), bytes, AttachmentSource::Drop).unwrap();
+        let preview = super::preview_with_metadata_policy(
+            &FileHostPreview,
+            attachment,
+            Options::default(),
+            true,
+            |_, _| None,
+        );
+        let sent = preview.ready.unwrap();
+        assert!(!sent.bytes.windows(6).any(|part| part == b"Exif\0\0"));
+        assert!(!sent.bytes.windows(11).any(|part| part == b"private GPS"));
+        assert_eq!(sent.format, ModelImageFormat::Jpeg);
+        assert_eq!(sent.name, "photo-original.jpg");
+    }
+
+    #[test]
+    fn filehost_metadata_on_refuses_unhandled_image_formats() {
+        let bytes = b"\0\0\0\x14ftypavif\0\0\0\0mif1";
+        let attachment =
+            Attachment::image(Some("photo.avif"), bytes.to_vec(), AttachmentSource::Drop).unwrap();
+        let preview = super::preview_with_metadata_policy(
+            &FileHostPreview,
+            attachment,
+            Options::default(),
+            true,
+            |_, _| None,
+        );
+        assert!(matches!(preview.ready, Err(UploadFailure::NotSent(_))));
+    }
 
     fn open_chat<'a>(
         cx: &'a mut TestAppContext,
@@ -983,6 +1253,83 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_preferred_unannounced_filehost_uses_the_existing_image_provider(cx: &mut TestAppContext) {
+        let fake = Arc::new(FakeUploader::succeeding(URL));
+        let (chat, _, _, cx) = open_chat(cx, Some(fake), None);
+        chat.update(cx, |chat, _| {
+            let session = chat.sessions.values().next().unwrap();
+            let profile = chat.saved.profile_mut(&session.profile_id).unwrap();
+            profile.filehost.prefer_for_images = true;
+        });
+        cx.write_to_clipboard(image_clipboard());
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        let [title, _] = asked(&chat, cx).expect("existing provider confirmation");
+        assert!(title.contains("Fake Host"), "{title}");
+        dismiss(cx);
+    }
+
+    #[gpui::test]
+    fn an_announced_preferred_filehost_names_the_endpoint_before_approval(cx: &mut TestAppContext) {
+        let (chat, _, _, cx) = open_chat(cx, None, None);
+        chat.update(cx, |chat, _| {
+            let session = chat.sessions.values_mut().next().unwrap();
+            let profile_id = session.profile_id.clone();
+            session.filehost = Some("https://files.example/upload".into());
+            let profile = chat.saved.profile_mut(&profile_id).unwrap();
+            profile.filehost.prefer_for_images = true;
+        });
+        cx.write_to_clipboard(image_clipboard());
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        let [title, _] = asked(&chat, cx).expect("FILEHOST confirmation");
+        assert!(title.contains("FILEHOST"), "{title}");
+        let (endpoint, needs_approval) = chat.read_with(cx, |chat, _| {
+            let filehost = chat
+                .upload_dialog
+                .as_ref()
+                .unwrap()
+                .filehost
+                .as_ref()
+                .unwrap();
+            (
+                filehost.plan.as_ref().unwrap().endpoint.clone(),
+                filehost.needs_approval,
+            )
+        });
+        assert_eq!(endpoint, "https://files.example/upload");
+        assert!(needs_approval);
+        let stripping = chat.read_with(cx, |chat, _| {
+            chat.upload_dialog.as_ref().unwrap().strip_metadata
+        });
+        assert!(stripping, "metadata removal defaults on");
+        chat.update(cx, |chat, cx| chat.toggle_filehost_metadata(cx));
+        assert!(!chat.read_with(cx, |chat, _| {
+            chat.upload_dialog.as_ref().unwrap().strip_metadata
+        }));
+        let options = chat.read_with(cx, |chat, _| chat.upload_dialog.as_ref().unwrap().options);
+        chat.update(cx, |chat, cx| {
+            chat.upload_converted(
+                options,
+                true,
+                super::Preview {
+                    original: None,
+                    made: Some((None, 1)),
+                    ready: Ok(png_attachment(1, 1)),
+                },
+                cx,
+            )
+        });
+        assert!(
+            chat.read_with(cx, |chat, _| {
+                chat.upload_dialog.as_ref().unwrap().ready.is_none()
+            }),
+            "a result for the earlier metadata choice must be discarded"
+        );
+        dismiss(cx);
+    }
+
+    #[gpui::test]
     fn cancelled_confirmation_uploads_nothing(cx: &mut TestAppContext) {
         let fake = Arc::new(FakeUploader::succeeding(URL));
         let (_, input, _, cx) = open_chat(cx, Some(fake.clone()), None);
@@ -1164,7 +1511,13 @@ mod tests {
         to_jpeg: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
     ) -> Result<String, UploadFailure> {
         let to_jpeg = |bytes: &[u8], _| to_jpeg(bytes);
-        let attachment = super::prepare(uploader, heic_attachment(), Options::default(), to_jpeg)?;
+        let attachment = super::prepare(
+            uploader,
+            heic_attachment(),
+            Options::default(),
+            true,
+            to_jpeg,
+        )?;
         super::send(uploader, &attachment)
     }
 
@@ -1192,7 +1545,7 @@ mod tests {
     fn a_shrunk_image_still_meets_the_public_hosts_gate() {
         let fake = FakeUploader::public_image_host(URL);
         let original = png_attachment(80, 40);
-        let attachment = super::prepare(&fake, original, to_edge(20), |_, _| None).unwrap();
+        let attachment = super::prepare(&fake, original, to_edge(20), true, |_, _| None).unwrap();
         // The width and height in IHDR.
         assert_eq!(attachment.bytes[16..24], *b"\0\0\0\x14\0\0\0\x0a");
         // The fake host takes 64 bytes: shrinking does not get past the limit.
@@ -1210,7 +1563,7 @@ mod tests {
         let mut broken = png_attachment(80, 40);
         broken.bytes = broken.bytes[..40].into();
         assert_eq!(
-            super::prepare(&fake, broken, to_edge(20), |_, _| None),
+            super::prepare(&fake, broken, to_edge(20), true, |_, _| None),
             Err(UploadFailure::NotSent(super::NOT_SENT_RESIZE.into()))
         );
         assert!(fake.sent_bodies().is_empty());
@@ -1219,10 +1572,16 @@ mod tests {
     #[test]
     fn a_heic_is_converted_at_the_asked_size_and_quality() {
         let fake = FakeUploader::public_image_host(URL);
-        let attachment = super::prepare(&fake, heic_attachment(), to_edge(800), |_, options| {
-            assert_eq!(options, to_edge(800));
-            Some(b"\xff\xd8\xff\xda\x00\x02\x01\xff\xd9".to_vec())
-        })
+        let attachment = super::prepare(
+            &fake,
+            heic_attachment(),
+            to_edge(800),
+            true,
+            |_, options| {
+                assert_eq!(options, to_edge(800));
+                Some(b"\xff\xd8\xff\xda\x00\x02\x01\xff\xd9".to_vec())
+            },
+        )
         .unwrap();
         assert_eq!(attachment.name, "IMG_0001.jpg");
     }
@@ -1241,7 +1600,7 @@ mod tests {
         ] {
             let mut sequence = heic_attachment();
             sequence.bytes = bytes.into();
-            let result = super::prepare(&fake, sequence, Options::default(), |_, _| {
+            let result = super::prepare(&fake, sequence, Options::default(), true, |_, _| {
                 panic!("not converted")
             });
             assert_eq!(
@@ -1262,7 +1621,7 @@ mod tests {
         assert_eq!(long.len(), 4104);
         let mut sequence = heic_attachment();
         sequence.bytes = long.into();
-        let result = super::prepare(&fake, sequence, Options::default(), |_, _| {
+        let result = super::prepare(&fake, sequence, Options::default(), true, |_, _| {
             panic!("not converted")
         });
         assert_eq!(

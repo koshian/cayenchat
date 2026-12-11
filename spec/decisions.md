@@ -374,11 +374,28 @@ Sources: [keyring 4.2 crate](https://crates.io/crates/keyring),
 
 **Status:** Accepted
 
-IRC carries only text, so images are uploaded to a hosting account the user
-owns and the link is inserted into the draft; the user sends it. Uploading is
-disabled until a provider is chosen and an account connected, always asks
-before an image leaves the computer, and never sends the IRC message.
-Anonymous public upload services are not offered.
+IRC carries only text, so images are uploaded to a configured host and the link
+is inserted into the draft; the user sends it. The application-wide provider
+is disabled until chosen and connected to an account; a server's FILEHOST is
+available only with its per-connection preference and destination. Both paths
+always ask before an image leaves the computer and never send the IRC message.
+
+**Per-server FILEHOST images (2026-12-11, #1396).** A server may opt into
+preferring its configured FILEHOST over the application-wide image provider.
+The preference defaults off so existing ImgBB users keep their chosen
+destination. A manual or currently announced FILEHOST is selected only when
+available; no announcement or an explicitly disabled destination leaves the
+existing provider eligible. A failed FILEHOST request is shown to the user and
+is never silently sent to ImgBB. The upload confirmation names the endpoint
+and whether credentials accompany the request; confirming an unapproved
+announced endpoint records the approval scoped to that endpoint and its
+authentication identity. Metadata removal defaults on and the confirmation
+can disable it for one upload. With removal off, the original image bytes,
+format and file name go to FILEHOST. With it on, only `upload::strip`'s safe
+formats are accepted, with BMP/TIFF going through the existing bounded image
+conversion; unsupported and malformed formats are refused. This applies only
+to image attachments. Existing ImgBB conversion, metadata stripping, account
+credential handling and request format stay unchanged.
 
 Boundaries: `model::Attachment` is protocol-neutral; `app::attachments` is the
 GPUI-free flow shared by paste and drop; `upload::ExternalUploader` is the IRC
