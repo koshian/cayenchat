@@ -115,6 +115,8 @@ pub struct ServerSession {
     /// option and batch were on when it started), so a server that never
     /// enabled it can be reported as not supporting avatars.
     pub metadata_requested: bool,
+    /// FILEHOST endpoint advertised by the current IRC connection.
+    pub filehost: Option<String>,
     /// CTCP AVATAR on the current connection.
     pub peer_avatars: PeerAvatarConnection,
     /// Our messages waiting for the server's echo (`echo-message`), by the
@@ -168,6 +170,7 @@ impl ServerSession {
             key_read_failed: HashSet::new(),
             own_avatar: OwnAvatar::default(),
             metadata_requested: false,
+            filehost: None,
             peer_avatars: PeerAvatarConnection::default(),
             pending_sends: HashMap::new(),
             user_accounts: HashMap::new(),
@@ -178,6 +181,7 @@ impl ServerSession {
     pub fn connection_starting(&mut self, config: &ConnectionConfig) {
         self.pending_sends.clear();
         self.user_accounts.clear();
+        self.filehost = None;
         self.metadata_requested = config.ircv3.metadata;
         self.peer_avatars = PeerAvatarConnection {
             enabled: config.ircv3.peer_avatars,
@@ -212,6 +216,7 @@ impl ServerSession {
         self.retry_pending = false;
         self.retry_token += 1;
         self.generation += 1;
+        self.filehost = None;
         self.own_avatar.connection_ended();
         let connection = self.irc.take()?;
         let _ = connection.disconnect();

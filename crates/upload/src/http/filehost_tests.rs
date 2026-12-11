@@ -175,12 +175,28 @@ fn upload_as(
     check_accept_post: bool,
     credential: Option<&FileHostCredential>,
 ) -> Result<String, UploadError> {
+    upload_named_as(
+        agent,
+        content_type,
+        check_accept_post,
+        credential,
+        "a\"b.bin",
+    )
+}
+
+fn upload_named_as(
+    agent: &ureq::Agent,
+    content_type: &str,
+    check_accept_post: bool,
+    credential: Option<&FileHostCredential>,
+    filename: &str,
+) -> Result<String, UploadError> {
     post_filehost_request(
         agent,
         &url::Url::parse(ENDPOINT).unwrap(),
         b"\0raw\xffbody",
         content_type,
-        "a\"b.bin",
+        filename,
         check_accept_post,
         credential,
     )
@@ -249,11 +265,70 @@ fn raw_post_sends_exact_bytes_and_resolves_a_relative_location() {
     assert_eq!(post.header("Content-Type"), Some("image/jpeg"));
     assert_eq!(
         post.header("Content-Disposition"),
-        Some("attachment; filename=\"a_b.bin\"")
+        Some("attachment; filename=\"a_b.bin\"; filename*=UTF-8''a%22b.bin")
     );
     assert_eq!(post.header("Content-Length"), Some("9"));
     assert_eq!(post.header("Authorization"), None);
     assert_eq!(post.body, b"\0raw\xffbody");
+}
+
+#[test]
+fn raw_post_preserves_quoted_and_non_ascii_filename_in_filename_star() {
+    let (fixture, server) = serve(&[created("https://cdn.example/f/1")]);
+    let result = upload_named_as(
+        &trusted_agent(fixture),
+        "image/png",
+        false,
+        None,
+        "a\"猫.png",
+    );
+    assert_eq!(result.unwrap(), "https://cdn.example/f/1");
+    let requests = requests(server);
+    assert_eq!(
+        requests[0].header("Content-Disposition"),
+        Some("attachment; filename=\"a__.png\"; filename*=UTF-8''a%22%E7%8C%AB.png")
+    );
+    assert_eq!(requests[0].body, b"\0raw\xffbody");
+}
+
+/// An image read as a file is sent as `FileHostUploader` sends it: the
+/// receiver decodes the name it was read with, tab included, and gets the
+/// same bytes and type.
+#[test]
+fn an_attachment_keeps_its_name_type_and_bytes_on_the_wire() {
+    use cayenchat_model::attachment::{Attachment, AttachmentSource};
+    let name = "a\tb\"猫.png";
+    let png = b"\x89PNG\r\n\x1a\n\0rest\xff".to_vec();
+    let attachment = Attachment::image(Some(name), png.clone(), AttachmentSource::Drop).unwrap();
+    let (fixture, server) = serve(&[created("https://cdn.example/f/1")]);
+    let result = post_filehost_request(
+        &trusted_agent(fixture),
+        &url::Url::parse(ENDPOINT).unwrap(),
+        &attachment.bytes,
+        attachment.format.media_type(),
+        &attachment.name,
+        false,
+        None,
+    );
+    assert_eq!(result.unwrap(), "https://cdn.example/f/1");
+    let requests = requests(server);
+    let disposition = requests[0].header("Content-Disposition").unwrap();
+    let encoded = disposition.split("filename*=UTF-8''").nth(1).unwrap();
+    let mut decoded = Vec::new();
+    let mut bytes = encoded.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let hex = [bytes.next().unwrap(), bytes.next().unwrap()];
+            let hex = std::str::from_utf8(&hex).unwrap();
+            decoded.push(u8::from_str_radix(hex, 16).unwrap());
+        } else {
+            decoded.push(byte);
+        }
+    }
+    assert_eq!(String::from_utf8(decoded).unwrap(), name);
+    assert!(!disposition.contains('\t'), "{disposition}");
+    assert_eq!(requests[0].header("Content-Type"), Some("image/png"));
+    assert_eq!(requests[0].body, png);
 }
 
 #[test]

@@ -56,10 +56,14 @@ pub struct FileHostApproval {
 
 /// The FILEHOST settings of a profile. Added without a version change;
 /// files without them read as automatic discovery with nothing approved.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileHostSettings {
     pub mode: FileHostMode,
+    /// Prefer this connection's FILEHOST to the application-wide image host.
+    pub prefer_for_images: bool,
+    /// Remove image metadata before sending to FILEHOST; enabled by default.
+    pub strip_image_metadata: bool,
     /// The endpoint used in [`FileHostMode::Manual`]; kept while another
     /// mode is chosen.
     pub url: String,
@@ -73,6 +77,22 @@ pub struct FileHostSettings {
     pub basic_saved: bool,
     pub bearer_saved: bool,
     pub approval: Option<FileHostApproval>,
+}
+
+impl Default for FileHostSettings {
+    fn default() -> Self {
+        Self {
+            mode: FileHostMode::Automatic,
+            prefer_for_images: false,
+            strip_image_metadata: true,
+            url: String::new(),
+            auth: FileHostAuth::None,
+            username: String::new(),
+            basic_saved: false,
+            bearer_saved: false,
+            approval: None,
+        }
+    }
 }
 
 impl FileHostSettings {
@@ -229,6 +249,21 @@ mod tests {
             sasl_username: "acct".into(),
             ..ServerProfile::default()
         }
+    }
+
+    #[test]
+    fn image_filehost_preferences_default_to_imgbb_and_metadata_removal() {
+        let defaults: FileHostSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!defaults.prefer_for_images);
+        assert!(defaults.strip_image_metadata);
+
+        let restored: FileHostSettings = serde_json::from_value(serde_json::json!({
+            "prefer_for_images": true,
+            "strip_image_metadata": false
+        }))
+        .unwrap();
+        assert!(restored.prefer_for_images);
+        assert!(!restored.strip_image_metadata);
     }
 
     #[test]

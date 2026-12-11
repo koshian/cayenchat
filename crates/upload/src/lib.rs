@@ -61,6 +61,49 @@ pub fn connect(provider: &str, credential: Secret) -> Option<Arc<dyn ExternalUpl
     }
 }
 
+/// Builds an uploader for the destination selected for one server connection.
+/// FILEHOST is deliberately not part of the application-wide provider list.
+pub fn connect_filehost(
+    endpoint: String,
+    credential: Option<FileHostCredential>,
+) -> Arc<dyn ExternalUploader> {
+    Arc::new(FileHostUploader {
+        endpoint,
+        credential,
+    })
+}
+
+const FILEHOST_INFO: ProviderInfo = ProviderInfo {
+    id: "filehost",
+    name: "FILEHOST",
+    setup_url: "",
+    max_bytes: cayenchat_model::attachment::MAX_ATTACHMENT_BYTES,
+    public_image_host: false,
+};
+
+struct FileHostUploader {
+    endpoint: String,
+    credential: Option<FileHostCredential>,
+}
+
+impl ExternalUploader for FileHostUploader {
+    fn provider(&self) -> &'static ProviderInfo {
+        &FILEHOST_INFO
+    }
+
+    fn upload(&self, attachment: &Attachment) -> Result<UploadedImage, UploadError> {
+        let url = http::post_filehost(
+            &self.endpoint,
+            &attachment.bytes,
+            attachment.format.media_type(),
+            &attachment.name,
+            false,
+            self.credential.as_ref(),
+        )?;
+        Ok(UploadedImage { url })
+    }
+}
+
 /// Where the uploaded image can be fetched.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UploadedImage {
