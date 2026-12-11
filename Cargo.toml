@@ -35,7 +35,7 @@ cayenchat-translate = { path = "crates/translate" }
 # optional `llama` feature of cayenchat-translate uses it. Go back to a
 # crates.io release once one ships the `plamo3` tokenizer (D-translate-git in
 # spec/decisions.md).
-llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "0364f5da1c6a6ee37f507031f116ce4a09b28594", default-features = false }
+llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "8540b18eca093ea9b938ec36b07afffb1857b9e3", default-features = false }
 # GPUI Kit's GPUI (#1081): published as `gpui-pre`, imported as `gpui`. The
 # platform backends live in `gpui-pre-platform` (`gpui_platform`).
 gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false, features = ["font-kit"] }
