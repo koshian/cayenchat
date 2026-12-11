@@ -182,7 +182,10 @@ impl fmt::Debug for Attachment {
 
 impl Attachment {
     /// Accepts `bytes` only when they are a recognized image within the size
-    /// guard. A missing name becomes `image.<ext>`.
+    /// guard. The name is kept as given, control characters too, so a host
+    /// that is sent the original gets the original: each place that shows or
+    /// sends it makes it safe there. A missing name, or one with nothing but
+    /// spaces and control characters, becomes `image.<ext>`.
     pub fn image(
         name: Option<&str>,
         bytes: impl Into<Arc<[u8]>>,
@@ -196,13 +199,11 @@ impl Attachment {
         }
         let format = ImageFormat::sniff(&bytes).ok_or(AttachmentError::NotAnImage)?;
         let name = name
-            .map(|name| {
+            .filter(|name| {
                 name.chars()
-                    .filter(|ch| !ch.is_control())
-                    .collect::<String>()
+                    .any(|ch| !ch.is_control() && !ch.is_whitespace())
             })
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| format!("image.{}", format.extension()));
+            .map_or_else(|| format!("image.{}", format.extension()), str::to_owned);
         Ok(Self {
             name,
             format,
@@ -375,15 +376,18 @@ mod tests {
     }
 
     #[test]
-    fn oversized_input_is_rejected_and_names_are_cleaned() {
+    fn oversized_input_is_rejected_and_names_are_kept() {
         let big = vec![0u8; MAX_ATTACHMENT_BYTES + 1];
         assert!(matches!(
             Attachment::image(None, big, AttachmentSource::Drop),
             Err(AttachmentError::TooLarge { .. })
         ));
         let gif = b"GIF89a....".to_vec();
-        let named = Attachment::image(Some("shot\n.gif"), gif, AttachmentSource::Drop).unwrap();
-        assert_eq!(named.name, "shot.gif");
+        let named =
+            Attachment::image(Some("shot\t\n.gif"), gif.clone(), AttachmentSource::Drop).unwrap();
+        assert_eq!(named.name, "shot\t\n.gif");
+        let blank = Attachment::image(Some(" \u{7}\t"), gif.clone(), AttachmentSource::Drop);
+        assert_eq!(blank.unwrap().name, "image.gif");
         assert!(!format!("{named:?}").contains("GIF89a"));
         assert_eq!(format_size(512), "512 B");
         assert_eq!(format_size(2048), "2.0 KB");

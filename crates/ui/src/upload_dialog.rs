@@ -18,13 +18,13 @@ use cayenchat_model::{
     display,
 };
 use cayenchat_storage::{MIN_UPLOAD_JPEG_QUALITY, UPLOAD_JPEG_QUALITY_STEP, UPLOAD_LONG_EDGES};
-use cayenchat_upload::ExternalUploader;
+use cayenchat_upload::{ExternalUploader, FileHostCredential};
 use gpui::{prelude::*, *};
 use gpui_component::select::{Select, SelectEvent, SelectState};
 
 use crate::{
     ChatWindow, FindInLog, FocusNextField, FocusPreviousField, button_order, dialog, heic,
-    image_upload::{self, Preview},
+    image_upload::{self, FileHostUpload, Preview},
     localization::Key,
     settings_theme, theme,
 };
@@ -43,6 +43,9 @@ pub(crate) struct UploadDialog {
     attachment: Attachment,
     /// The choices of this upload.
     pub(crate) options: Options,
+    pub(crate) filehost: Option<FileHostUpload>,
+    target: cayenchat_app::Selection,
+    pub(crate) strip_metadata: bool,
     sizes: Choices,
     qualities: Choices,
     /// The size of the chosen image, once read.
@@ -55,6 +58,7 @@ pub(crate) struct UploadDialog {
     converting: Option<Task<()>>,
     cancel: FocusHandle,
     confirm: FocusHandle,
+    metadata_toggle: FocusHandle,
     previous: Option<FocusHandle>,
     focus_pending: bool,
     _subscriptions: [Subscription; 2],
@@ -74,12 +78,14 @@ impl ChatWindow {
     pub(crate) fn open_upload_dialog(
         &mut self,
         uploader: Arc<dyn ExternalUploader>,
-        provider: String,
         attachment: Attachment,
+        filehost: Option<FileHostUpload>,
+        target: cayenchat_app::Selection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         settings_theme::ensure_kit(cx);
+        let provider = uploader.provider().name.to_owned();
         let options = self.upload_options;
         let labels: Vec<SharedString> = long_edges()
             .map(|edge| match edge {
@@ -122,6 +128,11 @@ impl ChatWindow {
             uploader,
             provider,
             attachment,
+            strip_metadata: filehost
+                .as_ref()
+                .is_none_or(|filehost| filehost.strip_metadata),
+            filehost,
+            target,
             options,
             sizes,
             qualities: quality,
@@ -131,11 +142,28 @@ impl ChatWindow {
             converting: None,
             cancel: cx.focus_handle().tab_stop(true),
             confirm: cx.focus_handle().tab_stop(true),
+            metadata_toggle: cx.focus_handle().tab_stop(true),
             previous: window.focused(cx),
             focus_pending: true,
             _subscriptions: subscriptions,
         });
         self.convert_upload(cx);
+    }
+
+    pub(crate) fn toggle_filehost_metadata(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.upload_dialog.as_mut() else {
+            return;
+        };
+        if dialog.filehost.is_none() {
+            return;
+        }
+        dialog.strip_metadata = !dialog.strip_metadata;
+        dialog.made = None;
+        dialog.ready = None;
+        if dialog.converting.is_none() {
+            self.convert_upload(cx);
+        }
+        cx.notify();
     }
 
     /// A choice made in the dialog, for this upload only.
@@ -166,23 +194,38 @@ impl ChatWindow {
         let uploader = dialog.uploader.clone();
         let attachment = dialog.attachment.clone();
         let options = dialog.options;
+        let strip_metadata = dialog.strip_metadata;
         let converted = cx.background_spawn(async move {
-            image_upload::preview(&*uploader, attachment, options, heic::to_jpeg)
+            image_upload::preview_with_metadata_policy(
+                &*uploader,
+                attachment,
+                options,
+                strip_metadata,
+                heic::to_jpeg,
+            )
         });
         dialog.converting = Some(cx.spawn(async move |this, cx| {
             let preview = converted.await;
-            let _ = this.update(cx, |this, cx| this.upload_converted(options, preview, cx));
+            let _ = this.update(cx, |this, cx| {
+                this.upload_converted(options, strip_metadata, preview, cx)
+            });
         }));
         cx.notify();
     }
 
-    fn upload_converted(&mut self, options: Options, preview: Preview, cx: &mut Context<Self>) {
+    pub(crate) fn upload_converted(
+        &mut self,
+        options: Options,
+        strip_metadata: bool,
+        preview: Preview,
+        cx: &mut Context<Self>,
+    ) {
         let Some(dialog) = self.upload_dialog.as_mut() else {
             return;
         };
         dialog.converting = None;
         dialog.original = preview.original.or(dialog.original);
-        if dialog.options != options {
+        if dialog.options != options || dialog.strip_metadata != strip_metadata {
             self.convert_upload(cx);
             return;
         }
@@ -207,9 +250,99 @@ impl ChatWindow {
             window.focus(handle, cx);
         }
         self.open_next_notice(window, cx);
-        if let Some(Ok(attachment)) = dialog.ready {
-            self.start_upload(dialog.uploader, attachment, window, cx);
+        let Some(Ok(prepared)) = dialog.ready else {
+            return;
+        };
+        let Some(filehost) = dialog.filehost else {
+            self.start_upload(dialog.uploader, prepared, window, cx);
+            return;
+        };
+        // The credential is read now, so one removed while the dialog was
+        // open is not sent; the destination is checked again once it is read.
+        let reading = if self.filehost_upload_is_current(&filehost) {
+            Some(image_upload::filehost_credential(
+                &filehost.plan,
+                &self.i18n,
+                cx,
+            ))
+        } else {
+            None
+        };
+        let attachment = dialog.attachment;
+        let target = dialog.target;
+        cx.spawn_in(window, async move |this, cx| {
+            let credential = match reading {
+                Some(reading) => Some(reading.await),
+                None => None,
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.send_confirmed_filehost(
+                    filehost, credential, prepared, attachment, target, window, cx,
+                )
+            });
+        })
+        .detach();
+    }
+
+    /// Sends a confirmed FILEHOST upload with the credential just read, when
+    /// the confirmation still holds; otherwise the image is offered again for
+    /// the destination there is now, and nothing is approved or sent.
+    #[allow(clippy::too_many_arguments)]
+    fn send_confirmed_filehost(
+        &mut self,
+        filehost: FileHostUpload,
+        credential: Option<Result<Option<FileHostCredential>, String>>,
+        prepared: Attachment,
+        attachment: Attachment,
+        target: cayenchat_app::Selection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let credential = match credential {
+            Some(credential) if self.filehost_upload_is_current(&filehost) => credential,
+            _ => {
+                self.attachments.decline();
+                self.accept_attachment(Ok(attachment), target, window, cx);
+                return;
+            }
+        };
+        let credential = match credential {
+            Ok(credential) => credential,
+            Err(error) => {
+                self.attachments.decline();
+                self.show_upload_notice(Key::UploadProblemTitle, &error, window, cx);
+                return;
+            }
+        };
+        if filehost.needs_approval {
+            match crate::settings_file::load() {
+                Ok(settings) => {
+                    let mut settings = settings.unwrap_or_else(|| self.saved.clone());
+                    if let Some(profile) = settings.profile_mut(&filehost.profile_id) {
+                        profile.approve_filehost(&filehost.plan);
+                        if let Err(error) = crate::settings_file::save(&settings) {
+                            self.report(Some(error), cx);
+                        }
+                        self.saved = settings;
+                    }
+                }
+                Err(error) => self.report(Some(error), cx),
+            }
         }
+        let uploader = cayenchat_upload::connect_filehost(filehost.plan.endpoint, credential);
+        self.start_upload(uploader, prepared, window, cx);
+    }
+
+    /// Whether `filehost` is still what the server's settings and the same
+    /// connection, in the same state, give.
+    pub(crate) fn filehost_upload_is_current(&self, filehost: &FileHostUpload) -> bool {
+        self.filehost_upload(filehost.network)
+            .is_some_and(|(profile, now)| {
+                profile.id == filehost.profile_id
+                    && now.generation == filehost.generation
+                    && now.connected == filehost.connected
+                    && now.plan == filehost.plan
+            })
     }
 
     /// Closes the dialog; nothing is uploaded and the draft stays as it is.
@@ -229,12 +362,15 @@ impl ChatWindow {
         let Some(dialog) = self.upload_dialog.as_ref() else {
             return;
         };
-        let order = [
-            dialog.sizes.focus_handle(cx),
-            dialog.qualities.focus_handle(cx),
-            dialog.cancel.clone(),
-            dialog.confirm.clone(),
-        ];
+        let mut order = Vec::with_capacity(5);
+        if dialog.filehost.is_none() {
+            order.push(dialog.sizes.focus_handle(cx));
+            order.push(dialog.qualities.focus_handle(cx));
+        } else {
+            order.push(dialog.metadata_toggle.clone());
+        }
+        order.push(dialog.cancel.clone());
+        order.push(dialog.confirm.clone());
         let step = if forward { 1 } else { order.len() - 1 };
         let at = order.iter().position(|handle| handle.is_focused(window));
         window.focus(&order[at.map_or(0, |at| (at + step) % order.len())], cx);
@@ -334,6 +470,46 @@ impl ChatWindow {
                     ),
                 )
         };
+        let destination = dialog
+            .filehost
+            .as_ref()
+            .map(|filehost| &filehost.plan)
+            .map(|plan| {
+                let endpoint = display::shown_line(&plan.endpoint, None);
+                self.i18n
+                    .format(Key::UploadFilehostDestination, &[("endpoint", &endpoint)])
+            });
+        let authentication = dialog
+            .filehost
+            .as_ref()
+            .map(|filehost| &filehost.plan)
+            .map(|plan| {
+                self.i18n
+                    .text(if plan.auth == cayenchat_storage::FileHostAuth::None {
+                        Key::UploadFilehostNoAuth
+                    } else {
+                        Key::UploadFilehostAuthSent
+                    })
+            });
+        let approval_notice = dialog
+            .filehost
+            .as_ref()
+            .filter(|filehost| filehost.needs_approval)
+            .map(|_| self.i18n.text(Key::UploadFilehostFirstUse));
+        let metadata_button = dialog.filehost.as_ref().map(|_| {
+            let state = self.i18n.text(if dialog.strip_metadata {
+                Key::On
+            } else {
+                Key::Off
+            });
+            let label = self
+                .i18n
+                .format(Key::UploadDialogStripMetadata, &[("state", &state)]);
+            settings_theme::button("upload-dialog-strip-metadata", false, cx)
+                .track_focus(&dialog.metadata_toggle)
+                .child(label)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_filehost_metadata(cx)))
+        });
         let height = (window.viewport_size().height - px(32.)).max(px(0.));
         Some(
             dialog::overlay("upload-dialog", &theme)
@@ -360,9 +536,19 @@ impl ChatWindow {
                         .overflow_y_scroll()
                         .child(div().font_weight(FontWeight::BOLD).child(title))
                         .child(div().child(detail))
+                        .when_some(destination, |d, destination| {
+                            d.child(div().child(destination))
+                        })
+                        .when_some(authentication, |d, authentication| {
+                            d.child(div().child(authentication))
+                        })
+                        .when_some(approval_notice, |d, notice| d.child(div().child(notice)))
                         .child(div().child(original))
-                        .child(choice(Key::ImageMaxLongEdge, &dialog.sizes))
-                        .child(choice(Key::ImageJpegQuality, &dialog.qualities))
+                        .when(dialog.filehost.is_none(), |d| {
+                            d.child(choice(Key::ImageMaxLongEdge, &dialog.sizes))
+                                .child(choice(Key::ImageJpegQuality, &dialog.qualities))
+                        })
+                        .when_some(metadata_button, |d, button| d.child(button))
                         .child(div().child(self.i18n.text(Key::UploadDialogOnce)))
                         .child(div().child(result))
                         .when_some(error, |d, error| {

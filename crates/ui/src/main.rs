@@ -5901,6 +5901,7 @@ impl ChatWindow {
             if let Some(session) = self.sessions.get_mut(&network) {
                 session.irc = None;
                 session.join_switch = None;
+                session.filehost = None;
                 // Only a refused password uses them again (taken there).
                 if password_refusal.is_none() {
                     session.sent_secrets = (None, None);
@@ -5942,8 +5943,11 @@ impl ChatWindow {
                     .append_diagnostic_message(network, format!("{arrow} {line}"));
             }
             Event::CaseMapping(mapping) => self.state.set_casemapping(network, mapping),
-            // Uploading to the advertised endpoint comes in a later part (#1328).
-            Event::FileHost(_) => {}
+            Event::FileHost(endpoint) => {
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    session.filehost = endpoint;
+                }
+            }
             Event::TransportConnected => {
                 // A new connection compares names as RFC 1459 until the
                 // server advertises otherwise.
@@ -5951,6 +5955,7 @@ impl ChatWindow {
                     .set_casemapping(network, names::CaseMapping::default());
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.connection_started = None;
+                    session.filehost = None;
                 }
                 self.state
                     .set_status(network, ConnectionStatus::TransportConnected);
@@ -6650,6 +6655,7 @@ impl ChatWindow {
                 }
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.user_accounts.clear();
+                    session.filehost = None;
                 }
                 self.state.end_avatars(network);
                 self.update_own_avatar(network, OwnAvatar::connection_ended);

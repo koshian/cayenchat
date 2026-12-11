@@ -561,6 +561,20 @@ impl SettingsWindow {
                     }
                 },
             ),
+            self.profile_switch(
+                this,
+                Key::FilehostPreferImages,
+                Key::FilehostPreferImagesDesc,
+                settings.prefer_for_images,
+                |profile, value| profile.filehost.prefer_for_images = value,
+            ),
+            self.profile_switch(
+                this,
+                Key::FilehostStripMetadata,
+                Key::FilehostStripMetadataDesc,
+                settings.strip_image_metadata,
+                |profile, value| profile.filehost.strip_image_metadata = value,
+            ),
         ];
         match settings.mode {
             FileHostMode::Disabled => {}
@@ -1121,7 +1135,12 @@ mod tests {
                 cx,
             ));
         });
-        let settings = crate::settings_with_channels("#a");
+        let mut settings = crate::settings_with_channels("#a");
+        // No FILEHOST note below the last control: in a language with a
+        // long note, Tab to that control would leave the footer unpainted.
+        for profile in &mut settings.servers {
+            profile.filehost.mode = cayenchat_storage::FileHostMode::Disabled;
+        }
         let owner = cx.add_window(|window, cx| {
             crate::ChatWindow::with_settings(settings.clone(), None, window, cx)
         });
@@ -1153,27 +1172,46 @@ mod tests {
             cx.debug_bounds("connection-footer").is_none(),
             "the last group is already painted"
         );
-        let mut reached = false;
-        for _ in 0..80 {
-            cx.simulate_keystrokes("tab");
-            settle(cx);
-            if cx.debug_bounds("connection-footer").is_some() {
-                reached = true;
-                break;
-            }
-        }
-        assert!(reached, "Tab never reached the groups below");
+        // Tab until the last group is painted: focus is then on a control
+        // in the groups below. A press may only scroll, so focus can stay.
+        let forward = press_until(cx, "tab", |cx| {
+            cx.debug_bounds("connection-footer").is_some()
+        })
+        .unwrap_or_else(|stops| panic!("Tab never reached the groups below: {stops}"));
 
-        // Shift+Tab goes back up through the groups above.
-        let mut back = false;
-        for _ in 0..120 {
-            cx.simulate_keystrokes("shift-tab");
+        // From there, Shift+Tab goes back up through the groups above.
+        if let Err(stops) = press_until(cx, "shift-tab", |cx| {
+            cx.debug_bounds("connection-footer").is_none()
+        }) {
+            panic!("Shift+Tab never left the groups below: {stops} (Tab: {forward})");
+        }
+    }
+
+    /// Presses `key` until `done`, at most 300 times, and tells how many
+    /// presses it took, how many different controls had the focus and which
+    /// had it last.
+    fn press_until(
+        cx: &mut gpui::VisualTestContext,
+        key: &str,
+        done: impl Fn(&mut gpui::VisualTestContext) -> bool,
+    ) -> Result<String, String> {
+        let mut seen = Vec::new();
+        let mut report = String::new();
+        for presses in 1..=300 {
+            cx.simulate_keystrokes(key);
             settle(cx);
-            if cx.debug_bounds("connection-footer").is_none() {
-                back = true;
-                break;
+            let focused = cx.update(|window, cx| window.focused(cx));
+            if !seen.contains(&focused) {
+                seen.push(focused.clone());
+            }
+            report = format!(
+                "{presses} presses, {} controls, last focus {focused:?}",
+                seen.len()
+            );
+            if done(cx) {
+                return Ok(report);
             }
         }
-        assert!(back, "Shift+Tab never left the groups below");
+        Err(report)
     }
 }
