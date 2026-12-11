@@ -203,7 +203,7 @@
   "filehost_mode_disabled": "Off",
   "filehost_url": "Upload URL",
   "filehost_url_desc": "The HTTPS address used instead of the server's announcement.",
-  "filehost_url_invalid": "Enter an address starting with https://. Nothing is uploaded until then.",
+  "filehost_url_invalid": "Enter a public https:// address on the default port, without a user name or password in it. Nothing is uploaded until then.",
   "filehost_auth": "Authentication",
   "filehost_auth_desc": "What is sent to the upload URL above. These credentials never go to an address the server announces.",
   "filehost_auth_none": "None",

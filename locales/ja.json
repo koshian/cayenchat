@@ -203,7 +203,7 @@
   "filehost_mode_disabled": "使わない",
   "filehost_url": "アップロード URL",
   "filehost_url_desc": "サーバーの通知の代わりに使う HTTPS のアドレスです。",
-  "filehost_url_invalid": "https:// で始まるアドレスを入力してください。それまではアップロードしません。",
+  "filehost_url_invalid": "既定のポートを使う公開の https:// アドレスを、ユーザー名やパスワードを含めずに入力してください。それまではアップロードしません。",
   "filehost_auth": "認証",
   "filehost_auth_desc": "上のアップロード URL に送る認証です。この資格情報がサーバーの通知した宛先へ送られることはありません。",
   "filehost_auth_none": "なし",
