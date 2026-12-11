@@ -12,10 +12,13 @@ use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::linux::platform::{
-    CLIPBOARD_READ_DEADLINE, PIPE_READ_MAX_BYTES, PIPE_READ_TIMEOUT, read_fd_async,
-    read_fd_with_timeout,
+    CLIPBOARD_READ_DEADLINE, PIPE_READ_MAX_BYTES, PIPE_READ_TIMEOUT, file_paths_from_uri_list,
+    read_fd_async, read_fd_with_timeout,
 };
-use gpui::{BackgroundExecutor, ClipboardEntry, ClipboardItem, Image, ImageFormat, Task, hash};
+use gpui::{
+    BackgroundExecutor, ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat, Task,
+    hash,
+};
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
@@ -146,7 +149,21 @@ impl<T: ReceiveData> DataOffer<T> {
                 break;
             }
         }
-        combine_text_and_image(item, image_offered, image)
+        if image_offered || !self.has_mime_type(FILE_LIST_MIME_TYPE) {
+            return combine_text_and_image(item, image_offered, image);
+        }
+        // A file manager's file list, read after the text like an image
+        // (CayenChat #1452). It shares the same deadline and byte budget.
+        let list = self
+            .read_bytes_async(
+                connection,
+                executor,
+                FILE_LIST_MIME_TYPE,
+                deadline,
+                &mut budget,
+            )
+            .await;
+        combine_text_and_file_list(item, list)
     }
 
     fn text_mime_type(&self) -> Option<&str> {
@@ -208,6 +225,24 @@ fn combine_text_and_image(
         _ => {}
     }
     text
+}
+
+/// The local files of an offered `text/uri-list` come first, with the text the
+/// owner offers next to them (a file manager gives the paths as lines), so
+/// `ClipboardItem::text()` gives what it gave before. A list with no local file
+/// gives the text alone; a list that could not be read gives nothing, so a
+/// failed read never pastes the path in place of the file.
+fn combine_text_and_file_list(
+    text: Option<ClipboardItem>,
+    list: Option<Vec<u8>>,
+) -> Option<ClipboardItem> {
+    let paths = file_paths_from_uri_list(&list?);
+    if paths.is_empty() {
+        return text;
+    }
+    let mut entries = vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths, None))];
+    entries.extend(text.into_iter().flat_map(|text| text.entries));
+    Some(ClipboardItem { entries })
 }
 
 fn text_item(bytes: Vec<u8>) -> Option<ClipboardItem> {
@@ -294,6 +329,33 @@ mod tests {
 
         let text = Some(ClipboardItem::new_string("image path.png".into()));
         assert!(combine_text_and_image(text, true, None).is_none());
+    }
+
+    #[test]
+    fn file_list_comes_before_its_text() {
+        let text = Some(ClipboardItem::new_string("/home/me/a b.png".into()));
+        let list = b"file:///home/me/a%20b.png\r\n".to_vec();
+        let item = combine_text_and_file_list(text, Some(list)).unwrap();
+        let ClipboardEntry::ExternalPaths(paths) = &item.entries[0] else {
+            panic!("the file list should be the first entry");
+        };
+        assert_eq!(paths.paths(), [std::path::PathBuf::from("/home/me/a b.png")]);
+        assert_eq!(item.text().as_deref(), Some("/home/me/a b.png"));
+    }
+
+    #[test]
+    fn file_list_without_local_files_gives_the_text() {
+        let text = Some(ClipboardItem::new_string("https://example.com/a.png".into()));
+        let list = b"https://example.com/a.png\n".to_vec();
+        let item = combine_text_and_file_list(text, Some(list)).unwrap();
+        assert_eq!(item.entries.len(), 1);
+        assert_eq!(item.text().as_deref(), Some("https://example.com/a.png"));
+    }
+
+    #[test]
+    fn unreadable_file_list_drops_the_text() {
+        let text = Some(ClipboardItem::new_string("/home/me/a.png".into()));
+        assert!(combine_text_and_file_list(text, None).is_none());
     }
 }
 
