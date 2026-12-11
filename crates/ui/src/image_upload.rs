@@ -2035,6 +2035,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_chosen_file_keeps_its_channel_when_the_server_is_selected_meanwhile(
+        cx: &mut TestAppContext,
+    ) {
+        let (chat, input, _, cx) = open_chat_with_channels(cx, None, None, "#a");
+        let files = Arc::new(FakeUploader::succeeding("https://files.example/f/1"));
+        manual_filehost(&chat, files, cx);
+        let directory = tempfile::tempdir().unwrap();
+        let (path, _, _) = write_file(&directory);
+        let target = chat.read_with(cx, |chat, _| chat.state.selection());
+        chat.update_in(cx, |chat, window, cx| {
+            chat.state
+                .dispatch(cayenchat_app::Command::SelectServerAt(0));
+            chat.upload_paths_chosen(Some(vec![path]), target, window, cx);
+        });
+        cx.run_until_parked();
+        let [_, detail] = asked(&chat, cx).expect("FILEHOST confirmation");
+        assert!(detail.contains("#a"), "the chooser's channel: {detail}");
+        accept(cx);
+        assert_eq!(draft(&input, cx), "https://files.example/f/1");
+        let server_inputs = chat.read_with(cx, |chat, _| {
+            chat.inputs
+                .iter()
+                .filter(|(key, _)| matches!(key, Selection::Server(_)))
+                .map(|(_, input)| input.clone())
+                .collect::<Vec<_>>()
+        });
+        for server_input in server_inputs {
+            assert_eq!(draft(&server_input, cx), "", "the server draft stays empty");
+        }
+    }
+
+    #[gpui::test]
     fn cancelled_confirmation_uploads_nothing(cx: &mut TestAppContext) {
         let fake = Arc::new(FakeUploader::succeeding(URL));
         let (_, input, _, cx) = open_chat(cx, Some(fake.clone()), None);
