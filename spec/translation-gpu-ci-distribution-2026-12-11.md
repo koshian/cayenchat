@@ -1,0 +1,50 @@
+# 翻訳 backend の CI と配布設計（2026-12-11）
+
+Issue #1439（親 #1428 の 3/3）の設計記録。根拠となる PoC と互換性・コスト調査は [`translation-dynamic-backends-poc-2026-12-11.md`](translation-dynamic-backends-poc-2026-12-11.md)（#1437）と [`translation-gpu-backend-matrix-2026-12-11.md`](translation-gpu-backend-matrix-2026-12-11.md)（#1438）を参照。本番 workflow、設定、配布物、コードはこの Issue では変更しない。
+
+## 方針
+
+- 通常の beta、Test Build、release workflow は GPU SDK を導入せず、GPU module をビルドしない。既定で全利用者に配るのは CPU backend を含む本体である。macOS の Metal は OS 標準 framework を使い、本体と同じ build の成果物として bundle に含める候補とする。Metal の実機動作は未検証であり、保証は別途実機確認後に行う。
+- Linux x86_64 の PoC では `dynamic-backends` の本体と、別 CMake build の Vulkan module を組み合わせて動作した。CPU 本体から GPU SDK 依存を切り離すことは可能である。ただし固定版では CPU 自体も module になり、CPU module は必須。通常成果物には本体と同じ llama.cpp build から作った CPU module を含める。
+- CUDA と ROCm/HIP は、SDK・toolchain が必要な独立 workflow と独立パッケージの候補とする。Vulkan も同じ仕組みで独立配布できるが、各 OS/arch の実機検証が済むまでは実験用成果物に限る。既定の本体が GPU module を探して見つからなくても CPU 翻訳できることを保つ。
+- CUDA/HIP/Vulkan runtime と GPU driver は原則としてシステムに任せ、パッケージに含めない。Windows では CUDA/HIP runtime DLL の探索先が別途必要で、module の隣に置くだけでは見つからない。配布設計では利用者が公式 SDK/runtime を導入する前提を明示する。ドライバーは配布しない。Metal は OS framework を使う。
+- この設計は GPU 対応や性能向上の保証ではない。Radeon 780M の実 Vulkan/ROCm、CUDA、Metal、Windows/macOS/arm64 の配布・実機動作は未検証。GPU SDK や実機のない環境で数値を推定しない。
+
+## 通常 CI と手動 GPU build
+
+- beta/Test Build/release の既存 workflow から GPU SDK setup、GPU CMake target、GPU module の package step を追加しない。CPU の通常 build は現在の対象 OS と baseline CPU 条件を維持し、GPU build を待たず完了させる。
+- 独立した `workflow_dispatch` workflow を将来追加する。入力は backend（Vulkan/CUDA/ROCm）、対応 OS/arch、SDK/toolchain image と版、対象 GPU architecture、固定 llama.cpp revision と build options とする。PR ごとに自動起動しない。手動実行の目的は module を生成して compatibility key を確定すること。
+- GPU build は同一 revision の llama.cpp source から CPU module と GPU module を作る。module だけを別の llama.cpp revision で作らない。CMake options は記録し、Linux module に build-directory RUNPATH を残さない。互換条件は matrix spec の「再利用キーに入れる固定条件」をそのまま使う。
+- module が CPU 本体と安全にロードできることを確認できない OS/arch は artifact を公開しない。GitHub-hosted runner が SDK または実 GPU を持たない場合、ビルド成功を実機確認と扱わず、実機検証手順を記録して成果物を experimental と表示する。
+
+## C++ core の扱いと Rust binding
+
+ここでいう C++ core は、本体がリンクする llama.cpp（`dynamic-backends` 採用時は `libllama`・`libggml`・`libggml-base` と必須の CPU module、現行は静的リンクの llama.cpp）を指す。
+
+- **GPU module は通常 CI から切り離せ、Rust binding の変更は要らない。** 固定版 llama-cpp-rs（commit `0364f5da1c6a6ee37f507031f116ce4a09b28594`）のまま、`dynamic-backends` の本体に別 CMake build の module をロードできた（#1437 の実測、Linux x86_64）。
+- **C++ core はこの設計では通常 CI から切り離さない。** beta/Test Build/release の build は従来どおり `llama-cpp-sys-2` の build script が固定版同梱の llama.cpp を CMake でビルドする。固定版の build.rs は常に同梱ソースを CMake でビルドし（`config.build()`）、ビルド済みの `libllama` を指定してリンクする入力を持たない（コード読み）。`system-ggml` feature（`LLAMA_USE_SYSTEM_GGML=ON`）は外部の ggml を `find_package(ggml)` で使うが、`libllama` は毎回ビルドする。`dynamic-backends` の CPU variant や `GGML_BACKEND_DIR` との組み合わせは確かめていない（未検証）。FFI binding は生成済みのファイルを使うため、build 時に bindgen や libclang は要らない。毎回のコストは C++ のビルドだけである。
+- C++ core まで切り離すには binding の変更が要る。build.rs に、ビルド済み core の場所を受け取り CMake build を飛ばす入力を足す。これは #1437 の選択肢 C の拡張で、上流への提案か fork になる。その場合は core もこの spec の互換キー・manifest・checksum の対象になる。短縮できるのは matrix の測定で `llama-cpp-sys-2` の build script 150.0 s（現行構成）または 170.9 s（14 variant）で、クリーンビルド全体 351.5 s のクリティカルパス上にある。固定版の更新と上流の採否に依存するため、この設計の前提にしない。通常 build の時間が問題になった場合は、binding を変えない cargo build キャッシュ（`target` の再利用など）と比べてから決める。matrix の再利用ビルドでは `llama-cpp-sys-2` は再ビルドされなかった。
+- **採用する binding 方針は #1437 の選択肢 A。** 固定版の `llama-cpp-2` に `dynamic-backends` feature を足し、同じ rev の `llama-cpp-sys-2` を直接の依存に加える。binding のソースと固定版は変えない。必要な変更は CayenChat 側（`cayenchat-translate`）にある。`ggml_backend_reg_count()` が 0 なら `LlamaBackend::init` を呼ばない。manifest で照合したファイルだけを sys 関数 `ggml_backend_load(path)` で個別にロードする。これで `load_backends_from_path` の非 UTF-8 パスでの panic とディレクトリ走査も避けられる。選択肢 C の上流修正は A の回避コードを減らす改善として、必要になった時点で検討する。B（本体 build ごとに GPU SDK が要る）と D（本体が GPU runtime にリンクする）は採らない。
+- target ごとの制約: Windows ARM64 では固定版の `dynamic-backends` がビルドできない（matrix）。binding を変えない方針のもとでは、Windows ARM64 は現行の静的リンクのままとし、GPU module を提供しない。`GGML_BACKEND_DL=ON` を環境変数で渡す回避は未検証で、成立を確かめるまで採らない。FreeBSD は #1377 の後に再検討する。
+
+## 再利用成果物、互換キー、再生成
+
+- 成果物は同一 key のものを immutable artifact として永続保管し、beta/Test Build/release の build は key から取得して再ビルドを省略する。通常配布物への取り込みは、対象 OS/arch と runtime 条件を明記できる場合に限る。GitHub Actions の短期 run artifact は永続保管先にしない。将来の実装ではバージョン付き GitHub Release asset または同等の永続保管を使い、削除・差し替えを避ける。
+- key は完全一致とし、少なくとも llama-cpp-rs commit、同梱 llama.cpp commit、OS・arch・target triple/ABI、C/C++ compiler・runtime・toolchain、Rust build 側との対応、`GGML_BACKEND_DL` 等の ABI 関連 CMake 値、release/debug 構成と有効機能、GPU backend、SDK/header/compiler の版、GPU architecture、必要な runtime major を含める。`GGML_MAX_NAME` など ABI に影響する define も記録する。互換性の範囲指定や「近い版」の再利用はしない。
+- key の入力または build script/options が変わったとき、upstream llama.cpp revision を更新したとき、依存する ABI/toolchain/SDK の版を更新したときは再生成する。再利用時は manifest の key が要求 key と完全一致すること、checksum が一致することをロード前に確認する。`api_version` や SONAME だけで検証を代替しない。
+- manifest は機械可読 JSON とし、schema version、上記 key 全項目、backend 名、相対 artifact path、SHA-256、build workflow/run と source revision、runtime prerequisites、license/notice file path、検証状態（build-only / software Vulkan / real GPU）を記録する。manifest 自体の checksum は release metadata に記録するか署名付き provenance で保護する。artifact archive 内の paths は固定し、絶対 build path を含めない。
+- manifest と checksum の照合は信頼していない成果物を dynamic loader に渡す前に行う。照合不一致・manifest 欠落・CPU module 欠落なら GPU module をロードせず、CPU backend で継続する。ディレクトリ全走査で未検証ファイルを `dlopen` しない。探索先固定と登録確認は #1437 の採用時対策に従う。
+
+## パッケージとライセンス
+
+- 標準パッケージ: CPU 対応の本体と必須 CPU backend。macOS は同じ build で生成した Metal backend を bundle の署名前に含める候補。全 OS で GPU SDK/runtime を通常 build の必須条件にしない。
+- GPU パッケージ: 対応 OS/arch ごとの独立 archive/package とし、CPU module を含む完全な backend set、manifest、SHA-256 checksum、第三者ライセンス notice、runtime 導入条件を入れる。本体との完全一致 key を要求する。Linux の共有ライブラリはアプリ専用ディレクトリに置き、Windows DLL 探索と macOS bundle/signing の条件は matrix spec に従う。FreeBSD は #1377 の後に再検討する。
+- llama.cpp/ggml は MIT。CMake で別 build した module は `cargo about` に含まれないため、module 配布物にも MIT notice を明示する。Vulkan headers 等の notice も同梱する。CUDA runtime/cuBLAS DLL または static runtime を再配布する場合は NVIDIA EULA の対象部品と条件を確認するまで同梱しない。ROCm/Vulkan loader/driver はシステム提供を前提とする。モデルは従来どおり同梱しない（D098）。
+- サイズと時間の根拠は matrix spec の実測値に限る。Linux x86_64 の Vulkan module は約 40.9 MB（約 5.0 MB zstd）、別 build 約 86 秒の実測があり、通常 CI から外す根拠になる。CUDA/ROCm module の自前 build 時間とサイズ、本番 `dist` profile の効果は未測定である。
+
+## 既存 Issue との接続
+
+- [Issue #1392](https://github.com/koshian/cayenchat/issues/1392) は Translator の選択 backend と実動 backend、GPU 初期化失敗時の CPU fallback を実装する。CPU backend を常に利用可能とし、信頼した backend directory からのロードに必要な境界を提供する。
+- [Issue #1393](https://github.com/koshian/cayenchat/issues/1393) は設定と通常配布を仕上げる。通常 workflow は GPU SDK/module build から独立させ、CPU 標準 package と macOS Metal、手動 GPU artifact workflow、manifest/key/checksum による成果物再利用をこの spec に沿って実装する。CUDA/ROCm は runtime 前提とライセンス確認を満たす独立 package に限定する。Rust binding は固定版のまま選択肢 A で実装し、C++ core は通常 build で従来どおりビルドする（上の「C++ core の扱いと Rust binding」）。Windows ARM64 は静的リンクを維持する。
+
+workflow・配布物・コードへの反映は後続の実装とレビューを経て行う。この spec の提案だけでは GPU backend の実機サポートを宣言しない。
