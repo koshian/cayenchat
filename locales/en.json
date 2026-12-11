@@ -580,6 +580,7 @@
   "menu_hide_diagnostics": "Stop Writing Connection Diagnostics to Server Log",
   "menu_show_diagnostics": "Write Connection Diagnostics to Server Log (Includes Message Bodies)",
   "menu_window": "Window",
+  "menu_close_window": "Close Window",
   "menu_minimize": "Minimize",
   "menu_zoom": "Zoom",
   "menu_file": "File",

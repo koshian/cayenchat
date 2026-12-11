@@ -580,6 +580,7 @@
   "menu_hide_diagnostics": "接続診断のサーバログ出力を止める",
   "menu_show_diagnostics": "接続診断をサーバログへ出力（発言本文を含む）",
   "menu_window": "ウインドウ",
+  "menu_close_window": "ウインドウを閉じる",
   "menu_minimize": "最小化",
   "menu_zoom": "ズーム",
   "menu_file": "ファイル",

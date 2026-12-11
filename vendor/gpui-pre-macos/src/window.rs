@@ -672,6 +672,7 @@ enum FrameSource {
 
 struct MacWindowState {
     handle: AnyWindowHandle,
+    kind: WindowKind,
     foreground_executor: ForegroundExecutor,
     background_executor: BackgroundExecutor,
     native_window: *mut AnyObject,
@@ -1170,6 +1171,7 @@ impl MacWindow {
             let metal_frames = MetalFrameSource::is_available().then(Rc::<MetalFrames>::default);
             let state = Rc::new(Mutex::new(MacWindowState {
                 handle,
+                kind,
                 foreground_executor,
                 background_executor,
                 native_window,
@@ -1411,6 +1413,24 @@ impl MacWindow {
             } else {
                 None
             }
+        }
+    }
+
+    pub fn perform_close_on_key_window() {
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let key_window: *mut AnyObject = msg_send![app, keyWindow];
+            if key_window.is_null() || !msg_send![key_window, isKindOfClass: WINDOW_CLASS] {
+                return;
+            }
+            let window_state = get_window_state(&*key_window);
+            if !matches!(
+                &window_state.lock().kind,
+                WindowKind::Normal | WindowKind::Floating
+            ) {
+                return;
+            }
+            let _: () = msg_send![key_window, performClose: std::ptr::null_mut::<AnyObject>()];
         }
     }
 
