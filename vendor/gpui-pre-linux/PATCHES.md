@@ -151,3 +151,17 @@ conversion fails (`SelectionNotify` with property `None`), is a failed attempt
 in `zed-xim`, so the next `FocusIn` tries again once the server is back
 (`vendor/zed-xim/PATCHES.md`). The connect log is at the start of the
 handshake; "XIM input context created" marks the working connection.
+
+## File list on the X11 clipboard (CayenChat #1448)
+
+Upstream's X11 `Clipboard::get_any` reads only images and text, so a file
+copied in a file manager reached the app as its path text at best. It now asks
+for `text/uri-list` after the image formats and before the text; the local
+`file:` URIs become a `ClipboardEntry::ExternalPaths`, with the owner's text (a
+file manager offers the paths as lines) as a `String` entry next to it, so
+`ClipboardItem::text()` gives what it gave before. A list with no local file
+(other schemes, other hosts, malformed lines) gives the text alone. The list is
+parsed by `file_paths_from_uri_list` (`x11/clipboard.rs`), which Xdnd drops use
+too; comment and blank lines are skipped. Tests cover the parser. Checked under
+Xvfb with `xclip -selection clipboard -t text/uri-list`: one image file goes to
+the attachment flow, another file pastes its path.

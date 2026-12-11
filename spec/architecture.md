@@ -2608,7 +2608,8 @@ image paste (draft TextInput propagates image-only Paste)   file drop on draft r
 In a draft (and the avatar URL field) Paste picks the clipboard format in this
 order: image data, with any text that comes with it ignored (a screenshot can
 carry its file path); else the system's file list (`ClipboardEntry::ExternalPaths`,
-for example Windows CF_HDROP) holding exactly one local file named like an image
+for example Windows CF_HDROP or X11 `text/uri-list`; Wayland does not read
+one yet) holding exactly one local file named like an image
 (a network path is never taken, whichever of `\` and `/` starts it), read off the UI thread by the file-drop path;
 else the text. Text that merely looks like a path is never opened, a failed read
 or an unset uploader shows the usual notice and never inserts the path, and
