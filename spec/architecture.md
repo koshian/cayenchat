@@ -221,6 +221,29 @@ the host as U+FFFD: `filename*` carries UTF-8 only. When on, `strip::strip_metad
 removes metadata from supported formats, converts BMP/TIFF using the bounded
 `media` decoder, and refuses unsupported or malformed formats before the
 request. FILEHOST uploads do not use the ImgBB resize settings.
+A file that is not an image (#1397) goes only to FILEHOST, whenever the draft's
+connection has one, whatever the image preference: images are classified and
+read into memory under `MAX_ATTACHMENT_BYTES`; larger images are refused. A
+non-image is copied at selection, up to `MAX_FILE_BYTES`, to an unlinked
+private temporary file; the snapshot is classified and later streamed so the
+confirmed content cannot change (a short copy is an error). The initial
+classification reads at most `SNIFF_BYTES`, and a changed source that becomes
+an image during copying is sent through the image path, where the image size
+limit still applies. No image is sent as a file to skip metadata removal.
+`ExternalUploader::upload_file` streams a non-image with
+`post_filehost_file`: the original name, `application/octet-stream`, its
+snapshot length as `Content-Length`, up to `MAX_FILE_BYTES` (1 GiB, a local
+guard; a 413 reply is reported as the host's size refusal). The body has a
+send time that grows with its length instead of the two-minute overall limit
+images keep, a 60-second limit on one blocked socket write (a stall, not a
+slow link), an `Expect: 100-continue` wait and a two-minute response wait.
+The attachment flow's per-job `cancelled` flag stops it between reads; a
+cancelled upload stuck in a blocked write ends at that write limit. Image
+metadata handling does not apply to such files. The chat window's flow holds
+`model::Outgoing` (an image or a file); the confirmation also names the size,
+the conversation whose draft receives the link, and that anyone with the link
+may fetch the file, and the link goes into the draft fixed when the file was
+chosen. A copied single file pastes as text where there is no FILEHOST.
 `strip::strip_metadata` (#1277, #1278,
 #1279, #1289) removes metadata from JPEG, PNG, WebP and GIF without re-encoding,
 and from BMP and TIFF by converting them
@@ -319,7 +342,7 @@ GPUI desktop interface.
 
 Consumes application state and emits application commands. Protocol details should not leak into UI components unless they are genuinely user-visible IRC concepts.
 
-Choosing files, folders and save destinations goes through one entry, `file_dialog` (D112). It handles a system chooser that could not be opened (on Linux and FreeBSD by asking for the path, `path_entry`), so callers only learn whether something was chosen. `clippy.toml` disallows GPUI's own path prompts elsewhere. A chosen save destination that is written in place (theme export, the debug log) is opened through `file_dialog::open_regular`, which refuses anything but a regular file from the opened handle and never waits on a FIFO; the path entry's own check is only early feedback (#1350). An image attachment is read through it too, so a file swapped for a FIFO after the reader's own check is refused instead of leaving the read waiting for a writer (#1450).
+Choosing files, folders and save destinations goes through one entry, `file_dialog` (D112). It handles a system chooser that could not be opened (on Linux and FreeBSD by asking for the path, `path_entry`), so callers only learn whether something was chosen. `clippy.toml` disallows GPUI's own path prompts elsewhere. A chosen save destination that is written in place (theme export, the debug log) is opened through `file_dialog::open_regular`, which refuses anything but a regular file from the opened handle and never waits on a FIFO; the path entry's own check is only early feedback (#1350). An attachment (image or file) is opened through it too, so a file swapped for a FIFO after the reader's own check is refused instead of leaving the read waiting for a writer (#1450).
 
 ## Event flow
 
