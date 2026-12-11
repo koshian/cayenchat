@@ -4895,12 +4895,14 @@ stays in the app (D098); the command and any helper only hand text over.
   the app fail to listen instead of being talked to. A socket nobody listens on
   (a crash) is replaced; a regular file at the path is never removed; a second
   CayenChat finds the first listening and does not listen. On Unix, a
-  `translate.lock` sidecar is opened as a regular file without following
-  symlinks or blocking on a FIFO, and held with a nonblocking exclusive lock
-  for the lifetime of the listener. A second process that cannot take it
-  leaves the socket alone; the lock makes checking and replacing a stale socket
-  safe when two new processes start together. The lock file stays in place so
-  another process cannot lock a different inode. The client does
+  sidecar named by appending `.cayenchat-translate.lock` to the full socket
+  filename is opened as a regular file without following symlinks or blocking
+  on a FIFO, and held with a nonblocking exclusive lock for the lifetime of the
+  listener. Different socket filenames therefore have different locks. A
+  second process that cannot take its lock leaves the socket alone; the lock
+  makes checking and replacing a stale socket safe when two new processes start
+  together. The lock file stays in place so another process cannot lock a
+  different inode. The client does
   not trust the name: it opens the pipe with anonymous impersonation and,
   before sending anything, checks that the process serving it
   (`GetNamedPipeServerProcessId`) runs as the same user, else it refuses. A

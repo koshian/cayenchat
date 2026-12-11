@@ -75,14 +75,24 @@ pub(super) struct Listener {
     _lock: fs::File,
 }
 
-/// Takes the lock file beside the socket (`translate.lock` for
-/// `translate.sock`), so that of two processes that start listening at the
+/// Takes a lock file beside the socket, so that of two processes that start listening at the
 /// same moment only one goes on to look at the socket: checking the socket
 /// and replacing a stale one is not atomic (#1411). The lock is an advisory
 /// `flock`, given back by the system when the process ends, crashed or not.
 /// The file itself is left in place: removing it would let a third process
 /// lock a new file while the second still holds the old one.
 fn lock_beside(path: &Path) -> io::Result<fs::File> {
+    // Keep the complete socket name as the key. Replacing its extension would
+    // make e.g. `sample.sock` and `sample.other` share `sample.lock`.
+    let mut lock_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+        .to_os_string();
+    lock_name.push(".cayenchat-translate.lock");
+    let lock_path = path
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+        .join(lock_name);
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -90,7 +100,7 @@ fn lock_beside(path: &Path) -> io::Result<fs::File> {
         .mode(0o600)
         // Not through a link, and never blocked opening a FIFO put there.
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path.with_extension("lock"))?;
+        .open(lock_path)?;
     if !lock.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,

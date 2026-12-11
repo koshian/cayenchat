@@ -226,11 +226,39 @@ fn a_fifo_at_the_lock_path_is_refused_without_blocking() {
     let path = endpoint(directory.path());
     std::fs::create_dir(path.parent().unwrap()).unwrap();
     use std::os::unix::ffi::OsStrExt;
-    let lock = path.with_extension("lock");
+    let mut lock_name = path.file_name().unwrap().to_os_string();
+    lock_name.push(".cayenchat-translate.lock");
+    let lock = path.parent().unwrap().join(lock_name);
     let lock = std::ffi::CString::new(lock.as_os_str().as_bytes()).unwrap();
     // SAFETY: a valid NUL-terminated path.
     assert_eq!(unsafe { libc::mkfifo(lock.as_ptr(), 0o600) }, 0);
     assert!(Server::start(&path, Arc::new(Echo(Mutex::default()))).is_err());
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn different_socket_names_in_one_directory_have_independent_locks() {
+    let directory = tempdir().unwrap();
+    let first = directory.path().join("sample.sock");
+    let second = directory.path().join("sample.other");
+    let first_server = Server::start(&first, Arc::new(Echo(Mutex::default()))).unwrap();
+    let second_server = Server::start(&second, Arc::new(Echo(Mutex::default()))).unwrap();
+    assert_eq!(translate(&first, &request("a")).unwrap(), "A");
+    assert_eq!(translate(&second, &request("b")).unwrap(), "B");
+    drop((first_server, second_server));
+    assert!(!first.exists());
+    assert!(!second.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_socket_named_like_the_old_lock_suffix_can_listen() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("other.lock");
+    let server = Server::start(&path, Arc::new(Echo(Mutex::default()))).unwrap();
+    assert_eq!(translate(&path, &request("a")).unwrap(), "A");
+    drop(server);
     assert!(!path.exists());
 }
 
