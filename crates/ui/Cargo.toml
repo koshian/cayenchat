@@ -84,6 +84,7 @@ unicode-segmentation = "1.12"
 serde_json.workspace = true
 jiff.workspace = true
 sys-locale = "0.3.2"
+tempfile = "3"
 log = "0.4"
 # OS notifications: org.freedesktop.Notifications over zbus on Linux/BSD,
 # NSUserNotification on macOS, WinRT toasts on Windows.
@@ -114,7 +115,6 @@ demo = ["cayenchat-storage/test-build", "preview-fixture"]
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-tempfile = "3"
 
 # The same systems as `cfg(unix_desktop)` in build.rs, which cannot be used here.
 [target.'cfg(target_os = "freebsd")'.dependencies]

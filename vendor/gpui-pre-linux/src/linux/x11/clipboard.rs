@@ -47,7 +47,9 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use gpui::{ClipboardItem, Image, ImageFormat, hash};
+use gpui::{ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, Image, ImageFormat, hash};
+use http_client::Url;
+use smallvec::SmallVec;
 use strum::IntoEnumIterator;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -78,7 +80,7 @@ x11rb::atom_manager! {
         TEXT_MIME_UNKNOWN: b"text/plain",
 
         // HTML: b"text/html",
-        // URI_LIST: b"text/uri-list",
+        URI_LIST: b"text/uri-list",
 
         PNG__MIME: ImageFormat::mime_type(ImageFormat::Png ).as_bytes(),
         JPEG_MIME: ImageFormat::mime_type(ImageFormat::Jpeg).as_bytes(),
@@ -1028,20 +1030,16 @@ impl Clipboard {
             .map(|format| (self.image_format_atom(format), format))
             .collect::<Vec<_>>();
 
-        let text_format_atoms: &[Atom] = &[
-            self.inner.atoms.UTF8_STRING,
-            self.inner.atoms.UTF8_MIME_0,
-            self.inner.atoms.UTF8_MIME_1,
-            self.inner.atoms.STRING,
-            self.inner.atoms.TEXT,
-            self.inner.atoms.TEXT_MIME_UNKNOWN,
-        ];
+        let text_format_atoms = self.text_format_atoms();
 
         // image formats first, as they are more specific, and read will return the first
-        // format that the contents can be converted to
-        let mut format_atoms = Vec::with_capacity(image_entries.len() + text_format_atoms.len());
+        // format that the contents can be converted to. A file manager's file list comes
+        // before the text, which it usually offers too (the paths as lines).
+        let mut format_atoms =
+            Vec::with_capacity(image_entries.len() + 1 + text_format_atoms.len());
         format_atoms.extend(image_entries.iter().map(|(atom, _)| *atom));
-        format_atoms.extend_from_slice(text_format_atoms);
+        format_atoms.push(self.inner.atoms.URI_LIST);
+        format_atoms.extend_from_slice(&text_format_atoms);
 
         let result = self.inner.read(&format_atoms, selection)?;
 
@@ -1062,14 +1060,48 @@ impl Clipboard {
             }
         }
 
-        let text = if result.format == self.inner.atoms.STRING {
+        if result.format == self.inner.atoms.URI_LIST {
+            // The text the owner offers with the list (a file manager gives the
+            // paths as lines) stays the item's text, so pasting the list where
+            // only text is taken inserts what it did before.
+            let text = self
+                .inner
+                .read(&text_format_atoms, selection)
+                .and_then(|data| self.decode_text(data));
+            let paths = file_paths_from_uri_list(&result.bytes);
+            if paths.is_empty() {
+                // Only remote or malformed URIs: paste the text, if any.
+                return text.map(ClipboardItem::new_string);
+            }
+            let mut entries = vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths, None))];
+            if let Ok(text) = text {
+                entries.push(ClipboardEntry::String(ClipboardString::new(text)));
+            }
+            return Ok(ClipboardItem { entries });
+        }
+
+        Ok(ClipboardItem::new_string(self.decode_text(result)?))
+    }
+
+    fn text_format_atoms(&self) -> [Atom; 6] {
+        [
+            self.inner.atoms.UTF8_STRING,
+            self.inner.atoms.UTF8_MIME_0,
+            self.inner.atoms.UTF8_MIME_1,
+            self.inner.atoms.STRING,
+            self.inner.atoms.TEXT,
+            self.inner.atoms.TEXT_MIME_UNKNOWN,
+        ]
+    }
+
+    fn decode_text(&self, data: ClipboardData) -> Result<String> {
+        if data.format == self.inner.atoms.STRING {
             // ISO Latin-1
             // See: https://stackoverflow.com/questions/28169745/what-are-the-options-to-convert-iso-8859-1-latin-1-to-a-string-utf-8
-            result.bytes.into_iter().map(|c| c as char).collect()
+            Ok(data.bytes.into_iter().map(|c| c as char).collect())
         } else {
-            String::from_utf8(result.bytes).map_err(|_| Error::ConversionFailure)?
-        };
-        Ok(ClipboardItem::new_string(text))
+            String::from_utf8(data.bytes).map_err(|_| Error::ConversionFailure)
+        }
     }
 
     pub fn is_owner(&self, selection: ClipboardKind) -> bool {
@@ -1168,6 +1200,53 @@ fn shut_down(inner: Arc<Inner>, global_cb: GlobalClipboard) {
 fn into_unknown<E: std::fmt::Display>(error: E) -> Error {
     Error::Unknown {
         description: error.to_string(),
+    }
+}
+
+/// The local files in a `text/uri-list` (RFC 2483), as the clipboard and Xdnd
+/// offer them. Comment and blank lines are skipped; a URI that is not a local
+/// `file:` URI (another scheme, or a host other than `localhost`) is left out.
+pub(crate) fn file_paths_from_uri_list(bytes: &[u8]) -> SmallVec<[std::path::PathBuf; 2]> {
+    let Ok(list) = std::str::from_utf8(bytes) else {
+        log::debug!("text/uri-list is not UTF-8");
+        return SmallVec::new();
+    };
+    list.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| match Url::parse(line) {
+            Ok(url) if url.scheme() == "file" => url.to_file_path().ok(),
+            Ok(_) => None,
+            Err(error) => {
+                log::debug!("Skipping an unparsable entry of text/uri-list: {error}");
+                None
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_paths_from_uri_list;
+    use std::path::PathBuf;
+
+    #[test]
+    fn uri_list_gives_local_file_paths() {
+        let list = b"# copied\r\nfile:///home/me/a%20b.png\r\n\r\nfile://localhost/tmp/c.txt\r\n";
+        assert_eq!(
+            file_paths_from_uri_list(list).as_slice(),
+            [PathBuf::from("/home/me/a b.png"), PathBuf::from("/tmp/c.txt")]
+        );
+    }
+
+    #[test]
+    fn uri_list_leaves_out_remote_and_malformed_entries() {
+        let list = b"https://example.com/a.png\nfile://server/share/b.png\nnot a uri\nfile:///ok.png";
+        assert_eq!(
+            file_paths_from_uri_list(list).as_slice(),
+            [PathBuf::from("/ok.png")]
+        );
+        assert!(file_paths_from_uri_list(b"\xff\xfe").is_empty());
     }
 }
 
