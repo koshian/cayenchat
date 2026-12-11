@@ -183,7 +183,13 @@ ranges admits nothing; without the header the upload goes ahead. Redirects are d
 certificate verification stays enabled, and the endpoint resolver permits only
 public IP addresses. Requests are bounded by `MAX_ATTACHMENT_BYTES`. The call
 blocks, and the endpoint must pass `publishable_url`, which allows only the
-default port.
+default port (`is_filehost_endpoint`, which the settings also use to warn
+about a manual endpoint). An optional `FileHostCredential` adds an
+`Authorization` header (Basic per RFC 7617, Bearer per RFC 6750) to the
+OPTIONS and the POST; a user name with a colon or a control character, or a
+token outside the `b64token` syntax, is turned away before any connection,
+and no error or `Debug` output contains the secret. Certificate verification
+never follows the IRC connection's `verify_tls_certificates` (D119).
 `strip::strip_metadata` (#1277, #1278,
 #1279, #1289) removes metadata from JPEG, PNG, WebP and GIF without re-encoding,
 and from BMP and TIFF by converting them
@@ -2296,6 +2302,8 @@ Secrets are addressed by `SecretKey`, whose names come from stable internal
 IDs: `connection/<profile-id>/server-password`,
 `connection/<profile-id>/sasl-password`,
 `connection/<profile-id>/sasl-key` (the SASL ECDSA private key, D072),
+`connection/<profile-id>/filehost-basic` and
+`connection/<profile-id>/filehost-bearer` (manual FILEHOST credentials),
 `connection/<profile-id>/channel-key/<channel>` (D052) and
 `uploader/<provider-id>/<account>/credential`. Profile IDs are the existing
 `ircnet`, `ircnet-ipv6` and legacy `custom-N` IDs remain unchanged. New custom
@@ -2309,7 +2317,15 @@ bytes, are dropped. The settings file records only the backend choice
 store (`server_saved`, `sasl_saved`, and `sasl_key_saved` for the SASL key;
 the old `remember_passwords` counts as both passwords). Settings shows the saved state from the note, so opening it, picking or
 adding a server never reads the store (D068); a connection reads the store and
-corrects the note.
+corrects the note. The manual FILEHOST Basic password and Bearer token have
+the same kind of notes (`filehost.basic_saved`, `filehost.bearer_saved`) and
+the same Save, Change and Delete buttons on the Connection tab, without the
+"save password" box: they are not used to connect, so only a registered
+server can save them. Removing a profile deletes them with its other
+secrets, and a backend switch moves them (`connection_secret_keys`). The
+profile's FILEHOST mode, manual URL, Basic user name and approval are in the
+settings file (D119); the settings window takes the approval over from the
+file, as it does the notes, since only an upload writes it.
 
 **Threads (D087, #640).** The UI thread never calls the store. Every read,
 write, deletion, probe and backend copy is a job for `ui::secrets::run`, which

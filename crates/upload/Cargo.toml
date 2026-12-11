@@ -11,6 +11,8 @@ cayenchat-media.workspace = true
 cayenchat-model.workspace = true
 cayenchat-storage = { path = "../storage" }
 serde_json.workspace = true
+# Encodes HTTP Basic credentials for FILEHOST.
+base64.workspace = true
 url = "2.5.8"
 # Blocking HTTPS client with rustls/ring, no compression features.
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }

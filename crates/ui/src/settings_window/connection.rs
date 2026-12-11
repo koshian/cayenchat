@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The Connection tab as Kit groups (#622): the server, how to sign in, who
-//! you are, the messages, the character encoding, what happens on connect
-//! and the avatars. Each row has a name and a one-sentence description; the
+//! you are, the messages, the character encoding, what happens on connect,
+//! the avatars and the FILEHOST uploads (#1395). Each row has a name and a
+//! one-sentence description; the
 //! switches are `widgets::Switch` (#1237), the dropdowns the Kit's. What the
 //! Kit has no part for (the
 //! password and key controls, the auto-join summary, the
@@ -95,6 +96,11 @@ impl SettingsWindow {
                     self.i18n.text(Key::GroupConnAvatars),
                     None,
                     self.avatar_items(profile, this),
+                ),
+                group(
+                    self.i18n.text(Key::GroupConnFilehost),
+                    None,
+                    self.filehost_items(profile, this),
                 ),
             ]);
         }
@@ -523,6 +529,120 @@ impl SettingsWindow {
         items
     }
 
+    /// Where FILEHOST uploads go and what they carry (#1395). An announced
+    /// endpoint gets only SASL credentials whose kind HTTP has; the manual
+    /// endpoint gets its own, which never go to an announced one.
+    fn filehost_items(&self, profile: &ServerProfile, this: &WeakEntity<Self>) -> Vec<SettingItem> {
+        let i18n = &self.i18n;
+        let settings = &profile.filehost;
+        let modes = FileHostMode::ALL;
+        let mut items = vec![
+            self.index_dropdown(
+                this,
+                Key::FilehostMode,
+                Key::FilehostModeDesc,
+                modes
+                    .iter()
+                    .map(|mode| {
+                        i18n.text(match mode {
+                            FileHostMode::Automatic => Key::FilehostModeAutomatic,
+                            FileHostMode::Manual => Key::FilehostModeManual,
+                            FileHostMode::Disabled => Key::FilehostModeDisabled,
+                        })
+                    })
+                    .collect(),
+                modes
+                    .iter()
+                    .position(|mode| *mode == settings.mode)
+                    .unwrap_or(0),
+                move |this, index, cx| {
+                    if let Some(mode) = modes.get(index) {
+                        this.choose_filehost_mode(*mode, cx);
+                    }
+                },
+            ),
+        ];
+        match settings.mode {
+            FileHostMode::Disabled => {}
+            FileHostMode::Automatic => {
+                items.push(self.note_item(this, Key::FilehostAutomaticNote, false));
+                if profile.sasl_enabled
+                    && cayenchat_storage::sasl_http_auth(profile.sasl_mechanism).is_none()
+                {
+                    items.push(self.note_text_item(
+                        this,
+                        i18n.format(
+                            Key::FilehostSaslUnsupported,
+                            &[("mechanism", profile.sasl_mechanism.name())],
+                        ),
+                        true,
+                    ));
+                }
+            }
+            FileHostMode::Manual => {
+                items.push(
+                    self.text_item(this, Key::FilehostUrl, Key::FilehostUrlDesc, |form| {
+                        &form.filehost_url
+                    }),
+                );
+                if !cayenchat_upload::is_filehost_endpoint(settings.url.trim()) {
+                    items.push(self.note_item(this, Key::FilehostUrlInvalid, true));
+                }
+                let auths = FileHostAuth::ALL;
+                items.push(
+                    self.index_dropdown(
+                        this,
+                        Key::FilehostAuth,
+                        Key::FilehostAuthDesc,
+                        auths
+                            .iter()
+                            .map(|auth| {
+                                i18n.text(match auth {
+                                    FileHostAuth::None => Key::FilehostAuthNone,
+                                    FileHostAuth::Basic => Key::FilehostAuthBasic,
+                                    FileHostAuth::Bearer => Key::FilehostAuthBearer,
+                                })
+                            })
+                            .collect(),
+                        auths
+                            .iter()
+                            .position(|auth| *auth == settings.auth)
+                            .unwrap_or(0),
+                        move |this, index, cx| {
+                            if let Some(auth) = auths.get(index) {
+                                this.choose_filehost_auth(*auth, cx);
+                            }
+                        },
+                    ),
+                );
+                match settings.auth {
+                    FileHostAuth::None => {}
+                    FileHostAuth::Basic => items.extend([
+                        self.text_item(
+                            this,
+                            Key::FilehostUsername,
+                            Key::FilehostUsernameDesc,
+                            |form| &form.filehost_username,
+                        ),
+                        self.credential_item(
+                            this,
+                            Credential::FileHostBasic,
+                            Key::FilehostBasicPassword,
+                            Key::FilehostBasicPasswordDesc,
+                        ),
+                    ]),
+                    FileHostAuth::Bearer => items.push(self.credential_item(
+                        this,
+                        Credential::FileHostBearer,
+                        Key::FilehostBearerToken,
+                        Key::FilehostBearerTokenDesc,
+                    )),
+                }
+            }
+        }
+        items
+    }
+
     /// The nickname, the nicknames to fall back on, the USER and real name.
     fn identity_items(&self, profile: &ServerProfile, this: &WeakEntity<Self>) -> Vec<SettingItem> {
         let collisions = NickCollision::ALL;
@@ -836,7 +956,12 @@ impl SettingsWindow {
                 .w(px(crate::settings_items::TEXT_FIELD_WIDTH))
                 .child(self.settings.credential_field(which).clone()),
         );
-        if !changing && !self.shown_server_registered() {
+        // A FILEHOST credential has no box: it is not used to connect, and
+        // its Save asks for the server to be saved first.
+        if !changing
+            && !self.shown_server_registered()
+            && matches!(which, Credential::Server | Credential::Sasl)
+        {
             // A draft server: the box makes its own Save write the password.
             return row.child(
                 div()

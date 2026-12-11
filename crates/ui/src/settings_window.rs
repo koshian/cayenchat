@@ -15,8 +15,9 @@ use cayenchat_app::attachments::AttachmentFlow;
 use cayenchat_irc_core::{ConnectionConfig, KeyError};
 use cayenchat_model::display;
 use cayenchat_storage::{
-    Appearance, AutoJoinEntry, CredentialBackendKind, DarkColors, FontSet, Language, NickCollision,
-    SaslMechanism, Secret, SecretKey, ServerProfile, Settings, TextEncoding, color_value,
+    Appearance, AutoJoinEntry, CredentialBackendKind, DarkColors, FileHostAuth, FileHostMode,
+    FontSet, Language, NickCollision, SaslMechanism, Secret, SecretKey, ServerProfile, Settings,
+    TextEncoding, color_value,
 };
 use gpui::{prelude::*, *};
 
@@ -35,17 +36,13 @@ pub(crate) struct Draft {
 }
 
 impl Draft {
-    fn text_mut(&mut self, which: Credential) -> &mut String {
+    /// The typed text and "save" box of a connection password. The FILEHOST
+    /// credentials are not used to connect, so none is kept for them.
+    fn parts_mut(&mut self, which: Credential) -> Option<(&mut String, &mut bool)> {
         match which {
-            Credential::Server => &mut self.server,
-            Credential::Sasl => &mut self.sasl,
-        }
-    }
-
-    fn save_mut(&mut self, which: Credential) -> &mut bool {
-        match which {
-            Credential::Server => &mut self.save_server,
-            Credential::Sasl => &mut self.save_sasl,
+            Credential::Server => Some((&mut self.server, &mut self.save_server)),
+            Credential::Sasl => Some((&mut self.sasl, &mut self.save_sasl)),
+            Credential::FileHostBasic | Credential::FileHostBearer => None,
         }
     }
 }
@@ -81,6 +78,18 @@ pub(crate) struct SettingsForm {
     /// its box is checked (#635).
     remember_server_password: bool,
     remember_sasl_password: bool,
+    /// The manual FILEHOST endpoint and Basic user name (#1395).
+    filehost_url: Entity<TextInput>,
+    filehost_username: Entity<TextInput>,
+    /// The manual FILEHOST Basic password and Bearer token, shown like the
+    /// passwords above. They have no "save" box: only their Save button,
+    /// on a registered server, writes them.
+    filehost_basic: Entity<TextInput>,
+    filehost_bearer: Entity<TextInput>,
+    saved_filehost_basic: bool,
+    saved_filehost_bearer: bool,
+    changing_filehost_basic: bool,
+    changing_filehost_bearer: bool,
     /// The public key of the shown server's SASL key, once the user made,
     /// loaded or asked for it. It is no secret; the private key is never in
     /// the form.
@@ -231,6 +240,34 @@ impl SettingsForm {
             changing_sasl_password: false,
             remember_server_password: false,
             remember_sasl_password: false,
+            filehost_url: field(
+                "https://files.example/upload",
+                &profile.filehost.url,
+                false,
+                cx,
+            ),
+            filehost_username: field(
+                &i18n.text(Key::FilehostUsername),
+                &profile.filehost.username,
+                false,
+                cx,
+            ),
+            filehost_basic: field(
+                &i18n.text(Credential::FileHostBasic.placeholder(profile.filehost.basic_saved)),
+                "",
+                true,
+                cx,
+            ),
+            filehost_bearer: field(
+                &i18n.text(Credential::FileHostBearer.placeholder(profile.filehost.bearer_saved)),
+                "",
+                true,
+                cx,
+            ),
+            saved_filehost_basic: profile.filehost.basic_saved,
+            saved_filehost_bearer: profile.filehost.bearer_saved,
+            changing_filehost_basic: false,
+            changing_filehost_bearer: false,
             sasl_public_key: None,
             drafts: HashMap::new(),
             member_list_background: field(
@@ -446,6 +483,8 @@ impl SettingsForm {
             &self.port,
             &self.channels,
             &self.sasl_username,
+            &self.filehost_url,
+            &self.filehost_username,
         ]
         .into_iter()
         .chain(self.color_inputs())
@@ -612,6 +651,8 @@ impl SettingsForm {
             profile.display_name = value(&self.display_name);
             profile.channels = value(&self.channels);
             profile.sasl_username = value(&self.sasl_username);
+            profile.filehost.url = value(&self.filehost_url);
+            profile.filehost.username = value(&self.filehost_username);
             let avatar = value(&self.avatar_url);
             crate::ircv3_settings::stop_sharing_if_avatar_differs(profile, &avatar);
             profile.avatar_url = avatar;
@@ -643,7 +684,7 @@ impl SettingsForm {
 
     /// The text fields of a server profile. Edits to them are committed when
     /// the field loses focus, not while typing.
-    fn server_text_fields(&self) -> [&Entity<TextInput>; 13] {
+    fn server_text_fields(&self) -> [&Entity<TextInput>; 15] {
         [
             &self.custom_host,
             &self.port,
@@ -658,6 +699,8 @@ impl SettingsForm {
             &self.channels,
             &self.sasl_username,
             &self.avatar_url,
+            &self.filehost_url,
+            &self.filehost_username,
         ]
     }
 
@@ -678,6 +721,10 @@ impl SettingsForm {
             &self.server_password,
             &self.sasl_username,
             &self.sasl_password,
+            &self.filehost_url,
+            &self.filehost_username,
+            &self.filehost_basic,
+            &self.filehost_bearer,
             &self.member_list_background,
             &self.channel_tree_background,
             &self.channel_log_background,
@@ -738,9 +785,10 @@ impl SettingsForm {
         let mut draft = Draft::default();
         for which in [Credential::Server, Credential::Sasl] {
             let (saved, _) = self.credential_state(which);
-            if !saved {
-                *draft.text_mut(which) = self.credential_field(which).read(cx).text().to_owned();
-                *draft.save_mut(which) = self.remember(which);
+            let remember = self.remember(which);
+            if !saved && let Some((text, save)) = draft.parts_mut(which) {
+                *text = self.credential_field(which).read(cx).text().to_owned();
+                *save = remember;
             }
         }
         if draft.server.is_empty() && draft.sasl.is_empty() {
@@ -839,6 +887,18 @@ impl SettingsForm {
                 field.set_text(&draft, cx);
                 field.set_placeholder(&placeholder, cx);
             });
+        }
+        self.filehost_url
+            .update(cx, |field, cx| field.set_text(&profile.filehost.url, cx));
+        self.filehost_username.update(cx, |field, cx| {
+            field.set_text(&profile.filehost.username, cx)
+        });
+        // Nothing typed for a FILEHOST credential is kept across a switch.
+        for (which, saved) in [
+            (Credential::FileHostBasic, profile.filehost.basic_saved),
+            (Credential::FileHostBearer, profile.filehost.bearer_saved),
+        ] {
+            self.set_saved(which, saved, i18n, cx);
         }
         self.server_list_open = false;
         self.sasl_list_open = false;
@@ -1076,6 +1136,13 @@ fn follow_password_notes(servers: &mut [ServerProfile], file: &[ServerProfile]) 
             // The channels whose keys are stored: a join that saved one wrote
             // the note, and an older copy would hide the key from later reads.
             server.keyed_channels.clone_from(&theirs.keyed_channels);
+            server.filehost.basic_saved = theirs.filehost.basic_saved;
+            server.filehost.bearer_saved = theirs.filehost.bearer_saved;
+            // Approvals are given at upload time, never in this window.
+            server
+                .filehost
+                .approval
+                .clone_from(&theirs.filehost.approval);
         }
     }
 }
@@ -1100,11 +1167,14 @@ enum AfterHostChange {
     Save,
 }
 
-/// Which of a server's two passwords.
+/// Which of a server's passwords: the two it connects with, and the manual
+/// FILEHOST credentials (#1395).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Credential {
     Server,
     Sasl,
+    FileHostBasic,
+    FileHostBearer,
 }
 
 impl Credential {
@@ -1113,6 +1183,8 @@ impl Credential {
         match self {
             Self::Server => profile.set_server_password_saved(saved),
             Self::Sasl => profile.set_sasl_password_saved(saved),
+            Self::FileHostBasic => profile.filehost.basic_saved = saved,
+            Self::FileHostBearer => profile.filehost.bearer_saved = saved,
         }
     }
 
@@ -1120,6 +1192,19 @@ impl Credential {
         match self {
             Self::Server => SecretKey::server_password(profile),
             Self::Sasl => SecretKey::sasl_password(profile),
+            Self::FileHostBasic => SecretKey::filehost_basic(profile),
+            Self::FileHostBearer => SecretKey::filehost_bearer(profile),
+        }
+    }
+
+    /// The text of the empty field.
+    fn placeholder(self, saved: bool) -> Key {
+        match (self, saved) {
+            (_, true) => Key::CredentialNewPlaceholder,
+            (Self::Server, false) => Key::ServerPasswordPlaceholder,
+            (Self::Sasl, false) => Key::SaslPassword,
+            (Self::FileHostBasic, false) => Key::FilehostBasicPassword,
+            (Self::FileHostBearer, false) => Key::FilehostBearerToken,
         }
     }
 }
@@ -1129,6 +1214,8 @@ impl SettingsForm {
         match which {
             Credential::Server => &self.server_password,
             Credential::Sasl => &self.sasl_password,
+            Credential::FileHostBasic => &self.filehost_basic,
+            Credential::FileHostBearer => &self.filehost_bearer,
         }
     }
 
@@ -1136,6 +1223,8 @@ impl SettingsForm {
         match which {
             Credential::Server => &mut self.changing_server_password,
             Credential::Sasl => &mut self.changing_sasl_password,
+            Credential::FileHostBasic => &mut self.changing_filehost_basic,
+            Credential::FileHostBearer => &mut self.changing_filehost_bearer,
         }
     }
 
@@ -1146,14 +1235,20 @@ impl SettingsForm {
         match which {
             Credential::Server => (self.saved_server_password, self.changing_server_password),
             Credential::Sasl => (self.saved_sasl_password, self.changing_sasl_password),
+            Credential::FileHostBasic => (self.saved_filehost_basic, self.changing_filehost_basic),
+            Credential::FileHostBearer => {
+                (self.saved_filehost_bearer, self.changing_filehost_bearer)
+            }
         }
     }
 
-    /// Whether the unsaved password is to be saved with the settings.
+    /// Whether the unsaved password is to be saved with the settings. A
+    /// FILEHOST credential has no such box.
     pub(crate) fn remember(&self, which: Credential) -> bool {
         match which {
             Credential::Server => self.remember_server_password,
             Credential::Sasl => self.remember_sasl_password,
+            Credential::FileHostBasic | Credential::FileHostBearer => false,
         }
     }
 
@@ -1161,6 +1256,7 @@ impl SettingsForm {
         match which {
             Credential::Server => self.remember_server_password = remember,
             Credential::Sasl => self.remember_sasl_password = remember,
+            Credential::FileHostBasic | Credential::FileHostBearer => {}
         }
     }
 
@@ -1170,14 +1266,12 @@ impl SettingsForm {
         match which {
             Credential::Server => self.saved_server_password = saved,
             Credential::Sasl => self.saved_sasl_password = saved,
+            Credential::FileHostBasic => self.saved_filehost_basic = saved,
+            Credential::FileHostBearer => self.saved_filehost_bearer = saved,
         }
         self.set_remember(which, false);
         *self.changing_mut(which) = false;
-        let placeholder = i18n.text(match (which, saved) {
-            (_, true) => Key::CredentialNewPlaceholder,
-            (Credential::Server, false) => Key::ServerPasswordPlaceholder,
-            (Credential::Sasl, false) => Key::SaslPassword,
-        });
+        let placeholder = i18n.text(which.placeholder(saved));
         self.credential_field(which).update(cx, |field, cx| {
             field.set_text("", cx);
             field.set_placeholder(&placeholder, cx);
@@ -1488,6 +1582,15 @@ impl SettingsWindow {
                     Key::SaslPassword
                 },
             ),
+            (&self.settings.filehost_username, Key::FilehostUsername),
+            (
+                &self.settings.filehost_basic,
+                Credential::FileHostBasic.placeholder(self.settings.saved_filehost_basic),
+            ),
+            (
+                &self.settings.filehost_bearer,
+                Credential::FileHostBearer.placeholder(self.settings.saved_filehost_bearer),
+            ),
             (&self.settings.channel_log_font, Key::FontSystemPlaceholder),
             (&self.settings.combined_log_font, Key::FontSystemPlaceholder),
             (&self.settings.member_list_font, Key::FontSystemPlaceholder),
@@ -1755,7 +1858,12 @@ impl SettingsWindow {
         }
         if let Some(profile) = self.settings.values.selected_profile() {
             let (server, sasl) = saved_passwords(profile);
-            for (which, saved) in [(Credential::Server, server), (Credential::Sasl, sasl)] {
+            for (which, saved) in [
+                (Credential::Server, server),
+                (Credential::Sasl, sasl),
+                (Credential::FileHostBasic, profile.filehost.basic_saved),
+                (Credential::FileHostBearer, profile.filehost.bearer_saved),
+            ] {
                 let (shown, changing) = self.settings.credential_state(which);
                 if shown != saved && !changing {
                     self.settings.set_saved(which, saved, &self.i18n, cx);
@@ -3527,6 +3635,22 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    fn choose_filehost_mode(&mut self, mode: FileHostMode, cx: &mut Context<Self>) {
+        self.feedback = None;
+        if let Some(profile) = self.settings.values.selected_profile_mut() {
+            profile.filehost.mode = mode;
+        }
+        cx.notify();
+    }
+
+    fn choose_filehost_auth(&mut self, auth: FileHostAuth, cx: &mut Context<Self>) {
+        self.feedback = None;
+        if let Some(profile) = self.settings.values.selected_profile_mut() {
+            profile.filehost.auth = auth;
+        }
+        cx.notify();
+    }
+
     pub(crate) fn show_selected_server(&mut self, cx: &mut Context<Self>) {
         self.settings.show_selected(&self.i18n, cx);
         self.feedback = None;
@@ -4818,6 +4942,8 @@ mod server_settings_tests {
             &form.port,
             &form.channels,
             &form.sasl_username,
+            &form.filehost_url,
+            &form.filehost_username,
         ];
         for field in wanted.into_iter().chain(form.color_inputs()) {
             assert!(direct(field, cx));
@@ -4830,6 +4956,8 @@ mod server_settings_tests {
             &form.part_message,
             &form.server_password,
             &form.sasl_password,
+            &form.filehost_basic,
+            &form.filehost_bearer,
         ];
         for field in others {
             assert!(!direct(field, cx));
@@ -4856,6 +4984,64 @@ mod server_settings_tests {
             text(&form.sasl_username, cx),
             text(&form.server_password, cx) + &text(&form.sasl_password, cx),
         ]
+    }
+
+    /// The FILEHOST endpoint, user name and credential notes belong to the
+    /// shown server: switching shows the other server's, nothing typed for a
+    /// credential follows, and what was set comes back on returning (#1395).
+    #[gpui::test]
+    fn filehost_settings_stay_with_their_server(cx: &mut TestAppContext) {
+        use cayenchat_storage::{FileHostAuth, FileHostMode};
+        let mut settings = configured_a();
+        let a_id = settings.selected_server.clone();
+        let b = settings.add_server("b.example");
+        b.filehost.mode = FileHostMode::Disabled;
+        b.filehost.bearer_saved = true;
+        let b_id = b.id.clone();
+        settings.selected_server = a_id.clone();
+        let mut form = form(settings, cx);
+        assert!(!form.saved_filehost_basic && !form.saved_filehost_bearer);
+
+        if let Some(a) = form.values.selected_profile_mut() {
+            a.filehost.mode = FileHostMode::Manual;
+            a.filehost.auth = FileHostAuth::Basic;
+        }
+        type_into(&form.filehost_url, "https://files.a.example/up", cx);
+        type_into(&form.filehost_username, "alice", cx);
+        type_into(&form.filehost_basic, "typed-secret", cx);
+
+        let b_selected = b_id.clone();
+        switch(&mut form, cx, move |settings| {
+            settings.selected_server = b_selected
+        });
+        assert_eq!(text(&form.filehost_url, cx), "");
+        assert_eq!(text(&form.filehost_username, cx), "");
+        assert_eq!(text(&form.filehost_basic, cx), "");
+        assert!(!form.saved_filehost_basic && form.saved_filehost_bearer);
+        let b = form.values.profile(&b_id).unwrap();
+        assert_eq!(b.filehost.mode, FileHostMode::Disabled);
+
+        switch(&mut form, cx, move |settings| {
+            settings.selected_server = a_id
+        });
+        assert_eq!(text(&form.filehost_url, cx), "https://files.a.example/up");
+        assert_eq!(text(&form.filehost_username, cx), "alice");
+        assert_eq!(text(&form.filehost_basic, cx), "");
+        assert!(!form.saved_filehost_bearer);
+        let a = form.values.selected_profile().unwrap();
+        assert_eq!(
+            (a.filehost.mode, a.filehost.auth, a.filehost.url.as_str()),
+            (
+                FileHostMode::Manual,
+                FileHostAuth::Basic,
+                "https://files.a.example/up"
+            )
+        );
+        assert!(
+            !serde_json::to_string(&form.values)
+                .unwrap()
+                .contains("typed-secret")
+        );
     }
 
     #[gpui::test]
