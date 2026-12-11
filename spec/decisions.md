@@ -4894,12 +4894,15 @@ stays in the app (D098); the command and any helper only hand text over.
   `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a program that took the name first makes
   the app fail to listen instead of being talked to. A socket nobody listens on
   (a crash) is replaced; a regular file at the path is never removed; a second
-  CayenChat finds the first listening and does not listen. On Unix this holds
-  only when they do not start listening at the same moment: the check and the
-  removal are not atomic, so a second one that connects between the first's
-  `bind` and `listen` removes its socket and both listen (seen in 30 of 40
-  simultaneous starts; `spec/translate-shared-state-research-2026-12-10.md`,
-  #1382, which suggests a lock file beside the socket). The client does
+  CayenChat finds the first listening and does not listen. On Unix, a
+  sidecar named by appending `.cayenchat-translate.lock` to the full socket
+  filename is opened as a regular file without following symlinks or blocking
+  on a FIFO, and held with a nonblocking exclusive lock for the lifetime of the
+  listener. Different socket filenames therefore have different locks. A
+  second process that cannot take its lock leaves the socket alone; the lock
+  makes checking and replacing a stale socket safe when two new processes start
+  together. The lock file stays in place so another process cannot lock a
+  different inode. The client does
   not trust the name: it opens the pipe with anonymous impersonation and,
   before sending anything, checks that the process serving it
   (`GetNamedPipeServerProcessId`) runs as the same user, else it refuses. A
