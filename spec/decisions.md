@@ -2746,11 +2746,16 @@ The maintainer approved this specification on the issue (2026-10-13).
   changes are logged, one `mode` line per changed nick; a `MODE` with several
   of them gives several lines. Every other mode and its argument (keys, bans,
   exceptions, invites, limits, flags) is left out, so no key or host mask
-  reaches a file. The arguments are paired with the modes again in irc-core
-  (the parser's table is wrong for `-l`); a `MODE` with a letter whose
-  argument count is not universal (unknown modes, and `h`, `a`, `q`, whose
-  meaning depends on the server's `PREFIX`), a missing or a surplus argument
-  is not logged at all, which is an accepted limitation. Server-originated
+  reaches a file. The arguments are paired with the modes once in irc-core,
+  by sign, the server's `CHANMODES` and `PREFIX` (the parser's own table is
+  wrong for `-l`; defaults `beI,k,l,imnprst` and `ov` until announced); a
+  `MODE` with a letter in none of them, a missing or a surplus argument is not
+  logged at all, which is an accepted limitation, while `h`, `a` and `q` are
+  understood once `PREFIX` lists them (only `o` and `v` are logged). The
+  displayed text, server log and transcript keep the received form
+  (`+ooo a b c`, not the parser's `+o+o+o`); when a key is set or cleared
+  every argument of the line is hidden there, because the parser's pairing
+  cannot say which one is the key. Server-originated
   live `MODE` lines are logged with actor `server`; `MODE` inside a history
   batch, channel mode queries and replies (`324`) are not logged. Refused
   joins are not logged.

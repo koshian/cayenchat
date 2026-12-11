@@ -6876,7 +6876,7 @@ fn channel_keys_stay_out_of_the_transcript_and_mode_activity() {
         ),
         (
             ":op!u@h MODE #chan +ok bob review-key",
-            ":op!u@h MODE #chan +o+k [redacted] [redacted]",
+            ":op!u@h MODE #chan +ok [redacted] [redacted]",
         ),
         (
             ":op!u@h MODE #chan -k review-key",
@@ -6903,11 +6903,45 @@ fn channel_keys_stay_out_of_the_transcript_and_mode_activity() {
         Mode::Plus(ChannelMode::Oper, Some("bob".into())),
         Mode::Plus(ChannelMode::Key, Some("review-key".into())),
     ];
-    let shown: Vec<_> = redact_key_modes(&modes)
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    assert_eq!(shown, ["+o [redacted]", "+k [redacted]"]);
+    assert_eq!(mode_words(&modes), ["+ok", "[redacted]", "[redacted]"]);
+}
+
+fn modes_of(line: &str) -> Vec<Mode<ChannelMode>> {
+    let message: IrcMessage = line.parse().unwrap();
+    let IrcCommand::ChannelMODE(_, modes) = message.command else {
+        panic!("not a channel MODE: {line}");
+    };
+    modes
+}
+
+#[test]
+fn mode_lines_keep_the_received_structure() {
+    for (line, expected) in [
+        (":a!u@h MODE #c +ooo x y z", "MODE #c +ooo x y z"),
+        (":a!u@h MODE #c +ov-v x y z", "MODE #c +ov-v x y z"),
+        (":a!u@h MODE #c -l+o x", "MODE #c -l+o x"),
+        (":a!u@h MODE #c +l 5", "MODE #c +l 5"),
+        (":a!u@h MODE #c +nt", "MODE #c +nt"),
+        // Keys: every argument is hidden, wherever the key sits.
+        (
+            ":a!u@h MODE #c +kov key x y",
+            "MODE #c +kov [redacted] [redacted] [redacted]",
+        ),
+        (":a!u@h MODE #c -l+k key", "MODE #c -l+k [redacted]"),
+    ] {
+        let message: IrcMessage = line.parse().unwrap();
+        let shown = redacted_wire_line(&message, false);
+        assert_eq!(shown.split_once(' ').unwrap().1, expected, "{line}");
+        assert!(!shown.contains("key"), "{line}");
+        let IrcCommand::ChannelMODE(_, modes) = message.command else {
+            unreachable!()
+        };
+        assert_eq!(
+            format!("MODE #c {}", mode_words(&modes).join(" ")),
+            expected,
+            "{line}"
+        );
+    }
 }
 
 #[test]
@@ -6948,11 +6982,19 @@ fn received_channel_keys_reach_no_event() {
 }
 
 fn privileges_of(line: &str) -> Vec<String> {
-    let message: IrcMessage = line.parse().unwrap();
-    let IrcCommand::ChannelMODE(_, modes) = message.command else {
-        panic!("not a channel MODE: {line}");
-    };
-    privilege_changes(&modes)
+    privileges_announced(line, &[])
+}
+
+/// The privileges of `line` after the server announced `isupport` tokens.
+fn privileges_announced(line: &str, isupport: &[&str]) -> Vec<String> {
+    let mut table = chanmodes::ChannelModes::default();
+    for token in isupport {
+        let announce: IrcMessage = format!(":srv 005 me {token} :are supported")
+            .parse()
+            .unwrap();
+        table.isupport(&announce);
+    }
+    privilege_changes(table.changes(&modes_of(line)))
         .iter()
         .map(|change| {
             let sign = if change.granted { '+' } else { '-' };
@@ -7006,6 +7048,44 @@ fn privilege_changes_are_dropped_when_pairing_is_uncertain() {
     assert_eq!(privileges_of("MODE #c +ov alice"), Vec::<String>::new());
     assert_eq!(privileges_of("MODE #c o alice"), Vec::<String>::new());
     assert_eq!(privileges_of("MODE #c +s"), Vec::<String>::new());
+}
+
+#[test]
+fn privilege_changes_follow_the_announced_chanmodes_and_prefix() {
+    assert_eq!(
+        privileges_of("MODE #c +ooo a b c"),
+        ["+o a", "+o b", "+o c"]
+    );
+    assert_eq!(
+        privileges_of("MODE #c -l+o alice"),
+        ["+o alice"],
+        "-l takes no argument"
+    );
+    assert_eq!(privileges_of("MODE #c +lk-o 5 key alice"), ["-o alice"]);
+    // A PREFIX with several letters makes `h`, `a` and `q` understood
+    // (they take a member), though only `o` and `v` are privileges.
+    let prefix = "PREFIX=(qaohv)~&@%+";
+    assert_eq!(
+        privileges_announced("MODE #c +hao alice bob carol", &[prefix]),
+        ["+o carol"]
+    );
+    // CHANMODES moves letters between types: `j` is type C (argument only
+    // when set), `Z` type D (none), `q` a list here.
+    let chanmodes = "CHANMODES=beIq,k,lj,imnZ";
+    assert_eq!(
+        privileges_announced("MODE #c +qZ-l+o mask alice", &[chanmodes]),
+        ["+o alice"]
+    );
+    // Letters outside the announced types are unknown again.
+    assert_eq!(
+        privileges_announced("MODE #c +Zo alice", &["CHANMODES=beI,k,l,imn"]),
+        Vec::<String>::new()
+    );
+    // `-PREFIX` and `-CHANMODES` go back to the defaults.
+    assert_eq!(
+        privileges_announced("MODE #c +ho alice bob", &[prefix, "-PREFIX"]),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
