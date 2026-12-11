@@ -1,6 +1,6 @@
 # 動的 GGML バックエンドの PoC（2026-12-11）
 
-Issue #1437（親 #1428 の 1/3）の記録。固定中の llama-cpp-rs commit `0364f5da1c6a6ee37f507031f116ce4a09b28594`（同梱 llama.cpp `8642541b2`、ggml 0.28.0）で、GPU SDK に依存しない CPU の Rust 本体に、別の CMake ビルドで作った GGML GPU module を後から追加してロードできるかを確かめた。OS/arch ごとの候補・ABI 互換条件・探索先・サイズとビルド時間の整理は #1438、CI と配布の設計は #1439 の範囲であり、ここでは扱わない。本番の配布物・CI・`crates/` のコードは変更していない。
+Issue #1437（親 #1428 の 1/3）の記録。固定中の llama-cpp-rs commit `0364f5da1c6a6ee37f507031f116ce4a09b28594`（同梱 llama.cpp `8642541b2`、ggml 0.28.0）で、GPU SDK に依存しない CPU の Rust 本体に、別の CMake ビルドで作った GGML GPU module を後から追加してロードできるかを確かめた。OS/arch ごとの候補・ABI 互換条件・探索先・サイズとビルド時間の整理は #1438、CI と配布の設計は #1439 の範囲であり、ここでは扱わない（#1438 の結果は `spec/translation-gpu-backend-matrix-2026-12-11.md`）。本番の配布物・CI・`crates/` のコードは変更していない。
 
 ## 結論
 
