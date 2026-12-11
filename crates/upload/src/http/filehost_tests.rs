@@ -71,19 +71,7 @@ fn serve(replies: &[&'static str]) -> (Fixture, thread::JoinHandle<Vec<Result<Re
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
-    let config = Arc::new(
-        rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(LEAF.to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(LEAF_KEY.to_vec())),
-        )
-        .unwrap(),
-    );
+    let config = tls_config();
     let replies = replies.to_vec();
     let server = thread::spawn(move || {
         replies
@@ -104,6 +92,23 @@ fn serve(replies: &[&'static str]) -> (Fixture, thread::JoinHandle<Vec<Result<Re
             .collect()
     });
     (Fixture(address), server)
+}
+
+/// The fixture's TLS server side, with the test certificate.
+fn tls_config() -> Arc<rustls::ServerConfig> {
+    Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(LEAF.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(LEAF_KEY.to_vec())),
+        )
+        .unwrap(),
+    )
 }
 
 fn accept(listener: &TcpListener) -> Result<TcpStream, String> {
@@ -508,19 +513,7 @@ fn a_file_is_streamed_with_its_name_and_length() {
 fn early_413_is_reported_without_sending_the_file_body() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let config = Arc::new(
-        rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(LEAF.to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(LEAF_KEY.to_vec())),
-        )
-        .unwrap(),
-    );
+    let config = tls_config();
     let server = thread::spawn(move || {
         let (socket, _) = listener.accept().unwrap();
         let mut stream =
@@ -571,28 +564,23 @@ fn early_413_is_reported_without_sending_the_file_body() {
     );
 }
 
+/// A host that stops reading for a few seconds, as a network switch or
+/// retransmissions can make it, then reads on, gets the whole file: the body
+/// is larger than the socket buffers, so the client's write blocks for most
+/// of the pause (loopback buffers absorb about four seconds of it; a
+/// two-second per-write limit fails here), and only a stall of
+/// `FILE_WRITE_STALL` ends the upload.
 #[test]
-fn cancelling_while_a_tls_write_is_blocked_releases_the_upload_promptly() {
-    use std::sync::mpsc;
-
+fn a_file_survives_a_host_pausing_for_a_few_seconds() {
+    const LEN: usize = 32 * 1024 * 1024;
+    const PAUSE: Duration = Duration::from_secs(8);
+    assert!(PAUSE < FILE_WRITE_STALL);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let config = Arc::new(
-        rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(LEAF.to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(LEAF_KEY.to_vec())),
-        )
-        .unwrap(),
-    );
-    let (ready_tx, ready_rx) = mpsc::channel();
-    thread::spawn(move || {
+    let config = tls_config();
+    let server = thread::spawn(move || {
         let (socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(DEADLINE)).unwrap();
         let mut stream =
             rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), socket);
         let mut head = Vec::new();
@@ -603,31 +591,32 @@ fn cancelling_while_a_tls_write_is_blocked_releases_the_upload_promptly() {
         }
         stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
         stream.flush().unwrap();
-        ready_tx.send(()).unwrap();
-        thread::sleep(Duration::from_secs(3));
+        let mut body = vec![0; LEN];
+        stream.read_exact(&mut body[..1024 * 1024]).unwrap();
+        thread::sleep(PAUSE);
+        stream.read_exact(&mut body[1024 * 1024..]).unwrap();
+        stream.write_all(created("/f/1").as_bytes()).unwrap();
+        stream.flush().unwrap();
+        stream.conn.send_close_notify();
+        stream.flush().unwrap();
+        body
     });
-
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let cancel_worker = cancelled.clone();
-    let client = thread::spawn(move || {
-        let mut body = std::io::Cursor::new(vec![b'x'; 64 * 1024 * 1024]);
-        post_filehost_request(
-            &trusted_agent(Fixture(address)),
-            &url::Url::parse(ENDPOINT).unwrap(),
-            Body::new(&mut body, 64 * 1024 * 1024, Some(&cancel_worker)),
-            FILE_MEDIA_TYPE,
-            "blocked.bin",
-            false,
-            None,
-        )
-    });
-    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    thread::sleep(Duration::from_millis(200));
-    cancelled.store(true, Ordering::Relaxed);
-    let started = Instant::now();
-    let result = client.join().unwrap();
-    assert!(result.is_err());
-    assert!(started.elapsed() < Duration::from_secs(3));
+    let content: Vec<u8> = (0..LEN).map(|n| (n % 251) as u8).collect();
+    let cancelled = AtomicBool::new(false);
+    let result = post_filehost_request(
+        &trusted_agent(Fixture(address)),
+        &url::Url::parse(ENDPOINT).unwrap(),
+        Body::new(&mut &content[..], LEN as u64, Some(&cancelled)),
+        FILE_MEDIA_TYPE,
+        "paused.bin",
+        false,
+        None,
+    );
+    assert_eq!(result.unwrap(), "https://files.example/f/1");
+    assert!(
+        server.join().unwrap() == content,
+        "the bytes arrive unchanged"
+    );
 }
 
 /// A cancelled upload stops sending its body, and the host gets no whole

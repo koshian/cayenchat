@@ -111,8 +111,9 @@ pub fn post_filehost(
 /// [`post_filehost`] for a file that is not held in memory: `len` bytes of
 /// `body` are streamed, up to [`MAX_FILE_BYTES`]. Sending stops with an
 /// error once `cancelled` is set. The body may take as long as [`send_time`]
-/// at a slow but moving pace; each blocked socket write and the response wait
-/// are bounded so cancellation cannot leave a worker stuck for hours.
+/// at a slow but moving pace; a socket write blocked for
+/// [`FILE_WRITE_STALL`] ends it, which also bounds how long a cancelled
+/// upload stuck in such a write keeps its worker.
 pub fn post_filehost_file(
     endpoint: &str,
     body: &mut dyn Read,
@@ -173,6 +174,12 @@ impl Read for Body<'_> {
     }
 }
 
+/// How long one socket write of a file body may block before the upload is
+/// taken as stalled. Long enough to ride out a network switch or
+/// retransmissions; it also bounds how long a cancelled upload whose write
+/// is blocked keeps its worker and connection.
+const FILE_WRITE_STALL: Duration = Duration::from_secs(60);
+
 /// The slowest pace a body may be sent at before the upload times out.
 const MIN_SEND_BYTES_PER_SECOND: u64 = 32 * 1024;
 
@@ -232,29 +239,27 @@ fn post_filehost_request(
         .header("Content-Type", content_type)
         .header("Content-Disposition", &disposition)
         .header("Content-Length", len.to_string());
-    let request = if is_file {
-        request.header("Expect", "100-continue")
-    } else {
+    let body = ureq::SendBody::from_reader(&mut body);
+    // An image keeps the agent's two-minute overall deadline. A file's body
+    // may take as long as its length needs at a slow pace instead; a socket
+    // write blocked for `FILE_WRITE_STALL` (no progress at all) ends it, and
+    // `100-continue` lets an early 413 arrive before the body.
+    let response = if is_file {
         request
-    };
-    let response = request
-        .config()
-        .timeout_global(None)
-        .timeout_send_request(Some(Duration::from_secs(120)))
-        .timeout_send_body(Some(send_time(len)))
-        .timeout_per_write(is_file.then_some(Duration::from_secs(2)))
-        .timeout_await_100(is_file.then_some(Duration::from_secs(2)))
-        .timeout_recv_response(Some(if is_file {
-            Duration::from_secs(15)
-        } else {
-            Duration::from_secs(120)
-        }))
-        .build()
-        .send(ureq::SendBody::from_reader(&mut body))
-        .map_err(|error| match error {
-            ureq::Error::StatusCode(413) => UploadError::Rejected(REJECTED_TOO_LARGE.into()),
-            error => UploadError::Network(network_error(&error)),
-        })?;
+            .header("Expect", "100-continue")
+            .config()
+            .timeout_global(None)
+            .timeout_send_request(Some(Duration::from_secs(120)))
+            .timeout_send_body(Some(send_time(len)))
+            .timeout_per_write(Some(FILE_WRITE_STALL))
+            .timeout_await_100(Some(Duration::from_secs(2)))
+            .timeout_recv_response(Some(Duration::from_secs(120)))
+            .build()
+            .send(body)
+    } else {
+        request.send(body)
+    }
+    .map_err(|error| UploadError::Network(network_error(&error)))?;
     if response.status().as_u16() == 413 {
         return Err(UploadError::Rejected(REJECTED_TOO_LARGE.into()));
     }

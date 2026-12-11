@@ -427,8 +427,9 @@ classified and streamed, so later source changes cannot alter what is confirmed
 or sent. Images keep the bounded in-memory path and are rejected above its
 limit. Memory does not limit non-image size; the local limit is 1 GiB, as the
 host's own (soju's 50 MiB) may be lower and is reported from its 413.
-Cancelling stops sending the body; blocked writes have a short per-write
-deadline, and `100-continue` lets an early 413 arrive before the body. The
+Cancelling stops sending the body between reads; a write blocked by a stalled
+host ends after 60 seconds (long enough for a network switch, and the bound
+on how long a cancelled upload keeps its worker), and `100-continue` lets an early 413 arrive before the body. The
 confirmation says the size, the conversation whose draft receives the link
 and that anyone
 with the link may fetch the file, and the link goes into that draft only.

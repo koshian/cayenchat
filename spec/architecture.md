@@ -234,9 +234,11 @@ limit still applies. No image is sent as a file to skip metadata removal.
 `post_filehost_file`: the original name, `application/octet-stream`, its
 snapshot length as `Content-Length`, up to `MAX_FILE_BYTES` (1 GiB, a local
 guard; a 413 reply is reported as the host's size refusal). The body has a
-send time that grows with its length, a two-second per-write limit, an
-`Expect: 100-continue` wait and a bounded response wait. The attachment flow's
-per-job `cancelled` flag stops it between reads. Image
+send time that grows with its length instead of the two-minute overall limit
+images keep, a 60-second limit on one blocked socket write (a stall, not a
+slow link), an `Expect: 100-continue` wait and a two-minute response wait.
+The attachment flow's per-job `cancelled` flag stops it between reads; a
+cancelled upload stuck in a blocked write ends at that write limit. Image
 metadata handling does not apply to such files. The chat window's flow holds
 `model::Outgoing` (an image or a file); the confirmation also names the size,
 the conversation whose draft receives the link, and that anyone with the link
