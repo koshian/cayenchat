@@ -1127,19 +1127,25 @@ impl TextInput {
                 {
                     cx.emit(ClipboardImagePaste(item));
                 } else if let Some(text) = item.text() {
-                    if this.draft
-                        && text.trim().contains(['\r', '\n'])
-                        && cx
-                            .try_global::<ConfirmMultilinePaste>()
-                            .is_some_and(|g| g.0)
-                    {
-                        cx.emit(MultilinePaste(text));
-                        return;
-                    }
-                    this.insert_pasted(&text, window, cx);
+                    this.paste_text(text, window, cx);
                 }
             });
         }));
+    }
+
+    /// Pastes `text`, first asking about several lines in a draft when
+    /// [`ConfirmMultilinePaste`] is on.
+    pub(crate) fn paste_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft
+            && text.trim().contains(['\r', '\n'])
+            && cx
+                .try_global::<ConfirmMultilinePaste>()
+                .is_some_and(|g| g.0)
+        {
+            cx.emit(MultilinePaste(text));
+        } else {
+            self.insert_pasted(&text, window, cx);
+        }
     }
 
     // A secret never reaches the clipboard, where clipboard history and other

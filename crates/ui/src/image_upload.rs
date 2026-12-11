@@ -637,17 +637,7 @@ impl ChatWindow {
         } else if let Some(text) = item.text()
             && let Some(input) = self.inputs.get(&target).cloned()
         {
-            input.update(cx, |input, cx| {
-                if text.trim().contains(['\r', '\n'])
-                    && cx
-                        .try_global::<input::ConfirmMultilinePaste>()
-                        .is_some_and(|setting| setting.0)
-                {
-                    cx.emit(input::MultilinePaste(text));
-                } else {
-                    input.insert_pasted(&text, window, cx);
-                }
-            });
+            input.update(cx, |input, cx| input.paste_text(text, window, cx));
         }
     }
 
