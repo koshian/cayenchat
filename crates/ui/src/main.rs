@@ -346,6 +346,7 @@ actions!(
         Disconnect,
         Reconnect,
         MinimizeWindow,
+        CloseWindow,
         ZoomWindow,
         ToggleDebug,
         ToggleToolbar,
@@ -11300,6 +11301,8 @@ fn app_menus(
     menus.push(Menu {
         name: i18n.text(Key::MenuWindow).into(),
         items: vec![
+            MenuItem::action(i18n.text(Key::MenuCloseWindow), CloseWindow),
+            MenuItem::separator(),
             MenuItem::action(i18n.text(Key::MenuMinimize), MinimizeWindow),
             MenuItem::action(i18n.text(Key::MenuZoom), ZoomWindow),
         ],
@@ -11563,7 +11566,10 @@ fn fixed_bindings(channel_modifier: ChannelNumberModifier, cx: &App) -> Vec<KeyB
         KeyBinding::new(secondary!("q"), Quit, None),
     ];
     #[cfg(target_os = "macos")]
-    bindings.push(KeyBinding::new(secondary!("m"), MinimizeWindow, None));
+    bindings.extend([
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new(secondary!("m"), MinimizeWindow, None),
+    ]);
 
     for index in 0..10 {
         let digit = (index + 1) % 10;
@@ -11733,6 +11739,13 @@ fn main() {
                         let _ = window.update(cx, |_, window, _| window.zoom_window());
                     }
                 });
+            });
+            // AppKit targets the key window (which can be a settings or About
+            // window); its performClose: follows the same should-close path as
+            // the red button. GPUI schedules it after the action update releases
+            // its AppCell borrow, then rechecks which window is key.
+            cx.on_action(|_: &CloseWindow, cx| {
+                cx.perform_close_on_key_window();
             });
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

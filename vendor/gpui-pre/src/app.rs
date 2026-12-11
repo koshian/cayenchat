@@ -1632,6 +1632,11 @@ impl App {
         self.platform.active_window()
     }
 
+    /// Requests the operating system's standard close operation for its key window.
+    pub fn perform_close_on_key_window(&self) {
+        self.platform.perform_close_on_key_window();
+    }
+
     /// Opens a new window with the given option and the root view returned by the given function.
     /// The function is invoked with a `Window`, which can be used to interact with window-specific
     /// functionality.
