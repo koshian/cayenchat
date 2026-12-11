@@ -743,7 +743,9 @@ mod tests {
         let translator =
             Translator::with_loader(echo(loads.clone(), None), Duration::from_millis(20));
         ask(&translator, "a").recv().unwrap().unwrap();
-        thread::sleep(Duration::from_millis(150));
+        // Waits for the release itself: a fixed sleep was too short on a
+        // loaded CI runner (#1459).
+        wait_unloaded(&translator);
         ask(&translator, "b").recv().unwrap().unwrap();
         assert_eq!(loads.load(Ordering::SeqCst), 2);
     }
