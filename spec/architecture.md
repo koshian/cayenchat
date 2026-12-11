@@ -196,18 +196,28 @@ never follows the IRC connection's `verify_tls_certificates` (D119).
 The UI's per-server **Prefer FILEHOST for images** choice uses that
 connection's manual or currently announced endpoint when one exists. The
 connection's announcement is cleared when it ends, closes or a replacement starts.
-The confirmation retains the selected connection and generation; immediately
-before approval or upload, the UI compares that connection's generation and
-current FILEHOST plan with the retained values. A changed, withdrawn or ended
-destination is not approved or used: the original attachment is offered again
-against the current plan. Other connections do not invalidate it. An
+The confirmation holds for the connection state it was offered in: the
+session's generation, whether it had an IRC connection, and the FILEHOST plan.
+A connection that ends, whether closed by the user or by the server, starts or
+is replaced, or a destination that changes or is withdrawn, ends it, for a
+manual endpoint as for an announced one. On confirming, the UI checks this,
+then reads the plan's credential from the store (none is held while the dialog
+is open, so one removed meanwhile is not sent and the upload stops with the
+missing-credential message), and checks again before it saves an approval or
+sends. A confirmation that no longer holds approves and sends nothing: the
+original attachment is offered again against the current plan. Other
+connections do not affect it. An
 unannounced or disabled FILEHOST leaves the existing ImgBB path available.
 A FILEHOST failure is reported as that failure and is never retried at another
 host. The image confirmation shows the endpoint and whether credentials will
 be sent; confirming an unapproved announced endpoint records approval for that
 endpoint and authentication identity. Metadata removal defaults on and can be
 turned off for this upload alone. When off, FILEHOST receives the original
-image bytes, format and name. When on, `strip::strip_metadata` is the gate: it
+image bytes, format and name. `Attachment::image` keeps the name as given,
+control characters included; the dialog shows it through
+`display::shown_line` and the HTTP layer encodes it as above. A file name that
+is not valid UTF-8 is read with `to_string_lossy`, so its invalid bytes reach
+the host as U+FFFD: `filename*` carries UTF-8 only. When on, `strip::strip_metadata` is the gate: it
 removes metadata from supported formats, converts BMP/TIFF using the bounded
 `media` decoder, and refuses unsupported or malformed formats before the
 request. FILEHOST uploads do not use the ImgBB resize settings.
