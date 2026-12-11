@@ -151,3 +151,30 @@ conversion fails (`SelectionNotify` with property `None`), is a failed attempt
 in `zed-xim`, so the next `FocusIn` tries again once the server is back
 (`vendor/zed-xim/PATCHES.md`). The connect log is at the start of the
 handshake; "XIM input context created" marks the working connection.
+
+## File list on the X11 clipboard (CayenChat #1448)
+
+Upstream's X11 `Clipboard::get_any` reads only images and text, so a file
+copied in a file manager reached the app as its path text at best. It now asks
+for `text/uri-list` after the image formats and before the text; the local
+`file:` URIs become a `ClipboardEntry::ExternalPaths`, with the owner's text (a
+file manager offers the paths as lines) as a `String` entry next to it, so
+`ClipboardItem::text()` gives what it gave before. A list with no local file
+(other schemes, other hosts, malformed lines) gives the text alone. The list is
+parsed by `file_paths_from_uri_list` (`linux/platform.rs`), which Xdnd and
+Wayland drops and the Wayland clipboard use too; comment and blank lines are
+skipped. Tests cover the parser. Checked under Xvfb with
+`xclip -selection clipboard -t text/uri-list`: one image file goes to the
+attachment flow, another file pastes its path.
+
+## File list on the Wayland clipboard (CayenChat #1452)
+
+The Wayland asynchronous clipboard read (`DataOffer::read_async`, used by
+Paste) reads `text/uri-list` when the offer has it and no image format, after
+the text and within the same 5 s deadline and 32 MiB budget. As on X11, the
+local files become a `ClipboardEntry::ExternalPaths` followed by the text; a
+list with no local file gives the text alone. A list that is offered but cannot
+be read (deadline, size limit, a closed pipe) gives no item, like an offered
+image that cannot be read, so a failed read never pastes the path in place of
+the file. The synchronous `read` and the primary selection keep reading text
+and images only. Unit tests cover how the list and the text are combined.

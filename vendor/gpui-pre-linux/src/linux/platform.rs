@@ -1428,6 +1428,32 @@ fn read_fd_bounded(
     }
 }
 
+/// The local files in a `text/uri-list` (RFC 2483), as the X11 and Wayland
+/// clipboards and drags offer them. Comment and blank lines are skipped; a URI
+/// that is not a local `file:` URI (another scheme, or a host other than
+/// `localhost`) is left out.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn file_paths_from_uri_list(
+    bytes: &[u8],
+) -> smallvec::SmallVec<[std::path::PathBuf; 2]> {
+    let Ok(list) = std::str::from_utf8(bytes) else {
+        log::debug!("text/uri-list is not UTF-8");
+        return smallvec::SmallVec::new();
+    };
+    list.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| match http_client::Url::parse(line) {
+            Ok(url) if url.scheme() == "file" => url.to_file_path().ok(),
+            Ok(_) => None,
+            Err(error) => {
+                log::debug!("Skipping an unparsable entry of text/uri-list: {error}");
+                None
+            }
+        })
+        .collect()
+}
+
 /// Total time one asynchronous clipboard read may take, across all formats.
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) const CLIPBOARD_READ_DEADLINE: Duration = Duration::from_secs(5);
@@ -1874,6 +1900,27 @@ async fn await_idle_sleep_prevention(
 mod tests {
     use super::*;
     use gpui::{Point, px};
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn uri_list_gives_local_file_paths() {
+        let list = b"# copied\r\nfile:///home/me/a%20b.png\r\n\r\nfile://localhost/tmp/c.txt\r\n";
+        assert_eq!(
+            file_paths_from_uri_list(list).as_slice(),
+            [PathBuf::from("/home/me/a b.png"), PathBuf::from("/tmp/c.txt")]
+        );
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn uri_list_leaves_out_remote_and_malformed_entries() {
+        let list = b"https://example.com/a.png\nfile://server/share/b.png\nnot a uri\nfile:///ok.png";
+        assert_eq!(
+            file_paths_from_uri_list(list).as_slice(),
+            [PathBuf::from("/ok.png")]
+        );
+        assert!(file_paths_from_uri_list(b"\xff\xfe").is_empty());
+    }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
     #[test]

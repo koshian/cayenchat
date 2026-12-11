@@ -1108,9 +1108,9 @@ impl TextInput {
 
     /// In an input that takes attachments an image wins over any text that
     /// comes with it (a screenshot can carry its file path), then a single
-    /// image file from the system's file list; the chat window's attachment
-    /// flow gets it by an event after the read. Otherwise, and in other
-    /// inputs, the text is pasted.
+    /// image file from the system's file list (in a draft, any single file);
+    /// the chat window's attachment flow gets it by an event after the read.
+    /// Otherwise, and in other inputs, the text is pasted.
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         let read = cx.read_from_clipboard_async();
         self.clipboard_read = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1119,22 +1119,33 @@ impl TextInput {
                 let Some(item) = item else {
                     return;
                 };
-                if this.attachments && pastes_as_image(&item) {
+                // A draft also hands over any other single file: the chat
+                // window sends it to FILEHOST where there is one, and pastes
+                // its text otherwise.
+                if this.attachments
+                    && (pastes_as_image(&item) || (this.draft && clipboard_file(&item).is_some()))
+                {
                     cx.emit(ClipboardImagePaste(item));
                 } else if let Some(text) = item.text() {
-                    if this.draft
-                        && text.trim().contains(['\r', '\n'])
-                        && cx
-                            .try_global::<ConfirmMultilinePaste>()
-                            .is_some_and(|g| g.0)
-                    {
-                        cx.emit(MultilinePaste(text));
-                        return;
-                    }
-                    this.insert_pasted(&text, window, cx);
+                    this.paste_text(text, window, cx);
                 }
             });
         }));
+    }
+
+    /// Pastes `text`, first asking about several lines in a draft when
+    /// [`ConfirmMultilinePaste`] is on.
+    pub(crate) fn paste_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft
+            && text.trim().contains(['\r', '\n'])
+            && cx
+                .try_global::<ConfirmMultilinePaste>()
+                .is_some_and(|g| g.0)
+        {
+            cx.emit(MultilinePaste(text));
+        } else {
+            self.insert_pasted(&text, window, cx);
+        }
     }
 
     // A secret never reaches the clipboard, where clipboard history and other
@@ -1301,9 +1312,15 @@ pub fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
 /// it is one local file named like an image. The content is still checked
 /// when the file is read. A network path (UNC) is never taken.
 pub fn clipboard_image_file(item: &ClipboardItem) -> Option<&gpui::ExternalPaths> {
+    clipboard_file(item).filter(|files| files.paths().iter().all(|p| is_image_file_name(p)))
+}
+
+/// The file list the system offered when it is one local file, whatever its
+/// name. A network path (UNC) is never taken.
+pub fn clipboard_file(item: &ClipboardItem) -> Option<&gpui::ExternalPaths> {
     item.entries().iter().find_map(|entry| match entry {
         gpui::ClipboardEntry::ExternalPaths(files) => match files.paths() {
-            [path] if is_image_file_name(path) && !is_network_path(path) => Some(files),
+            [path] if !is_network_path(path) => Some(files),
             _ => None,
         },
         _ => None,
@@ -3294,7 +3311,7 @@ mod tests {
         let (draft, cx) = cx.add_window_view(|_, cx| TextInput::new_live("", cx));
         let all = menu_state(&draft, cx);
         assert_eq!(all.len(), 9);
-        assert_eq!(enabled(&all), ["Paste", "Upload image…"]);
+        assert_eq!(enabled(&all), ["Paste", "Upload file…"]);
     }
 
     #[gpui::test]

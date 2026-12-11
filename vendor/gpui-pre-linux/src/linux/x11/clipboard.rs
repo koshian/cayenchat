@@ -47,8 +47,10 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use gpui::{ClipboardItem, Image, ImageFormat, hash};
+use gpui::{ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, Image, ImageFormat, hash};
 use strum::IntoEnumIterator;
+
+use crate::linux::platform::file_paths_from_uri_list;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -78,7 +80,7 @@ x11rb::atom_manager! {
         TEXT_MIME_UNKNOWN: b"text/plain",
 
         // HTML: b"text/html",
-        // URI_LIST: b"text/uri-list",
+        URI_LIST: b"text/uri-list",
 
         PNG__MIME: ImageFormat::mime_type(ImageFormat::Png ).as_bytes(),
         JPEG_MIME: ImageFormat::mime_type(ImageFormat::Jpeg).as_bytes(),
@@ -1028,20 +1030,16 @@ impl Clipboard {
             .map(|format| (self.image_format_atom(format), format))
             .collect::<Vec<_>>();
 
-        let text_format_atoms: &[Atom] = &[
-            self.inner.atoms.UTF8_STRING,
-            self.inner.atoms.UTF8_MIME_0,
-            self.inner.atoms.UTF8_MIME_1,
-            self.inner.atoms.STRING,
-            self.inner.atoms.TEXT,
-            self.inner.atoms.TEXT_MIME_UNKNOWN,
-        ];
+        let text_format_atoms = self.text_format_atoms();
 
         // image formats first, as they are more specific, and read will return the first
-        // format that the contents can be converted to
-        let mut format_atoms = Vec::with_capacity(image_entries.len() + text_format_atoms.len());
+        // format that the contents can be converted to. A file manager's file list comes
+        // before the text, which it usually offers too (the paths as lines).
+        let mut format_atoms =
+            Vec::with_capacity(image_entries.len() + 1 + text_format_atoms.len());
         format_atoms.extend(image_entries.iter().map(|(atom, _)| *atom));
-        format_atoms.extend_from_slice(text_format_atoms);
+        format_atoms.push(self.inner.atoms.URI_LIST);
+        format_atoms.extend_from_slice(&text_format_atoms);
 
         let result = self.inner.read(&format_atoms, selection)?;
 
@@ -1062,14 +1060,48 @@ impl Clipboard {
             }
         }
 
-        let text = if result.format == self.inner.atoms.STRING {
+        if result.format == self.inner.atoms.URI_LIST {
+            // The text the owner offers with the list (a file manager gives the
+            // paths as lines) stays the item's text, so pasting the list where
+            // only text is taken inserts what it did before.
+            let text = self
+                .inner
+                .read(&text_format_atoms, selection)
+                .and_then(|data| self.decode_text(data));
+            let paths = file_paths_from_uri_list(&result.bytes);
+            if paths.is_empty() {
+                // Only remote or malformed URIs: paste the text, if any.
+                return text.map(ClipboardItem::new_string);
+            }
+            let mut entries = vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths, None))];
+            if let Ok(text) = text {
+                entries.push(ClipboardEntry::String(ClipboardString::new(text)));
+            }
+            return Ok(ClipboardItem { entries });
+        }
+
+        Ok(ClipboardItem::new_string(self.decode_text(result)?))
+    }
+
+    fn text_format_atoms(&self) -> [Atom; 6] {
+        [
+            self.inner.atoms.UTF8_STRING,
+            self.inner.atoms.UTF8_MIME_0,
+            self.inner.atoms.UTF8_MIME_1,
+            self.inner.atoms.STRING,
+            self.inner.atoms.TEXT,
+            self.inner.atoms.TEXT_MIME_UNKNOWN,
+        ]
+    }
+
+    fn decode_text(&self, data: ClipboardData) -> Result<String> {
+        if data.format == self.inner.atoms.STRING {
             // ISO Latin-1
             // See: https://stackoverflow.com/questions/28169745/what-are-the-options-to-convert-iso-8859-1-latin-1-to-a-string-utf-8
-            result.bytes.into_iter().map(|c| c as char).collect()
+            Ok(data.bytes.into_iter().map(|c| c as char).collect())
         } else {
-            String::from_utf8(result.bytes).map_err(|_| Error::ConversionFailure)?
-        };
-        Ok(ClipboardItem::new_string(text))
+            String::from_utf8(data.bytes).map_err(|_| Error::ConversionFailure)
+        }
     }
 
     pub fn is_owner(&self, selection: ClipboardKind) -> bool {
