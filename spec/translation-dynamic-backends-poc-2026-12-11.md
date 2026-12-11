@@ -6,7 +6,7 @@ Issue #1437（親 #1428 の 1/3）の記録。固定中の llama-cpp-rs commit `
 
 - **成立する。** `llama-cpp-2` の `dynamic-backends` feature だけを有効にした本体（GPU SDK なしでビルド）に、別の CMake ビルドで作った `libggml-vulkan.so` を置いてロードすると、Vulkan デバイスが列挙され、CayenChat の翻訳エンジン（`cayenchat-translate` の `Translator`）が全層を GPU に offload して翻訳した。
 - 本体（実行ファイルと `libllama` / `libggml` / `libggml-base`）の動的依存に GPU SDK・ランタイムは入らない。GPU ランタイム（`libvulkan.so.1`）への依存は GPU module だけにある。
-- GPU module がない、GPU ランタイムがない、GPU がない（デバイス 0 個）、module が ELF でない場合は、どれも CPU で起動・翻訳できた。GPU を選んだ場合も CPU に fallback した（D118 の既存処理）。
+- GPU module がない、GPU ランタイムがない、GPU がない（デバイス 0 個）、module が ELF でない場合は、どれも CPU で起動・翻訳できた。GPU を選んだ場合も CPU に fallback した（D120 の既存処理）。
 - ただし採用前に CayenChat 側で塞ぐべき問題が 3 つある（「採用時に必要な対策」）。(1) 信頼できるディレクトリから 1 つもロードできないと、llama.cpp が初期化時に **カレントディレクトリと実行ファイルのディレクトリを探索**して見つかった module をロードする。(2) 途中で切れた module を置くと `dlopen` 中に **SIGBUS でプロセスごと落ちる**。(3) `dynamic-backends` では CPU 自体も module になり、CPU module が 1 つもないと翻訳できない。
 - `dynamic-backends` と `vulkan` / `cuda` / `rocm` feature を同時に有効にする方法は目的に合わない。`vulkan` feature は shared ビルドでも本体に `-lvulkan` を出す（build.rs のコード読みによる。ビルドでは確かめていない）。GPU module は本体とは別の CMake ビルドで作る。
 
@@ -248,7 +248,7 @@ POC_BACKEND_DIR=$R/backends-broken $R/bin/dyn-backend-poc devices
 ### GPU を使ったかの判別
 
 - `list_llama_ggml_backend_devices()` の `backend`（`Vulkan`）と `device_type`（`Gpu` / `IntegratedGpu`）で GPU デバイスの有無が分かる。GPU module がロードされてもデバイスが 0 個なら、ここに現れない。
-- `Translator::active_device()` が実際にモデルを載せた device を返す（D118）。fallback した場合は `Cpu` になる。
+- `Translator::active_device()` が実際にモデルを載せた device を返す（D120）。fallback した場合は `Cpu` になる。
 - llama.cpp のログ（`using device Vulkan0`、`offloaded N/M layers to GPU`、`<device> model buffer size`）が offload 層数と device を示す。現在の engine はログを止めている（`send_logs_to_tracing(... with_logs_enabled(false))`）ため、offload 層数を記録するにはログを通すか、モデルロード後に層の配置を問い合わせる実装が要る。
 - 注意: `GGML_VK_VISIBLE_DEVICES` を設定すると、ggml は種類が CPU の Vulkan デバイス（lavapipe）も `Gpu` として報告する。この環境変数が設定されていると、engine の `gpus()` はソフトウェア実装を GPU と見なす。既定（未設定）では CPU 種別の Vulkan デバイスは除外された。
 

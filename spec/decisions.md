@@ -6057,26 +6057,6 @@ breakdown and generation tokens/second, so it is reference data only, not a
 GPU comparison. The research spec gives the measurement protocol and records
 the GPU environments that remain unverified.
 
-## D118 — Explicit translation device selection and CPU fallback (#1392)
-
-**Status:** Accepted (CPU default; explicit GPU preference)
-
-The GPUI-free translation worker accepts a `Device` preference. It attempts a
-GPU model load when `Gpu` is selected and retries on CPU if GPU initialization
-or the context for a translation request fails. The worker retries that same
-request on CPU only for a GPU context initialization error; other inference
-errors are returned without retry. The GGUF hash is verified before every
-model open, including the CPU reload after a GPU context failure. It remembers a
-fallback per model only while the selection that started the GPU load remains
-current, avoiding
-repeated failed GPU initialization after idle unload without carrying an old
-attempt across a later selection. Cancellation before the CPU retry skips that
-load. The selected preference (`Translator::device`) and the loaded model's
-actual device (`Translator::active_device`) are separate. Changing preference
-takes effect on the next request; an already running request is not
-interrupted. Platform specific GPU build enablement and user settings remain
-follow-up work (#1393).
-
 ## D119 — FILEHOST destination, credentials and approval per connection (#1395)
 
 **Status:** Accepted
@@ -6116,3 +6096,23 @@ same `is_filehost_endpoint` the upload applies; the settings show the same
 check as a warning. Changing the manual URL keeps the saved credentials,
 like changing the password itself: it is the user's own choice of
 destination, made in the settings.
+
+## D120 — Explicit translation device selection and CPU fallback (#1392)
+
+**Status:** Accepted (CPU default; explicit GPU preference)
+
+The GPUI-free translation worker accepts a `Device` preference. It attempts a
+GPU model load when `Gpu` is selected and retries on CPU if GPU initialization
+or the context for a translation request fails. The worker retries that same
+request on CPU only for a GPU context initialization error; other inference
+errors are returned without retry. The GGUF hash is verified before every
+model open, including the CPU reload after a GPU context failure. It remembers a
+fallback per model only while the selection that started the GPU load remains
+current, avoiding
+repeated failed GPU initialization after idle unload without carrying an old
+attempt across a later selection. Cancellation before the CPU retry skips that
+load. The selected preference (`Translator::device`) and the loaded model's
+actual device (`Translator::active_device`) are separate. Changing preference
+takes effect on the next request; an already running request is not
+interrupted. Platform specific GPU build enablement and user settings remain
+follow-up work (#1393).
