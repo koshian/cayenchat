@@ -1695,7 +1695,9 @@ from the whole image and sharpened when its own preview is made off the
 UI thread), otherwise the whole image; "Whole Image" resets, and a 64 px
 result preview follows; `media::avatar_edit` decodes, crops and encodes at most
 256×256 off the UI thread. All its shrinking for an avatar weights colors by
-alpha, so transparent pixels do not darken the edges next to them; the
+alpha, so transparent pixels do not darken the edges next to them (8-bit
+samples are weighted without rounding to 8 bits and without a widened copy of
+the image, so a nearly transparent pixel keeps its color, #1309); the
 wallpaper chooser opens with `open_for_wallpaper`, which averages the stored
 colors, because a wallpaper is drawn without its alpha and a weighted result
 would outline shapes on a transparent background), and runs the encoded
