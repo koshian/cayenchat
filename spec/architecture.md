@@ -2731,8 +2731,9 @@ media::cache::PreviewCache  (one per app: dedupe, bounded queue/in-flight,
         v
 GPUI background executor: media::load_thumbnail
         |   Fetcher (HttpFetcher: checked redirects, public addresses only)
-        |   decode: sniff, header dimensions, capped decode, resize, BGRA,
-        |   alpha bleed (not for wallpapers, #1303)
+        |   decode: sniff, header dimensions, capped decode, resize (colors
+        |   weighted by alpha, #1296), BGRA, alpha bleed (#1303); neither
+        |   for wallpapers
         v
 ui::previews: RenderImage in the cache; the row draws `img` below its text;
 evicted images are removed from the GPU sprite atlas (Window::drop_image)
