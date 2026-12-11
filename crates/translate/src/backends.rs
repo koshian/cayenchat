@@ -436,7 +436,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    // macOS file systems refuse names that are not valid UTF-8.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn a_directory_whose_name_is_not_utf8_works() {
         use std::os::unix::ffi::OsStrExt;
