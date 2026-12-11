@@ -342,6 +342,8 @@ GPUI desktop interface.
 
 Consumes application state and emits application commands. Protocol details should not leak into UI components unless they are genuinely user-visible IRC concepts.
 
+The shared parts `localization.rs`, `input.rs` (`TextInput`) and `dialog.rs` name no IRC, upload, `app`, attachment or `ChatWindow` code (#1466), so another window can use them; a test (`paste_hooks::tests`) reads their source and fails when one is named again. What the chat window needs from them is passed in: the text of a failed link or send comes from `failure_reason::localized`, and the clipboard rules of attachments, the Amazon link shortening and the spacing of an inserted link are plain functions in the `input::PasteHooks` global that `paste_hooks::hooks` fills at start-up (without it an input pastes text only, shortens nothing and inserts a link as it is). `dialog::check_row` is generic over its window type.
+
 Choosing files, folders and save destinations goes through one entry, `file_dialog` (D112). It handles a system chooser that could not be opened (on Linux and FreeBSD by asking for the path, `path_entry`), so callers only learn whether something was chosen. `clippy.toml` disallows GPUI's own path prompts elsewhere. A chosen save destination that is written in place (theme export, the debug log) is opened through `file_dialog::open_regular`, which refuses anything but a regular file from the opened handle and never waits on a FIFO; the path entry's own check is only early feedback (#1350). An attachment (image or file) is opened through it too, so a file swapped for a FIFO after the reader's own check is refused instead of leaving the read waiting for a writer (#1450). So is a theme file being imported and a wallpaper read into an exported theme (#1454).
 
 ## Event flow
@@ -1060,7 +1062,7 @@ URLs. A failed name lookup is a plain `io::Error` and is not told apart. The ful
 error chain goes to the diagnostics only, for refused sends too (`Event::SendFailed`);
 a full outgoing queue keeps its own reason. Upload transport errors follow the same rule.
 The reasons are fixed English constants (`REASON_*`, `NETWORK_*`); the UI translates
-them through `Localizer::reason` (`reason_*`, `upload_net_*` in `locales/`) where it
+them through `failure_reason::localized` (`reason_*`, `upload_net_*` in `locales/`) where it
 shows them, and keeps the English text in the diagnostics.
 The connection diagnostics switch is in the View menu (Alt+V or hovering
 below the title bar reveals the menu bar on Linux/Windows; F10 only toggles whether it is hidden) and on Ctrl/Cmd+Shift+D. There are no permanent diagnostic
