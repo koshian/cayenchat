@@ -8823,3 +8823,26 @@ fn iso2022jp_passwords_and_ctcp_arguments_are_not_replaced() {
     connection.disconnect().unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn surplus_mode_argument_keeps_renamed_role() {
+    let mut roster = RosterTracker::default();
+    let channels = vec!["#c".to_owned()];
+    roster
+        .ranked
+        .insert("#c".to_owned(), vec!["@old".to_owned()]);
+    roster.rename(&channels, "old", "renamed");
+    let key = ("#c".to_owned(), "renamed".to_owned());
+    // An argument the CHANMODES table does not tie to a user is no role change.
+    roster.clear_mode_targets("#c", &[Mode::Extra("renamed".into())]);
+    assert!(roster.renamed_roles.contains_key(&key));
+    // A real `-o` clears the carried role.
+    roster.clear_mode_targets(
+        "#c",
+        &[Mode::Minus(
+            irc::proto::mode::ChannelMode::Oper,
+            Some("renamed".into()),
+        )],
+    );
+    assert!(!roster.renamed_roles.contains_key(&key));
+}

@@ -5022,10 +5022,8 @@ impl RosterTracker {
 
     fn clear_mode_targets(&mut self, channel: &str, modes: &[Mode<irc::proto::mode::ChannelMode>]) {
         for mode in modes {
-            if let Mode::Plus(_, Some(nickname))
-            | Mode::Minus(_, Some(nickname))
-            | Mode::Extra(nickname) = mode
-            {
+            // `Mode::Extra` is skipped: the library's role update ignores it too.
+            if let Mode::Plus(_, Some(nickname)) | Mode::Minus(_, Some(nickname)) = mode {
                 self.renamed_roles
                     .remove(&(channel.to_owned(), nickname.to_lowercase()));
             }
