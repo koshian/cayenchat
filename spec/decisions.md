@@ -422,11 +422,15 @@ and size limit) even when named otherwise, and an image too large for memory
 is refused rather than sent unstripped as a file. Other files are sent byte
 for byte, with their original name and `application/octet-stream`: the host
 is told nothing about the content that the name does not already say. They
-are streamed from the file opened when it was chosen, so promised or replaced
-files still send what was chosen, and memory does not limit their size; the
-local limit is 1 GiB, as the host's own (soju's 50 MiB) may be lower and is
-reported from its 413. Cancelling stops sending the body. The confirmation
-says the size, the conversation whose draft receives the link and that anyone
+are copied at selection to an unlinked private temporary file, which is both
+classified and streamed, so later source changes cannot alter what is confirmed
+or sent. Images keep the bounded in-memory path and are rejected above its
+limit. Memory does not limit non-image size; the local limit is 1 GiB, as the
+host's own (soju's 50 MiB) may be lower and is reported from its 413.
+Cancelling stops sending the body; blocked writes have a short per-write
+deadline, and `100-continue` lets an early 413 arrive before the body. The
+confirmation says the size, the conversation whose draft receives the link
+and that anyone
 with the link may fetch the file, and the link goes into that draft only.
 Without a FILEHOST, a dropped file is refused with that reason and a copied
 one pastes as text, as before.

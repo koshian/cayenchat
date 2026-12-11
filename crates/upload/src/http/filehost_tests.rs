@@ -501,6 +501,135 @@ fn a_file_is_streamed_with_its_name_and_length() {
     assert!(requests[0].body == content, "the bytes arrive unchanged");
 }
 
+/// A host may reject the declared size before reading any of the body. The
+/// client waits for that final response instead of writing into a closed TLS
+/// stream and reporting a broken pipe.
+#[test]
+fn early_413_is_reported_without_sending_the_file_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(LEAF.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(LEAF_KEY.to_vec())),
+        )
+        .unwrap(),
+    );
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut stream =
+            rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), socket);
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        stream
+            .write_all(
+                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        stream.flush().unwrap();
+        stream.conn.send_close_notify();
+        stream.flush().unwrap();
+        head
+    });
+    let fixture = Fixture(address);
+    let cancelled = AtomicBool::new(false);
+    let mut body = std::io::Cursor::new(vec![b'x'; 64 * 1024 * 1024]);
+    let result = post_filehost_request(
+        &trusted_agent(fixture),
+        &url::Url::parse(ENDPOINT).unwrap(),
+        Body::new(&mut body, 64 * 1024 * 1024, Some(&cancelled)),
+        FILE_MEDIA_TYPE,
+        "large.bin",
+        false,
+        None,
+    );
+    let head = server.join().unwrap();
+    assert!(
+        head.to_ascii_lowercase().contains("expect: 100-continue"),
+        "{head}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-length: 67108864"),
+        "{head}"
+    );
+    let error = result.unwrap_err();
+    assert!(
+        matches!(&error, UploadError::Rejected(message) if message == REJECTED_TOO_LARGE),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn cancelling_while_a_tls_write_is_blocked_releases_the_upload_promptly() {
+    use std::sync::mpsc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(LEAF.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(LEAF_KEY.to_vec())),
+        )
+        .unwrap(),
+    );
+    let (ready_tx, ready_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut stream =
+            rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), socket);
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+        stream.flush().unwrap();
+        ready_tx.send(()).unwrap();
+        thread::sleep(Duration::from_secs(3));
+    });
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_worker = cancelled.clone();
+    let client = thread::spawn(move || {
+        let mut body = std::io::Cursor::new(vec![b'x'; 64 * 1024 * 1024]);
+        post_filehost_request(
+            &trusted_agent(Fixture(address)),
+            &url::Url::parse(ENDPOINT).unwrap(),
+            Body::new(&mut body, 64 * 1024 * 1024, Some(&cancel_worker)),
+            FILE_MEDIA_TYPE,
+            "blocked.bin",
+            false,
+            None,
+        )
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    cancelled.store(true, Ordering::Relaxed);
+    let started = Instant::now();
+    let result = client.join().unwrap();
+    assert!(result.is_err());
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
 /// A cancelled upload stops sending its body, and the host gets no whole
 /// request.
 #[test]

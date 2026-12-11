@@ -110,9 +110,9 @@ pub fn post_filehost(
 
 /// [`post_filehost`] for a file that is not held in memory: `len` bytes of
 /// `body` are streamed, up to [`MAX_FILE_BYTES`]. Sending stops with an
-/// error once `cancelled` is set. The body may take as long as it needs at a
-/// slow but moving pace ([`send_time`]); the rest of the request keeps the
-/// usual time limits.
+/// error once `cancelled` is set. The body may take as long as [`send_time`]
+/// at a slow but moving pace; each blocked socket write and the response wait
+/// are bounded so cancellation cannot leave a worker stuck for hours.
 pub fn post_filehost_file(
     endpoint: &str,
     body: &mut dyn Read,
@@ -227,18 +227,34 @@ fn post_filehost_request(
         request = request.header("Authorization", value);
     }
     let len = body.len;
-    let response = request
+    let is_file = body.cancelled.is_some();
+    let request = request
         .header("Content-Type", content_type)
         .header("Content-Disposition", &disposition)
-        .header("Content-Length", len.to_string())
+        .header("Content-Length", len.to_string());
+    let request = if is_file {
+        request.header("Expect", "100-continue")
+    } else {
+        request
+    };
+    let response = request
         .config()
         .timeout_global(None)
         .timeout_send_request(Some(Duration::from_secs(120)))
         .timeout_send_body(Some(send_time(len)))
-        .timeout_recv_response(Some(Duration::from_secs(120)))
+        .timeout_per_write(is_file.then_some(Duration::from_secs(2)))
+        .timeout_await_100(is_file.then_some(Duration::from_secs(2)))
+        .timeout_recv_response(Some(if is_file {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(120)
+        }))
         .build()
         .send(ureq::SendBody::from_reader(&mut body))
-        .map_err(|error| UploadError::Network(network_error(&error)))?;
+        .map_err(|error| match error {
+            ureq::Error::StatusCode(413) => UploadError::Rejected(REJECTED_TOO_LARGE.into()),
+            error => UploadError::Network(network_error(&error)),
+        })?;
     if response.status().as_u16() == 413 {
         return Err(UploadError::Rejected(REJECTED_TOO_LARGE.into()));
     }
