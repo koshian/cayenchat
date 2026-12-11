@@ -147,7 +147,7 @@ impl WindowsWindowInner {
             WM_MOUSEWHEEL => self.handle_mouse_wheel_msg(handle, wparam, lparam),
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
-            WM_KEYUP => self.handle_keyup_msg(handle, wparam, lparam),
+            WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
@@ -450,22 +450,7 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    pub(crate) fn should_pass_arrow_to_ime(&self, handle: HWND, wparam: WPARAM) -> bool {
-        if !matches!(VIRTUAL_KEY(wparam.loword()), VK_LEFT | VK_RIGHT) {
-            return false;
-        }
-
-        let Some(ctx) = ImeContext::get(handle) else {
-            return false;
-        };
-        unsafe { ImmGetCompositionStringW(*ctx, GCS_COMPSTR, None, 0) > 0 }
-    }
-
-    fn handle_keyup_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        if self.should_pass_arrow_to_ime(handle, wparam) {
-            return None;
-        }
-
+    fn handle_keyup_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         let Some(input) = handle_key_event(wparam, lparam, &self.state, |keystroke, _| {
             PlatformInput::KeyUp(KeyUpEvent { keystroke })
         }) else {

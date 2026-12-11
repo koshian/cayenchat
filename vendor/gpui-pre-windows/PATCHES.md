@@ -4,13 +4,10 @@ Base: the published `gpui-pre-windows` 0.3.12 (`src`, `build.rs`, license).
 
 ## Passing IME-processed keys to Windows (#1430)
 
-`handle_key_event` ignores `VK_PROCESSKEY`. Also, when the active IME has a
-non-empty `GCS_COMPSTR`, the message loop does not consume `VK_LEFT` or
-`VK_RIGHT` as application shortcuts, and the window procedure passes their
-keyup messages to `DefWindowProcW` too. The keydown reaches
-`TranslateMessage` and `DispatchMessageW`, so the IME can move the focused
-conversion segment or change its boundary instead of GPUI moving the text
-selection.
+`handle_key_event` ignores `VK_PROCESSKEY`. The message loop then does not
+consume the key as an application shortcut and runs `TranslateMessage` and
+`DispatchMessageW`, leaving keys the IME claims (including arrows used to
+change the conversion range) for the IME to handle.
 
 ## Discarding the IME commit while detaching (#1081)
 
