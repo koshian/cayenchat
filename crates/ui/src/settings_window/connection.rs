@@ -1167,37 +1167,46 @@ mod tests {
             cx.debug_bounds("connection-footer").is_none(),
             "the last group is already painted"
         );
-        let mut stops = Vec::new();
-        let mut reached = false;
-        for _ in 0..200 {
-            cx.simulate_keystrokes("tab");
-            settle(cx);
-            if cx.debug_bounds("connection-footer").is_some() {
-                reached = true;
-            }
-            let focused = cx.update(|window, cx| window.focused(cx));
-            if stops.contains(&focused) {
-                break;
-            }
-            stops.push(focused);
-        }
-        assert!(reached, "Tab never reached the groups below");
+        // Tab until the last group is painted: focus is then on a control
+        // in the groups below. A press may only scroll, so focus can stay.
+        let forward = press_until(cx, "tab", |cx| {
+            cx.debug_bounds("connection-footer").is_some()
+        })
+        .unwrap_or_else(|stops| panic!("Tab never reached the groups below: {stops}"));
 
-        // Shift+Tab goes back up through the groups above.
-        let mut back = false;
-        let mut reverse_stops = Vec::new();
-        for _ in 0..200 {
-            cx.simulate_keystrokes("shift-tab");
-            settle(cx);
-            if cx.debug_bounds("connection-footer").is_none() {
-                back = true;
-            }
-            let focused = cx.update(|window, cx| window.focused(cx));
-            if reverse_stops.contains(&focused) {
-                break;
-            }
-            reverse_stops.push(focused);
+        // From there, Shift+Tab goes back up through the groups above.
+        if let Err(stops) = press_until(cx, "shift-tab", |cx| {
+            cx.debug_bounds("connection-footer").is_none()
+        }) {
+            panic!("Shift+Tab never left the groups below: {stops} (Tab: {forward})");
         }
-        assert!(back, "Shift+Tab never left the groups below");
+    }
+
+    /// Presses `key` until `done`, at most 300 times, and tells how many
+    /// presses it took, how many different controls had the focus and which
+    /// had it last.
+    fn press_until(
+        cx: &mut gpui::VisualTestContext,
+        key: &str,
+        done: impl Fn(&mut gpui::VisualTestContext) -> bool,
+    ) -> Result<String, String> {
+        let mut seen = Vec::new();
+        let mut report = String::new();
+        for presses in 1..=300 {
+            cx.simulate_keystrokes(key);
+            settle(cx);
+            let focused = cx.update(|window, cx| window.focused(cx));
+            if !seen.contains(&focused) {
+                seen.push(focused.clone());
+            }
+            report = format!(
+                "{presses} presses, {} controls, last focus {focused:?}",
+                seen.len()
+            );
+            if done(cx) {
+                return Ok(report);
+            }
+        }
+        Err(report)
     }
 }
