@@ -1014,21 +1014,24 @@ impl ChatWindow {
 
 /// Opens `path` when it is a regular file, with its length then.
 fn open_regular(path: &std::path::Path) -> Result<(std::fs::File, u64), String> {
-    // Opening a FIFO blocks until a writer appears, so refuse anything but
-    // a regular file before opening it.
+    // Refuse anything but a regular file early, so a device is not opened.
     if !std::fs::metadata(path)
         .map_err(|error| error.kind().to_string())?
         .is_file()
     {
         return Err(std::io::ErrorKind::InvalidInput.to_string());
     }
-    let file = std::fs::File::open(path).map_err(|error| error.kind().to_string())?;
-    // The path may have been replaced since the check above.
-    let metadata = file.metadata().map_err(|error| error.kind().to_string())?;
-    if !metadata.is_file() {
-        return Err(std::io::ErrorKind::InvalidInput.to_string());
-    }
-    Ok((file, metadata.len()))
+    // The path may be swapped after that check. `file_dialog::open_regular`
+    // judges the opened handle and never waits for a FIFO's writer (#1450).
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    let file =
+        file_dialog::open_regular(options, path).map_err(|error| error.kind().to_string())?;
+    let len = file
+        .metadata()
+        .map_err(|error| error.kind().to_string())?
+        .len();
+    Ok((file, len))
 }
 
 /// Reads at most the attachment size guard, so a huge or endless file (a
