@@ -39,6 +39,11 @@ mod worker;
 
 #[cfg(feature = "llama")]
 mod engine;
+#[cfg(all(
+    feature = "dynamic-backends",
+    not(all(windows, target_arch = "aarch64"))
+))]
+mod modules;
 
 use std::fmt;
 use std::sync::Arc;

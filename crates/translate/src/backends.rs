@@ -19,12 +19,22 @@
 //!   {"backend": "vulkan", "path": "libggml-vulkan.so", "sha256": "<64 hex>"}]}
 //! ```
 //!
+//! The module list is loaded in a fixed order (`register_all`): the CPU first,
+//! and the GPU modules only once the CPU is registered and has a device, so a
+//! GPU library's code never runs in a process that cannot translate anyway.
+//!
 //! This is not a defence against someone who can write to the trusted
 //! directory between the check and the load: the directory belongs to the
 //! installation, like the executable.
 
-// The engine (`llama` feature) is the only user outside the tests.
-#![cfg_attr(not(feature = "llama"), allow(dead_code))]
+// The dynamic engine (`modules.rs`) is the only user outside the tests.
+#![cfg_attr(
+    not(all(
+        feature = "dynamic-backends",
+        not(all(windows, target_arch = "aarch64"))
+    )),
+    allow(dead_code)
+)]
 
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -38,25 +48,14 @@ const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 const MAX_MODULES: usize = 64;
 pub(crate) const CPU: &str = "cpu";
 
-/// The llama-cpp-rs revision this build links (the pin in the workspace
-/// `Cargo.toml`, which a test compares).
-const LLAMA_CPP_RS_REV: &str = "8540b18eca093ea9b938ec36b07afffb1857b9e3";
-
 /// The key a manifest must carry to be used by this build. Modules built
-/// for another llama.cpp, target or profile are not compatible, and nothing
-/// short of an exact match says they are. The packaging step sets
-/// `CAYENCHAT_BACKEND_KEY` when it builds the app; without it the key is made
-/// of what this crate knows about its own build.
-pub(crate) fn expected_key() -> String {
-    match option_env!("CAYENCHAT_BACKEND_KEY") {
-        Some(key) => key.to_owned(),
-        None => format!(
-            "llama-cpp-rs={LLAMA_CPP_RS_REV};target={}-{};debug={}",
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            cfg!(debug_assertions)
-        ),
-    }
+/// for another llama.cpp, target, ABI or CMake configuration are not
+/// compatible, and nothing short of an exact match says they are. Only the
+/// packaging step knows all of that, and it passes the key in
+/// `CAYENCHAT_BACKEND_KEY` when it builds the app; without it no module is
+/// trusted (`None`).
+pub(crate) fn expected_key() -> Option<&'static str> {
+    option_env!("CAYENCHAT_BACKEND_KEY").filter(|key| !key.is_empty())
 }
 
 static DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -164,13 +163,13 @@ fn parse_entry(entry: &Value) -> Result<(String, PathBuf, String), String> {
     if !valid_backend {
         return Err("module with an invalid backend name".into());
     }
+    // A file name, not a path: a link in a sub directory could lead out of the
+    // trusted directory, and the last component alone is what is checked below.
     let relative = PathBuf::from(field("path").ok_or("module without path")?);
-    let confined = !relative.as_os_str().is_empty()
-        && relative
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)));
-    if !confined {
-        return Err("module path leaves the backend directory".into());
+    let mut components = relative.components();
+    let file_name = matches!(components.next(), Some(Component::Normal(_)));
+    if !file_name || components.next().is_some() {
+        return Err("module path is not a file name of the backend directory".into());
     }
     let sha256 = field("sha256").ok_or("module without sha256")?;
     let valid_hash = sha256.len() == 64
@@ -205,36 +204,60 @@ fn file_sha256(path: &Path) -> std::io::Result<String> {
         .collect())
 }
 
-/// What llama.cpp's own search does with a directory: per backend, the module
-/// with the highest positive score (a CPU variant the processor can run), and
-/// failing that the backend's plain file. `score` is the module's
-/// `ggml_backend_score`, `None` where it has none. Several CPU variants must
-/// not all be registered: one the processor lacks the instructions for would
-/// crash.
-pub(crate) fn select(
-    modules: &[Module],
-    mut score: impl FnMut(&Module) -> Option<i32>,
-) -> Vec<&Module> {
-    let mut backends: Vec<&str> = Vec::new();
-    for module in modules {
-        if !backends.contains(&module.backend.as_str()) {
-            backends.push(&module.backend);
+/// What `register_all` asks of the loader, so the order of its calls can be
+/// tested without a real library.
+pub(crate) trait Loader {
+    /// The CPU module's `ggml_backend_score`, `None` where it has none
+    /// (0: the processor cannot run it).
+    fn score(&mut self, module: &Module) -> Option<i32>;
+    /// Registers the module; false when it could not be loaded.
+    fn register(&mut self, module: &Module) -> bool;
+    /// Whether the registry has a CPU device now.
+    fn has_cpu_device(&mut self) -> bool;
+}
+
+/// The CPU module to register, as llama.cpp's own search chooses it: the one
+/// with the highest positive score, failing that the plain `ggml-cpu` file.
+/// Several variants must not all be registered: one the processor lacks the
+/// instructions for would crash.
+fn best_cpu<'a>(modules: &'a [Module], loader: &mut impl Loader) -> Option<&'a Module> {
+    let mut best: Option<(i32, &Module)> = None;
+    for module in modules.iter().filter(|m| m.backend == CPU) {
+        if let Some(score) = loader
+            .score(module)
+            .filter(|s| *s > best.map_or(0, |b| b.0))
+        {
+            best = Some((score, module));
         }
     }
-    backends
-        .into_iter()
-        .filter_map(|backend| {
-            let of_backend = || modules.iter().filter(|m| m.backend == backend);
-            let mut best: Option<(i32, &Module)> = None;
-            for module in of_backend() {
-                if let Some(s) = score(module).filter(|s| *s > best.map_or(0, |b| b.0)) {
-                    best = Some((s, module));
-                }
-            }
-            best.map(|b| b.1)
-                .or_else(|| of_backend().find(|m| m.is_base_file()))
-        })
-        .collect()
+    best.map(|b| b.1).or_else(|| {
+        modules
+            .iter()
+            .find(|m| m.backend == CPU && m.is_base_file())
+    })
+}
+
+/// Registers the verified `modules`: the best CPU variant first. If it cannot
+/// be loaded, or the registry has no CPU device afterwards, that is an error
+/// and no other module is touched. Then each GPU module is loaded on its own;
+/// one that fails is left out and the CPU translates.
+pub(crate) fn register_all(modules: &[Module], loader: &mut impl Loader) -> Result<(), String> {
+    let cpu = best_cpu(modules, loader).ok_or("no CPU module this processor can run")?;
+    if !loader.register(cpu) {
+        return Err(format!("CPU module {:?} could not be loaded", cpu.path));
+    }
+    if !loader.has_cpu_device() {
+        return Err(format!(
+            "CPU module {:?} registered no CPU device",
+            cpu.path
+        ));
+    }
+    for module in modules.iter().filter(|m| m.backend != CPU) {
+        if !loader.register(module) {
+            log::warn!("backend module {:?} could not be loaded", module.path);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -325,6 +348,7 @@ mod tests {
             serde_json::json!({"backend": "cpu", "path": "/etc/x.so", "sha256": hash}),
             serde_json::json!({"backend": "cpu", "path": "", "sha256": hash}),
             serde_json::json!({"backend": "cpu", "path": "./x.so", "sha256": hash}),
+            serde_json::json!({"backend": "cpu", "path": "sub/x.so", "sha256": hash}),
             serde_json::json!({"backend": "CPU/..", "path": "x.so", "sha256": hash}),
             serde_json::json!({"backend": "cpu", "path": "x.so", "sha256": "ABC"}),
             serde_json::json!({"backend": "cpu", "path": "x.so", "sha256": hash.to_uppercase()}),
@@ -431,38 +455,122 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_best_scoring_cpu_variant_is_the_only_one_chosen() {
-        let modules = [
+    /// Records what was asked; `scores` by file name, `fail` names that do not
+    /// register, `device` whether a CPU device exists after the CPU.
+    #[derive(Default)]
+    struct Fake {
+        scores: Vec<(&'static str, i32)>,
+        fail: Vec<&'static str>,
+        device: bool,
+        calls: Vec<String>,
+    }
+
+    impl Loader for Fake {
+        fn score(&mut self, module: &Module) -> Option<i32> {
+            let name = module.path.to_str().unwrap();
+            self.calls.push(format!("score {name}"));
+            self.scores.iter().find(|s| s.0 == name).map(|s| s.1)
+        }
+        fn register(&mut self, module: &Module) -> bool {
+            let name = module.path.to_str().unwrap();
+            self.calls.push(format!("register {name}"));
+            !self.fail.contains(&name)
+        }
+        fn has_cpu_device(&mut self) -> bool {
+            self.calls.push("device".into());
+            self.device
+        }
+    }
+
+    fn modules() -> [Module; 4] {
+        [
+            module("vulkan", "libggml-vulkan.so"),
             module("cpu", "libggml-cpu-avx512.so"),
             module("cpu", "libggml-cpu-avx2.so"),
             module("cpu", "libggml-cpu-sse42.so"),
-            module("vulkan", "libggml-vulkan.so"),
-        ];
-        let chosen = select(&modules, |m| match m.path.to_str().unwrap() {
-            "libggml-cpu-avx512.so" => Some(0),
-            "libggml-cpu-avx2.so" => Some(9),
-            "libggml-cpu-sse42.so" => Some(3),
-            _ => None,
-        });
-        let files: Vec<_> = chosen.iter().map(|m| m.path.to_str().unwrap()).collect();
-        // The Vulkan module has no score and is not the plain file of "vulkan"
-        // under another name: here it is, so it is used.
-        assert_eq!(files, ["libggml-cpu-avx2.so", "libggml-vulkan.so"]);
+        ]
     }
 
     #[test]
-    fn a_module_without_score_is_used_only_as_the_plain_file() {
-        let modules = [
+    fn the_best_scoring_cpu_variant_is_the_only_one_registered() {
+        let mut fake = Fake {
+            scores: vec![
+                ("libggml-cpu-avx512.so", 0),
+                ("libggml-cpu-avx2.so", 9),
+                ("libggml-cpu-sse42.so", 3),
+            ],
+            device: true,
+            ..Fake::default()
+        };
+        register_all(&modules(), &mut fake).unwrap();
+        let registered: Vec<_> = fake
+            .calls
+            .iter()
+            .filter(|c| c.starts_with("register"))
+            .collect();
+        assert_eq!(
+            registered,
+            ["register libggml-cpu-avx2.so", "register libggml-vulkan.so"]
+        );
+        // No GPU library is scored or opened to choose among variants.
+        assert!(!fake.calls.iter().any(|c| c == "score libggml-vulkan.so"));
+    }
+
+    #[test]
+    fn the_plain_cpu_file_is_the_fallback_without_a_score() {
+        let all = [
             module("cpu", "libggml-cpu-a.so"),
-            module("vulkan", "libggml-vulkan-extra.so"),
+            module("cpu", "libggml-cpu.so"),
         ];
-        assert!(select(&modules, |_| None).is_empty());
+        let mut fake = Fake {
+            device: true,
+            ..Fake::default()
+        };
+        register_all(&all, &mut fake).unwrap();
+        assert!(fake.calls.contains(&"register libggml-cpu.so".to_owned()));
+        let mut none = Fake::default();
+        assert!(register_all(&[module("cpu", "libggml-cpu-a.so")], &mut none).is_err());
+        assert!(!none.calls.iter().any(|c| c.starts_with("register")));
     }
 
     #[test]
-    fn the_pinned_revision_is_the_one_of_the_workspace() {
-        let manifest = include_str!("../../../Cargo.toml");
-        assert!(manifest.contains(&format!("rev = \"{LLAMA_CPP_RS_REV}\"")));
+    fn no_gpu_module_is_touched_unless_the_cpu_is_registered_with_a_device() {
+        let scores = vec![("libggml-cpu-avx2.so", 9)];
+        // No CPU module this processor can run.
+        let mut unscored = Fake::default();
+        assert!(register_all(&modules(), &mut unscored).is_err());
+        // The CPU module is refused.
+        let mut refused = Fake {
+            scores: scores.clone(),
+            fail: vec!["libggml-cpu-avx2.so"],
+            device: true,
+            ..Fake::default()
+        };
+        assert!(register_all(&modules(), &mut refused).is_err());
+        // The CPU registers but leaves no device.
+        let mut no_device = Fake {
+            scores,
+            device: false,
+            ..Fake::default()
+        };
+        assert!(register_all(&modules(), &mut no_device).is_err());
+        for fake in [&unscored, &refused, &no_device] {
+            assert!(
+                !fake.calls.iter().any(|c| c.contains("vulkan")),
+                "{:?}",
+                fake.calls
+            );
+        }
+    }
+
+    #[test]
+    fn a_gpu_module_that_fails_to_load_leaves_the_cpu_running() {
+        let mut fake = Fake {
+            scores: vec![("libggml-cpu-avx2.so", 9)],
+            fail: vec!["libggml-vulkan.so"],
+            device: true,
+            ..Fake::default()
+        };
+        assert!(register_all(&modules(), &mut fake).is_ok());
     }
 }

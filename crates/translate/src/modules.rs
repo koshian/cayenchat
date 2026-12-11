@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Registers the verified backend modules with ggml (`dynamic-backends`,
+//! #1467). The checks are in `backends.rs`; this is the part that calls into
+//! the native libraries, so it holds no policy beyond the order.
+
+use std::ffi::CString;
+use std::path::Path;
+
+use crate::Error;
+use crate::backends::{self, Loader, Module};
+
+/// Registers the modules before llama.cpp is initialised. When no backend is
+/// registered yet, `llama_backend_init` would load whatever modules it finds
+/// in its embedded build path, the executable's directory and the current
+/// directory; so this loads the files of the trusted directory that match its
+/// manifest, one by one: the CPU first, the GPUs only after the CPU is
+/// registered. Without a key, a manifest and a CPU module that works, nothing
+/// is loaded and the engine does not start.
+pub(crate) fn load() -> Result<(), Error> {
+    // SAFETY: plain query of ggml's registry.
+    if unsafe { llama_cpp_sys_2::ggml_backend_reg_count() } > 0 {
+        return Ok(());
+    }
+    let unavailable = |why: String| Error::Engine(format!("no backend modules: {why}"));
+    let key =
+        backends::expected_key().ok_or_else(|| unavailable("this build has no key".into()))?;
+    let directory = backends::directory().map_err(unavailable)?;
+    let modules = backends::verify(&directory, key).map_err(unavailable)?;
+    #[cfg(windows)]
+    restrict_dll_search(&directory);
+    backends::register_all(&modules, &mut Ggml).map_err(unavailable)
+}
+
+struct Ggml;
+
+impl Loader for Ggml {
+    fn score(&mut self, module: &Module) -> Option<i32> {
+        // SAFETY: the module matched its checksum; the symbol has this signature.
+        unsafe {
+            let library = libloading::Library::new(&module.path).ok()?;
+            let score: libloading::Symbol<unsafe extern "C" fn() -> std::os::raw::c_int> =
+                library.get(b"ggml_backend_score\0").ok()?;
+            Some(score())
+        }
+    }
+
+    fn register(&mut self, module: &Module) -> bool {
+        let Some(path) = c_path(&module.path) else {
+            log::warn!("backend module {:?} has no usable path", module.path);
+            return false;
+        };
+        // SAFETY: `path` is a NUL-terminated file whose SHA-256 matched.
+        !unsafe { llama_cpp_sys_2::ggml_backend_load(path.as_ptr()) }.is_null()
+    }
+
+    fn has_cpu_device(&mut self) -> bool {
+        // SAFETY: plain query of ggml's registry.
+        !unsafe {
+            llama_cpp_sys_2::ggml_backend_dev_by_type(llama_cpp_sys_2::GGML_BACKEND_DEVICE_TYPE_CPU)
+        }
+        .is_null()
+    }
+}
+
+/// The path as `ggml_backend_load` takes it: its bytes on Unix. On Windows the
+/// `const char *` becomes a `std::filesystem::path` through the ANSI code
+/// page, which may not be the one the path was checked in, so only a pure
+/// ASCII path is passed (any code page reads it the same); a module in another
+/// path is left out. `None` also when it holds a NUL.
+fn c_path(path: &Path) -> Option<CString> {
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    let bytes = path.to_str().filter(|p| p.is_ascii())?.as_bytes().to_vec();
+    CString::new(bytes).ok()
+}
+
+/// `LoadLibraryW` of the pinned loader looks for a module's dependent DLLs in
+/// the current directory too. Limit the process to its application directory,
+/// System32 and the trusted module directory.
+#[cfg(windows)]
+fn restrict_dll_search(directory: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{
+        AddDllDirectory, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, SetDefaultDllDirectories,
+    };
+    let wide: Vec<u16> = directory.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `wide` is a NUL-terminated wide string that outlives both calls.
+    unsafe {
+        if SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) == 0 {
+            log::warn!("could not restrict the DLL search path");
+        }
+        if AddDllDirectory(wide.as_ptr()).is_null() {
+            log::warn!("could not add the backend directory to the DLL search path");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_that_is_not_utf8_is_passed_by_its_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/b\xFFd/lib.so"));
+        assert_eq!(c_path(path).unwrap().as_bytes(), b"/b\xFFd/lib.so");
+        assert!(c_path(Path::new("/a\0b")).is_none());
+    }
+}

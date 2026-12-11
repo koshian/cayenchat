@@ -8,7 +8,7 @@
 //! for s in ok no-manifest bad-checksum no-cpu gpu-garbage; do
 //!   CAYENCHAT_TEST_SCENARIO=$s CAYENCHAT_TEST_MODULES=$PWD/$MODULES \
 //!   CAYENCHAT_TRANSLATE_DIR=<model directory> CAYENCHAT_TRANSLATE_MODEL=2b \
-//!   cargo test -p cayenchat-translate --features llama --test dynamic_backends \
+//!   cargo test -p cayenchat-translate --features dynamic-backends --test dynamic_backends \
 //!   -- --ignored --nocapture; done
 //! ```
 //!
@@ -17,14 +17,17 @@
 //! directory of its own, with a manifest or without, and points the engine
 //! there. The model needs no network when it is installed already.
 
-#![cfg(all(feature = "llama", not(all(windows, target_arch = "aarch64"))))]
+#![cfg(all(
+    feature = "dynamic-backends",
+    not(all(windows, target_arch = "aarch64"))
+))]
 
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use cayenchat_translate::model::ModelStore;
-use cayenchat_translate::{CancelToken, Device, Language, ModelId, Request, Translator};
+use cayenchat_translate::{CancelToken, Device, Error, Language, ModelId, Request, Translator};
 use sha2::{Digest, Sha256};
 
 fn sha(bytes: &[u8]) -> String {
@@ -119,6 +122,12 @@ fn engine_with_installed_modules() {
             assert!(result.is_ok());
             assert_eq!(translator.active_device().map(|d| d.1), Some(Device::Cpu));
         }
-        _ => assert!(result.is_err()),
+        // No module is loaded, and the engine says so (not, say, a missing model).
+        _ => match result {
+            Err(Error::Engine(message)) => {
+                assert!(message.contains("no backend modules:"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        },
     }
 }

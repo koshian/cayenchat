@@ -6149,29 +6149,46 @@ follow-up work (#1393).
 
 **Status:** Accepted
 
-On every target but Windows ARM64, `cayenchat-translate` builds llama.cpp with
-the `dynamic-backends` feature of the pinned `llama-cpp-2` (the binding itself
-is unchanged), and depends directly on `llama-cpp-sys-2` of the same rev. The
-CPU and every GPU backend are then shared libraries, and loading one runs its
-code. When `ggml_backend_reg_count()` is 0, the engine therefore does not let
-`LlamaBackend::init` search for modules (it would look at the executable's and
-the current directory). It loads, before `init`, only the files that match
-`manifest.json` in one trusted directory (`backends` next to the executable;
-`set_backend_directory` overrides it): the manifest's `key` must equal the
-build's (`CAYENCHAT_BACKEND_KEY` at build time, else llama-cpp-rs rev, OS,
-arch and profile), and each module's SHA-256 must match. A path that leaves the
-directory, a symlink or a malformed entry voids the manifest; a module that
-does not match or does not load is skipped; the module of each backend is the
-one with the best `ggml_backend_score` (so only one CPU variant is
-registered), as llama.cpp's own search chooses. Each file is passed to
-`ggml_backend_load` by its bytes, so a non-UTF-8 path does not panic as
-`load_backends_from_path` would.
+`cayenchat-translate` has an opt-in `dynamic-backends` feature (on top of
+`llama`): it builds llama.cpp with the `dynamic-backends` feature of the pinned
+`llama-cpp-2` (the binding itself is unchanged) and depends directly on
+`llama-cpp-sys-2` of the same rev. The CPU and every GPU backend are then
+shared libraries, and loading one runs its code. When `ggml_backend_reg_count()`
+is 0, the engine therefore does not let `LlamaBackend::init` search for modules
+(it would look at the executable's and the current directory). It loads, before
+`init`, only the files that match `manifest.json` in one trusted directory
+(`backends` next to the executable; `set_backend_directory` overrides it), each
+by `ggml_backend_load`:
 
-Because the CPU is a module too, a missing or mismatching manifest, or no
-verified CPU module, means no module is loaded and the local engine reports an
-`Error::Engine`; it does not fall back to modules found elsewhere. GPU modules
-that cannot be used leave the CPU translating (D120). The check does not cover
-someone who can write to the trusted directory after it; the directory belongs
-to the installation. Windows ARM64 stays statically linked and has no
-modules. Settings and the packaging that writes the manifest are #1468 and
-#1469.
+- The manifest's `key` must equal the key of the build, which is
+  `CAYENCHAT_BACKEND_KEY` at build time. Only the packaging step knows every
+  input of compatibility (llama.cpp rev, target ABI, CMake options, profile);
+  without the variable no module is trusted.
+- Each module is a file name (no path components, no link) in that directory
+  and its SHA-256 must match. A malformed entry voids the manifest; a module
+  that does not match is skipped.
+- Order: the best-scoring CPU variant (`ggml_backend_score`, as llama.cpp's own
+  search; only one is registered) is loaded first, and the registry must then
+  have a CPU device. Only after that is any GPU module loaded, each on its own;
+  one that fails to load is skipped and the CPU translates (D120). No GPU
+  library is opened before the CPU is known to work.
+- Paths go to `ggml_backend_load` as bytes, so a non-UTF-8 path does not panic
+  as `load_backends_from_path` would. On Windows the loader converts the
+  `const char *` through the ANSI code page, so only pure ASCII paths are
+  loaded there; the process's DLL search is limited to the application
+  directory, System32 and the module directory (`SetDefaultDllDirectories`,
+  `AddDllDirectory`), which keeps the current directory out of the search for a
+  module's dependencies. These two Windows parts are not yet exercised on
+  Windows.
+
+The feature is opt-in because the pinned binding's `build.rs` finds the cargo
+target directory from `OUT_DIR` by a fixed depth and fails with Cargo 1.100's
+new layout when it builds shared libraries, and because the CPU is a module
+too: a build with it needs a verified CPU module, or no module is loaded and
+the local engine reports an `Error::Engine`. The default `llama` build stays
+statically linked, so the CPU always translates and nothing is searched or
+loaded. The packaging (#1469) turns the feature on together with the manifest,
+the key and a build layout the binding accepts; settings are #1468. The check
+does not cover someone who can write to the trusted directory after it; the
+directory belongs to the installation. Windows ARM64 stays statically linked
+and must not enable the feature.

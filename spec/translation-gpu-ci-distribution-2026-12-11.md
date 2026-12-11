@@ -51,4 +51,6 @@ workflow・配布物・コードへの反映は後続の実装とレビューを
 
 ## 実装状況（#1467）
 
-manifest を検証してから module をロードする部分は実装済み（`crates/translate/src/backends.rs`、D121）。manifest は `manifest.json`（`schema`、`key`、`modules[{backend, path, sha256}]`）で、信頼ディレクトリは実行ファイルの隣の `backends`。key は build 時の環境変数 `CAYENCHAT_BACKEND_KEY` で、packaging（#1469）がここに記録した全項目を渡す。manifest が欠落・不一致・CPU module が検証できないときは、CPU も module のため何もロードせず、ローカル engine は `Error::Engine` を返す（外部サーバー backend は影響を受けない）。
+manifest を検証してから module をロードする部分は、`cayenchat-translate` の opt-in feature `dynamic-backends` として実装済み（`backends.rs`、`modules.rs`、D121）。manifest は `manifest.json`（`schema`、`key`、`modules[{backend, path, sha256}]`、`path` は信頼ディレクトリ直下のファイル名）で、信頼ディレクトリは実行ファイルの隣の `backends`。key は build 時の環境変数 `CAYENCHAT_BACKEND_KEY` で、packaging（#1469）が互換性に効く全項目（llama.cpp rev、target ABI、CMake 設定、profile）を記録して渡す。未設定なら module は一切信頼しない。CPU の登録と CPU device の存在を確認してから GPU module を 1 つずつロードし、GPU の不一致・失敗は飛ばして CPU で継続する。
+
+通常の `llama` build は従来どおり静的リンクで、CPU は常に使える。動的構成では CPU も module のため、manifest が欠落・不一致、または CPU module が検証・登録できないときは何もロードせず、ローカル engine は `Error::Engine` を返す（外部サーバー backend は影響を受けない）。固定版 binding の `build.rs` は共有ライブラリの build で `OUT_DIR` の深さから target ディレクトリを決めるため Cargo 1.100 の新しい配置では失敗する。#1469 は feature を有効にする際に、この配置でも通る build 構成を用意する。
