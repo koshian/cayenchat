@@ -1718,7 +1718,9 @@ from the whole image and sharpened when its own preview is made off the
 UI thread), otherwise the whole image; "Whole Image" resets, and a 64 px
 result preview follows; `media::avatar_edit` decodes, crops and encodes at most
 256×256 off the UI thread. All its shrinking for an avatar weights colors by
-alpha, so transparent pixels do not darken the edges next to them; the
+alpha, so transparent pixels do not darken the edges next to them (8-bit
+samples are weighted without rounding to 8 bits and without a widened copy of
+the image, so a nearly transparent pixel keeps its color, #1309); the
 wallpaper chooser opens with `open_for_wallpaper`, which averages the stored
 colors, because a wallpaper is drawn without its alpha and a weighted result
 would outline shapes on a transparent background), and runs the encoded
@@ -2729,8 +2731,9 @@ media::cache::PreviewCache  (one per app: dedupe, bounded queue/in-flight,
         v
 GPUI background executor: media::load_thumbnail
         |   Fetcher (HttpFetcher: checked redirects, public addresses only)
-        |   decode: sniff, header dimensions, capped decode, resize, BGRA,
-        |   alpha bleed (not for wallpapers, #1303)
+        |   decode: sniff, header dimensions, capped decode, resize (colors
+        |   weighted by alpha, #1296), BGRA, alpha bleed (#1303); neither
+        |   for wallpapers
         v
 ui::previews: RenderImage in the cache; the row draws `img` below its text;
 evicted images are removed from the GPU sprite atlas (Window::drop_image)

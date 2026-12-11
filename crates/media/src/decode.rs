@@ -612,10 +612,32 @@ pub fn is_small_original(bytes: &[u8]) -> bool {
         })
 }
 
+/// `bytes` decoded and shrunk to fit `limits`. Shrinking weights colours by
+/// alpha, so the colour of transparent pixels does not darken (or tint) the
+/// edges next to them (#1296).
 pub fn thumbnail(
     bytes: &[u8],
     limits: &Limits,
     cancel: &CancelFlag,
+) -> Result<Thumbnail, LoadError> {
+    thumbnail_weighing(bytes, limits, cancel, true)
+}
+
+/// [`thumbnail`] for a wallpaper, which is drawn without its alpha: shrinking
+/// averages the stored colours, as `avatar_edit::open_for_wallpaper` does.
+pub(crate) fn wallpaper_thumbnail(
+    bytes: &[u8],
+    limits: &Limits,
+    cancel: &CancelFlag,
+) -> Result<Thumbnail, LoadError> {
+    thumbnail_weighing(bytes, limits, cancel, false)
+}
+
+fn thumbnail_weighing(
+    bytes: &[u8],
+    limits: &Limits,
+    cancel: &CancelFlag,
+    weigh_alpha: bool,
 ) -> Result<Thumbnail, LoadError> {
     // AVIF is previewed but is not an `image` format here (see `avif`), and
     // avatars do not take it.
@@ -678,11 +700,13 @@ pub fn thumbnail(
         limits.thumbnail_width,
         limits.thumbnail_height,
     );
-    let small = if (thumb_width, thumb_height) == (crop_width, crop_height) {
-        image
-    } else {
-        image.thumbnail_exact(thumb_width, thumb_height)
-    };
+    let small = crate::avatar_edit::scaled_to(
+        Cow::Owned(image),
+        thumb_width,
+        thumb_height,
+        None,
+        weigh_alpha,
+    );
     Ok(Thumbnail {
         width: thumb_width,
         height: thumb_height,
@@ -1149,26 +1173,48 @@ mod tests {
     }
 
     #[test]
-    fn avatars_use_the_area_average_of_previews_with_transparency() {
-        // Opaque white left half, fully transparent black right half. The
-        // avatar thumbnail is exactly what `thumbnail_exact` makes (no
-        // premultiplying), so a preview of the same image looks the same.
-        let source = image::RgbaImage::from_fn(128, 128, |x, _| {
-            if x < 64 {
+    fn shrinking_weights_colours_by_alpha() {
+        // Opaque white on the left, fully transparent black from x = 265, so
+        // a column of each result mixes both; it must stay white (#1296).
+        let source = image::RgbaImage::from_fn(512, 512, |x, _| {
+            if x < 265 {
                 image::Rgba([255, 255, 255, 255])
             } else {
                 image::Rgba([0, 0, 0, 0])
             }
         });
-        let expected = into_bgra(DynamicImage::ImageRgba8(source.clone()).thumbnail_exact(32, 32));
-        let thumb = thumbnail(
-            &png_from(source),
-            &Limits::avatar(32),
-            &CancelFlag::default(),
-        )
-        .unwrap();
+        let bytes = png_from(source);
+        for limits in [Limits::avatar(32), Limits::default()] {
+            let thumb = thumbnail(&bytes, &limits, &CancelFlag::default()).unwrap();
+            let pixels = thumb.bgra.as_chunks::<4>().0;
+            assert!(pixels.iter().any(|p| 0 < p[3] && p[3] < 255));
+            assert!(pixels.iter().any(|p| p[3] == 0));
+            for pixel in pixels.iter().filter(|p| p[3] > 0) {
+                assert_eq!(pixel[..3], [255, 255, 255], "{pixel:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn wallpapers_average_the_stored_colours() {
+        // Drawn without alpha: the half-transparent edge is a mid grey, not
+        // white standing out of the transparent black.
+        let source = image::RgbaImage::from_fn(1280, 2, |x, _| {
+            if x < 65 {
+                image::Rgba([255, 255, 255, 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            }
+        });
+        let expected = into_bgra(DynamicImage::ImageRgba8(source.clone()).thumbnail_exact(640, 1));
+        let limits = Limits {
+            thumbnail_width: 640,
+            thumbnail_height: 640,
+            ..Limits::default()
+        };
+        let thumb =
+            wallpaper_thumbnail(&png_from(source), &limits, &CancelFlag::default()).unwrap();
         assert_eq!(thumb.bgra, expected);
-        assert!(thumb.bgra.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
     }
 
     #[test]
