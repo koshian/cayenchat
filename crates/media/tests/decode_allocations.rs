@@ -540,3 +540,76 @@ fn avif_files_that_hide_large_frames_are_refused_before_decoding() {
     });
     assert!(result.is_err(), "{result:?}");
 }
+
+/// A blank TIFF of `rows` rows a strip, with PackBits (which `tiff` always
+/// decodes) or uncompressed. `write_strip` writes broken compressed strips in
+/// `tiff` 0.11.3, so the whole raster is written at once.
+fn blank_tiff<C: tiff::encoder::colortype::ColorType>(
+    width: u32,
+    height: u32,
+    rows: u32,
+    compression: tiff::encoder::Compression,
+) -> Vec<u8>
+where
+    C::Inner: Default + Clone,
+    [C::Inner]: tiff::encoder::TiffValue,
+{
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let mut encoder = tiff::encoder::TiffEncoder::new(&mut bytes)
+        .unwrap()
+        .with_compression(compression);
+    let mut image = encoder.new_image::<C>(width, height).unwrap();
+    image.rows_per_strip(rows).unwrap();
+    let samples = width as usize * height as usize * C::BITS_PER_SAMPLE.len();
+    image
+        .write_data(&vec![C::Inner::default(); samples])
+        .unwrap();
+    bytes.into_inner()
+}
+
+/// The user's own TIFF (`decode::to_png`, as `resize::shrink` decodes it) is
+/// held to `Limits::own_file`: a raster at the limit converts within three
+/// rasters, the TIFF allocation budget, and one past it is refused from the
+/// header before any raster memory exists (#1401).
+#[test]
+fn tiff_conversion_holds_the_own_file_limits() {
+    use tiff::encoder::Compression::{Packbits, Uncompressed};
+    use tiff::encoder::colortype::{RGBA8, RGBA16};
+    let _serial = MEASURING.lock().unwrap_or_else(|e| e.into_inner());
+    let raster = Limits::own_file().max_decode_bytes as usize;
+    let converts = |name: &str, bytes: Vec<u8>| {
+        let result = within_budget(3 * raster, || decode::to_png(&bytes));
+        assert!(result.is_ok(), "{name}: {result:?}");
+    };
+    // 8192 × 8192 RGBA, 8 bit: the pixel and raster limits at once. The
+    // uncompressed single strip, as screenshots are saved, is a raster that
+    // `tiff` reads into a buffer of its own.
+    converts(
+        "8192² rgba8 in strips",
+        blank_tiff::<RGBA8>(8192, 8192, 64, Packbits),
+    );
+    converts(
+        "8192² rgba8 in one raw strip",
+        blank_tiff::<RGBA8>(8192, 8192, 8192, Uncompressed),
+    );
+    // 5792 × 5792 RGBA, 16 bit: just under the raster limit.
+    converts(
+        "5792² rgba16",
+        blank_tiff::<RGBA16>(5792, 5792, 64, Packbits),
+    );
+
+    // Past the pixel limit, or past the raster limit within it.
+    for (name, bytes) in [
+        (
+            "8193 × 8192 rgba8",
+            blank_tiff::<RGBA8>(8193, 8192, 64, Packbits),
+        ),
+        (
+            "5793² rgba16",
+            blank_tiff::<RGBA16>(5793, 5793, 64, Packbits),
+        ),
+    ] {
+        let result = within_budget(1 << 20, || decode::to_png(&bytes));
+        assert_eq!(result, Err(cayenchat_media::LoadError::TooLarge), "{name}");
+    }
+}
