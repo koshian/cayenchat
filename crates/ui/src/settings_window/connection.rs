@@ -1135,7 +1135,12 @@ mod tests {
                 cx,
             ));
         });
-        let settings = crate::settings_with_channels("#a");
+        let mut settings = crate::settings_with_channels("#a");
+        // No FILEHOST note below the last control: in a language with a
+        // long note, Tab to that control would leave the footer unpainted.
+        for profile in &mut settings.servers {
+            profile.filehost.mode = cayenchat_storage::FileHostMode::Disabled;
+        }
         let owner = cx.add_window(|window, cx| {
             crate::ChatWindow::with_settings(settings.clone(), None, window, cx)
         });
