@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Sending an image from an IRC draft.
+//! Sending an image or a file from an IRC draft.
 //!
-//! Paste and drop both hand an [`Attachment`] to [`AttachmentFlow::offer`].
+//! Paste and drop both hand what was chosen to [`AttachmentFlow::offer`].
 //! IRC cannot carry files, so a confirmed image goes to the user's external
-//! hosting account and the returned link is inserted into the draft that was
-//! selected when the image arrived. The flow never sends a message; the user
-//! reviews the draft and sends it. Uploading itself happens outside this
-//! module, which only tracks the steps.
+//! hosting account, or a file to the connection's FILEHOST, and the returned
+//! link is inserted into the draft that was selected when it arrived. The
+//! flow never sends a message; the user reviews the draft and sends it.
+//! Uploading itself happens outside this module, which only tracks the steps.
 //!
 //! The target is a type parameter: a chat draft ([`Selection`], the
 //! default) or, for an avatar image, the server profile whose avatar URL
-//! draft receives the link (which is then published only on request).
+//! draft receives the link (which is then published only on request). So is
+//! what is sent: an [`Attachment`] by default.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use cayenchat_model::attachment::Attachment;
 
@@ -33,12 +39,8 @@ pub enum UploaderReadiness {
 /// What the user must be shown after offering an attachment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Offer {
-    /// Ask before the image leaves the computer.
-    Confirm {
-        provider: String,
-        name: String,
-        size: String,
-    },
+    /// Ask before the image or file leaves the computer.
+    Confirm { provider: String },
     /// Guide the user to image upload settings.
     Configure,
     /// Guide the user to reconnect the provider account.
@@ -49,9 +51,12 @@ pub enum Offer {
 
 /// An upload the caller must start.
 #[derive(Clone, Debug)]
-pub struct UploadJob {
+pub struct UploadJob<A = Attachment> {
     pub id: u64,
-    pub attachment: Attachment,
+    pub attachment: A,
+    /// Set when this upload is cancelled, so a sender that checks it can stop
+    /// sending.
+    pub cancelled: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,10 +87,10 @@ pub enum Completion<T = Selection> {
 }
 
 #[derive(Clone, Debug)]
-pub enum Phase<T = Selection> {
+pub enum Phase<T = Selection, A = Attachment> {
     Idle,
     Confirming {
-        attachment: Attachment,
+        attachment: A,
         target: T,
         provider: String,
     },
@@ -93,16 +98,17 @@ pub enum Phase<T = Selection> {
         id: u64,
         target: T,
         provider: String,
+        cancelled: Arc<AtomicBool>,
     },
 }
 
 #[derive(Debug)]
-pub struct AttachmentFlow<T = Selection> {
-    phase: Phase<T>,
+pub struct AttachmentFlow<T = Selection, A = Attachment> {
+    phase: Phase<T, A>,
     next_id: u64,
 }
 
-impl<T> Default for AttachmentFlow<T> {
+impl<T, A> Default for AttachmentFlow<T, A> {
     fn default() -> Self {
         Self {
             phase: Phase::Idle,
@@ -111,8 +117,8 @@ impl<T> Default for AttachmentFlow<T> {
     }
 }
 
-impl<T: Clone> AttachmentFlow<T> {
-    pub fn phase(&self) -> &Phase<T> {
+impl<T: Clone, A> AttachmentFlow<T, A> {
+    pub fn phase(&self) -> &Phase<T, A> {
         &self.phase
     }
 
@@ -129,13 +135,8 @@ impl<T: Clone> AttachmentFlow<T> {
         matches!(self.phase, Phase::Uploading { id, .. } if id == job)
     }
 
-    /// Starts the flow for an image destined for the draft of `target`.
-    pub fn offer(
-        &mut self,
-        attachment: Attachment,
-        target: T,
-        readiness: UploaderReadiness,
-    ) -> Offer {
+    /// Starts the flow for what is destined for the draft of `target`.
+    pub fn offer(&mut self, attachment: A, target: T, readiness: UploaderReadiness) -> Offer {
         if !matches!(self.phase, Phase::Idle) {
             return Offer::Busy;
         }
@@ -145,8 +146,6 @@ impl<T: Clone> AttachmentFlow<T> {
             UploaderReadiness::Ready { provider } => {
                 let offer = Offer::Confirm {
                     provider: provider.clone(),
-                    name: attachment.name.clone(),
-                    size: attachment.size_text(),
                 };
                 self.phase = Phase::Confirming {
                     attachment,
@@ -166,7 +165,7 @@ impl<T: Clone> AttachmentFlow<T> {
     }
 
     /// The user agreed. Returns the upload to start, once per offer.
-    pub fn confirm(&mut self) -> Option<UploadJob> {
+    pub fn confirm(&mut self) -> Option<UploadJob<A>> {
         if !matches!(self.phase, Phase::Confirming { .. }) {
             return None;
         }
@@ -180,22 +179,30 @@ impl<T: Clone> AttachmentFlow<T> {
         };
         let id = self.next_id;
         self.next_id += 1;
+        let cancelled = Arc::new(AtomicBool::new(false));
         self.phase = Phase::Uploading {
             id,
             target,
             provider,
+            cancelled: cancelled.clone(),
         };
-        Some(UploadJob { id, attachment })
+        Some(UploadJob {
+            id,
+            attachment,
+            cancelled,
+        })
     }
 
     /// Stops waiting for the running upload; its result will be ignored.
-    /// The request itself may still reach the provider.
+    /// Its job is told, but what was sent before it stopped may still reach
+    /// the provider.
     pub fn cancel_upload(&mut self) -> bool {
-        let cancelled = matches!(self.phase, Phase::Uploading { .. });
-        if cancelled {
-            self.phase = Phase::Idle;
-        }
-        cancelled
+        let Phase::Uploading { cancelled, .. } = &self.phase else {
+            return false;
+        };
+        cancelled.store(true, Ordering::Relaxed);
+        self.phase = Phase::Idle;
+        true
     }
 
     pub fn finish(&mut self, id: u64, result: Result<String, UploadFailure>) -> Completion<T> {
@@ -203,6 +210,7 @@ impl<T: Clone> AttachmentFlow<T> {
             id: current,
             target,
             provider,
+            ..
         } = &self.phase
         else {
             return Completion::Ignored;
@@ -311,7 +319,7 @@ mod tests {
         let mut flow = AttachmentFlow::default();
         assert!(matches!(
             flow.offer(image(), TARGET, ready()),
-            Offer::Confirm { ref name, .. } if name == "shot.png"
+            Offer::Confirm { .. }
         ));
         flow.decline();
         assert!(flow.confirm().is_none());
@@ -355,7 +363,9 @@ mod tests {
         );
         flow.offer(image(), TARGET, ready());
         let job = flow.confirm().unwrap();
+        assert!(!job.cancelled.load(Ordering::Relaxed));
         assert!(flow.cancel_upload());
+        assert!(job.cancelled.load(Ordering::Relaxed), "the job is told");
         assert_eq!(
             flow.finish(job.id, Ok("https://late".into())),
             Completion::Ignored

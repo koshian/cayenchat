@@ -71,19 +71,7 @@ fn serve(replies: &[&'static str]) -> (Fixture, thread::JoinHandle<Vec<Result<Re
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
-    let config = Arc::new(
-        rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(LEAF.to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(LEAF_KEY.to_vec())),
-        )
-        .unwrap(),
-    );
+    let config = tls_config();
     let replies = replies.to_vec();
     let server = thread::spawn(move || {
         replies
@@ -104,6 +92,23 @@ fn serve(replies: &[&'static str]) -> (Fixture, thread::JoinHandle<Vec<Result<Re
             .collect()
     });
     (Fixture(address), server)
+}
+
+/// The fixture's TLS server side, with the test certificate.
+fn tls_config() -> Arc<rustls::ServerConfig> {
+    Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(LEAF.to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(LEAF_KEY.to_vec())),
+        )
+        .unwrap(),
+    )
 }
 
 fn accept(listener: &TcpListener) -> Result<TcpStream, String> {
@@ -191,10 +196,11 @@ fn upload_named_as(
     credential: Option<&FileHostCredential>,
     filename: &str,
 ) -> Result<String, UploadError> {
+    let body = b"\0raw\xffbody";
     post_filehost_request(
         agent,
         &url::Url::parse(ENDPOINT).unwrap(),
-        b"\0raw\xffbody",
+        Body::new(&mut &body[..], body.len() as u64, None),
         content_type,
         filename,
         check_accept_post,
@@ -304,7 +310,11 @@ fn an_attachment_keeps_its_name_type_and_bytes_on_the_wire() {
     let result = post_filehost_request(
         &trusted_agent(fixture),
         &url::Url::parse(ENDPOINT).unwrap(),
-        &attachment.bytes,
+        Body::new(
+            &mut &attachment.bytes[..],
+            attachment.bytes.len() as u64,
+            None,
+        ),
         attachment.format.media_type(),
         &attachment.name,
         false,
@@ -454,6 +464,207 @@ fn credentials_that_could_split_the_header_are_not_sent() {
             "{error:?}"
         );
     }
+}
+
+/// A file that is not an image is streamed from its reader as it is, larger
+/// than one read, named as it was read and typed as bytes, and only the
+/// length it was opened with goes.
+#[test]
+fn a_file_is_streamed_with_its_name_and_length() {
+    let content: Vec<u8> = (0..300_000u32).map(|n| (n % 251) as u8).collect();
+    let mut source = std::io::Cursor::new([&content[..], b"grown later"].concat());
+    let mut reader = (&mut source).take(content.len() as u64);
+    let (fixture, server) = serve(&[created("/f/1")]);
+    let cancelled = AtomicBool::new(false);
+    let result = post_filehost_request(
+        &trusted_agent(fixture),
+        &url::Url::parse(ENDPOINT).unwrap(),
+        Body::new(&mut reader, content.len() as u64, Some(&cancelled)),
+        FILE_MEDIA_TYPE,
+        "議事録 2026.tar.gz",
+        false,
+        None,
+    );
+    assert_eq!(result.unwrap(), "https://files.example/f/1");
+    let requests = requests(server);
+    assert_eq!(
+        requests[0].header("Content-Type"),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        requests[0].header("Content-Length"),
+        Some(&*content.len().to_string())
+    );
+    assert!(
+        requests[0]
+            .header("Content-Disposition")
+            .unwrap()
+            .ends_with("filename*=UTF-8''%E8%AD%B0%E4%BA%8B%E9%8C%B2%202026.tar.gz"),
+        "{:?}",
+        requests[0].header("Content-Disposition")
+    );
+    assert!(requests[0].body == content, "the bytes arrive unchanged");
+}
+
+/// A host may reject the declared size before reading any of the body. The
+/// client waits for that final response instead of writing into a closed TLS
+/// stream and reporting a broken pipe.
+#[test]
+fn early_413_is_reported_without_sending_the_file_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = tls_config();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut stream =
+            rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), socket);
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        stream
+            .write_all(
+                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        stream.flush().unwrap();
+        stream.conn.send_close_notify();
+        stream.flush().unwrap();
+        head
+    });
+    let fixture = Fixture(address);
+    let cancelled = AtomicBool::new(false);
+    let mut body = std::io::Cursor::new(vec![b'x'; 64 * 1024 * 1024]);
+    let result = post_filehost_request(
+        &trusted_agent(fixture),
+        &url::Url::parse(ENDPOINT).unwrap(),
+        Body::new(&mut body, 64 * 1024 * 1024, Some(&cancelled)),
+        FILE_MEDIA_TYPE,
+        "large.bin",
+        false,
+        None,
+    );
+    let head = server.join().unwrap();
+    assert!(
+        head.to_ascii_lowercase().contains("expect: 100-continue"),
+        "{head}"
+    );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-length: 67108864"),
+        "{head}"
+    );
+    let error = result.unwrap_err();
+    assert!(
+        matches!(&error, UploadError::Rejected(message) if message == REJECTED_TOO_LARGE),
+        "{error:?}"
+    );
+}
+
+/// A host that stops reading for a few seconds, as a network switch or
+/// retransmissions can make it, then reads on, gets the whole file: the body
+/// is larger than the socket buffers, so the client's write blocks for most
+/// of the pause (loopback buffers absorb about four seconds of it; a
+/// two-second per-write limit fails here), and only a stall of
+/// `FILE_WRITE_STALL` ends the upload.
+#[test]
+fn a_file_survives_a_host_pausing_for_a_few_seconds() {
+    const LEN: usize = 32 * 1024 * 1024;
+    const PAUSE: Duration = Duration::from_secs(8);
+    assert!(PAUSE < FILE_WRITE_STALL);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = tls_config();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(DEADLINE)).unwrap();
+        let mut stream =
+            rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), socket);
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+        stream.flush().unwrap();
+        let mut body = vec![0; LEN];
+        stream.read_exact(&mut body[..1024 * 1024]).unwrap();
+        thread::sleep(PAUSE);
+        stream.read_exact(&mut body[1024 * 1024..]).unwrap();
+        stream.write_all(created("/f/1").as_bytes()).unwrap();
+        stream.flush().unwrap();
+        stream.conn.send_close_notify();
+        stream.flush().unwrap();
+        body
+    });
+    let content: Vec<u8> = (0..LEN).map(|n| (n % 251) as u8).collect();
+    let cancelled = AtomicBool::new(false);
+    let result = post_filehost_request(
+        &trusted_agent(Fixture(address)),
+        &url::Url::parse(ENDPOINT).unwrap(),
+        Body::new(&mut &content[..], LEN as u64, Some(&cancelled)),
+        FILE_MEDIA_TYPE,
+        "paused.bin",
+        false,
+        None,
+    );
+    assert_eq!(result.unwrap(), "https://files.example/f/1");
+    assert!(
+        server.join().unwrap() == content,
+        "the bytes arrive unchanged"
+    );
+}
+
+/// A cancelled upload stops sending its body, and the host gets no whole
+/// request.
+#[test]
+fn a_cancelled_file_stops_sending() {
+    let (fixture, server) = serve(&[created("/f/1")]);
+    let cancelled = AtomicBool::new(true);
+    let content = vec![7u8; 100_000];
+    let result = post_filehost_request(
+        &trusted_agent(fixture),
+        &url::Url::parse(ENDPOINT).unwrap(),
+        Body::new(&mut &content[..], content.len() as u64, Some(&cancelled)),
+        FILE_MEDIA_TYPE,
+        "big.bin",
+        false,
+        None,
+    );
+    assert!(matches!(result, Err(UploadError::Network(_))), "{result:?}");
+    let served = server.join().unwrap();
+    assert!(matches!(&served[..], [Err(_)]), "{served:?}");
+}
+
+/// 413 says the host refuses the size, which is told as such.
+#[test]
+fn a_host_refusing_the_size_says_so() {
+    let (fixture, server) = serve(&[
+        "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ]);
+    assert_eq!(
+        upload(&trusted_agent(fixture), "application/octet-stream", false),
+        Err(UploadError::Rejected(crate::REJECTED_TOO_LARGE.into()))
+    );
+    assert_eq!(requests(server).len(), 1);
+}
+
+/// A file over the local limit is refused before any connection.
+#[test]
+fn a_file_over_the_limit_is_not_sent() {
+    let result = post_filehost_file(
+        "https://files.example/upload",
+        &mut std::io::empty(),
+        MAX_FILE_BYTES + 1,
+        "huge.iso",
+        None,
+        &AtomicBool::new(false),
+    );
+    assert!(matches!(result, Err(UploadError::TooLarge { .. })));
 }
 
 #[test]

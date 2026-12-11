@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A scripted uploader for tests; it never touches the network.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    io::Read,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
-use cayenchat_model::attachment::Attachment;
+use cayenchat_model::attachment::{Attachment, FileAttachment};
 
 use crate::{ExternalUploader, ProviderInfo, UploadError, UploadedImage, http};
 
@@ -35,6 +38,8 @@ pub struct FakeUploader {
     calls: AtomicUsize,
     received: Mutex<Vec<Attachment>>,
     bodies: Mutex<Vec<Vec<u8>>>,
+    files: Mutex<Vec<(String, Vec<u8>)>>,
+    cancelled_calls: AtomicUsize,
 }
 
 impl FakeUploader {
@@ -71,7 +76,19 @@ impl FakeUploader {
             calls: AtomicUsize::new(0),
             received: Mutex::new(Vec::new()),
             bodies: Mutex::new(Vec::new()),
+            files: Mutex::new(Vec::new()),
+            cancelled_calls: AtomicUsize::new(0),
         }
+    }
+
+    /// File uploads that found themselves cancelled when they started.
+    pub fn cancelled_calls(&self) -> usize {
+        self.cancelled_calls.load(Ordering::SeqCst)
+    }
+
+    /// Names and content of the files (not images) received, in order.
+    pub fn uploaded_files(&self) -> Vec<(String, Vec<u8>)> {
+        self.files.lock().unwrap().clone()
     }
 
     pub fn calls(&self) -> usize {
@@ -109,6 +126,29 @@ impl ExternalUploader for FakeUploader {
             let (_, body) = http::multipart(self.provider, &[], "image", attachment)?;
             self.bodies.lock().unwrap().push(body);
         }
+        self.result.lock().unwrap().clone()
+    }
+
+    /// Reads the whole file, as a host would receive it, unless the upload
+    /// was cancelled before: then nothing arrives, as when a real one stops.
+    fn upload_file(
+        &self,
+        file: &FileAttachment,
+        cancelled: &AtomicBool,
+    ) -> Result<UploadedImage, UploadError> {
+        if cancelled.load(Ordering::Relaxed) {
+            self.cancelled_calls.fetch_add(1, Ordering::SeqCst);
+            return Err(UploadError::Network(crate::NETWORK_OTHER.into()));
+        }
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut content = Vec::new();
+        file.reader()
+            .and_then(|mut reader| reader.read_to_end(&mut content))
+            .expect("the file is readable");
+        self.files
+            .lock()
+            .unwrap()
+            .push((file.name.clone(), content));
         self.result.lock().unwrap().clone()
     }
 }

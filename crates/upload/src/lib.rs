@@ -14,10 +14,13 @@
 //! (`image_setup_<id>`) to the locale catalogs and to `image_setup_text` in
 //! the UI.
 
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use cayenchat_media::policy::publishable_url;
-use cayenchat_model::attachment::Attachment;
+use cayenchat_model::attachment::{Attachment, FileAttachment};
 use cayenchat_storage::Secret;
 
 mod http;
@@ -25,7 +28,9 @@ mod imgbb;
 pub mod strip;
 pub mod testing;
 
-pub use http::{FileHostCredential, is_filehost_endpoint, outgoing, post_filehost};
+pub use http::{
+    FileHostCredential, is_filehost_endpoint, outgoing, post_filehost, post_filehost_file,
+};
 
 /// Static description of a hosting provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +107,25 @@ impl ExternalUploader for FileHostUploader {
         )?;
         Ok(UploadedImage { url })
     }
+
+    fn upload_file(
+        &self,
+        file: &FileAttachment,
+        cancelled: &AtomicBool,
+    ) -> Result<UploadedImage, UploadError> {
+        let mut reader = file
+            .reader()
+            .map_err(|_| UploadError::NotSent(NOT_SENT_UNREADABLE.into()))?;
+        let url = http::post_filehost_file(
+            &self.endpoint,
+            &mut reader,
+            file.len,
+            &file.name,
+            self.credential.as_ref(),
+            cancelled,
+        )?;
+        Ok(UploadedImage { url })
+    }
 }
 
 /// Where the uploaded image can be fetched.
@@ -130,6 +154,10 @@ pub enum UploadError {
 pub const NOT_SENT_FORMAT: &str = "metadata such as the location cannot be removed from this image format; \
      convert it to JPEG or PNG";
 pub const NOT_SENT_DAMAGED: &str = "the image file is damaged, so its metadata cannot be removed";
+pub const NOT_SENT_UNREADABLE: &str = "the file could not be read";
+pub const NOT_SENT_IMAGES_ONLY: &str = "this host accepts images only";
+/// The host answered 413 Content Too Large.
+pub const REJECTED_TOO_LARGE: &str = "the server does not accept files this large";
 
 impl From<strip::StripError> for UploadError {
     fn from(error: strip::StripError) -> Self {
@@ -167,6 +195,17 @@ impl std::error::Error for UploadError {}
 pub trait ExternalUploader: Send + Sync {
     fn provider(&self) -> &'static ProviderInfo;
     fn upload(&self, attachment: &Attachment) -> Result<UploadedImage, UploadError>;
+
+    /// Sends a file that is not an image as it is, streamed, stopping once
+    /// `cancelled` is set. Only FILEHOST takes such files; image hosts send
+    /// nothing.
+    fn upload_file(
+        &self,
+        _file: &FileAttachment,
+        _cancelled: &AtomicBool,
+    ) -> Result<UploadedImage, UploadError> {
+        Err(UploadError::NotSent(NOT_SENT_IMAGES_ONLY.into()))
+    }
 }
 
 /// Accepts only an `https` URL without whitespace or control characters, as
