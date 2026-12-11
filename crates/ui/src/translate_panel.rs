@@ -55,10 +55,7 @@ impl Host for TranslatePanel {
 
     fn translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>> {
         self.chat
-            .update(cx, |chat, _| {
-                chat.translation
-                    .translator(ChatWindow::translation_directory)
-            })
+            .update(cx, |chat, cx| chat.shared_translator(cx))
             .ok()
             .flatten()
     }
@@ -102,8 +99,15 @@ impl TranslatePanel {
     }
 
     /// Tab / Shift+Tab: the controls in the order they are drawn.
+    /// Whether an external server translates, so there is no model to pick.
+    fn uses_server(&self, cx: &App) -> bool {
+        self.chat
+            .read_with(cx, |chat, _| chat.translation.server().is_some())
+            .unwrap_or(false)
+    }
+
     fn step_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let order = [
+        let mut order = vec![
             self.from_button.clone(),
             self.pair.source.focus_handle(cx),
             self.into_button.clone(),
@@ -114,6 +118,9 @@ impl TranslatePanel {
             self.copy.clone(),
             self.copy_close.clone(),
         ];
+        if self.uses_server(cx) {
+            order.retain(|handle| *handle != self.model_button);
+        }
         // An open language list would cover the field focus moves to.
         translate_pair::close_picker(self, cx);
         self.model_open = false;
@@ -156,15 +163,23 @@ impl TranslatePanel {
     }
 
     /// Whether the app can translate now, and if not why: the model is not
-    /// downloaded, or this build has no engine.
+    /// downloaded, this build has no engine, or the external server is not
+    /// set up.
     fn missing(&self, cx: &App) -> Option<Key> {
         let model = self.pair.model;
-        let ready = self
+        let (ready, server) = self
             .chat
-            .read_with(cx, |chat, _| chat.translation.usable(model))
-            .unwrap_or(false);
+            .read_with(cx, |chat, _| {
+                (
+                    chat.translation.usable(model),
+                    chat.translation.server().is_some(),
+                )
+            })
+            .unwrap_or((false, false));
         if ready {
             None
+        } else if server {
+            Some(Key::TranslationServerNotSetUp)
         } else if cayenchat_translate::engine_available() {
             Some(Key::TranslationErrorNoModel)
         } else {
@@ -297,7 +312,9 @@ impl Render for TranslatePanel {
             &theme,
             cx,
         );
-        let model_button = self.model_button(&i18n, &theme, cx);
+        // The external server has its own model (#1390): there is nothing
+        // to choose here.
+        let model_button = (!self.uses_server(cx)).then(|| self.model_button(&i18n, &theme, cx));
         let swap = dialog::cancel_button(
             "translate-panel-swap",
             format!("⇅ {}", i18n.text(Key::TranslatePanelSwap)),
@@ -401,7 +418,7 @@ impl Render for TranslatePanel {
                     .gap_2()
                     .child(i18n.text(Key::TranslateDialogTranslation))
                     .child(into_button)
-                    .child(model_button)
+                    .children(model_button)
                     .when_some(status, |d, (status, color)| {
                         d.child(
                             div()

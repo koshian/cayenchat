@@ -93,6 +93,8 @@ pub enum SecretKey {
     /// The `+k` key of a channel on a server profile. `channel` is the name
     /// folded by [`SecretKey::channel_key`].
     ChannelKey { profile: String, channel: String },
+    /// The API key of the external translation server (#1390).
+    TranslationServerKey,
 }
 
 impl SecretKey {
@@ -144,6 +146,7 @@ impl SecretKey {
             Self::ChannelKey { profile, channel } => {
                 format!("connection/{profile}/channel-key/{channel}")
             }
+            Self::TranslationServerKey => "translation/server/api-key".to_owned(),
         }
     }
 }
@@ -906,6 +909,10 @@ mod tests {
         assert_eq!(
             SecretKey::channel_key("ircnet", "#Secret").name(),
             "connection/ircnet/channel-key/#secret"
+        );
+        assert_eq!(
+            SecretKey::TranslationServerKey.name(),
+            "translation/server/api-key"
         );
         assert_eq!(
             SecretKey::channel_key("ircnet", "#SECRET"),
