@@ -754,6 +754,10 @@ impl Platform for MacPlatform {
         MacWindow::active_window()
     }
 
+    fn perform_close_on_key_window(&self) {
+        MacWindow::perform_close_on_key_window();
+    }
+
     // Returns the windows ordered front-to-back, meaning that the active
     // window is the first one in the returned vec.
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {

@@ -399,6 +399,9 @@ pub trait Platform: 'static {
     /// The callback runs on the main thread outside of any window update.
     fn on_displays_changed(&self, callback: Box<dyn FnMut()>);
     fn active_window(&self) -> Option<AnyWindowHandle>;
+    /// Requests the platform's standard close operation for its key window.
+    /// Platforms without a window manager close request leave this as a no-op.
+    fn perform_close_on_key_window(&self) {}
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
         None
     }
