@@ -1185,8 +1185,12 @@ impl WindowsPlatformInner {
             return false;
         }
 
-        self.window_from_hwnd(msg.hwnd)
-            .is_some_and(|window| window.handle_keydown_msg(msg.wParam, msg.lParam) == Some(0))
+        self.window_from_hwnd(msg.hwnd).is_some_and(|window| {
+            if window.should_pass_arrow_to_ime(msg.hwnd, msg.wParam) {
+                return false;
+            }
+            window.handle_keydown_msg(msg.wParam, msg.lParam) == Some(0)
+        })
     }
 
     /// Calls `project` to project to the corresponding callback field, removes it from callbacks, calls `f` with the callback and then puts the callback back.

@@ -1138,12 +1138,14 @@ On Windows 11, test the toggle in both the draft and settings text fields,
 followed by composition, conversion, cancellation, Enter, Tab, and Alt+Space.
 Compare against the same MS-IME and layout in a native Windows text editor.
 
-For #1430, `gpui-pre-windows` also ignores `VK_PROCESSKEY` so the message loop
-passes IME-claimed keys through `TranslateMessage` and `DispatchMessageW`
-instead of matching them against application keybindings. On Windows 11,
-verify MS-IME and ATOK conversion range movement with Left/Right and
-Shift+Left/Right in the draft and settings fields, then verify normal shortcuts
-and text input still work.
+For #1430, `gpui-pre-windows` ignores `VK_PROCESSKEY` and, while the IME has a
+non-empty `GCS_COMPSTR`, passes `VK_LEFT` and `VK_RIGHT` keydown messages
+through `TranslateMessage` and `DispatchMessageW` instead of matching them
+against application keybindings, and lets their keyup messages reach
+`DefWindowProcW`. This also lets Shift+Left/Right adjust the conversion
+boundary. On Windows 11, verify MS-IME and ATOK conversion range movement
+with Left/Right and Shift+Left/Right in the draft and settings fields, then
+verify normal shortcuts and text input still work.
 
 ### Japanese and English localization (2026-09-25)
 
