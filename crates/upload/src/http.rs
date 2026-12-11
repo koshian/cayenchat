@@ -145,17 +145,7 @@ fn post_filehost_request(
             ));
         }
     }
-    let disposition = format!(
-        "attachment; filename=\"{}\"",
-        filename
-            .chars()
-            .map(|c| if c.is_control() || matches!(c, '"' | '\\') {
-                '_'
-            } else {
-                c
-            })
-            .collect::<String>()
-    );
+    let disposition = content_disposition(filename);
     let mut request = agent.post(endpoint_text);
     if let Some(value) = &authorization {
         request = request.header("Authorization", value);
@@ -192,6 +182,46 @@ fn post_filehost_request(
     crate::checked_url(resolved.as_str()).ok_or_else(|| {
         UploadError::Rejected("upload reply location is not a publishable URL".into())
     })
+}
+
+fn content_disposition(filename: &str) -> String {
+    let fallback = filename
+        .chars()
+        .map(|character| {
+            if character.is_ascii() && !character.is_control() && !matches!(character, '"' | '\\') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let encoded = filename
+        .as_bytes()
+        .iter()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric()
+                || matches!(
+                    *byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'&'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+            {
+                char::from(*byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect::<String>();
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
 }
 
 /// Whether one of the `Accept-Post` media ranges admits `content_type`: its

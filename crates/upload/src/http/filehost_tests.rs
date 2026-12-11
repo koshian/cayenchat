@@ -175,12 +175,28 @@ fn upload_as(
     check_accept_post: bool,
     credential: Option<&FileHostCredential>,
 ) -> Result<String, UploadError> {
+    upload_named_as(
+        agent,
+        content_type,
+        check_accept_post,
+        credential,
+        "a\"b.bin",
+    )
+}
+
+fn upload_named_as(
+    agent: &ureq::Agent,
+    content_type: &str,
+    check_accept_post: bool,
+    credential: Option<&FileHostCredential>,
+    filename: &str,
+) -> Result<String, UploadError> {
     post_filehost_request(
         agent,
         &url::Url::parse(ENDPOINT).unwrap(),
         b"\0raw\xffbody",
         content_type,
-        "a\"b.bin",
+        filename,
         check_accept_post,
         credential,
     )
@@ -249,11 +265,30 @@ fn raw_post_sends_exact_bytes_and_resolves_a_relative_location() {
     assert_eq!(post.header("Content-Type"), Some("image/jpeg"));
     assert_eq!(
         post.header("Content-Disposition"),
-        Some("attachment; filename=\"a_b.bin\"")
+        Some("attachment; filename=\"a_b.bin\"; filename*=UTF-8''a%22b.bin")
     );
     assert_eq!(post.header("Content-Length"), Some("9"));
     assert_eq!(post.header("Authorization"), None);
     assert_eq!(post.body, b"\0raw\xffbody");
+}
+
+#[test]
+fn raw_post_preserves_quoted_and_non_ascii_filename_in_filename_star() {
+    let (fixture, server) = serve(&[created("https://cdn.example/f/1")]);
+    let result = upload_named_as(
+        &trusted_agent(fixture),
+        "image/png",
+        false,
+        None,
+        "a\"猫.png",
+    );
+    assert_eq!(result.unwrap(), "https://cdn.example/f/1");
+    let requests = requests(server);
+    assert_eq!(
+        requests[0].header("Content-Disposition"),
+        Some("attachment; filename=\"a__.png\"; filename*=UTF-8''a%22%E7%8C%AB.png")
+    );
+    assert_eq!(requests[0].body, b"\0raw\xffbody");
 }
 
 #[test]
