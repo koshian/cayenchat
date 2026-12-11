@@ -124,6 +124,7 @@ impl ChannelModes {
             let (granted, mode) = match mode {
                 Mode::Plus(mode, _) => (true, mode),
                 Mode::Minus(mode, _) => (false, mode),
+                Mode::Extra(_) => continue,
                 Mode::NoPrefix(_) => return None,
             };
             let letter = mode.to_string().chars().next()?;
@@ -140,6 +141,12 @@ impl ChannelModes {
             } else {
                 return None;
             };
+            // A `k` the server announces without an argument cannot be told
+            // from a nick: no privilege is read from such a line, so a key
+            // never reaches the conversation log as a target.
+            if letter == 'k' && !takes_argument {
+                return None;
+            }
             let argument = if takes_argument {
                 Some(arguments.next()?.to_owned())
             } else {
@@ -191,7 +198,7 @@ impl ChannelModes {
                     let (plus, mode) = match mode {
                         Mode::Plus(mode, _) => (true, mode),
                         Mode::Minus(mode, _) => (false, mode),
-                        Mode::NoPrefix(_) => continue,
+                        Mode::Extra(_) | Mode::NoPrefix(_) => continue,
                     };
                     if let Some(letter) = mode.to_string().chars().next() {
                         self.set(&mut updated, plus, letter);

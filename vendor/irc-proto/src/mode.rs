@@ -218,6 +218,10 @@ where
     Minus(T, Option<String>),
     /// No prefix mode, used to query ban list on channel join.
     NoPrefix(T),
+    /// An argument left over after every mode took the one its letter calls
+    /// for here. The server's own rules (`CHANMODES`) may give it to a mode
+    /// this table does not know, so it is kept, in order, not dropped.
+    Extra(String),
 }
 
 impl<T> Mode<T>
@@ -245,6 +249,7 @@ where
             Mode::Plus(mode, _) => format!("+{}", mode),
             Mode::Minus(mode, _) => format!("-{}", mode),
             Mode::NoPrefix(mode) => mode.to_string(),
+            Mode::Extra(_) => String::new(),
         }
     }
 
@@ -253,6 +258,7 @@ where
     pub fn arg(&self) -> Option<&str> {
         match self {
             Mode::Plus(_, arg) | Mode::Minus(_, arg) => arg.as_deref(),
+            Mode::Extra(arg) => Some(arg),
             _ => None,
         }
     }
@@ -267,6 +273,7 @@ where
             Mode::Plus(_, Some(ref arg)) | Mode::Minus(_, Some(ref arg)) => {
                 write!(f, "{} {}", self.flag(), arg)
             }
+            Mode::Extra(ref arg) => write!(f, "{arg}"),
             _ => write!(f, "{}", self.flag()),
         }
     }
@@ -343,7 +350,7 @@ where
             }
         }
 
-        // TODO: if there are extra args left, this should error
+        res.extend(args.map(|arg| Mode::Extra(arg.to_string())));
     } else {
         // No modifier
     };

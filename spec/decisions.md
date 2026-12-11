@@ -113,7 +113,8 @@ and Linux issues, including enabling cosmic-text's bounded per-word shaping
 cache for faster channel switching; see `vendor/gpui/PATCHES.md`. A local
 `vendor/zed-xim` likewise replaces the XIM client's panicking COMPOUND_TEXT
 decoding (IBus/Mozc on X11), and `vendor/irc-proto` limits the received line
-length. `vendor/irc` drops a channel's user list when we are kicked (#342)
+length and keeps the channel `MODE` arguments its fixed table has no letter
+for (`Mode::Extra`), so irc-core can pair them by `CHANMODES`. `vendor/irc` drops a channel's user list when we are kicked (#342)
 until `Client` goes away (#266). Every vendored copy is temporary; `vendor/README.md` says when to
 switch back to an upstream release. Use Rust edition 2024
 and resolver 3. Enable `font-kit` for macOS glyph rendering and `runtime_shaders` for
@@ -2749,7 +2750,8 @@ The maintainer approved this specification on the issue (2026-10-13).
   reaches a file. The arguments are paired with the modes once in irc-core,
   by sign, the server's `CHANMODES` and `PREFIX` (the parser's own table is
   wrong for `-l`; defaults `beI,k,l,imnprst` and `ov` until announced); a
-  `MODE` with a letter in none of them, a missing or a surplus argument is not
+  `MODE` with a letter in none of them, a missing or a surplus argument, or a
+  `k` the server announces without an argument, is not
   logged at all, which is an accepted limitation, while `h`, `a` and `q` are
   understood once `PREFIX` lists them (only `o` and `v` are logged). The
   displayed text, server log and transcript keep the received form

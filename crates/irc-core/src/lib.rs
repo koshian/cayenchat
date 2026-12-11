@@ -1487,10 +1487,19 @@ fn mode_words(modes: &[Mode<ChannelMode>]) -> Vec<String> {
     let mut sign = None;
     let mut arguments = Vec::new();
     for mode in modes {
+        if let Mode::Extra(argument) = mode {
+            arguments.push(if hide {
+                REDACTED_KEY.to_owned()
+            } else {
+                argument.clone()
+            });
+            continue;
+        }
         let (new_sign, mode, argument) = match mode {
             Mode::Plus(mode, argument) => (Some('+'), mode, argument),
             Mode::Minus(mode, argument) => (Some('-'), mode, argument),
             Mode::NoPrefix(mode) => (None, mode, &None),
+            Mode::Extra(_) => continue,
         };
         if new_sign != sign || new_sign.is_none() {
             letters.extend(new_sign);
@@ -5013,7 +5022,10 @@ impl RosterTracker {
 
     fn clear_mode_targets(&mut self, channel: &str, modes: &[Mode<irc::proto::mode::ChannelMode>]) {
         for mode in modes {
-            if let Mode::Plus(_, Some(nickname)) | Mode::Minus(_, Some(nickname)) = mode {
+            if let Mode::Plus(_, Some(nickname))
+            | Mode::Minus(_, Some(nickname))
+            | Mode::Extra(nickname) = mode
+            {
                 self.renamed_roles
                     .remove(&(channel.to_owned(), nickname.to_lowercase()));
             }

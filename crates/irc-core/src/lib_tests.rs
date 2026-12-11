@@ -7089,6 +7089,34 @@ fn privilege_changes_follow_the_announced_chanmodes_and_prefix() {
 }
 
 #[test]
+fn arguments_the_parser_table_drops_are_still_paired_by_the_announcement() {
+    // `j` takes an argument by the server's CHANMODES; the parser's table
+    // gives `5:1` to `o` and would drop `mark`.
+    let chanmodes = "CHANMODES=beI,k,lj,imnpst";
+    assert_eq!(
+        privileges_announced("MODE #c +jo 5:1 mark", &[chanmodes]),
+        ["+o mark"]
+    );
+    assert_eq!(
+        mode_words(&modes_of("MODE #c +jo 5:1 mark")).join(" "),
+        "+jo 5:1 mark",
+        "the display keeps every received argument"
+    );
+    // A surplus argument rejects the whole line, with or without `Z`.
+    assert_eq!(
+        privileges_announced("MODE #c +Zo mark extra", &["CHANMODES=beI,k,l,imnZ"]),
+        Vec::<String>::new()
+    );
+    assert_eq!(privileges_of("MODE #c +o bob extra"), Vec::<String>::new());
+    // A `k` announced without an argument cannot be told from a nick: no
+    // privilege is read, so the key never reaches the conversation log.
+    assert_eq!(
+        privileges_announced("MODE #c +ko dummy-key", &["CHANMODES=beI,,l,imnpstk"]),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
 fn channel_mode_in_a_history_batch_is_marked_replayed() {
     let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
         let FakeServerIo {
