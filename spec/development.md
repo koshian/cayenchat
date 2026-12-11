@@ -1317,6 +1317,25 @@ Tests: transparent-edge and sharp-edge regressions in `decode`, sized
 defaults in `avatars`. Not compared: screenshots at 1×/2×/150% on
 Windows/macOS, which need a person.
 
+### Transparent edges drawn at another size (#1303, 2026-12-10)
+
+GPUI draws a preview at another size than its thumbnail (at 1× a 400×200
+preview is drawn at 200×100) and interpolates straight alpha, colour and
+alpha apart, so the colour of a fully transparent pixel darkened or tinted
+the edge next to it, on every OS. The maintainer chose to fix it where the
+thumbnail is made rather than vendor GPUI or change its shaders (an earlier
+attempt, PR #1306, did that and was closed): `load_thumbnail` and
+`load_avatar_thumbnail` pass the result through `decode::bleed_alpha`, which
+gives each fully transparent pixel next to a visible one (eight directions)
+the alpha-weighted colour of its visible neighbours, alpha kept at 0. One
+pixel is enough because a linear sample mixes only adjacent pixels. Wallpapers
+call `decode::thumbnail` directly and skip it: they draw the colour without
+alpha, so a bleed would outline shapes. Not covered: the own-avatar editor's
+previews (`avatar_edit`), and the colour mixing while shrinking (#1296), a
+separate stage. Test:
+`thumbnails_drawn_smaller_keep_the_colour_of_edges_on_transparency` draws
+preview and avatar thumbnails at half size the way GPUI interpolates.
+
 ### Verifying what is drawn
 
 Rendering is checked at the level that fits what is being claimed, so that a
