@@ -102,76 +102,80 @@ pub(crate) fn saved_options(saved: &cayenchat_storage::ImageUpload) -> Options {
     }
 }
 
-/// What the upload service is ready for, and the uploader when it can be used.
+/// A FILEHOST upload being confirmed, and the connection it was chosen for.
+/// The confirmation holds when that connection is still the session's own,
+/// in the same state (`generation`, `connected`), and the server's settings
+/// still give the same `plan`.
 #[derive(Clone)]
 pub(crate) struct FileHostUpload {
     pub profile_id: String,
     pub network: cayenchat_model::NetworkId,
     pub generation: u64,
-    pub plan: Option<FileHostPlan>,
+    /// Whether the session had an IRC connection when the upload was
+    /// offered; one that ends by itself keeps the generation.
+    pub connected: bool,
+    pub plan: FileHostPlan,
     pub strip_metadata: bool,
     pub needs_approval: bool,
 }
 
+/// What the upload service is ready for, and the uploader when it can be used.
 pub(crate) struct ConfiguredUploader {
     pub readiness: UploaderReadiness,
     pub uploader: Option<Arc<dyn ExternalUploader>>,
     pub filehost: Option<FileHostUpload>,
 }
 
-fn configured_filehost(
-    profile: ServerProfile,
-    network: cayenchat_model::NetworkId,
-    generation: u64,
-    plan: FileHostPlan,
-    strip_metadata: bool,
+/// The FILEHOST offer for a confirmation. Its uploader holds no credential:
+/// that is read from the store only when the upload is confirmed
+/// ([`filehost_credential`]), so one removed meanwhile is never sent.
+fn configured_filehost(profile: &ServerProfile, filehost: FileHostUpload) -> ConfiguredUploader {
+    let uploader = cayenchat_upload::connect_filehost(filehost.plan.endpoint.clone(), None);
+    let filehost = FileHostUpload {
+        needs_approval: !profile.filehost_approved(&filehost.plan),
+        ..filehost
+    };
+    ConfiguredUploader {
+        readiness: UploaderReadiness::Ready {
+            provider: uploader.provider().name.to_owned(),
+        },
+        uploader: Some(uploader),
+        filehost: Some(filehost),
+    }
+}
+
+/// The credential `plan` sends, read from the store now.
+pub(crate) fn filehost_credential(
+    plan: &FileHostPlan,
     i18n: &Localizer,
     cx: &App,
-) -> impl Future<Output = Result<ConfiguredUploader, String>> + use<> {
+) -> impl Future<Output = Result<Option<cayenchat_upload::FileHostCredential>, String>> + use<> {
     let i18n = i18n.clone();
+    let auth = plan.auth;
+    let username = plan.username.clone();
     let reading = plan
         .secret
         .clone()
         .map(|key| secrets::run(cx, move |store| store.get(&key)));
     async move {
         let secret = match reading {
-            Some(reading) => Some(
-                reading
-                    .await
-                    .unwrap_or_else(|| Err(secrets::stopped()))
-                    .map_err(|error| secrets::error_text(&i18n, &error))?
-                    .filter(|secret| !secret.is_empty())
-                    .ok_or_else(|| i18n.text(Key::FilehostCredentialMissing))?,
-            ),
+            Some(reading) => reading
+                .await
+                .unwrap_or_else(|| Err(secrets::stopped()))
+                .map_err(|error| secrets::error_text(&i18n, &error))?
+                .filter(|secret| !secret.is_empty()),
             None => None,
         };
-        let credential = match plan.auth {
+        let missing = || i18n.text(Key::FilehostCredentialMissing);
+        Ok(match auth {
             FileHostAuth::None => None,
             FileHostAuth::Basic => Some(cayenchat_upload::FileHostCredential::Basic {
-                username: plan.username.clone(),
-                password: secret.ok_or_else(|| i18n.text(Key::FilehostCredentialMissing))?,
+                username,
+                password: secret.ok_or_else(missing)?,
             }),
             FileHostAuth::Bearer => Some(cayenchat_upload::FileHostCredential::Bearer(
-                secret.ok_or_else(|| i18n.text(Key::FilehostCredentialMissing))?,
+                secret.ok_or_else(missing)?,
             )),
-        };
-        let endpoint = plan.endpoint.clone();
-        let needs_approval = !profile.filehost_approved(&plan);
-        let filehost = FileHostUpload {
-            profile_id: profile.id,
-            network,
-            generation,
-            plan: Some(plan),
-            strip_metadata,
-            needs_approval,
-        };
-        let uploader = cayenchat_upload::connect_filehost(endpoint, credential);
-        Ok(ConfiguredUploader {
-            readiness: UploaderReadiness::Ready {
-                provider: uploader.provider().name.to_owned(),
-            },
-            uploader: Some(uploader),
-            filehost: Some(filehost),
         })
     }
 }
@@ -516,55 +520,44 @@ impl ChatWindow {
         target: Selection,
         cx: &App,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<ConfiguredUploader, String>>>> {
-        let selected = match target {
-            Selection::Server(network) => self
-                .sessions
-                .get(&network)
-                .map(|session| (network, session)),
-            Selection::Channel(channel) => {
-                self.state.conversation(channel).and_then(|conversation| {
-                    self.sessions
-                        .get(&conversation.network)
-                        .map(|session| (conversation.network, session))
-                })
-            }
+        let network = match target {
+            Selection::Server(network) => Some(network),
+            Selection::Channel(channel) => self
+                .state
+                .conversation(channel)
+                .map(|conversation| conversation.network),
             Selection::None => None,
         };
-        let selected = selected.and_then(|(network, session)| {
-            self.saved.profile(&session.profile_id).and_then(|profile| {
-                (profile.filehost.prefer_for_images)
-                    .then(|| {
-                        profile
-                            .filehost_plan(session.filehost.as_deref())
-                            .map(|plan| {
-                                (
-                                    profile.clone(),
-                                    network,
-                                    session.generation,
-                                    plan,
-                                    profile.filehost.strip_image_metadata,
-                                )
-                            })
-                    })
-                    .flatten()
-            })
-        });
-        let selected = selected.map(|(profile, network, generation, plan, strip_metadata)| {
-            configured_filehost(
-                profile,
-                network,
-                generation,
-                plan,
-                strip_metadata,
-                &self.i18n,
-                cx,
-            )
-        });
-        if let Some(selected) = selected {
-            Box::pin(selected)
-        } else {
-            Box::pin(self.uploader(cx))
+        match network.and_then(|network| self.filehost_upload(network)) {
+            Some((profile, filehost)) => Box::pin(std::future::ready(Ok(configured_filehost(
+                profile, filehost,
+            )))),
+            None => Box::pin(self.uploader(cx)),
         }
+    }
+
+    /// The FILEHOST upload the server's settings and its connection give now,
+    /// when images are to prefer it.
+    pub(crate) fn filehost_upload(
+        &self,
+        network: cayenchat_model::NetworkId,
+    ) -> Option<(&ServerProfile, FileHostUpload)> {
+        let session = self.sessions.get(&network)?;
+        let profile = self.saved.profile(&session.profile_id)?;
+        if !profile.filehost.prefer_for_images {
+            return None;
+        }
+        let plan = profile.filehost_plan(session.filehost.as_deref())?;
+        let filehost = FileHostUpload {
+            profile_id: profile.id.clone(),
+            network,
+            generation: session.generation,
+            connected: session.irc.is_some(),
+            plan,
+            strip_metadata: profile.filehost.strip_image_metadata,
+            needs_approval: false,
+        };
+        Some((profile, filehost))
     }
 
     /// Paste in a draft whose clipboard has an image, or one image file in
@@ -879,7 +872,7 @@ impl ChatWindow {
     /// Reports an upload problem in a dialog. It stays until the user closes
     /// it and takes no room from the draft row; closing it changes nothing.
     /// It queues behind any other dialog of the window.
-    fn show_upload_notice(
+    pub(crate) fn show_upload_notice(
         &mut self,
         title: Key,
         detail: &str,
@@ -937,6 +930,8 @@ mod tests {
 
     use cayenchat_app::{Selection, attachments::UploadFailure};
     use cayenchat_media::resize::Options;
+
+    use super::FileHostUpload;
     use cayenchat_model::attachment::{
         Attachment, AttachmentSource, ImageFormat as ModelImageFormat,
     };
@@ -998,12 +993,18 @@ mod tests {
 
         let bytes = jpeg_with_exif();
         let original_hash = Sha256::digest(&bytes);
-        let attachment = Attachment::image(
-            Some("photo-original.jpg"),
-            bytes.clone(),
-            AttachmentSource::Drop,
-        )
-        .unwrap();
+        // Read as a chosen file is, with a name a file system allows.
+        let name = if cfg!(windows) {
+            "photo '猫'.jpg"
+        } else {
+            "photo\t\"猫\".jpg"
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let attachment = super::file_attachment(&[path], AttachmentSource::Drop)
+            .unwrap()
+            .unwrap();
         let preview = super::preview_with_metadata_policy(
             &FileHostPreview,
             attachment,
@@ -1015,7 +1016,7 @@ mod tests {
         assert_eq!(Sha256::digest(&sent.bytes), original_hash);
         assert_eq!(&sent.bytes[..], bytes);
         assert_eq!(sent.format, ModelImageFormat::Jpeg);
-        assert_eq!(sent.name, "photo-original.jpg");
+        assert_eq!(sent.name, name);
     }
 
     #[test]
@@ -1076,6 +1077,22 @@ mod tests {
         CredentialStore,
         &'a mut VisualTestContext,
     ) {
+        open_chat_with(cx, uploader, provider, channels, |_| {})
+    }
+
+    /// [`open_chat_with_channels`] with `edit` applied to the settings.
+    fn open_chat_with<'a>(
+        cx: &'a mut TestAppContext,
+        uploader: Option<Arc<FakeUploader>>,
+        provider: Option<&str>,
+        channels: &str,
+        edit: impl FnOnce(&mut crate::Settings),
+    ) -> (
+        Entity<ChatWindow>,
+        Entity<TextInput>,
+        CredentialStore,
+        &'a mut VisualTestContext,
+    ) {
         let store = CredentialStore::with_backend(Arc::new(MemoryBackend::new(
             CredentialBackendKind::System,
         )));
@@ -1094,6 +1111,7 @@ mod tests {
         settings.image_upload.provider = provider.map(str::to_owned);
         // The test images are not whole pictures, so they are not resized.
         settings.image_upload.max_long_edge = None;
+        edit(&mut settings);
         let (chat, cx) =
             cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
         let input = chat.update(cx, |chat, _| {
@@ -1315,10 +1333,7 @@ mod tests {
                 .filehost
                 .as_ref()
                 .unwrap();
-            (
-                filehost.plan.as_ref().unwrap().endpoint.clone(),
-                filehost.needs_approval,
-            )
+            (filehost.plan.endpoint.clone(), filehost.needs_approval)
         });
         assert_eq!(endpoint, "https://files.example/upload");
         assert!(needs_approval);
@@ -1390,6 +1405,143 @@ mod tests {
         let [title, _] = asked(&chat, cx).expect("confirmation for current provider");
         assert!(title.contains("Fake Host"), "{title}");
         assert_eq!(fake.calls(), 0, "re-offering does not upload");
+        dismiss(cx);
+    }
+
+    /// Pastes an image for the first server, set to a manual FILEHOST with
+    /// `auth`, and makes the confirmation ready to send.
+    fn confirm_manual_filehost(
+        chat: &Entity<ChatWindow>,
+        auth: cayenchat_storage::FileHostAuth,
+        cx: &mut VisualTestContext,
+    ) {
+        chat.update(cx, |chat, _| {
+            let session = chat.sessions.get(&cayenchat_model::NetworkId(1)).unwrap();
+            let profile = chat.saved.profile_mut(&session.profile_id.clone()).unwrap();
+            profile.filehost.mode = cayenchat_storage::FileHostMode::Manual;
+            profile.filehost.url = "https://files.example/upload".into();
+            profile.filehost.auth = auth;
+            profile.filehost.prefer_for_images = true;
+        });
+        cx.write_to_clipboard(image_clipboard());
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        let [title, _] = asked(chat, cx).expect("FILEHOST confirmation");
+        assert!(title.contains("FILEHOST"), "{title}");
+        let options = chat.read_with(cx, |chat, _| chat.upload_dialog.as_ref().unwrap().options);
+        chat.update(cx, |chat, cx| {
+            chat.upload_converted(
+                options,
+                true,
+                super::Preview {
+                    original: None,
+                    made: Some((None, 1)),
+                    ready: Ok(png_attachment(1, 1)),
+                },
+                cx,
+            )
+        });
+    }
+
+    fn dialog_filehost(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> FileHostUpload {
+        chat.read_with(cx, |chat, _| {
+            chat.upload_dialog
+                .as_ref()
+                .unwrap()
+                .filehost
+                .clone()
+                .unwrap()
+        })
+    }
+
+    #[gpui::test]
+    fn a_connection_ending_by_itself_reoffers_a_manual_filehost(cx: &mut TestAppContext) {
+        let (chat, _, _, cx) = open_chat(cx, None, None);
+        // A connection to a local listener that never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config =
+            cayenchat_irc_core::ConnectionConfig::tls("127.0.0.1".into(), "me".into(), Vec::new());
+        config.port = listener.local_addr().unwrap().port();
+        config.use_tls = false;
+        let connection = cayenchat_irc_core::Connection::connect(config).unwrap();
+        chat.update(cx, |chat, _| {
+            chat.sessions
+                .get_mut(&cayenchat_model::NetworkId(1))
+                .unwrap()
+                .irc = Some(connection);
+        });
+        confirm_manual_filehost(&chat, cayenchat_storage::FileHostAuth::None, cx);
+        assert!(dialog_filehost(&chat, cx).connected);
+
+        // What the disconnect handling does when the server closes: the
+        // connection goes, the generation stays.
+        chat.update(cx, |chat, _| {
+            let session = chat.sessions.get_mut(&cayenchat_model::NetworkId(1));
+            let _ = session.unwrap().irc.take().unwrap().disconnect();
+        });
+        accept(cx);
+        let [title, _] = asked(&chat, cx).expect("confirmation asked again");
+        assert!(title.contains("FILEHOST"), "{title}");
+        assert!(
+            !dialog_filehost(&chat, cx).connected,
+            "the new confirmation is for the state there is now"
+        );
+        dismiss(cx);
+    }
+
+    #[gpui::test]
+    fn a_credential_removed_during_confirmation_is_not_sent(cx: &mut TestAppContext) {
+        let (chat, _, store, cx) = open_chat(cx, None, None);
+        let key = chat.read_with(cx, |chat, _| {
+            let session = &chat.sessions[&cayenchat_model::NetworkId(1)];
+            chat.saved
+                .profile(&session.profile_id)
+                .unwrap()
+                .filehost_bearer_key()
+        });
+        store.set(&key, &Secret::new("token")).unwrap();
+        confirm_manual_filehost(&chat, cayenchat_storage::FileHostAuth::Bearer, cx);
+
+        store.delete(&key).unwrap();
+        accept(cx);
+        assert!(asked(&chat, cx).is_none());
+        let (_, detail) = cx
+            .pending_prompt()
+            .expect("the missing credential is shown");
+        assert!(detail.contains("FILEHOST credential"), "{detail}");
+        let idle = chat.read_with(cx, |chat, _| {
+            matches!(
+                chat.attachments.phase(),
+                cayenchat_app::attachments::Phase::Idle
+            )
+        });
+        assert!(idle, "nothing is sent and the flow is free again");
+    }
+
+    #[gpui::test]
+    fn another_connection_changing_keeps_the_confirmation(cx: &mut TestAppContext) {
+        let (chat, _, _, cx) = open_chat_with(cx, None, None, "#a", |settings| {
+            settings.add_server(cayenchat_storage::PRESETS[1].host);
+        });
+        confirm_manual_filehost(&chat, cayenchat_storage::FileHostAuth::None, cx);
+        let filehost = dialog_filehost(&chat, cx);
+        assert_eq!(filehost.network, cayenchat_model::NetworkId(1));
+        chat.update(cx, |chat, _| {
+            let other = chat
+                .sessions
+                .get_mut(&cayenchat_model::NetworkId(2))
+                .unwrap();
+            other.generation += 1;
+            other.filehost = Some("https://other.example/upload".into());
+        });
+        assert!(chat.read_with(cx, |chat, _| chat.filehost_upload_is_current(&filehost)));
+        chat.update(cx, |chat, _| {
+            chat.sessions
+                .get_mut(&cayenchat_model::NetworkId(1))
+                .unwrap()
+                .generation += 1;
+        });
+        assert!(!chat.read_with(cx, |chat, _| chat.filehost_upload_is_current(&filehost)));
         dismiss(cx);
     }
 

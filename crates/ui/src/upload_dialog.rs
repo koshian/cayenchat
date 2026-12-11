@@ -18,7 +18,7 @@ use cayenchat_model::{
     display,
 };
 use cayenchat_storage::{MIN_UPLOAD_JPEG_QUALITY, UPLOAD_JPEG_QUALITY_STEP, UPLOAD_LONG_EDGES};
-use cayenchat_upload::ExternalUploader;
+use cayenchat_upload::{ExternalUploader, FileHostCredential};
 use gpui::{prelude::*, *};
 use gpui_component::select::{Select, SelectEvent, SelectState};
 
@@ -246,28 +246,80 @@ impl ChatWindow {
         let Some(dialog) = self.upload_dialog.take() else {
             return;
         };
-        if let Some(filehost) = dialog.filehost.as_ref()
-            && !self.filehost_upload_is_current(filehost)
-        {
-            let attachment = dialog.attachment;
-            let target = dialog.target;
-            self.attachments.decline();
-            if let Some(handle) = &dialog.previous {
-                window.focus(handle, cx);
-            }
-            self.open_next_notice(window, cx);
-            self.accept_attachment(Ok(attachment), target, window, cx);
-            return;
+        if let Some(handle) = &dialog.previous {
+            window.focus(handle, cx);
         }
-        if let Some(filehost) = dialog.filehost.as_ref()
-            && filehost.needs_approval
-            && let Some(plan) = filehost.plan.as_ref()
-        {
+        self.open_next_notice(window, cx);
+        let Some(Ok(prepared)) = dialog.ready else {
+            return;
+        };
+        let Some(filehost) = dialog.filehost else {
+            self.start_upload(dialog.uploader, prepared, window, cx);
+            return;
+        };
+        // The credential is read now, so one removed while the dialog was
+        // open is not sent; the destination is checked again once it is read.
+        let reading = if self.filehost_upload_is_current(&filehost) {
+            Some(image_upload::filehost_credential(
+                &filehost.plan,
+                &self.i18n,
+                cx,
+            ))
+        } else {
+            None
+        };
+        let attachment = dialog.attachment;
+        let target = dialog.target;
+        cx.spawn_in(window, async move |this, cx| {
+            let credential = match reading {
+                Some(reading) => Some(reading.await),
+                None => None,
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.send_confirmed_filehost(
+                    filehost, credential, prepared, attachment, target, window, cx,
+                )
+            });
+        })
+        .detach();
+    }
+
+    /// Sends a confirmed FILEHOST upload with the credential just read, when
+    /// the confirmation still holds; otherwise the image is offered again for
+    /// the destination there is now, and nothing is approved or sent.
+    #[allow(clippy::too_many_arguments)]
+    fn send_confirmed_filehost(
+        &mut self,
+        filehost: FileHostUpload,
+        credential: Option<Result<Option<FileHostCredential>, String>>,
+        prepared: Attachment,
+        attachment: Attachment,
+        target: cayenchat_app::Selection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let credential = match credential {
+            Some(credential) if self.filehost_upload_is_current(&filehost) => credential,
+            _ => {
+                self.attachments.decline();
+                self.accept_attachment(Ok(attachment), target, window, cx);
+                return;
+            }
+        };
+        let credential = match credential {
+            Ok(credential) => credential,
+            Err(error) => {
+                self.attachments.decline();
+                self.show_upload_notice(Key::UploadProblemTitle, &error, window, cx);
+                return;
+            }
+        };
+        if filehost.needs_approval {
             match crate::settings_file::load() {
                 Ok(settings) => {
                     let mut settings = settings.unwrap_or_else(|| self.saved.clone());
                     if let Some(profile) = settings.profile_mut(&filehost.profile_id) {
-                        profile.approve_filehost(plan);
+                        profile.approve_filehost(&filehost.plan);
                         if let Err(error) = crate::settings_file::save(&settings) {
                             self.report(Some(error), cx);
                         }
@@ -277,27 +329,19 @@ impl ChatWindow {
                 Err(error) => self.report(Some(error), cx),
             }
         }
-        if let Some(handle) = &dialog.previous {
-            window.focus(handle, cx);
-        }
-        self.open_next_notice(window, cx);
-        if let Some(Ok(attachment)) = dialog.ready {
-            self.start_upload(dialog.uploader, attachment, window, cx);
-        }
+        let uploader = cayenchat_upload::connect_filehost(filehost.plan.endpoint, credential);
+        self.start_upload(uploader, prepared, window, cx);
     }
 
-    fn filehost_upload_is_current(&self, filehost: &FileHostUpload) -> bool {
-        let Some(session) = self.sessions.get(&filehost.network) else {
-            return false;
-        };
-        if session.generation != filehost.generation {
-            return false;
-        }
-        self.saved
-            .profile(&filehost.profile_id)
-            .is_some_and(|profile| {
-                profile.filehost.prefer_for_images
-                    && profile.filehost_plan(session.filehost.as_deref()) == filehost.plan
+    /// Whether `filehost` is still what the server's settings and the same
+    /// connection, in the same state, give.
+    pub(crate) fn filehost_upload_is_current(&self, filehost: &FileHostUpload) -> bool {
+        self.filehost_upload(filehost.network)
+            .is_some_and(|(profile, now)| {
+                profile.id == filehost.profile_id
+                    && now.generation == filehost.generation
+                    && now.connected == filehost.connected
+                    && now.plan == filehost.plan
             })
     }
 
@@ -429,7 +473,7 @@ impl ChatWindow {
         let destination = dialog
             .filehost
             .as_ref()
-            .and_then(|filehost| filehost.plan.as_ref())
+            .map(|filehost| &filehost.plan)
             .map(|plan| {
                 let endpoint = display::shown_line(&plan.endpoint, None);
                 self.i18n
@@ -438,7 +482,7 @@ impl ChatWindow {
         let authentication = dialog
             .filehost
             .as_ref()
-            .and_then(|filehost| filehost.plan.as_ref())
+            .map(|filehost| &filehost.plan)
             .map(|plan| {
                 self.i18n
                     .text(if plan.auth == cayenchat_storage::FileHostAuth::None {
