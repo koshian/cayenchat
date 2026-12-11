@@ -1988,6 +1988,9 @@ does the work, `settings_transfer` draws the questions in the chat window
   empty list (also for old files without the note, which loading would read
   as "saved"), so the Image Upload tab shows "not connected", and the
   guidance after the import asks to register the upload token again (#970).
+  FILEHOST settings keep their destination, method and user name, but the
+  notes that a password or token is saved and any approval of an announced
+  endpoint are cleared (D119, #1395).
 - **Machine-specific values** stay as this computer has them: the
   credential backend, the debug log file, and the conversation log folder
   (the choice to log is imported).
@@ -6067,7 +6070,8 @@ Credentials never go somewhere the user did not pick them for:
   announcement, SASL mechanism or account asks again. The prompt that shows
   the destination and whether credentials go with it belongs to the upload
   flow that uses FILEHOST (#1396); this decision fixes what it binds. The
-  manual endpoint needs no approval, since the user entered it.
+  manual endpoint needs no approval, since the user entered it. An imported
+  settings file carries no approval and no saved-credential notes (D059).
 
 HTTP certificate verification does not follow the IRC
 `verify_tls_certificates` setting: `upload::post_filehost` always verifies
