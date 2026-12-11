@@ -18,7 +18,8 @@ on:
         type: string
       platform:
         description: >-
-          all, windows-x86_64, windows-arm64, linux-x86_64 or macos-arm64
+          all, windows-x86_64, windows-arm64, linux-x86_64, macos-arm64 or
+          freebsd-x86_64
         required: false
         type: string
         default: all
@@ -51,9 +52,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Every package (Test Build, Beta Release and Release) has the experimental
-  # translation (llama.cpp, built with the CMake and C++ compiler of the
-  # runner); it is off until the user turns it on. `isolated` adds test-build.
+  # Every package (Test Build, Beta Release and Release) but FreeBSD's, whose
+  # job sets its own FEATURES, has the experimental translation (llama.cpp,
+  # built with the CMake and C++ compiler of the runner); it is off until the
+  # user turns it on. `isolated` adds test-build.
   FEATURES: ${{ inputs.isolated && 'cayenchat-ui/translation,cayenchat-ui/test-build' || 'cayenchat-ui/translation' }}
   SUFFIX: ${{ inputs.isolated && '-isolated' || '' }}
   TEST: ${{ inputs.test && 'true' || 'false' }}
@@ -515,4 +517,171 @@ jobs:
         with:
           name: macos-arm64
           path: ${{ env.PACKAGE }}.zip
+          if-no-files-found: error
+
+  # Built in a FreeBSD VM the way ci.yml's freebsd-check is (a cross build
+  # does not work), without the translation, whose llama.cpp build script
+  # rejects FreeBSD (D098, #1377). The binary is checked in the VM; the
+  # archive is made outside it.
+  freebsd-x86_64:
+    name: Package FreeBSD x86_64
+    if: inputs.platform == 'all' || inputs.platform == 'freebsd-x86_64'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      FEATURES: ${{ inputs.isolated && 'cayenchat-ui/test-build' || '' }}
+      # The packages of the libraries the binary links, sorted. The VM step
+      # fails unless they are exactly what `ldd` resolves, so README.txt
+      # never names a package the binary does not use or misses one.
+      LINKED_PKGS: fontconfig freetype2 libxcb libxkbcommon
+
+    steps:
+      - name: Check out requested ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Name the package
+        shell: bash
+        run: |
+          if [ "$TEST" = true ]; then
+            echo "PACKAGE=cayenchat-test-$(git rev-parse --short=7 HEAD)-freebsd-x86_64${SUFFIX}" >> "$GITHUB_ENV"
+          else
+            echo "PACKAGE=${PREFIX}-freebsd-x86_64" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+
+      # Pinned like cargo-deb: the notices are distributed, so a new release
+      # is taken only by changing this version on purpose. cargo-about reads
+      # the metadata only, so it runs here for the FreeBSD target too.
+      - name: Install cargo-about
+        run: cargo install cargo-about --version 0.9.2 --locked --features cli
+
+      - name: Generate third-party licenses
+        run: cargo about generate --locked --manifest-path crates/ui/Cargo.toml ${FEATURES:+--features "$FEATURES"} about.hbs -o THIRD_PARTY_LICENSES.html
+
+      # The target directory stays outside the synced sources, so only the
+      # binary, copied to freebsd-out/, comes back. `translate --help` runs
+      # the binary up to its argument parsing, which needs no display.
+      - name: Build and check in a FreeBSD VM
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        with:
+          release: "15.0"
+          usesh: true
+          # Fat LTO (the dist profile) needs more than the default 6 GB.
+          mem: "12288"
+          copyback: true
+          envs: BUILD_PROFILE FEATURES LINKED_PKGS
+          prepare: |
+            # The pkg `rust` is built for a newer FreeBSD than the 15.0 VM
+            # (its cargo needs libc FBSD_1.9), so take the toolchain from rustup.
+            pkg install -y curl ca_root_nss pkgconf cmake libxcb libxkbcommon wayland fontconfig freetype2
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          run: |
+            set -eu
+            . "$HOME/.cargo/env"
+            export CARGO_TARGET_DIR="$HOME/target"
+            cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"}
+            BIN="$CARGO_TARGET_DIR/$BUILD_PROFILE/cayenchat"
+            file "$BIN"
+            file "$BIN" | grep -q 'ELF 64-bit LSB .*x86-64.*FreeBSD'
+            ldd "$BIN"
+            # The package of each library the binary needs directly (pkg
+            # installs what those need); the base system's need none.
+            : > "$HOME/linked"
+            for lib in $(readelf -d "$BIN" | sed -n 's/.*NEEDED.*\[\(.*\)\]$/\1/p'); do
+              path=$(ldd "$BIN" | awk -v lib="$lib" '$1 == lib { print $3 }')
+              if [ -z "$path" ] || [ ! -e "$path" ]; then
+                echo "::error::$lib is not found"
+                exit 1
+              fi
+              case $path in /lib/* | /usr/lib/*) continue ;; esac
+              owner=$(pkg which -q "$path") || { echo "::error::no package has $path"; exit 1; }
+              pkg query %n "$owner" >> "$HOME/linked"
+            done
+            linked=$(sort -u "$HOME/linked" | xargs)
+            echo "Linked packages: $linked"
+            if [ "$linked" != "$LINKED_PKGS" ]; then
+              echo "::error::The binary links the packages \"$linked\", but LINKED_PKGS in package.yml is \"$LINKED_PKGS\""
+              exit 1
+            fi
+            # Loaded at run time, not linked: the Vulkan loader (wgpu) and,
+            # optionally, libheif and the file chooser portal. README.txt
+            # names these packages, so they must exist under these names.
+            pkg install -y vulkan-loader
+            pkg info -l vulkan-loader | grep -q '/libvulkan\.so\.1$'
+            for name in libheif xdg-desktop-portal xdg-desktop-portal-gtk; do
+              pkg rquery %n "$name" | grep -qx "$name" || { echo "::error::no package $name"; exit 1; }
+            done
+            "$BIN" translate --help
+            mkdir -p freebsd-out
+            cp "$BIN" freebsd-out/
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p "$PACKAGE/locales"
+          cp freebsd-out/cayenchat "$PACKAGE/"
+          cp locales/*.json "$PACKAGE/locales/"
+          cp assets/linux/cayenchat.desktop assets/icons/cayenchat.svg "$PACKAGE/"
+          cp LICENSE THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES.html "$PACKAGE/"
+          cp -R licenses "$PACKAGE/licenses"
+          # Written here, not read from the ref, so that older refs can be
+          # packaged too, and with the package list the VM step checked.
+          cat > "$PACKAGE/README.txt" <<EOF_README
+          CayenChat for FreeBSD x86_64 (${PACKAGE})
+
+          Built on FreeBSD 15.0 for FreeBSD 15. It has not yet been tried on a
+          real FreeBSD machine; please report what you find at
+          https://github.com/koshian/cayenchat/issues
+          The local translation is not included (it does not build on FreeBSD yet).
+
+          1. Install the packages it needs (as root):
+
+               pkg install ${LINKED_PKGS} vulkan-loader
+
+             and a Vulkan driver for your GPU. CayenChat runs on X11.
+
+             Optional: libheif, to convert HEIC images for upload, and
+             xdg-desktop-portal with a backend (for example
+             xdg-desktop-portal-gtk) for the system file chooser; without it
+             a dialog asks for the path. The chooser also needs a D-Bus
+             session bus.
+
+          2. Unpack and start it:
+
+               tar -xJf ${PACKAGE}.tar.xz
+               ${PACKAGE}/cayenchat
+
+          3. To list it in desktop menus, put cayenchat on your PATH (for
+             example ln -s "\$PWD/${PACKAGE}/cayenchat" /usr/local/bin/) and copy
+             cayenchat.desktop to ~/.local/share/applications/ and
+             cayenchat.svg to ~/.local/share/icons/hicolor/scalable/apps/.
+
+          LICENSE, THIRD_PARTY_NOTICES.md, THIRD_PARTY_LICENSES.html and
+          licenses/ are the licenses of CayenChat and the code it contains.
+          EOF_README
+          tar -cJf "$PACKAGE.tar.xz" --owner=0 --group=0 "$PACKAGE"
+
+      - name: Upload package
+        if: inputs.test
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.PACKAGE }}.tar.xz
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload package
+        if: ${{ !inputs.test }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freebsd-x86_64
+          path: ${{ env.PACKAGE }}.tar.xz
           if-no-files-found: error
