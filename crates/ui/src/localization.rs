@@ -76,39 +76,6 @@ impl Localizer {
         fill(&self.text(key), values)
     }
 
-    /// The reason of a failed link or send in this language. The core and
-    /// upload crates give a fixed English text for what they classify; any
-    /// other reason (a server's own wording) is returned as it is.
-    pub fn reason(&self, reason: String) -> String {
-        use cayenchat_irc_core as irc;
-        use cayenchat_upload as upload;
-        let key = match reason.as_str() {
-            irc::REASON_LOST => Key::ReasonLost,
-            irc::REASON_CERTIFICATE => Key::ReasonCertificate,
-            irc::REASON_TIMEOUT => Key::ReasonTimeout,
-            irc::REASON_GENERIC => Key::ReasonGeneric,
-            irc::REASON_QUEUE_FULL => Key::ReasonQueueFull,
-            upload::NETWORK_TIMEOUT => Key::UploadNetTimeout,
-            upload::NETWORK_HOST_NOT_FOUND => Key::UploadNetHostNotFound,
-            upload::NETWORK_CONNECTION_FAILED => Key::UploadNetConnectionFailed,
-            upload::NETWORK_REPLY_TOO_LARGE => Key::UploadNetReplyTooLarge,
-            upload::NETWORK_OTHER => Key::UploadNetOther,
-            upload::NOT_SENT_FORMAT => Key::UploadNotSentFormat,
-            upload::NOT_SENT_DAMAGED => Key::UploadNotSentDamaged,
-            upload::NOT_SENT_UNREADABLE => Key::UploadNotSentUnreadable,
-            upload::NOT_SENT_IMAGES_ONLY => Key::UploadNotSentImagesOnly,
-            upload::REJECTED_TOO_LARGE => Key::UploadRejectedTooLarge,
-            crate::heic::NOT_SENT_NEEDS_EXTENSIONS => Key::UploadNotSentHeicExtensions,
-            crate::image_upload::NOT_SENT_ANIMATION => Key::UploadNotSentAnimation,
-            crate::image_upload::NOT_SENT_GIF => Key::UploadNotSentGif,
-            crate::image_upload::NOT_SENT_SEQUENCE => Key::UploadNotSentSequence,
-            crate::image_upload::NOT_SENT_BRANDS => Key::UploadNotSentBrands,
-            crate::image_upload::NOT_SENT_RESIZE => Key::UploadNotSentResize,
-            _ => return reason,
-        };
-        self.text(key)
-    }
-
     /// Fills `{nickname}` for display: the nickname comes from a server, so
     /// bidirectional controls are neutralized. Callers keep the raw value.
     pub fn format_nickname(&self, key: Key, nickname: &str) -> String {
@@ -245,50 +212,6 @@ mod tests {
         assert_eq!(language_for_tag(Some("ja-JP")), Language::Japanese);
         assert_eq!(language_for_tag(Some("en-US")), Language::English);
         assert_eq!(language_for_tag(None), Language::English);
-    }
-
-    #[test]
-    fn classified_reasons_are_translated_and_other_reasons_kept() {
-        for (catalog, expected) in [(JAPANESE, "サーバーとの接続が切れました。"), (ENGLISH, "")]
-        {
-            let strings = Arc::new(parse(catalog));
-            let localizer = Localizer {
-                strings: strings.clone(),
-                bundled: strings.clone(),
-                fallback: Arc::new(parse(ENGLISH)),
-            };
-            let lost = localizer.reason(cayenchat_irc_core::REASON_LOST.into());
-            if expected.is_empty() {
-                assert_eq!(lost, cayenchat_irc_core::REASON_LOST);
-            } else {
-                assert_eq!(lost, expected);
-            }
-            for reason in [
-                cayenchat_irc_core::REASON_CERTIFICATE,
-                cayenchat_irc_core::REASON_TIMEOUT,
-                cayenchat_irc_core::REASON_GENERIC,
-                cayenchat_irc_core::REASON_QUEUE_FULL,
-                cayenchat_upload::NETWORK_TIMEOUT,
-                cayenchat_upload::NETWORK_HOST_NOT_FOUND,
-                cayenchat_upload::NETWORK_CONNECTION_FAILED,
-                cayenchat_upload::NETWORK_REPLY_TOO_LARGE,
-                cayenchat_upload::NETWORK_OTHER,
-                cayenchat_upload::NOT_SENT_FORMAT,
-                cayenchat_upload::NOT_SENT_DAMAGED,
-                crate::heic::NOT_SENT_NEEDS_EXTENSIONS,
-            ] {
-                let shown = localizer.reason(reason.into());
-                assert!(
-                    !shown.is_empty() && !shown.starts_with("reason_"),
-                    "{shown}"
-                );
-                assert!(!shown.starts_with("upload_n"), "{shown}");
-            }
-            assert_eq!(
-                localizer.reason("Nickname in use".into()),
-                "Nickname in use"
-            );
-        }
     }
 
     #[test]

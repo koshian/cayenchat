@@ -121,6 +121,23 @@ pub struct ShortenPastedAmazon(pub bool);
 
 impl gpui::Global for ShortenPastedAmazon {}
 
+/// What the owner of the inputs decides about pasting, given as plain
+/// functions so the input depends on no attachment or app code. Without it
+/// an input pastes text only, shortens nothing and inserts a link as it is.
+#[derive(Clone, Copy)]
+pub struct PasteHooks {
+    /// The short form of a pasted link (see [`ShortenPastedAmazon`]).
+    pub shorten_link: fn(&str) -> Option<String>,
+    /// The text to insert for a link between two characters of a draft.
+    pub link_insertion: fn(Option<char>, Option<char>, &str) -> String,
+    /// Whether an image-capable input hands this clipboard over as an image.
+    pub takes_image: fn(&ClipboardItem) -> bool,
+    /// Whether a draft also hands this clipboard over as a file.
+    pub takes_file: fn(&ClipboardItem) -> bool,
+}
+
+impl gpui::Global for PasteHooks {}
+
 /// Whether pasting several lines into a message draft asks first
 /// (`confirm_multiline_paste`, #605).
 pub struct ConfirmMultilinePaste(pub bool);
@@ -498,7 +515,10 @@ impl TextInput {
         let at = self.cursor_offset();
         let before = self.content[..at].chars().next_back();
         let after = self.content[at..].chars().next();
-        let text = cayenchat_app::attachments::link_insertion(before, after, link);
+        let text = match cx.try_global::<PasteHooks>() {
+            Some(hooks) => (hooks.link_insertion)(before, after, link),
+            None => link.to_owned(),
+        };
         self.content = (self.content[..at].to_owned() + &text + &self.content[at..]).into();
         self.selected_range = at..at;
         self.selection_reversed = false;
@@ -1090,8 +1110,9 @@ impl TextInput {
     /// Amazon link in a draft when that is on).
     pub fn insert_pasted(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let short = (self.draft && cx.try_global::<ShortenPastedAmazon>().is_some_and(|g| g.0))
-            .then(|| cayenchat_app::amazon::shorten_pasted(text))
-            .flatten();
+            .then(|| cx.try_global::<PasteHooks>())
+            .flatten()
+            .and_then(|hooks| (hooks.shorten_link)(text));
         let start = self.selected_range.start;
         if self.multiline {
             self.replace_text_in_range(None, text, window, cx);
@@ -1122,8 +1143,11 @@ impl TextInput {
                 // A draft also hands over any other single file: the chat
                 // window sends it to FILEHOST where there is one, and pastes
                 // its text otherwise.
+                let hooks = cx.try_global::<PasteHooks>();
                 if this.attachments
-                    && (pastes_as_image(&item) || (this.draft && clipboard_file(&item).is_some()))
+                    && hooks.is_some_and(|hooks| {
+                        (hooks.takes_image)(&item) || (this.draft && (hooks.takes_file)(&item))
+                    })
                 {
                     cx.emit(ClipboardImagePaste(item));
                 } else if let Some(text) = item.text() {
@@ -1298,57 +1322,6 @@ impl TextInput {
             .find_map(|(idx, _)| (idx > offset).then_some(idx))
             .unwrap_or(self.content.len())
     }
-}
-
-/// The first image in a clipboard item, if any.
-pub fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
-    item.entries().iter().find_map(|entry| match entry {
-        gpui::ClipboardEntry::Image(image) => Some(image),
-        _ => None,
-    })
-}
-
-/// The file list the system offered (not text that looks like a path) when
-/// it is one local file named like an image. The content is still checked
-/// when the file is read. A network path (UNC) is never taken.
-pub fn clipboard_image_file(item: &ClipboardItem) -> Option<&gpui::ExternalPaths> {
-    clipboard_file(item).filter(|files| files.paths().iter().all(|p| is_image_file_name(p)))
-}
-
-/// The file list the system offered when it is one local file, whatever its
-/// name. A network path (UNC) is never taken.
-pub fn clipboard_file(item: &ClipboardItem) -> Option<&gpui::ExternalPaths> {
-    item.entries().iter().find_map(|entry| match entry {
-        gpui::ClipboardEntry::ExternalPaths(files) => match files.paths() {
-            [path] if !is_network_path(path) => Some(files),
-            _ => None,
-        },
-        _ => None,
-    })
-}
-
-fn is_image_file_name(path: &std::path::Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        cayenchat_model::attachment::ImageFormat::FILE_EXTENSIONS
-            .iter()
-            .any(|known| known.eq_ignore_ascii_case(e))
-    })
-}
-
-fn is_network_path(path: &std::path::Path) -> bool {
-    let text = path.to_string_lossy();
-    // Windows reads `/` as `\`, so the two leading characters may be mixed.
-    let mut chars = text.chars();
-    matches!(
-        (chars.next(), chars.next()),
-        (Some('\\' | '/'), Some('\\' | '/'))
-    )
-}
-
-/// Whether Paste in an attachment-capable input takes the clipboard as an
-/// image: image data first, else a single image file.
-fn pastes_as_image(item: &ClipboardItem) -> bool {
-    clipboard_image(item).is_some() || clipboard_image_file(item).is_some()
 }
 
 fn word_boundary_left(text: &str, offset: usize) -> usize {
@@ -2906,6 +2879,7 @@ mod tests {
                 gpui::WindowAppearance::Light,
                 &cayenchat_storage::Appearance::default(),
             ));
+            cx.set_global(crate::paste_hooks::hooks());
             cx.set_global(ShortenPastedAmazon(shorten));
         });
         let (input, cx) = cx.add_window_view(|_, cx| {
@@ -3169,6 +3143,7 @@ mod tests {
                 gpui::WindowAppearance::Light,
                 &cayenchat_storage::Appearance::default(),
             ));
+            cx.set_global(crate::paste_hooks::hooks());
         });
         let (input, cx) = cx.add_window_view(|_, cx| TextInput::new_live("", cx));
         // (text, selection, expected text, expected cursor)
@@ -3257,6 +3232,7 @@ mod tests {
                 gpui::WindowAppearance::Light,
                 &cayenchat_storage::Appearance::default(),
             ));
+            cx.set_global(crate::paste_hooks::hooks());
         });
     }
 
