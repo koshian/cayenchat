@@ -2,6 +2,13 @@
 
 Base: the published `gpui-pre-windows` 0.3.12 (`src`, `build.rs`, license).
 
+## Passing IME-processed keys to Windows (#1430)
+
+`handle_key_event` ignores `VK_PROCESSKEY`. The message loop then does not
+consume the key as an application shortcut and runs `TranslateMessage` and
+`DispatchMessageW`, leaving keys the IME claims (including arrows used to
+change the conversion range) for the IME to handle.
+
 ## Discarding the IME commit while detaching (#1081)
 
 `update_ime_enabled` completes the composition (`CPS_COMPLETE`) before it
