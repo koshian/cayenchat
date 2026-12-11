@@ -143,11 +143,14 @@ Rust's target CPU is `native`. This applies only to that CI step. CI does
 not exercise GUI interaction, IME, drag and drop or clipboard images.
 
 The "FreeBSD x86_64 (build only)" job runs `cargo check --workspace
---all-targets --locked` in a FreeBSD VM (`vmactions/freebsd-vm`) whenever the
-Linux job runs, since FreeBSD builds the same platform code. A cross `cargo
-check` does not work (the C dependencies such as aws-lc need a FreeBSD
-toolchain). It leaves out `--all-features`: the translation engine (D098) does not build on FreeBSD (the llama.cpp build script rejects the target), so FreeBSD is checked without it. It runs no tests and builds no package, and nobody has started the
-app on a real FreeBSD, so do not claim more than that it builds.
+--all-targets --all-features --locked` in a FreeBSD VM (`vmactions/freebsd-vm`)
+whenever the Linux job runs, since FreeBSD builds the same platform code. A
+cross `cargo check` does not work (the C dependencies such as aws-lc need a
+FreeBSD toolchain). `--all-features` includes the translation engine (D098,
+#1377), and the job also builds `cayenchat-translate`'s tests with the `llama`
+feature, so llama.cpp is compiled and linked against FreeBSD's libc++. It runs
+no tests and builds no package, and nobody has started the app or translated
+on a real FreeBSD, so do not claim more than that it builds.
 
 The "Dependency advisories" job runs `cargo deny check advisories` against
 the RustSec database on every pull request and push, whatever changed, since
@@ -1542,6 +1545,10 @@ engine (CMake and a C++ compiler are needed; the first build compiles
 llama.cpp, about two minutes). Without the feature nothing of it is built and
 `cargo tree -p cayenchat-ui` has no llama crate (CI checks this on Linux;
 `clippy --all-features` builds the engine on every CI platform).
+On FreeBSD the base system's Clang and libc++ are the C++ compiler and library;
+only `cmake` is needed from packages (`pkg install cmake`, already in the
+CI job's list). The bindings are pre-generated, so libclang is not needed, and
+the engine is built without OpenMP.
 
 The real model is not part of the ordinary tests. To translate with it:
 

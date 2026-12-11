@@ -340,7 +340,9 @@ jobs:
 
   # FreeBSD shares GPUI's X11/Wayland platform with Linux. Only the build is
   # checked, in a VM: a cross `cargo check` fails on the C dependencies (aws-lc),
-  # and the tests and packages are not run or built there. Nobody has started
+  # and the tests and packages are not run or built there. `--all-features`
+  # takes in the translation engine (llama.cpp, D098, #1377); building the
+  # translate crate's tests links it against FreeBSD's libc++. Nobody has started
   # the app on a real FreeBSD (spec/development.md, "Continuous integration").
   freebsd-check:
     name: FreeBSD x86_64 (build only)
@@ -368,7 +370,8 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           run: |
             . "$HOME/.cargo/env"
-            cargo check --workspace --all-targets --locked
+            cargo check --workspace --all-targets --all-features --locked
+            cargo build -p cayenchat-translate --features llama --all-targets --locked
 
   wasm-check:
     name: wasm32 model and app
