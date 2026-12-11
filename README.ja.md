@@ -2,7 +2,7 @@
 
 [English README](README.md)
 
-Rust と GPUI で作った、macOS・Windows・Linux 向けのコンパクトなネイティブ IRC クライアントです。FreeBSD は CI でビルドを確かめているだけで、実機での動作は確認していません。
+Rust と GPUI で作った、macOS・Windows・Linux 向けのコンパクトなネイティブ IRC クライアントです。FreeBSD x86_64 向けのバイナリも配布していますが、実機での動作はまだ確認できていません([FreeBSD](#freebsd) を参照)。
 
 - 複数サーバーへの同時接続（サーバーごとにニックネーム、自動参加チャンネル、TLS、SASL を設定）
 - UTF-8、ISO-2022-JP、Shift_JIS、EUC-JP に対応
@@ -40,6 +40,18 @@ open target/CayenChat.app
 ## 使い方
 
 起動時に開く設定ウィンドウ（`Cmd+,` / `Ctrl+,`）でサーバーを追加し、**接続**を押します。[キーボードショートカットと IRC コマンド](SHORTCUTS.ja.md)も参照してください。
+
+## FreeBSD
+
+ベータと正式リリースには `cayenchat-<version>-freebsd-x86_64.tar.xz` があります。サポート中の FreeBSD 14 系の ABI 基準として、14.4 でビルドします。同じバイナリを独立した FreeBSD 15.1 VM でも確認します。両方の VM で引数の解析まで動くことを確かめますが、実機で GUI が動くかはテスターによる確認が必要です。試した結果を Issue で知らせてください。ローカル翻訳はまだ入っておらず([#1377](https://github.com/koshian/cayenchat/issues/1377))、X11 でだけ動きます。
+
+使うパッケージと GPU に合った Vulkan ドライバーを入れてから、展開したディレクトリの `cayenchat` を起動します。
+
+```sh
+pkg install libxcb libxkbcommon vulkan-loader
+```
+
+アーカイブの中の `README.txt` にも同じ手順と、デスクトップのメニューに加える方法を書いています。`libheif`(アップロード時の HEIC の変換)と、下のファイル選択画面は任意です。
 
 ## Linux・FreeBSD のファイル選択画面
 
