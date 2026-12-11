@@ -4653,6 +4653,11 @@ translation engine.
   `https://github.com/utilityai/llama-cpp-rs` at commit
   `0364f5da1c6a6ee37f507031f116ce4a09b28594` (version 0.1.162), the commit
   PLaMo Translate Desktop pins, and the maintainer approved it in #1162.
+  #1377 moved the pin to `8540b18eca093ea9b938ec36b07afffb1857b9e3`, the
+  merge of upstream's BSD support (utilityai/llama-cpp-rs#1196, llama.cpp
+  v1.1.1, no crates.io release yet), so the engine builds on FreeBSD; that
+  commit's `llama-cpp-2` no longer turns on llama.cpp's `common` library under
+  `default-features = false`, which the engine does not use.
   `llama-cpp-sys-2` comes from the same checkout. Pinned by commit, never by
   branch or tag. `deny.toml` keeps `unknown-git = "deny"` and allows this one
   repository in `allow-git`. Only the optional `llama` feature of
