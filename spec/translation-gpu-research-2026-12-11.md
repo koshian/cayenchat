@@ -1,6 +1,6 @@
 # 翻訳エンジンの GPU 方針と測定基準（2026-12-11）
 
-Issue #1391 の調査記録。ユーザー向けのバックエンド選択、実行時の選択、OS 別配布変更は後続 Issue #1392・#1393 の範囲とする。CPU の本体に別ビルドの GPU module を後から追加する構成の PoC は `spec/translation-dynamic-backends-poc-2026-12-11.md`（#1437）にある。
+Issue #1391 の調査記録。ユーザー向けのバックエンド選択、実行時の選択、OS 別配布変更は後続 Issue #1392・#1393 の範囲とする。CPU の本体に別ビルドの GPU module を後から追加する構成の PoC は `spec/translation-dynamic-backends-poc-2026-12-11.md`（#1437）、OS/arch 別の可否・ABI 互換条件・配置の制約・サイズとビルド時間は `spec/translation-gpu-backend-matrix-2026-12-11.md`（#1438）にある。
 
 ## 採用方針
 
