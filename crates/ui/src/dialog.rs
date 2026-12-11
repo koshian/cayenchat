@@ -4,7 +4,7 @@
 
 use gpui::{prelude::*, *};
 
-use crate::{ChatWindow, theme::Theme};
+use crate::theme::Theme;
 
 /// Space kept free on both sides of a box in a narrow window.
 const BOX_MARGIN: Pixels = px(32.);
@@ -140,14 +140,14 @@ pub(crate) fn cancel_button<H: 'static>(
 
 /// A labelled checkbox of a question, reachable by Tab: Enter, Space or a
 /// click toggles it.
-pub(crate) fn check_row(
+pub(crate) fn check_row<H: 'static>(
     id: &'static str,
     label: String,
     checked: bool,
     focus: &FocusHandle,
     theme: &Theme,
-    on_toggle: impl Fn(&mut ChatWindow, &mut Window, &mut Context<ChatWindow>) + Copy + 'static,
-    cx: &mut Context<ChatWindow>,
+    on_toggle: impl Fn(&mut H, &mut Window, &mut Context<H>) + Copy + 'static,
+    cx: &mut Context<H>,
 ) -> Stateful<Div> {
     let text = theme.text;
     crate::settings_theme::checkbox_row(div().id(id), focus)

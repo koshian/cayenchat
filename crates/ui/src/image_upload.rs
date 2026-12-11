@@ -26,7 +26,7 @@ use cayenchat_upload::{ExternalUploader, UploadError};
 use gpui::{prelude::*, *};
 
 use crate::{
-    ChatWindow, SettingsTab, heic, input,
+    ChatWindow, SettingsTab, heic,
     localization::Localizer,
     notices::{Notice, Origin},
     secrets, settings_file,
@@ -202,7 +202,7 @@ pub(crate) fn image_file_filter(i18n: &Localizer) -> PathPromptFilter {
 pub(crate) fn clipboard_attachment(
     item: &gpui::ClipboardItem,
 ) -> Option<Result<Attachment, AttachmentError>> {
-    let image = input::clipboard_image(item)?;
+    let image = crate::paste_hooks::clipboard_image(item)?;
     Some(Attachment::image(
         None,
         image.bytes().to_vec(),
@@ -529,12 +529,16 @@ pub(crate) fn upload_failure_text(
     i18n: &Localizer,
 ) -> String {
     match failure {
-        UploadFailure::Network(error) => i18n.upload_failed_network(provider, &i18n.reason(error)),
+        UploadFailure::Network(error) => {
+            i18n.upload_failed_network(provider, &crate::failure_reason::localized(i18n, error))
+        }
         UploadFailure::Rejected(error) => {
-            i18n.upload_failed_rejected(provider, &i18n.reason(error))
+            i18n.upload_failed_rejected(provider, &crate::failure_reason::localized(i18n, error))
         }
         UploadFailure::Authentication => i18n.upload_reconnect_title(provider),
-        UploadFailure::NotSent(error) => i18n.upload_failed_not_sent(provider, &i18n.reason(error)),
+        UploadFailure::NotSent(error) => {
+            i18n.upload_failed_not_sent(provider, &crate::failure_reason::localized(i18n, error))
+        }
         UploadFailure::TooLarge { limit } => i18n.upload_failed_too_large(&format_size(limit)),
     }
 }
@@ -624,8 +628,9 @@ impl ChatWindow {
         let target = self.state.selection();
         if let Some(attachment) = clipboard_attachment(item) {
             self.accept_attachment(attachment.map(Outgoing::Image), target, window, cx);
-        } else if let Some(files) = input::clipboard_image_file(item).or_else(|| {
-            input::clipboard_file(item).filter(|_| self.target_filehost(target, false).is_some())
+        } else if let Some(files) = crate::paste_hooks::clipboard_image_file(item).or_else(|| {
+            crate::paste_hooks::clipboard_file(item)
+                .filter(|_| self.target_filehost(target, false).is_some())
         }) {
             self.read_paths(
                 files.paths(),
@@ -1485,10 +1490,13 @@ mod tests {
             r"\/host/share/a.png",
         ] {
             let item = files_clipboard(&[std::path::PathBuf::from(unc)]);
-            assert!(crate::input::clipboard_image_file(&item).is_none(), "{unc}");
+            assert!(
+                crate::paste_hooks::clipboard_image_file(&item).is_none(),
+                "{unc}"
+            );
         }
         let local = files_clipboard(&[std::path::PathBuf::from("/home/u/a.png")]);
-        assert!(crate::input::clipboard_image_file(&local).is_some());
+        assert!(crate::paste_hooks::clipboard_image_file(&local).is_some());
     }
 
     #[gpui::test]
