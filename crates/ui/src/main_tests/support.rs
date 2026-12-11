@@ -10,6 +10,17 @@ pub(crate) fn settings_with_channels(channels: &str) -> Settings {
     settings
 }
 
+/// A scratch directory short enough to hold a Unix socket when `TMPDIR` is
+/// unusually long.
+pub(crate) fn tempdir() -> std::io::Result<tempfile::TempDir> {
+    let base = std::env::temp_dir();
+    // Leave room for the directory's own name and `/ipc/translate.sock`.
+    if cfg!(unix) && base.as_os_str().len() + 40 > 100 {
+        return tempfile::Builder::new().prefix("cy").tempdir_in("/tmp");
+    }
+    tempfile::tempdir()
+}
+
 /// Installs the globals every UI test needs: the in-memory secret store and
 /// the Light theme (in this order).
 pub(crate) fn install_test_globals(cx: &mut gpui::TestAppContext) {
