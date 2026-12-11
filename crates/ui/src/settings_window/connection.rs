@@ -561,6 +561,20 @@ impl SettingsWindow {
                     }
                 },
             ),
+            self.profile_switch(
+                this,
+                Key::FilehostPreferImages,
+                Key::FilehostPreferImagesDesc,
+                settings.prefer_for_images,
+                |profile, value| profile.filehost.prefer_for_images = value,
+            ),
+            self.profile_switch(
+                this,
+                Key::FilehostStripMetadata,
+                Key::FilehostStripMetadataDesc,
+                settings.strip_image_metadata,
+                |profile, value| profile.filehost.strip_image_metadata = value,
+            ),
         ];
         match settings.mode {
             FileHostMode::Disabled => {}
