@@ -1108,9 +1108,9 @@ impl TextInput {
 
     /// In an input that takes attachments an image wins over any text that
     /// comes with it (a screenshot can carry its file path), then a single
-    /// image file from the system's file list; the chat window's attachment
-    /// flow gets it by an event after the read. Otherwise, and in other
-    /// inputs, the text is pasted.
+    /// image file from the system's file list (in a draft, any single file);
+    /// the chat window's attachment flow gets it by an event after the read.
+    /// Otherwise, and in other inputs, the text is pasted.
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         let read = cx.read_from_clipboard_async();
         self.clipboard_read = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1119,7 +1119,12 @@ impl TextInput {
                 let Some(item) = item else {
                     return;
                 };
-                if this.attachments && pastes_as_image(&item) {
+                // A draft also hands over any other single file: the chat
+                // window sends it to FILEHOST where there is one, and pastes
+                // its text otherwise.
+                if this.attachments
+                    && (pastes_as_image(&item) || (this.draft && clipboard_file(&item).is_some()))
+                {
                     cx.emit(ClipboardImagePaste(item));
                 } else if let Some(text) = item.text() {
                     if this.draft
@@ -1301,9 +1306,15 @@ pub fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
 /// it is one local file named like an image. The content is still checked
 /// when the file is read. A network path (UNC) is never taken.
 pub fn clipboard_image_file(item: &ClipboardItem) -> Option<&gpui::ExternalPaths> {
+    clipboard_file(item).filter(|files| files.paths().iter().all(|p| is_image_file_name(p)))
+}
+
+/// The file list the system offered when it is one local file, whatever its
+/// name. A network path (UNC) is never taken.
+pub fn clipboard_file(item: &ClipboardItem) -> Option<&gpui::ExternalPaths> {
     item.entries().iter().find_map(|entry| match entry {
         gpui::ClipboardEntry::ExternalPaths(files) => match files.paths() {
-            [path] if is_image_file_name(path) && !is_network_path(path) => Some(files),
+            [path] if !is_network_path(path) => Some(files),
             _ => None,
         },
         _ => None,

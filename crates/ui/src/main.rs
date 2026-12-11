@@ -1232,8 +1232,9 @@ struct ChatWindow {
     /// Height of the member list; `None` splits the right column evenly.
     members_height: Option<f32>,
     right_column_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// Pasted or dropped images on their way to the external uploader.
-    attachments: AttachmentFlow,
+    /// Pasted or dropped images and files on their way to the external
+    /// uploader or FILEHOST.
+    attachments: AttachmentFlow<cayenchat_app::Selection, cayenchat_model::attachment::Outgoing>,
     /// Configured image hosting provider ID (IRC external uploads).
     image_provider: Option<String>,
     /// The saved size and JPEG quality, where the upload confirmation starts.
@@ -1242,6 +1243,9 @@ struct ChatWindow {
     upload_dialog: Option<upload_dialog::UploadDialog>,
     /// Replaces the configured uploader; tests use a fake one.
     uploader_override: Option<Arc<dyn cayenchat_upload::ExternalUploader>>,
+    /// Replaces the FILEHOST uploader once an upload is confirmed; tests use
+    /// a fake one.
+    filehost_override: Option<Arc<dyn cayenchat_upload::ExternalUploader>>,
     notifier: Notifier,
     notification_rules: NotificationRules,
     notification_burst: BurstLimiter,
@@ -1856,6 +1860,7 @@ impl ChatWindow {
             reveal_flash: None,
             attachments: AttachmentFlow::default(),
             uploader_override: None,
+            filehost_override: None,
             notifier: Notifier::new(),
             notification_burst: BurstLimiter::default(),
             window_active: window.is_window_active(),

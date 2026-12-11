@@ -11,14 +11,15 @@ use crate::{file_dialog, localization::Key};
 use std::{
     future::Future,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use cayenchat_app::Selection;
 use cayenchat_app::attachments::{Completion, Offer, UploadFailure, UploadJob, UploaderReadiness};
 use cayenchat_media::resize::{self, Options, ResizeError};
 use cayenchat_model::attachment::{
-    Attachment, AttachmentError, AttachmentSource, ImageFormat, MAX_ATTACHMENT_BYTES, format_size,
+    Attachment, AttachmentError, AttachmentSource, FileAttachment, ImageFormat,
+    MAX_ATTACHMENT_BYTES, Outgoing, SNIFF_BYTES, format_size,
 };
 use cayenchat_storage::{FileHostAuth, FileHostPlan, SecretKey, ServerProfile};
 use cayenchat_upload::{ExternalUploader, UploadError};
@@ -117,6 +118,10 @@ pub(crate) struct FileHostUpload {
     pub plan: FileHostPlan,
     pub strip_metadata: bool,
     pub needs_approval: bool,
+    /// Chosen for an image because the server's images prefer FILEHOST, so
+    /// it holds only while they still do. A file that is not an image goes
+    /// to FILEHOST whenever there is one.
+    pub image: bool,
 }
 
 /// What the upload service is ready for, and the uploader when it can be used.
@@ -258,8 +263,18 @@ pub(crate) fn read_in_background(
     source: AttachmentSource,
     cx: &App,
 ) -> Task<FileRead> {
+    read_with(file_attachment, paths, keep, source, cx)
+}
+
+fn read_with<R: Send + 'static>(
+    read: fn(&[PathBuf], AttachmentSource) -> R,
+    paths: Vec<PathBuf>,
+    keep: Option<Arc<PromisedFiles>>,
+    source: AttachmentSource,
+    cx: &App,
+) -> Task<R> {
     cx.background_spawn(async move {
-        let read = file_attachment(&paths, source);
+        let read = read(&paths, source);
         drop(keep);
         read
     })
@@ -471,15 +486,39 @@ fn send(uploader: &dyn ExternalUploader, attachment: &Attachment) -> Result<Stri
         .map_err(|error| failure(attachment.format, error))
 }
 
-fn failure(format: ImageFormat, error: UploadError) -> UploadFailure {
+/// Uploads an image or a file, blocking; a file stops being sent once
+/// `cancelled` is set.
+fn send_outgoing(
+    uploader: &dyn ExternalUploader,
+    outgoing: &Outgoing,
+    cancelled: &AtomicBool,
+) -> Result<String, UploadFailure> {
+    match outgoing {
+        Outgoing::Image(image) => send(uploader, image),
+        Outgoing::File(file) => uploader
+            .upload_file(file, cancelled)
+            .map(|uploaded| uploaded.url)
+            .map_err(file_failure),
+    }
+}
+
+/// The failure of an upload, its reason as the uploader gave it.
+fn file_failure(error: UploadError) -> UploadFailure {
     match error {
         UploadError::Authentication => UploadFailure::Authentication,
         UploadError::Rejected(reason) => UploadFailure::Rejected(reason),
         UploadError::Network(reason) => UploadFailure::Network(reason),
+        UploadError::NotSent(reason) => UploadFailure::NotSent(reason),
+        UploadError::TooLarge { limit } => UploadFailure::TooLarge { limit },
+    }
+}
+
+fn failure(format: ImageFormat, error: UploadError) -> UploadFailure {
+    match error {
         UploadError::NotSent(reason) => {
             UploadFailure::NotSent(heic::not_sent_reason(format, reason))
         }
-        UploadError::TooLarge { limit } => UploadFailure::TooLarge { limit },
+        error => file_failure(error),
     }
 }
 
@@ -520,6 +559,21 @@ impl ChatWindow {
         target: Selection,
         cx: &App,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<ConfiguredUploader, String>>>> {
+        match self.target_filehost(target, true) {
+            Some((profile, filehost)) => Box::pin(std::future::ready(Ok(configured_filehost(
+                profile, filehost,
+            )))),
+            None => Box::pin(self.uploader(cx)),
+        }
+    }
+
+    /// The FILEHOST upload of the connection `target`'s draft belongs to;
+    /// for an `image`, only when its images prefer FILEHOST.
+    fn target_filehost(
+        &self,
+        target: Selection,
+        image: bool,
+    ) -> Option<(&ServerProfile, FileHostUpload)> {
         let network = match target {
             Selection::Server(network) => Some(network),
             Selection::Channel(channel) => self
@@ -528,23 +582,19 @@ impl ChatWindow {
                 .map(|conversation| conversation.network),
             Selection::None => None,
         };
-        match network.and_then(|network| self.filehost_upload(network)) {
-            Some((profile, filehost)) => Box::pin(std::future::ready(Ok(configured_filehost(
-                profile, filehost,
-            )))),
-            None => Box::pin(self.uploader(cx)),
-        }
+        self.filehost_upload(network?, image)
     }
 
-    /// The FILEHOST upload the server's settings and its connection give now,
-    /// when images are to prefer it.
+    /// The FILEHOST upload the server's settings and its connection give now;
+    /// for an `image`, only when images are to prefer it.
     pub(crate) fn filehost_upload(
         &self,
         network: cayenchat_model::NetworkId,
+        image: bool,
     ) -> Option<(&ServerProfile, FileHostUpload)> {
         let session = self.sessions.get(&network)?;
         let profile = self.saved.profile(&session.profile_id)?;
-        if !profile.filehost.prefer_for_images {
+        if image && !profile.filehost.prefer_for_images {
             return None;
         }
         let plan = profile.filehost_plan(session.filehost.as_deref())?;
@@ -556,22 +606,27 @@ impl ChatWindow {
             plan,
             strip_metadata: profile.filehost.strip_image_metadata,
             needs_approval: false,
+            image,
         };
         Some((profile, filehost))
     }
 
-    /// Paste in a draft whose clipboard has an image, or one image file in
-    /// the system's file list. Any text with it is not inserted.
+    /// Paste in a draft whose clipboard has an image, or one file in the
+    /// system's file list. Any text with it is not inserted, unless the file
+    /// is not an image by its name and the draft's connection has no
+    /// FILEHOST to take it: then its text is pasted as usual.
     pub(crate) fn paste_image(
         &mut self,
         item: &gpui::ClipboardItem,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let target = self.state.selection();
         if let Some(attachment) = clipboard_attachment(item) {
-            let target = self.state.selection();
-            self.accept_attachment(attachment, target, window, cx);
-        } else if let Some(files) = input::clipboard_image_file(item) {
+            self.accept_attachment(attachment.map(Outgoing::Image), target, window, cx);
+        } else if let Some(files) = input::clipboard_image_file(item).or_else(|| {
+            input::clipboard_file(item).filter(|_| self.target_filehost(target, false).is_some())
+        }) {
             self.read_paths(
                 files.paths(),
                 files.keep_alive(),
@@ -579,6 +634,10 @@ impl ChatWindow {
                 window,
                 cx,
             );
+        } else if let Some(text) = item.text()
+            && let Some(input) = self.inputs.get(&target).cloned()
+        {
+            input.update(cx, |input, cx| input.insert_pasted(&text, window, cx));
         }
     }
 
@@ -604,7 +663,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let target = self.state.selection();
-        let read = read_in_background(paths.to_vec(), keep, source, cx);
+        let read = read_with(file_outgoing, paths.to_vec(), keep, source, cx);
         // Replacing the task drops an earlier read that is still running.
         self.file_read = Some(cx.spawn_in(window, async move |this, cx| {
             let read = read.await;
@@ -618,15 +677,32 @@ impl ChatWindow {
         }));
     }
 
+    /// Offers an image to the uploader its draft's connection chooses, or a
+    /// file to that connection's FILEHOST, which is the only place a file
+    /// that is not an image can go.
     pub(crate) fn accept_attachment(
         &mut self,
-        attachment: Result<Attachment, AttachmentError>,
+        attachment: Result<Outgoing, AttachmentError>,
         target: Selection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let attachment = match acceptable_attachment(attachment, None, &self.i18n) {
-            Ok(attachment) => attachment,
+        let image = match attachment {
+            Ok(Outgoing::Image(image)) => Ok(image),
+            Ok(Outgoing::File(file)) => {
+                let Some((profile, filehost)) = self.target_filehost(target, false) else {
+                    let detail = self.i18n.text(Key::UploadNotImage);
+                    self.show_upload_notice(Key::UploadProblemTitle, &detail, window, cx);
+                    return;
+                };
+                let configured = configured_filehost(profile, filehost);
+                self.offer_attachment(Outgoing::File(file), Ok(configured), target, window, cx);
+                return;
+            }
+            Err(error) => Err(error),
+        };
+        let attachment = match acceptable_attachment(image, None, &self.i18n) {
+            Ok(attachment) => Outgoing::Image(attachment),
             Err(error) => {
                 self.show_upload_notice(Key::UploadProblemTitle, &error, window, cx);
                 return;
@@ -646,7 +722,7 @@ impl ChatWindow {
     /// The host's size limit is judged on what the chosen size makes of it.
     fn offer_attachment(
         &mut self,
-        attachment: Attachment,
+        attachment: Outgoing,
         configured: Result<ConfiguredUploader, String>,
         target: Selection,
         window: &mut Window,
@@ -686,8 +762,14 @@ impl ChatWindow {
     /// The toolbar's upload button: an image is asked for only once the
     /// upload service is ready; otherwise the user is told first, with the way
     /// to the settings. The chosen file then goes the way a dropped one does.
+    /// Where the draft's connection has a FILEHOST, any file is asked for at
+    /// once: an image then goes the way of images, another file to FILEHOST.
     pub(crate) fn toolbar_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let configured = self.uploader_for(self.state.selection(), cx);
+        let target = self.state.selection();
+        if self.target_filehost(target, false).is_some() {
+            return self.choose_upload_file(None, window, cx);
+        }
+        let configured = self.uploader_for(target, cx);
         cx.spawn_in(window, async move |this, cx| {
             let configured = configured.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -726,12 +808,23 @@ impl ChatWindow {
                 ..
             }) => {}
         }
+        self.choose_upload_file(Some(image_file_filter(&self.i18n)), window, cx);
+    }
+
+    /// The system's file dialog, offering the files `filter` names (any file
+    /// without one).
+    fn choose_upload_file(
+        &mut self,
+        filter: Option<PathPromptFilter>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let options = PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: None,
-            filter: Some(image_file_filter(&self.i18n)),
+            filter,
         };
         file_dialog::choose_paths(
             window.window_handle(),
@@ -805,7 +898,7 @@ impl ChatWindow {
     pub(crate) fn start_upload(
         &mut self,
         uploader: Arc<dyn ExternalUploader>,
-        prepared: Attachment,
+        prepared: Outgoing,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -814,7 +907,8 @@ impl ChatWindow {
         };
         cx.notify();
         let id = job.id;
-        let upload = cx.background_spawn(async move { send(&*uploader, &prepared) });
+        let upload = cx
+            .background_spawn(async move { send_outgoing(&*uploader, &prepared, &job.cancelled) });
         cx.spawn_in(window, async move |this, cx| {
             let result = upload.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -896,10 +990,8 @@ impl ChatWindow {
     }
 }
 
-/// Reads at most the attachment size guard, so a huge or endless file (a
-/// FIFO or device) cannot exhaust memory.
-fn read_limited(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    use std::io::Read;
+/// Opens `path` when it is a regular file, with its length then.
+fn open_regular(path: &std::path::Path) -> Result<(std::fs::File, u64), String> {
     // Opening a FIFO blocks until a writer appears, so refuse anything but
     // a regular file before opening it.
     if !std::fs::metadata(path)
@@ -910,18 +1002,60 @@ fn read_limited(path: &std::path::Path) -> Result<Vec<u8>, String> {
     }
     let file = std::fs::File::open(path).map_err(|error| error.kind().to_string())?;
     // The path may have been replaced since the check above.
-    if !file
-        .metadata()
-        .map_err(|error| error.kind().to_string())?
-        .is_file()
-    {
+    let metadata = file.metadata().map_err(|error| error.kind().to_string())?;
+    if !metadata.is_file() {
         return Err(std::io::ErrorKind::InvalidInput.to_string());
     }
+    Ok((file, metadata.len()))
+}
+
+/// Reads at most the attachment size guard, so a huge or endless file (a
+/// FIFO or device) cannot exhaust memory.
+fn read_limited(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let (mut file, _) = open_regular(path)?;
     let mut bytes = Vec::new();
-    file.take(MAX_ATTACHMENT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.kind().to_string())?;
+    read_more(&mut file, MAX_ATTACHMENT_BYTES + 1, &mut bytes)?;
     Ok(bytes)
+}
+
+/// Appends to `bytes` from `file` until it holds `limit` bytes or the file
+/// ends.
+fn read_more(file: &mut std::fs::File, limit: usize, bytes: &mut Vec<u8>) -> Result<(), String> {
+    use std::io::Read;
+    let more = limit.saturating_sub(bytes.len()) as u64;
+    file.take(more)
+        .read_to_end(bytes)
+        .map(drop)
+        .map_err(|error| error.kind().to_string())
+}
+
+/// Reads the one file in `paths` for a chat draft: an image into memory, as
+/// [`file_attachment`] does, and any other file only opened, to be streamed
+/// when it is sent. Whether it is an image is told by its content, read no
+/// further than that needs. This blocks on the file system, so run it off the
+/// UI thread.
+pub(crate) fn file_outgoing(
+    paths: &[PathBuf],
+    source: AttachmentSource,
+) -> Result<Result<Outgoing, AttachmentError>, FileReadError> {
+    let [path] = paths else {
+        return Err(if paths.is_empty() {
+            FileReadError::NoFile
+        } else {
+            FileReadError::TooMany
+        });
+    };
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    let (mut file, len) = open_regular(path).map_err(FileReadError::Io)?;
+    let mut bytes = Vec::new();
+    read_more(&mut file, SNIFF_BYTES, &mut bytes).map_err(FileReadError::Io)?;
+    if ImageFormat::sniff(&bytes).is_none() {
+        return Ok(FileAttachment::new(name.as_deref(), file, len, source).map(Outgoing::File));
+    }
+    read_more(&mut file, MAX_ATTACHMENT_BYTES + 1, &mut bytes).map_err(FileReadError::Io)?;
+    Ok(Attachment::image(name.as_deref(), bytes, source).map(Outgoing::Image))
 }
 
 #[cfg(test)]
@@ -1545,6 +1679,225 @@ mod tests {
         dismiss(cx);
     }
 
+    /// Sets the first server to a manual FILEHOST without credentials, its
+    /// images still going to the image host, and puts `fake` in for it.
+    fn manual_filehost(
+        chat: &Entity<ChatWindow>,
+        fake: Arc<FakeUploader>,
+        cx: &mut VisualTestContext,
+    ) {
+        chat.update(cx, |chat, _| {
+            let session = chat.sessions.get(&cayenchat_model::NetworkId(1)).unwrap();
+            let profile = chat.saved.profile_mut(&session.profile_id.clone()).unwrap();
+            profile.filehost.mode = cayenchat_storage::FileHostMode::Manual;
+            profile.filehost.url = "https://files.example/upload".into();
+            chat.filehost_override = Some(fake);
+        });
+    }
+
+    /// A file that is not an image, named with characters a file system
+    /// allows.
+    fn write_file(directory: &tempfile::TempDir) -> (std::path::PathBuf, String, Vec<u8>) {
+        let name = if cfg!(windows) {
+            "議事録 'v2'.tar.gz"
+        } else {
+            "議事録\t\"v2\".tar.gz"
+        };
+        let content: Vec<u8> = (0..70_000u32).map(|n| (n % 251) as u8).collect();
+        let path = directory.path().join(name);
+        std::fs::write(&path, &content).unwrap();
+        (path, name.to_owned(), content)
+    }
+
+    #[gpui::test]
+    fn a_file_goes_to_filehost_as_it_is_and_its_link_to_the_draft_it_came_from(
+        cx: &mut TestAppContext,
+    ) {
+        use sha2::{Digest, Sha256};
+
+        let images = Arc::new(FakeUploader::succeeding(URL));
+        let (chat, input, _, cx) = open_chat_with_channels(cx, Some(images.clone()), None, "#a,#b");
+        let files = Arc::new(FakeUploader::succeeding("https://files.example/f/1"));
+        manual_filehost(&chat, files.clone(), cx);
+        let directory = tempfile::tempdir().unwrap();
+        let (path, name, content) = write_file(&directory);
+        cx.simulate_input("notes:");
+        chat.update_in(cx, |chat, window, cx| {
+            chat.drop_paths(&[path], None, window, cx)
+        });
+        cx.run_until_parked();
+
+        let [title, detail] = asked(&chat, cx).expect("FILEHOST confirmation");
+        assert!(
+            title.contains("file") && title.contains("FILEHOST"),
+            "{title}"
+        );
+        assert!(detail.contains("議事録 \"v2\".tar.gz"), "{detail}");
+        assert!(detail.contains("68.4 KB"), "{detail}");
+        assert!(detail.contains("#a"), "the draft it goes to: {detail}");
+        assert!(detail.contains("Anyone who knows the link"), "{detail}");
+        let (filehost, ready) = chat.read_with(cx, |chat, _| {
+            let dialog = chat.upload_dialog.as_ref().unwrap();
+            (
+                dialog.filehost.clone().unwrap(),
+                matches!(dialog.ready, Some(Ok(_))),
+            )
+        });
+        assert!(
+            !filehost.image,
+            "files go to FILEHOST without the image preference"
+        );
+        assert!(ready, "a file is sent as it is, with nothing to convert");
+
+        // Confirm, then switch to the other channel before the upload ends.
+        let (a, b) = chat.read_with(cx, |chat, _| {
+            let conversations = chat.state.conversations();
+            (conversations[0].id, conversations[1].id)
+        });
+        chat.update_in(cx, |chat, window, cx| {
+            chat.confirm_upload_dialog(window, cx);
+            chat.state
+                .dispatch(cayenchat_app::Command::SelectChannel(b));
+        });
+        cx.run_until_parked();
+
+        let uploaded = files.uploaded_files();
+        let [(sent_name, sent)] = &uploaded[..] else {
+            panic!("{uploaded:?}")
+        };
+        assert_eq!(sent_name, &name, "the original name");
+        assert_eq!(Sha256::digest(sent), Sha256::digest(&content));
+        assert_eq!(images.calls(), 0, "never the image host");
+        assert_eq!(
+            draft(&input, cx),
+            "notes: https://files.example/f/1",
+            "the draft of #a, not sent"
+        );
+        let (other, messages) = chat.read_with(cx, |chat, cx| {
+            let other = chat.inputs[&Selection::Channel(b)]
+                .read(cx)
+                .text()
+                .to_owned();
+            let messages = chat.state.conversation(a).unwrap().messages.len();
+            (other, messages)
+        });
+        assert_eq!(other, "", "the draft selected meanwhile stays empty");
+        assert_eq!(messages, 0);
+    }
+
+    #[gpui::test]
+    fn a_pasted_file_goes_to_filehost(cx: &mut TestAppContext) {
+        let (chat, input, _, cx) = open_chat(cx, None, None);
+        let files = Arc::new(FakeUploader::succeeding("https://files.example/f/1"));
+        manual_filehost(&chat, files.clone(), cx);
+        let directory = tempfile::tempdir().unwrap();
+        let (path, name, _) = write_file(&directory);
+        cx.write_to_clipboard(files_clipboard(&[path]));
+        cx.dispatch_action(crate::input::Paste);
+        cx.run_until_parked();
+        assert!(asked(&chat, cx).is_some(), "the file is offered");
+        assert_eq!(draft(&input, cx), "", "its path is not pasted");
+        accept(cx);
+        assert_eq!(files.uploaded_files()[0].0, name);
+        assert_eq!(draft(&input, cx), "https://files.example/f/1");
+    }
+
+    #[gpui::test]
+    fn a_file_without_filehost_is_refused(cx: &mut TestAppContext) {
+        let fake = Arc::new(FakeUploader::succeeding(URL));
+        let (chat, input, _, cx) = open_chat(cx, Some(fake.clone()), None);
+        let directory = tempfile::tempdir().unwrap();
+        let (path, _, _) = write_file(&directory);
+        chat.update_in(cx, |chat, window, cx| {
+            chat.drop_paths(&[path], None, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(asked(&chat, cx).is_none());
+        let (_, detail) = cx.pending_prompt().expect("the refusal is shown");
+        assert!(detail.contains("FILEHOST"), "{detail}");
+        assert_eq!(fake.calls(), 0);
+        assert_eq!(draft(&input, cx), "");
+    }
+
+    #[gpui::test]
+    fn a_failed_file_upload_says_why_and_keeps_the_draft(cx: &mut TestAppContext) {
+        let (chat, input, _, cx) = open_chat(cx, None, None);
+        let files = Arc::new(FakeUploader::failing(UploadError::Rejected(
+            cayenchat_upload::REJECTED_TOO_LARGE.into(),
+        )));
+        manual_filehost(&chat, files.clone(), cx);
+        let directory = tempfile::tempdir().unwrap();
+        let (path, _, _) = write_file(&directory);
+        cx.simulate_input("keep me");
+        chat.update_in(cx, |chat, window, cx| {
+            chat.drop_paths(&[path], None, window, cx)
+        });
+        cx.run_until_parked();
+        accept(cx);
+        let (_, detail) = cx.pending_prompt().expect("the failure is shown");
+        assert!(
+            detail.contains("does not accept files this large"),
+            "{detail}"
+        );
+        assert_eq!(draft(&input, cx), "keep me");
+    }
+
+    #[gpui::test]
+    fn a_cancelled_file_upload_tells_the_sender_and_leaves_the_draft(cx: &mut TestAppContext) {
+        let (chat, input, _, cx) = open_chat(cx, None, None);
+        let files = Arc::new(FakeUploader::succeeding("https://files.example/f/1"));
+        let directory = tempfile::tempdir().unwrap();
+        let (path, _, _) = write_file(&directory);
+        let file = match super::file_outgoing(&[path], AttachmentSource::Drop) {
+            Ok(Ok(file @ cayenchat_model::attachment::Outgoing::File(_))) => file,
+            other => panic!("{other:?}"),
+        };
+        chat.update_in(cx, |chat, window, cx| {
+            let target = chat.state.selection();
+            let readiness = cayenchat_app::attachments::UploaderReadiness::Ready {
+                provider: "FILEHOST".into(),
+            };
+            chat.attachments.offer(file.clone(), target, readiness);
+            chat.start_upload(files.clone(), file, window, cx);
+            chat.cancel_upload(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(files.cancelled_calls(), 1, "the sender is told to stop");
+        assert!(files.uploaded_files().is_empty());
+        assert_eq!(draft(&input, cx), "");
+        let (_, detail) = cx.pending_prompt().expect("the cancellation is shown");
+        assert!(detail.contains("cancelled"), "{detail}");
+    }
+
+    #[test]
+    fn files_are_told_from_images_by_content_without_reading_them_whole() {
+        let directory = tempfile::tempdir().unwrap();
+        let named_like_an_image = directory.path().join("not-really.png");
+        std::fs::write(&named_like_an_image, b"plain text").unwrap();
+        assert!(matches!(
+            super::file_outgoing(&[named_like_an_image], AttachmentSource::Drop),
+            Ok(Ok(cayenchat_model::attachment::Outgoing::File(_)))
+        ));
+        let image = directory.path().join("shot.bin");
+        std::fs::write(&image, PNG).unwrap();
+        assert!(matches!(
+            super::file_outgoing(&[image], AttachmentSource::Drop),
+            Ok(Ok(cayenchat_model::attachment::Outgoing::Image(_)))
+        ));
+        // An image over the in-memory limit is refused, never sent as a file
+        // that would skip the metadata removal.
+        let big = directory.path().join("big.png");
+        let mut bytes = PNG.to_vec();
+        bytes.resize(cayenchat_model::attachment::MAX_ATTACHMENT_BYTES + 1, 0);
+        std::fs::write(&big, bytes).unwrap();
+        assert!(matches!(
+            super::file_outgoing(&[big], AttachmentSource::Drop),
+            Ok(Err(
+                cayenchat_model::attachment::AttachmentError::TooLarge { .. }
+            ))
+        ));
+    }
+
     #[gpui::test]
     fn cancelled_confirmation_uploads_nothing(cx: &mut TestAppContext) {
         let fake = Arc::new(FakeUploader::succeeding(URL));
@@ -1860,13 +2213,23 @@ mod tests {
                 let readiness = cayenchat_app::attachments::UploaderReadiness::Ready {
                     provider: "Fake Host".into(),
                 };
-                chat.attachments.offer(heic_attachment(), target, readiness);
+                let heic = cayenchat_model::attachment::Outgoing::Image(heic_attachment());
+                chat.attachments.offer(heic, target, readiness);
                 let to_jpeg = move |_: &[u8], _| {
                     converted.store(true, Ordering::SeqCst);
                     Some(jpeg.to_vec())
                 };
                 // The avatar upload's way, which converts after its confirmation.
                 let job = chat.attachments.confirm().unwrap();
+                let cayenchat_model::attachment::Outgoing::Image(attachment) = job.attachment
+                else {
+                    unreachable!("an image was offered")
+                };
+                let job = cayenchat_app::attachments::UploadJob {
+                    attachment,
+                    id: job.id,
+                    cancelled: job.cancelled,
+                };
                 let id = job.id;
                 let wanted = move |chat: &ChatWindow| chat.attachments.is_uploading(id);
                 let options = Options::default();
