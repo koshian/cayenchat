@@ -146,8 +146,9 @@ The "FreeBSD x86_64 (build only)" job runs `cargo check --workspace
 --all-targets --locked` in a FreeBSD VM (`vmactions/freebsd-vm`) whenever the
 Linux job runs, since FreeBSD builds the same platform code. A cross `cargo
 check` does not work (the C dependencies such as aws-lc need a FreeBSD
-toolchain). It leaves out `--all-features`: the translation engine (D098) does not build on FreeBSD (the llama.cpp build script rejects the target), so FreeBSD is checked without it. It runs no tests and builds no package, and nobody has started the
-app on a real FreeBSD, so do not claim more than that it builds.
+toolchain). It leaves out `--all-features`: the translation engine (D098) does not build on FreeBSD (the llama.cpp build script rejects the target), so FreeBSD is checked without it. It runs no tests and builds no package (`package.yml` does, see
+"FreeBSD package" below). The app's GUI is not started in CI; only testers run
+it on a real FreeBSD, so do not claim more than they have reported.
 
 The "Dependency advisories" job runs `cargo deny check advisories` against
 the RustSec database on every pull request and push, whatever changed, since
@@ -393,10 +394,11 @@ To let a reporter try a change before it is merged, run the manual
 `Test Build` workflow (`.github/workflows/test-build.yml`) from the Actions
 tab or with
 `gh workflow run test-build.yml -f ref=<branch or SHA> -f platform=windows-x86_64`
-(`all`, `windows-x86_64`, `windows-arm64`, `linux-x86_64` or `macos-arm64`).
+(`all`, `windows-x86_64`, `windows-arm64`, `linux-x86_64`, `macos-arm64` or
+`freebsd-x86_64`).
 It packages that ref like the beta does and keeps each package as a workflow
-artifact for 7 days, named `cayenchat-test-<short SHA>-<platform>` (`.zip`, or
-`.deb` on Linux) and downloaded as that file; the macOS bundle is
+artifact for 7 days, named `cayenchat-test-<short SHA>-<platform>` (`.zip`,
+`.deb` on Linux or `.tar.xz` on FreeBSD) and downloaded as that file; the macOS bundle is
 `CayenChat Test.app`. The `.deb` is the package `cayenchat-test`, with
 `Conflicts: cayenchat-ui` (the regular package's name, from the crate); the
 regular package declares
@@ -415,9 +417,9 @@ with HEIF Image Extensions and HEVC Video Extensions, unzip it and run
 `run-heic-test.cmd`; it runs the `heic::` tests, the ignored ones included, and
 `test result: ok` means they passed. Without the extensions the ignored test
 fails with `WIC reads HEIC here`.
-Every package (Test Build, Beta Release and Release) is built with the
-`translation` feature (#1169, #1177, D098), so the experimental local
-translation can be turned on in all four platforms, with or without
+Every package (Test Build, Beta Release and Release) but FreeBSD's is built
+with the `translation` feature (#1169, #1177, D098), so the experimental local
+translation can be turned on in those platforms, with or without
 `isolated`. It stays off until the user turns it on, and the model is not in
 the package. llama.cpp is built with the CMake and C++ compiler already on the
 runners. On Windows ARM64 the pinned llama.cpp needs `GGML_NATIVE` with MSVC,
@@ -442,8 +444,8 @@ Windows) ggml enables AVX, AVX2, BMI2, FMA and F16C by default even without
 `GGML_NATIVE`, so the jobs set `GGML_SSE42`, `GGML_AVX`, `GGML_AVX2`,
 `GGML_BMI2`, `GGML_FMA` and `GGML_F16C` to `OFF`: the translation then runs on
 any x86-64 CPU, as the rest of the binary does, but more slowly. `ci.yml` keeps
-`target-cpu=native` for the runner's own tests. No platform is built without
-the translation.
+`target-cpu=native` for the runner's own tests. Only FreeBSD is built without
+the translation, since llama.cpp's build script rejects it (#1377).
 It only has a read-only token and publishes nothing, so the beta is
 unaffected. Link the run and the commit SHA in the PR or issue; downloading
 an artifact needs a signed-in GitHub account. It,
@@ -458,6 +460,30 @@ asset GitHub stores under a different name.
 `publish` uploads `dist/*` over the rolling `beta` release and then deletes
 assets that are not in `dist/` (for example a previous version's `.deb`), so the
 release only holds the latest build and is never empty if an upload fails.
+
+The FreeBSD package (`freebsd-x86_64`, #1410) is built in a FreeBSD 15.0 VM
+the way the CI check is (`vmactions/freebsd-vm`, rustup's toolchain), with
+`cargo build --profile "$BUILD_PROFILE" --locked` and only `test-build` for
+`isolated`. Cargo's target directory is kept outside the synced sources, so
+`copyback` brings back the binary alone. In the VM the job checks that the
+binary is a FreeBSD x86-64 ELF, prints `ldd`, and fails unless the packages
+of the libraries it needs directly (`readelf` NEEDED, resolved by `ldd`, owner
+from `pkg which`; base system libraries left out) are exactly `LINKED_PKGS`
+in the job. It then checks that the packages named for what is loaded at run
+time exist (`vulkan-loader` with `libvulkan.so.1`, `libheif`,
+`xdg-desktop-portal`, `xdg-desktop-portal-gtk`) and runs
+`cayenchat translate --help`, which loads the libraries and parses the
+arguments without a display. The archive is made outside the VM:
+`cayenchat-<version>-freebsd-x86_64.tar.xz` (or the Test Build name) holds one
+directory of that name with `cayenchat`, `locales/`, the `.deb`'s desktop file
+and SVG icon, the license files below and `README.txt`, which the job writes
+with the package list and the unpack, start and menu steps (written there, not
+read from the ref, so older refs can be packaged too). README.md repeats the
+package list; change it with `LINKED_PKGS`. `THIRD_PARTY_LICENSES.html` is
+generated on the Linux runner (cargo-about reads only the metadata). The VM
+has 12 GB of memory for fat LTO, and the job a 90-minute timeout (the Linux
+dist build takes about 18 minutes; adjust it from the FreeBSD job's own runs).
+The beta and releases publish the archive with the other packages.
 
 The beta is not built on every merge. `beta-release.yml` runs at 05:00 and
 17:00 JST (cron `0 20,8 * * *`, which GitHub may delay) and on
@@ -496,9 +522,10 @@ profile on every platform. To release:
    `contents: write`, checks the artifact names (the Linux file is renamed from
    cargo-deb's `cayenchat-ui_1.0.0~rc.1-1_amd64.deb`, because GitHub rewrites
    `~` in asset names; the package keeps its Debian name and version), re-checks the tag right
-   before publishing and creates the release with `--verify-tag`, the four
+   before publishing and creates the release with `--verify-tag`, the five
    packages (`cayenchat-<version>-windows-x86_64.zip`, `-windows-arm64.zip`,
-   `-macos-arm64.zip` and `-linux-x86_64.deb`) and `SHA256SUMS`. Tags containing
+   `-macos-arm64.zip`, `-linux-x86_64.deb` and `-freebsd-x86_64.tar.xz`) and
+   `SHA256SUMS`. Tags containing
    `-` (such as `v1.0.0-rc.1`) are pre-releases and not "latest". Notes are
    generated by GitHub from the previous `v*` tag; the body can be edited
    afterwards. `.github/release.yml` sorts pull requests by label into
@@ -691,7 +718,8 @@ Every package carries the licenses and notices the binary must be distributed
 with: `LICENSE`, `THIRD_PARTY_NOTICES.md` and `licenses/`. They go to
 `/usr/share/doc/<package>/` in the `.deb` (`cayenchat-ui`, or `cayenchat-test`
 for the Test Build, Debian Policy 12.5), next to `cayenchat.exe` in the
-Windows zips and to `Contents/Resources/` in the macOS bundle. Adding a file
+Windows zips and the FreeBSD archive and to `Contents/Resources/` in the macOS
+bundle. Adding a file
 to `licenses/` needs no packaging change. The `.deb`'s `copyright` in that
 directory is `assets/linux/copyright` (`license-file` in `crates/ui/Cargo.toml`),
 which says which files carry which license and points at `LICENSE` and
@@ -704,16 +732,16 @@ Build inherits it.
 The notices of the dependency crates are one more file, `THIRD_PARTY_LICENSES.html`,
 installed beside the others. `package.yml` generates it in each job with
 `cargo about generate --locked --manifest-path crates/ui/Cargo.toml about.hbs`
-with the same `--features` as the build (`FEATURES`, so every package lists
-`llama-cpp-2` and `llama-cpp-sys-2`; llama.cpp's own MIT notice is
+with the same `--features` as the build (`FEATURES`, so every package but
+FreeBSD's lists `llama-cpp-2` and `llama-cpp-sys-2`; llama.cpp's own MIT notice is
 `licenses/LLAMA-CPP-MIT.txt`, whose text `about.hbs` also prints at the end
 of the file, since llama.cpp is not a Rust crate)
 (cargo-about, installed at a pinned version like cargo-deb) and it is not
 committed (`.gitignore`). `about.toml` lists the platforms packaged and skips
 dev- and build-dependencies; its `accepted` list repeats `allow` in
 `deny.toml`, so change both together. A `cargo deb` run outside the workflow
-needs the file generated first. Verify with `dpkg-deb -c`, `unzip -l` and the
-bundle's `Contents/Resources/`, and check that `gpui`, `rustls`, `ring` and
+needs the file generated first. Verify with `dpkg-deb -c`, `unzip -l`,
+`tar -tJf` and the bundle's `Contents/Resources/`, and check that `gpui`, `rustls`, `ring` and
 `tokio` appear in it.
 
 GPUI reports renderer, display-server and font failures through the `log` crate.
