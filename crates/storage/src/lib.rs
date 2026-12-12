@@ -2345,6 +2345,10 @@ pub struct Experimental {
     /// the local model. Like `translation`, a settings import leaves it and
     /// the server below alone.
     pub translation_backend: TranslationBackend,
+    /// Where the local model runs (#1468): this machine's choice, so a
+    /// settings import leaves it at the default. Files without it read as
+    /// the CPU.
+    pub translation_device: TranslationDevice,
     /// The external server's root or `/v1` address, as typed. It is checked
     /// where it is used (`https`, or `http` to this computer only). Its API
     /// key is never here: it is in the credential store
@@ -2372,6 +2376,21 @@ pub enum TranslationBackend {
     /// An external OpenAI-compatible server; the text to translate is sent
     /// to it.
     External,
+}
+
+/// Where the local model runs (#1468). Both GPU choices are preferences: a
+/// GPU that cannot be used falls back to the CPU (D120).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslationDevice {
+    /// The CPU, as before; never touches a GPU.
+    #[default]
+    Cpu,
+    /// A GPU when this build and machine have a usable one, else the CPU,
+    /// without saying so as a problem.
+    Auto,
+    /// A GPU; when none can be used the CPU runs and the settings say so.
+    Gpu,
 }
 
 /// The default and the limits of [`Experimental::translate_animation_ms`].
@@ -2406,6 +2425,7 @@ impl Default for Experimental {
             translate_send_model: None,
             translate_panel_model: None,
             translation_backend: TranslationBackend::Local,
+            translation_device: TranslationDevice::Cpu,
             translation_server_url: String::new(),
             translation_server_model: String::new(),
             translation_server_key_saved: false,
@@ -4128,6 +4148,16 @@ mod tests {
         assert_eq!(experimental.translation_backend, TranslationBackend::Local);
         assert_eq!(experimental.translation_server_url, "");
         assert_eq!(experimental.translation_server_model, "");
+        // Files from before the device choice run on the CPU, as they did.
+        assert_eq!(experimental.translation_device, TranslationDevice::Cpu);
+
+        fs::write(
+            &path,
+            r#"{"version":15,"experimental":{"translation_device":"auto"}}"#,
+        )
+        .unwrap();
+        let experimental = load_from(&path).unwrap().unwrap().experimental;
+        assert_eq!(experimental.translation_device, TranslationDevice::Auto);
 
         fs::write(
             &path,
@@ -4166,6 +4196,7 @@ mod tests {
             translate_send_model: Some(TranslationModel::Plamo8b),
             translate_panel_model: None,
             translation_backend: TranslationBackend::External,
+            translation_device: TranslationDevice::Gpu,
             translation_server_url: "https://translate.example/v1".into(),
             translation_server_model: "plamo-translate".into(),
             translation_server_key_saved: true,

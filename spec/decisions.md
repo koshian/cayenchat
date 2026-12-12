@@ -6149,8 +6149,8 @@ attempt across a later selection. Cancellation before the CPU retry skips that
 load. The selected preference (`Translator::device`) and the loaded model's
 actual device (`Translator::active_device`) are separate. Changing preference
 takes effect on the next request; an already running request is not
-interrupted. Platform specific GPU build enablement and user settings remain
-follow-up work (#1393).
+interrupted. The user setting is D122 (#1468); platform specific GPU build
+enablement remains follow-up work (#1393).
 
 ## D121 — Backend modules are loaded only from a verified manifest (#1467)
 
@@ -6207,3 +6207,33 @@ this (option A, #1467): a CPU module that is missing or does not verify is a
 broken installation, so it is not loaded, translation fails with an
 `Error::Engine` that names the reason, and nothing else is affected. Shipping
 the CPU module and its manifest from the same build is #1469.
+
+## D122 — The device of the local translation is a setting, and the settings show what runs (#1468)
+
+**Status:** Accepted
+
+`Experimental::translation_device` (`cpu` | `auto` | `gpu`, file field
+`translation_device`, no settings version bump: a file without it reads as
+`cpu`) is chosen in the translation settings for the local model. The default
+stays the CPU (D117, `spec/translation-gpu-research-2026-12-11.md`): a GPU is
+never used unless the user chooses it. `auto` and `gpu` both ask the
+`Translator` for `Device::Gpu` (D120); the difference is only what the settings
+say. `auto` means "a GPU when one can be used, else the CPU" and the CPU
+running is not a problem; with `gpu` a CPU that runs instead is shown as a
+fallback (warning colour). The value is machine specific, so a settings
+import leaves it at the default.
+
+`translation::Translations` keeps the choice and applies it to the one shared
+`Translator` — to the one that exists (`Translator::set_device`, next request,
+nothing running is cancelled) and to the one made later — so received messages,
+the translation window, translate and send, the copy helper and `cayenslate`
+all follow it. An external server ignores it. The settings window shows the
+device a loaded model actually uses (`Translator::active_device`, read from the
+chat window when the row is drawn: `NotLoaded`, `Cpu`, `Gpu`, `FellBack`). The
+chat window asks the settings window to redraw when a received message's
+translation ends; the other uses show the current state the next time the row
+is drawn (the tab is shown or the window is redrawn). This is an accepted
+limitation: no timer polls the translator. The row is offered where a model is
+installed; a build without the engine shows only the "no engine" note, and a
+build without a GPU module always runs on the CPU, which `auto` reports as the
+CPU running and `gpu` as a fallback.
