@@ -1175,6 +1175,12 @@ fn isupport_tokens_left_joined_by_the_parser_are_read() {
     let spaced = parse(":s 005 me A  B  C  D  E  F  G  NICKLEN=15  UTF8ONLY :NICKLEN=1");
     assert_eq!(advertised_nicklen(&spaced), Some(15));
     assert!(requires_utf8(&spaced));
+    // Spaces before our nickname can use them up too, leaving it in the same
+    // parameter as the tokens.
+    let gap = " ".repeat(14);
+    let led = parse(&format!(":s 005{gap}me NICKLEN=15 UTF8ONLY :see NICKLEN=1"));
+    assert_eq!(advertised_nicklen(&led), Some(15));
+    assert!(requires_utf8(&led));
 }
 
 #[test]

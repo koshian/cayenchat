@@ -783,18 +783,21 @@ impl NickLenCache {
 /// and the trailing description, which is free text even when it looks like
 /// a token. `None` for other lines.
 ///
-/// A parameter is split again at spaces: with 13 tokens, or repeated spaces,
-/// the parser leaves a space or several tokens in the last one.
-fn isupport_tokens(message: &IrcMessage) -> Option<impl DoubleEndedIterator<Item = &str>> {
+/// Only the description's parameter boundary is taken from the parser. With 13
+/// tokens, or repeated spaces, it leaves spaces or several words, our
+/// nickname among them, in one parameter, so the rest is split into words
+/// again before the nickname is dropped.
+fn isupport_tokens(message: &IrcMessage) -> Option<impl Iterator<Item = &str>> {
     let IrcCommand::Response(Response::RPL_ISUPPORT, args) = &message.command else {
         return None;
     };
     Some(
-        args.get(1..args.len().saturating_sub(1))
-            .unwrap_or_default()
+        args.split_last()
+            .map_or(&[][..], |(_description, params)| params)
             .iter()
             .flat_map(|arg| arg.split(' '))
-            .filter(|token| !token.is_empty()),
+            .filter(|word| !word.is_empty())
+            .skip(1),
     )
 }
 
@@ -812,7 +815,7 @@ fn advertised_nicklen(message: &IrcMessage) -> Option<usize> {
                     .flatten()
             }
         })
-        .next_back()
+        .last()
 }
 
 /// The channel-name comparison a RPL_ISUPPORT line sets: `CASEMAPPING=<name>`,
