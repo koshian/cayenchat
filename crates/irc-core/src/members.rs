@@ -243,13 +243,14 @@ impl MemberTable {
         Some(listed(table, prefixes))
     }
 
-    /// The lists already handed out, again, for a changed `PREFIX`. A list
-    /// still being received is handed out at its end.
-    pub(crate) fn relist(&self, prefixes: &Prefixes) -> Vec<(String, Vec<Listed>)> {
+    /// The channels whose list has been handed out, which a changed `PREFIX`
+    /// hands out again with [`MemberTable::names_end`]. A list still being
+    /// received is handed out at its end.
+    pub(crate) fn listed_channels(&self) -> Vec<String> {
         self.channels
             .values()
             .filter(|table| table.names_done)
-            .map(|table| (table.name.clone(), listed(table, prefixes)))
+            .map(|table| table.name.clone())
             .collect()
     }
 

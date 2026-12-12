@@ -660,12 +660,20 @@ connection. `CHANTYPES` is limited to `#&+!`, the types `irc-proto` reads as a
 channel `MODE`; the default is `#&!`, and `Connection::is_channel` answers the UI
 with the server's set, an empty one meaning no channel. Where no server value
 can be known (configured auto-join names, settings), the defaults apply, and
-all four types to the keys given for auto-join names. A `/mode` whose first word
-starts with `+` sets modes on the selected channel unless mode letters follow
-it, since with `+` in `CHANTYPES` the word could also be a channel.
+all four types to the keys given for auto-join names. Only the parameters of a
+005 between our nickname and the trailing description are tokens, and their
+`\xHH` escapes are read (ASCII only).
+
+With `+` in `CHANTYPES`, the first word of `/part`, `/topic` or `/mode` that
+starts with `+` could be a channel, a part reason, a topic or a mode string.
+With a channel selected it names a channel only when it is that channel, so
+what is typed never changes or leaves another one; `/quote` addresses another
+`+` channel, and with no channel selected the word is the channel.
+
 `PREFIX` pairs role letters with `NAMES` symbols and gives their order; without
 it `NAMES` symbols are read as `~&@%+` but only `o` and `v` are paired in a
-`MODE`. A changed or withdrawn `PREFIX` publishes the member lists again.
+`MODE`. A changed or withdrawn `PREFIX` publishes the member lists again and
+re-judges our role for operator regain, so a promotion ends a pending rejoin.
 
 The worker keeps who is in each joined channel itself (#1463): a
 `MemberTable` (`irc-core/src/members.rs`) holds each channel's members with their

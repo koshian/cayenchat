@@ -9158,7 +9158,7 @@ fn isupport_ranks_and_channel_types_apply_to_one_connection() {
 }
 
 #[test]
-fn a_plus_word_is_modes_or_a_channel_by_what_follows_it() {
+fn a_plus_word_names_no_other_channel_than_the_selected_one() {
     let mut isupport = Isupport::default();
     isupport.apply(&":s 005 me CHANTYPES=#&!+ :are supported".parse().unwrap());
     let wire = |line: &str, selected: Option<&str>| match super::parse_slash_command(
@@ -9174,6 +9174,69 @@ fn a_plus_word_is_modes_or_a_channel_by_what_follows_it() {
     assert_eq!(wire("/mode +i", Some("#review")), "MODE #review +i");
     assert_eq!(wire("/mode +o bob", Some("#review")), "MODE #review +o bob");
     assert_eq!(wire("/mode +m", Some("+review")), "MODE +review +m");
-    assert_eq!(wire("/mode +review +t", Some("#a")), "MODE +review +t");
+    assert_eq!(wire("/mode +i +m", Some("#review")), "MODE #review +i +m");
+    assert_eq!(wire("/mode +Review +t", Some("+review")), "MODE +Review +t");
     assert_eq!(wire("/mode +review", None), "MODE +review");
+    assert_eq!(
+        wire("/part +locked thanks", Some("#review")),
+        "PART #review :+locked thanks"
+    );
+    assert_eq!(
+        wire("/topic +1 to this", Some("#review")),
+        "TOPIC #review :+1 to this"
+    );
+    assert_eq!(
+        wire("/part +review bye", Some("+review")),
+        "PART +review bye"
+    );
+    assert_eq!(wire("/part +locked", None), "PART +locked");
+    assert_eq!(wire("/part #other bye", Some("+review")), "PART #other bye");
+    // Another `+` channel is addressed literally.
+    assert_eq!(wire("/quote MODE +i", Some("#review")), "MODE +i");
+}
+
+/// A `PREFIX` change that makes our role more than voice ends the pending
+/// rejoin to regain operator status.
+#[test]
+fn a_prefix_change_that_promotes_us_cancels_the_pending_rejoin() {
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), |io| {
+        let FakeServerIo { mut socket, reader } = io;
+        let mut lines = reader.lines();
+        while !lines.next().unwrap().unwrap().starts_with("USER ") {}
+        socket
+            .write_all(
+                b":server 001 me :Welcome\r\n:server 005 me PREFIX=(ovY)@+% :are supported\r\n\
+                  :server 376 me :End of MOTD\r\n",
+            )
+            .unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "JOIN #a");
+        // Alone, with a role below voice: a rejoin is now pending, and the
+        // new PREFIX follows before it is due.
+        socket
+            .write_all(
+                b":me!u@h JOIN #a\r\n:server 353 me = #a :%me\r\n:server 366 me #a :End\r\n\
+                  :server 005 me PREFIX=(oYv)@%+ :are supported\r\n",
+            )
+            .unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "MODE #a");
+        // A rejoin also waits for the channel's modes.
+        socket.write_all(b":server 324 me #a +nt\r\n").unwrap();
+        thread::sleep(Duration::from_millis(600));
+        socket.write_all(b"PING :still\r\n").unwrap();
+        let next = lines.next().unwrap().unwrap();
+        assert!(next.starts_with("PONG"), "{next}");
+    });
+    let mut config = ConnectionConfig::tls("127.0.0.1".into(), "me".into(), vec!["#a".into()]);
+    config.port = port;
+    config.use_tls = false;
+    config.regain_ops = true;
+    let mut connection = Connection::connect(config).unwrap();
+    for expected in ["%me", "%me"] {
+        let names = wait_for(&mut connection, |e| matches!(e, Event::Names { .. }));
+        let Event::Names { users, .. } = names else {
+            unreachable!();
+        };
+        assert_eq!(labels(&users), [expected]);
+    }
+    server.join().unwrap();
 }

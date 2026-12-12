@@ -2007,6 +2007,16 @@ fn selected_channel(types: ChanTypes, channel: Option<&str>) -> Result<&str, Str
         .ok_or_else(|| "Select a channel or provide an explicit target.".into())
 }
 
+/// Whether the first word of `/part`, `/topic` or `/mode` names its channel.
+/// A `+` word also reads as modes, a reason or a topic, so with a channel
+/// selected it names only that one; `/quote` addresses another.
+fn names_channel(types: ChanTypes, word: &str, selected: Option<&str>) -> bool {
+    types.is_channel(word)
+        && (!word.starts_with('+')
+            || selected_channel(types, selected)
+                .map_or(true, |selected| selected.eq_ignore_ascii_case(word)))
+}
+
 fn split_word(value: &str) -> (&str, &str) {
     match value.find(char::is_whitespace) {
         Some(index) => (&value[..index], value[index..].trim_start()),
@@ -2149,7 +2159,7 @@ fn parse_slash_command(
         }
         "PART" | "TOPIC" => {
             let (first, remainder) = split_word(rest);
-            let (channel, body) = if types.is_channel(first) {
+            let (channel, body) = if names_channel(types, first, selected) {
                 (first, remainder)
             } else {
                 (selected_channel(types, selected)?, rest)
@@ -2180,14 +2190,8 @@ fn parse_slash_command(
             ))
         }
         "MODE" => {
-            let (first, remainder) = split_word(rest);
-            // With `+` in `CHANTYPES`, `+i` is both a mode string and a
-            // channel name: it is modes for the selected channel unless mode
-            // letters follow it.
-            let modes = first.starts_with('+')
-                && !remainder.starts_with(['+', '-'])
-                && selected.is_some_and(|name| types.is_channel(name));
-            let wire = if types.is_channel(first) && !modes {
+            let (first, _) = split_word(rest);
+            let wire = if names_channel(types, first, selected) {
                 format!("MODE {rest}")
             } else {
                 format!("MODE {} {rest}", selected_channel(types, selected)?)
@@ -4205,8 +4209,7 @@ impl Worker {
         modes::observe(message, &self.modes_per_line);
         self.accounts.isupport(message);
         let mapping_before = self.isupport.casemapping;
-        let prefixes_before = self.isupport.prefixes.clone();
-        self.isupport.apply(message);
+        let prefix_changed = self.isupport.apply(message);
         self.chantypes.set(self.isupport.chantypes);
         let announced = self.isupport.casemapping;
         if announced != mapping_before {
@@ -4221,9 +4224,17 @@ impl Worker {
             }
             self.emit(Event::CaseMapping(announced)).await?;
         }
-        if self.isupport.prefixes != prefixes_before {
-            for (channel, users) in self.roster.members.relist(&self.isupport.prefixes) {
+        if prefix_changed {
+            // One channel at a time: its list, then what the regain logic
+            // makes of our role in it now.
+            for channel in self.roster.members.listed_channels() {
+                let prefixes = &self.isupport.prefixes;
+                let Some(users) = self.roster.members.names_end(&channel, prefixes) else {
+                    continue;
+                };
+                let steps = self.regain_summary(&channel, false);
                 self.emit(Event::Names { channel, users }).await?;
+                self.apply_regain(steps).await?;
             }
         }
         if let Some(update) = advertised_filehost(message)
