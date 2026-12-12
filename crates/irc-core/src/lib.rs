@@ -779,16 +779,24 @@ impl NickLenCache {
     }
 }
 
-/// The `NICKLEN` a RPL_ISUPPORT line announces; `-NICKLEN` withdraws it
-/// (`Some(0)`). An unparsable value is ignored.
-fn advertised_nicklen(message: &IrcMessage) -> Option<usize> {
+/// The tokens of an `RPL_ISUPPORT` line: the parameters between our nickname
+/// and the trailing description, which is free text even when it looks like
+/// a token. `None` for other lines.
+fn isupport_tokens(message: &IrcMessage) -> Option<&[String]> {
     let IrcCommand::Response(Response::RPL_ISUPPORT, args) = &message.command else {
         return None;
     };
-    // The first argument is our nickname, the last the trailing text.
-    args.iter()
-        .skip(1)
-        .flat_map(|arg| arg.split_whitespace())
+    Some(
+        args.get(1..args.len().saturating_sub(1))
+            .unwrap_or_default(),
+    )
+}
+
+/// The `NICKLEN` a RPL_ISUPPORT line announces; `-NICKLEN` withdraws it
+/// (`Some(0)`). An unparsable value is ignored.
+fn advertised_nicklen(message: &IrcMessage) -> Option<usize> {
+    isupport_tokens(message)?
+        .iter()
         .filter_map(|token| {
             if token.eq_ignore_ascii_case("-NICKLEN") {
                 Some(0)
@@ -833,14 +841,7 @@ struct FileHostUpdate {
 }
 
 fn advertised_filehost(message: &IrcMessage) -> Option<FileHostUpdate> {
-    let IrcCommand::Response(Response::RPL_ISUPPORT, args) = &message.command else {
-        return None;
-    };
-    // Only the parameters between our nickname and the trailing description
-    // are tokens; the description is free text that may mention one.
-    let tokens = args
-        .get(1..args.len().saturating_sub(1))
-        .unwrap_or_default();
+    let tokens = isupport_tokens(message)?;
     let (mut draft, mut soju) = (None, None);
     for token in tokens {
         let (raw_name, value) = token.split_once('=').unwrap_or((token, ""));
@@ -890,8 +891,7 @@ impl FileHostState {
 }
 
 fn requires_utf8(message: &IrcMessage) -> bool {
-    matches!(&message.command, IrcCommand::Response(Response::RPL_ISUPPORT, args)
-        if args.iter().any(|arg| arg.split_whitespace().any(|token| token == "UTF8ONLY")))
+    isupport_tokens(message).is_some_and(|tokens| tokens.iter().any(|token| token == "UTF8ONLY"))
 }
 
 /// Whether a name is a supported channel target, including IRCnet safe channels.

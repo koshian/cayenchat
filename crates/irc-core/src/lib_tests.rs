@@ -1150,6 +1150,10 @@ fn utf8_only_isupport_is_detected() {
         .parse()
         .unwrap();
     assert!(!requires_utf8(&message));
+    let message: IrcMessage = ":server 005 alice CHANTYPES=# :see UTF8ONLY"
+        .parse()
+        .unwrap();
+    assert!(!requires_utf8(&message));
 }
 
 #[test]
@@ -4018,6 +4022,10 @@ fn nicklen_is_read_from_isupport() {
     assert_eq!(parse(":s 005 me -NICKLEN :are supported"), Some(0));
     assert_eq!(parse(":s 005 me NICKLEN=x :are supported"), None);
     assert_eq!(parse(":s 005 me CHANTYPES=# :are supported"), None);
+    // The trailing description is not a token, even when it reads like one.
+    assert_eq!(parse(":s 005 me NICKLEN=15 :NICKLEN=1"), Some(15));
+    assert_eq!(parse(":s 005 me NICKLEN=15 :see -NICKLEN"), Some(15));
+    assert_eq!(parse(":s 005 me CHANTYPES=# :NICKLEN=1"), None);
 }
 
 /// Whether a client line is the query of a channel's modes sent after a join.

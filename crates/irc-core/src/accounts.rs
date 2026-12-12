@@ -30,7 +30,7 @@ use std::{
     time::Duration,
 };
 
-use irc::proto::{Command as IrcCommand, Message as IrcMessage, Response};
+use irc::proto::{Command as IrcCommand, Message as IrcMessage};
 use tokio::time::Instant;
 
 use cayenchat_model::names::CaseMapping;
@@ -123,11 +123,10 @@ impl Accounts {
     /// Reads the `WHOX` token from RPL_ISUPPORT (and its removal). The token
     /// may carry a value (`WHOX=...`); it is recognized by its name.
     pub(crate) fn isupport(&mut self, message: &IrcMessage) {
-        let IrcCommand::Response(Response::RPL_ISUPPORT, args) = &message.command else {
-            return;
-        };
-        for token in args.iter().skip(1).flat_map(|arg| arg.split_whitespace()) {
-            let name = token.split_once('=').map_or(token, |(name, _)| name);
+        for token in crate::isupport_tokens(message).unwrap_or_default() {
+            let name = token
+                .split_once('=')
+                .map_or(token.as_str(), |(name, _)| name);
             if name.eq_ignore_ascii_case("WHOX") {
                 self.whox = true;
             } else if name.eq_ignore_ascii_case("-WHOX") {
@@ -845,6 +844,15 @@ mod tests {
         assert!(shown(old.unwrap()).is_empty());
         let new = accounts.observe_who(&line(":srv 354 me 1 carla c-acct :Carol"));
         assert_eq!(shown(new.unwrap()), ["carla account=c-acct real=Carol"]);
+    }
+
+    #[test]
+    fn the_trailing_description_does_not_change_whox() {
+        let mut accounts = Accounts::default();
+        accounts.isupport(&line(":srv 005 me CHANTYPES=# :try WHOX"));
+        assert!(!accounts.whox);
+        accounts.isupport(&line(":srv 005 me WHOX :not -WHOX"));
+        assert!(accounts.whox);
     }
 
     #[test]

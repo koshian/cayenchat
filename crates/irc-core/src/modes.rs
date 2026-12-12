@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cayenchat_model::names::CaseMapping;
-use irc::proto::{Command, Message, Response};
+use irc::proto::Message;
 
 /// Modes per `MODE` line when the server announces no `MODES` limit: the
 /// number RFC 2812 and IRCnet allow.
@@ -46,18 +46,12 @@ impl MemberMode {
 /// and for `MODES` without a usable number (a bare `MODES` means the server
 /// sets no fixed limit); either way the default per-line count applies.
 pub(crate) fn announced_limit(message: &Message) -> Option<usize> {
-    let Command::Response(Response::RPL_ISUPPORT, args) = &message.command else {
-        return None;
-    };
-    args.iter()
-        .skip(1)
-        .flat_map(|arg| arg.split_whitespace())
-        .find_map(|token| {
-            let (name, value) = token.split_once('=')?;
-            name.eq_ignore_ascii_case("MODES")
-                .then(|| value.parse().ok().filter(|limit| *limit > 0))
-                .flatten()
-        })
+    crate::isupport_tokens(message)?.iter().find_map(|token| {
+        let (name, value) = token.split_once('=')?;
+        name.eq_ignore_ascii_case("MODES")
+            .then(|| value.parse().ok().filter(|limit| *limit > 0))
+            .flatten()
+    })
 }
 
 /// Remembers the announced limit; 0 means none was announced.
@@ -205,6 +199,9 @@ mod tests {
         assert_eq!(limit(":srv 005 me MODES :are supported"), None);
         assert_eq!(limit(":srv 005 me MODES=0 :are supported"), None);
         assert_eq!(limit(":srv 001 me :MODES=4"), None);
+        // The trailing description is not a token.
+        assert_eq!(limit(":srv 005 me MODES=4 :MODES=1"), Some(4));
+        assert_eq!(limit(":srv 005 me CHANTYPES=# :use MODES=1"), None);
         assert_eq!(effective_limit(0), DEFAULT_MODES_PER_LINE);
         assert_eq!(effective_limit(4), 4);
         assert_eq!(effective_limit(100), MAX_MODES_PER_LINE);
