@@ -52,10 +52,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Every package (Test Build, Beta Release and Release) but FreeBSD's, whose
-  # job sets its own FEATURES, has the experimental translation (llama.cpp,
-  # built with the CMake and C++ compiler of the runner); it is off until the
-  # user turns it on. `isolated` adds test-build.
+  # Every package (Test Build, Beta Release and Release) has the experimental
+  # translation (llama.cpp, built with the CMake and C++ compiler of the runner
+  # or, for FreeBSD, of its VM); it is off until the user turns it on.
+  # `isolated` adds test-build.
   FEATURES: ${{ inputs.isolated && 'cayenchat-ui/translation,cayenchat-ui/test-build' || 'cayenchat-ui/translation' }}
   SUFFIX: ${{ inputs.isolated && '-isolated' || '' }}
   TEST: ${{ inputs.test && 'true' || 'false' }}
@@ -652,12 +652,12 @@ jobs:
           path: ${{ env.PACKAGE }}.zip
           if-no-files-found: error
 
-  # Built in a FreeBSD VM the way ci.yml's freebsd-check is (a cross build
-  # does not work), without the translation, whose llama.cpp build script
-  # rejects FreeBSD (D098, #1377). The binary is checked in the VM; the
-  # archive is made outside it. freebsd-15-check then checks the same archive
-  # on FreeBSD 15, so the workflow (and the release built on it) fails if it
-  # does not run there.
+  # A build for FreeBSD 14, made in a FreeBSD VM the way ci.yml's
+  # freebsd-check is (a cross build does not work), with the translation
+  # engine linked statically. The binary is checked in the VM; the archive is
+  # made outside it. freebsd-15-check then checks the same archive on FreeBSD
+  # 15, so the workflow (and the release built on it) fails if it does not
+  # run there.
   freebsd-x86_64:
     name: Package FreeBSD x86_64
     if: inputs.platform == 'all' || inputs.platform == 'freebsd-x86_64'
@@ -669,7 +669,6 @@ jobs:
       package: ${{ steps.package.outputs.package }}
       sha256: ${{ steps.package.outputs.sha256 }}
     env:
-      FEATURES: ${{ inputs.isolated && 'cayenchat-ui/test-build' || '' }}
       # The packages of the libraries the binary links, sorted. The VM step
       # fails unless they are exactly what `ldd` resolves, so README.txt
       # never names a package the binary does not use or misses one.
@@ -712,7 +711,15 @@ jobs:
       # The target directory stays outside the synced sources, so only the
       # binary, copied to freebsd-out/, comes back. `translate --help` runs
       # the binary up to its argument parsing, which needs no display.
+      # The GGML_* variables keep the x86-64 baseline, as in the Linux job.
       - name: Build and check in a FreeBSD VM
+        env:
+          GGML_SSE42: "OFF"
+          GGML_AVX: "OFF"
+          GGML_AVX2: "OFF"
+          GGML_BMI2: "OFF"
+          GGML_FMA: "OFF"
+          GGML_F16C: "OFF"
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           # Use the oldest supported FreeBSD 14 release as the ABI baseline.
@@ -721,7 +728,7 @@ jobs:
           # Fat LTO (the dist profile) needs more than the default 6 GB.
           mem: "12288"
           copyback: true
-          envs: BUILD_PROFILE FEATURES LINKED_PKGS
+          envs: BUILD_PROFILE FEATURES LINKED_PKGS GGML_SSE42 GGML_AVX GGML_AVX2 GGML_BMI2 GGML_FMA GGML_F16C
           prepare: |
             # Use rustup's toolchain so its host binaries match this VM.
             pkg install -y curl ca_root_nss pkgconf cmake libxcb libxkbcommon wayland fontconfig freetype2
@@ -779,16 +786,16 @@ jobs:
           cp assets/linux/cayenchat.desktop assets/icons/cayenchat.svg "$PACKAGE/"
           cp LICENSE THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES.html "$PACKAGE/"
           cp -R licenses "$PACKAGE/licenses"
-          # Written here, not read from the ref, so that older refs can be
-          # packaged too, and with the package list the VM step checked.
+          # Written here, not read from the ref, with the package list the VM
+          # step checked.
           cat > "$PACKAGE/README.txt" <<EOF_README
           CayenChat for FreeBSD x86_64 (${PACKAGE})
 
-          Built on FreeBSD 14.4 as the supported FreeBSD 14 ABI baseline. The
-          same binary is checked on FreeBSD 15.1. It has not yet been tried on a
-          real FreeBSD machine; please report what you find at
-          https://github.com/koshian/cayenchat/issues
-          The local translation is not included (it does not build on FreeBSD yet).
+          This is a build for FreeBSD 14, made on FreeBSD 14.4. It has not been
+          confirmed to work on a real FreeBSD machine; please report what you
+          find at https://github.com/koshian/cayenchat/issues
+          The experimental local translation is included, off until you turn it
+          on, and runs on the CPU.
 
           1. Install the packages it needs (as root):
 

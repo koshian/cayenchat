@@ -149,8 +149,9 @@ cross `cargo check` does not work (the C dependencies such as aws-lc need a
 FreeBSD toolchain). `--all-features` includes the translation engine (D098,
 #1377), and the job also builds `cayenchat-translate`'s tests with the `llama`
 feature, so llama.cpp is compiled and linked against FreeBSD's libc++. It runs
-no tests and builds no package, and nobody has started the app or translated
-on a real FreeBSD, so do not claim more than that it builds.
+no tests and builds no package (`package.yml` does, see "FreeBSD package"
+below). The app's GUI is not started in CI, and nobody has confirmed it or the
+translation on a real FreeBSD, so do not claim more than that it builds.
 
 The "Dependency advisories" job runs `cargo deny check advisories` against
 the RustSec database on every pull request and push, whatever changed, since
@@ -426,12 +427,13 @@ with HEIF Image Extensions and HEVC Video Extensions, unzip it and run
 `run-heic-test.cmd`; it runs the `heic::` tests, the ignored ones included, and
 `test result: ok` means they passed. Without the extensions the ignored test
 fails with `WIC reads HEIC here`.
-Every package (Test Build, Beta Release and Release) but FreeBSD's is built
+Every package (Test Build, Beta Release and Release) is built
 with the `translation` feature (#1169, #1177, D098), so the experimental local
 translation can be turned on in those platforms, with or without
 `isolated`. It stays off until the user turns it on, and the model is not in
 the package. llama.cpp is built with the CMake and C++ compiler already on the
-runners. On Windows ARM64 the pinned llama.cpp needs `GGML_NATIVE` with MSVC,
+runners (for FreeBSD, the base system's compiler and `cmake` in its VM). On
+Windows ARM64 the pinned llama.cpp needs `GGML_NATIVE` with MSVC,
 and its build script turns that on only for `target-cpu=native`, which would
 tune the binary to the runner's CPU. The package build therefore passes
 `RUSTFLAGS=-C target-cpu=native -C target-cpu=generic` (the build script sees
@@ -453,8 +455,8 @@ Windows) ggml enables AVX, AVX2, BMI2, FMA and F16C by default even without
 `GGML_NATIVE`, so the jobs set `GGML_SSE42`, `GGML_AVX`, `GGML_AVX2`,
 `GGML_BMI2`, `GGML_FMA` and `GGML_F16C` to `OFF`: the translation then runs on
 any x86-64 CPU, as the rest of the binary does, but more slowly. `ci.yml` keeps
-`target-cpu=native` for the runner's own tests. Only FreeBSD is built without
-the translation, since llama.cpp's build script rejects it (#1377).
+`target-cpu=native` for the runner's own tests. The FreeBSD job sets the same
+`GGML_*` variables and passes them into its VM.
 It only has a read-only token and publishes nothing, so the beta is
 unaffected. Link the run and the commit SHA in the PR or issue; downloading
 an artifact needs a signed-in GitHub account. It,
@@ -470,9 +472,11 @@ asset GitHub stores under a different name.
 assets that are not in `dist/` (for example a previous version's `.deb`), so the
 release only holds the latest build and is never empty if an upload fails.
 
-The FreeBSD package (`freebsd-x86_64`, #1410) is built in a FreeBSD 14.4 VM
-the way the CI check is (`vmactions/freebsd-vm`, rustup's toolchain). FreeBSD
-14.4 is currently the oldest supported 14.x release. Keep using the oldest
+The FreeBSD package (`freebsd-x86_64`, #1410) is a build for FreeBSD 14, made
+in a FreeBSD 14.4 VM the way the CI check is (`vmactions/freebsd-vm`, rustup's
+toolchain). The 15.1 check below covers only loading and argument parsing, and
+no real FreeBSD machine has confirmed either release, so do not claim more.
+FreeBSD 14.4 is currently the oldest supported 14.x release. Keep using the oldest
 supported 14.x release as it changes, and move the build baseline to 15 only
 after FreeBSD 14 support ends (2028-11-30).
 The uploaded archive is then unpacked by a second job (`freebsd-15-check`)
@@ -482,8 +486,10 @@ gives two VMs on one runner the same SSH alias, so the second would reach
 the first. That job checks the VM's version and that the binary's SHA-256 is
 the one the build job packaged. A failure there fails the workflow, so the
 beta and releases do not publish. The build uses
-`cargo build --profile "$BUILD_PROFILE" --locked` and only `test-build` for
-`isolated`. Cargo's target directory is kept outside the synced sources, so
+`cargo build --profile "$BUILD_PROFILE" --locked` with the `FEATURES` of the
+other packages; the translation engine is linked statically (no backend
+modules), runs on the CPU and needs no library package of its own (libc++ is
+in the base system). Cargo's target directory is kept outside the synced sources, so
 `copyback` brings back the binary alone. In the VM the job checks that the
 binary is a FreeBSD x86-64 ELF, prints `ldd`, and fails unless the packages
 of the libraries it needs directly (`readelf` NEEDED, resolved by `ldd`, owner
@@ -498,7 +504,8 @@ baseline. The archive is made outside the VM:
 directory of that name with `cayenchat`, `locales/`, the `.deb`'s desktop file
 and SVG icon, the license files below and `README.txt`, which the job writes
 with the package list and the unpack, start and menu steps (written there, not
-read from the ref, so older refs can be packaged too). README.md repeats the
+read from the ref). A ref from before #1377 does not build for FreeBSD, since
+its llama.cpp rejects the target. README.md repeats the
 package list; change it with `LINKED_PKGS`. `THIRD_PARTY_LICENSES.html` is
 generated on the Linux runner (cargo-about reads only the metadata) with
 `--target x86_64-unknown-freebsd`, which replaces `about.toml`'s targets. The VM
@@ -753,8 +760,8 @@ Build inherits it.
 The notices of the dependency crates are one more file, `THIRD_PARTY_LICENSES.html`,
 installed beside the others. `package.yml` generates it in each job with
 `cargo about generate --locked --manifest-path crates/ui/Cargo.toml about.hbs`
-with the same `--features` as the build (`FEATURES`, so every package but
-FreeBSD's lists `llama-cpp-2` and `llama-cpp-sys-2`; llama.cpp's own MIT notice is
+with the same `--features` as the build (`FEATURES`, so every package
+lists `llama-cpp-2` and `llama-cpp-sys-2`; llama.cpp's own MIT notice is
 `licenses/LLAMA-CPP-MIT.txt`, whose text `about.hbs` also prints at the end
 of the file, since llama.cpp is not a Rust crate)
 (cargo-about, installed at a pinned version like cargo-deb) and it is not
