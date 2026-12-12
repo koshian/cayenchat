@@ -6221,19 +6221,24 @@ never used unless the user chooses it. `auto` and `gpu` both ask the
 say. `auto` means "a GPU when one can be used, else the CPU" and the CPU
 running is not a problem; with `gpu` a CPU that runs instead is shown as a
 fallback (warning colour). The value is machine specific, so a settings
-import leaves it at the default.
+import keeps this computer's value (the CPU when it has none).
 
 `translation::Translations` keeps the choice and applies it to the one shared
 `Translator` — to the one that exists (`Translator::set_device`, next request,
 nothing running is cancelled) and to the one made later — so received messages,
 the translation window, translate and send, the copy helper and `cayenslate`
 all follow it. An external server ignores it. The settings window shows the
-device a loaded model actually uses (`Translator::active_device`, read from the
-chat window when the row is drawn: `NotLoaded`, `Cpu`, `Gpu`, `FellBack`). The
-chat window asks the settings window to redraw when a received message's
-translation ends; the other uses show the current state the next time the row
-is drawn (the tab is shown or the window is redrawn). This is an accepted
-limitation: no timer polls the translator. The row is offered where a model is
+device a loaded model actually uses (`Translator::active_device`, read when the
+row is drawn): `NotLoaded`, `Cpu`, `Gpu`, `FellBack` (the GPU was tried for the
+loaded model and failed, `Translator::fell_back_to_cpu`; shown with `gpu`
+only) and `GpuNext` (`gpu` was chosen while the CPU runs: the next translation
+tries it). Which use loaded the model does not matter: the translator tells
+the chat window when the loaded model or its device changes
+(`Translator::on_device_change`, also on idle release), and the chat window
+redraws the settings window, so no use has its own redraw and nothing polls.
+Applying the settings again with the same choice leaves the translator alone,
+so a recorded GPU failure is kept and the model is not loaded again to retry
+the GPU; only changing the choice retries. The row is offered where a model is
 installed; a build without the engine shows only the "no engine" note, and a
 build without a GPU module always runs on the CPU, which `auto` reports as the
 CPU running and `gpu` as a fallback.

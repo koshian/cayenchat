@@ -140,6 +140,22 @@ struct Shared {
     /// [`Loaded`] itself. Not in `queue`: the worker drops a model while it
     /// holds that lock.
     active: Mutex<Option<(ModelId, Device)>>,
+    /// Called (on the worker thread, with no lock held) whenever `active`
+    /// changes: a model loaded, fell back or was dropped.
+    changed: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl Shared {
+    fn notify_changed(&self) {
+        let hook = self
+            .changed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
 
 /// Translates in the background. Cheap to create: nothing runs and nothing is
@@ -252,6 +268,7 @@ impl Translator {
                 queue: Mutex::default(),
                 wake: Condvar::new(),
                 active: Mutex::default(),
+                changed: Mutex::default(),
             }),
             directory,
             loader: Arc::new(Mutex::new(Some((loader, idle)))),
@@ -279,6 +296,27 @@ impl Translator {
     /// CPU after a GPU fell back; `None` while nothing is loaded.
     pub fn active_device(&self) -> Option<(ModelId, Device)> {
         *self.shared.active.lock().unwrap()
+    }
+
+    /// Whether the loaded model runs on the CPU because its GPU load failed
+    /// (not because the CPU was chosen, or the GPU was not tried yet).
+    pub fn fell_back_to_cpu(&self) -> bool {
+        let Some((model, Device::Cpu)) = self.active_device() else {
+            return false;
+        };
+        self.shared
+            .queue
+            .lock()
+            .unwrap()
+            .gpu_failed
+            .contains(&model)
+    }
+
+    /// Calls `hook` on the worker thread whenever the loaded model or the
+    /// device it runs on changes (loaded, fell back, dropped). It must not
+    /// block or call back into this translator.
+    pub fn on_device_change(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.shared.changed.lock().unwrap() = Some(Arc::new(hook));
     }
 
     /// The file of `model` is going away: what waits for it or runs with it
@@ -516,18 +554,20 @@ struct Loaded<'a> {
 }
 
 /// What [`Translator::active_device`] reads, for as long as this lives.
-struct Active<'a>(&'a Mutex<Option<(ModelId, Device)>>);
+struct Active<'a>(&'a Shared);
 
 impl<'a> Active<'a> {
-    fn new(cell: &'a Mutex<Option<(ModelId, Device)>>, model: ModelId, device: Device) -> Self {
-        *cell.lock().unwrap() = Some((model, device));
-        Self(cell)
+    fn new(shared: &'a Shared, model: ModelId, device: Device) -> Self {
+        *shared.active.lock().unwrap() = Some((model, device));
+        shared.notify_changed();
+        Self(shared)
     }
 }
 
 impl Drop for Active<'_> {
     fn drop(&mut self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.0.active.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.0.notify_changed();
     }
 }
 
@@ -576,7 +616,7 @@ fn translate<'a>(
             model,
             device: active,
             backend: loaded,
-            _active: Active::new(&shared.active, model, active),
+            _active: Active::new(shared, model, active),
             _slot: slot,
         });
     }
@@ -623,7 +663,7 @@ fn translate<'a>(
             model,
             device: Device::Cpu,
             backend: cpu_backend,
-            _active: Active::new(&shared.active, model, Device::Cpu),
+            _active: Active::new(shared, model, Device::Cpu),
             _slot: slot_guard,
         });
         let cpu_backend = &mut backend.as_mut().expect("CPU fallback loaded").backend;
@@ -1207,6 +1247,29 @@ mod tests {
         translator.release_then(M, move || tx.send(()).unwrap());
         rx.recv().unwrap();
         assert_eq!(translator.active_device(), None);
+    }
+
+    #[test]
+    fn a_failed_gpu_is_told_apart_from_a_cpu_that_was_chosen_and_changes_are_announced() {
+        let memory = memory();
+        memory.no_gpu.store(true, Ordering::SeqCst);
+        let translator = Translator::with_loader(named(memory.clone(), None), IDLE_UNLOAD);
+        let (tx, rx) = mpsc::channel();
+        translator.on_device_change(move || {
+            let _ = tx.send(());
+        });
+        // The CPU chosen: nothing failed.
+        assert_eq!(ask_model(&translator, "a", None), Ok("0.8b>a".into()));
+        assert!(!translator.fell_back_to_cpu());
+        assert!(rx.try_recv().is_ok(), "the load is announced");
+        // The GPU chosen while the CPU runs: not tried yet, so no fallback.
+        translator.set_device(Device::Gpu);
+        assert!(!translator.fell_back_to_cpu());
+        // Tried at the next request, failed, and remembered.
+        assert_eq!(ask_model(&translator, "a", None), Ok("0.8b>a".into()));
+        assert!(translator.fell_back_to_cpu());
+        assert_eq!(translator.active_device(), Some((M, Device::Cpu)));
+        assert!(rx.try_recv().is_ok(), "the fallback is announced");
     }
 
     #[test]

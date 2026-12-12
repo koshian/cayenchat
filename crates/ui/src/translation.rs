@@ -361,6 +361,12 @@ impl Translations {
     /// exists, which takes it with its next request, and to the one made
     /// later. Nothing that runs is cancelled.
     pub(crate) fn set_device(&mut self, device: TranslationDevice) {
+        // Applying other settings again must not make the worker forget that
+        // the GPU failed (the model would load again to try it): only a
+        // change of the choice does.
+        if self.device == device {
+            return;
+        }
         self.device = device;
         if let Some(translator) = &self.translator {
             translator.set_device(engine_device(device));
@@ -369,12 +375,11 @@ impl Translations {
 
     /// What the settings show about where the local model runs.
     pub(crate) fn device_status(&self) -> DeviceStatus {
-        let running = self
-            .translator
-            .as_ref()
-            .and_then(|translator| translator.active_device())
-            .map(|(_, device)| device);
-        DeviceStatus::of(self.device, running)
+        let Some(translator) = &self.translator else {
+            return DeviceStatus::NotLoaded;
+        };
+        let running = translator.active_device().map(|(_, device)| device);
+        DeviceStatus::of(self.device, running, translator.fell_back_to_cpu())
     }
 
     /// The API key of the server was saved (for the address `key_url`) or
@@ -673,17 +678,22 @@ pub(crate) enum DeviceStatus {
     NotLoaded,
     Cpu,
     Gpu,
-    /// A GPU was asked for and the CPU runs.
+    /// A GPU was asked for, was tried and could not be used: the CPU runs.
     FellBack,
+    /// The GPU was chosen while the CPU runs: the next translation tries it.
+    GpuNext,
 }
 
 impl DeviceStatus {
-    fn of(choice: TranslationDevice, running: Option<Device>) -> Self {
+    /// `fell_back`: the worker saw the GPU load fail (not merely a CPU run).
+    /// With "auto", running on the CPU is ordinary and never a fallback.
+    fn of(choice: TranslationDevice, running: Option<Device>, fell_back: bool) -> Self {
         match running {
             None => Self::NotLoaded,
             Some(Device::Gpu) => Self::Gpu,
-            Some(Device::Cpu) if choice == TranslationDevice::Cpu => Self::Cpu,
-            Some(Device::Cpu) => Self::FellBack,
+            Some(Device::Cpu) if choice != TranslationDevice::Gpu => Self::Cpu,
+            Some(Device::Cpu) if fell_back => Self::FellBack,
+            Some(Device::Cpu) => Self::GpuNext,
         }
     }
 }
@@ -746,11 +756,38 @@ impl ChatWindow {
     }
 
     /// The shared translator of every use, for the backend of the settings.
-    pub(crate) fn shared_translator(&mut self, cx: &App) -> Option<Arc<Translator>> {
-        self.translation.translator(|server| match server {
-            Some(server) => Some(server_translator(server, cx)),
-            None => Some(Translator::new(Self::translation_directory()?)),
-        })
+    pub(crate) fn shared_translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>> {
+        let mut changes = None;
+        let translator = self.translation.translator(|server| {
+            let translator = match server {
+                Some(server) => server_translator(server, cx),
+                None => Translator::new(Self::translation_directory()?),
+            };
+            // Whatever the use that loads, drops or falls back the model, the
+            // settings window shows it: one notice from the worker instead
+            // of one redraw per use.
+            let (sender, receiver) = futures_channel::mpsc::unbounded();
+            translator.on_device_change(move || {
+                let _ = sender.unbounded_send(());
+            });
+            changes = Some(receiver);
+            Some(translator)
+        });
+        if let Some(mut changes) = changes {
+            cx.spawn(async move |this, cx| {
+                use futures_util::StreamExt as _;
+                while changes.next().await.is_some() {
+                    if this
+                        .update(cx, |this, cx| this.refresh_settings(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        translator
     }
 
     /// Applies the switch and the target of the saved settings, and notes
@@ -969,9 +1006,6 @@ impl ChatWindow {
         if self.translation.finish(key, token, result) {
             self.redraw_translations(&[key], cx);
         }
-        // The model may have just loaded, or fallen back to the CPU: the
-        // settings show where it runs.
-        self.refresh_settings(cx);
     }
 
     /// The cross of a translated row.
@@ -1236,13 +1270,21 @@ mod device_tests {
     fn the_status_names_what_runs_and_a_fallback() {
         use DeviceStatus::*;
         use TranslationDevice as Choice;
-        assert_eq!(DeviceStatus::of(Choice::Gpu, None), NotLoaded);
-        assert_eq!(DeviceStatus::of(Choice::Cpu, Some(Device::Cpu)), Cpu);
-        assert_eq!(DeviceStatus::of(Choice::Gpu, Some(Device::Gpu)), Gpu);
-        assert_eq!(DeviceStatus::of(Choice::Auto, Some(Device::Gpu)), Gpu);
-        // No GPU could be used: the CPU runs and it is said.
-        assert_eq!(DeviceStatus::of(Choice::Gpu, Some(Device::Cpu)), FellBack);
-        assert_eq!(DeviceStatus::of(Choice::Auto, Some(Device::Cpu)), FellBack);
+        let cpu = Some(Device::Cpu);
+        assert_eq!(DeviceStatus::of(Choice::Gpu, None, false), NotLoaded);
+        assert_eq!(DeviceStatus::of(Choice::Cpu, cpu, false), Cpu);
+        assert_eq!(DeviceStatus::of(Choice::Gpu, Some(Device::Gpu), false), Gpu);
+        assert_eq!(
+            DeviceStatus::of(Choice::Auto, Some(Device::Gpu), false),
+            Gpu
+        );
+        // A GPU was asked for and failed: the CPU runs and it is said.
+        assert_eq!(DeviceStatus::of(Choice::Gpu, cpu, true), FellBack);
+        // Chosen while the CPU runs, not tried yet: no fallback is claimed.
+        assert_eq!(DeviceStatus::of(Choice::Gpu, cpu, false), GpuNext);
+        // "Auto" on the CPU is ordinary, with or without a failed GPU.
+        assert_eq!(DeviceStatus::of(Choice::Auto, cpu, true), Cpu);
+        assert_eq!(DeviceStatus::of(Choice::Auto, cpu, false), Cpu);
     }
 
     #[test]

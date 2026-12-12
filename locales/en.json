@@ -1324,6 +1324,7 @@
   "translation_device_in_use_cpu": "Running on the CPU.",
   "translation_device_in_use_gpu": "Running on the GPU.",
   "translation_device_in_use_fell_back": "No GPU could be used, so the CPU runs.",
+  "translation_device_in_use_gpu_next": "Running on the CPU. The GPU is tried with the next translation.",
   "translation_server_privacy": "The text you translate (received messages, drafts in Translate and Send, and text given to the translation window, the copy shortcut or cayenslate) is sent to this server.",
   "translation_server_url": "Server address",
   "translation_server_url_placeholder": "https://example.com/v1",

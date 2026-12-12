@@ -1324,6 +1324,7 @@
   "translation_device_in_use_cpu": "CPU で動いています。",
   "translation_device_in_use_gpu": "GPU で動いています。",
   "translation_device_in_use_fell_back": "GPU を使えなかったため、CPU で動いています。",
+  "translation_device_in_use_gpu_next": "CPU で動いています。次の翻訳で GPU を試します。",
   "translation_server_privacy": "翻訳する文章（受信メッセージ、翻訳して送信の下書き、翻訳ウインドウ・コピーのショートカット・cayenslate に渡した文章）は、このサーバへ送信されます。",
   "translation_server_url": "サーバのアドレス",
   "translation_server_url_placeholder": "https://example.com/v1",

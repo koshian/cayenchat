@@ -617,6 +617,7 @@ impl SettingsWindow {
                         DeviceStatus::Cpu => Key::TranslationDeviceInUseCpu,
                         DeviceStatus::Gpu => Key::TranslationDeviceInUseGpu,
                         DeviceStatus::FellBack => Key::TranslationDeviceInUseFellBack,
+                        DeviceStatus::GpuNext => Key::TranslationDeviceInUseGpuNext,
                     });
                     let palette = settings_theme::palette(cx);
                     let color = if status == DeviceStatus::FellBack {
