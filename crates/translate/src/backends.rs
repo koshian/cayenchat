@@ -57,8 +57,9 @@ pub(crate) fn expected_key() -> Option<&'static str> {
 
 static DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-/// Sets the trusted directory instead of the default (`backends` next to the
-/// executable). Only the first call before the engine starts counts.
+/// Sets the trusted directory instead of the default of the installation
+/// (`default_directory`). Only the first call before the engine starts
+/// counts.
 pub fn set_directory(directory: PathBuf) {
     let _ = DIRECTORY.set(directory);
 }
@@ -70,8 +71,7 @@ pub(crate) fn directory() -> Result<PathBuf, String> {
         Some(directory) => directory.clone(),
         None => {
             let exe = std::env::current_exe().map_err(|e| format!("executable path: {e}"))?;
-            let parent = exe.parent().ok_or("executable has no directory")?;
-            parent.join("backends")
+            default_directory(&exe).ok_or("executable has no directory")?
         }
     };
     // The files are checked and then handed to the loader by this very path;
@@ -81,6 +81,20 @@ pub(crate) fn directory() -> Result<PathBuf, String> {
         return Err("backend directory is not an absolute path".into());
     }
     Ok(directory)
+}
+
+/// Where an installation keeps the modules of the executable `exe`: `backends`
+/// beside it. A macOS app bundle keeps them in `Contents/Resources/backends`,
+/// because everything in `Contents/MacOS` has to be signed code and the
+/// manifest is not.
+fn default_directory(exe: &Path) -> Option<PathBuf> {
+    let parent = exe.parent()?;
+    if cfg!(target_os = "macos") && parent.ends_with("Contents/MacOS") {
+        return parent
+            .parent()
+            .map(|contents| contents.join("Resources/backends"));
+    }
+    Some(parent.join("backends"))
 }
 
 /// A module whose file matched the manifest.
@@ -312,6 +326,22 @@ mod tests {
         );
         let modules = verify(dir.path(), KEY).unwrap();
         assert_eq!(names(&modules), ["libggml-cpu-x.so", "libggml-vulkan.so"]);
+    }
+
+    #[test]
+    fn the_default_directory_follows_the_installation_layout() {
+        assert_eq!(
+            default_directory(Path::new("/usr/bin/cayenchat")),
+            Some("/usr/bin/backends".into())
+        );
+        let bundled = default_directory(Path::new("/A/B.app/Contents/MacOS/CayenChat"));
+        let expected = if cfg!(target_os = "macos") {
+            "/A/B.app/Contents/Resources/backends"
+        } else {
+            "/A/B.app/Contents/MacOS/backends"
+        };
+        assert_eq!(bundled, Some(expected.into()));
+        assert_eq!(default_directory(Path::new("/")), None);
     }
 
     #[test]

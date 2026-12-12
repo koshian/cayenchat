@@ -6165,7 +6165,9 @@ shared libraries, and loading one runs its code. When `ggml_backend_reg_count()`
 is 0, the engine therefore does not let `LlamaBackend::init` search for modules
 (it would look at the executable's and the current directory). It loads, before
 `init`, only the files that match `manifest.json` in one trusted directory
-(`backends` next to the executable; `set_backend_directory` overrides it), each
+(`backends` next to the executable, or `Contents/Resources/backends` of a macOS
+app bundle, whose `Contents/MacOS` may only hold signed code, #1480;
+`set_backend_directory` overrides it), each
 by `ggml_backend_load`:
 
 - The manifest's `key` must equal the key of the build, which is
@@ -6195,7 +6197,8 @@ new layout when it builds shared libraries, and because the CPU is a module
 too: a build with it needs a verified CPU module, or no module is loaded and
 the local engine reports an `Error::Engine`. The default `llama` build stays
 statically linked, so the CPU always translates and nothing is searched or
-loaded. The Linux x86_64 package (#1469) turns the cfg on together with the manifest,
+loaded. The Linux x86_64 (#1469) and macOS ARM64 (#1480) packages turn the cfg
+on together with the manifest,
 the key and a build layout the binding accepts; settings are #1468. The check
 does not cover someone who can write to the trusted directory after it; the
 directory belongs to the installation. Windows ARM64 stays statically linked: the cfg adds no dependency there. The
