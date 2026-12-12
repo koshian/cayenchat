@@ -1216,6 +1216,19 @@ fn filehost_isupport_tracks_both_spellings_and_withdrawals() {
         read(":srv 005 alice NETWORK=Sample :see draft/FILEHOST=https://docs.example/u for help"),
         None
     );
+    // The parser leaves the separating space on the 13th token and joins
+    // any tokens after it into the same parameter (#1493).
+    for tail in ["", " NETWORK=Sample"] {
+        assert_eq!(
+            read(&format!(
+                ":srv 005 alice A B C D E F G H I J K L draft/FILEHOST=https://files.example/u{tail} :are supported\r\n"
+            )),
+            Some(FileHostUpdate {
+                draft: Some(Some("https://files.example/u".into())),
+                soju: None
+            })
+        );
+    }
     // A URI that is not HTTPS counts as no endpoint for that spelling.
     assert_eq!(
         read(

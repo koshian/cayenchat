@@ -842,7 +842,9 @@ fn advertised_filehost(message: &IrcMessage) -> Option<FileHostUpdate> {
         .get(1..args.len().saturating_sub(1))
         .unwrap_or_default();
     let (mut draft, mut soju) = (None, None);
-    for token in tokens {
+    // The parser can leave spaces in the 14th parameter: the separator before
+    // the description, or further tokens of a server that sends more than 13.
+    for token in tokens.iter().flat_map(|arg| arg.split(' ')) {
         let (raw_name, value) = token.split_once('=').unwrap_or((token, ""));
         let (removed, name) = raw_name
             .strip_prefix('-')
