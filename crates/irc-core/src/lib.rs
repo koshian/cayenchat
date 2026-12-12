@@ -1273,10 +1273,12 @@ pub enum ChannelActivityKind {
         to: String,
     },
     ModeChanged {
-        /// The display text; arguments may be hidden or wrongly paired.
+        /// The display text in the received form (`+ooo a b c`); every
+        /// argument is hidden when a channel key is set or cleared.
         modes: String,
         /// The `+o`/`-o`/`+v`/`-v` changes whose targets are certain; empty
-        /// when the mode string cannot be paired with its arguments.
+        /// when the mode string cannot be paired with its arguments by the
+        /// server's `CHANMODES` and `PREFIX`.
         privileges: Vec<PrivilegeChange>,
         /// Inside an IRCv3 history batch.
         replayed: bool,
@@ -1468,91 +1470,77 @@ async fn diagnostic(events: &EventSender, started: Instant, message: impl Into<S
 
 const REDACTED_KEY: &str = "[redacted]";
 
-/// `modes` with every argument hidden when they set or clear a channel key.
-/// The parser pairs arguments with modes by its own table (a `-l` takes one),
-/// so in `-l+k key` the key lands on the limit; hiding only the key's own
-/// argument cannot be trusted.
-fn redact_key_modes(modes: &[Mode<ChannelMode>]) -> Vec<Mode<ChannelMode>> {
-    if !modes.iter().any(|mode| {
+/// The words of a `MODE` after the channel, as received: `+ooo a b c`, not
+/// the parser's `+o+o+o a b c`. When a mode sets or clears a channel key every
+/// argument is hidden: which one is the key depends on the server's
+/// `CHANMODES`, and the parser pairs by its own table (in `-l+k key` the key
+/// lands on the limit), so hiding only the key's own argument cannot be
+/// trusted. Transcript and display share this, so neither shows a key.
+fn mode_words(modes: &[Mode<ChannelMode>]) -> Vec<String> {
+    let hide = modes.iter().any(|mode| {
         matches!(
             mode,
             Mode::Plus(ChannelMode::Key, _) | Mode::Minus(ChannelMode::Key, _)
         )
-    }) {
-        return modes.to_vec();
+    });
+    let mut letters = String::new();
+    let mut sign = None;
+    let mut arguments = Vec::new();
+    for mode in modes {
+        if let Mode::Extra(argument) = mode {
+            arguments.push(if hide {
+                REDACTED_KEY.to_owned()
+            } else {
+                argument.clone()
+            });
+            continue;
+        }
+        let (new_sign, mode, argument) = match mode {
+            Mode::Plus(mode, argument) => (Some('+'), mode, argument),
+            Mode::Minus(mode, argument) => (Some('-'), mode, argument),
+            Mode::NoPrefix(mode) => (None, mode, &None),
+            Mode::Extra(_) => continue,
+        };
+        if new_sign != sign || new_sign.is_none() {
+            letters.extend(new_sign);
+            sign = new_sign;
+        }
+        letters.push_str(&mode.to_string());
+        arguments.extend(argument.as_ref().map(|argument| {
+            if hide {
+                REDACTED_KEY.to_owned()
+            } else {
+                argument.clone()
+            }
+        }));
     }
-    modes
-        .iter()
-        .map(|mode| match mode {
-            Mode::Plus(m, Some(_)) => Mode::Plus(m.clone(), Some(REDACTED_KEY.into())),
-            Mode::Minus(m, Some(_)) => Mode::Minus(m.clone(), Some(REDACTED_KEY.into())),
-            other => other.clone(),
-        })
-        .collect()
+    if letters.is_empty() {
+        return Vec::new();
+    }
+    let mut words = vec![letters];
+    words.extend(arguments);
+    words
 }
 
 /// The operator and voice changes of a `MODE`, for the conversation log.
 ///
-/// The parser pairs arguments with modes by its own table, which is wrong
-/// for a `-l` (no argument) and unknown for other letters, so the arguments
-/// it consumed (in order) are paired again here. Only modes whose argument
-/// count is the same on every server are understood; any other letter, a
-/// missing argument or an argument left over makes the whole line
-/// untrusted and yields nothing. `h`, `a` and `q` mean different things per
-/// server (`PREFIX`), so they are not privileges here.
-fn privilege_changes(modes: &[Mode<ChannelMode>]) -> Vec<PrivilegeChange> {
-    let mut flags = Vec::new();
-    let mut arguments = Vec::new();
-    for mode in modes {
-        let (granted, mode, argument) = match mode {
-            Mode::Plus(mode, argument) => (true, mode, argument),
-            Mode::Minus(mode, argument) => (false, mode, argument),
-            Mode::NoPrefix(_) => return Vec::new(),
-        };
-        flags.push((granted, mode));
-        arguments.extend(argument);
-    }
-    let mut arguments = arguments.into_iter();
-    let mut changes = Vec::new();
-    for (granted, mode) in flags {
-        let takes_argument = match mode {
-            ChannelMode::Oper
-            | ChannelMode::Voice
-            | ChannelMode::Ban
-            | ChannelMode::Exception
-            | ChannelMode::InviteException
-            | ChannelMode::Key => true,
-            ChannelMode::Limit => granted,
-            ChannelMode::InviteOnly
-            | ChannelMode::Moderated
-            | ChannelMode::RegisteredOnly
-            | ChannelMode::Secret
-            | ChannelMode::ProtectedTopic
-            | ChannelMode::NoExternalMessages => false,
-            _ => return Vec::new(),
-        };
-        let target = if takes_argument {
-            match arguments.next() {
-                Some(target) => Some(target),
-                None => return Vec::new(),
-            }
-        } else {
-            None
-        };
-        if let (ChannelMode::Oper | ChannelMode::Voice, Some(target)) = (mode, target)
-            && !target.is_empty()
-        {
-            changes.push(PrivilegeChange {
-                granted,
-                mode: if *mode == ChannelMode::Oper { 'o' } else { 'v' },
-                target: target.clone(),
-            });
-        }
-    }
-    if arguments.next().is_some() {
-        return Vec::new();
-    }
+/// `changes` comes from [`chanmodes::ChannelModes::changes`], which pairs the
+/// arguments by the server's `CHANMODES` and `PREFIX`; a line it could not
+/// understand yields nothing. `h`, `a` and `q` mean different things per
+/// server, so only `o` and `v` are privileges here.
+fn privilege_changes(changes: Option<Vec<chanmodes::ModeChange>>) -> Vec<PrivilegeChange> {
     changes
+        .into_iter()
+        .flatten()
+        .filter_map(|change| match (change.letter, change.argument) {
+            (mode @ ('o' | 'v'), Some(target)) if !target.is_empty() => Some(PrivilegeChange {
+                granted: change.granted,
+                mode,
+                target,
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Mode arguments as separate words (`MODE` after the target, or
@@ -1572,7 +1560,9 @@ fn redact_mode_words(words: &[String]) -> Option<Vec<String>> {
 fn without_channel_key(message: &IrcMessage) -> Option<IrcMessage> {
     let command = match &message.command {
         IrcCommand::ChannelMODE(channel, modes) => {
-            IrcCommand::ChannelMODE(channel.clone(), redact_key_modes(modes))
+            let mut words = vec![channel.clone()];
+            words.extend(mode_words(modes));
+            IrcCommand::Raw("MODE".into(), words)
         }
         IrcCommand::Raw(verb, args)
             if verb.eq_ignore_ascii_case("MODE")
@@ -4541,6 +4531,7 @@ impl Worker {
             &self.client,
             &mut self.roster,
             &mut self.replay,
+            &self.channel_modes,
             self.casemapping,
             &self.current_nick,
             message,
@@ -5031,6 +5022,7 @@ impl RosterTracker {
 
     fn clear_mode_targets(&mut self, channel: &str, modes: &[Mode<irc::proto::mode::ChannelMode>]) {
         for mode in modes {
+            // `Mode::Extra` is skipped: the library's role update ignores it too.
             if let Mode::Plus(_, Some(nickname)) | Mode::Minus(_, Some(nickname)) = mode {
                 self.renamed_roles
                     .remove(&(channel.to_owned(), nickname.to_lowercase()));
@@ -5299,6 +5291,7 @@ fn translate_message(
     client: &Client,
     roster: &mut RosterTracker,
     replay: &mut replay::ReplayTracker,
+    channel_modes: &chanmodes::ChannelModes,
     casemapping: CaseMapping,
     current_nick: &str,
     message: IrcMessage,
@@ -5378,12 +5371,8 @@ fn translate_message(
             channel: channel.clone(),
             actor: actor.clone().unwrap_or_else(|| "server".into()),
             kind: ChannelActivityKind::ModeChanged {
-                modes: redact_key_modes(modes)
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                privileges: privilege_changes(modes),
+                modes: mode_words(modes).join(" "),
+                privileges: privilege_changes(channel_modes.changes(modes)),
                 // Only a history batch: a server's own live line has no
                 // user mask but is not a replay.
                 replayed: replay.in_history_batch(&message),

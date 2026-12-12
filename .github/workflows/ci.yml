@@ -5,6 +5,16 @@ on:
     branches: [master, gpui-kit-migration]
   pull_request:
     branches: [master, gpui-kit-migration]
+  # The final checks: ghwatch starts this on an approved pull request's head
+  # branch, and it runs every job (scripts/ci-jobs.sh --all).
+  workflow_dispatch:
+
+# A new push to a pull request cancels the run of the head it replaced, and a
+# new final check run on a branch the one before it. Pushes to master all run;
+# pull request runs and final check runs do not cancel each other.
+concurrency:
+  group: ci-${{ github.event_name == 'push' && github.run_id || format('{0}-{1}', github.event_name, github.head_ref || github.ref_name) }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions:
   contents: read
@@ -13,9 +23,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Pull requests run only the jobs their changed paths can affect, so a
-  # Linux-only or documentation-only change does not wait for Windows and macOS
-  # (scripts/ci-jobs.sh). Pushes to master run everything for the beta.
+  # Pull requests run only the Linux jobs their changed paths can affect
+  # (scripts/ci-jobs.sh); Windows, macOS and FreeBSD wait for the final checks
+  # ghwatch starts once a pull request is approved. Pushes to master run
+  # everything for the beta.
   # gpui-kit-migration is the GPUI migration's integration branch (#1081); it
   # gets the same checks until it is merged into master.
   changes:

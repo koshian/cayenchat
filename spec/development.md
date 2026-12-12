@@ -244,21 +244,28 @@ reports as usual:
   moves. `rustybuzz` and `ttf-parser` parse font files, which are the user's
   installed fonts and embedded fonts, not network data.
 
-On pull requests, CI runs only the jobs the changed paths can affect
+On pull requests, CI runs only the Linux jobs the changed paths can affect
 (`scripts/ci-jobs.sh`): documentation (`*.md`, `spec/`, `.claude/`,
-`licenses/`) runs nothing, `scripts/check-windows-subsystem.ps1` runs only
-the Windows jobs, and the E2E scripts run only the GUI
-end-to-end test. Any other path, including every vendored crate under
-`vendor/` (`gpui-pre-windows`'s `clipboard_data.rs` is compiled into the `ui`
-tests on every platform), runs every job, so a new file that matters to
-several platforms is covered until the script names it. Pushes to master always
-run every job. The paths come from `git diff` of the checked-out pull request
+`licenses/`) runs nothing, `scripts/check-windows-subsystem.ps1` runs nothing
+(its Windows release check is in the final checks), and the E2E scripts run
+only the GUI end-to-end test. Any other path, including every vendored crate
+under `vendor/` (`gpui-pre-windows`'s `clipboard_data.rs` is compiled into the
+`ui` tests on every platform), runs every Linux job (Linux x86_64, the GUI
+end-to-end test and wasm32), so a new file that matters to several platforms is
+covered until the script names it. Windows, macOS and FreeBSD run once, as the
+final checks: when ghwatch approves a pull request and its Linux checks pass,
+it starts CI on the head branch by `workflow_dispatch`, which runs every job,
+and merges only when those pass too (`github.final_checks_workflow` in
+ghwatch's configuration). This keeps the scarce hosted macOS runners for one
+run per pull request instead of one per push while it is reworked. A new push
+to a pull request cancels the run of the head it replaced. Pushes to master
+always run every job. The paths come from `git diff` of the checked-out pull request
 merge commit against its first parent (renames count as both paths), so they
 always match the commit the other jobs build; `scripts/test-ci-jobs.sh` checks
 the selection and runs in the same job. Platform-specific code under `crates/` is not detected by path
 and runs everywhere.
 
-The separate `wasm32 model and app` job runs whenever the normal build matrix
+The separate `wasm32 model and app` job runs whenever the Linux build job
 runs, including `crates/model/`, `crates/app/` and workspace Cargo manifest /
 lockfile changes. It checks only those two crates with
 `wasm32-unknown-unknown`; it does not claim that the GPUI UI builds or runs in a
