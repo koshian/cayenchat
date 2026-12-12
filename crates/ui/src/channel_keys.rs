@@ -80,9 +80,8 @@ pub struct KeyPrompt {
 }
 
 /// The channels of a plain `/join #a,#b` (no key given), or `None` for any
-/// other form of the command, which is sent as typed. `is_channel` is the
-/// connection's rule for a channel name.
-pub fn plain_join_channels(text: &str, is_channel: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+/// other form of the command, which is sent as typed.
+pub fn plain_join_channels(text: &str) -> Option<Vec<String>> {
     let mut words = text.strip_prefix('/')?.split_whitespace();
     if !words.next()?.eq_ignore_ascii_case("join") {
         return None;
@@ -92,8 +91,11 @@ pub fn plain_join_channels(text: &str, is_channel: impl Fn(&str) -> bool) -> Opt
         return None;
     }
     let channels: Vec<String> = channels.split(',').map(str::to_owned).collect();
-    (channels.len() <= MAX_JOIN_CHANNELS && channels.iter().all(|name| is_channel(name)))
-        .then_some(channels)
+    (channels.len() <= MAX_JOIN_CHANNELS
+        && channels
+            .iter()
+            .all(|name| cayenchat_irc_core::valid_channel(name)))
+    .then_some(channels)
 }
 
 /// Gives `config` the saved keys read for it (`read_stored_keys`). A saved

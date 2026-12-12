@@ -887,8 +887,9 @@ fn requires_utf8(message: &IrcMessage) -> bool {
 /// The prefix alone (`#`) is a name too: some servers allow it, and whether a
 /// name exists is the server's decision.
 ///
-/// This is the rule before a server says otherwise (`CHANTYPES`); a
-/// connected server's own is [`Connection::is_channel`].
+/// This is the rule for a channel name typed in a command or a setting. What
+/// a connected server sends and the selected channel follow its `CHANTYPES`
+/// ([`Connection::is_channel`]).
 pub fn valid_channel(value: &str) -> bool {
     ChanTypes::default().is_channel(value)
 }
@@ -2015,16 +2016,6 @@ fn selected_channel(types: ChanTypes, channel: Option<&str>) -> Result<&str, Str
         .ok_or_else(|| "Select a channel or provide an explicit target.".into())
 }
 
-/// Whether the first word of `/part`, `/topic` or `/mode` names its channel.
-/// A `+` word also reads as modes, a reason or a topic, so with a channel
-/// selected it names only that one; `/quote` addresses another.
-fn names_channel(types: ChanTypes, word: &str, selected: Option<&str>) -> bool {
-    types.is_channel(word)
-        && (!word.starts_with('+')
-            || selected_channel(types, selected)
-                .map_or(true, |selected| selected.eq_ignore_ascii_case(word)))
-}
-
 fn split_word(value: &str) -> (&str, &str) {
     match value.find(char::is_whitespace) {
         Some(index) => (&value[..index], value[index..].trim_start()),
@@ -2167,7 +2158,7 @@ fn parse_slash_command(
         }
         "PART" | "TOPIC" => {
             let (first, remainder) = split_word(rest);
-            let (channel, body) = if names_channel(types, first, selected) {
+            let (channel, body) = if valid_channel(first) {
                 (first, remainder)
             } else {
                 (selected_channel(types, selected)?, rest)
@@ -2182,7 +2173,7 @@ fn parse_slash_command(
         }
         "KICK" => {
             let (first, remainder) = split_word(rest);
-            let (channel, nick_and_reason) = if types.is_channel(first) {
+            let (channel, nick_and_reason) = if valid_channel(first) {
                 (first, remainder)
             } else {
                 (selected_channel(types, selected)?, rest)
@@ -2199,7 +2190,7 @@ fn parse_slash_command(
         }
         "MODE" => {
             let (first, _) = split_word(rest);
-            let wire = if names_channel(types, first, selected) {
+            let wire = if valid_channel(first) {
                 format!("MODE {rest}")
             } else {
                 format!("MODE {} {rest}", selected_channel(types, selected)?)
@@ -2221,12 +2212,11 @@ fn parse_slash_command(
             }
             let channel = if channel.is_empty() {
                 selected_channel(types, selected)?
-            } else {
+            } else if valid_channel(channel) {
                 channel
-            };
-            if !types.is_channel(channel) {
+            } else {
                 return Err("Invalid invite channel.".into());
-            }
+            };
             checked_command(IrcCommand::INVITE(nickname.into(), channel.into()))
         }
         // Goes through the worker so the reason defaults to the configured
@@ -2682,7 +2672,8 @@ impl Connection {
     /// Sends `JOIN channel [key]`. The key is a secret: it is validated here,
     /// and the transcript shows `[redacted]` for it.
     pub fn join_channel(&self, channel: &str, key: Option<&str>) -> Result<(), String> {
-        if !self.is_channel(channel) {
+        // A typed name, which the server decides on, or one it sent.
+        if !valid_channel(channel) && !self.is_channel(channel) {
             return Err("Invalid channel name.".into());
         }
         if key.is_some_and(|key| !valid_channel_key(key)) {

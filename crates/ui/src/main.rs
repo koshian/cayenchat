@@ -288,9 +288,8 @@ fn channel_activity_text(actor: &str, kind: ChannelActivityKind) -> String {
     }
 }
 
-/// The names a typed `/join` command lists; none for any other command.
-/// Which of them are channels is the server's `CHANTYPES`
-/// ([`ChatWindow::join_targets`]).
+/// The valid channel names a typed `/join` command lists; none for any other
+/// command.
 fn join_command_channels(command: &str) -> Vec<&str> {
     let mut words = command.split_whitespace();
     if !words
@@ -301,7 +300,12 @@ fn join_command_channels(command: &str) -> Vec<&str> {
     }
     words
         .next()
-        .map(|channels| channels.split(',').collect())
+        .map(|channels| {
+            channels
+                .split(',')
+                .filter(|name| valid_channel(name))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -2128,19 +2132,6 @@ impl ChatWindow {
                 || valid_channel(name),
                 |connection| connection.is_channel(name),
             )
-    }
-
-    /// The channels of a plain `/join` typed on `network`, whose saved keys
-    /// are used.
-    fn plain_join_channels(&self, network: NetworkId, text: &str) -> Option<Vec<String>> {
-        channel_keys::plain_join_channels(text, |name| self.is_channel(network, name))
-    }
-
-    /// The channels a typed `/join` command names, as `network` reads them.
-    fn join_targets<'a>(&self, network: NetworkId, command: &'a str) -> Vec<&'a str> {
-        let mut channels = join_command_channels(command);
-        channels.retain(|name| self.is_channel(network, name));
-        channels
     }
 
     fn own_nickname(&self, network: NetworkId) -> Option<&str> {
@@ -4444,7 +4435,7 @@ impl ChatWindow {
     /// Remembers the channels of a `/join` command just sent, so a refusal of
     /// one that has no conversation yet can still be shown. Bounded.
     fn note_join_request(&mut self, network: NetworkId, command: &str) {
-        for channel in self.join_targets(network, command) {
+        for channel in join_command_channels(command) {
             self.note_join(network, channel, false);
         }
     }
@@ -4460,14 +4451,13 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let channels = self.join_targets(network, command);
-        if channels.is_empty() {
+        if join_command_channels(command).is_empty() {
             return;
         }
         let casemapping = self.state.casemapping(network);
         let mut joined = None;
         let mut waiting = std::collections::HashSet::new();
-        for channel in channels {
+        for channel in join_command_channels(command) {
             match self
                 .state
                 .channel_id(network, channel)
@@ -4865,11 +4855,7 @@ impl ChatWindow {
         let nickname = prompt.nickname.clone();
         // A channel list without a key joins with the saved keys.
         let plain_join = matches!(kind, MemberPromptKind::Join)
-            .then(|| {
-                channel_keys::plain_join_channels(&format!("/join {}", value.trim()), |name| {
-                    self.is_channel(network, name)
-                })
-            })
+            .then(|| channel_keys::plain_join_channels(&format!("/join {}", value.trim())))
             .flatten();
         let result = if let Some(channels) = &plain_join {
             self.join_channels(network, channels, cx)
@@ -6845,7 +6831,7 @@ impl ChatWindow {
                 connection.is_some()
                     && self.state.status(*network) == Some(&ConnectionStatus::Registered)
             })
-            .and_then(|network| Some((network, self.plain_join_channels(network, text)?)))
+            .zip(channel_keys::plain_join_channels(text))
         {
             // Joins with the saved keys; `/join #c key` is sent as typed.
             self.join_channels(network, &channels, cx)
@@ -6873,7 +6859,7 @@ impl ChatWindow {
         if result.is_ok() {
             // A plain `/join` was noted when it was sent, with its keys.
             if let Some(network) = network {
-                if self.plain_join_channels(network, text).is_none() {
+                if channel_keys::plain_join_channels(text).is_none() {
                     self.note_join_request(network, text);
                 }
                 self.note_join_switch(network, text, window, cx);

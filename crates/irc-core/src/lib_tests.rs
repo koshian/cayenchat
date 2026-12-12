@@ -9192,42 +9192,41 @@ fn isupport_ranks_and_channel_types_apply_to_one_connection() {
     server.join().unwrap();
 }
 
+/// The words of a command are read with the fixed rule, whatever the server
+/// announced; the selected channel is one by the server's `CHANTYPES`.
 #[test]
-fn a_plus_word_names_no_other_channel_than_the_selected_one() {
+fn a_plus_word_in_a_command_is_not_a_channel() {
     let mut isupport = Isupport::default();
     isupport.apply(&":s 005 me CHANTYPES=#&!+ :are supported".parse().unwrap());
-    let wire = |line: &str, selected: Option<&str>| match super::parse_slash_command(
-        isupport.chantypes,
-        line,
-        selected,
-    )
-    .unwrap()
-    {
-        Outgoing::Raw(message) => message.to_string().trim_end().to_owned(),
-        _ => panic!("not a raw command"),
+    let parse = |line: &str, selected: Option<&str>| {
+        super::parse_slash_command(isupport.chantypes, line, selected).map(
+            |outgoing| match outgoing {
+                Outgoing::Raw(message) => message.to_string().trim_end().to_owned(),
+                _ => panic!("not a raw command"),
+            },
+        )
     };
-    assert_eq!(wire("/mode +i", Some("#review")), "MODE #review +i");
-    assert_eq!(wire("/mode +o bob", Some("#review")), "MODE #review +o bob");
-    assert_eq!(wire("/mode +m", Some("+review")), "MODE +review +m");
-    assert_eq!(wire("/mode +i +m", Some("#review")), "MODE #review +i +m");
-    assert_eq!(wire("/mode +Review +t", Some("+review")), "MODE +Review +t");
-    assert_eq!(wire("/mode +review", None), "MODE +review");
-    assert_eq!(
-        wire("/part +locked thanks", Some("#review")),
-        "PART #review :+locked thanks"
-    );
-    assert_eq!(
-        wire("/topic +1 to this", Some("#review")),
-        "TOPIC #review :+1 to this"
-    );
-    assert_eq!(
-        wire("/part +review bye", Some("+review")),
-        "PART +review bye"
-    );
-    assert_eq!(wire("/part +locked", None), "PART +locked");
-    assert_eq!(wire("/part #other bye", Some("+review")), "PART #other bye");
-    // Another `+` channel is addressed literally.
-    assert_eq!(wire("/quote MODE +i", Some("#review")), "MODE +i");
+    for (line, selected, wire) in [
+        (
+            "/part +locked thanks",
+            "#review",
+            "PART #review :+locked thanks",
+        ),
+        ("/topic +1 to this", "#review", "TOPIC #review :+1 to this"),
+        ("/mode +i", "#review", "MODE #review +i"),
+        ("/kick +x", "#review", "KICK #review +x"),
+        ("/part bye", "+review", "PART +review bye"),
+        ("/topic", "+review", "TOPIC +review"),
+        ("/mode +m", "+review", "MODE +review +m"),
+        ("/kick bob", "+review", "KICK +review bob"),
+        ("/invite bob", "+review", "INVITE bob +review"),
+        ("/part #other bye", "+review", "PART #other bye"),
+        ("/quote MODE +i", "#review", "MODE +i"),
+    ] {
+        assert_eq!(parse(line, Some(selected)).as_deref(), Ok(wire), "{line}");
+    }
+    assert!(parse("/part +locked", None).is_err());
+    assert!(parse("/invite bob +locked", Some("#review")).is_err());
 }
 
 /// A `PREFIX` change that makes our role more than voice ends the pending

@@ -658,17 +658,15 @@ at the first end of the MOTD. `irc-core/src/isupport.rs` holds what
 (`-TOKEN` puts the default back). Both start from the defaults on each
 connection. `CHANTYPES` is limited to `#&+!`, the types `irc-proto` reads as a
 channel `MODE`; the default is `#&!`, and `Connection::is_channel` answers the UI
-with the server's set, an empty one meaning no channel. Where no server value
-can be known (configured auto-join names, settings), the defaults apply, and
-all four types to the keys given for auto-join names. Only the parameters of a
-005 between our nickname and the trailing description are tokens, and their
-`\xHH` escapes are read (ASCII only).
-
-With `+` in `CHANTYPES`, the first word of `/part`, `/topic` or `/mode` that
-starts with `+` could be a channel, a part reason, a topic or a mode string.
-With a channel selected it names a channel only when it is that channel, so
-what is typed never changes or leaves another one; `/quote` addresses another
-`+` channel, and with no channel selected the word is the channel.
+with the server's set, an empty one meaning no channel. That set decides what
+received messages, member lists and channel state (the selected channel
+included) are about. Words typed in slash commands and configured auto-join
+names use the fixed `#&!` (`valid_channel`), so a `+` word is a part reason, a
+topic or a mode string: select a `+` channel or use `/quote` to act on it. A
+typed `/join +name` is sent as written, without a saved key. The keys given to
+a connection may name any of the four types. Only the parameters of a 005
+between our nickname and the trailing description are tokens, and their `\xHH`
+escapes are read (ASCII only).
 
 `PREFIX` pairs role letters with `NAMES` symbols and gives their order; without
 it `NAMES` symbols are read as `~&@%+` but only `o` and `v` are paired in a
