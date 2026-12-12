@@ -2339,3 +2339,45 @@ fn switching_back_to_this_computer_uses_the_local_model_again(cx: &mut TestAppCo
     assert!(matches!(answer, Err(Reason::NoModel | Reason::Unavailable)));
     assert_eq!(server.count(), 1);
 }
+
+#[gpui::test]
+fn the_device_of_the_settings_reaches_the_one_translator_every_use_shares(cx: &mut TestAppContext) {
+    use crate::translation::DeviceStatus;
+    use cayenchat_storage::TranslationDevice;
+    use cayenchat_translate::Device;
+    use cayenchat_translate::ipc::Command;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let settings = settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off);
+    let (chat, cx) = open_chat(cx, settings.clone(), calls);
+    let device = |chat: &Entity<ChatWindow>, cx: &mut VisualTestContext| {
+        chat.update(cx, |chat, cx| {
+            let translator = chat.shared_translator(cx).unwrap();
+            (translator.device(), chat.translation.device_status())
+        })
+    };
+    // The CPU until the settings say otherwise, also for a translator made
+    // before any change.
+    assert_eq!(device(&chat, cx), (Device::Cpu, DeviceStatus::NotLoaded));
+    for (choice, wanted) in [
+        (TranslationDevice::Gpu, Device::Gpu),
+        (TranslationDevice::Auto, Device::Gpu),
+        (TranslationDevice::Cpu, Device::Cpu),
+    ] {
+        let mut experimental = settings.experimental.clone();
+        experimental.translation_device = choice;
+        chat.update(cx, |chat, cx| {
+            chat.apply_translation_settings(&experimental, cx);
+            // This test has no model files: put the "ready" state back.
+            chat.translation.force_ready();
+        });
+        assert_eq!(device(&chat, cx).0, wanted, "{choice:?}");
+        // A use that is not the window's own (here `cayenslate`) loads on the
+        // device the settings name, and the settings can read it.
+        ipc_answer(&chat, Command::Translate(ipc_request("こんにちは")), cx).unwrap();
+        let status = device(&chat, cx).1;
+        match wanted {
+            Device::Cpu => assert_eq!(status, DeviceStatus::Cpu),
+            Device::Gpu => assert_eq!(status, DeviceStatus::Gpu),
+        }
+    }
+}

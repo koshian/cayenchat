@@ -19,7 +19,8 @@ use cayenchat_storage::{
     ChannelNumberModifier, DEFAULT_LINE_HEIGHT_PERCENT, LinuxDisplay, MAX_BACKGROUND_BLUR_RADIUS,
     MAX_LINE_HEIGHT_PERCENT, MIN_BACKGROUND_BLUR_RADIUS, MIN_LINE_HEIGHT_PERCENT, MIN_PANE_OPACITY,
     MIN_URL_TOOLTIP_OPACITY, NoticeKey, SendKey, Settings, TextKeyTheme, ThemeMode,
-    TranslateSendKey, TranslationBackend, TranslationModel, TranslationTarget, UnreadLogPosition,
+    TranslateSendKey, TranslationBackend, TranslationDevice, TranslationModel, TranslationTarget,
+    UnreadLogPosition,
 };
 use gpui::{prelude::*, *};
 
@@ -583,6 +584,29 @@ pub(crate) const EXPERIMENTAL_TRANSLATION_BACKEND: &[Item] = &[Item::select(
     ],
 )
 .hint(Key::TranslationBackendHint)];
+
+/// Where the local model runs (#1468): shown only for the local model and in
+/// a build with the engine. The device the model actually uses is its own row
+/// (`translation_settings`).
+pub(crate) const EXPERIMENTAL_TRANSLATION_DEVICE: &[Item] = &[Item::select(
+    "translation-device",
+    Key::TranslationDevice,
+    &[
+        option!(
+            Key::TranslationDeviceCpu,
+            experimental.translation_device = TranslationDevice::Cpu
+        ),
+        option!(
+            Key::TranslationDeviceAuto,
+            experimental.translation_device = TranslationDevice::Auto
+        ),
+        option!(
+            Key::TranslationDeviceGpu,
+            experimental.translation_device = TranslationDevice::Gpu
+        ),
+    ],
+)
+.hint(Key::TranslationDeviceHint)];
 
 /// The external server's address and model ID (#1390). Kept as typed
 /// (trimmed); whether the address can be used is said below them and
