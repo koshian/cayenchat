@@ -108,15 +108,21 @@ for n in llama ggml ggml-base; do
   ln -s "lib$n.so.1.0.0" "$OUT/lib/lib$n.so.1"
   ln -s "lib$n.so.1" "$OUT/lib/lib$n.so"
 done
-echo a > "$OUT/backends/libggml-cpu-x64.so"
-echo b > "$OUT/backends/libggml-cpu-haswell.so"
+variants=$(cat linux-x86_64-cpu-variants.txt)
+for v in $variants; do
+  echo "$v" > "$OUT/backends/libggml-cpu-$v.so"
+done
 expect pass "collect a complete build" ./collect.sh "$OUT" "$KEY1" "$WORK/pkg"
 [ -f "$WORK/pkg/lib/libllama.so.1" ] && [ ! -L "$WORK/pkg/lib/libllama.so.1" ] || { echo "FAIL: soname file"; FAILED=1; }
-[ "$(jq -r '.modules | length' "$WORK/pkg/backends/manifest.json")" = 2 ] || { echo "FAIL: collected modules"; FAILED=1; }
+[ "$(jq -r '.modules | length' "$WORK/pkg/backends/manifest.json")" = "$(wc -w <<<"$variants")" ] \
+  || { echo "FAIL: collected modules"; FAILED=1; }
 [ "$(jq -r '.key' "$WORK/pkg/backends/manifest.json")" = "$KEY1" ] || { echo "FAIL: collected key"; FAILED=1; }
-rm "$OUT/backends"/*cpu*
-expect fail "collect without a CPU module" ./collect.sh "$OUT" "$KEY1" "$WORK/pkg2"
-echo a > "$OUT/backends/libggml-cpu-x64.so"
+for v in $variants; do
+  mv "$OUT/backends/libggml-cpu-$v.so" "$WORK/kept.so"
+  expect fail "collect without the $v CPU module" ./collect.sh "$OUT" "$KEY1" "$WORK/pkg2"
+  mv "$WORK/kept.so" "$OUT/backends/libggml-cpu-$v.so"
+done
+expect pass "collect the restored build" ./collect.sh "$OUT" "$KEY1" "$WORK/pkg2"
 rm "$OUT/lib/libllama.so.1"
 expect fail "collect without a library" ./collect.sh "$OUT" "$KEY1" "$WORK/pkg3"
 
