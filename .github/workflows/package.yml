@@ -114,6 +114,37 @@ jobs:
       # GGML_NATIVE, so the translation would stop with SIGILL on a CPU
       # without them. They are turned off to keep the x86-64 baseline of the
       # rest of the binary (the build script forwards GGML_* variables).
+      # The translation is built with llama.cpp's dynamic backends (D121): the
+      # CPU is a module too, so the package carries the CPU modules, their
+      # manifest and the checksums of this very build, and the app is given the
+      # key the manifest must repeat. No SDK or other module is built here;
+      # the optional ones come from a separate manual workflow.
+      - name: Compute the backend key
+        env:
+          GGML_SSE42: "OFF"
+          GGML_AVX: "OFF"
+          GGML_AVX2: "OFF"
+          GGML_BMI2: "OFF"
+          GGML_FMA: "OFF"
+          GGML_F16C: "OFF"
+        run: |
+          set -euo pipefail
+          ./scripts/backends/llama-source.sh > llama-source.env
+          set -a; . ./llama-source.env; set +a
+          export TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+          export IMAGE="$ImageOS-$ImageVersion"
+          export CXX_VERSION="$(c++ -dumpfullversion)"
+          export PROFILE="$BUILD_PROFILE"
+          export GGML_FLAGS="$(env | grep '^GGML_' | sort | tr '\n' ',')"
+          ./scripts/backends/package-key.sh > backend-key.txt
+          cat backend-key.txt
+          echo "CAYENCHAT_BACKEND_KEY=$(sed -n 1p backend-key.txt)" >> "$GITHUB_ENV"
+
+      # The app finds its libraries in `../lib/cayenchat` of its directory
+      # (a DT_RPATH, which the libraries inherit) and its modules in the
+      # `backends` directory beside it. `build/deps` is made first because the
+      # binding's build script looks for it under a target directory that
+      # Cargo 1.100's layout puts one level up (D121).
       - name: Build release binary
         env:
           GGML_SSE42: "OFF"
@@ -122,7 +153,23 @@ jobs:
           GGML_BMI2: "OFF"
           GGML_FMA: "OFF"
           GGML_F16C: "OFF"
-        run: cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"}
+          RUSTFLAGS: --cfg cayenchat_dynamic_backends -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$ORIGIN/../lib/cayenchat
+        run: |
+          set -euo pipefail
+          mkdir -p "target/$BUILD_PROFILE/build/deps"
+          cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"} \
+            --message-format=json-render-diagnostics > build-messages.json
+
+      # The libraries and CPU modules come from the build that made the app,
+      # and the package is refused without them.
+      - name: Collect the backend modules
+        run: |
+          set -euo pipefail
+          out=$(jq -rs '[.[] | select(.reason == "build-script-executed" and (.package_id | test("llama-cpp-sys-2"))) | .out_dir] | last // empty' build-messages.json)
+          [ -n "$out" ] || { echo "::error::no llama-cpp-sys-2 build output"; exit 1; }
+          ./scripts/backends/collect.sh "$out" "$CAYENCHAT_BACKEND_KEY" target/backend-package
+          ls -l target/backend-package/lib target/backend-package/backends
+          readelf -d "target/$BUILD_PROFILE/cayenchat" | grep -E 'RPATH|RUNPATH|libllama'
 
       - name: Build Debian package
         shell: bash
@@ -147,6 +194,8 @@ jobs:
           conflicts = "cayenchat-ui"
           assets = [
             ["target/release/cayenchat", "usr/bin/", "755"],
+            ["../../target/backend-package/lib/*", "usr/lib/cayenchat/", "644"],
+            ["../../target/backend-package/backends/*", "usr/bin/backends/", "644"],
             ["../../locales/*.json", "usr/share/cayenchat/locales/", "644"],
             ["../../assets/linux/cayenchat.desktop", "usr/share/applications/", "644"],
             ["../../assets/icons/cayenchat.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],

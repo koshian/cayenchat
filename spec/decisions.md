@@ -6195,7 +6195,7 @@ new layout when it builds shared libraries, and because the CPU is a module
 too: a build with it needs a verified CPU module, or no module is loaded and
 the local engine reports an `Error::Engine`. The default `llama` build stays
 statically linked, so the CPU always translates and nothing is searched or
-loaded. The packaging (#1469) turns the cfg on together with the manifest,
+loaded. The Linux x86_64 package (#1469) turns the cfg on together with the manifest,
 the key and a build layout the binding accepts; settings are #1468. The check
 does not cover someone who can write to the trusted directory after it; the
 directory belongs to the installation. Windows ARM64 stays statically linked: the cfg adds no dependency there. The

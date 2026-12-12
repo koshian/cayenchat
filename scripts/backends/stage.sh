@@ -8,7 +8,8 @@
 # them. A set without a CPU module is refused: with the dynamic backends the
 # CPU is a module too, and the app cannot translate without it.
 #
-# VERIFICATION is what was checked about the modules: build-only,
+# VERIFICATION is what was checked about the modules: same-build (made with
+# the app that loads them), build-only,
 # software-vulkan or real-gpu.
 set -euo pipefail
 
@@ -19,7 +20,7 @@ shift 3
 here=$(cd "$(dirname "$0")" && pwd)
 notice="$here/../../licenses/LLAMA-CPP-MIT.txt"
 [[ $key =~ ^[A-Za-z0-9._:+/@,=\;-]+$ ]] || { echo "stage.sh: bad key" >&2; exit 2; }
-case $verification in build-only | software-vulkan | real-gpu) ;; *) echo "stage.sh: bad verification '$verification'" >&2; exit 2 ;; esac
+case $verification in build-only | same-build | software-vulkan | real-gpu) ;; *) echo "stage.sh: bad verification '$verification'" >&2; exit 2 ;; esac
 [ -f "$notice" ] || { echo "stage.sh: $notice is missing" >&2; exit 1; }
 
 sha256() {
