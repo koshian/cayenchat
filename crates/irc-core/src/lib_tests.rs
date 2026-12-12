@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
 use base64::Engine;
-use cayenchat_model::names::without_rank;
 use std::{
     io::{BufRead, BufReader, Write},
     net::TcpListener,
@@ -2036,8 +2035,8 @@ fn safe_channel_join_names_messages_and_part_round_trip() {
             }
             Some(Event::Names { channel, users }) if users.len() == 2 => {
                 assert_eq!(channel, "!ABCDEtest");
-                assert!(users.contains(&"@alice".into()));
-                assert!(users.contains(&"bob".into()));
+                assert!(users.contains(&member("@alice")));
+                assert!(users.contains(&member("bob")));
                 names = true;
             }
             Some(Event::ChannelMessage {
@@ -2124,7 +2123,7 @@ fn rejoining_after_a_kick_lists_each_member_once() {
     let mut rosters = Vec::new();
     while Instant::now() < deadline && rosters.len() < 2 {
         match connection.try_recv() {
-            Some(Event::Names { users, .. }) => rosters.push(users),
+            Some(Event::Names { users, .. }) => rosters.push(labels(&users)),
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(5)),
         }
@@ -2254,6 +2253,24 @@ fn a_join_burst_sends_only_a_few_mode_queries_until_they_are_answered() {
     server.join().unwrap();
 }
 
+/// A member from an entry as the list shows it, with the usual symbols.
+fn member(entry: &str) -> Member {
+    let nickname = entry.trim_start_matches(['~', '&', '@', '%', '+']);
+    let symbol = entry
+        .chars()
+        .next()
+        .filter(|_| nickname.len() < entry.len());
+    Member {
+        nickname: nickname.to_owned(),
+        symbol,
+        operator: symbol.is_some_and(|symbol| symbol != '+'),
+    }
+}
+
+fn labels(members: &[Member]) -> Vec<String> {
+    members.iter().map(|m| m.label().into_owned()).collect()
+}
+
 /// Applies a member event of `channel` to `list`, the way the application
 /// keeps its member list: NAMES replaces it, the deltas edit it.
 fn follow_members(list: &mut Vec<String>, channel: &str, event: &Event) {
@@ -2261,7 +2278,7 @@ fn follow_members(list: &mut Vec<String>, channel: &str, event: &Event) {
         entry.trim_start_matches(['~', '&', '@', '%', '+'])
     }
     match event {
-        Event::Names { channel: c, users } if c == channel => *list = users.clone(),
+        Event::Names { channel: c, users } if c == channel => *list = labels(users),
         Event::Parted { channel: c } if c == channel => list.clear(),
         Event::MemberJoined {
             channel: c,
@@ -2282,13 +2299,12 @@ fn follow_members(list: &mut Vec<String>, channel: &str, event: &Event) {
                 *entry = format!("{}{to}", &entry[..entry.len() - from.len()]);
             }
         }
-        Event::MemberRole {
-            channel: c,
-            nickname: n,
-            prefix,
-        } if c == channel => {
-            for entry in list.iter_mut().filter(|entry| nickname(entry) == n) {
-                *entry = format!("{}{n}", prefix.map(String::from).unwrap_or_default());
+        Event::MemberRole { channel: c, member } if c == channel => {
+            for entry in list
+                .iter_mut()
+                .filter(|entry| nickname(entry) == member.nickname)
+            {
+                *entry = member.label().into_owned();
             }
         }
         _ => {}
@@ -2440,7 +2456,7 @@ fn member_changes_arrive_as_deltas_and_a_kick_leaves_nothing_behind() {
     {
         match connection.try_recv() {
             Some(Event::Names { channel, mut users }) => {
-                users.sort();
+                users.sort_by_key(|user| user.label().into_owned());
                 seen.push(Event::Names { channel, users });
             }
             Some(event @ (Event::Parted { .. } | Event::Joined { .. })) => seen.push(event),
@@ -2457,7 +2473,7 @@ fn member_changes_arrive_as_deltas_and_a_kick_leaves_nothing_behind() {
             Event::Joined { channel: channel() },
             Event::Names {
                 channel: channel(),
-                users: vec!["@op".into(), "alice".into(), "bob".into(), "me".into()],
+                users: ["@op", "alice", "bob", "me"].map(member).to_vec(),
             },
             Event::MemberJoined {
                 channel: channel(),
@@ -2465,8 +2481,7 @@ fn member_changes_arrive_as_deltas_and_a_kick_leaves_nothing_behind() {
             },
             Event::MemberRole {
                 channel: channel(),
-                nickname: nick("bob"),
-                prefix: Some('@')
+                member: member("@bob"),
             },
             Event::MemberRenamed {
                 channel: channel(),
@@ -2475,13 +2490,11 @@ fn member_changes_arrive_as_deltas_and_a_kick_leaves_nothing_behind() {
             },
             Event::MemberRole {
                 channel: channel(),
-                nickname: nick("alice"),
-                prefix: Some('+')
+                member: member("+alice"),
             },
             Event::MemberRole {
                 channel: channel(),
-                nickname: nick("bobby"),
-                prefix: None
+                member: member("bobby"),
             },
             Event::MemberLeft {
                 channel: channel(),
@@ -2495,7 +2508,7 @@ fn member_changes_arrive_as_deltas_and_a_kick_leaves_nothing_behind() {
             Event::Joined { channel: channel() },
             Event::Names {
                 channel: channel(),
-                users: vec!["dave".into(), "me".into()]
+                users: ["dave", "me"].map(member).to_vec()
             },
             Event::MemberLeft {
                 channel: channel(),
@@ -2840,7 +2853,7 @@ fn local_server_registration_join_receive_and_send() {
                     if let Event::Names { channel, users } = &event {
                         // Extra spaces in NAMES must not become members.
                         assert!(
-                            users.iter().all(|user| !without_rank(user).is_empty()),
+                            users.iter().all(|user| !user.nickname.is_empty()),
                             "empty roster entry in {users:?}"
                         );
                         // The snapshot comes once per end of NAMES.
@@ -9020,8 +9033,7 @@ fn surplus_mode_argument_keeps_renamed_role() {
         feed(":irc MODE #c -o renamed"),
         [Event::MemberRole {
             channel: "#c".into(),
-            nickname: "renamed".into(),
-            prefix: None,
+            member: member("renamed"),
         }]
     );
 }
@@ -9031,7 +9043,9 @@ fn surplus_mode_argument_keeps_renamed_role() {
 /// connection starts again from the defaults.
 #[test]
 fn isupport_ranks_and_channel_types_apply_to_one_connection() {
-    let (port, server) = spawn_fake_server(Duration::from_secs(5), |io| {
+    // The server's 005 waits for the check of what applies before it.
+    let (checked, check) = std::sync::mpsc::channel();
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
         let FakeServerIo {
             mut socket,
             mut reader,
@@ -9048,6 +9062,7 @@ fn isupport_ranks_and_channel_types_apply_to_one_connection() {
             .write_all(b":server CAP * ACK :server-time\r\n")
             .unwrap();
         while read_client_line(&mut reader) != "CAP END" {}
+        check.recv().unwrap();
         socket
             .write_all(
                 b":server 001 alice :Welcome\r\n\
@@ -9063,7 +9078,9 @@ fn isupport_ranks_and_channel_types_apply_to_one_connection() {
                   :server 353 alice = +plus :!@boss +carol alice\r\n\
                   :server 366 alice +plus :End of NAMES\r\n\
                   :carol!u@h PRIVMSG +plus :hi\r\n\
-                  :server MODE +plus +o carol\r\n",
+                  :server MODE +plus +o carol\r\n\
+                  :server 005 alice PREFIX=(Yov)$@+ :are supported\r\n\
+                  :server 005 alice -PREFIX :are supported\r\n",
             )
             .unwrap();
         let _ = reader.read_line(&mut String::new());
@@ -9079,6 +9096,7 @@ fn isupport_ranks_and_channel_types_apply_to_one_connection() {
     config.allow_plaintext_pass = true;
     let mut connection = Connection::connect(config.clone()).unwrap();
     assert!(!connection.is_channel("+plus"));
+    checked.send(()).unwrap();
     wait_for(&mut connection, |e| matches!(e, Event::Registered { .. }));
     let deadline = Instant::now() + Duration::from_secs(5);
     while !connection.is_channel("+plus") {
@@ -9091,9 +9109,9 @@ fn isupport_ranks_and_channel_types_apply_to_one_connection() {
     let Event::Names { channel, mut users } = names else {
         unreachable!();
     };
-    users.sort();
+    users.sort_by_key(|user| user.label().into_owned());
     assert_eq!(channel, "+plus");
-    assert_eq!(users, ["!boss", "+carol", "alice"]);
+    assert_eq!(labels(&users), ["!boss", "+carol", "alice"]);
     wait_for(
         &mut connection,
         |e| matches!(e, Event::ChannelMessage { channel, .. } if channel == "+plus"),
@@ -9103,10 +9121,19 @@ fn isupport_ranks_and_channel_types_apply_to_one_connection() {
         role,
         Event::MemberRole {
             channel: "+plus".into(),
-            nickname: "carol".into(),
-            prefix: Some('@'),
+            member: member("@carol"),
         }
     );
+    // A changed PREFIX lists the members again, and so does withdrawing it.
+    for expected in [["$boss", "@carol", "alice"], ["@boss", "@carol", "alice"]] {
+        let names = wait_for(&mut connection, |e| matches!(e, Event::Names { .. }));
+        let Event::Names { users, .. } = names else {
+            unreachable!();
+        };
+        let mut users = labels(&users);
+        users.sort();
+        assert_eq!(users, expected);
+    }
     connection.disconnect().unwrap();
     server.join().unwrap();
 

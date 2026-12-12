@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use cayenchat_model::names::{CaseMapping, is_rank_symbol};
+use cayenchat_model::{Member, names::CaseMapping};
 use irc::proto::mode::{ChannelMode, Mode};
 use irc::proto::{Command, Message, Response};
 
@@ -202,19 +202,18 @@ impl Prefixes {
         self.highest(held).is_some_and(|at| self.above_voice(at))
     }
 
-    /// The symbol a member is shown with: that of the highest rank held. One
-    /// a nickname could start with is replaced by `@` or `+`, so the entry
-    /// still splits into rank and nickname.
+    /// The symbol a member is shown with: that of the highest rank held.
     pub(crate) fn symbol(&self, held: Ranks) -> Option<char> {
-        let at = self.highest(held)?;
-        let (_, symbol) = self.ranks()[at];
-        Some(if is_rank_symbol(symbol) {
-            symbol
-        } else if self.above_voice(at) {
-            '@'
-        } else {
-            '+'
-        })
+        self.highest(held).map(|at| self.ranks()[at].1)
+    }
+
+    /// `nickname` with the ranks `held`, as the member list takes it.
+    pub(crate) fn member(&self, nickname: &str, held: Ranks) -> Member {
+        Member {
+            nickname: nickname.to_owned(),
+            symbol: self.symbol(held),
+            operator: self.is_privileged(held),
+        }
     }
 }
 
@@ -427,10 +426,12 @@ mod tests {
         assert!(!prefixes.is_privileged(ranks("v")));
         // A symbol the server does not announce is part of the nickname.
         assert_eq!(prefixes.parse_entry("~bob").unwrap().0, "~bob");
-        // `^` can start a nickname: the rank is shown as `@` instead.
+        // A symbol a nickname could start with stays apart from the name.
         let prefixes = after(&["PREFIX=(qov)^@+"]).prefixes;
         let (nick, held) = prefixes.parse_entry("^carol").unwrap();
-        assert_eq!((nick, prefixes.symbol(held)), ("carol", Some('@')));
+        assert_eq!((nick, prefixes.symbol(held)), ("carol", Some('^')));
+        let member = prefixes.member(nick, held);
+        assert_eq!((member.label().as_ref(), member.operator), ("^carol", true));
     }
 
     #[test]

@@ -658,10 +658,14 @@ at the first end of the MOTD. `irc-core/src/isupport.rs` holds what
 (`-TOKEN` puts the default back). Both start from the defaults on each
 connection. `CHANTYPES` is limited to `#&+!`, the types `irc-proto` reads as a
 channel `MODE`; the default is `#&!`, and `Connection::is_channel` answers the UI
-with the server's set. Where no server value can be known (configured auto-join
-names, settings), the defaults or all four types apply. `PREFIX` pairs role
-letters with `NAMES` symbols and gives their order; without it `NAMES` symbols
-are read as `~&@%+` but only `o` and `v` are paired in a `MODE`.
+with the server's set, an empty one meaning no channel. Where no server value
+can be known (configured auto-join names, settings), the defaults apply, and
+all four types to the keys given for auto-join names. A `/mode` whose first word
+starts with `+` sets modes on the selected channel unless mode letters follow
+it, since with `+` in `CHANTYPES` the word could also be a channel.
+`PREFIX` pairs role letters with `NAMES` symbols and gives their order; without
+it `NAMES` symbols are read as `~&@%+` but only `o` and `v` are paired in a
+`MODE`. A changed or withdrawn `PREFIX` publishes the member lists again.
 
 The worker keeps who is in each joined channel itself (#1463): a
 `MemberTable` (`irc-core/src/members.rs`) holds each channel's members with their
@@ -683,9 +687,9 @@ one from a cut list must not trigger a PART and JOIN), and a NICK whose new
 name no longer fits ends as a `MemberLeft` after the `MemberRenamed`. A MODE changes a role only
 when `CHANMODES` and `PREFIX` pair every argument (a line with a surplus
 argument changes nothing); only the letters in `PREFIX` carry roles (at most
-16). A member is shown with the symbol of the highest role; a symbol the views
-cannot tell from a nickname is shown as `@` (above voice) or `+`
-(`model::names::is_rank_symbol`).
+16). A member is reported as `model::Member`: the nickname, the symbol of the
+highest role and whether that role is above voice (the member list's first
+group), each apart, so no character of a nickname is ever read as a role.
 The worker's `PresenceIndex` (`irc-core/src/presence.rs`, #71) answers which
 channels contained a user, fed from the table's changes and its
 NAMES snapshots. It indexes users by nickname and channel

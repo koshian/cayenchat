@@ -6,31 +6,6 @@
 //! ([`CaseMapping::fold`], [`CaseMapping::same`]) so two names the server keeps
 //! apart never share a conversation or a user.
 
-/// Whether `ch` can be the rank symbol a server puts before a member's
-/// nickname (`PREFIX`): ASCII punctuation no nickname starts with. `#` is
-/// left to channel names.
-pub fn is_rank_symbol(ch: char) -> bool {
-    ch.is_ascii_punctuation()
-        && !matches!(
-            ch,
-            '[' | ']' | '\\' | '`' | '_' | '^' | '{' | '|' | '}' | '-' | ',' | ':' | '#'
-        )
-}
-
-/// The nickname of a member list entry (`@alice`), without its rank symbols.
-pub fn without_rank(entry: &str) -> &str {
-    entry.trim_start_matches(is_rank_symbol)
-}
-
-/// Whether a member list entry is listed with the operators: it has a rank
-/// symbol other than voice (`+`).
-pub fn is_privileged_entry(entry: &str) -> bool {
-    entry
-        .chars()
-        .next()
-        .is_some_and(|ch| is_rank_symbol(ch) && ch != '+')
-}
-
 /// How a server folds names for comparison.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CaseMapping {

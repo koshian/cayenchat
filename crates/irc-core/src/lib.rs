@@ -56,7 +56,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use cayenchat_model::names::CaseMapping;
+use cayenchat_model::{Member, names::CaseMapping};
 use charsets::ChannelCharsets;
 use futures_util::StreamExt;
 /// Anything sent to these is hidden and keeps its characters; the line codec
@@ -1035,13 +1035,14 @@ pub enum Event {
         nickname: String,
         reason: Option<String>,
     },
-    /// Every member of a channel we joined, as `<prefix><nickname>` with the
-    /// highest role's prefix. Sent once, at the end of a NAMES reply; the
-    /// changes after it come as [`Event::MemberJoined`], [`Event::MemberLeft`],
-    /// [`Event::MemberRenamed`] and [`Event::MemberRole`].
+    /// Every member of a channel we joined, with the highest role of each.
+    /// Sent at the end of a NAMES reply, and again when the server changes
+    /// `PREFIX`; the changes after it come as [`Event::MemberJoined`],
+    /// [`Event::MemberLeft`], [`Event::MemberRenamed`] and
+    /// [`Event::MemberRole`].
     Names {
         channel: String,
-        users: Vec<String>,
+        users: Vec<Member>,
     },
     /// Another user joined `channel`, with no role.
     MemberJoined {
@@ -1060,12 +1061,10 @@ pub enum Event {
         from: String,
         to: String,
     },
-    /// A member's highest rank in `channel` changed: the server's `PREFIX`
-    /// symbol now shown before the nickname, `None` for a plain member.
+    /// A member's highest rank in `channel` changed: how they are now listed.
     MemberRole {
         channel: String,
-        nickname: String,
-        prefix: Option<char>,
+        member: Member,
     },
     /// What is known about a user we share a channel with (opt-in "user
     /// accounts"): their services account (`None`: not logged in or not
@@ -4206,6 +4205,7 @@ impl Worker {
         modes::observe(message, &self.modes_per_line);
         self.accounts.isupport(message);
         let mapping_before = self.isupport.casemapping;
+        let prefixes_before = self.isupport.prefixes.clone();
         self.isupport.apply(message);
         self.chantypes.set(self.isupport.chantypes);
         let announced = self.isupport.casemapping;
@@ -4220,6 +4220,11 @@ impl Worker {
                 peers.rekey(announced);
             }
             self.emit(Event::CaseMapping(announced)).await?;
+        }
+        if self.isupport.prefixes != prefixes_before {
+            for (channel, users) in self.roster.members.relist(&self.isupport.prefixes) {
+                self.emit(Event::Names { channel, users }).await?;
+            }
         }
         if let Some(update) = advertised_filehost(message)
             && let Some(announced) = self.filehost.update(update)
@@ -5079,10 +5084,9 @@ impl RosterTracker {
                 self.members
                     .mode(channel, &changes, &isupport.prefixes)
                     .into_iter()
-                    .map(|change| Event::MemberRole {
+                    .map(|member| Event::MemberRole {
                         channel: channel.clone(),
-                        nickname: change.nickname,
-                        prefix: change.symbol,
+                        member,
                     })
                     .collect()
             }

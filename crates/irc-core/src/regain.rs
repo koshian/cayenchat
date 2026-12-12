@@ -321,7 +321,7 @@ impl OpRegain {
         let own = entries
             .iter()
             .find(|entry| same_nickname(self.mapping, display(entry), nick))
-            .map(|entry| cayenchat_model::names::is_privileged_entry(entry));
+            .map(|entry| entry.starts_with(['~', '&', '@', '%']));
         let summary = Summary {
             members: entries.len(),
             truncated: false,

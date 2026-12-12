@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use cayenchat_model::names::CaseMapping;
+use cayenchat_model::{Member as Listed, names::CaseMapping};
 
 use crate::isupport::{ModeChange, Prefixes, Ranks};
 use crate::text::nickname_key;
@@ -60,12 +60,13 @@ struct Channel {
     truncated: bool,
 }
 
-/// What a MODE line changed for a member's highest rank.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RoleChange {
-    pub nickname: String,
-    /// The symbol now shown before the nickname.
-    pub symbol: Option<char>,
+/// Every member of `table` as the member list takes it.
+fn listed(table: &Channel, prefixes: &Prefixes) -> Vec<Listed> {
+    table
+        .members
+        .values()
+        .map(|member| prefixes.member(&member.nickname, member.ranks))
+        .collect()
 }
 
 /// A member renamed in one channel.
@@ -233,25 +234,23 @@ impl MemberTable {
         }
     }
 
-    /// The end of NAMES for `channel`: every member as `<symbol><nickname>`
-    /// (the highest rank only), or `None` for a channel we are not in.
-    pub(crate) fn names_end(&mut self, channel: &str, prefixes: &Prefixes) -> Option<Vec<String>> {
+    /// The end of NAMES for `channel`: every member (with the highest rank
+    /// only), or `None` for a channel we are not in.
+    pub(crate) fn names_end(&mut self, channel: &str, prefixes: &Prefixes) -> Option<Vec<Listed>> {
         let key = self.channel_key(channel);
         let table = self.channels.get_mut(&key)?;
         table.names_done = true;
-        Some(
-            table
-                .members
-                .values()
-                .map(|member| {
-                    prefixes
-                        .symbol(member.ranks)
-                        .into_iter()
-                        .chain(member.nickname.chars())
-                        .collect::<String>()
-                })
-                .collect(),
-        )
+        Some(listed(table, prefixes))
+    }
+
+    /// The lists already handed out, again, for a changed `PREFIX`. A list
+    /// still being received is handed out at its end.
+    pub(crate) fn relist(&self, prefixes: &Prefixes) -> Vec<(String, Vec<Listed>)> {
+        self.channels
+            .values()
+            .filter(|table| table.names_done)
+            .map(|table| (table.name.clone(), listed(table, prefixes)))
+            .collect()
     }
 
     /// Another user joined. Whether that changed the table.
@@ -336,20 +335,20 @@ impl MemberTable {
     }
 
     /// Applies the role changes of a MODE line; returns each member whose
-    /// shown symbol changed, with the new one.
+    /// highest rank changed, as now listed.
     pub(crate) fn mode(
         &mut self,
         channel: &str,
         changes: &[ModeChange],
         prefixes: &Prefixes,
-    ) -> Vec<RoleChange> {
+    ) -> Vec<Listed> {
         let key = self.channel_key(channel);
         let mapping = self.mapping;
         let Some(table) = self.channels.get_mut(&key) else {
             return Vec::new();
         };
-        // Each member touched, with the symbol shown before the line.
-        let mut touched: Vec<(String, Option<char>)> = Vec::new();
+        // Each member touched, as listed before the line.
+        let mut touched: Vec<(String, Listed)> = Vec::new();
         for change in changes {
             let Some(target) = &change.argument else {
                 continue;
@@ -362,7 +361,7 @@ impl MemberTable {
                 continue;
             };
             if !touched.iter().any(|(key, _)| *key == member_key) {
-                touched.push((member_key, prefixes.symbol(member.ranks)));
+                touched.push((member_key, prefixes.member(&member.nickname, member.ranks)));
             }
             member.ranks.set(change.letter, change.granted);
         }
@@ -371,11 +370,8 @@ impl MemberTable {
             .into_iter()
             .filter_map(|(key, before)| {
                 let member = table.members.get(&key)?;
-                let symbol = prefixes.symbol(member.ranks);
-                (symbol != before).then(|| RoleChange {
-                    nickname: member.nickname.clone(),
-                    symbol,
-                })
+                let now = prefixes.member(&member.nickname, member.ranks);
+                (now != before).then_some(now)
             })
             .collect()
     }
@@ -447,12 +443,16 @@ mod tests {
         table.names_reply("#a", entries, &Prefixes::default());
     }
 
-    fn end(table: &mut MemberTable, channel: &str) -> Option<Vec<String>> {
-        table.names_end(channel, &Prefixes::default())
+    fn labels(members: Vec<Listed>) -> Vec<String> {
+        members.iter().map(|m| m.label().into_owned()).collect()
     }
 
-    fn modes(table: &mut MemberTable, changes: &[ModeChange]) -> Vec<RoleChange> {
-        table.mode("#a", changes, &Prefixes::default())
+    fn end(table: &mut MemberTable, channel: &str) -> Option<Vec<String>> {
+        table.names_end(channel, &Prefixes::default()).map(labels)
+    }
+
+    fn modes(table: &mut MemberTable, changes: &[ModeChange]) -> Vec<String> {
+        labels(table.mode("#a", changes, &Prefixes::default()))
     }
 
     fn summary(table: &MemberTable, channel: &str, own: &str) -> Option<Summary> {
@@ -480,6 +480,16 @@ mod tests {
     }
 
     #[test]
+    fn a_symbol_the_server_does_not_give_ranks_is_part_of_the_nickname() {
+        let mut table = joined("@bob =bob");
+        let mut names = sorted(end(&mut table, "#a").unwrap());
+        assert_eq!(names, ["=bob", "@bob"]);
+        assert_eq!(table.part("#a", "=bob"), Some("=bob".to_owned()));
+        names = end(&mut table, "#a").unwrap();
+        assert_eq!(names, ["@bob"]);
+    }
+
+    #[test]
     fn a_new_reply_after_the_end_starts_a_new_list() {
         let mut table = joined("alice bob");
         end(&mut table, "#a");
@@ -501,13 +511,7 @@ mod tests {
         assert_eq!(table.symbol_of("#a", "alice2"), Some(Some('@')));
         // The voice survives the loss of the op.
         let changed = modes(&mut table, &[change(false, 'o', "alice2")]);
-        assert_eq!(
-            changed,
-            [RoleChange {
-                nickname: "alice2".into(),
-                symbol: Some('+')
-            }]
-        );
+        assert_eq!(changed, ["+alice2"]);
         assert_eq!(table.symbol_of("#a", "alice"), None);
     }
 
@@ -539,13 +543,7 @@ mod tests {
                 change(true, 'o', "nobody"),
             ],
         );
-        assert_eq!(
-            changed,
-            [RoleChange {
-                nickname: "alice".into(),
-                symbol: Some('@')
-            }]
-        );
+        assert_eq!(changed, ["@alice"]);
         // Set and cleared in one line: nothing to report.
         let changed = modes(
             &mut table,

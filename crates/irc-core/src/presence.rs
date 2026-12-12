@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cayenchat_model::names::{CaseMapping, without_rank};
+use cayenchat_model::{Member, names::CaseMapping};
 use irc::proto::{Command as IrcCommand, Message as IrcMessage};
 
 use crate::text::nickname_key;
@@ -261,13 +261,13 @@ impl PresenceIndex {
         }
     }
 
-    /// Replaces the membership of `channel` with `members` (nicknames,
-    /// possibly with rank prefixes). Users already known keep their id.
-    pub(crate) fn replace_channel(&mut self, channel: &str, members: &[String]) {
+    /// Replaces the membership of `channel` with `members`. Users already
+    /// known keep their id.
+    pub(crate) fn replace_channel(&mut self, channel: &str, members: &[Member]) {
         let channel_key = self.channel_key(channel);
         let mut present = HashSet::new();
         for member in members {
-            let nickname = without_rank(member);
+            let nickname = &member.nickname;
             if nickname.is_empty() {
                 continue;
             }
@@ -329,7 +329,11 @@ impl PresenceIndex {
     pub(crate) fn from_rosters(rosters: &HashMap<String, Vec<String>>) -> Self {
         let mut index = Self::default();
         for (channel, members) in rosters {
-            index.replace_channel(channel, members);
+            let members: Vec<Member> = members
+                .iter()
+                .map(|name| Member::plain(name.trim_start_matches(['~', '&', '@', '%', '+'])))
+                .collect();
+            index.replace_channel(channel, &members);
         }
         index
     }
@@ -395,8 +399,11 @@ impl PresenceIndex {
 mod tests {
     use super::*;
 
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|name| (*name).to_owned()).collect()
+    /// Members of a snapshot; their ranks do not matter here.
+    fn names(list: &[&str]) -> Vec<Member> {
+        list.iter()
+            .map(|name| Member::plain(name.trim_start_matches(['~', '&', '@', '%', '+'])))
+            .collect()
     }
 
     #[test]
@@ -599,13 +606,11 @@ mod cost {
         LIVE.load(Ordering::Relaxed)
     }
 
-    fn scan(rosters: &HashMap<String, Vec<String>>, channel: &str, nick: &str) -> bool {
+    fn scan(rosters: &HashMap<String, Vec<Member>>, channel: &str, nick: &str) -> bool {
         rosters.get(channel).is_some_and(|members| {
-            members.iter().any(|member| {
-                member
-                    .trim_start_matches(['~', '&', '@', '%', '+'])
-                    .eq_ignore_ascii_case(nick)
-            })
+            members
+                .iter()
+                .any(|member| member.nickname.eq_ignore_ascii_case(nick))
         })
     }
 
@@ -620,12 +625,15 @@ mod cost {
             (20, 5_000, 20_000),
         ] {
             let before = live();
-            let mut rosters: HashMap<String, Vec<String>> = HashMap::new();
+            let mut rosters: HashMap<String, Vec<Member>> = HashMap::new();
             for c in 0..channels {
                 let list = (0..members)
                     .map(|m| {
                         let user = (c * 7919 + m * 31) % distinct;
-                        format!("{}user{user}", if m % 10 == 0 { "@" } else { "" })
+                        let mut member = Member::plain(format!("user{user}"));
+                        member.operator = m % 10 == 0;
+                        member.symbol = member.operator.then_some('@');
+                        member
                     })
                     .collect();
                 rosters.insert(format!("#perf{c:02}"), list);

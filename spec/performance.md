@@ -77,7 +77,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | IRC library outgoing queue | 1024 messages and 1 MiB | per connection | Vendored `irc` `client/queue.rs`; every send, automatic PONGs included, passes it. A full queue fails with `OutgoingQueueFull`, which ends the connection; the message is not queued and sent-message state (e.g. the channel list of a PART) is left unchanged. `QUIT` alone is always admitted (#678). |
 | Pasted lines (irc-core) | 100 lines per `send_lines` (one command); 4 sent at once, then one per 2 s; at most 228 waiting | per connection | The worker holds the rest and a timer runs only while some wait (like the CTCP AVATAR queries). A message typed meanwhile waits behind them to keep the order. Waiting lines are dropped when the link ends and not sent on the next connection. The rate follows irssi's default and keeps Excess Flood servers (IRCnet ircd, ratbox, hybrid) from cutting the link and fakelag servers (Ergo, solanum) from delaying PING replies (#629). |
 | WHOIS collection | 32 nicknames × 512 items | per connection | |
-| Rosters | 50,000 members and 16 MiB per channel, 100,000 members, 32 MiB and 2,000 channels per connection | per connection | Enforced by `irc-core`'s `MemberTable` (#1463), which counts members and bytes (128 plus the nickname twice per member, as the vendored ledger did, #677) per channel and in total as it adds them, NICK growth included. A list cut short is marked truncated and never taken for "alone" by the op regain. Going over leaves the member out of the list instead of ending the connection (the vendored `irc` client's ledger, #677, no longer tracks lists: its `channel-lists` feature is off). A member's roles are a bit set in one byte. A NAMES reply for a channel we did not join is ignored (#597). Kept in full three times: `irc-core`'s `MemberTable`, its `PresenceIndex` (see "Presence index"), and `app`'s sorted `members`. |
+| Rosters | 50,000 members and 16 MiB per channel, 100,000 members, 32 MiB and 2,000 channels per connection | per connection | Enforced by `irc-core`'s `MemberTable` (#1463), which counts members and bytes (128 plus the nickname twice per member, as the vendored ledger did, #677) per channel and in total as it adds them, NICK growth included. A list cut short is marked truncated and never taken for "alone" by the op regain. Going over leaves the member out of the list instead of ending the connection (the vendored `irc` client's ledger, #677, no longer tracks lists: its `channel-lists` feature is off). A member's roles are a bit set of mode letters in a `u64`. A NAMES reply for a channel we did not join is ignored (#597). Kept in full three times: `irc-core`'s `MemberTable`, its `PresenceIndex` (see "Presence index"), and `app`'s sorted `members`. |
 | Per-selection UI state | none | per visited server/channel | `main_lists` (one `LogList` with measured heights) and one `TextInput` entity per conversation; cleared only when a connection is applied from settings (automatic reconnects keep them). |
 | Attachment | 32 MiB | one upload at a time | Upload only. |
 | FILEHOST file snapshot | 1 GiB on temporary storage, 4 KiB classification read | one file selection at a time | Selection only, off the UI thread; non-images are copied once and later streamed from the private snapshot. Images stay on the 32 MiB in-memory path. |
@@ -1969,3 +1969,13 @@ run_baseline.py --runs 1 --load-only --channels 3 --members 2000 --history 200 -
 
 All are the same within the run-to-run spread. RSS stayed at 182–194 MiB and
 the PING round trip during S7 at 0.4–0.6 ms on both.
+
+After the review rework the member list holds `model::Member` values instead of
+strings. The same command, against the head before it (`b2a1ab85`):
+
+| CPU % | S2 idle | S4a flood | S7 member churn |
+|---|---|---|---|
+| before | 0.65, 0.65, 0.76 | 104.6, 108.4, 110.2 | 104.5, 104.8, 107.2 |
+| after | 0.79, 0.69, 0.62 | 101.8, 109.9, 109.8 | 105.8, 103.9, 102.0 |
+
+All are within the run-to-run spread; RSS stayed at 182–194 MiB.

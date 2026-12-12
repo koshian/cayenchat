@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use cayenchat_app::Command;
 use cayenchat_irc_core::{Event, WireDirection};
-use cayenchat_model::NetworkId;
+use cayenchat_model::{Member, NetworkId};
 use gpui::{Focusable, TestAppContext};
 
 use crate::{ChatWindow, Selection, Worker};
@@ -362,7 +362,7 @@ fn run_with(
         setup.push(Event::Names {
             channel: channel(index),
             users: (0..MEMBERS)
-                .map(|member| format!("user{member:03}"))
+                .map(|member| Member::plain(format!("user{member:03}")))
                 .collect(),
         });
     }
@@ -574,14 +574,14 @@ fn run_with(
     // A member list change in a large channel, published as the worker does
     // (the whole roster), alternating one member more and one fewer. The
     // channel is the selected one, so its member list is drawn.
-    let large: Vec<String> = (0..LARGE_ROSTER)
-        .map(|member| format!("user{member:04}"))
+    let large: Vec<Member> = (0..LARGE_ROSTER)
+        .map(|member| Member::plain(format!("user{member:04}")))
         .collect();
     let mut roster = Timings::new(servers, "roster_2000");
     for index in 0..ROSTER_SAMPLES {
         let mut users = large.clone();
         if index % 2 == 1 {
-            users.push("joiner".into());
+            users.push(Member::plain("joiner"));
         }
         let names = vec![Event::Names {
             channel: channel(0),
@@ -602,7 +602,7 @@ fn run_with(
         let names: Vec<Event> = (0..ROSTER_BURST)
             .map(|joined| {
                 let mut users = large.clone();
-                users.extend((0..joined).map(|n| format!("joiner{n:02}")));
+                users.extend((0..joined).map(|n| Member::plain(format!("joiner{n:02}"))));
                 Event::Names {
                     channel: channel(0),
                     users,

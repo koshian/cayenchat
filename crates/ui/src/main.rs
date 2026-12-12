@@ -135,7 +135,7 @@ use cayenchat_irc_core::{
     valid_channel,
 };
 use cayenchat_model::{
-    ConversationId, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display, names,
+    ConversationId, Member, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display, names,
 };
 use cayenchat_storage::chatlog::{Kind as LogKind, Scope};
 use cayenchat_storage::{
@@ -6456,12 +6456,8 @@ impl ChatWindow {
                 self.state.member_renamed(network, &channel, &from, &to);
                 self.retain_chosen_members(network, &channel);
             }
-            Event::MemberRole {
-                channel,
-                nickname,
-                prefix,
-            } => {
-                self.state.member_role(network, &channel, &nickname, prefix);
+            Event::MemberRole { channel, member } => {
+                self.state.member_role(network, &channel, member);
             }
             Event::Topic {
                 channel,
@@ -10949,7 +10945,10 @@ impl ChatWindow {
                     &member,
                 );
                 let channel = channel.name.clone();
-                let nickname = names::without_rank(&member).to_owned();
+                let nickname = member.nickname.clone();
+                let label: SharedString = display::neutralize_bidi(&member.label())
+                    .into_owned()
+                    .into();
                 let avatar = avatars_shown.then(|| {
                     self.own_avatar_for(network, &nickname).unwrap_or_else(|| {
                         self.state
@@ -10990,14 +10989,12 @@ impl ChatWindow {
                             .when(has_avatar, |name| name.flex_1())
                             .min_w_0()
                             .truncate()
-                            .child(display::neutralize_bidi(&member).into_owned()),
+                            .child(label.clone()),
                     )
                     // A shortened name is read in full on hover.
                     .tooltip({
-                        let full: SharedString =
-                            display::neutralize_bidi(&member).into_owned().into();
                         move |_, cx| {
-                            let full = full.clone();
+                            let full = label.clone();
                             cx.new(|_| tooltip::TextTooltip(full)).into()
                         }
                     })
@@ -12095,9 +12092,9 @@ fn conversation_participants<'a>(
     if let Some(own) = own_nickname
         && !cayenchat_irc_core::text::same_nickname(mapping, own, &conversation.name)
     {
-        participants.push(own.to_owned());
+        participants.push(Member::plain(own));
     }
-    participants.push(conversation.name.clone());
+    participants.push(Member::plain(conversation.name.clone()));
     member_selection::Participants::plain(Cow::Owned(participants))
 }
 
