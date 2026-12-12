@@ -6165,7 +6165,9 @@ shared libraries, and loading one runs its code. When `ggml_backend_reg_count()`
 is 0, the engine therefore does not let `LlamaBackend::init` search for modules
 (it would look at the executable's and the current directory). It loads, before
 `init`, only the files that match `manifest.json` in one trusted directory
-(`backends` next to the executable; `set_backend_directory` overrides it), each
+(`backends` next to the executable, or `../lib/cayenchat/backends` for a Linux
+executable in a `bin` directory, as installed by the package, #1481;
+`set_backend_directory` overrides it), each
 by `ggml_backend_load`:
 
 - The manifest's `key` must equal the key of the build, which is

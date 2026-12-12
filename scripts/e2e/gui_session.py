@@ -25,7 +25,7 @@ mesa-vulkan-drivers works without a GPU) and a font (`--fonts` when the
 system has none); xclip only for `clipboard`. Screens are read from Xvfb's
 framebuffer file, so xwd is not needed.
 """
-import argparse, json, os, shlex, shutil, signal, subprocess, sys, tempfile, time
+import argparse, fcntl, json, os, select, shlex, shutil, signal, subprocess, sys, tempfile, time
 from xml.sax.saxutils import escape
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -112,6 +112,19 @@ def save(display, name, box=None, scale=1, timeout=8.0, still=0.3):
     print(path if still else f"{path} (the screen was still changing)")
 
 
+def lock_directory(directory):
+    """Takes the session directory for this `start` until the process exits.
+    Two at once would both find no running session, and the later state.json
+    would leave the other's Xvfb and app running past `stop`."""
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    # The directory itself is locked, so nothing is added to one that
+    # `prepare_directory` then refuses.
+    try:
+        fcntl.flock(os.open(directory, os.O_RDONLY), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(f"another `start` is running in {directory}; pass another --session")
+
+
 def prepare_directory(directory, keep):
     """Creates the session directory, or clears what an earlier session left
     in it. A directory this script did not make is refused when it is not
@@ -195,6 +208,29 @@ def install_openers(directory):
     return bin_dir
 
 
+def start_xvfb(display, screen, directory):
+    """Starts Xvfb and returns it with its display, or with None when it did
+    not start. Without `display` Xvfb takes a free one itself and names it
+    through `-displayfd` once it is ready, so parallel sessions do not meet."""
+    command = ["Xvfb", "-screen", "0", f"{screen}x24", "-fbdir", os.path.join(directory, "fb"),
+               "-nolisten", "tcp"]
+    options = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "start_new_session": True,
+               "stderr": open(os.path.join(directory, "xvfb.log"), "w")}
+    if display:
+        xvfb = subprocess.Popen(command + [display], **options)
+        time.sleep(1)
+        return xvfb, display if xvfb.poll() is None else None
+    read_end, write_end = os.pipe()
+    with os.fdopen(read_end) as ready:
+        xvfb = subprocess.Popen(command + ["-displayfd", str(write_end)], pass_fds=[write_end], **options)
+        os.close(write_end)
+        number = ready.readline().strip() if select.select([ready], [], [], 30)[0] else ""
+    if not number:
+        xvfb.kill()
+        return xvfb, None
+    return xvfb, f":{number}"
+
+
 def launch_app(state):
     log = open(os.path.join(state["dir"], "app.log"), "a")
     app = subprocess.Popen([state["app"]], env=state["env"], stdin=subprocess.DEVNULL, stdout=log,
@@ -238,6 +274,7 @@ def first_frame(display, state, args):
 # ----------------------------------------------------------------- commands
 def start(args):
     directory = session_dir(args)
+    lock_directory(directory)
     if os.path.exists(os.path.join(directory, "state.json")):
         state = load(directory)
         if any(alive(pid) for pid in state["pids"].values()):
@@ -267,22 +304,19 @@ def start(args):
             with open(path, "w") as file:
                 file.write(settings)
 
-    env = app_env(os.environ, directory, args.display, args.env)
-    xvfb = subprocess.Popen(["Xvfb", args.display, "-screen", "0", f"{args.screen}x24",
-                             "-fbdir", os.path.join(directory, "fb"), "-nolisten", "tcp"],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=open(os.path.join(directory, "xvfb.log"), "w"), start_new_session=True)
+    xvfb, display = start_xvfb(args.display, args.screen, directory)
+    if display is None:
+        where = f"on {args.display}" if args.display else "on a free display"
+        sys.exit(f"Xvfb did not start {where}; see {directory}/xvfb.log")
+    env = app_env(os.environ, directory, display, args.env)
     state = {"dir": directory, "app": os.path.abspath(args.app), "env": env, "pids": {"xvfb": xvfb.pid}}
-    time.sleep(1)
-    if xvfb.poll() is not None:
-        sys.exit(f"Xvfb did not start on {args.display}; see {directory}/xvfb.log (try --display :98)")
     if args.wm:
         wm = subprocess.Popen([args.wm], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, start_new_session=True)
         state["pids"]["wm"] = wm.pid
     launch_app(state)
     save_state(state)
-    print(f"session {directory} on {args.display}")
+    print(f"session {directory} on {display}")
     first_frame(display_for(state), state, args)
 
 
@@ -437,7 +471,7 @@ def main():
 
     command = commands.add_parser("start", help="start Xvfb and the app")
     command.add_argument("--app", required=True, help="the cayenchat binary")
-    command.add_argument("--display", default=":98")
+    command.add_argument("--display", help="X display such as :98 (default: a free one)")
     command.add_argument("--screen", default="1280x900", help="virtual screen size")
     command.add_argument("--settings", help="settings.json to start with instead of the generated one")
     command.add_argument("--language", default="japanese", choices=["japanese", "english", "system"])
