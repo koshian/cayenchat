@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Who is in each joined channel, and with which role.
+//! Who is in each joined channel, and with which ranks.
 //!
 //! The worker keeps this from the server's lines instead of asking the `irc`
 //! client for its channel lists. Every change is returned as a small delta
 //! (who joined, left, was renamed or changed role); the whole list is only
 //! handed out at the end of a NAMES reply ([`MemberTable::names_end`]).
-//! A member's roles are a set of [`Role`]s kept with the member, so a NICK
-//! carries them over by itself.
+//! A member's ranks are a set of `PREFIX` mode letters kept with the member,
+//! so a NICK carries them over by itself; the server's `PREFIX`
+//! (`isupport`) says which symbol and order they have.
 //!
 //! A table exists only for a channel we are in: our own JOIN starts an empty
 //! one, and our own PART or KICK drops it, so nothing of an earlier stay
@@ -15,9 +16,9 @@
 
 use std::collections::HashMap;
 
-use cayenchat_model::names::CaseMapping;
+use cayenchat_model::{Member as Listed, names::CaseMapping};
 
-use crate::chanmodes::ModeChange;
+use crate::isupport::{ModeChange, Prefixes, Ranks};
 use crate::text::nickname_key;
 
 /// Most channels with a member table per connection.
@@ -40,90 +41,10 @@ fn cost(nickname: &str) -> usize {
     ENTRY_OVERHEAD + 2 * nickname.len()
 }
 
-/// A member's highest role in a channel, lowest first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Role {
-    Member,
-    Voice,
-    HalfOp,
-    Oper,
-    Admin,
-    Owner,
-}
-
-impl Role {
-    /// The prefix NAMES shows for the role (none for a plain member).
-    pub fn prefix(self) -> Option<char> {
-        match self {
-            Self::Member => None,
-            Self::Voice => Some('+'),
-            Self::HalfOp => Some('%'),
-            Self::Oper => Some('@'),
-            Self::Admin => Some('&'),
-            Self::Owner => Some('~'),
-        }
-    }
-
-    fn from_prefix(prefix: char) -> Option<Self> {
-        Some(match prefix {
-            '+' => Self::Voice,
-            '%' => Self::HalfOp,
-            '@' => Self::Oper,
-            '&' => Self::Admin,
-            '~' => Self::Owner,
-            _ => return None,
-        })
-    }
-
-    fn from_mode(letter: char) -> Option<Self> {
-        Some(match letter {
-            'v' => Self::Voice,
-            'h' => Self::HalfOp,
-            'o' => Self::Oper,
-            'a' => Self::Admin,
-            'q' => Self::Owner,
-            _ => return None,
-        })
-    }
-
-    /// Operator status or more; only voice is less. A half-op counts too.
-    pub fn is_privileged(self) -> bool {
-        self >= Self::HalfOp
-    }
-}
-
-/// The roles a member holds, one bit each (`Member` is implied).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Roles(u8);
-
-impl Roles {
-    fn set(&mut self, role: Role, on: bool) {
-        let bit = 1 << (role as u8);
-        if on {
-            self.0 |= bit;
-        } else {
-            self.0 &= !bit;
-        }
-    }
-
-    fn highest(self) -> Role {
-        [
-            Role::Owner,
-            Role::Admin,
-            Role::Oper,
-            Role::HalfOp,
-            Role::Voice,
-        ]
-        .into_iter()
-        .find(|role| self.0 & (1 << (*role as u8)) != 0)
-        .unwrap_or(Role::Member)
-    }
-}
-
 struct Member {
     /// As the last NAMES, JOIN or NICK spelled it.
     nickname: String,
-    roles: Roles,
+    ranks: Ranks,
 }
 
 #[derive(Default)]
@@ -139,11 +60,13 @@ struct Channel {
     truncated: bool,
 }
 
-/// What a MODE line changed for a member's highest role.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RoleChange {
-    pub nickname: String,
-    pub role: Role,
+/// Every member of `table` as the member list takes it.
+fn listed(table: &Channel, prefixes: &Prefixes) -> Vec<Listed> {
+    table
+        .members
+        .values()
+        .map(|member| prefixes.member(&member.nickname, member.ranks))
+        .collect()
 }
 
 /// A member renamed in one channel.
@@ -163,8 +86,9 @@ pub(crate) struct Summary {
     pub members: usize,
     /// Members were left out for a limit: `members` is a lower bound.
     pub truncated: bool,
-    /// Our own role, `None` when we are not listed.
-    pub own: Option<Role>,
+    /// Whether we have operator status or more, `None` when we are not
+    /// listed.
+    pub own: Option<bool>,
 }
 
 #[derive(Default)]
@@ -213,19 +137,6 @@ impl Channel {
         self.members.insert(key, member);
         true
     }
-}
-
-/// A NAMES entry as nickname and roles: the prefixes (several with
-/// `multi-prefix`) come first, `userhost-in-names` appends `!user@host`.
-fn parse_entry(entry: &str) -> Option<(&str, Roles)> {
-    let mut roles = Roles::default();
-    let rest = entry.trim_start_matches(|ch| {
-        Role::from_prefix(ch)
-            .inspect(|role| roles.set(*role, true))
-            .is_some()
-    });
-    let nickname = rest.split_once('!').map_or(rest, |(nickname, _)| nickname);
-    (!nickname.is_empty()).then_some((nickname, roles))
 }
 
 impl MemberTable {
@@ -297,7 +208,7 @@ impl MemberTable {
     /// One RPL_NAMREPLY of `channel` with its space separated `entries`. The
     /// first reply after an end of NAMES starts a new list; a nickname listed
     /// twice keeps its last entry.
-    pub(crate) fn names_reply(&mut self, channel: &str, entries: &str) {
+    pub(crate) fn names_reply(&mut self, channel: &str, entries: &str, prefixes: &Prefixes) {
         let key = self.channel_key(channel);
         let mapping = self.mapping;
         let Some(table) = self.channels.get_mut(&key) else {
@@ -311,37 +222,36 @@ impl MemberTable {
             table.truncated = false;
         }
         for entry in entries.split(' ') {
-            let Some((nickname, roles)) = parse_entry(entry) else {
+            let Some((nickname, ranks)) = prefixes.parse_entry(entry) else {
                 continue;
             };
             let member_key = nickname_key(mapping, nickname);
             let member = Member {
                 nickname: nickname.to_owned(),
-                roles,
+                ranks,
             };
             table.insert(&mut self.total, &mut self.total_bytes, member_key, member);
         }
     }
 
-    /// The end of NAMES for `channel`: every member as `<prefix><nickname>`
-    /// (the highest role only), or `None` for a channel we are not in.
-    pub(crate) fn names_end(&mut self, channel: &str) -> Option<Vec<String>> {
+    /// The end of NAMES for `channel`: every member (with the highest rank
+    /// only), or `None` for a channel we are not in.
+    pub(crate) fn names_end(&mut self, channel: &str, prefixes: &Prefixes) -> Option<Vec<Listed>> {
         let key = self.channel_key(channel);
         let table = self.channels.get_mut(&key)?;
         table.names_done = true;
-        Some(
-            table
-                .members
-                .values()
-                .map(|member| {
-                    let prefix = member.roles.highest().prefix();
-                    prefix
-                        .into_iter()
-                        .chain(member.nickname.chars())
-                        .collect::<String>()
-                })
-                .collect(),
-        )
+        Some(listed(table, prefixes))
+    }
+
+    /// The channels whose list has been handed out, which a changed `PREFIX`
+    /// hands out again with [`MemberTable::names_end`]. A list still being
+    /// received is handed out at its end.
+    pub(crate) fn listed_channels(&self) -> Vec<String> {
+        self.channels
+            .values()
+            .filter(|table| table.names_done)
+            .map(|table| table.name.clone())
+            .collect()
     }
 
     /// Another user joined. Whether that changed the table.
@@ -360,7 +270,7 @@ impl MemberTable {
         }
         let member = Member {
             nickname: nickname.to_owned(),
-            roles: Roles::default(),
+            ranks: Ranks::default(),
         };
         table.insert(&mut self.total, &mut self.total_bytes, member_key, member)
     }
@@ -426,39 +336,43 @@ impl MemberTable {
     }
 
     /// Applies the role changes of a MODE line; returns each member whose
-    /// highest role changed, with the new one.
-    pub(crate) fn mode(&mut self, channel: &str, changes: &[ModeChange]) -> Vec<RoleChange> {
+    /// highest rank changed, as now listed.
+    pub(crate) fn mode(
+        &mut self,
+        channel: &str,
+        changes: &[ModeChange],
+        prefixes: &Prefixes,
+    ) -> Vec<Listed> {
         let key = self.channel_key(channel);
         let mapping = self.mapping;
         let Some(table) = self.channels.get_mut(&key) else {
             return Vec::new();
         };
-        // Each member touched, with the role held before the line.
-        let mut touched: Vec<(String, Role)> = Vec::new();
+        // Each member touched, as listed before the line.
+        let mut touched: Vec<(String, Listed)> = Vec::new();
         for change in changes {
-            let (Some(role), Some(target)) = (Role::from_mode(change.letter), &change.argument)
-            else {
+            let Some(target) = &change.argument else {
                 continue;
             };
+            if !prefixes.pairs(change.letter) {
+                continue;
+            }
             let member_key = nickname_key(mapping, target);
             let Some(member) = table.members.get_mut(&member_key) else {
                 continue;
             };
             if !touched.iter().any(|(key, _)| *key == member_key) {
-                touched.push((member_key, member.roles.highest()));
+                touched.push((member_key, prefixes.member(&member.nickname, member.ranks)));
             }
-            member.roles.set(role, change.granted);
+            member.ranks.set(change.letter, change.granted);
         }
         // A member set and cleared in one line ends where it began.
         touched
             .into_iter()
             .filter_map(|(key, before)| {
                 let member = table.members.get(&key)?;
-                let role = member.roles.highest();
-                (role != before).then(|| RoleChange {
-                    nickname: member.nickname.clone(),
-                    role,
-                })
+                let now = prefixes.member(&member.nickname, member.ranks);
+                (now != before).then_some(now)
             })
             .collect()
     }
@@ -477,23 +391,26 @@ impl MemberTable {
     }
 
     /// How many members `channel` has and our role in it.
-    pub(crate) fn summary(&self, channel: &str, own: &str) -> Option<Summary> {
+    pub(crate) fn summary(&self, channel: &str, own: &str, prefixes: &Prefixes) -> Option<Summary> {
         let table = self.channels.get(&self.channel_key(channel))?;
         Some(Summary {
             members: table.members.len(),
             truncated: table.truncated,
-            own: table.members.get(&self.key(own)).map(|m| m.roles.highest()),
+            own: table
+                .members
+                .get(&self.key(own))
+                .map(|m| prefixes.is_privileged(m.ranks)),
         })
     }
 
-    /// The nickname as listed in `channel`, if it is a member.
+    /// The symbol `nickname` is shown with in `channel`, if it is a member.
     #[cfg(test)]
-    pub(crate) fn role_of(&self, channel: &str, nickname: &str) -> Option<Role> {
+    pub(crate) fn symbol_of(&self, channel: &str, nickname: &str) -> Option<Option<char>> {
         let table = self.channels.get(&self.channel_key(channel))?;
         table
             .members
             .get(&self.key(nickname))
-            .map(|member| member.roles.highest())
+            .map(|member| Prefixes::default().symbol(member.ranks))
     }
 
     #[cfg(test)]
@@ -519,8 +436,28 @@ mod tests {
     fn joined(entries: &str) -> MemberTable {
         let mut table = MemberTable::default();
         table.own_join("#a");
-        table.names_reply("#a", entries);
+        reply(&mut table, entries);
         table
+    }
+
+    fn reply(table: &mut MemberTable, entries: &str) {
+        table.names_reply("#a", entries, &Prefixes::default());
+    }
+
+    fn labels(members: Vec<Listed>) -> Vec<String> {
+        members.iter().map(|m| m.label().into_owned()).collect()
+    }
+
+    fn end(table: &mut MemberTable, channel: &str) -> Option<Vec<String>> {
+        table.names_end(channel, &Prefixes::default()).map(labels)
+    }
+
+    fn modes(table: &mut MemberTable, changes: &[ModeChange]) -> Vec<String> {
+        labels(table.mode("#a", changes, &Prefixes::default()))
+    }
+
+    fn summary(table: &MemberTable, channel: &str, own: &str) -> Option<Summary> {
+        table.summary(channel, own, &Prefixes::default())
     }
 
     fn sorted(mut names: Vec<String>) -> Vec<String> {
@@ -531,24 +468,34 @@ mod tests {
     #[test]
     fn names_keep_the_highest_role_and_skip_padding() {
         let mut table = joined("@+op  +voice ~&owner!u@h plain");
-        let names = sorted(table.names_end("#a").unwrap());
+        let names = sorted(end(&mut table, "#a").unwrap());
         assert_eq!(names, ["+voice", "@op", "plain", "~owner"]);
-        assert_eq!(table.names_end("#other"), None);
+        assert_eq!(end(&mut table, "#other"), None);
     }
 
     #[test]
     fn a_nickname_listed_twice_keeps_the_last_entry() {
         let table = joined("@bob Bob");
         assert_eq!(table.len("#a"), Some(1));
-        assert_eq!(table.role_of("#a", "bob"), Some(Role::Member));
+        assert_eq!(table.symbol_of("#a", "bob"), Some(None));
+    }
+
+    #[test]
+    fn a_symbol_the_server_does_not_give_ranks_is_part_of_the_nickname() {
+        let mut table = joined("@bob =bob");
+        let mut names = sorted(end(&mut table, "#a").unwrap());
+        assert_eq!(names, ["=bob", "@bob"]);
+        assert_eq!(table.part("#a", "=bob"), Some("=bob".to_owned()));
+        names = end(&mut table, "#a").unwrap();
+        assert_eq!(names, ["@bob"]);
     }
 
     #[test]
     fn a_new_reply_after_the_end_starts_a_new_list() {
         let mut table = joined("alice bob");
-        table.names_end("#a");
-        table.names_reply("#a", "carol");
-        assert_eq!(table.names_end("#a").unwrap(), ["carol"]);
+        end(&mut table, "#a");
+        reply(&mut table, "carol");
+        assert_eq!(end(&mut table, "#a").unwrap(), ["carol"]);
     }
 
     #[test]
@@ -562,17 +509,11 @@ mod tests {
                 kept: true
             }]
         );
-        assert_eq!(table.role_of("#a", "alice2"), Some(Role::Oper));
+        assert_eq!(table.symbol_of("#a", "alice2"), Some(Some('@')));
         // The voice survives the loss of the op.
-        let changed = table.mode("#a", &[change(false, 'o', "alice2")]);
-        assert_eq!(
-            changed,
-            [RoleChange {
-                nickname: "alice2".into(),
-                role: Role::Voice
-            }]
-        );
-        assert_eq!(table.role_of("#a", "alice"), None);
+        let changed = modes(&mut table, &[change(false, 'o', "alice2")]);
+        assert_eq!(changed, ["+alice2"]);
+        assert_eq!(table.symbol_of("#a", "alice"), None);
     }
 
     #[test]
@@ -591,24 +532,24 @@ mod tests {
     #[test]
     fn mode_reports_only_changes_of_the_highest_role() {
         let mut table = joined("alice bob");
-        let changed = table.mode(
-            "#a",
+        // PREFIX was not announced: only `o` and `v` are paired with a
+        // member.
+        let changed = modes(
+            &mut table,
             &[
                 change(true, 'v', "alice"),
                 change(true, 'o', "alice"),
                 change(true, 'b', "bob"),
+                change(true, 'q', "bob"),
                 change(true, 'o', "nobody"),
             ],
         );
-        assert_eq!(
-            changed,
-            [RoleChange {
-                nickname: "alice".into(),
-                role: Role::Oper
-            }]
-        );
+        assert_eq!(changed, ["@alice"]);
         // Set and cleared in one line: nothing to report.
-        let changed = table.mode("#a", &[change(true, 'v', "bob"), change(false, 'v', "bob")]);
+        let changed = modes(
+            &mut table,
+            &[change(true, 'v', "bob"), change(false, 'v', "bob")],
+        );
         assert!(changed.is_empty());
     }
 
@@ -621,21 +562,21 @@ mod tests {
         assert!(!table.join("#a", "carol"));
         table.own_join("#a");
         assert_eq!(table.len("#a"), Some(0));
-        assert_eq!(table.role_of("#a", "alice"), None);
+        assert_eq!(table.symbol_of("#a", "alice"), None);
     }
 
     #[test]
     fn summary_gives_the_size_and_our_role() {
         let table = joined("@me alice");
         assert_eq!(
-            table.summary("#a", "ME"),
+            summary(&table, "#a", "ME"),
             Some(Summary {
                 members: 2,
                 truncated: false,
-                own: Some(Role::Oper)
+                own: Some(true)
             })
         );
-        assert_eq!(table.summary("#b", "me"), None);
+        assert_eq!(summary(&table, "#b", "me"), None);
     }
 
     #[test]
@@ -645,7 +586,7 @@ mod tests {
             ..MemberTable::default()
         };
         table.own_join("#a");
-        table.names_reply("#a", "nick[1] nick{1}");
+        reply(&mut table, "nick[1] nick{1}");
         assert_eq!(table.len("#a"), Some(2));
         table.rekey(CaseMapping::Rfc1459);
         assert_eq!(table.len("#a"), Some(1));
@@ -659,10 +600,10 @@ mod tests {
         let entries: Vec<String> = (0..MAX_MEMBERS_PER_CHANNEL + 5)
             .map(|n| format!("n{n}"))
             .collect();
-        table.names_reply("#a", &entries.join(" "));
+        reply(&mut table, &entries.join(" "));
         assert_eq!(table.len("#a"), Some(MAX_MEMBERS_PER_CHANNEL));
         assert!(!table.join("#a", "late"));
-        assert!(table.summary("#a", "me").unwrap().truncated);
+        assert!(summary(&table, "#a", "me").unwrap().truncated);
     }
 
     #[test]
@@ -674,20 +615,20 @@ mod tests {
         let entries: Vec<String> = (0..MAX_BYTES_PER_CHANNEL / cost(&format!("{long}00000")) + 50)
             .map(|n| format!("{long}{n:05}"))
             .collect();
-        table.names_reply("#a", &entries.join(" "));
+        reply(&mut table, &entries.join(" "));
         let held = table.len("#a").unwrap();
         assert!(held < entries.len());
         assert!(table.channels["#a"].bytes <= MAX_BYTES_PER_CHANNEL);
-        assert!(table.summary("#a", "me").unwrap().truncated);
+        assert!(summary(&table, "#a", "me").unwrap().truncated);
         assert!(!table.join("#a", &format!("{long}zzzzz")));
         // A leaving member gives its share back.
         assert!(table.part("#a", &entries[0]).is_some());
         assert!(table.join("#a", &format!("{long}zzzzz")));
         assert_eq!(table.total_bytes, table.channels["#a"].bytes);
         // A new list starts complete again.
-        table.names_end("#a");
-        table.names_reply("#a", "alice");
-        assert!(!table.summary("#a", "me").unwrap().truncated);
+        end(&mut table, "#a");
+        reply(&mut table, "alice");
+        assert!(!summary(&table, "#a", "me").unwrap().truncated);
         assert_eq!(table.total_bytes, cost("alice"));
         table.forget_channel("#a");
         assert_eq!((table.total, table.total_bytes), (0, 0));
@@ -704,6 +645,6 @@ mod tests {
         assert_eq!(moved.len(), 1);
         assert!(!moved[0].kept);
         assert_eq!(table.len("#a"), Some(0));
-        assert!(table.summary("#a", "me").unwrap().truncated);
+        assert!(summary(&table, "#a", "me").unwrap().truncated);
     }
 }

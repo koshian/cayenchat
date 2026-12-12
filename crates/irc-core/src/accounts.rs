@@ -33,9 +33,9 @@ use std::{
 use irc::proto::{Command as IrcCommand, Message as IrcMessage};
 use tokio::time::Instant;
 
-use cayenchat_model::names::CaseMapping;
+use cayenchat_model::{Member, names::CaseMapping};
 
-use crate::{Event, display_nickname, presence::PresenceIndex, text::nickname_key};
+use crate::{Event, presence::PresenceIndex, text::nickname_key};
 
 /// Users remembered per connection; more are ignored.
 const MAX_USERS: usize = 4096;
@@ -376,12 +376,12 @@ impl Accounts {
 
     /// A channel's member list was published: users who are no longer in
     /// it lose the channel, users who are in it and known gain it.
-    pub(crate) fn names(&mut self, channel: &str, users: &[String]) -> Vec<Event> {
+    pub(crate) fn names(&mut self, channel: &str, users: &[Member]) -> Vec<Event> {
         let mut events = Vec::new();
         let key = self.channel_key(channel);
         let present: HashSet<String> = users
             .iter()
-            .map(|user| nickname_key(self.casemapping, display_nickname(user)))
+            .map(|user| nickname_key(self.casemapping, &user.nickname))
             .collect();
         let mut departed = Vec::new();
         for (user, known) in &mut self.users {
@@ -662,9 +662,9 @@ mod tests {
         let none = PresenceIndex::default();
         feed(&mut accounts, ":alice!u@h JOIN #a acct :A", &none);
         feed(&mut accounts, ":bob!u@h JOIN #a b :B", &none);
-        let events = accounts.names("#A", &["@bob".to_owned()]);
+        let events = accounts.names("#A", &[Member::plain("bob")]);
         assert_eq!(shown(events), ["alice gone"]);
-        assert!(accounts.names("#a", &["bob".to_owned()]).is_empty());
+        assert!(accounts.names("#a", &[Member::plain("bob")]).is_empty());
     }
 
     #[test]

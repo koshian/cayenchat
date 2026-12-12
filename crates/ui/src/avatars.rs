@@ -693,7 +693,10 @@ mod tests {
         users.extend(["me".into(), "bob".into(), "carol".into()]);
         let mut batch = vec![Event::Names {
             channel: "#a".into(),
-            users,
+            users: users
+                .into_iter()
+                .map(cayenchat_model::Member::plain)
+                .collect(),
         }];
         batch.extend((0..count).map(|n| {
             let url = format!("https://avatars.example.com/member/{n}");

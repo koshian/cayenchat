@@ -107,8 +107,8 @@ No line with a CR, LF or NUL reaches the socket (CRLF injection, #554), however
 it was made. The checks where a line is made (`checked_command`,
 `validate_message_text`, `valid_channel`, ...) stay for their clear errors, but
 they are not what protects the server. One gate does: `LineCodec::encode` of
-the vendored `irc-proto`, where every line of the `irc` crate (the worker's and
-the library's own PONG, CTCP replies and configured JOINs) is written to the
+the vendored `irc-proto`, where every line of the `irc` crate (the worker's,
+configured JOINs included, and the library's own PONG and CTCP replies) is written to the
 socket. It scans the already formatted line once, with no allocation, and drops
 a line with a CR, LF or NUL before the final CRLF whole; the lines after it go
 on and the link stays. The codec reports each drop through
@@ -647,9 +647,35 @@ server's network, redraws, and yields between batches of a burst, so a busy
 server cannot hold back another's lines beyond one batch. An earlier 50 ms poll handled at most 64
 events per tick (about 640 incoming lines per second, since each line also
 produces a wire diagnostic), delayed every line and woke 20 times a second while
-idle. The worker keeps who is in each joined channel itself (#1463): a
+idle.
+
+Registration and ISUPPORT are the worker's own state (#1464); the `irc` client
+only carries the connection. `irc-core/src/registration.rs` writes the opening
+lines (CAP opening, `PASS`, `NICK`, `USER`), tracks the deadline and the refusal
+and nickname retries, and joins the configured channels (with their keys) once,
+at the first end of the MOTD. `irc-core/src/isupport.rs` holds what
+`RPL_ISUPPORT` announced: `CASEMAPPING`, `CHANTYPES`, `PREFIX` and `CHANMODES`
+(`-TOKEN` puts the default back). Both start from the defaults on each
+connection. `CHANTYPES` is limited to `#&+!`, the types `irc-proto` reads as a
+channel `MODE`; the default is `#&!`, and `Connection::is_channel` answers the UI
+with the server's set, an empty one meaning no channel. That set decides what
+received messages, member lists and channel state (the selected channel
+included) are about. Words typed in slash commands and configured auto-join
+names use the fixed `#&!` (`valid_channel`), so a `+` word is a part reason, a
+topic or a mode string: select a `+` channel or use `/quote` to act on it. A
+typed `/join +name` is sent as written, without a saved key. The keys given to
+a connection may name any of the four types. Only the parameters of a 005
+between our nickname and the trailing description are tokens, and their `\xHH`
+escapes are read (ASCII only).
+
+`PREFIX` pairs role letters with `NAMES` symbols and gives their order; without
+it `NAMES` symbols are read as `~&@%+` but only `o` and `v` are paired in a
+`MODE`. A changed or withdrawn `PREFIX` publishes the member lists again and
+re-judges our role for operator regain, so a promotion ends a pending rejoin.
+
+The worker keeps who is in each joined channel itself (#1463): a
 `MemberTable` (`irc-core/src/members.rs`) holds each channel's members with their
-roles (`Role`, a typed set per member, so a NICK carries it over), and nothing
+roles (`Ranks`, one bit per mode letter, so a NICK carries it over), and nothing
 is read from the `irc` client's channel lists any more (the `channel-lists`
 feature is off). Every line that changes a list is reported as a delta event
 (`MemberJoined`, `MemberLeft` for PART, KICK and QUIT, `MemberRenamed`,
@@ -666,7 +692,10 @@ next NAMES list, the regain logic does not take it for "alone" (a count of
 one from a cut list must not trigger a PART and JOIN), and a NICK whose new
 name no longer fits ends as a `MemberLeft` after the `MemberRenamed`. A MODE changes a role only
 when `CHANMODES` and `PREFIX` pair every argument (a line with a surplus
-argument changes nothing); only `q`, `a`, `o`, `h` and `v` carry roles.
+argument changes nothing); only the letters in `PREFIX` carry roles (at most
+16). A member is reported as `model::Member`: the nickname, the symbol of the
+highest role and whether that role is above voice (the member list's first
+group), each apart, so no character of a nickname is ever read as a role.
 The worker's `PresenceIndex` (`irc-core/src/presence.rs`, #71) answers which
 channels contained a user, fed from the table's changes and its
 NAMES snapshots. It indexes users by nickname and channel
@@ -1310,7 +1339,7 @@ joining again gets it back (`crates/irc-core/src/regain.rs`, D055, D056).
   15 minute window are gone). A `/deop` that leaves us alone is covered too.
 - Conditions, checked again when acting: registered, no alive check or
   nickname prompt running, our JOIN synced (end of NAMES seen), the roster
-  holds only us and shows no `~&@%` for us, and the channel modes are known
+  holds only us and shows no rank above voice for us, and the channel modes are known
   (324 received; there is no time limit, the check goes on until they are).
   Every roster change (the member delta events and `Event::Names`: JOIN,
   PART, KICK, QUIT, NICK, MODE, end of NAMES) re-evaluates; the state must hold for 5 s (`STABLE`). Only
@@ -1394,8 +1423,8 @@ app::AppState::append_*_at -> Message::{time, timestamp, native_id, provenance}
 
 Negotiation starts only when SASL or an opt-in extension is configured. With
 everything off and no SASL, registration still opens with the plain
-`CAP END` the `irc` library's `identify()` sends, so a server sees exactly what
-it saw before. Otherwise the core sends `CAP LS 302`, collects continuation
+`CAP END` (the same lines the `irc` library's `identify()` sent, now written by
+`irc-core::registration`), so a server sees exactly what it saw before. Otherwise the core sends `CAP LS 302`, collects continuation
 lines (`*`) and `name=value` offers (at most 256 names and 512-byte values
 kept, always including the names this connection may request), and sends one
 `CAP REQ` per wanted capability: a REQ is accepted or rejected as a whole, so
@@ -3267,9 +3296,9 @@ Each item is its own task; the order is the suggested one.
 2. **Split the `irc-core` worker loop.** The loop state is the `Worker`
    struct, and each `select!` branch of `run_cancellable` is one `Worker`
    method (`on_command`, `on_incoming`, `on_*_deadline`), so rustfmt covers
-   them. They still handle registration, CAP, ISUPPORT, history requests and
-   shutdown together. Split them by concern. This is easier after item 1,
-   which settles the events.
+   them. Registration and ISUPPORT have their own modules (#1464), but the
+   methods still handle CAP, history requests and shutdown together. Split them
+   by concern. This is easier after item 1, which settles the events.
 3. **Keep presentation out of message text.** `Message::text` carries the
    `[NOTICE]` marker, server-log lines are formatted as `<sender> text` or
    `#channel <sender> text`, and IRC formatting codes are stored raw. Range
@@ -3281,10 +3310,11 @@ Each item is its own task; the order is the suggested one.
    drawing. Do this together with showing mIRC colors (L4 in
    `security-review-2026-09-26.md`).
 4. **One owner for per-connection protocol state.** Our nickname is held by
-   the worker (`current_nick`) and by `ServerSession::own_nickname`. Other
-   ISUPPORT values could follow `CaseMapping`: one value per network, reported
-   by an event. The worker owns `CaseMapping` and passes it to the modules
-   per call; the five that key state by it keep a copy only to re-key.
+   the worker (`current_nick`) and by `ServerSession::own_nickname`. The worker
+   owns the ISUPPORT values and passes them to the modules per call;
+   `CaseMapping` is reported by an event (the five modules that key state by it
+   keep a copy only to re-key) and `CHANTYPES` is shared with the `Connection`
+   handle. `whois.rs` still strips the fixed `~@%+` and `&!`.
 5. **Vendored crates.** `vendor/gpui-pre*`, `vendor/irc-proto` and
    `vendor/zed-xim` cost a merge on every upstream update. Check the
    switch-back conditions in `vendor/README.md` when updating dependencies.

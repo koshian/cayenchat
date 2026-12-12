@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{conversation_participants, member_menu_choice_count};
 use crate::member_selection::{Participants, Roster};
-use cayenchat_model::{Conversation, ConversationId, ConversationKind, NetworkId};
+use crate::support::members;
+use cayenchat_model::{Conversation, ConversationId, ConversationKind, Member, NetworkId};
 
 trait Rows {
-    fn rows(&self) -> Vec<&str>;
+    fn rows(&self) -> Vec<String>;
 }
 
 impl Rows for Participants<'_> {
-    fn rows(&self) -> Vec<&str> {
-        self.entries().map(String::as_str).collect()
+    fn rows(&self) -> Vec<String> {
+        self.entries().map(|m| m.label().into_owned()).collect()
     }
 }
 
@@ -34,7 +35,7 @@ fn private(peer: &str) -> Conversation {
 #[test]
 fn channel_lists_its_members() {
     let mut channel = conversation(ConversationKind::Channel, "#c");
-    channel.members = vec!["@op".to_owned(), "bob".to_owned()];
+    channel.members = members(&["@op", "bob"]);
     let rows = conversation_participants(
         cayenchat_model::names::CaseMapping::Rfc1459,
         &channel,
@@ -43,9 +44,14 @@ fn channel_lists_its_members() {
     assert_eq!(rows.rows(), ["@op", "bob"]);
 }
 
-fn channel_with(members: &[&str]) -> Conversation {
+/// The row at `index` as it is shown.
+fn label(rows: &Participants<'_>, index: usize) -> Option<String> {
+    rows.get(index).map(|m| m.label().into_owned())
+}
+
+fn channel_with(entries: &[&str]) -> Conversation {
     let mut channel = conversation(ConversationKind::Channel, "#c");
-    channel.members = members.iter().map(|m| (*m).to_owned()).collect();
+    channel.members = members(entries);
     channel
 }
 
@@ -62,13 +68,14 @@ fn channel_puts_our_row_first_and_keeps_the_rest_in_order() {
         ["Frank", "@Alice", "@Bob", "+Dave", "Eve", "George"]
     );
     assert_eq!(rows.len(), 6);
-    assert_eq!(rows.get(0).map(String::as_str), Some("Frank"));
-    assert_eq!(rows.get(1).map(String::as_str), Some("@Alice"));
-    assert_eq!(rows.get(4).map(String::as_str), Some("Eve"));
-    assert_eq!(rows.get(5).map(String::as_str), Some("George"));
+    assert_eq!(label(&rows, 0).as_deref(), Some("Frank"));
+    assert_eq!(label(&rows, 1).as_deref(), Some("@Alice"));
+    assert_eq!(label(&rows, 4).as_deref(), Some("Eve"));
+    assert_eq!(label(&rows, 5).as_deref(), Some("George"));
     assert_eq!(rows.get(6), None);
     assert_eq!(
-        channel.members[4], "Frank",
+        channel.members[4],
+        Member::plain("Frank"),
         "the roster itself is untouched"
     );
 }

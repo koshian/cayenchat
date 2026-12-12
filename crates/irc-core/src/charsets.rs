@@ -18,7 +18,7 @@ use cayenchat_model::names::CaseMapping;
 use encoding_rs::Encoding;
 use irc::proto::charsets::{BodyCharsets, Charset, Pin, encode_text};
 
-use crate::valid_channel;
+use crate::isupport::ChanTypes;
 
 /// When the characters ISO-2022-JP cannot hold in the text of a message are
 /// written as numeric character references (#522, #680).
@@ -169,7 +169,7 @@ impl ChannelCharsets {
     pub(crate) fn new(entries: &[ChannelEncoding]) -> Result<Self, String> {
         let mut kept: Vec<Entry> = Vec::new();
         for entry in entries {
-            if !valid_channel(&entry.channel) {
+            if !ChanTypes::ALL.is_channel(&entry.channel) {
                 return Err(format!("Invalid channel name: {}", entry.channel));
             }
             let decode = entry.decode.as_deref().map(decode_side).transpose()?;
@@ -248,7 +248,7 @@ impl ChannelCharsets {
         encode: Option<&str>,
         char_refs: Option<CharRefMode>,
     ) -> Result<(), String> {
-        if !valid_channel(channel) {
+        if !ChanTypes::ALL.is_channel(channel) {
             return Err(format!("Invalid channel name: {channel}"));
         }
         let decode = decode.map(decode_side).transpose()?;
