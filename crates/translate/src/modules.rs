@@ -47,11 +47,19 @@ impl Loader for Ggml {
     }
 
     fn register(&mut self, module: &Module) -> bool {
-        let Some(path) = c_path(&module.path) else {
+        #[cfg(windows)]
+        let Some((_preloaded, target)) = preload(&module.path) else {
+            log::warn!("backend module {:?} could not be opened", module.path);
+            return false;
+        };
+        #[cfg(not(windows))]
+        let target = module.path.as_path();
+        let Some(path) = c_path(target) else {
             log::warn!("backend module {:?} has no usable path", module.path);
             return false;
         };
-        // SAFETY: `path` is a NUL-terminated file whose SHA-256 matched.
+        // SAFETY: `path` is NUL-terminated and names a file whose SHA-256
+        // matched (on Windows, the copy of it opened just above).
         !unsafe { llama_cpp_sys_2::ggml_backend_load(path.as_ptr()) }.is_null()
     }
 
@@ -64,11 +72,24 @@ impl Loader for Ggml {
     }
 }
 
-/// The path as `ggml_backend_load` takes it: its bytes on Unix. On Windows the
-/// `const char *` becomes a `std::filesystem::path` through the ANSI code
-/// page, which may not be the one the path was checked in, so only a pure
-/// ASCII path is passed (any code page reads it the same); a module in another
-/// path is left out. `None` also when it holds a NUL.
+/// `ggml_backend_load` takes a `const char *` that Windows reads in the ANSI
+/// code page, which cannot spell every folder (a Japanese user name on an
+/// English system, say). So the module is opened here by its full wide path,
+/// and ggml is given the bare file name: Windows answers a name without a path
+/// with the module of that name already in the process. The library returned
+/// keeps it open until ggml holds its own reference.
+#[cfg(windows)]
+fn preload(path: &Path) -> Option<(libloading::Library, &Path)> {
+    let name = Path::new(path.file_name()?);
+    // SAFETY: the module matched its checksum; `ggml_backend_load` would run
+    // the same initialisers.
+    let library = unsafe { libloading::Library::new(path) }.ok()?;
+    Some((library, name))
+}
+
+/// The path as `ggml_backend_load` takes it: its bytes on Unix. On Windows
+/// only pure ASCII is passed (any code page reads it the same), which the
+/// module's file name is (`preload`). `None` also when it holds a NUL.
 fn c_path(path: &Path) -> Option<CString> {
     #[cfg(unix)]
     let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
