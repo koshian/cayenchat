@@ -6,6 +6,7 @@
 //! the defaults. A token is replaced by a later line and `-TOKEN` returns it
 //! to the default.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use cayenchat_model::{Member, names::CaseMapping};
@@ -224,6 +225,29 @@ pub(crate) struct ModeChange {
     pub(crate) argument: Option<String>,
 }
 
+/// A token value with its `\xHH` escapes (draft-brocklesby-irc-isupport) read
+/// back. Only ASCII is read; anything else stays as written.
+fn unescape(value: &str) -> Cow<'_, str> {
+    if !value.contains("\\x") {
+        return Cow::Borrowed(value);
+    }
+    let mut parts = value.split("\\x");
+    let mut plain = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let byte = part
+            .get(..2)
+            .filter(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .filter(u8::is_ascii);
+        match byte {
+            Some(byte) => plain.push(char::from(byte)),
+            None => plain.push_str("\\x"),
+        }
+        plain.push_str(&part[if byte.is_some() { 2 } else { 0 }..]);
+    }
+    Cow::Owned(plain)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Isupport {
     pub(crate) casemapping: CaseMapping,
@@ -247,13 +271,16 @@ impl Default for Isupport {
 
 impl Isupport {
     /// Takes the tokens of an `RPL_ISUPPORT` line; other lines are ignored.
-    pub(crate) fn apply(&mut self, message: &Message) {
+    /// Whether it changed `PREFIX`.
+    pub(crate) fn apply(&mut self, message: &Message) -> bool {
         let Command::Response(Response::RPL_ISUPPORT, args) = &message.command else {
-            return;
+            return false;
         };
-        // The first argument is our nickname; one with spaces is the
-        // trailing description, which may mention a token.
-        for token in args.iter().skip(1).filter(|arg| !arg.contains(' ')) {
+        // The first argument is our nickname, the last the trailing
+        // description: free text, even when it looks like a token.
+        let tokens = args.get(1..args.len().saturating_sub(1));
+        let mut prefix_changed = false;
+        for token in tokens.unwrap_or_default() {
             let (name, value) = match token.strip_prefix('-') {
                 Some(name) => (name, None),
                 None => {
@@ -261,6 +288,8 @@ impl Isupport {
                     (name, Some(value))
                 }
             };
+            let value = value.map(unescape);
+            let value = value.as_deref();
             if name.eq_ignore_ascii_case("CASEMAPPING") {
                 self.casemapping = match value {
                     // Without a value there is nothing to change to.
@@ -271,13 +300,13 @@ impl Isupport {
             } else if name.eq_ignore_ascii_case("CHANTYPES") {
                 self.chantypes = value.map(ChanTypes::parse).unwrap_or_default();
             } else if name.eq_ignore_ascii_case("PREFIX") {
-                match value {
-                    Some(value) => {
-                        if let Some(prefixes) = Prefixes::parse(value) {
-                            self.prefixes = prefixes;
-                        }
-                    }
-                    None => self.prefixes = Prefixes::default(),
+                let prefixes = match value {
+                    Some(value) => Prefixes::parse(value),
+                    None => Some(Prefixes::default()),
+                };
+                if let Some(prefixes) = prefixes {
+                    prefix_changed |= self.prefixes != prefixes;
+                    self.prefixes = prefixes;
                 }
             } else if name.eq_ignore_ascii_case("CHANMODES") {
                 self.chanmodes = match value {
@@ -289,6 +318,7 @@ impl Isupport {
                 };
             }
         }
+        prefix_changed
     }
 
     /// Whether `letter` is not a channel flag: it takes a list entry or a
@@ -446,6 +476,26 @@ mod tests {
         assert_eq!(after(&["PREFIX="]).prefixes.symbol(ranks("o")), None);
         let many = format!("PREFIX=({}){}", "a".repeat(100), "@".repeat(100));
         assert_eq!(after(&[&many]).prefixes.ranks().len(), MAX_RANKS);
+    }
+
+    #[test]
+    fn only_the_middle_parameters_are_tokens_and_escapes_are_read() {
+        // A one-word description is not a token.
+        let mut isupport = Isupport::default();
+        isupport.apply(&":s 005 me CHANTYPES=#+ :CHANTYPES".parse().unwrap());
+        assert!(isupport.chantypes.is_channel("#a"));
+        assert!(isupport.chantypes.is_channel("+a"));
+        isupport.apply(&":s 005 me NETWORK=x :-CHANTYPES".parse().unwrap());
+        assert!(isupport.chantypes.is_channel("+a"));
+
+        let prefixes = after(&["PREFIX=(ov)@\\x3D"]).prefixes;
+        assert_eq!(prefixes.symbol(ranks("v")), Some('='));
+        assert!(after(&["CHANTYPES=\\x23"]).chantypes.is_channel("#a"));
+        // Not an escape, or not ASCII: left as written.
+        for value in ["a\\x", "\\x4", "\\x+1", "\\xzz", "\\xFF", "\\xé"] {
+            assert_eq!(unescape(value), value, "{value}");
+        }
+        assert_eq!(unescape("a\\x20b\\x5Cx41"), "a b\\x41");
     }
 
     #[test]
