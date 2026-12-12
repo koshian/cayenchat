@@ -1171,6 +1171,37 @@ fn utf8_only_isupport_is_detected() {
         .parse()
         .unwrap();
     assert!(!requires_utf8(&message));
+    let message: IrcMessage = ":server 005 alice CHANTYPES=# :see UTF8ONLY"
+        .parse()
+        .unwrap();
+    assert!(!requires_utf8(&message));
+}
+
+#[test]
+fn isupport_tokens_left_joined_by_the_parser_are_read() {
+    let parse = |line: &str| line.parse::<IrcMessage>().unwrap();
+    // With 13 tokens the parser keeps the space before the description.
+    let twelve = "A B C D E F G H I J K L";
+    let thirteenth = |token: &str| parse(&format!(":s 005 me {twelve} {token} :NICKLEN=1"));
+    assert_eq!(advertised_nicklen(&thirteenth("NICKLEN=15")), Some(15));
+    assert!(requires_utf8(&thirteenth("UTF8ONLY")));
+    assert_eq!(
+        advertised_filehost(&thirteenth("draft/FILEHOST=https://files.example/u")),
+        Some(FileHostUpdate {
+            draft: Some(Some("https://files.example/u".to_owned())),
+            soju: None,
+        })
+    );
+    // Repeated spaces use up the parameters, so the last holds several tokens.
+    let spaced = parse(":s 005 me A  B  C  D  E  F  G  NICKLEN=15  UTF8ONLY :NICKLEN=1");
+    assert_eq!(advertised_nicklen(&spaced), Some(15));
+    assert!(requires_utf8(&spaced));
+    // Spaces before our nickname can use them up too, leaving it in the same
+    // parameter as the tokens.
+    let gap = " ".repeat(14);
+    let led = parse(&format!(":s 005{gap}me NICKLEN=15 UTF8ONLY :see NICKLEN=1"));
+    assert_eq!(advertised_nicklen(&led), Some(15));
+    assert!(requires_utf8(&led));
 }
 
 #[test]
@@ -4027,6 +4058,10 @@ fn nicklen_is_read_from_isupport() {
     assert_eq!(parse(":s 005 me -NICKLEN :are supported"), Some(0));
     assert_eq!(parse(":s 005 me NICKLEN=x :are supported"), None);
     assert_eq!(parse(":s 005 me CHANTYPES=# :are supported"), None);
+    // The trailing description is not a token, even when it reads like one.
+    assert_eq!(parse(":s 005 me NICKLEN=15 :NICKLEN=1"), Some(15));
+    assert_eq!(parse(":s 005 me NICKLEN=15 :see -NICKLEN"), Some(15));
+    assert_eq!(parse(":s 005 me CHANTYPES=# :NICKLEN=1"), None);
 }
 
 /// Whether a client line is the query of a channel's modes sent after a join.
