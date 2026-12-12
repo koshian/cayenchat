@@ -98,6 +98,7 @@ use crate::{
     Event, PeerAvatarCache,
     avatar_mask::AvatarMask,
     ctcp::{MAX_PER_WINDOW, WINDOW},
+    isupport::ChanTypes,
     metadata::{Handled, MAX_AVATAR_USERS, MAX_PUBLISHED_AVATAR_BYTES, avatar_value, numeric},
     presence::PresenceIndex,
     text::{nickname_key, same_nickname},
@@ -586,7 +587,7 @@ impl PeerAvatars {
                 let present = if same_nickname(self.casemapping, target, current_nick) {
                     presence.shares(sender, None)
                 } else {
-                    valid_channel(target) && presence.in_channel(target, sender)
+                    ChanTypes::ALL.is_channel(target) && presence.in_channel(target, sender)
                 };
                 if !present {
                     return Some(handled);

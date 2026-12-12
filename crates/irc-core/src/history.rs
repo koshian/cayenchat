@@ -52,6 +52,7 @@ use tokio::time::Instant;
 use cayenchat_model::names::CaseMapping;
 use encoding_rs::Encoding;
 
+use crate::isupport::ChanTypes;
 use crate::tags;
 
 /// Lines asked for per request. The server's `CHATHISTORY` limit lowers it;
@@ -981,7 +982,7 @@ fn history_line(
         IrcCommand::NOTICE(target, text) => (target, text, true),
         _ => return None,
     };
-    if crate::valid_channel(channel) {
+    if ChanTypes::ALL.is_channel(channel) {
         if !mapping.same(target, channel) {
             return None;
         }
@@ -1004,7 +1005,7 @@ fn history_line(
         None => "server".into(),
     };
     // What we sent to a password service (replayed by a bouncer) is not kept.
-    let text = if crate::valid_channel(channel) {
+    let text = if ChanTypes::ALL.is_channel(channel) {
         text.clone()
     } else {
         crate::echo_text(target, text.clone())

@@ -288,8 +288,9 @@ fn channel_activity_text(actor: &str, kind: ChannelActivityKind) -> String {
     }
 }
 
-/// The valid channel names a typed `/join` command lists; none for any other
-/// command.
+/// The names a typed `/join` command lists; none for any other command.
+/// Which of them are channels is the server's `CHANTYPES`
+/// ([`ChatWindow::join_targets`]).
 fn join_command_channels(command: &str) -> Vec<&str> {
     let mut words = command.split_whitespace();
     if !words
@@ -300,12 +301,7 @@ fn join_command_channels(command: &str) -> Vec<&str> {
     }
     words
         .next()
-        .map(|channels| {
-            channels
-                .split(',')
-                .filter(|name| valid_channel(name))
-                .collect()
-        })
+        .map(|channels| channels.split(',').collect())
         .unwrap_or_default()
 }
 
@@ -2120,6 +2116,25 @@ impl ChatWindow {
                 &conversation.members,
             );
         }
+    }
+
+    /// Whether `name` is a channel on `network`, by its server's
+    /// `CHANTYPES`.
+    fn is_channel(&self, network: NetworkId, name: &str) -> bool {
+        self.sessions
+            .get(&network)
+            .and_then(|session| session.irc.as_ref())
+            .map_or_else(
+                || valid_channel(name),
+                |connection| connection.is_channel(name),
+            )
+    }
+
+    /// The channels a typed `/join` command names, as `network` reads them.
+    fn join_targets<'a>(&self, network: NetworkId, command: &'a str) -> Vec<&'a str> {
+        let mut channels = join_command_channels(command);
+        channels.retain(|name| self.is_channel(network, name));
+        channels
     }
 
     fn own_nickname(&self, network: NetworkId) -> Option<&str> {
@@ -4423,7 +4438,7 @@ impl ChatWindow {
     /// Remembers the channels of a `/join` command just sent, so a refusal of
     /// one that has no conversation yet can still be shown. Bounded.
     fn note_join_request(&mut self, network: NetworkId, command: &str) {
-        for channel in join_command_channels(command) {
+        for channel in self.join_targets(network, command) {
             self.note_join(network, channel, false);
         }
     }
@@ -4439,13 +4454,14 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if join_command_channels(command).is_empty() {
+        let channels = self.join_targets(network, command);
+        if channels.is_empty() {
             return;
         }
         let casemapping = self.state.casemapping(network);
         let mut joined = None;
         let mut waiting = std::collections::HashSet::new();
-        for channel in join_command_channels(command) {
+        for channel in channels {
             match self
                 .state
                 .channel_id(network, channel)
@@ -6321,7 +6337,7 @@ impl ChatWindow {
             Event::HistoryRequested {
                 channel,
                 resumed: false,
-            } if !valid_channel(&channel) => {
+            } if !self.is_channel(network, &channel) => {
                 let key = cayenchat_irc_core::text::nickname_key(
                     self.state.casemapping(network),
                     &channel,
@@ -6352,7 +6368,7 @@ impl ChatWindow {
                 request,
                 message,
             } => {
-                let is_channel = valid_channel(&channel);
+                let is_channel = self.is_channel(network, &channel);
                 let mut lines = self.history_lines(network, is_channel, vec![message]);
                 let Some(line) = lines.pop() else {
                     return;
@@ -6382,7 +6398,7 @@ impl ChatWindow {
                 incomplete,
             } => {
                 let gap = incomplete.then(|| HISTORY_GAP_NOTE.to_owned());
-                let id = if valid_channel(&channel) {
+                let id = if self.is_channel(network, &channel) {
                     self.state.channel_id(network, &channel)
                 } else {
                     let key = cayenchat_irc_core::text::nickname_key(
@@ -6433,10 +6449,9 @@ impl ChatWindow {
             Event::MemberRole {
                 channel,
                 nickname,
-                role,
+                prefix,
             } => {
-                self.state
-                    .member_role(network, &channel, &nickname, role.prefix());
+                self.state.member_role(network, &channel, &nickname, prefix);
             }
             Event::Topic {
                 channel,
@@ -6554,7 +6569,7 @@ impl ChatWindow {
                     Some(action) => (Kind::Action, action),
                     None => (Kind::from_notice(notice), text.as_str()),
                 };
-                if valid_channel(&channel) {
+                if self.is_channel(network, &channel) {
                     let nickname = self
                         .sessions
                         .get(&network)
@@ -6577,7 +6592,7 @@ impl ChatWindow {
                 // Our line is logged once the server's echo confirms it, or
                 // at once when the server sends none.
                 if self.state.latest_sequence() > before {
-                    let scope = if valid_channel(&channel) {
+                    let scope = if self.is_channel(network, &channel) {
                         Scope::Channel
                     } else {
                         Scope::Private
@@ -6605,7 +6620,7 @@ impl ChatWindow {
                 if let Some(local_id) = local_id
                     && self.state.latest_sequence() > before
                 {
-                    let id = if valid_channel(&channel) {
+                    let id = if self.is_channel(network, &channel) {
                         self.state.channel_id(network, &channel)
                     } else {
                         let key = cayenchat_irc_core::text::nickname_key(
@@ -10924,9 +10939,7 @@ impl ChatWindow {
                     &member,
                 );
                 let channel = channel.name.clone();
-                let nickname = member
-                    .trim_start_matches(['~', '&', '@', '%', '+'])
-                    .to_owned();
+                let nickname = names::without_rank(&member).to_owned();
                 let avatar = avatars_shown.then(|| {
                     self.own_avatar_for(network, &nickname).unwrap_or_else(|| {
                         self.state

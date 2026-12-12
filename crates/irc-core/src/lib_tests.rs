@@ -1,15 +1,32 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
 use base64::Engine;
+use cayenchat_model::names::without_rank;
 use std::{
     io::{BufRead, BufReader, Write},
     net::TcpListener,
     time::Instant,
 };
 
+// These stand in for the functions of the same name, with the channel types
+// of a server that announced none.
+fn parse_slash_command(line: &str, selected: Option<&str>) -> Result<Outgoing, String> {
+    super::parse_slash_command(ChanTypes::default(), line, selected)
+}
+
+fn member_outgoing(nickname: &str, action: MemberCommand) -> Result<Outgoing, String> {
+    super::member_outgoing(ChanTypes::default(), nickname, action)
+}
+
 #[test]
 fn topic_lines_become_topic_events() {
-    let topic = |line: &str| topic_event(&line.parse::<IrcMessage>().unwrap(), None);
+    let topic = |line: &str| {
+        topic_event(
+            &line.parse::<IrcMessage>().unwrap(),
+            ChanTypes::default(),
+            None,
+        )
+    };
     let event = |channel: &str, text: &str, changed_by: Option<&str>| {
         Some(Event::Topic {
             channel: channel.into(),
@@ -416,6 +433,7 @@ fn closed_worker_keeps_buffered_diagnostics_readable() {
         char_refs: CharRefMode::Auto,
         part_message: None,
         modes_per_line: Arc::new(AtomicUsize::new(0)),
+        chantypes: Arc::default(),
         relay_prefix: Arc::new(AtomicUsize::new(0)),
         closed: None,
         transcript: Arc::default(),
@@ -452,6 +470,7 @@ fn queueing_connection(
         },
         part_message: None,
         modes_per_line: Arc::new(AtomicUsize::new(0)),
+        chantypes: Arc::default(),
         relay_prefix: Arc::new(AtomicUsize::new(0)),
         closed: None,
         transcript: Arc::default(),
@@ -719,6 +738,7 @@ fn member_modes_are_split_to_the_announced_limit_and_validated_first() {
         char_refs: CharRefMode::Auto,
         part_message: None,
         modes_per_line: Arc::new(AtomicUsize::new(2)),
+        chantypes: Arc::default(),
         relay_prefix: Arc::new(AtomicUsize::new(0)),
         closed: None,
         transcript: Arc::default(),
@@ -762,6 +782,7 @@ fn member_modes_are_not_sent_in_part_when_the_queue_is_nearly_full() {
         char_refs: CharRefMode::Auto,
         part_message: None,
         modes_per_line: Arc::new(AtomicUsize::new(1)),
+        chantypes: Arc::default(),
         relay_prefix: Arc::new(AtomicUsize::new(0)),
         closed: None,
         transcript: Arc::default(),
@@ -936,6 +957,7 @@ fn taken_events_can_be_awaited_until_the_worker_ends() {
         char_refs: CharRefMode::Auto,
         part_message: None,
         modes_per_line: Arc::new(AtomicUsize::new(0)),
+        chantypes: Arc::default(),
         relay_prefix: Arc::new(AtomicUsize::new(0)),
         closed: None,
         transcript: Arc::default(),
@@ -1150,32 +1172,6 @@ fn utf8_only_isupport_is_detected() {
         .parse()
         .unwrap();
     assert!(!requires_utf8(&message));
-}
-
-#[test]
-fn casemapping_is_read_from_isupport_and_withdrawn_by_its_removal() {
-    let read = |line: &str| {
-        let message: IrcMessage = line.parse().unwrap();
-        advertised_casemapping(&message)
-    };
-    assert_eq!(
-        read(":srv 005 alice CHANTYPES=# CASEMAPPING=ascii :are supported"),
-        Some(CaseMapping::Ascii)
-    );
-    assert_eq!(
-        read(":srv 005 alice casemapping=rfc1459-strict :are supported"),
-        Some(CaseMapping::Rfc1459Strict)
-    );
-    assert_eq!(
-        read(":srv 005 alice CASEMAPPING=rfc7613 :are supported"),
-        Some(CaseMapping::Ascii)
-    );
-    assert_eq!(
-        read(":srv 005 alice -CASEMAPPING :are supported"),
-        Some(CaseMapping::Rfc1459)
-    );
-    assert_eq!(read(":srv 005 alice CHANTYPES=# :are supported"), None);
-    assert_eq!(read(":srv 001 alice :CASEMAPPING=ascii"), None);
 }
 
 #[test]
@@ -2289,10 +2285,10 @@ fn follow_members(list: &mut Vec<String>, channel: &str, event: &Event) {
         Event::MemberRole {
             channel: c,
             nickname: n,
-            role,
+            prefix,
         } if c == channel => {
             for entry in list.iter_mut().filter(|entry| nickname(entry) == n) {
-                *entry = format!("{}{n}", role.prefix().map(String::from).unwrap_or_default());
+                *entry = format!("{}{n}", prefix.map(String::from).unwrap_or_default());
             }
         }
         _ => {}
@@ -2470,7 +2466,7 @@ fn member_changes_arrive_as_deltas_and_a_kick_leaves_nothing_behind() {
             Event::MemberRole {
                 channel: channel(),
                 nickname: nick("bob"),
-                role: Role::Oper
+                prefix: Some('@')
             },
             Event::MemberRenamed {
                 channel: channel(),
@@ -2480,12 +2476,12 @@ fn member_changes_arrive_as_deltas_and_a_kick_leaves_nothing_behind() {
             Event::MemberRole {
                 channel: channel(),
                 nickname: nick("alice"),
-                role: Role::Voice
+                prefix: Some('+')
             },
             Event::MemberRole {
                 channel: channel(),
                 nickname: nick("bobby"),
-                role: Role::Member
+                prefix: None
             },
             Event::MemberLeft {
                 channel: channel(),
@@ -2844,7 +2840,7 @@ fn local_server_registration_join_receive_and_send() {
                     if let Event::Names { channel, users } = &event {
                         // Extra spaces in NAMES must not become members.
                         assert!(
-                            users.iter().all(|user| !display_nickname(user).is_empty()),
+                            users.iter().all(|user| !without_rank(user).is_empty()),
                             "empty roster entry in {users:?}"
                         );
                         // The snapshot comes once per end of NAMES.
@@ -7161,14 +7157,14 @@ fn privileges_of(line: &str) -> Vec<String> {
 
 /// The privileges of `line` after the server announced `isupport` tokens.
 fn privileges_announced(line: &str, isupport: &[&str]) -> Vec<String> {
-    let mut table = chanmodes::ChannelModes::default();
+    let mut table = Isupport::default();
     for token in isupport {
         let announce: IrcMessage = format!(":srv 005 me {token} :are supported")
             .parse()
             .unwrap();
-        table.isupport(&announce);
+        table.apply(&announce);
     }
-    privilege_changes(table.changes(&modes_of(line)))
+    privilege_changes(table.mode_changes(&modes_of(line)))
         .iter()
         .map(|change| {
             let sign = if change.granted { '+' } else { '-' };
@@ -9001,10 +8997,10 @@ fn iso2022jp_passwords_and_ctcp_arguments_are_not_replaced() {
 #[test]
 fn surplus_mode_argument_keeps_renamed_role() {
     let mut roster = RosterTracker::default();
-    let modes = chanmodes::ChannelModes::default();
+    let isupport = Isupport::default();
     let mut feed = |line: &str| {
         let message: IrcMessage = line.parse().unwrap();
-        roster.apply(&message, &modes, |nickname| nickname == "me")
+        roster.apply(&message, &isupport, |nickname| nickname == "me")
     };
     feed(":me!u@h JOIN #c");
     feed(":irc 353 me = #c :@old me");
@@ -9025,7 +9021,111 @@ fn surplus_mode_argument_keeps_renamed_role() {
         [Event::MemberRole {
             channel: "#c".into(),
             nickname: "renamed".into(),
-            role: Role::Member,
+            prefix: None,
         }]
     );
+}
+
+/// Registration with CAP and PASS, then what the server's 005 changes: the
+/// rank symbols of `PREFIX` and the channel types of `CHANTYPES`. The next
+/// connection starts again from the defaults.
+#[test]
+fn isupport_ranks_and_channel_types_apply_to_one_connection() {
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), |io| {
+        let FakeServerIo {
+            mut socket,
+            mut reader,
+        } = io;
+        assert_eq!(read_client_line(&mut reader), "CAP LS 302");
+        assert_eq!(read_client_line(&mut reader), "PASS secret");
+        assert_eq!(read_client_line(&mut reader), "NICK alice");
+        assert!(read_client_line(&mut reader).starts_with("USER "));
+        socket
+            .write_all(b":server CAP * LS :server-time\r\n")
+            .unwrap();
+        while !read_client_line(&mut reader).starts_with("CAP REQ") {}
+        socket
+            .write_all(b":server CAP * ACK :server-time\r\n")
+            .unwrap();
+        while read_client_line(&mut reader) != "CAP END" {}
+        socket
+            .write_all(
+                b":server 001 alice :Welcome\r\n\
+                  :server 005 alice PREFIX=(Yov)!@+ CHANTYPES=#+ :are supported\r\n\
+                  :server 376 alice :End of MOTD\r\n",
+            )
+            .unwrap();
+        assert_eq!(read_client_line(&mut reader), "JOIN #test");
+        assert_eq!(read_client_line(&mut reader), "JOIN +plus");
+        socket
+            .write_all(
+                b":alice!u@h JOIN +plus\r\n\
+                  :server 353 alice = +plus :!@boss +carol alice\r\n\
+                  :server 366 alice +plus :End of NAMES\r\n\
+                  :carol!u@h PRIVMSG +plus :hi\r\n\
+                  :server MODE +plus +o carol\r\n",
+            )
+            .unwrap();
+        let _ = reader.read_line(&mut String::new());
+    });
+    let mut config = plain_config(
+        port,
+        Ircv3Options {
+            server_time: true,
+            ..Ircv3Options::default()
+        },
+    );
+    config.server_password = Some("secret".into());
+    config.allow_plaintext_pass = true;
+    let mut connection = Connection::connect(config.clone()).unwrap();
+    assert!(!connection.is_channel("+plus"));
+    wait_for(&mut connection, |e| matches!(e, Event::Registered { .. }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !connection.is_channel("+plus") {
+        assert!(Instant::now() < deadline, "CHANTYPES did not apply");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!connection.is_channel("&local"));
+    connection.send_command("/join +plus", None).unwrap();
+    let names = wait_for(&mut connection, |e| matches!(e, Event::Names { .. }));
+    let Event::Names { channel, mut users } = names else {
+        unreachable!();
+    };
+    users.sort();
+    assert_eq!(channel, "+plus");
+    assert_eq!(users, ["!boss", "+carol", "alice"]);
+    wait_for(
+        &mut connection,
+        |e| matches!(e, Event::ChannelMessage { channel, .. } if channel == "+plus"),
+    );
+    let role = wait_for(&mut connection, |e| matches!(e, Event::MemberRole { .. }));
+    assert_eq!(
+        role,
+        Event::MemberRole {
+            channel: "+plus".into(),
+            nickname: "carol".into(),
+            prefix: Some('@'),
+        }
+    );
+    connection.disconnect().unwrap();
+    server.join().unwrap();
+
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), |io| {
+        let FakeServerIo {
+            mut socket,
+            mut reader,
+        } = io;
+        while !read_client_line(&mut reader).starts_with("USER ") {}
+        socket.write_all(b":server 001 alice :Welcome\r\n").unwrap();
+        let _ = reader.read_line(&mut String::new());
+    });
+    config.port = port;
+    config.server_password = None;
+    config.ircv3 = Ircv3Options::default();
+    let mut connection = Connection::connect(config).unwrap();
+    wait_for(&mut connection, |e| matches!(e, Event::Registered { .. }));
+    assert!(!connection.is_channel("+plus"));
+    assert!(connection.is_channel("&local"));
+    connection.disconnect().unwrap();
+    server.join().unwrap();
 }

@@ -59,6 +59,7 @@ use tokio::time::Instant;
 
 use crate::{
     Event,
+    isupport::ChanTypes,
     presence::PresenceIndex,
     text::{nickname_key, same_nickname},
     valid_channel, valid_nickname,
@@ -782,7 +783,7 @@ impl MetadataState {
         let casemapping = self.casemapping;
         // Only channels we are in: users' own metadata arrives with the
         // channels they share with us.
-        if !valid_channel(channel) || !joined(channel) {
+        if !ChanTypes::ALL.is_channel(channel) || !joined(channel) {
             return None;
         }
         let delay = args

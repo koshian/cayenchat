@@ -25,10 +25,7 @@ use tokio::time::Instant;
 
 #[cfg(test)]
 use crate::text::same_nickname;
-use crate::{
-    CaseMapping,
-    members::{Role, Summary},
-};
+use crate::{CaseMapping, members::Summary};
 
 /// How long the roster must stay "only us, no operator" before acting, so a
 /// netsplit rejoin, a late NAMES or a queued JOIN of someone else is seen.
@@ -324,14 +321,7 @@ impl OpRegain {
         let own = entries
             .iter()
             .find(|entry| same_nickname(self.mapping, display(entry), nick))
-            .map(|entry| match entry.chars().next() {
-                Some('~') => Role::Owner,
-                Some('&') => Role::Admin,
-                Some('@') => Role::Oper,
-                Some('%') => Role::HalfOp,
-                Some('+') => Role::Voice,
-                _ => Role::Member,
-            });
+            .map(|entry| cayenchat_model::names::is_privileged_entry(entry));
         let summary = Summary {
             members: entries.len(),
             truncated: false,
@@ -373,7 +363,7 @@ impl OpRegain {
         if !channel.synced {
             return Vec::new();
         }
-        channel.op = summary.own.is_some_and(Role::is_privileged);
+        channel.op = summary.own.unwrap_or(false);
         // A list cut short by a limit says nothing about being alone.
         channel.alone = !summary.truncated && summary.members == 1 && summary.own.is_some();
         // Having been operator earns another attempt should we be left

@@ -10,12 +10,14 @@ mod ctcp;
 mod ecdsa;
 mod echo;
 mod history;
+mod isupport;
 mod members;
 mod metadata;
 mod modes;
 mod peer_avatar;
 mod presence;
 mod regain;
+mod registration;
 mod relay;
 mod replay;
 mod sasl;
@@ -34,7 +36,6 @@ pub use history::{
     HISTORY_LIMIT, HistoryMessage, HistoryResume, MAX_HISTORY_LINES, MessageReference,
     OlderHistoryStatus,
 };
-pub use members::Role;
 pub use metadata::{AvatarRequestFailure, MAX_PUBLISHED_AVATAR_BYTES, publishable_avatar};
 pub use modes::MemberMode;
 pub use peer_avatar::shareable as shareable_avatar;
@@ -72,6 +73,7 @@ use irc::{
         mode::{ChannelMode, Mode},
     },
 };
+use isupport::{ChanTypes, Isupport, ModeChange, SharedChanTypes};
 use tokio::sync::{Notify, mpsc};
 use zeroize::Zeroize as _;
 
@@ -802,28 +804,6 @@ fn advertised_nicklen(message: &IrcMessage) -> Option<usize> {
         .next_back()
 }
 
-/// The channel-name comparison a RPL_ISUPPORT line sets: `CASEMAPPING=<name>`,
-/// or the default again when `-CASEMAPPING` withdraws it.
-fn advertised_casemapping(message: &IrcMessage) -> Option<CaseMapping> {
-    let IrcCommand::Response(Response::RPL_ISUPPORT, args) = &message.command else {
-        return None;
-    };
-    // The first argument is our nickname, the last the trailing text.
-    args.iter()
-        .skip(1)
-        .flat_map(|arg| arg.split_whitespace())
-        .filter_map(|token| {
-            if token.eq_ignore_ascii_case("-CASEMAPPING") {
-                Some(CaseMapping::default())
-            } else {
-                let (name, value) = token.split_once('=')?;
-                name.eq_ignore_ascii_case("CASEMAPPING")
-                    .then(|| CaseMapping::parse(value))
-            }
-        })
-        .next_back()
-}
-
 /// The FILEHOST URIs one RPL_ISUPPORT line sets for each supported spelling:
 /// `Some(None)` when it withdraws the token or names an unsupported URI.
 #[derive(Debug, PartialEq, Eq)]
@@ -898,11 +878,11 @@ fn requires_utf8(message: &IrcMessage) -> bool {
 /// Keep the server-assigned identifier in `!` names intact.
 /// The prefix alone (`#`) is a name too: some servers allow it, and whether a
 /// name exists is the server's decision.
+///
+/// This is the rule before a server says otherwise (`CHANTYPES`); a
+/// connected server's own is [`Connection::is_channel`].
 pub fn valid_channel(value: &str) -> bool {
-    value.starts_with(['#', '&', '!'])
-        && !value
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == ',')
+    ChanTypes::default().is_channel(value)
 }
 
 /// Whether `value` can be sent as a channel key: one IRC parameter, so no
@@ -1080,11 +1060,12 @@ pub enum Event {
         from: String,
         to: String,
     },
-    /// A member's highest role in `channel` is now `role`.
+    /// A member's highest rank in `channel` changed: the server's `PREFIX`
+    /// symbol now shown before the nickname, `None` for a plain member.
     MemberRole {
         channel: String,
         nickname: String,
-        role: Role,
+        prefix: Option<char>,
     },
     /// What is known about a user we share a channel with (opt-in "user
     /// accounts"): their services account (`None`: not logged in or not
@@ -1552,11 +1533,11 @@ fn mode_words(modes: &[Mode<ChannelMode>]) -> Vec<String> {
 
 /// The operator and voice changes of a `MODE`, for the conversation log.
 ///
-/// `changes` comes from [`chanmodes::ChannelModes::changes`], which pairs the
+/// `changes` comes from [`Isupport::mode_changes`], which pairs the
 /// arguments by the server's `CHANMODES` and `PREFIX`; a line it could not
 /// understand yields nothing. `h`, `a` and `q` mean different things per
 /// server, so only `o` and `v` are privileges here.
-fn privilege_changes(changes: Option<Vec<chanmodes::ModeChange>>) -> Vec<PrivilegeChange> {
+fn privilege_changes(changes: Option<Vec<ModeChange>>) -> Vec<PrivilegeChange> {
     changes
         .into_iter()
         .flatten()
@@ -1592,10 +1573,9 @@ fn without_channel_key(message: &IrcMessage) -> Option<IrcMessage> {
             words.extend(mode_words(modes));
             IrcCommand::Raw("MODE".into(), words)
         }
-        IrcCommand::Raw(verb, args)
-            if verb.eq_ignore_ascii_case("MODE")
-                && args.first().is_some_and(|t| valid_channel(t)) =>
-        {
+        // Whatever the target, so a `CHANTYPES` the server announces cannot
+        // narrow what is hidden.
+        IrcCommand::Raw(verb, args) if verb.eq_ignore_ascii_case("MODE") && args.len() > 1 => {
             let mut redacted = vec![args[0].clone()];
             redacted.extend(redact_mode_words(&args[1..])?);
             IrcCommand::Raw(verb.clone(), redacted)
@@ -2016,15 +1996,15 @@ fn validate_outgoing_relayed<'w>(
 
 /// The selected conversation's target for /me and /msg without a target: a
 /// channel or, in a private conversation, the peer's nickname.
-fn selected_target(target: Option<&str>) -> Result<&str, String> {
+fn selected_target(types: ChanTypes, target: Option<&str>) -> Result<&str, String> {
     target
-        .filter(|value| valid_channel(value) || valid_nickname(value))
+        .filter(|value| types.is_channel(value) || valid_nickname(value))
         .ok_or_else(|| "Select a channel or provide an explicit target.".into())
 }
 
-fn selected_channel(channel: Option<&str>) -> Result<&str, String> {
+fn selected_channel(types: ChanTypes, channel: Option<&str>) -> Result<&str, String> {
     channel
-        .filter(|value| valid_channel(value))
+        .filter(|value| types.is_channel(value))
         .ok_or_else(|| "Select a channel or provide an explicit target.".into())
 }
 
@@ -2078,26 +2058,30 @@ fn checked_command(command: IrcCommand) -> Result<Outgoing, String> {
     Ok(Outgoing::Raw(message))
 }
 
-fn member_outgoing(nickname: &str, action: MemberCommand) -> Result<Outgoing, String> {
+fn member_outgoing(
+    types: ChanTypes,
+    nickname: &str,
+    action: MemberCommand,
+) -> Result<Outgoing, String> {
     if !valid_nickname(nickname) {
         return Err("Invalid nickname.".into());
     }
     match action {
         MemberCommand::Whois => checked_command(IrcCommand::WHOIS(None, nickname.into())),
         MemberCommand::Invite { channel } => {
-            if !valid_channel(&channel) {
+            if !types.is_channel(&channel) {
                 return Err("Invalid invite channel.".into());
             }
             checked_command(IrcCommand::INVITE(nickname.into(), channel))
         }
         MemberCommand::GiveOp { channel } => {
-            if !valid_channel(&channel) {
+            if !types.is_channel(&channel) {
                 return Err("Invalid mode channel.".into());
             }
             checked_raw(&format!("MODE {channel} +o {nickname}"))
         }
         MemberCommand::Deop { channel } => {
-            if !valid_channel(&channel) {
+            if !types.is_channel(&channel) {
                 return Err("Invalid mode channel.".into());
             }
             checked_raw(&format!("MODE {channel} -o {nickname}"))
@@ -2106,7 +2090,11 @@ fn member_outgoing(nickname: &str, action: MemberCommand) -> Result<Outgoing, St
     }
 }
 
-fn parse_slash_command(line: &str, selected: Option<&str>) -> Result<Outgoing, String> {
+fn parse_slash_command(
+    types: ChanTypes,
+    line: &str,
+    selected: Option<&str>,
+) -> Result<Outgoing, String> {
     let body = line
         .strip_prefix('/')
         .ok_or("IRC commands must start with /.")?
@@ -2118,7 +2106,7 @@ fn parse_slash_command(line: &str, selected: Option<&str>) -> Result<Outgoing, S
     let verb = verb.to_ascii_uppercase();
     match verb.as_str() {
         "ME" => {
-            let target = selected_target(selected)?;
+            let target = selected_target(types, selected)?;
             let action = rest.trim_start_matches(':');
             if action.is_empty() {
                 return Err("/me requires action text.".into());
@@ -2135,11 +2123,11 @@ fn parse_slash_command(line: &str, selected: Option<&str>) -> Result<Outgoing, S
         }
         "MSG" | "PRIVMSG" | "NOTICE" => {
             let (target, text) = if let Some(text) = rest.strip_prefix(':') {
-                (selected_target(selected)?, text)
+                (selected_target(types, selected)?, text)
             } else {
                 let (first, remainder) = split_word(rest);
                 if remainder.is_empty() {
-                    (selected_target(selected)?, first)
+                    (selected_target(types, selected)?, first)
                 } else {
                     (first, remainder.trim_start_matches(':'))
                 }
@@ -2162,10 +2150,10 @@ fn parse_slash_command(line: &str, selected: Option<&str>) -> Result<Outgoing, S
         }
         "PART" | "TOPIC" => {
             let (first, remainder) = split_word(rest);
-            let (channel, body) = if valid_channel(first) {
+            let (channel, body) = if types.is_channel(first) {
                 (first, remainder)
             } else {
-                (selected_channel(selected)?, rest)
+                (selected_channel(types, selected)?, rest)
             };
             let body = body.trim_start_matches(':');
             let command = if verb == "PART" {
@@ -2177,10 +2165,10 @@ fn parse_slash_command(line: &str, selected: Option<&str>) -> Result<Outgoing, S
         }
         "KICK" => {
             let (first, remainder) = split_word(rest);
-            let (channel, nick_and_reason) = if valid_channel(first) {
+            let (channel, nick_and_reason) = if types.is_channel(first) {
                 (first, remainder)
             } else {
-                (selected_channel(selected)?, rest)
+                (selected_channel(types, selected)?, rest)
             };
             let (nick, reason) = split_word(nick_and_reason);
             if nick.is_empty() {
@@ -2194,16 +2182,16 @@ fn parse_slash_command(line: &str, selected: Option<&str>) -> Result<Outgoing, S
         }
         "MODE" => {
             let (first, _) = split_word(rest);
-            let wire = if valid_channel(first) {
+            let wire = if types.is_channel(first) {
                 format!("MODE {rest}")
             } else {
-                format!("MODE {} {rest}", selected_channel(selected)?)
+                format!("MODE {} {rest}", selected_channel(types, selected)?)
             };
             checked_raw(wire.trim_end())
         }
         "NAMES" => {
             let wire = if rest.is_empty() {
-                format!("NAMES {}", selected_channel(selected)?)
+                format!("NAMES {}", selected_channel(types, selected)?)
             } else {
                 format!("NAMES {rest}")
             };
@@ -2215,11 +2203,11 @@ fn parse_slash_command(line: &str, selected: Option<&str>) -> Result<Outgoing, S
                 return Err("/invite requires a nickname.".into());
             }
             let channel = if channel.is_empty() {
-                selected_channel(selected)?
+                selected_channel(types, selected)?
             } else {
                 channel
             };
-            if !valid_channel(channel) {
+            if !types.is_channel(channel) {
                 return Err("Invalid invite channel.".into());
             }
             checked_command(IrcCommand::INVITE(nickname.into(), channel.into()))
@@ -2295,6 +2283,8 @@ pub struct Connection {
     part_message: Option<String>,
     /// The server's announced `MODES` limit; 0 until one is seen.
     modes_per_line: Arc<AtomicUsize>,
+    /// The server's announced `CHANTYPES`.
+    chantypes: Arc<SharedChanTypes>,
     /// Bytes a server adds in front of our relayed lines (see [`relay`]).
     relay_prefix: Arc<AtomicUsize>,
     /// Disconnects once the worker thread has ended.
@@ -2332,6 +2322,8 @@ impl Connection {
         };
         let modes_per_line = Arc::new(AtomicUsize::new(0));
         let worker_modes = modes_per_line.clone();
+        let chantypes = Arc::new(SharedChanTypes::default());
+        let worker_chantypes = chantypes.clone();
         let relay_prefix = Arc::new(AtomicUsize::new(
             relay::OwnMask::default().prefix_bytes(&config.nickname, &encoding),
         ));
@@ -2356,6 +2348,7 @@ impl Connection {
                             worker_events,
                             worker_cancel,
                             worker_modes,
+                            worker_chantypes,
                             worker_relay_prefix,
                             worker_transcript,
                             worker_charsets,
@@ -2384,6 +2377,7 @@ impl Connection {
             char_refs,
             part_message,
             modes_per_line,
+            chantypes,
             relay_prefix,
             closed: Some(Mutex::new(closed)),
             transcript,
@@ -2405,6 +2399,12 @@ impl Connection {
             closed.recv_timeout(timeout),
             Err(std_mpsc::RecvTimeoutError::Disconnected)
         )
+    }
+
+    /// Whether `name` is a channel on this server, by the `CHANTYPES` it
+    /// announced (see [`valid_channel`] until it has).
+    pub fn is_channel(&self, name: &str) -> bool {
+        self.chantypes.get().is_channel(name)
     }
 
     /// Whether `Event::Wire` lines are sent after registration; they always
@@ -2507,7 +2507,7 @@ impl Connection {
     }
 
     pub fn send_message(&self, channel: &str, text: &str, notice: bool) -> Result<(), String> {
-        if !valid_channel(channel) {
+        if !self.is_channel(channel) {
             return Err("Select a channel before sending.".into());
         }
         validate_message_text(text)?;
@@ -2561,7 +2561,7 @@ impl Connection {
         if private && !valid_nickname(target) {
             return Err("Invalid message target.".into());
         }
-        if !private && !valid_channel(target) {
+        if !private && !self.is_channel(target) {
             return Err("Select a channel before sending.".into());
         }
         let mut outgoing = Vec::with_capacity(lines.len());
@@ -2585,7 +2585,7 @@ impl Connection {
     }
 
     pub fn send_member_command(&self, nickname: &str, action: MemberCommand) -> Result<(), String> {
-        let outgoing = member_outgoing(nickname, action)?;
+        let outgoing = member_outgoing(self.chantypes.get(), nickname, action)?;
         self.submit(outgoing, "member command")
     }
 
@@ -2598,7 +2598,7 @@ impl Connection {
         mode: MemberMode,
         nicknames: &[String],
     ) -> Result<(), String> {
-        if !valid_channel(channel) {
+        if !self.is_channel(channel) {
             return Err("Invalid mode channel.".into());
         }
         if nicknames.is_empty() {
@@ -2641,7 +2641,7 @@ impl Connection {
     }
 
     pub fn send_command(&self, line: &str, selected_channel: Option<&str>) -> Result<(), String> {
-        let outgoing = parse_slash_command(line, selected_channel)?;
+        let outgoing = parse_slash_command(self.chantypes.get(), line, selected_channel)?;
         let outgoing = with_default_part_reason(outgoing, self.part_message.as_deref());
         self.submit(outgoing, "IRC command")
     }
@@ -2650,7 +2650,7 @@ impl Connection {
     /// `/part` syntax, which would drop a leading `:`). A missing or empty
     /// reason uses the connection's default. Checked like `/part`.
     pub fn part_channel(&self, channel: &str, reason: Option<&str>) -> Result<(), String> {
-        if !valid_channel(channel) {
+        if !self.is_channel(channel) {
             return Err("Invalid channel name.".into());
         }
         let reason = reason.filter(|reason| !reason.is_empty());
@@ -2665,7 +2665,7 @@ impl Connection {
     /// Sends `JOIN channel [key]`. The key is a secret: it is validated here,
     /// and the transcript shows `[redacted]` for it.
     pub fn join_channel(&self, channel: &str, key: Option<&str>) -> Result<(), String> {
-        if !valid_channel(channel) {
+        if !self.is_channel(channel) {
             return Err("Invalid channel name.".into());
         }
         if key.is_some_and(|key| !valid_channel_key(key)) {
@@ -2755,7 +2755,7 @@ impl Connection {
         reference: MessageReference,
         limit: usize,
     ) -> Result<(), String> {
-        if !valid_channel(channel) {
+        if !self.is_channel(channel) {
             return Err("Invalid history target.".into());
         }
         let outgoing = Outgoing::OlderHistory {
@@ -2828,12 +2828,7 @@ fn library_config(config: &ConnectionConfig) -> Config {
         username: Some(config.username.clone()),
         realname: Some(config.wire_realname()),
         password: config.server_password.clone(),
-        channels: config.channels.clone(),
-        channel_keys: config
-            .channel_keys
-            .iter()
-            .map(|(channel, key)| (channel.clone(), key.clone()))
-            .collect(),
+        // No channels: `registration` joins them.
         ping_timeout: Some(PING_TIMEOUT_SECS),
         use_tls: Some(config.use_tls),
         encoding: Some(config.encoding.clone()),
@@ -2855,6 +2850,7 @@ async fn run(
         EventSender::new(events),
         Arc::new(Notify::new()),
         Arc::new(AtomicUsize::new(0)),
+        Arc::default(),
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicBool::new(true)),
         Arc::new(ChannelCharsets::new(&config_encodings).expect("valid channel encodings")),
@@ -2869,6 +2865,7 @@ async fn run_cancellable(
     events: EventSender,
     cancel: Arc<Notify>,
     modes_per_line: Arc<AtomicUsize>,
+    chantypes: Arc<SharedChanTypes>,
     relay_prefix: Arc<AtomicUsize>,
     transcript: Arc<AtomicBool>,
     charsets: Arc<ChannelCharsets>,
@@ -2934,7 +2931,6 @@ async fn run_cancellable(
     let registration_nick = config.nickname.clone();
     let targets_since = config.history_targets_since;
     let registration_user = config.username.clone();
-    let auto_join_channels = config.channels.clone();
     let mut irc_config = library_config(&config);
     // The one copy of the password this worker keeps besides the library's
     // (`irc_config`, which lives as long as its client).
@@ -3072,19 +3068,13 @@ async fn run_cancellable(
         },
     )
     .await;
-    // Mirror the library's identify() sequence so every registration command
-    // can be included in the diagnostic transcript after it is queued.
-    let mut registration = vec![opening];
-    if let Some(password) = server_password.filter(|value| !value.is_empty()) {
-        registration.push(IrcCommand::PASS(password));
-    }
-    registration.push(IrcCommand::NICK(registration_nick.clone()));
-    registration.push(IrcCommand::USER(
+    for command in registration::opening(
+        opening,
+        server_password,
+        registration_nick.clone(),
         registration_user,
-        "0".into(),
         registration_realname,
-    ));
-    for command in registration {
+    ) {
         let message = IrcMessage::from(command);
         let line = transcript.line(&message);
         if let Err(error) = client.send(message) {
@@ -3106,26 +3096,25 @@ async fn run_cancellable(
         charsets,
         quit_message,
         realname_mark,
-        auto_join_channels,
         targets_since,
         track_accounts: config.ircv3.accounts,
         modes_per_line,
+        chantypes,
         relay_prefix,
         own_mask: relay::OwnMask::default(),
         pending_setname: 0,
         peers,
         ctcp,
         negotiation,
-        registration_deadline: tokio::time::Instant::now() + REGISTRATION_TIMEOUT,
-        registered: false,
-        // Registration is paused while the UI asks for another nickname.
-        awaiting_nick: false,
-        refusal: None,
-        nick_base: registration_nick.clone(),
-        nick_tries: 0,
-        nick_collision: config.nick_collision,
-        alternate_nicknames: config.alternate_nicknames.clone(),
-        nicklen: config.nicklen.clone(),
+        registration: registration::Registration::new(
+            REGISTRATION_TIMEOUT,
+            registration_nick.clone(),
+            config.nick_collision,
+            config.alternate_nicknames.clone(),
+            config.nicklen.clone(),
+            &config.channels,
+            &config.channel_keys,
+        ),
         current_nick: registration_nick,
         roster: RosterTracker::default(),
         whois: WhoisCollector::default(),
@@ -3133,7 +3122,7 @@ async fn run_cancellable(
         batch_negotiated: false,
         metadata: metadata::MetadataState::new(wire_utf8),
         metadata_enabled: false,
-        casemapping: CaseMapping::default(),
+        isupport: Isupport::default(),
         filehost: FileHostState::default(),
         history: history::HistoryRequests::with_resume(config.resume_history)
             .with_wire_encoding(&config.encoding),
@@ -3265,7 +3254,7 @@ async fn run_cancellable(
             _ = registration_progress.tick(), if worker.waiting_for_registration() => {
                 worker.note("Still waiting for IRC registration (001 welcome).").await;
             }
-            _ = tokio::time::sleep_until(worker.registration_deadline),
+            _ = tokio::time::sleep_until(worker.registration.deadline),
                 if worker.waiting_for_registration() =>
             {
                 worker.on_registration_timeout().await;
@@ -3301,35 +3290,26 @@ struct Worker {
     quit_message: String,
     // The realname mark is fixed for the connection, also for SETNAME.
     realname_mark: peer_avatar::RealnameMark,
-    auto_join_channels: Vec<String>,
     targets_since: Option<SystemTime>,
     track_accounts: bool,
     modes_per_line: Arc<AtomicUsize>,
+    /// What [`Connection`] reads of `isupport.chantypes`.
+    chantypes: Arc<SharedChanTypes>,
     relay_prefix: Arc<AtomicUsize>,
     own_mask: relay::OwnMask,
     pending_setname: usize,
     peers: Option<peer_avatar::PeerAvatars>,
     ctcp: ctcp::CtcpReplies,
     negotiation: cap::CapNegotiation,
-    registration_deadline: tokio::time::Instant,
-    registered: bool,
-    awaiting_nick: bool,
-    refusal: Option<String>,
+    registration: registration::Registration,
     current_nick: String,
-    /// The configured nickname automatic tries build on, how many were made,
-    /// and the policy (#1072). A nickname the user typed ends them.
-    nick_base: String,
-    nick_tries: u32,
-    nick_collision: NickCollision,
-    alternate_nicknames: Vec<String>,
-    nicklen: NickLenCache,
     roster: RosterTracker,
     whois: WhoisCollector,
     replay: replay::ReplayTracker,
     batch_negotiated: bool,
     metadata: metadata::MetadataState,
     metadata_enabled: bool,
-    casemapping: CaseMapping,
+    isupport: Isupport,
     filehost: FileHostState,
     history: history::HistoryRequests,
     history_enabled: bool,
@@ -3421,7 +3401,7 @@ impl Worker {
             &self.events,
             &self.transcript,
             &mut self.history,
-            self.registered,
+            self.registration.registered,
         )
         .await;
         if sent {
@@ -3432,7 +3412,7 @@ impl Worker {
     }
 
     fn waiting_for_registration(&self) -> bool {
-        !self.registered && !self.awaiting_nick
+        self.registration.waiting()
     }
 
     fn metadata_deadline(&self) -> Option<tokio::time::Instant> {
@@ -3454,26 +3434,28 @@ impl Worker {
     fn mode_query_deadline(&self) -> Option<tokio::time::Instant> {
         self.channel_modes
             .next_deadline()
-            .filter(|_| self.registered)
+            .filter(|_| self.registration.registered)
     }
 
     fn peer_deadline(&self) -> Option<tokio::time::Instant> {
         self.peers
             .as_ref()
             .and_then(peer_avatar::PeerAvatars::next_deadline)
-            .filter(|_| self.registered)
+            .filter(|_| self.registration.registered)
     }
 
     /// When the next waiting paste line may go; `None` while none waits or
     /// the link is not known to be usable.
     fn paced_deadline(&self) -> Option<tokio::time::Instant> {
-        (!self.paced.is_empty() && self.registered && self.alive_check.is_none()).then(|| {
-            if self.paced_burst > 0 {
-                tokio::time::Instant::now()
-            } else {
-                self.paced_ready
-            }
-        })
+        (!self.paced.is_empty() && self.registration.registered && self.alive_check.is_none()).then(
+            || {
+                if self.paced_burst > 0 {
+                    tokio::time::Instant::now()
+                } else {
+                    self.paced_ready
+                }
+            },
+        )
     }
 
     /// Queues pasted lines behind any still waiting and sends those due.
@@ -3581,7 +3563,7 @@ impl Worker {
                 limit,
             } => self.older_history(channel, request, reference, limit).await,
             Outgoing::CheckAlive(_) => ControlFlow::Continue(()),
-            Outgoing::SleepQuit(_) if !self.registered => {
+            Outgoing::SleepQuit(_) if !self.registration.registered => {
                 // Still registering: close as is, without QUIT or waiting.
                 let _ = self
                     .events
@@ -3650,7 +3632,7 @@ impl Worker {
             .flatten();
         self.next_local_id += 1;
         let local_id = self.next_local_id;
-        let label = if self.registered && self.negotiation.enabled(cap::ECHO_MESSAGE) {
+        let label = if self.registration.registered && self.negotiation.enabled(cap::ECHO_MESSAGE) {
             // The echo comes back as the wire encoding reads what was
             // written, which need not be what was typed (#1253).
             let echoed = encoder
@@ -3735,7 +3717,7 @@ impl Worker {
     async fn send_raw(&mut self, message: IrcMessage) -> Flow {
         let line = self.transcript.line(&message);
         let retry_nick = match &message.command {
-            IrcCommand::NICK(nickname) if !self.registered => Some(nickname.clone()),
+            IrcCommand::NICK(nickname) if !self.registration.registered => Some(nickname.clone()),
             _ => None,
         };
         let leaving = match &message.command {
@@ -3763,12 +3745,9 @@ impl Worker {
                 if let Some(nickname) = retry_nick {
                     // A typed nickname that is rejected goes back to the
                     // user, never to another automatic try.
-                    self.nick_tries = u32::MAX;
                     self.current_nick = nickname;
                     self.publish_relay_prefix();
-                    self.awaiting_nick = false;
-                    self.refusal = None;
-                    self.registration_deadline = tokio::time::Instant::now() + REGISTRATION_TIMEOUT;
+                    self.registration.nickname_typed();
                 }
                 ControlFlow::Continue(())
             }
@@ -3783,7 +3762,7 @@ impl Worker {
     }
 
     async fn send_ctcp(&mut self, nick: &str, tag: &str, args: &str) -> Flow {
-        if !self.registered {
+        if !self.registration.registered {
             return self
                 .emit(Event::CtcpLine(format!(
                     "CTCP {tag} request to {nick} not sent: not connected yet"
@@ -3791,7 +3770,7 @@ impl Worker {
                 .await;
         }
         let handled = self.ctcp.request(
-            self.casemapping,
+            self.isupport.casemapping,
             nick,
             tag,
             args,
@@ -3810,7 +3789,7 @@ impl Worker {
     /// the answer; lines read from the buffer of before the sleep do not).
     /// Ignored before registration and while a check is already running.
     async fn start_alive_check(&mut self, timeout: Duration) -> Flow {
-        if !self.registered || self.alive_check.is_some() {
+        if !self.registration.registered || self.alive_check.is_some() {
             return ControlFlow::Continue(());
         }
         self.alive_checks += 1;
@@ -3903,7 +3882,7 @@ impl Worker {
         let queued = self.metadata.request_own(
             request,
             url.as_deref(),
-            self.registered && self.metadata_enabled,
+            self.registration.registered && self.metadata_enabled,
             tokio::time::Instant::now(),
         );
         match queued {
@@ -3922,7 +3901,7 @@ impl Worker {
     }
 
     async fn set_name(&mut self, realname: String) -> Flow {
-        let failure = if !self.registered || !self.negotiation.enabled(cap::SETNAME) {
+        let failure = if !self.registration.registered || !self.negotiation.enabled(cap::SETNAME) {
             Some(RealNameFailure::Unsupported)
         } else if self.pending_setname >= MAX_PENDING_SETNAME {
             Some(RealNameFailure::Busy)
@@ -3968,9 +3947,14 @@ impl Worker {
         reference: MessageReference,
         limit: usize,
     ) -> Flow {
-        let queued = if self.registered && self.history_enabled {
-            self.history
-                .enqueue_older(self.casemapping, &channel, request, &reference, limit)
+        let queued = if self.registration.registered && self.history_enabled {
+            self.history.enqueue_older(
+                self.isupport.casemapping,
+                &channel,
+                request,
+                &reference,
+                limit,
+            )
         } else {
             Err(history::Finished::failed_older(channel, request))
         };
@@ -4018,16 +4002,11 @@ impl Worker {
             }
             // irc consumes 432/433 and reports NoUsableNick because no
             // alternate nicknames are configured; the link stays usable.
-            Some(Err(irc::error::Error::NoUsableNick)) if !self.registered => {
+            Some(Err(irc::error::Error::NoUsableNick)) if !self.registration.registered => {
                 // The configured policy tries another nickname on this
                 // connection first, when NICKLEN says it fits (#1072).
-                if let Some(candidate) = self.nick_collision.candidate(
-                    &self.nick_base,
-                    self.nick_tries,
-                    self.nicklen.get(),
-                    &self.alternate_nicknames,
-                ) {
-                    let tries = self.nick_tries + 1;
+                if let Some(candidate) = self.registration.next_nickname() {
+                    let tries = self.registration.tries() + 1;
                     self.note(format!(
                         "Server rejected nickname {}; trying {candidate}.",
                         self.current_nick
@@ -4037,22 +4016,18 @@ impl Worker {
                         .send_raw(IrcMessage::from(IrcCommand::NICK(candidate.clone())))
                         .await;
                     // send_raw ends automatic tries as for a typed nickname.
-                    self.nick_tries = tries;
+                    self.registration.set_tries(tries);
                     if self.current_nick == candidate || flow.is_break() {
                         return flow;
                     }
-                    self.nick_tries = u32::MAX;
+                    self.registration.set_tries(u32::MAX);
                 }
                 self.note(format!(
                     "Server rejected nickname {} (432/433); waiting for another nickname.",
                     self.current_nick
                 ))
                 .await;
-                self.awaiting_nick = true;
-                self.refusal = Some(format!(
-                    "Nickname {} is unavailable (432/433).",
-                    self.current_nick
-                ));
+                self.registration.reject_nickname(&self.current_nick);
                 let nickname = self.current_nick.clone();
                 self.emit(Event::NicknameRejected { nickname }).await
             }
@@ -4068,6 +4043,7 @@ impl Worker {
                 self.note(format!("IRC stream failed: {detail}")).await;
                 let detail = stream_error_reason(&error);
                 let event = self
+                    .registration
                     .refusal
                     .take()
                     .map_or(Event::Disconnected(detail), Event::Refused);
@@ -4077,7 +4053,7 @@ impl Worker {
             None => {
                 self.report_held().await;
                 self.note("Server closed the IRC stream.").await;
-                let event = self.refusal.take().map_or_else(
+                let event = self.registration.refusal.take().map_or_else(
                     || Event::Disconnected("Server closed the connection.".into()),
                     Event::Refused,
                 );
@@ -4146,19 +4122,7 @@ impl Worker {
                 .record(WireDirection::Sent, self.transcript.line(&pong))
                 .await;
         }
-        // irc's client state enqueues configured JOINs on end-of-MOTD.
-        if matches!(
-            message.command,
-            IrcCommand::Response(Response::RPL_ENDOFMOTD | Response::ERR_NOMOTD, _)
-        ) {
-            for channel in &self.auto_join_channels {
-                let join = IrcMessage::from(IrcCommand::JOIN(channel.clone(), None, None));
-                self.transcript
-                    .record(WireDirection::Sent, self.transcript.line(&join))
-                    .await;
-            }
-        }
-        if !self.registered {
+        if !self.registration.registered {
             match &message.command {
                 IrcCommand::Response(response, _) => {
                     self.note(format!("Server replied {response:?}.")).await
@@ -4231,15 +4195,15 @@ impl Worker {
         self.history_enabled = self.negotiation.enabled(cap::CHATHISTORY);
         self.history.isupport(message);
         if let Some(len) = advertised_nicklen(message) {
-            self.nicklen.set(len);
+            self.registration.set_nicklen(len);
         }
         modes::observe(message, &self.modes_per_line);
-        self.channel_modes.isupport(message);
         self.accounts.isupport(message);
-        if let Some(announced) = advertised_casemapping(message)
-            && announced != self.casemapping
-        {
-            self.casemapping = announced;
+        let mapping_before = self.isupport.casemapping;
+        self.isupport.apply(message);
+        self.chantypes.set(self.isupport.chantypes);
+        let announced = self.isupport.casemapping;
+        if announced != mapping_before {
             self.charsets.rekey(announced);
             self.roster.rekey(announced);
             self.accounts.rekey(announced);
@@ -4262,10 +4226,10 @@ impl Worker {
     /// Registration, and the work that follows from it: history, metadata
     /// subscription.
     async fn track_registration(&mut self, message: &IrcMessage, history_started: bool) -> Flow {
-        if !self.registered
-            && let Some(reason) = registration_refusal(message)
-        {
-            self.refusal = Some(reason);
+        self.registration.observe(message);
+        let joins = self.registration.auto_join(message);
+        if !joins.is_empty() {
+            self.send_commands(joins).await?;
         }
         if matches!(
             message.command,
@@ -4276,14 +4240,14 @@ impl Worker {
                 let _ = self.events.send(Event::Refused(error.into())).await;
                 return ControlFlow::Break(());
             }
-            self.registered = true;
+            self.registration.registered = true;
             self.transcript.registered = true;
             self.note("Registration completed (001 received).").await;
         }
         // Reported ahead of the 001's own Registered event;
         // the application forgets it only on disconnect.
-        if self.history_available != (self.registered && self.history_enabled) {
-            self.history_available = self.registered && self.history_enabled;
+        if self.history_available != (self.registration.registered && self.history_enabled) {
+            self.history_available = self.registration.registered && self.history_enabled;
             self.emit(Event::HistoryAvailable(self.history_available))
                 .await?;
             // Once per connection: which conversations had
@@ -4300,7 +4264,7 @@ impl Worker {
         }
         // Subscribe once registered (the draft allows it earlier
         // only with `before-connect`), also after a later NEW.
-        let start = if self.registered && self.metadata_enabled {
+        let start = if self.registration.registered && self.metadata_enabled {
             self.metadata.start(tokio::time::Instant::now())
         } else {
             Vec::new()
@@ -4311,9 +4275,9 @@ impl Worker {
         }
         // Enabled after registration (CAP NEW): the channels
         // already joined get their history too.
-        if history_started && self.registered {
+        if history_started && self.registration.registered {
             for channel in self.roster.members.channel_names() {
-                if let Some(note) = self.history.enqueue(self.casemapping, &channel) {
+                if let Some(note) = self.history.enqueue(self.isupport.casemapping, &channel) {
                     self.note(note).await;
                 }
             }
@@ -4330,7 +4294,7 @@ impl Worker {
             let server_time = self.negotiation.enabled(cap::SERVER_TIME);
             match self
                 .history
-                .observe_with(message, self.casemapping, server_time)
+                .observe_with(message, self.isupport.casemapping, server_time)
             {
                 history::Observed::Unrelated => {}
                 history::Observed::Consumed => return ControlFlow::Continue(true),
@@ -4446,7 +4410,7 @@ impl Worker {
         // readable server line, answered when asked.
         if let Some(handled) = self.ctcp.observe(
             message,
-            self.casemapping,
+            self.isupport.casemapping,
             &self.current_nick,
             replayed,
             tokio::time::Instant::now(),
@@ -4492,9 +4456,10 @@ impl Worker {
             let left = match &message.command {
                 IrcCommand::PART(channel, _) => message
                     .source_nickname()
-                    .is_some_and(|nick| self.casemapping.same(nick, &self.current_nick))
+                    .is_some_and(|nick| self.isupport.casemapping.same(nick, &self.current_nick))
                     .then_some(channel),
                 IrcCommand::KICK(channel, nickname, _) => self
+                    .isupport
                     .casemapping
                     .same(nickname, &self.current_nick)
                     .then_some(channel),
@@ -4550,8 +4515,7 @@ impl Worker {
         let translated = translate_message(
             &mut self.roster,
             &mut self.replay,
-            &self.channel_modes,
-            self.casemapping,
+            &self.isupport,
             &self.current_nick,
             message,
             server_time,
@@ -4665,7 +4629,11 @@ impl Worker {
     /// Tells the regain logic how big `channel`'s roster is and what we are
     /// in it.
     fn regain_summary(&mut self, channel: &str, complete: bool) -> Vec<regain::Step> {
-        let Some(summary) = self.roster.members.summary(channel, &self.current_nick) else {
+        let Some(summary) =
+            self.roster
+                .members
+                .summary(channel, &self.current_nick, &self.isupport.prefixes)
+        else {
             return Vec::new();
         };
         self.regain
@@ -4674,11 +4642,11 @@ impl Worker {
 
     /// Acts on what the settled channels, or a timed-out attempt, call for.
     async fn poll_regain(&mut self) -> Flow {
-        let ready = self.registered
-            && !self.awaiting_nick
+        let ready = self.registration.registered
+            && !self.registration.awaiting_nick
             && self.alive_check.is_none()
             && self.held.is_empty();
-        let mapping = self.casemapping;
+        let mapping = self.isupport.casemapping;
         let modes = &self.channel_modes;
         let steps = self
             .regain
@@ -4750,7 +4718,7 @@ impl Worker {
 
     /// Whether `nickname` is ours under the connection's casemapping.
     fn is_own_nick(&self, nickname: &str) -> bool {
-        self.casemapping.same(nickname, &self.current_nick)
+        self.isupport.casemapping.same(nickname, &self.current_nick)
     }
 
     /// Whether `message` was sent by us, under the connection's casemapping.
@@ -4766,22 +4734,25 @@ impl Worker {
         let own = self.is_own_source(message);
         match &message.command {
             IrcCommand::JOIN(channel, _, _) if own => {
-                if let Some(note) = self.channel_modes.joined(channel, self.casemapping) {
+                if let Some(note) = self
+                    .channel_modes
+                    .joined(channel, self.isupport.casemapping)
+                {
                     self.note(note).await;
                 }
             }
             IrcCommand::PART(channel, _) if own => {
-                self.channel_modes.left(channel, self.casemapping);
+                self.channel_modes.left(channel, self.isupport.casemapping);
             }
             IrcCommand::KICK(channel, nickname, _) if self.is_own_nick(nickname) => {
-                self.channel_modes.left(channel, self.casemapping);
+                self.channel_modes.left(channel, self.isupport.casemapping);
             }
             _ => {}
         }
         self.channel_modes
             .observe(
                 message,
-                self.casemapping,
+                &self.isupport,
                 self.replay.in_history_batch(message),
             )
             .map(|(channel, flags)| Event::ChannelModes { channel, flags })
@@ -4794,12 +4765,12 @@ impl Worker {
         if self.history_enabled && self.is_own_source(message) {
             match &message.command {
                 IrcCommand::JOIN(channel, _, _) => {
-                    if let Some(note) = self.history.enqueue(self.casemapping, channel) {
+                    if let Some(note) = self.history.enqueue(self.isupport.casemapping, channel) {
                         self.note(note).await;
                     }
                 }
                 IrcCommand::PART(channel, _) => {
-                    for finished in self.history.forget(self.casemapping, channel) {
+                    for finished in self.history.forget(self.isupport.casemapping, channel) {
                         self.finish_history(finished).await?;
                     }
                 }
@@ -4809,7 +4780,7 @@ impl Worker {
         if let IrcCommand::KICK(channel, nickname, _) = &message.command
             && self.is_own_nick(nickname)
         {
-            for finished in self.history.forget(self.casemapping, channel) {
+            for finished in self.history.forget(self.isupport.casemapping, channel) {
                 self.finish_history(finished).await?;
             }
         }
@@ -4832,7 +4803,7 @@ impl Worker {
             None
         } else {
             self.echoes.observe(
-                self.casemapping,
+                self.isupport.casemapping,
                 message,
                 &self.current_nick,
                 self.negotiation.enabled(cap::LABELED_RESPONSE),
@@ -4896,7 +4867,7 @@ impl Worker {
         if let Some(stage) = self.negotiation.sasl_stage() {
             self.note(format!("SASL did not finish: {stage}.")).await;
         }
-        let event = self.refusal.take().map_or_else(
+        let event = self.registration.refusal.take().map_or_else(
             || Event::Disconnected("Registration timed out.".into()),
             Event::Refused,
         );
@@ -5004,22 +4975,6 @@ pub const SASL_FAILED: &str = "SASL authentication failed.";
 /// this is shown as an error and the connection is not retried.
 pub const SASL_KEY_REFUSED: &str = "SASL authentication failed: the server refused the key. Check that the key is registered for this account.";
 
-/// Registration replies after which the server closes the link and an
-/// identical reconnect would be refused again.
-fn registration_refusal(message: &IrcMessage) -> Option<String> {
-    match &message.command {
-        IrcCommand::Response(Response::ERR_PASSWDMISMATCH, _) => Some(PASSWORD_REFUSED.into()),
-        IrcCommand::Response(Response::ERR_YOUREBANNEDCREEP, _) => {
-            Some("Server refused the connection because this client is banned (465).".into())
-        }
-        _ => None,
-    }
-}
-
-fn display_nickname(member: &str) -> &str {
-    member.trim_start_matches(['~', '&', '@', '%', '+'])
-}
-
 /// Who is in the joined channels: the members with their roles
 /// (`members`) and the per-user index the other trackers ask (`presence`).
 /// Both follow the server's lines through [`RosterTracker::apply`].
@@ -5041,7 +4996,7 @@ impl RosterTracker {
     fn apply(
         &mut self,
         message: &IrcMessage,
-        channel_modes: &chanmodes::ChannelModes,
+        isupport: &Isupport,
         is_own: impl Fn(&str) -> bool,
     ) -> Vec<Event> {
         let actor = message.source_nickname();
@@ -5112,30 +5067,31 @@ impl RosterTracker {
                     .collect()
             }
             IrcCommand::ChannelMODE(channel, modes) => {
-                let Some(changes) = channel_modes.changes(modes) else {
+                let Some(changes) = isupport.mode_changes(modes) else {
                     return Vec::new();
                 };
                 self.members
-                    .mode(channel, &changes)
+                    .mode(channel, &changes, &isupport.prefixes)
                     .into_iter()
                     .map(|change| Event::MemberRole {
                         channel: channel.clone(),
                         nickname: change.nickname,
-                        role: change.role,
+                        prefix: change.symbol,
                     })
                     .collect()
             }
             IrcCommand::Response(Response::RPL_NAMREPLY, args) if args.len() == 4 => {
-                self.members.names_reply(&args[2], &args[3]);
+                self.members
+                    .names_reply(&args[2], &args[3], &isupport.prefixes);
                 Vec::new()
             }
             IrcCommand::Response(Response::RPL_ENDOFNAMES, args) => {
-                let Some(channel) = args.iter().find(|arg| valid_channel(arg)) else {
+                let Some(channel) = args.iter().find(|arg| ChanTypes::ALL.is_channel(arg)) else {
                     return Vec::new();
                 };
                 // Only a channel we joined has a list, so an arbitrary
                 // end-of-NAMES cannot grow the tables.
-                let Some(users) = self.members.names_end(channel) else {
+                let Some(users) = self.members.names_end(channel, &isupport.prefixes) else {
                     return Vec::new();
                 };
                 self.presence.replace_channel(channel, &users);
@@ -5266,7 +5222,11 @@ fn command_rejection(message: &IrcMessage) -> Option<Event> {
 }
 
 /// The channel topic a server line states or changes, if it is one.
-fn topic_event(message: &IrcMessage, server_time: Option<SystemTime>) -> Option<Event> {
+fn topic_event(
+    message: &IrcMessage,
+    types: ChanTypes,
+    server_time: Option<SystemTime>,
+) -> Option<Event> {
     let (channel, topic) = match &message.command {
         IrcCommand::Response(Response::RPL_TOPIC, args) => {
             (args.get(1)?, args.get(2).cloned().unwrap_or_default())
@@ -5279,7 +5239,7 @@ fn topic_event(message: &IrcMessage, server_time: Option<SystemTime>) -> Option<
         IrcCommand::TOPIC(..) => message.source_nickname().map(str::to_owned),
         _ => None,
     };
-    valid_channel(channel).then(|| Event::Topic {
+    types.is_channel(channel).then(|| Event::Topic {
         channel: channel.clone(),
         topic,
         changed_by,
@@ -5342,13 +5302,14 @@ fn private_message(
 fn translate_message(
     roster: &mut RosterTracker,
     replay: &mut replay::ReplayTracker,
-    channel_modes: &chanmodes::ChannelModes,
-    casemapping: CaseMapping,
+    isupport: &Isupport,
     current_nick: &str,
     message: IrcMessage,
     server_time: Option<SystemTime>,
     batch_negotiated: bool,
 ) -> Vec<Event> {
+    let casemapping = isupport.casemapping;
+    let types = isupport.chantypes;
     let is_own = |nickname: &str| casemapping.same(nickname, current_nick);
     let own_source = message.source_nickname().is_some_and(is_own);
     // TAGMSG carries only tags. None is shown yet: no chat row, unread
@@ -5406,7 +5367,7 @@ fn translate_message(
             | Response::ERR_BADCHANNELKEY),
             args,
         ) => match args.as_slice() {
-            [_, channel, reason, ..] if valid_channel(channel) => Some(Event::ChannelActivity {
+            [_, channel, reason, ..] if types.is_channel(channel) => Some(Event::ChannelActivity {
                 channel: channel.clone(),
                 actor: "server".into(),
                 kind: ChannelActivityKind::JoinFailed {
@@ -5423,7 +5384,7 @@ fn translate_message(
             actor: actor.clone().unwrap_or_else(|| "server".into()),
             kind: ChannelActivityKind::ModeChanged {
                 modes: mode_words(modes).join(" "),
-                privileges: privilege_changes(channel_modes.changes(modes)),
+                privileges: privilege_changes(isupport.mode_changes(modes)),
                 // Only a history batch: a server's own live line has no
                 // user mask but is not a replay.
                 replayed: replay.in_history_batch(&message),
@@ -5432,7 +5393,7 @@ fn translate_message(
         }),
         _ => None,
     };
-    let member_events = roster.apply(&message, channel_modes, is_own);
+    let member_events = roster.apply(&message, isupport, is_own);
     // The channels a QUIT or NICK changed: only those that listed the user.
     let changed_channels: Vec<String> = member_events
         .iter()
@@ -5487,7 +5448,7 @@ fn translate_message(
             None => Vec::new(),
         },
         IrcCommand::PRIVMSG(target, text) | IrcCommand::NOTICE(target, text)
-            if valid_channel(target) =>
+            if types.is_channel(target) =>
         {
             let sender = message.source_nickname().unwrap_or("server");
             vec![Event::ChannelMessage {
@@ -5504,7 +5465,7 @@ fn translate_message(
         // The member list comes from `RosterTracker::apply` below.
         IrcCommand::Response(Response::RPL_ENDOFNAMES, _) => Vec::new(),
         _ => {
-            let mut events = topic_event(&message, server_time)
+            let mut events = topic_event(&message, types, server_time)
                 .into_iter()
                 .collect::<Vec<_>>();
             let shown =
