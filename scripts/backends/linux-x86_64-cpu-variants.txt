@@ -1,0 +1,14 @@
+x64
+sse42
+sandybridge
+ivybridge
+piledriver
+haswell
+skylakex
+cannonlake
+cascadelake
+icelake
+cooperlake
+zen4
+alderlake
+sapphirerapids
