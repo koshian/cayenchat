@@ -6195,5 +6195,8 @@ directory belongs to the installation. Windows ARM64 stays statically linked: th
 DLL search limit is process-wide and lasts until exit, and when it cannot be set
 no module is loaded. `set_backend_directory` must be absolute (a relative path
 is refused), so the checked and the loaded path are the same. Falling back to
-a CPU without a manifest is not possible in this build (accepted limitation,
-asked of the maintainer in #1472).
+a CPU without a manifest is not possible in this build. The maintainer chose
+this (option A, #1467): a CPU module that is missing or does not verify is a
+broken installation, so it is not loaded, translation fails with an
+`Error::Engine` that names the reason, and nothing else is affected. Shipping
+the CPU module and its manifest from the same build is #1469.
