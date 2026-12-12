@@ -1,0 +1,240 @@
+name: GPU modules
+
+# Builds the GPU backend modules of the dynamic backends (spec/translation-gpu-ci-distribution-2026-12-11.md)
+# and stores them for reuse. Started by hand only: the regular Beta Release,
+# Test Build and Release workflows neither set up a GPU SDK nor build a GPU
+# module, so a GPU toolchain problem cannot hold up a regular package.
+#
+# The stored set (the CPU modules, the GPU module, manifest.json, the SHA-256
+# of every file and the llama.cpp MIT notice) is a GitHub Release named after
+# the id of its compatibility key (scripts/backends/key.sh). A release is
+# never replaced: a run whose key already has one downloads it, checks it
+# against the whole key and every checksum (scripts/backends/select.sh) and
+# reuses it without building; a stored set that does not check out fails the
+# run instead of being overwritten.
+#
+# The job that runs the downloaded or built code only reads; a second job that
+# runs no build script is the only one that may write a release.
+#
+# Only Vulkan on Linux x86_64 is set up. CUDA and ROCm/HIP need their SDKs and
+# runtime redistribution terms checked first, and no runtime DLL or driver is
+# ever bundled. Hosted runners have no GPU: the result is `build-only` until
+# somebody has run it on a real GPU, and is published as a pre-release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: GPU backend
+        required: true
+        type: choice
+        options:
+          - vulkan
+        default: vulkan
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: GPU modules Linux x86_64
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      reused: ${{ steps.stored.outputs.reused }}
+      tag: ${{ steps.key.outputs.tag }}
+      key: ${{ steps.key.outputs.key }}
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+
+      - name: Install the Vulkan build tools
+        env:
+          BACKEND: ${{ inputs.backend }}
+        run: |
+          [ "$BACKEND" = vulkan ] || { echo "::error::unsupported backend $BACKEND"; exit 1; }
+          sudo apt-get update
+          sudo apt-get install -y cmake libvulkan-dev glslc spirv-headers
+
+      # The llama.cpp that the pinned binding builds is the one the modules
+      # must come from.
+      - name: Find the llama.cpp source
+        run: ./scripts/backends/llama-source.sh >> "$GITHUB_ENV"
+
+      # Everything that decides whether a module loads into a build. It is
+      # also what the app of the same build must be given as
+      # CAYENCHAT_BACKEND_KEY. The CMake options enter through the list the
+      # build configures with (scripts/backends/cmake-options.txt).
+      - name: Compute the compatibility key
+        id: key
+        env:
+          BACKEND: ${{ inputs.backend }}
+        run: |
+          set -euo pipefail
+          export TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+          export IMAGE="$ImageOS-$ImageVersion"
+          export CXX_VERSION="$(c++ -dumpfullversion)"
+          export CMAKE_VERSION="$(cmake --version | head -n1)"
+          export GLSLC_VERSION="$(glslc --version | head -n1)"
+          export VULKAN_HEADERS_VERSION="$(dpkg-query -W -f='${Version}' libvulkan-dev)"
+          ./scripts/backends/linux-key.sh "$BACKEND" > key.txt
+          {
+            echo "key=$(sed -n 1p key.txt)"
+            echo "tag=gpu-modules-linux-x86_64-$(sed -n 2p key.txt)"
+          } >> "$GITHUB_OUTPUT"
+          cat key.txt
+
+      - name: Reuse the stored modules of this key
+        id: stored
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.key.outputs.key }}
+          TAG: ${{ steps.key.outputs.tag }}
+          BACKEND: ${{ inputs.backend }}
+        run: |
+          set -euo pipefail
+          # Only "release not found" means nothing is stored; any other
+          # failure (API, network) stops the run instead of building anew.
+          if ! gh release view "$TAG" >/dev/null 2>release.err; then
+            if grep -q 'release not found' release.err; then
+              echo "reused=false" >> "$GITHUB_OUTPUT"
+              echo "No stored modules for this key: building."
+              exit 0
+            fi
+            cat release.err >&2
+            echo "::error::could not look up the release $TAG"
+            exit 1
+          fi
+          mkdir -p stored/modules
+          gh release download "$TAG" --dir stored --pattern 'modules.tar.gz' --pattern 'modules.tar.gz.sha256'
+          # The archive as a whole is checked before it is unpacked.
+          (cd stored && sha256sum --check --strict modules.tar.gz.sha256)
+          tar -xzf stored/modules.tar.gz -C stored/modules
+          # A stored set that does not match is a problem to look at, not a
+          # reason to build over it.
+          ./scripts/backends/select.sh "$KEY" stored/modules "$BACKEND"
+          echo "reused=true" >> "$GITHUB_OUTPUT"
+          echo "Reusing $TAG: the key and every checksum match."
+
+      # The configuration and the key come from one list. Only the libraries
+      # and modules are built: no tools, tests or llama.cpp apps.
+      - name: Build the modules
+        if: steps.stored.outputs.reused != 'true'
+        run: |
+          set -euxo pipefail
+          mapfile -t options < <(./scripts/backends/cmake-args.sh)
+          cmake -S "$LLAMA_CPP_SRC" -B target/gpu-modules/build "${options[@]}"
+          cmake --build target/gpu-modules/build -j "$(nproc)" --target llama ggml ggml-vulkan
+          ls target/gpu-modules/build/bin
+
+      - name: Stage the modules
+        if: steps.stored.outputs.reused != 'true'
+        env:
+          KEY: ${{ steps.key.outputs.key }}
+          BACKEND: ${{ inputs.backend }}
+        run: |
+          set -euxo pipefail
+          bin=target/gpu-modules/build/bin
+          # No module may point into the build directory.
+          for module in "$bin"/libggml-cpu-*.so "$bin"/libggml-vulkan.so; do
+            if readelf -d "$module" | grep -E 'RPATH|RUNPATH' | grep -q "$GITHUB_WORKSPACE"; then
+              echo "::error::$module has a build directory in its RUNPATH"
+              exit 1
+            fi
+          done
+          ./scripts/backends/stage.sh "$KEY" target/gpu-modules/set build-only \
+            "$bin"/libggml-cpu-*.so "$bin"/libggml-vulkan.so
+          cat > target/gpu-modules/set/README.txt <<'EOF_README'
+          GPU modules for CayenChat's dynamic backends. They load only into the
+          build whose CAYENCHAT_BACKEND_KEY equals the "key" of manifest.json.
+          No Vulkan loader or GPU driver is included: install the system's.
+          Built on a hosted runner without a GPU (verification: build-only).
+          EOF_README
+          ./scripts/backends/select.sh "$KEY" target/gpu-modules/set "$BACKEND"
+          tar -czf target/gpu-modules/modules.tar.gz -C target/gpu-modules/set .
+          (cd target/gpu-modules && sha256sum modules.tar.gz > modules.tar.gz.sha256)
+
+      - name: Hand over the built set
+        if: steps.stored.outputs.reused != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gpu-modules-set
+          path: |
+            target/gpu-modules/modules.tar.gz
+            target/gpu-modules/modules.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Summary
+        env:
+          KEY: ${{ steps.key.outputs.key }}
+          TAG: ${{ steps.key.outputs.tag }}
+          REUSED: ${{ steps.stored.outputs.reused }}
+        run: |
+          {
+            echo "### GPU modules"
+            echo "- Stored set: \`$TAG\` ($([ "$REUSED" = true ] && echo reused || echo built))"
+            echo "- Key: \`$KEY\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Publishes a set that was built. It runs no build script: it checks the
+  # archive and the set against the key again, then creates the release.
+  publish:
+    name: Store the GPU modules
+    needs: build
+    if: needs.build.outputs.reused != 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    # One publisher per key at a time.
+    concurrency:
+      group: gpu-modules-publish-${{ needs.build.outputs.tag }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the built set
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gpu-modules-set
+          path: built
+
+      - name: Store the modules
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ needs.build.outputs.key }}
+          TAG: ${{ needs.build.outputs.tag }}
+          BACKEND: ${{ inputs.backend }}
+        run: |
+          set -euo pipefail
+          (cd built && sha256sum --check --strict modules.tar.gz.sha256)
+          mkdir built/set
+          tar -xzf built/modules.tar.gz -C built/set
+          ./scripts/backends/select.sh "$KEY" built/set "$BACKEND"
+          # A release made by another run in the meantime is never replaced.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::$TAG was stored by another run; run again to reuse it"
+            exit 1
+          fi
+          gh release create "$TAG" \
+            --prerelease \
+            --title "GPU modules ($TAG)" \
+            --notes "Vulkan modules built on a hosted runner without a GPU (build-only, experimental). Key: \`$KEY\`" \
+            --target "$GITHUB_SHA" \
+            built/modules.tar.gz built/modules.tar.gz.sha256

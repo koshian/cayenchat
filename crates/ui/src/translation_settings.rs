@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::translation::DeviceStatus;
 use cayenchat_storage::{CredentialError, SecretKey, TranslationBackend};
 use cayenchat_translate::download::{self, DownloadError, Phase, Progress};
 use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
@@ -537,6 +538,7 @@ impl SettingsWindow {
         // With no model, only the list and what to do with it (#1232).
         let set_up = self.translation.any_installed();
         if set_up {
+            items.extend(self.device_items(this));
             items.extend(self.use_items(this, true));
         } else {
             items.extend([element_item(this, |this, _, _| {
@@ -590,6 +592,48 @@ impl SettingsWindow {
         if set_up {
             items.push(self.command_item(this));
         }
+        items
+    }
+
+    /// Where the local model runs and where it runs now (#1468). The second
+    /// is read from the chat window's translator when drawn, so it shows the
+    /// fallback to the CPU as soon as a translation has loaded the model.
+    fn device_items(&self, this: &WeakEntity<Self>) -> Vec<SettingItem> {
+        let i18n = &self.i18n;
+        let mut items =
+            self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATION_DEVICE, this);
+        items.push(
+            field_item(
+                this,
+                i18n.text(Key::TranslationDeviceInUse),
+                String::new(),
+                |this, _, cx| {
+                    let status = this
+                        .owner
+                        .read_with(cx, |chat, _| chat.translation.device_status())
+                        .unwrap_or(DeviceStatus::NotLoaded);
+                    let text = this.i18n.text(match status {
+                        DeviceStatus::NotLoaded => Key::TranslationDeviceNotLoaded,
+                        DeviceStatus::Cpu => Key::TranslationDeviceInUseCpu,
+                        DeviceStatus::Gpu => Key::TranslationDeviceInUseGpu,
+                        DeviceStatus::FellBack => Key::TranslationDeviceInUseFellBack,
+                        DeviceStatus::GpuNext => Key::TranslationDeviceInUseGpuNext,
+                    });
+                    let palette = settings_theme::palette(cx);
+                    let color = if status == DeviceStatus::FellBack {
+                        palette.warning
+                    } else {
+                        palette.text_secondary
+                    };
+                    div()
+                        .debug_selector(move || format!("translation-device-in-use-{status:?}"))
+                        .text_color(color)
+                        .child(text)
+                        .into_any_element()
+                },
+            )
+            .keywords([i18n.text(Key::TranslationDevice)]),
+        );
         items
     }
 
@@ -1508,6 +1552,76 @@ mod tests {
         let missing = form.read_with(cx, |form, _| form.missing_selected_models().len());
         assert_eq!(missing, 0);
         assert_eq!(rows(&form, cx), on);
+    }
+
+    #[gpui::test]
+    fn the_device_and_where_the_model_runs_are_shown_with_a_model(cx: &mut TestAppContext) {
+        use crate::settings_window::SettingsTab;
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, true);
+        if !super::engine_available() {
+            return;
+        }
+        form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
+        cx.run_until_parked();
+        let rows = |form: &Entity<SettingsWindow>, cx: &mut VisualTestContext| {
+            let weak = form.downgrade();
+            form.read_with(cx, |form, _| form.device_items(&weak).len())
+        };
+        // The choice and the device in use.
+        assert_eq!(rows(&form, cx), 2);
+        crate::support::scroll_settings_to(cx, "translation-device-in-use-NotLoaded");
+        assert!(
+            cx.debug_bounds("translation-device-in-use-NotLoaded")
+                .is_some()
+        );
+    }
+
+    #[gpui::test]
+    fn choosing_the_device_redraws_the_device_in_use_once_saved(cx: &mut TestAppContext) {
+        use crate::settings_window::SettingsTab;
+        use cayenchat_storage::TranslationDevice;
+        use cayenchat_translate::{Language, Request, Translator};
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, true);
+        if !super::engine_available() {
+            return;
+        }
+        // A model loaded on the CPU, before any choice.
+        let owner = form.read_with(cx, |form, _| form.owner);
+        let (done, loaded) = std::sync::mpsc::channel();
+        owner
+            .update(cx, |chat, _, _| {
+                chat.translation
+                    .use_translator(Translator::from_fn(|_, _| Ok(String::new())));
+                let translator = chat.translation.translator(|_| None).unwrap();
+                translator
+                    .submit(
+                        Request {
+                            text: "a".into(),
+                            source: None,
+                            target: Some(Language::Japanese),
+                            model: None,
+                        },
+                        CancelToken::new(),
+                        move |_| done.send(()).unwrap(),
+                    )
+                    .unwrap();
+            })
+            .unwrap();
+        loaded.recv().unwrap();
+        form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
+        cx.run_until_parked();
+        crate::support::scroll_settings_to(cx, "translation-device-in-use-Cpu");
+        assert!(cx.debug_bounds("translation-device-in-use-Cpu").is_some());
+        // Chosen and saved with the window left alone: the row follows.
+        form.update(cx, |form, cx| {
+            form.settings.values.experimental.translation_device = TranslationDevice::Gpu;
+            form.autosave_now(None, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("translation-device-in-use-GpuNext")
+                .is_some()
+        );
     }
 
     #[gpui::test]

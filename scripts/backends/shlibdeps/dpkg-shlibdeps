@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stands in for dpkg-shlibdeps while cargo-deb packages the dynamic backends
+# (this directory is put first on PATH): cargo-deb cannot pass it options, and
+# without them it does not find the package's own libraries behind the
+# `$ORIGIN` RPATH, fails, and cargo-deb ships a .deb with no dependencies at
+# all. CAYENCHAT_PRIVATE_LIBS is the directory of those libraries; they belong
+# to no Debian package, hence --ignore-missing-info.
+exec /usr/bin/dpkg-shlibdeps "-l${CAYENCHAT_PRIVATE_LIBS:?}" --ignore-missing-info "$@"

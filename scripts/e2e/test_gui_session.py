@@ -4,7 +4,7 @@ the user's passwords, without starting a display:
 
     python3 -m unittest discover -s scripts/e2e -p 'test_*.py'
 """
-import argparse, json, os, subprocess, sys, tempfile, unittest
+import argparse, json, os, shlex, signal, subprocess, sys, tempfile, time, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gui_session  # noqa: E402
@@ -55,6 +55,61 @@ class SessionDirectory(unittest.TestCase):
         settings = self.write("home", "config", "CayenChat", "settings.json")
         gui_session.prepare_directory(self.directory, keep=True)
         self.assertTrue(os.path.exists(settings))
+
+
+class ConcurrentStart(unittest.TestCase):
+    """Stand-ins take the place of Xvfb and the app and record their PIDs."""
+
+    def test_one_of_two_starts_wins_and_stop_leaves_nothing_running(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            pids = os.path.join(scratch, "pids")
+            record = f"echo $$ >> {shlex.quote(pids)}\n"
+
+            def stand_in(name, script):
+                path = os.path.join(scratch, name)
+                with open(path, "w") as file:
+                    file.write(script)
+                os.chmod(path, 0o755)
+                return path
+
+            # The pause before naming a display (`-displayfd`, the last
+            # argument pair) keeps both starts in flight together.
+            stand_in("Xvfb", f"#!{sys.executable}\nimport os, sys, time\n"
+                     f"open({pids!r}, 'a').write(f'{{os.getpid()}}\\n')\n"
+                     "time.sleep(1)\nos.write(int(sys.argv[-1]), b'99\\n')\ntime.sleep(60)\n")
+            app = stand_in("app", "#!/bin/sh\n" + record + "exec sleep 60\n")
+            # There is no screen to wait for, so the first frame is skipped.
+            driver = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import gui_session; "
+                      "gui_session.first_frame = lambda *args: None; gui_session.main()")
+            session = os.path.join(scratch, "session")
+            command = [sys.executable, "-c", driver, os.path.dirname(SCRIPT),
+                       "--session", session, "start", "--app", app]
+            env = dict(os.environ, PATH=scratch + os.pathsep + os.environ["PATH"])
+
+            def recorded():
+                try:
+                    with open(pids) as file:
+                        return [int(line) for line in file.read().split()]
+                except FileNotFoundError:
+                    return []
+
+            try:
+                starts = [subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.PIPE, text=True) for _ in range(2)]
+                results = [(start.communicate(timeout=60)[1], start.returncode) for start in starts]
+                self.assertEqual(sorted(code for _, code in results), [0, 1], results)
+                self.assertIn("another `start` is running", "".join(error for error, _ in results))
+                deadline = time.time() + 10
+                while len(recorded()) < 2 and time.time() < deadline:
+                    time.sleep(0.1)
+                subprocess.run([sys.executable, SCRIPT, "--session", session, "stop"],
+                               check=True, capture_output=True)
+                self.assertEqual(len(recorded()), 2, "one Xvfb and one app")
+                self.assertEqual([pid for pid in recorded() if gui_session.alive(pid)], [])
+            finally:
+                for pid in recorded():
+                    if gui_session.alive(pid):
+                        os.kill(pid, signal.SIGKILL)
 
 
 class Passwords(unittest.TestCase):

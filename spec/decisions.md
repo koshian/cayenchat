@@ -6150,5 +6150,105 @@ attempt across a later selection. Cancellation before the CPU retry skips that
 load. The selected preference (`Translator::device`) and the loaded model's
 actual device (`Translator::active_device`) are separate. Changing preference
 takes effect on the next request; an already running request is not
-interrupted. Platform specific GPU build enablement and user settings remain
-follow-up work (#1393).
+interrupted. The user setting is D122 (#1468); platform specific GPU build
+enablement remains follow-up work (#1393).
+
+## D121 — Backend modules are loaded only from a verified manifest (#1467)
+
+**Status:** Accepted
+
+`cayenchat-translate` has an opt-in dynamic build (`RUSTFLAGS="--cfg
+cayenchat_dynamic_backends"` on top of the `llama` feature; not a Cargo feature,
+so `--all-features` cannot enable it): it builds llama.cpp with the `dynamic-backends` feature of the pinned
+`llama-cpp-2` (the binding itself is unchanged) and depends directly on
+`llama-cpp-sys-2` of the same rev. The CPU and every GPU backend are then
+shared libraries, and loading one runs its code. When `ggml_backend_reg_count()`
+is 0, the engine therefore does not let `LlamaBackend::init` search for modules
+(it would look at the executable's and the current directory). It loads, before
+`init`, only the files that match `manifest.json` in one trusted directory
+(`backends` next to the executable; `../lib/cayenchat/backends` for a Linux
+executable in a `bin` directory, as installed by the package, #1481; or
+`Contents/Resources/backends` of a macOS app bundle, whose `Contents/MacOS`
+may only hold signed code, #1480;
+`set_backend_directory` overrides it), each
+by `ggml_backend_load`:
+
+- The manifest's `key` must equal the key of the build, which is
+  `CAYENCHAT_BACKEND_KEY` at build time. Only the packaging step knows every
+  input of compatibility (llama.cpp rev, target ABI, CMake options, profile);
+  without the variable no module is trusted.
+- Each module is a file name (no path components, no link) in that directory
+  and its SHA-256 must match. A malformed entry voids the manifest; a module
+  that does not match is skipped.
+- Order: the best-scoring CPU variant (`ggml_backend_score`, as llama.cpp's own
+  search; only one is registered) is loaded first, and the registry must then
+  have a CPU device. Only after that is any GPU module loaded, each on its own;
+  one that fails to load is skipped and the CPU translates (D120). No GPU
+  library is opened before the CPU is known to work.
+- Paths go to `ggml_backend_load` as bytes, so a non-UTF-8 path does not panic
+  as `load_backends_from_path` would. On Windows the loader converts the
+  `const char *` through the ANSI code page, so only pure ASCII paths are
+  loaded there; the process's DLL search is limited to the application
+  directory, System32 and the module directory (`SetDefaultDllDirectories`,
+  `AddDllDirectory`), which keeps the current directory out of the search for a
+  module's dependencies. These two Windows parts are not yet exercised on
+  Windows.
+
+The build is opt-in because the pinned binding's `build.rs` finds the cargo
+target directory from `OUT_DIR` by a fixed depth and fails with Cargo 1.100's
+new layout when it builds shared libraries, and because the CPU is a module
+too: a build with it needs a verified CPU module, or no module is loaded and
+the local engine reports an `Error::Engine`. The default `llama` build stays
+statically linked, so the CPU always translates and nothing is searched or
+loaded. The Linux x86_64 (#1469) and macOS ARM64 (#1480) packages turn the cfg
+on together with the manifest,
+the key and a build layout the binding accepts; settings are #1468. The check
+does not cover someone who can write to the trusted directory after it; the
+directory belongs to the installation. Windows ARM64 stays statically linked: the cfg adds no dependency there. The
+DLL search limit is process-wide and lasts until exit, and when it cannot be set
+no module is loaded. `set_backend_directory` must be absolute (a relative path
+is refused), so the checked and the loaded path are the same. Falling back to
+a CPU without a manifest is not possible in this build. The maintainer chose
+this (option A, #1467): a CPU module that is missing or does not verify is a
+broken installation, so it is not loaded, translation fails with an
+`Error::Engine` that names the reason, and nothing else is affected. Shipping
+the CPU module and its manifest from the same build is #1469 (Linux x86_64),
+#1479 (Windows x86_64) and #1480 (macOS ARM64).
+
+## D122 — The device of the local translation is a setting, and the settings show what runs (#1468)
+
+**Status:** Accepted
+
+`Experimental::translation_device` (`cpu` | `auto` | `gpu`, file field
+`translation_device`, no settings version bump: a file without it reads as
+`cpu`) is chosen in the translation settings for the local model. The default
+stays the CPU (D117, `spec/translation-gpu-research-2026-12-11.md`): a GPU is
+never used unless the user chooses it. `auto` and `gpu` both ask the
+`Translator` for `Device::Gpu` (D120); the difference is only what the settings
+say. `auto` means "a GPU when one can be used, else the CPU" and the CPU
+running is not a problem; with `gpu` a CPU that runs instead is shown as a
+fallback (warning colour). The value is machine specific, so a settings
+import keeps this computer's value (the CPU when it has none).
+
+`translation::Translations` keeps the choice and applies it to the one shared
+`Translator` — to the one that exists (`Translator::set_device`, next request,
+nothing running is cancelled) and to the one made later — so received messages,
+the translation window, translate and send, the copy helper and `cayenslate`
+all follow it. An external server ignores it. The settings window shows the
+device a loaded model actually uses (`Translator::device_in_use`, read when the
+row is drawn): `NotLoaded`, `Cpu`, `Gpu`, `FellBack` (the GPU was tried for the
+loaded model and failed; shown with `gpu` only) and `GpuNext` (`gpu` was chosen
+while the CPU runs: the next translation tries it). The device and the fallback
+are one value under a lock of their own, held only to copy it, so drawing never
+waits for the worker (which may be freeing a model). The row changes in two
+ways only, and nothing polls: the translator tells the chat window when a model
+was loaded or dropped (`Translator::on_device_change`, outside the worker's
+queue lock; which use loaded it does not matter), which redraws the settings
+window; and the settings window redraws itself after saving a change of the
+choice, which the worker does not announce.
+Applying the settings again with the same choice leaves the translator alone,
+so a recorded GPU failure is kept and the model is not loaded again to retry
+the GPU; only changing the choice retries. The row is offered where a model is
+installed; a build without the engine shows only the "no engine" note, and a
+build without a GPU module always runs on the CPU, which `auto` reports as the
+CPU running and `gpu` as a fallback.

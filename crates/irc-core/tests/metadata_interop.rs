@@ -338,9 +338,42 @@ fn join_bursts_and_repeated_updates_stay_bounded() {
         });
     }
     let elapsed = started.elapsed();
-    let lookups = client.sent("METADATA j");
+    // Joiners without an avatar are looked up after the ones above, so wait
+    // until every joiner has been asked about (within the spaced-out budget).
+    let lookup_lines = |client: &Client| -> Vec<String> {
+        client
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Wire {
+                    direction: WireDirection::Sent,
+                    line,
+                    ..
+                } if line.starts_with("METADATA j") => Some(line.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let deadline = Instant::now() + Duration::from_millis(2000 + 500 * JOINERS as u64 + 5000);
+    while lookup_lines(&client).len() < JOINERS && Instant::now() < deadline {
+        if let Some(event) = client.connection.try_recv() {
+            client.events.push(event);
+        } else {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let lines = lookup_lines(&client);
+    let lookups = lines.len();
     println!("{JOINERS} joiners: {lookups} lookups in {elapsed:?}");
     assert_eq!(lookups, JOINERS, "one lookup per joiner, no repeats");
+    for n in 0..JOINERS {
+        let nick = format!("j{n}x{run}");
+        let asked = lines
+            .iter()
+            .filter(|line| line.split_whitespace().nth(1) == Some(nick.as_str()))
+            .count();
+        assert_eq!(asked, 1, "{nick} looked up exactly once: {lines:?}");
+    }
     // At most two per second after the 2 s pause.
     assert!(elapsed >= Duration::from_millis(2000 + 500 * (JOINERS as u64 / 2 - 1)));
 

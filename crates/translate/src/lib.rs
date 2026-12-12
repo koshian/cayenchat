@@ -30,12 +30,17 @@ pub mod model;
 pub mod openai;
 pub mod prompt;
 
+pub use backends::set_directory as set_backend_directory;
+
+mod backends;
 mod entities;
 mod memory;
 mod worker;
 
 #[cfg(feature = "llama")]
 mod engine;
+#[cfg(all(cayenchat_dynamic_backends, not(all(windows, target_arch = "aarch64"))))]
+mod modules;
 
 use std::fmt;
 use std::sync::Arc;

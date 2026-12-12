@@ -234,7 +234,7 @@ impl ChatWindow {
         request: Request,
         cancel: CancelToken,
         answer: Answer,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) {
         let Some(translator) = self.shared_translator(cx) else {
             let _ = answer.send(Err(Reason::NoModel));
