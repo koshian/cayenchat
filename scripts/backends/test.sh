@@ -128,19 +128,66 @@ for n in llama ggml ggml-base; do
   ln -s "lib$n.0.1.0.dylib" "$MAC/lib/lib$n.0.dylib"
   ln -s "lib$n.0.dylib" "$MAC/lib/lib$n.dylib"
 done
-echo a > "$MAC/backends/libggml-cpu-apple_m1.so"
-echo b > "$MAC/backends/libggml-cpu-apple_m4.so"
+for v in apple_m1 apple_m2_m3 apple_m4; do
+  echo "$v" > "$MAC/backends/libggml-cpu-$v.so"
+done
 echo m > "$MAC/backends/libggml-metal.so"
 expect pass "collect a complete macOS build" ./collect.sh "$MAC" "$KEY1" "$WORK/macpkg"
 [ -f "$WORK/macpkg/lib/libllama.0.dylib" ] && [ ! -L "$WORK/macpkg/lib/libllama.0.dylib" ] \
   && [ "$(ls "$WORK/macpkg/lib" | wc -l | tr -d ' ')" = 3 ] || { echo "FAIL: macOS soname files"; FAILED=1; }
-[ "$(jq -r '[.modules[].backend] | join(",")' "$WORK/macpkg/backends/manifest.json")" = cpu,cpu,metal ] \
+[ "$(jq -r '[.modules[].backend] | join(",")' "$WORK/macpkg/backends/manifest.json")" = cpu,cpu,cpu,metal ] \
   || { echo "FAIL: macOS modules"; FAILED=1; }
+expect pass "every macOS CPU variant" ./check-cpu-variants.sh "$WORK/macpkg/backends"
+for v in apple_m1 apple_m2_m3 apple_m4; do
+  mv "$MAC/backends/libggml-cpu-$v.so" "$WORK/kept.so"
+  expect fail "collect a macOS build without $v" ./collect.sh "$MAC" "$KEY1" "$WORK/macpkg-$v"
+  mv "$WORK/kept.so" "$MAC/backends/libggml-cpu-$v.so"
+  mv "$WORK/macpkg/backends/libggml-cpu-$v.so" "$WORK/kept.so"
+  expect fail "a macOS package without $v" ./check-cpu-variants.sh "$WORK/macpkg/backends"
+  mv "$WORK/kept.so" "$WORK/macpkg/backends/libggml-cpu-$v.so"
+done
 rm "$MAC/backends/libggml-metal.so"
 expect fail "collect a macOS build without Metal" ./collect.sh "$MAC" "$KEY1" "$WORK/macpkg2"
 echo m > "$MAC/backends/libggml-metal.so"
 rm "$MAC/lib/libggml.0.dylib"
 expect fail "collect a macOS build without a library" ./collect.sh "$MAC" "$KEY1" "$WORK/macpkg3"
+
+# --- check-macho.sh, with a fake otool that prints FILE.L and FILE.l
+FAKE="$WORK/fake"
+mkdir -p "$FAKE/bin" "$FAKE/Frameworks"
+cat > "$FAKE/bin/otool" <<'EOF'
+#!/bin/sh
+echo "$2:"
+cat "$2.${1#-}"
+EOF
+chmod +x "$FAKE/bin/otool"
+touch "$FAKE/Frameworks/libllama.0.dylib"
+macho() { # macho DEPENDENCY RPATH... -> the otool output of $FAKE/module.so
+  printf '\t%s (compatibility version 0.0.0, current version 0.0.0)\n' /usr/lib/libSystem.B.dylib "$1" > "$FAKE/module.so.L"
+  local r
+  shift
+  : > "$FAKE/module.so.l"
+  for r in "$@"; do
+    printf 'Load command 1\n          cmd LC_RPATH\n      cmdsize 48\n         path %s (offset 12)\n' "$r" >> "$FAKE/module.so.l"
+  done
+}
+check_macho() { PATH="$FAKE/bin:$PATH" ./check-macho.sh "$FAKE/Frameworks" "$FAKE/module.so"; }
+macho @rpath/libllama.0.dylib @executable_path/../Frameworks @loader_path
+expect pass "bundle and system libraries only" check_macho
+for r in /opt/homebrew/lib "/usr/lib/../local/lib" "/Users/runner/work/target" "@loader_path/../../../lib"; do
+  macho @rpath/libllama.0.dylib "$r" @executable_path/../Frameworks
+  expect fail "rpath $r beside the bundle's" check_macho
+done
+macho /opt/homebrew/lib/libomp.dylib
+expect fail "a dependency outside the bundle and the system" check_macho
+macho @rpath/libmissing.dylib
+expect fail "a dependency the bundle does not have" check_macho
+macho @rpath/libllama.0.dylib
+rm "$FAKE/module.so.l"
+expect fail "otool -l failing" check_macho
+macho @rpath/libllama.0.dylib
+rm "$FAKE/module.so.L"
+expect fail "otool -L failing" check_macho
 
 # --- the regular workflows build no GPU module and set up no GPU SDK
 for workflow in package beta-release test-build release; do

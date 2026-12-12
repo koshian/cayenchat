@@ -8,8 +8,9 @@
 # checksums and the llama.cpp notice in DEST/backends. A build without a CPU
 # module, or without the libraries, is an error: the package would not
 # translate. A macOS build (`.dylib` libraries) must also have the Metal
-# module, and on macOS every binary is signed before its checksum is taken,
-# since signing changes the file.
+# module and every CPU variant (check-cpu-variants.sh), and on macOS every
+# binary is signed before its checksum is taken, since signing changes the
+# file.
 set -euo pipefail
 [ "$#" -eq 3 ] || { echo "usage: collect.sh OUT_DIR KEY DEST" >&2; exit 2; }
 out=$1 key=$2 dest=$3
@@ -27,6 +28,7 @@ macos=0
 if [ "${#dylibs[@]}" -gt 0 ]; then
   macos=1
   [ -f "$out/backends/libggml-metal.so" ] || { echo "collect.sh: no Metal module in $out/backends" >&2; exit 1; }
+  "$here/check-cpu-variants.sh" "$out/backends"
 fi
 
 sign() { # FILE... -> ad-hoc signatures, like the app bundle's

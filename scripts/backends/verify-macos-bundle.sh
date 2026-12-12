@@ -2,10 +2,11 @@
 # Usage: verify-macos-bundle.sh APP KEY
 #
 # Checks a finished macOS app bundle with the dynamic backends, on macOS: the
-# libraries in Contents/Frameworks, the CPU and Metal modules with their
-# manifest in Contents/Resources/backends (key, checksums, notice), the
+# libraries in Contents/Frameworks, every CPU variant and the Metal module with
+# their manifest in Contents/Resources/backends (key, checksums, notice), the
 # signatures, that every dependency and rpath stays inside the bundle or the
-# system, that the executable starts (its command line help: no window), and
+# system (check-macho.sh), that the executable starts (its command line help:
+# no window), and
 # that ggml registers the CPU and Metal modules from the bundle.
 set -euo pipefail
 [ "$#" -eq 2 ] || { echo "usage: verify-macos-bundle.sh APP KEY" >&2; exit 2; }
@@ -29,29 +30,14 @@ done
 listed=$(jq -r '.modules[].path' "$backends/manifest.json" | sort)
 present=$(cd "$backends" && ls -- *.so | sort)
 [ "$listed" = "$present" ] || fail "the modules and the manifest differ"
+"$here/check-cpu-variants.sh" "$backends"
 
 codesign --verify --deep --strict --verbose=2 "$app"
 for file in "${libraries[@]}" "$backends"/*.so; do
   codesign --verify --strict "$file"
 done
 
-for file in "$exe" "${libraries[@]}" "$backends"/*.so; do
-  while read -r dependency; do
-    case $dependency in
-      /usr/lib/* | /System/*) ;;
-      @rpath/*)
-        [ -f "$frameworks/${dependency#@rpath/}" ] \
-          || fail "$file needs $dependency, which the bundle does not have"
-        ;;
-      *) fail "$file depends on $dependency outside the bundle and the system" ;;
-    esac
-  done < <(otool -L "$file" | tail -n +2 | awk '{print $1}')
-  while read -r rpath; do
-    case $rpath in
-      "$HOME"/* | "$PWD"/*) fail "$file has the build directory in its rpath: $rpath" ;;
-    esac
-  done < <(otool -l "$file" | awk '/cmd LC_RPATH/ {f=1} f && $1 == "path" {print $2; f=0}')
-done
+"$here/check-macho.sh" "$frameworks" "$exe" "${libraries[@]}" "$backends"/*.so
 # grep reads to the end: with pipefail, `grep -q` could fail the pipe.
 otool -L "$exe" | grep '@rpath/libllama\.0\.dylib' >/dev/null || fail "the executable does not use the bundled libllama"
 otool -l "$exe" | grep '@executable_path/\.\./Frameworks ' >/dev/null || fail "the executable has no rpath to Contents/Frameworks"
