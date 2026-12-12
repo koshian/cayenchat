@@ -123,10 +123,8 @@ impl Accounts {
     /// Reads the `WHOX` token from RPL_ISUPPORT (and its removal). The token
     /// may carry a value (`WHOX=...`); it is recognized by its name.
     pub(crate) fn isupport(&mut self, message: &IrcMessage) {
-        for token in crate::isupport_tokens(message).unwrap_or_default() {
-            let name = token
-                .split_once('=')
-                .map_or(token.as_str(), |(name, _)| name);
+        for token in crate::isupport_tokens(message).into_iter().flatten() {
+            let name = token.split_once('=').map_or(token, |(name, _)| name);
             if name.eq_ignore_ascii_case("WHOX") {
                 self.whox = true;
             } else if name.eq_ignore_ascii_case("-WHOX") {

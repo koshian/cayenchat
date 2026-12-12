@@ -46,7 +46,7 @@ impl MemberMode {
 /// and for `MODES` without a usable number (a bare `MODES` means the server
 /// sets no fixed limit); either way the default per-line count applies.
 pub(crate) fn announced_limit(message: &Message) -> Option<usize> {
-    crate::isupport_tokens(message)?.iter().find_map(|token| {
+    crate::isupport_tokens(message)?.find_map(|token| {
         let (name, value) = token.split_once('=')?;
         name.eq_ignore_ascii_case("MODES")
             .then(|| value.parse().ok().filter(|limit| *limit > 0))

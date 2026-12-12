@@ -782,13 +782,19 @@ impl NickLenCache {
 /// The tokens of an `RPL_ISUPPORT` line: the parameters between our nickname
 /// and the trailing description, which is free text even when it looks like
 /// a token. `None` for other lines.
-fn isupport_tokens(message: &IrcMessage) -> Option<&[String]> {
+///
+/// A parameter is split again at spaces: with 13 tokens, or repeated spaces,
+/// the parser leaves a space or several tokens in the last one.
+fn isupport_tokens(message: &IrcMessage) -> Option<impl DoubleEndedIterator<Item = &str>> {
     let IrcCommand::Response(Response::RPL_ISUPPORT, args) = &message.command else {
         return None;
     };
     Some(
         args.get(1..args.len().saturating_sub(1))
-            .unwrap_or_default(),
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|arg| arg.split(' '))
+            .filter(|token| !token.is_empty()),
     )
 }
 
@@ -796,7 +802,6 @@ fn isupport_tokens(message: &IrcMessage) -> Option<&[String]> {
 /// (`Some(0)`). An unparsable value is ignored.
 fn advertised_nicklen(message: &IrcMessage) -> Option<usize> {
     isupport_tokens(message)?
-        .iter()
         .filter_map(|token| {
             if token.eq_ignore_ascii_case("-NICKLEN") {
                 Some(0)
@@ -891,7 +896,7 @@ impl FileHostState {
 }
 
 fn requires_utf8(message: &IrcMessage) -> bool {
-    isupport_tokens(message).is_some_and(|tokens| tokens.iter().any(|token| token == "UTF8ONLY"))
+    isupport_tokens(message).is_some_and(|mut tokens| tokens.any(|token| token == "UTF8ONLY"))
 }
 
 /// Whether a name is a supported channel target, including IRCnet safe channels.

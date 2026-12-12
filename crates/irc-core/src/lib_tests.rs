@@ -1157,6 +1157,27 @@ fn utf8_only_isupport_is_detected() {
 }
 
 #[test]
+fn isupport_tokens_left_joined_by_the_parser_are_read() {
+    let parse = |line: &str| line.parse::<IrcMessage>().unwrap();
+    // With 13 tokens the parser keeps the space before the description.
+    let twelve = "A B C D E F G H I J K L";
+    let thirteenth = |token: &str| parse(&format!(":s 005 me {twelve} {token} :NICKLEN=1"));
+    assert_eq!(advertised_nicklen(&thirteenth("NICKLEN=15")), Some(15));
+    assert!(requires_utf8(&thirteenth("UTF8ONLY")));
+    assert_eq!(
+        advertised_filehost(&thirteenth("draft/FILEHOST=https://files.example/u")),
+        Some(FileHostUpdate {
+            draft: Some(Some("https://files.example/u".to_owned())),
+            soju: None,
+        })
+    );
+    // Repeated spaces use up the parameters, so the last holds several tokens.
+    let spaced = parse(":s 005 me A  B  C  D  E  F  G  NICKLEN=15  UTF8ONLY :NICKLEN=1");
+    assert_eq!(advertised_nicklen(&spaced), Some(15));
+    assert!(requires_utf8(&spaced));
+}
+
+#[test]
 fn casemapping_is_read_from_isupport_and_withdrawn_by_its_removal() {
     let read = |line: &str| {
         let message: IrcMessage = line.parse().unwrap();

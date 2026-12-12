@@ -364,7 +364,7 @@ impl HistoryRequests {
     /// Reads `CHATHISTORY=<n>` and `MSGREFTYPES=<types>` (and their
     /// removal) from RPL_ISUPPORT.
     pub(crate) fn isupport(&mut self, message: &IrcMessage) {
-        for token in crate::isupport_tokens(message).unwrap_or_default() {
+        for token in crate::isupport_tokens(message).into_iter().flatten() {
             if token.eq_ignore_ascii_case("-CHATHISTORY") {
                 self.server_limit = None;
             } else if token.eq_ignore_ascii_case("-MSGREFTYPES") {
