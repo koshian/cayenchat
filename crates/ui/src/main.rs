@@ -54,6 +54,8 @@ mod focus_reveal;
 mod heic;
 mod help_command;
 mod image_upload;
+#[cfg(feature = "test-build")]
+mod ime_trace;
 mod input;
 mod input_history;
 mod ircv3_settings;
@@ -7580,6 +7582,10 @@ impl ChatWindow {
                     ElementInputHandler::new(bounds, window_entity.clone()),
                     cx,
                 );
+                #[cfg(feature = "test-build")]
+                if focus.is_focused(window) {
+                    ime_trace::focus(window, "log-to-draft", window_entity.entity_id());
+                }
             },
         )
         .absolute()
@@ -11680,6 +11686,8 @@ fn main() {
         std::process::exit(copy_helper::main(&args[2..]));
     }
     diagnostics::init();
+    #[cfg(feature = "test-build")]
+    ime_trace::start();
     #[cfg(target_os = "windows")]
     process_mta::keep();
     #[cfg(feature = "test-build")]

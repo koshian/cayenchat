@@ -41,6 +41,8 @@ screen-capture = [
     "scap",
 ]
 test-support = ["gpui/test-support"]
+# CayenChat measurement (#1430): key and IME events as `log` records.
+ime-trace = []
 
 [lib]
 name = "gpui_windows"
