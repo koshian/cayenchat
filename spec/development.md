@@ -504,8 +504,11 @@ baseline. The archive is made outside the VM:
 directory of that name with `cayenchat`, `locales/`, the `.deb`'s desktop file
 and SVG icon, the license files below and `README.txt`, which the job writes
 with the package list and the unpack, start and menu steps (written there, not
-read from the ref). A ref from before #1377 does not build for FreeBSD, since
-its llama.cpp rejects the target. README.md repeats the
+read from the ref). A ref without commit `9fd68616` (#1458, the llama.cpp pin
+for #1377) does not build for FreeBSD, since its llama.cpp rejects the target.
+The `freebsd-ref` job checks for that commit: a Test Build of all platforms
+skips FreeBSD for such a ref, with a notice, and keeps the other packages;
+asking for FreeBSD alone, or a beta or release build, fails. README.md repeats the
 package list; change it with `LINKED_PKGS`. `THIRD_PARTY_LICENSES.html` is
 generated on the Linux runner (cargo-about reads only the metadata) with
 `--target x86_64-unknown-freebsd`, which replaces `about.toml`'s targets. The VM

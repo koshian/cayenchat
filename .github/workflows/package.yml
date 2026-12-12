@@ -652,6 +652,41 @@ jobs:
           path: ${{ env.PACKAGE }}.zip
           if-no-files-found: error
 
+  # A ref without 9fd68616 (#1458) pins a llama.cpp that does not build on
+  # FreeBSD. A Test Build of all platforms leaves FreeBSD out for it, so that
+  # its other packages still come out green; anything else fails here.
+  freebsd-ref:
+    name: Check that the ref builds on FreeBSD
+    if: inputs.platform == 'all' || inputs.platform == 'freebsd-x86_64'
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+
+    steps:
+      # Full history, to look for the commit.
+      - name: Check out requested ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check for FreeBSD support
+        id: check
+        shell: bash
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          reason="the ref has no FreeBSD support (it predates #1458)"
+          if git merge-base --is-ancestor 9fd68616216b8d1ca4e0adff72475db7535ce641 HEAD; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif [ "$TEST" = true ] && [ "$PLATFORM" = all ]; then
+            echo "::notice::No FreeBSD package: $reason"
+          else
+            echo "::error::Cannot package FreeBSD: $reason"
+            exit 1
+          fi
+
   # A build for FreeBSD 14, made in a FreeBSD VM the way ci.yml's
   # freebsd-check is (a cross build does not work), with the translation
   # engine linked statically. The binary is checked in the VM; the archive is
@@ -660,7 +695,8 @@ jobs:
   # run there.
   freebsd-x86_64:
     name: Package FreeBSD x86_64
-    if: inputs.platform == 'all' || inputs.platform == 'freebsd-x86_64'
+    needs: freebsd-ref
+    if: needs.freebsd-ref.outputs.build == 'true'
     runs-on: ubuntu-24.04
     # The dist build (fat LTO) takes about 18 minutes on Linux; in the VM,
     # with its boot and package installs, allow several times that.
