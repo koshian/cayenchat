@@ -6165,8 +6165,10 @@ shared libraries, and loading one runs its code. When `ggml_backend_reg_count()`
 is 0, the engine therefore does not let `LlamaBackend::init` search for modules
 (it would look at the executable's and the current directory). It loads, before
 `init`, only the files that match `manifest.json` in one trusted directory
-(`backends` next to the executable, or `Contents/Resources/backends` of a macOS
-app bundle, whose `Contents/MacOS` may only hold signed code, #1480;
+(`backends` next to the executable; `../lib/cayenchat/backends` for a Linux
+executable in a `bin` directory, as installed by the package, #1481; or
+`Contents/Resources/backends` of a macOS app bundle, whose `Contents/MacOS`
+may only hold signed code, #1480;
 `set_backend_directory` overrides it), each
 by `ggml_backend_load`:
 

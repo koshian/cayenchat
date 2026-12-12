@@ -1498,6 +1498,13 @@ keeps the real app running under Xvfb between commands: `start`,
 `shot [--crop x0,y0,x1,y1 --scale N]`, `clipboard`, `opened`, `windows`, `quit` and
 `restart-app` (both with Ctrl+Q, as a user quits; a restart says so when it
 had to terminate the app instead, which skips what quitting saves), `stop`.
+`start` takes a free display (`Xvfb -displayfd`), so sessions and the tests
+built on it (`url_bubble_gui.py`, the pixel checks) can run side by side;
+`--display` names one instead.
+A session directory holds one session: sessions run at the same time each
+need their own `--session` (or `CAYENCHAT_GUI_SESSION`), since the default is
+one shared directory. `start` locks the directory while it runs and refuses a
+second `start` there, at the same time or while the session is running.
 The user's settings and passwords are never touched: the app's HOME, XDG
 directories and runtime directory are in the session directory, passwords
 go to the session's local file even when `--settings` names a copy of real

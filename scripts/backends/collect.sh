@@ -5,12 +5,12 @@
 # `out_dir` cargo reports for llama-cpp-sys-2) into DEST: the shared libraries
 # the app links against, as regular files named after their sonames, in
 # DEST/lib, and the backend modules (every CPU variant) with manifest.json,
-# checksums and the llama.cpp notice in DEST/backends. A build without a CPU
-# module, or without the libraries, is an error: the package would not
-# translate. A macOS build (`.dylib` libraries) must also have the Metal
-# module and every CPU variant (check-cpu-variants.sh), and on macOS every
-# binary is signed before its checksum is taken, since signing changes the
-# file.
+# checksums and the llama.cpp notice in DEST/backends. A build without one of
+# the CPU variants of its platform (check-cpu-variants.sh), or without the
+# libraries, is an error: the package would not translate, or not on every
+# CPU. A macOS build (`.dylib` libraries) must also have the Metal module, and
+# on macOS every binary is signed before its checksum is taken, since signing
+# changes the file.
 set -euo pipefail
 [ "$#" -eq 3 ] || { echo "usage: collect.sh OUT_DIR KEY DEST" >&2; exit 2; }
 out=$1 key=$2 dest=$3
@@ -18,18 +18,18 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 [ -d "$out/backends" ] && [ -d "$out/lib" ] || { echo "collect.sh: $out has no backends and lib" >&2; exit 1; }
 shopt -s nullglob
-# The modules are `.so` files on macOS too; only the libraries are `.dylib`.
-modules=("$out"/backends/*ggml-cpu*.so)
-[ "${#modules[@]}" -gt 0 ] || { echo "collect.sh: no CPU module in $out/backends" >&2; exit 1; }
 # Every module of the build (a GPU module here would come from the same build).
 all=("$out"/backends/*ggml-*.so)
+# The modules are `.so` files on macOS too; only the libraries are `.dylib`.
 dylibs=("$out"/lib/*.dylib)
 macos=0
+platform=linux-x86_64
 if [ "${#dylibs[@]}" -gt 0 ]; then
   macos=1
+  platform=macos
   [ -f "$out/backends/libggml-metal.so" ] || { echo "collect.sh: no Metal module in $out/backends" >&2; exit 1; }
-  "$here/check-cpu-variants.sh" "$out/backends"
 fi
+"$here/check-cpu-variants.sh" "$platform" "$out/backends"
 
 sign() { # FILE... -> ad-hoc signatures, like the app bundle's
   if [ "$(uname -s)" = Darwin ]; then

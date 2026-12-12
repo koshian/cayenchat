@@ -57,11 +57,29 @@ pub(crate) fn expected_key() -> Option<&'static str> {
 
 static DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-/// Sets the trusted directory instead of the default of the installation
-/// (`default_directory`). Only the first call before the engine starts
-/// counts.
+/// Sets the trusted directory instead of the default (`default_directory`).
+/// Only the first call before the engine starts counts.
 pub fn set_directory(directory: PathBuf) {
     let _ = DIRECTORY.set(directory);
+}
+
+/// Where an installation keeps the modules of the executable `exe`: `backends`
+/// beside it, except in two layouts. A Linux executable in a `bin` directory
+/// uses `../lib/cayenchat/backends`, where the package puts it: the FHS keeps
+/// sub directories out of `/usr/bin` (#1481). A macOS app bundle keeps them in
+/// `Contents/Resources/backends`, because everything in `Contents/MacOS` has to
+/// be signed code and the manifest is not (#1480).
+fn default_directory(exe: &Path) -> Option<PathBuf> {
+    let parent = exe.parent()?;
+    if cfg!(target_os = "linux") && parent.file_name().is_some_and(|name| name == "bin") {
+        return Some(parent.parent()?.join("lib/cayenchat/backends"));
+    }
+    if cfg!(target_os = "macos") && parent.ends_with("Contents/MacOS") {
+        return parent
+            .parent()
+            .map(|contents| contents.join("Resources/backends"));
+    }
+    Some(parent.join("backends"))
 }
 
 /// The one directory modules are loaded from: never the current directory,
@@ -81,20 +99,6 @@ pub(crate) fn directory() -> Result<PathBuf, String> {
         return Err("backend directory is not an absolute path".into());
     }
     Ok(directory)
-}
-
-/// Where an installation keeps the modules of the executable `exe`: `backends`
-/// beside it. A macOS app bundle keeps them in `Contents/Resources/backends`,
-/// because everything in `Contents/MacOS` has to be signed code and the
-/// manifest is not.
-fn default_directory(exe: &Path) -> Option<PathBuf> {
-    let parent = exe.parent()?;
-    if cfg!(target_os = "macos") && parent.ends_with("Contents/MacOS") {
-        return parent
-            .parent()
-            .map(|contents| contents.join("Resources/backends"));
-    }
-    Some(parent.join("backends"))
 }
 
 /// A module whose file matched the manifest.
@@ -311,6 +315,29 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn default_directory_of_an_installed_and_a_loose_executable() {
+        let of = |exe: &str| default_directory(Path::new(exe)).unwrap();
+        let installed = if cfg!(target_os = "linux") {
+            "/usr/lib/cayenchat/backends"
+        } else {
+            "/usr/bin/backends"
+        };
+        assert_eq!(of("/usr/bin/cayenchat"), Path::new(installed));
+        assert_eq!(
+            of("/src/target/release/cayenchat"),
+            Path::new("/src/target/release/backends")
+        );
+        let bundled = if cfg!(target_os = "macos") {
+            "/A/B.app/Contents/Resources/backends"
+        } else {
+            "/A/B.app/Contents/MacOS/backends"
+        };
+        assert_eq!(of("/A/B.app/Contents/MacOS/CayenChat"), Path::new(bundled));
+        assert_eq!(default_directory(Path::new("/")), None);
+    }
+
     fn names(modules: &[Module]) -> Vec<String> {
         modules
             .iter()
@@ -326,22 +353,6 @@ mod tests {
         );
         let modules = verify(dir.path(), KEY).unwrap();
         assert_eq!(names(&modules), ["libggml-cpu-x.so", "libggml-vulkan.so"]);
-    }
-
-    #[test]
-    fn the_default_directory_follows_the_installation_layout() {
-        assert_eq!(
-            default_directory(Path::new("/usr/bin/cayenchat")),
-            Some("/usr/bin/backends".into())
-        );
-        let bundled = default_directory(Path::new("/A/B.app/Contents/MacOS/CayenChat"));
-        let expected = if cfg!(target_os = "macos") {
-            "/A/B.app/Contents/Resources/backends"
-        } else {
-            "/A/B.app/Contents/MacOS/backends"
-        };
-        assert_eq!(bundled, Some(expected.into()));
-        assert_eq!(default_directory(Path::new("/")), None);
     }
 
     #[test]

@@ -33,7 +33,7 @@ done
 listed=$(jq -r '.modules[].path' "$backends/manifest.json" | sort)
 present=$(cd "$backends" && ls -- *.so | sort)
 [ "$listed" = "$present" ] || fail "the modules and the manifest differ"
-"$here/check-cpu-variants.sh" "$backends"
+"$here/check-cpu-variants.sh" macos "$backends"
 
 codesign --verify --deep --strict --verbose=2 "$app"
 for file in "${libraries[@]}" "$backends"/*.so; do

@@ -208,6 +208,12 @@ jobs:
           # same paths as the regular package, so the two conflict. Its
           # licenses go to its own documentation directory, so `assets` repeats
           # the list in crates/ui/Cargo.toml with that directory renamed.
+          # A ref from before #1481 looks for its modules beside the binary,
+          # so their directory is the one the ref's own package uses.
+          backends_dir=usr/bin/backends/
+          if grep -q '"usr/lib/cayenchat/backends/"' crates/ui/Cargo.toml; then
+            backends_dir=usr/lib/cayenchat/backends/
+          fi
           cat >> crates/ui/Cargo.toml <<'EOF_VARIANT'
 
           [package.metadata.deb.variants.test]
@@ -216,7 +222,7 @@ jobs:
           assets = [
             ["target/release/cayenchat", "usr/bin/", "755"],
             ["../../target/backend-package/lib/*", "usr/lib/cayenchat/", "644"],
-            ["../../target/backend-package/backends/*", "usr/bin/backends/", "644"],
+            ["../../target/backend-package/backends/*", "BACKENDS_DIR", "644"],
             ["../../locales/*.json", "usr/share/cayenchat/locales/", "644"],
             ["../../assets/linux/cayenchat.desktop", "usr/share/applications/", "644"],
             ["../../assets/icons/cayenchat.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
@@ -226,6 +232,7 @@ jobs:
             ["../../licenses/*", "usr/share/doc/cayenchat-test/licenses/", "644"],
           ]
           EOF_VARIANT
+          sed -i "s|\"BACKENDS_DIR\"|\"$backends_dir\"|" crates/ui/Cargo.toml
           if [ -z "${CAYENCHAT_BACKEND_KEY:-}" ]; then
             sed -i '/target\/backend-package/d' crates/ui/Cargo.toml
           fi
