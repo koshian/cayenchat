@@ -295,7 +295,9 @@ any other address sends nothing. `Translator::external` puts the backend behind
 the same worker, queue, cancellation and result clean-up as the local model,
 so every use of the `ui` crate's one shared translator (received messages,
 translate and send, the translation window with the copy helper, and
-`cayenslate`) follows the backend the settings choose (#1390).
+`cayenslate`) follows the backend the settings choose (#1390), and, for the
+local model, the device the settings choose (CPU, automatic or GPU; the
+settings also show the device the loaded model actually runs on, D122, #1468).
 
 Local translation of messages (#1162, D098), without GPUI or IRC types
 (MPL-2.0): the PFML3 prompt as segments (`prompt`), the model file and its

@@ -20,11 +20,14 @@ use std::time::Duration;
 use cayenchat_app::Selection;
 use cayenchat_model::{ConversationId, display};
 use cayenchat_storage::{
-    Experimental, Secret, SecretKey, TranslationBackend, TranslationModel, TranslationTarget,
+    Experimental, Secret, SecretKey, TranslationBackend, TranslationDevice, TranslationModel,
+    TranslationTarget,
 };
 #[cfg(not(test))]
 use cayenchat_translate::model::ModelStore;
-use cayenchat_translate::{CancelToken, Error, Language, ModelId, Request, Translator, openai};
+use cayenchat_translate::{
+    CancelToken, Device, Error, Language, ModelId, Request, Translator, openai,
+};
 use gpui::{prelude::*, *};
 
 use crate::ChatWindow;
@@ -273,6 +276,9 @@ pub(crate) struct Translations {
     /// The external server every use translates with instead of the local
     /// model (#1390).
     server: Option<Server>,
+    /// Where the local model runs (#1468). Applied to the one translator,
+    /// whether it exists yet or not, so every use follows it.
+    device: TranslationDevice,
     translator: Option<Arc<Translator>>,
     /// The longest the translation window's update effects take (#1188).
     animation_ms: u32,
@@ -293,6 +299,7 @@ impl Translations {
             send_from: Language::Japanese,
             send_into: Language::English,
             server: None,
+            device: TranslationDevice::default(),
             translator: None,
             animation_ms: cayenchat_storage::TRANSLATE_ANIMATION_DEFAULT_MS,
             entries: HashMap::new(),
@@ -348,6 +355,32 @@ impl Translations {
         self.server = server;
         self.translator = None;
         true
+    }
+
+    /// Applies the device of the settings (#1468): to the translator that
+    /// exists, which takes it with its next request, and to the one made
+    /// later. Nothing that runs is cancelled.
+    pub(crate) fn set_device(&mut self, device: TranslationDevice) {
+        // Applying other settings again must not make the worker forget that
+        // the GPU failed (the model would load again to try it): only a
+        // change of the choice does.
+        if self.device == device {
+            return;
+        }
+        self.device = device;
+        if let Some(translator) = &self.translator {
+            translator.set_device(engine_device(device));
+        }
+    }
+
+    /// What the settings show about where the local model runs.
+    pub(crate) fn device_status(&self) -> DeviceStatus {
+        let Some(translator) = &self.translator else {
+            return DeviceStatus::NotLoaded;
+        };
+        let in_use = translator.device_in_use();
+        let fell_back = in_use.is_some_and(|(_, fell_back)| fell_back);
+        DeviceStatus::of(self.device, in_use.map(|(device, _)| device), fell_back)
     }
 
     /// The API key of the server was saved (for the address `key_url`) or
@@ -426,6 +459,7 @@ impl Translations {
     /// Answers with `translator` instead of loading the model.
     #[cfg(test)]
     pub(crate) fn use_translator(&mut self, translator: Translator) {
+        translator.set_device(engine_device(self.device));
         self.translator = Some(Arc::new(translator));
     }
 
@@ -498,7 +532,9 @@ impl Translations {
         make: impl FnOnce(Option<&Server>) -> Option<Translator>,
     ) -> Option<Arc<Translator>> {
         if self.translator.is_none() {
-            self.translator = Some(Arc::new(make(self.server.as_ref())?));
+            let translator = make(self.server.as_ref())?;
+            translator.set_device(engine_device(self.device));
+            self.translator = Some(Arc::new(translator));
         }
         self.translator.clone()
     }
@@ -626,6 +662,43 @@ impl Translations {
     }
 }
 
+/// The engine's device for a choice of the settings: both GPU choices ask for
+/// a GPU, which the worker replaces by the CPU when none can be used (D120).
+fn engine_device(choice: TranslationDevice) -> Device {
+    match choice {
+        TranslationDevice::Cpu => Device::Cpu,
+        TranslationDevice::Auto | TranslationDevice::Gpu => Device::Gpu,
+    }
+}
+
+/// Where the local model runs, for the settings (#1468): the choice and the
+/// device the loaded model actually uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeviceStatus {
+    /// No model is loaded: nothing has run yet, or it was released.
+    NotLoaded,
+    Cpu,
+    Gpu,
+    /// A GPU was asked for, was tried and could not be used: the CPU runs.
+    FellBack,
+    /// The GPU was chosen while the CPU runs: the next translation tries it.
+    GpuNext,
+}
+
+impl DeviceStatus {
+    /// `fell_back`: the worker saw the GPU load fail (not merely a CPU run).
+    /// With "auto", running on the CPU is ordinary and never a fallback.
+    fn of(choice: TranslationDevice, running: Option<Device>, fell_back: bool) -> Self {
+        match running {
+            None => Self::NotLoaded,
+            Some(Device::Gpu) => Self::Gpu,
+            Some(Device::Cpu) if choice != TranslationDevice::Gpu => Self::Cpu,
+            Some(Device::Cpu) if fell_back => Self::FellBack,
+            Some(Device::Cpu) => Self::GpuNext,
+        }
+    }
+}
+
 /// The longest translation drawn, in characters (the text is cut by the
 /// display gate, [`display::shown_line`]).
 const SHOWN_LIMIT: usize = 1000;
@@ -684,11 +757,38 @@ impl ChatWindow {
     }
 
     /// The shared translator of every use, for the backend of the settings.
-    pub(crate) fn shared_translator(&mut self, cx: &App) -> Option<Arc<Translator>> {
-        self.translation.translator(|server| match server {
-            Some(server) => Some(server_translator(server, cx)),
-            None => Some(Translator::new(Self::translation_directory()?)),
-        })
+    pub(crate) fn shared_translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>> {
+        let mut changes = None;
+        let translator = self.translation.translator(|server| {
+            let translator = match server {
+                Some(server) => server_translator(server, cx),
+                None => Translator::new(Self::translation_directory()?),
+            };
+            // Whatever the use that loads, drops or falls back the model, the
+            // settings window shows it: one notice from the worker instead
+            // of one redraw per use.
+            let (sender, receiver) = futures_channel::mpsc::unbounded();
+            translator.on_device_change(move || {
+                let _ = sender.unbounded_send(());
+            });
+            changes = Some(receiver);
+            Some(translator)
+        });
+        if let Some(mut changes) = changes {
+            cx.spawn(async move |this, cx| {
+                use futures_util::StreamExt as _;
+                while changes.next().await.is_some() {
+                    if this
+                        .update(cx, |this, cx| this.refresh_settings(cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        translator
     }
 
     /// Applies the switch and the target of the saved settings, and notes
@@ -718,6 +818,7 @@ impl ChatWindow {
         // A change of the backend ends what the old one runs; those requests
         // answer `Cancelled` and settle as they do for a removed model.
         self.translation.set_server(Server::of(settings));
+        self.translation.set_device(settings.translation_device);
         let lost = self.refresh_translation_model();
         // The View menu offers the translation window only while it is on.
         self.refresh_menus(cx);
@@ -1150,5 +1251,51 @@ mod tests {
         assert!(token.is_cancelled());
         assert_eq!(changed, vec![key(1)]);
         assert_eq!(t.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::{DeviceStatus, Translations, engine_device};
+    use cayenchat_storage::TranslationDevice;
+    use cayenchat_translate::{Device, Translator};
+
+    #[test]
+    fn both_gpu_choices_ask_the_engine_for_a_gpu() {
+        assert_eq!(engine_device(TranslationDevice::Cpu), Device::Cpu);
+        assert_eq!(engine_device(TranslationDevice::Auto), Device::Gpu);
+        assert_eq!(engine_device(TranslationDevice::Gpu), Device::Gpu);
+    }
+
+    #[test]
+    fn the_status_names_what_runs_and_a_fallback() {
+        use DeviceStatus::*;
+        use TranslationDevice as Choice;
+        let cpu = Some(Device::Cpu);
+        assert_eq!(DeviceStatus::of(Choice::Gpu, None, false), NotLoaded);
+        assert_eq!(DeviceStatus::of(Choice::Cpu, cpu, false), Cpu);
+        assert_eq!(DeviceStatus::of(Choice::Gpu, Some(Device::Gpu), false), Gpu);
+        assert_eq!(
+            DeviceStatus::of(Choice::Auto, Some(Device::Gpu), false),
+            Gpu
+        );
+        // A GPU was asked for and failed: the CPU runs and it is said.
+        assert_eq!(DeviceStatus::of(Choice::Gpu, cpu, true), FellBack);
+        // Chosen while the CPU runs, not tried yet: no fallback is claimed.
+        assert_eq!(DeviceStatus::of(Choice::Gpu, cpu, false), GpuNext);
+        // "Auto" on the CPU is ordinary, with or without a failed GPU.
+        assert_eq!(DeviceStatus::of(Choice::Auto, cpu, true), Cpu);
+        assert_eq!(DeviceStatus::of(Choice::Auto, cpu, false), Cpu);
+    }
+
+    #[test]
+    fn the_device_is_given_to_the_translator_made_later_and_the_one_that_exists() {
+        let make = |_: Option<&super::Server>| Some(Translator::from_fn(|_, _| Ok(String::new())));
+        let mut translations = Translations::new();
+        translations.set_device(TranslationDevice::Gpu);
+        let translator = translations.translator(make).unwrap();
+        assert_eq!(translator.device(), Device::Gpu);
+        translations.set_device(TranslationDevice::Cpu);
+        assert_eq!(translator.device(), Device::Cpu);
     }
 }
