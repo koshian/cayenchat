@@ -334,6 +334,7 @@ impl OpRegain {
             });
         let summary = Summary {
             members: entries.len(),
+            truncated: false,
             own,
         };
         self.summary(name, summary, complete, now)
@@ -373,7 +374,8 @@ impl OpRegain {
             return Vec::new();
         }
         channel.op = summary.own.is_some_and(Role::is_privileged);
-        channel.alone = summary.members == 1 && summary.own.is_some();
+        // A list cut short by a limit says nothing about being alone.
+        channel.alone = !summary.truncated && summary.members == 1 && summary.own.is_some();
         // Having been operator earns another attempt should we be left
         // alone without it again.
         if channel.op {

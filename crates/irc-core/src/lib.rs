@@ -5096,10 +5096,18 @@ impl RosterTracker {
                 self.members
                     .rename(actor, new_nick)
                     .into_iter()
-                    .map(|(channel, from)| Event::MemberRenamed {
-                        channel,
-                        from,
-                        to: new_nick.clone(),
+                    .flat_map(|renamed| {
+                        let renamed_event = Event::MemberRenamed {
+                            channel: renamed.channel.clone(),
+                            from: renamed.from,
+                            to: new_nick.clone(),
+                        };
+                        // Left out of the list for a limit: gone for the app too.
+                        let dropped = (!renamed.kept).then(|| Event::MemberLeft {
+                            channel: renamed.channel,
+                            nickname: new_nick.clone(),
+                        });
+                        std::iter::once(renamed_event).chain(dropped)
                     })
                     .collect()
             }

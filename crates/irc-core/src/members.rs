@@ -26,6 +26,19 @@ const MAX_CHANNELS: usize = 2_000;
 const MAX_MEMBERS_PER_CHANNEL: usize = 50_000;
 /// Most members over all channels of a connection.
 const MAX_MEMBERS_TOTAL: usize = 100_000;
+/// Most bytes charged for the members of one channel.
+const MAX_BYTES_PER_CHANNEL: usize = 16 * 1024 * 1024;
+/// Most bytes charged for the members of all channels of a connection.
+const MAX_BYTES_TOTAL: usize = 32 * 1024 * 1024;
+/// Bytes charged per member besides its nickname: the entry, its roles and
+/// the slack of the map.
+const ENTRY_OVERHEAD: usize = 128;
+
+/// Bytes charged for a member called `nickname`: the nickname twice (the
+/// entry and its map key) and a fixed share.
+fn cost(nickname: &str) -> usize {
+    ENTRY_OVERHEAD + 2 * nickname.len()
+}
 
 /// A member's highest role in a channel, lowest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -120,6 +133,10 @@ struct Channel {
     members: HashMap<String, Member>,
     /// The end of a NAMES reply came: the next reply starts a new list.
     names_done: bool,
+    /// Bytes charged for `members`.
+    bytes: usize,
+    /// A member was left out for a limit: the list is not the channel's.
+    truncated: bool,
 }
 
 /// What a MODE line changed for a member's highest role.
@@ -129,10 +146,23 @@ pub(crate) struct RoleChange {
     pub role: Role,
 }
 
+/// A member renamed in one channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Renamed {
+    /// As our own JOIN spelled it.
+    pub channel: String,
+    /// The nickname as it was listed.
+    pub from: String,
+    /// The member is still listed (under the new name).
+    pub kept: bool,
+}
+
 /// What the regain logic needs of a roster.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Summary {
     pub members: usize,
+    /// Members were left out for a limit: `members` is a lower bound.
+    pub truncated: bool,
     /// Our own role, `None` when we are not listed.
     pub own: Option<Role>,
 }
@@ -142,6 +172,47 @@ pub(crate) struct MemberTable {
     mapping: CaseMapping,
     channels: HashMap<String, Channel>,
     total: usize,
+    total_bytes: usize,
+}
+
+impl Channel {
+    /// Takes `key` out, giving its share back to the channel and to the
+    /// connection totals.
+    fn remove(&mut self, total: &mut usize, total_bytes: &mut usize, key: &str) -> Option<Member> {
+        let member = self.members.remove(key)?;
+        let freed = cost(&member.nickname);
+        self.bytes = self.bytes.saturating_sub(freed);
+        *total = total.saturating_sub(1);
+        *total_bytes = total_bytes.saturating_sub(freed);
+        Some(member)
+    }
+
+    /// Lists `member` under `key`, replacing what was there. Whether it
+    /// fits the limits of the channel and of the connection: if not, it is
+    /// left out (what it replaces too) and the list is marked incomplete.
+    fn insert(
+        &mut self,
+        total: &mut usize,
+        total_bytes: &mut usize,
+        key: String,
+        member: Member,
+    ) -> bool {
+        self.remove(total, total_bytes, &key);
+        let price = cost(&member.nickname);
+        if self.members.len() >= MAX_MEMBERS_PER_CHANNEL
+            || *total >= MAX_MEMBERS_TOTAL
+            || self.bytes + price > MAX_BYTES_PER_CHANNEL
+            || *total_bytes + price > MAX_BYTES_TOTAL
+        {
+            self.truncated = true;
+            return false;
+        }
+        self.bytes += price;
+        *total += 1;
+        *total_bytes += price;
+        self.members.insert(key, member);
+        true
+    }
 }
 
 /// A NAMES entry as nickname and roles: the prefixes (several with
@@ -180,13 +251,16 @@ impl MemberTable {
                 merged.name.clone_from(&old.name);
             }
             merged.names_done |= old.names_done;
+            merged.truncated |= old.truncated;
             for (_, member) in old.members {
                 merged
                     .members
                     .insert(nickname_key(mapping, &member.nickname), member);
             }
+            merged.bytes = merged.members.values().map(|m| cost(&m.nickname)).sum();
         }
         self.total = channels.values().map(|channel| channel.members.len()).sum();
+        self.total_bytes = channels.values().map(|channel| channel.bytes).sum();
         self.channels = channels;
     }
 
@@ -216,6 +290,7 @@ impl MemberTable {
     fn forget_key(&mut self, key: &str) {
         if let Some(old) = self.channels.remove(key) {
             self.total = self.total.saturating_sub(old.members.len());
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
         }
     }
 
@@ -230,30 +305,21 @@ impl MemberTable {
         };
         if std::mem::take(&mut table.names_done) {
             self.total = self.total.saturating_sub(table.members.len());
+            self.total_bytes = self.total_bytes.saturating_sub(table.bytes);
             table.members = HashMap::new();
+            table.bytes = 0;
+            table.truncated = false;
         }
         for entry in entries.split(' ') {
             let Some((nickname, roles)) = parse_entry(entry) else {
                 continue;
             };
             let member_key = nickname_key(mapping, nickname);
-            let known = table.members.contains_key(&member_key);
-            if !known
-                && (table.members.len() >= MAX_MEMBERS_PER_CHANNEL
-                    || self.total >= MAX_MEMBERS_TOTAL)
-            {
-                continue;
-            }
-            if !known {
-                self.total += 1;
-            }
-            table.members.insert(
-                member_key,
-                Member {
-                    nickname: nickname.to_owned(),
-                    roles,
-                },
-            );
+            let member = Member {
+                nickname: nickname.to_owned(),
+                roles,
+            };
+            table.insert(&mut self.total, &mut self.total_bytes, member_key, member);
         }
     }
 
@@ -288,22 +354,15 @@ impl MemberTable {
         let Some(table) = self.channels.get_mut(&key) else {
             return false;
         };
-        if table.members.len() >= MAX_MEMBERS_PER_CHANNEL || self.total >= MAX_MEMBERS_TOTAL {
-            return false;
-        }
         // Already listed (a JOIN during NAMES): keep the roles it has.
         if table.members.contains_key(&member_key) {
             return false;
         }
-        table.members.insert(
-            member_key,
-            Member {
-                nickname: nickname.to_owned(),
-                roles: Roles::default(),
-            },
-        );
-        self.total += 1;
-        true
+        let member = Member {
+            nickname: nickname.to_owned(),
+            roles: Roles::default(),
+        };
+        table.insert(&mut self.total, &mut self.total_bytes, member_key, member)
     }
 
     /// Another user left `channel` (PART, KICK). Returns the nickname as it
@@ -311,8 +370,11 @@ impl MemberTable {
     pub(crate) fn part(&mut self, channel: &str, nickname: &str) -> Option<String> {
         let key = self.channel_key(channel);
         let member_key = self.key(nickname);
-        let removed = self.channels.get_mut(&key)?.members.remove(&member_key)?;
-        self.total = self.total.saturating_sub(1);
+        let removed = self.channels.get_mut(&key)?.remove(
+            &mut self.total,
+            &mut self.total_bytes,
+            &member_key,
+        )?;
         Some(removed.nickname)
     }
 
@@ -322,18 +384,20 @@ impl MemberTable {
         let member_key = self.key(nickname);
         let mut gone = Vec::new();
         for table in self.channels.values_mut() {
-            if let Some(removed) = table.members.remove(&member_key) {
+            if let Some(removed) = table.remove(&mut self.total, &mut self.total_bytes, &member_key)
+            {
                 gone.push((table.name.clone(), removed.nickname));
             }
         }
-        self.total = self.total.saturating_sub(gone.len());
         gone
     }
 
     /// `old` is now `new` in every channel that listed it: those channels
     /// with the nickname as it was listed. Roles stay with the member. A
-    /// stale entry already called `new` is replaced.
-    pub(crate) fn rename(&mut self, old: &str, new: &str) -> Vec<(String, String)> {
+    /// stale entry already called `new` is replaced. A new spelling that no
+    /// longer fits the limits drops the member from that channel's list
+    /// (`Renamed::kept` is false).
+    pub(crate) fn rename(&mut self, old: &str, new: &str) -> Vec<Renamed> {
         if new.is_empty() {
             return Vec::new();
         }
@@ -341,14 +405,22 @@ impl MemberTable {
         let new_key = self.key(new);
         let mut moved = Vec::new();
         for table in self.channels.values_mut() {
-            let Some(mut member) = table.members.remove(&old_key) else {
+            let Some(mut member) = table.remove(&mut self.total, &mut self.total_bytes, &old_key)
+            else {
                 continue;
             };
-            moved.push((table.name.clone(), member.nickname.clone()));
-            member.nickname = new.to_owned();
-            if table.members.insert(new_key.clone(), member).is_some() && old_key != new_key {
-                self.total = self.total.saturating_sub(1);
-            }
+            let from = std::mem::replace(&mut member.nickname, new.to_owned());
+            let kept = table.insert(
+                &mut self.total,
+                &mut self.total_bytes,
+                new_key.clone(),
+                member,
+            );
+            moved.push(Renamed {
+                channel: table.name.clone(),
+                from,
+                kept,
+            });
         }
         moved
     }
@@ -409,6 +481,7 @@ impl MemberTable {
         let table = self.channels.get(&self.channel_key(channel))?;
         Some(Summary {
             members: table.members.len(),
+            truncated: table.truncated,
             own: table.members.get(&self.key(own)).map(|m| m.roles.highest()),
         })
     }
@@ -483,7 +556,11 @@ mod tests {
         let mut table = joined("@+alice bob");
         assert_eq!(
             table.rename("Alice", "alice2"),
-            [("#a".to_owned(), "alice".to_owned())]
+            [Renamed {
+                channel: "#a".to_owned(),
+                from: "alice".to_owned(),
+                kept: true
+            }]
         );
         assert_eq!(table.role_of("#a", "alice2"), Some(Role::Oper));
         // The voice survives the loss of the op.
@@ -554,6 +631,7 @@ mod tests {
             table.summary("#a", "ME"),
             Some(Summary {
                 members: 2,
+                truncated: false,
                 own: Some(Role::Oper)
             })
         );
@@ -584,5 +662,48 @@ mod tests {
         table.names_reply("#a", &entries.join(" "));
         assert_eq!(table.len("#a"), Some(MAX_MEMBERS_PER_CHANNEL));
         assert!(!table.join("#a", "late"));
+        assert!(table.summary("#a", "me").unwrap().truncated);
+    }
+
+    #[test]
+    fn bytes_are_bounded_and_given_back() {
+        let mut table = MemberTable::default();
+        table.own_join("#a");
+        // Long names: the channel byte budget runs out before the count.
+        let long = "x".repeat(400);
+        let entries: Vec<String> = (0..MAX_BYTES_PER_CHANNEL / cost(&format!("{long}00000")) + 50)
+            .map(|n| format!("{long}{n:05}"))
+            .collect();
+        table.names_reply("#a", &entries.join(" "));
+        let held = table.len("#a").unwrap();
+        assert!(held < entries.len());
+        assert!(table.channels["#a"].bytes <= MAX_BYTES_PER_CHANNEL);
+        assert!(table.summary("#a", "me").unwrap().truncated);
+        assert!(!table.join("#a", &format!("{long}zzzzz")));
+        // A leaving member gives its share back.
+        assert!(table.part("#a", &entries[0]).is_some());
+        assert!(table.join("#a", &format!("{long}zzzzz")));
+        assert_eq!(table.total_bytes, table.channels["#a"].bytes);
+        // A new list starts complete again.
+        table.names_end("#a");
+        table.names_reply("#a", "alice");
+        assert!(!table.summary("#a", "me").unwrap().truncated);
+        assert_eq!(table.total_bytes, cost("alice"));
+        table.forget_channel("#a");
+        assert_eq!((table.total, table.total_bytes), (0, 0));
+    }
+
+    #[test]
+    fn a_rename_that_no_longer_fits_drops_the_member() {
+        let mut table = joined("alice");
+        let long = "y".repeat(400);
+        // Fill the channel budget with members, leaving no room to grow.
+        table.channels.get_mut("#a").unwrap().bytes = MAX_BYTES_PER_CHANNEL - cost("alice");
+        table.total_bytes = MAX_BYTES_PER_CHANNEL;
+        let moved = table.rename("alice", &long);
+        assert_eq!(moved.len(), 1);
+        assert!(!moved[0].kept);
+        assert_eq!(table.len("#a"), Some(0));
+        assert!(table.summary("#a", "me").unwrap().truncated);
     }
 }

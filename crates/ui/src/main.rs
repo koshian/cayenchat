@@ -6042,6 +6042,9 @@ impl ChatWindow {
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.pending_parts.remove(&folded);
                 }
+                if let Some(id) = self.state.channel_id(network, &channel) {
+                    self.member_selection.forget_conversation(id);
+                }
                 self.state.parted_channel(network, &channel);
                 self.state
                     .append_server_message(network, self.i18n.event_parted(&channel));

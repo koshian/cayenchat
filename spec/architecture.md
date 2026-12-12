@@ -655,8 +655,14 @@ feature is off). Every line that changes a list is reported as a delta event
 (`Event::Names`). Our own JOIN starts an empty table and our own PART or KICK
 drops it with everything the stay had left in the presence index, so a rejoin
 mixes in nothing old. The table holds at most 2,000 channels, 50,000 members
-per channel and 100,000 in all; a member past a limit is left out of the list
-(the vendored `irc` used to end the connection). A MODE changes a role only
+per channel and 100,000 in all, and charges 128 bytes plus the nickname twice
+per member against 16 MiB per channel and 32 MiB in all (a NICK that
+lengthens a name is charged too; leaving or a new NAMES list gives the bytes
+back). A member past a limit is left out of the list (the vendored `irc` used
+to end the connection); the channel's list is then marked truncated until its
+next NAMES list, the regain logic does not take it for "alone" (a count of
+one from a cut list must not trigger a PART and JOIN), and a NICK whose new
+name no longer fits ends as a `MemberLeft` after the `MemberRenamed`. A MODE changes a role only
 when `CHANMODES` and `PREFIX` pair every argument (a line with a surplus
 argument changes nothing); only `q`, `a`, `o`, `h` and `v` carry roles.
 The worker's `PresenceIndex` (`irc-core/src/presence.rs`, #71) answers which
