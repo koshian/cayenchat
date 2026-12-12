@@ -16,7 +16,14 @@ foreach ($name in $core) {
 }
 $modules = @(Get-ChildItem -LiteralPath $backendDir -File -Filter 'ggml-*.dll' | Sort-Object Name)
 $cpuModules = @($modules | Where-Object { $_.Name -like 'ggml-cpu*.dll' })
-if ($cpuModules.Count -eq 0) { throw "no CPU backend DLL in $backendDir" }
+# Every variant the pinned build makes: one missing would leave some processors
+# without a module they can run.
+$expected = @(Get-Content (Join-Path $PSScriptRoot 'windows-cpu-variants.txt'))
+$missing = @($expected | Where-Object { $cpuModules.Name -notcontains $_ })
+$unexpected = @($cpuModules.Name | Where-Object { $expected -notcontains $_ })
+if ($missing.Count -or $unexpected.Count) {
+  throw "CPU variants in $backendDir differ from windows-cpu-variants.txt (missing: $($missing -join ', '); unexpected: $($unexpected -join ', '))"
+}
 
 if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
@@ -41,9 +48,4 @@ $manifest = [ordered]@{
 }
 $json = $manifest | ConvertTo-Json -Depth 5 -Compress
 [System.IO.File]::WriteAllText((Join-Path $backendsDest 'manifest.json'), $json, [System.Text.UTF8Encoding]::new($false))
-
-# Keep the collected core DLLs and modules independently loadable from the
-# final package locations, and reject missing CPU variants before archiving.
-if (@(Get-ChildItem $dest -File -Filter '*.dll').Count -ne 3) { throw 'expected exactly three core DLLs' }
-if (@(Get-ChildItem $backendsDest -File -Filter 'ggml-cpu*.dll').Count -ne $cpuModules.Count) { throw 'CPU module collection was incomplete' }
 Write-Host "Collected $($cpuModules.Count) CPU modules and $($modules.Count) total backend modules from $out"

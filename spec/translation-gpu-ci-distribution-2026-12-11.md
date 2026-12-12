@@ -73,5 +73,5 @@ manifest を検証してから module をロードする部分は、`cayenchat-t
 ## 実装状況（#1479）
 
 - Windows x86_64 の通常 package は同じ `llama-cpp-sys-2` build の動的構成にする。key には Windows MSVC target、runner image、MSVC toolset、profile、llama.cpp revisions と GGML flags を含める。Windows ARM64 は静的リンクを維持する。
-- `scripts/backends/collect-windows.ps1` は build の `bin` から `llama.dll`、`ggml.dll`、`ggml-base.dll`、`backends` から全 `ggml-*.dll` を集める。CPU module がない場合は失敗し、全 module の SHA-256、完全 key と MIT notice を持つ manifest を生成する。ZIP は共有 DLL を実行ファイルの隣、module と manifest と notice を `backends/` に置く。
-- package job は ZIP を展開し、配置、manifest/key、module と manifest の完全一致、全 checksum、core DLL と backend DLL の Windows loader 解決を検証する。Windows runner 上で通常 workflow が実行されるまでは、CI 実測および実機起動と CPU 翻訳は未確認である。
+- `scripts/backends/collect-windows.ps1` は build の `bin` から `llama.dll`、`ggml.dll`、`ggml-base.dll`、`backends` から全 `ggml-*.dll` を集める。CPU バリアントが `scripts/backends/windows-cpu-variants.txt`（固定版の MSVC build が作る 9 種類。llama.cpp を更新するときに合わせる）と一致しない場合は失敗し、全 module の SHA-256、完全 key と MIT notice を持つ manifest を生成する。ZIP は共有 DLL を実行ファイルの隣、module と manifest と notice を `backends/` に置く。
+- package job は ZIP を日本語を含むフォルダーに展開し、配置、manifest/key、CPU バリアントの一覧、module と manifest の完全一致、全 checksum、`cayenchat.exe` の起動（`translate --help`）、アプリと同じ DLL 探索制限での core DLL と backend DLL の解決、`ggml-cpu-x64.dll` の ggml への登録を検証する。Windows runner 上で通常 workflow が実行されるまでは、CI 実測および実機起動と CPU 翻訳は未確認である。
