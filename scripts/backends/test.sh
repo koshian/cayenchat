@@ -120,6 +120,28 @@ echo a > "$OUT/backends/libggml-cpu-x64.so"
 rm "$OUT/lib/libllama.so.1"
 expect fail "collect without a library" ./collect.sh "$OUT" "$KEY1" "$WORK/pkg3"
 
+# A macOS build: `.dylib` libraries, `.so` modules, and Metal among them.
+MAC="$WORK/mac"
+mkdir -p "$MAC/lib" "$MAC/backends"
+for n in llama ggml ggml-base; do
+  echo "$n" > "$MAC/lib/lib$n.0.1.0.dylib"
+  ln -s "lib$n.0.1.0.dylib" "$MAC/lib/lib$n.0.dylib"
+  ln -s "lib$n.0.dylib" "$MAC/lib/lib$n.dylib"
+done
+echo a > "$MAC/backends/libggml-cpu-apple_m1.so"
+echo b > "$MAC/backends/libggml-cpu-apple_m4.so"
+echo m > "$MAC/backends/libggml-metal.so"
+expect pass "collect a complete macOS build" ./collect.sh "$MAC" "$KEY1" "$WORK/macpkg"
+[ -f "$WORK/macpkg/lib/libllama.0.dylib" ] && [ ! -L "$WORK/macpkg/lib/libllama.0.dylib" ] \
+  && [ "$(ls "$WORK/macpkg/lib" | wc -l | tr -d ' ')" = 3 ] || { echo "FAIL: macOS soname files"; FAILED=1; }
+[ "$(jq -r '[.modules[].backend] | join(",")' "$WORK/macpkg/backends/manifest.json")" = cpu,cpu,metal ] \
+  || { echo "FAIL: macOS modules"; FAILED=1; }
+rm "$MAC/backends/libggml-metal.so"
+expect fail "collect a macOS build without Metal" ./collect.sh "$MAC" "$KEY1" "$WORK/macpkg2"
+echo m > "$MAC/backends/libggml-metal.so"
+rm "$MAC/lib/libggml.0.dylib"
+expect fail "collect a macOS build without a library" ./collect.sh "$MAC" "$KEY1" "$WORK/macpkg3"
+
 # --- the regular workflows build no GPU module and set up no GPU SDK
 for workflow in package beta-release test-build release; do
   file="../../.github/workflows/$workflow.yml"
@@ -131,6 +153,7 @@ done
 
 # The regular package carries the CPU modules of its own build and is given the key.
 grep -q 'collect.sh' ../../.github/workflows/package.yml || { echo "FAIL: package.yml does not collect the modules"; FAILED=1; }
+grep -q 'verify-macos-bundle.sh "' ../../.github/workflows/package.yml || { echo "FAIL: package.yml does not check the macOS bundle"; FAILED=1; }
 grep -q 'CAYENCHAT_BACKEND_KEY' ../../.github/workflows/package.yml || { echo "FAIL: package.yml does not pass the key"; FAILED=1; }
 grep -q 'backends/shlibdeps' ../../.github/workflows/package.yml && [ -x shlibdeps/dpkg-shlibdeps ] \
   || { echo "FAIL: package.yml cannot resolve the dependencies of the .deb"; FAILED=1; }
