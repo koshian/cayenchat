@@ -57,6 +57,9 @@ jobs:
       - name: Test release checks
         run: scripts/test-release.sh
 
+      - name: Test backend module scripts
+        run: scripts/backends/test.sh
+
       # Diff the commit the other jobs build, not the live pull request, so a
       # push made while this run waits cannot change the answer. --no-renames
       # lists both the old and the new path of a rename.
