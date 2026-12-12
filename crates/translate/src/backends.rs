@@ -57,10 +57,21 @@ pub(crate) fn expected_key() -> Option<&'static str> {
 
 static DIRECTORY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-/// Sets the trusted directory instead of the default (`backends` next to the
-/// executable). Only the first call before the engine starts counts.
+/// Sets the trusted directory instead of the default (`default_directory`).
+/// Only the first call before the engine starts counts.
 pub fn set_directory(directory: PathBuf) {
     let _ = DIRECTORY.set(directory);
+}
+
+/// `backends` next to the executable. A Linux executable in a `bin` directory
+/// uses `../lib/cayenchat/backends` instead, where the package puts it: the
+/// FHS keeps sub directories out of `/usr/bin` (#1481).
+fn default_directory(exe: &Path) -> Option<PathBuf> {
+    let parent = exe.parent()?;
+    if cfg!(target_os = "linux") && parent.file_name().is_some_and(|name| name == "bin") {
+        return Some(parent.parent()?.join("lib/cayenchat/backends"));
+    }
+    Some(parent.join("backends"))
 }
 
 /// The one directory modules are loaded from: never the current directory,
@@ -70,8 +81,7 @@ pub(crate) fn directory() -> Result<PathBuf, String> {
         Some(directory) => directory.clone(),
         None => {
             let exe = std::env::current_exe().map_err(|e| format!("executable path: {e}"))?;
-            let parent = exe.parent().ok_or("executable has no directory")?;
-            parent.join("backends")
+            default_directory(&exe).ok_or("executable has no directory")?
         }
     };
     // The files are checked and then handed to the loader by this very path;
@@ -295,6 +305,22 @@ mod tests {
         let manifest = serde_json::json!({"schema": 1, "key": KEY, "modules": modules});
         std::fs::write(dir.path().join(MANIFEST_FILE), manifest.to_string()).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_directory_of_an_installed_and_a_loose_executable() {
+        let of = |exe: &str| default_directory(Path::new(exe)).unwrap();
+        let installed = if cfg!(target_os = "linux") {
+            "/usr/lib/cayenchat/backends"
+        } else {
+            "/usr/bin/backends"
+        };
+        assert_eq!(of("/usr/bin/cayenchat"), Path::new(installed));
+        assert_eq!(
+            of("/src/target/release/cayenchat"),
+            Path::new("/src/target/release/backends")
+        );
     }
 
     fn names(modules: &[Module]) -> Vec<String> {
