@@ -25,7 +25,7 @@ mesa-vulkan-drivers works without a GPU) and a font (`--fonts` when the
 system has none); xclip only for `clipboard`. Screens are read from Xvfb's
 framebuffer file, so xwd is not needed.
 """
-import argparse, json, os, select, shlex, shutil, signal, subprocess, sys, tempfile, time
+import argparse, fcntl, json, os, select, shlex, shutil, signal, subprocess, sys, tempfile, time
 from xml.sax.saxutils import escape
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -110,6 +110,19 @@ def save(display, name, box=None, scale=1, timeout=8.0, still=0.3):
     shot, still = settle(display, timeout, still)
     path = display.save(crop_scale(shot, box, scale), name)
     print(path if still else f"{path} (the screen was still changing)")
+
+
+def lock_directory(directory):
+    """Takes the session directory for this `start` until the process exits.
+    Two at once would both find no running session, and the later state.json
+    would leave the other's Xvfb and app running past `stop`."""
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    # The directory itself is locked, so nothing is added to one that
+    # `prepare_directory` then refuses.
+    try:
+        fcntl.flock(os.open(directory, os.O_RDONLY), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(f"another `start` is running in {directory}; pass another --session")
 
 
 def prepare_directory(directory, keep):
@@ -261,6 +274,7 @@ def first_frame(display, state, args):
 # ----------------------------------------------------------------- commands
 def start(args):
     directory = session_dir(args)
+    lock_directory(directory)
     if os.path.exists(os.path.join(directory, "state.json")):
         state = load(directory)
         if any(alive(pid) for pid in state["pids"].values()):
