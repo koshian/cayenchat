@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cayenchat_model::names::CaseMapping;
+use cayenchat_model::names::{CaseMapping, without_rank};
 use irc::proto::{Command as IrcCommand, Message as IrcMessage};
 
 use crate::text::nickname_key;
@@ -267,7 +267,7 @@ impl PresenceIndex {
         let channel_key = self.channel_key(channel);
         let mut present = HashSet::new();
         for member in members {
-            let nickname = member.trim_start_matches(['~', '&', '@', '%', '+']);
+            let nickname = without_rank(member);
             if nickname.is_empty() {
                 continue;
             }

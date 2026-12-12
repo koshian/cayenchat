@@ -1361,7 +1361,7 @@ fn nickname_matches(prefix: &str, members: &[String]) -> Vec<String> {
     let prefix = prefix.to_lowercase();
     members
         .iter()
-        .map(|member| member.trim_start_matches(|ch| "@+%&~".contains(ch)))
+        .map(|member| cayenchat_model::names::without_rank(member))
         .filter(|nick| nick.to_lowercase().starts_with(&prefix))
         .map(str::to_owned)
         .collect()

@@ -10,7 +10,7 @@ use std::borrow::Cow;
 
 use cayenchat_irc_core::text::{nickname_key, same_nickname};
 use cayenchat_model::ConversationId;
-use cayenchat_model::names::CaseMapping;
+use cayenchat_model::names::{CaseMapping, without_rank};
 
 /// What a click on a row asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +35,7 @@ pub struct MemberSelection {
 
 /// The nickname of a roster entry, without its role prefix.
 pub fn nickname(entry: &str) -> &str {
-    entry.trim_start_matches(['~', '&', '@', '%', '+'])
+    without_rank(entry)
 }
 
 /// The rows of the member list in display order.

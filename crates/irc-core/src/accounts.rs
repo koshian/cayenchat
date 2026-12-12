@@ -33,9 +33,9 @@ use std::{
 use irc::proto::{Command as IrcCommand, Message as IrcMessage, Response};
 use tokio::time::Instant;
 
-use cayenchat_model::names::CaseMapping;
+use cayenchat_model::names::{CaseMapping, without_rank};
 
-use crate::{Event, display_nickname, presence::PresenceIndex, text::nickname_key};
+use crate::{Event, presence::PresenceIndex, text::nickname_key};
 
 /// Users remembered per connection; more are ignored.
 const MAX_USERS: usize = 4096;
@@ -384,7 +384,7 @@ impl Accounts {
         let key = self.channel_key(channel);
         let present: HashSet<String> = users
             .iter()
-            .map(|user| nickname_key(self.casemapping, display_nickname(user)))
+            .map(|user| nickname_key(self.casemapping, without_rank(user)))
             .collect();
         let mut departed = Vec::new();
         for (user, known) in &mut self.users {

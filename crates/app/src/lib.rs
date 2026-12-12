@@ -17,7 +17,8 @@ use std::{
 
 use cayenchat_model::{
     Conversation, ConversationId, ConversationKind, Highlights, Links, Message, NativeMessageId,
-    Network, NetworkId, Provenance, TimeOfDay, Timestamp, display, names::CaseMapping,
+    Network, NetworkId, Provenance, TimeOfDay, Timestamp, display,
+    names::{self, CaseMapping},
 };
 pub use groups::{
     ChannelGroup, DisplayTree, GroupId, GroupMember, GroupSpec, HeadingMarks, Parent,
@@ -2365,9 +2366,9 @@ impl AppState {
 /// The order of the member list: operators first, then case-insensitively by
 /// nickname.
 fn member_key(member: &str) -> (bool, String, &str) {
-    let nickname = member.trim_start_matches(['~', '&', '@', '%', '+']);
+    let nickname = names::without_rank(member);
     (
-        !member.starts_with(['~', '&', '@', '%']),
+        !names::is_privileged_entry(member),
         nickname.to_lowercase(),
         nickname,
     )
@@ -2401,17 +2402,13 @@ fn insert_member(members: &mut Vec<String>, entry: String) {
 fn sorted_members(mut members: Vec<String>) -> Vec<String> {
     // Servers can pad NAMES with extra spaces; an entry without a nickname is
     // not a member and must not become a row.
-    members.retain(|member| {
-        !member
-            .trim_start_matches(['~', '&', '@', '%', '+'])
-            .is_empty()
-    });
+    members.retain(|member| !names::without_rank(member).is_empty());
     // Operators first, then case-insensitively by nickname. Keys are computed
     // once per member; large channels republish their roster on every change.
     members.sort_by_cached_key(|member| {
-        let nickname = member.trim_start_matches(['~', '&', '@', '%', '+']);
+        let nickname = names::without_rank(member);
         (
-            !member.starts_with(['~', '&', '@', '%']),
+            !names::is_privileged_entry(member),
             nickname.to_lowercase(),
             nickname.to_owned(),
         )
