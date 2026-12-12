@@ -492,8 +492,49 @@ jobs:
         with:
           toolchain: stable
 
+      # The same dynamic-backend build as the Linux package (D121), with the
+      # CPU and Metal as modules of this very build. A ref without the macOS
+      # bundle check is built and bundled statically linked, as it was.
+      - name: Compute the backend key
+        if: hashFiles('scripts/backends/verify-macos-bundle.sh') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./scripts/backends/llama-source.sh > llama-source.env
+          set -a; . ./llama-source.env; set +a
+          export TARGET="$(rustc -vV | sed -n 's/^host: //p')"
+          export IMAGE="$ImageOS-$ImageVersion"
+          export CXX_VERSION="$(c++ -dumpversion)"
+          export PROFILE="$BUILD_PROFILE"
+          export GGML_FLAGS="$(env | grep '^GGML_' | sort | tr '\n' ',')"
+          ./scripts/backends/package-key.sh > backend-key.txt
+          cat backend-key.txt
+          echo "CAYENCHAT_BACKEND_KEY=$(sed -n 1p backend-key.txt)" >> "$GITHUB_ENV"
+
+      # The app finds its libraries in the bundle's Contents/Frameworks and its
+      # modules in Contents/Resources/backends. `build/deps`: see the Linux job.
       - name: Build release binary
-        run: cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"}
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ env.CAYENCHAT_BACKEND_KEY != '' && '--cfg cayenchat_dynamic_backends -C link-arg=-Wl,-rpath,@executable_path/../Frameworks' || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "target/$BUILD_PROFILE/build/deps"
+          cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"} \
+            --message-format=json-render-diagnostics > build-messages.json
+
+      # The libraries and modules come from the build that made the app, signed
+      # before their checksums are taken; the package is refused without the
+      # CPU modules, Metal or a library.
+      - name: Collect the backend modules
+        if: env.CAYENCHAT_BACKEND_KEY != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=$(jq -rs '[.[] | select(.reason == "build-script-executed" and (.package_id | test("llama-cpp-sys-2"))) | .out_dir] | last // empty' build-messages.json)
+          [ -n "$out" ] || { echo "::error::no llama-cpp-sys-2 build output"; exit 1; }
+          ./scripts/backends/collect.sh "$out" "$CAYENCHAT_BACKEND_KEY" target/backend-package
+          ls -l target/backend-package/lib target/backend-package/backends
 
       # Pinned like cargo-deb: the notices are distributed, so a new release
       # is taken only by changing this version on purpose.
@@ -531,6 +572,11 @@ jobs:
           cp locales/*.json "$APP/Contents/Resources/locales/"
           cp LICENSE THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES.html "$APP/Contents/Resources/"
           cp -R licenses "$APP/Contents/Resources/licenses"
+          if [ -n "${CAYENCHAT_BACKEND_KEY:-}" ]; then
+            mkdir -p "$APP/Contents/Frameworks"
+            cp target/backend-package/lib/*.dylib "$APP/Contents/Frameworks/"
+            cp -R target/backend-package/backends "$APP/Contents/Resources/backends"
+          fi
           chmod +x "$APP/Contents/MacOS/CayenChat"
 
           cat > "$APP/Contents/Info.plist" <<EOF_PLIST
@@ -572,6 +618,13 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$APP"
 
           ditto -c -k --sequesterRsrc --keepParent "$APP" "$PACKAGE.zip"
+
+          # Check what is shipped: the bundle as it comes out of the zip.
+          if [ -n "${CAYENCHAT_BACKEND_KEY:-}" ]; then
+            mkdir -p target/tmp/unpacked
+            ditto -x -k "$PACKAGE.zip" target/tmp/unpacked
+            ./scripts/backends/verify-macos-bundle.sh "target/tmp/unpacked/$APP" "$CAYENCHAT_BACKEND_KEY"
+          fi
 
       - name: Upload package
         if: inputs.test
