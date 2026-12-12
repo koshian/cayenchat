@@ -69,3 +69,9 @@ manifest を検証してから module をロードする部分は、`cayenchat-t
   - 成果物（CPU module 全 variant、GPU module、`manifest.json`、各 SHA-256、llama.cpp の MIT notice）は `gpu-modules-linux-x86_64-<id>` という GitHub Release（pre-release）に `modules.tar.gz` として置く。同じ key の release があれば、まず `modules.tar.gz.sha256` で archive 全体を照合してから展開し、`scripts/backends/select.sh` が manifest 全体の解析、key の完全一致、CPU module と要求 backend の存在、全ファイルの SHA-256、notice の一致を確かめ、通れば build せず再利用する。通らなければ上書きせず失敗する。release の有無は「release not found」だけを未作成とし、API 障害は失敗にする。build job は読み取り権限だけで、`contents: write` は build を実行しない publish job にだけあり（key ごとに直列化、公開前に再照合）。
   - module の RUNPATH に build ディレクトリが残っていないことを build 後に確かめる。manifest の `verification` は `build-only`（GPU のない hosted runner）で、実 GPU での確認後に別途更新する。
   - 動作確認（`scripts/backends/test.sh`）は key の生成、manifest の生成、key 一致・不一致・改ざん・module 欠落・CPU module なし・パス逸脱での選択を fake module で調べる。workflow 自体の実行（Release 作成と再利用）は、`workflow_dispatch` の実行が要るためこの変更では未実行である。
+
+## 実装状況（#1479）
+
+- Windows x86_64 の通常 package は同じ `llama-cpp-sys-2` build の動的構成にする。key には Windows MSVC target、runner image、MSVC toolset、profile、llama.cpp revisions と GGML flags を含める。Windows ARM64 は静的リンクを維持する。
+- `scripts/backends/collect-windows.ps1` は build の `bin` から `llama.dll`、`ggml.dll`、`ggml-base.dll`、`backends` から全 `ggml-*.dll` を集める。CPU バリアントが `scripts/backends/windows-cpu-variants.txt`（固定版の MSVC build が作る 9 種類。llama.cpp を更新するときに合わせる）と一致しない場合は失敗し、全 module の SHA-256、完全 key と MIT notice を持つ manifest を生成する。ZIP は共有 DLL を実行ファイルの隣、module と manifest と notice を `backends/` に置く。
+- package job は ZIP を日本語を含むフォルダーに展開し、配置、manifest/key、CPU バリアントの一覧、module と manifest の完全一致、全 checksum、`cayenchat.exe` の起動（`translate --help`）、アプリと同じ DLL 探索制限での core DLL と backend DLL の解決、`ggml-cpu-x64.dll` の ggml への登録を検証する。Windows runner 上で通常 workflow が実行されるまでは、CI 実測および実機起動と CPU 翻訳は未確認である。

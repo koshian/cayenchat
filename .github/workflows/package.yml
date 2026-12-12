@@ -281,6 +281,42 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Record the MSVC toolset version
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          if (-not $vs) { throw 'Visual Studio installation was not found' }
+          $toolset = Get-ChildItem (Join-Path $vs 'VC/Tools/MSVC') -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $toolset) { throw 'MSVC toolset was not found' }
+          "MSVC_VERSION=$($toolset.Name)" >> $env:GITHUB_ENV
+
+      # The Windows x86_64 package uses the same dynamic-backend build as the
+      # Linux package. Keep ARM64 on its static build: the pinned binding does
+      # not support dynamic backends there (D121).
+      - name: Compute the backend key
+        if: hashFiles('scripts/backends/collect-windows.ps1') != ''
+        shell: bash
+        env:
+          GGML_SSE42: "OFF"
+          GGML_AVX: "OFF"
+          GGML_AVX2: "OFF"
+          GGML_BMI2: "OFF"
+          GGML_FMA: "OFF"
+          GGML_F16C: "OFF"
+        run: |
+          set -euo pipefail
+          ./scripts/backends/llama-source.sh > llama-source.env
+          set -a; . ./llama-source.env; set +a
+          export TARGET=x86_64-pc-windows-msvc
+          export IMAGE="${ImageOS:-windows}-$(echo "${ImageVersion:-windows-latest}" | tr -cd 'A-Za-z0-9._-')"
+          export CXX_VERSION="${MSVC_VERSION:?MSVC toolset version unavailable}"
+          export PROFILE="$BUILD_PROFILE"
+          export GGML_FLAGS="$(env | grep '^GGML_' | sort | tr '\n' ',')"
+          ./scripts/backends/package-key.sh > backend-key.txt
+          cat backend-key.txt
+          echo "CAYENCHAT_BACKEND_KEY=$(sed -n 1p backend-key.txt)" >> "$GITHUB_ENV"
+
       # Same as the Linux build: no AVX or later instruction set by default.
       - name: Build release binary
         shell: bash
@@ -291,7 +327,18 @@ jobs:
           GGML_BMI2: "OFF"
           GGML_FMA: "OFF"
           GGML_F16C: "OFF"
-        run: cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"}
+          RUSTFLAGS: ${{ env.CAYENCHAT_BACKEND_KEY != '' && '--cfg cayenchat_dynamic_backends' || '' }}
+          CAYENCHAT_BACKEND_KEY: ${{ env.CAYENCHAT_BACKEND_KEY }}
+        run: cargo build --profile "$BUILD_PROFILE" --locked ${FEATURES:+--features "$FEATURES"} --message-format=json-render-diagnostics > build-messages.json
+
+      - name: Collect and validate Windows backend DLLs
+        if: env.CAYENCHAT_BACKEND_KEY != ''
+        shell: pwsh
+        run: |
+          $messages = Get-Content build-messages.json | ForEach-Object { $_ | ConvertFrom-Json }
+          $build = $messages | Where-Object { $_.reason -eq 'build-script-executed' -and $_.package_id -match 'llama-cpp-sys-2' } | Select-Object -Last 1
+          if (-not $build) { throw 'llama-cpp-sys-2 build output was not reported' }
+          ./scripts/backends/collect-windows.ps1 $build.out_dir $env:CAYENCHAT_BACKEND_KEY target/backend-package
 
       # Pinned like cargo-deb: the notices are distributed, so a new release
       # is taken only by changing this version on purpose.
@@ -308,12 +355,20 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path package\locales
           Copy-Item "target\$env:BUILD_PROFILE\cayenchat.exe" package\
+          if ($env:CAYENCHAT_BACKEND_KEY) {
+            Copy-Item target\backend-package\*.dll package\
+            New-Item -ItemType Directory -Force -Path package\backends | Out-Null
+            Copy-Item target\backend-package\backends\* package\backends\
+          }
           Copy-Item locales\*.json package\locales\
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, THIRD_PARTY_LICENSES.html package\
           Copy-Item licenses package\licenses -Recurse
           Compress-Archive `
             -Path package\* `
             -DestinationPath "$env:PACKAGE.zip"
+          if ($env:CAYENCHAT_BACKEND_KEY) {
+            ./scripts/backends/verify-windows-package.ps1 "$env:PACKAGE.zip" $env:CAYENCHAT_BACKEND_KEY
+          }
 
       - name: Upload package
         if: inputs.test

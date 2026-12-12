@@ -6182,12 +6182,14 @@ by `ggml_backend_load`:
   library is opened before the CPU is known to work.
 - Paths go to `ggml_backend_load` as bytes, so a non-UTF-8 path does not panic
   as `load_backends_from_path` would. On Windows the loader converts the
-  `const char *` through the ANSI code page, so only pure ASCII paths are
-  loaded there; the process's DLL search is limited to the application
-  directory, System32 and the module directory (`SetDefaultDllDirectories`,
-  `AddDllDirectory`), which keeps the current directory out of the search for a
-  module's dependencies. These two Windows parts are not yet exercised on
-  Windows.
+  `const char *` through the ANSI code page, which cannot spell every folder.
+  So the engine opens the verified module by its full wide path first and hands
+  `ggml_backend_load` the bare file name, which Windows answers with the module
+  of that name already in the process (#1479). The process's DLL search is
+  limited to the application directory, System32 and the module directory
+  (`SetDefaultDllDirectories`, `AddDllDirectory`), which keeps the current
+  directory out of the search for a module's dependencies. These two Windows
+  parts are not yet exercised on Windows.
 
 The build is opt-in because the pinned binding's `build.rs` finds the cargo
 target directory from `OUT_DIR` by a fixed depth and fails with Cargo 1.100's

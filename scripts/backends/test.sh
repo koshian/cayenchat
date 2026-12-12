@@ -120,6 +120,33 @@ echo a > "$OUT/backends/libggml-cpu-x64.so"
 rm "$OUT/lib/libllama.so.1"
 expect fail "collect without a library" ./collect.sh "$OUT" "$KEY1" "$WORK/pkg3"
 
+# --- the Windows scripts refuse a build or a ZIP lacking one CPU variant
+if command -v pwsh >/dev/null 2>&1; then
+  WOUT="$WORK/win"
+  mkdir -p "$WOUT/bin" "$WOUT/backends"
+  for n in llama ggml ggml-base; do echo "$n" > "$WOUT/bin/$n.dll"; done
+  while read -r n; do echo "$n" > "$WOUT/backends/$n"; done < windows-cpu-variants.txt
+  collect_windows() { (cd ../.. && pwsh -NoProfile -File scripts/backends/collect-windows.ps1 "$WOUT" "$KEY1" "$WORK/winpkg"); }
+  expect pass "collect a complete Windows build" collect_windows
+  # A package of that collection with one variant gone, manifest and all: the
+  # ZIP check must still name it (it stops before any DLL is loaded).
+  cp -r "$WORK/winpkg" "$WORK/winzip"
+  echo app > "$WORK/winzip/cayenchat.exe"
+  rm "$WORK/winzip/backends/ggml-cpu-x64.dll"
+  jq 'del(.modules[] | select(.path == "ggml-cpu-x64.dll"))' "$WORK/winpkg/backends/manifest.json" > "$WORK/winzip/backends/manifest.json"
+  (cd "$WORK/winzip" && pwsh -NoProfile -Command 'Compress-Archive -Path * -DestinationPath ../short.zip')
+  short=$(cd ../.. && pwsh -NoProfile -File scripts/backends/verify-windows-package.ps1 "$WORK/short.zip" "$KEY1" 2>&1) && short="passed: $short"
+  case $short in
+    passed:*) echo "FAIL: a ZIP without a CPU variant passed"; FAILED=1 ;;
+    *"lacks CPU variants"*) ;;
+    *) echo "FAIL: ZIP without a CPU variant: $short"; FAILED=1 ;;
+  esac
+  rm "$WOUT/backends/ggml-cpu-x64.dll"
+  expect fail "collect a Windows build lacking one CPU variant" collect_windows
+else
+  echo "pwsh not found: Windows script tests skipped"
+fi
+
 # --- the regular workflows build no GPU module and set up no GPU SDK
 for workflow in package beta-release test-build release; do
   file="../../.github/workflows/$workflow.yml"
