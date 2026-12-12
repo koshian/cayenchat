@@ -626,7 +626,7 @@ impl SettingsWindow {
                         palette.text_secondary
                     };
                     div()
-                        .debug_selector(|| "translation-device-in-use".into())
+                        .debug_selector(move || format!("translation-device-in-use-{status:?}"))
                         .text_color(color)
                         .child(text)
                         .into_any_element()
@@ -1569,8 +1569,59 @@ mod tests {
         };
         // The choice and the device in use.
         assert_eq!(rows(&form, cx), 2);
-        crate::support::scroll_settings_to(cx, "translation-device-in-use");
-        assert!(cx.debug_bounds("translation-device-in-use").is_some());
+        crate::support::scroll_settings_to(cx, "translation-device-in-use-NotLoaded");
+        assert!(
+            cx.debug_bounds("translation-device-in-use-NotLoaded")
+                .is_some()
+        );
+    }
+
+    #[gpui::test]
+    fn choosing_the_device_redraws_the_device_in_use_once_saved(cx: &mut TestAppContext) {
+        use crate::settings_window::SettingsTab;
+        use cayenchat_storage::TranslationDevice;
+        use cayenchat_translate::{Language, Request, Translator};
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, true);
+        if !super::engine_available() {
+            return;
+        }
+        // A model loaded on the CPU, before any choice.
+        let owner = form.read_with(cx, |form, _| form.owner);
+        let (done, loaded) = std::sync::mpsc::channel();
+        owner
+            .update(cx, |chat, _, _| {
+                chat.translation
+                    .use_translator(Translator::from_fn(|_, _| Ok(String::new())));
+                let translator = chat.translation.translator(|_| None).unwrap();
+                translator
+                    .submit(
+                        Request {
+                            text: "a".into(),
+                            source: None,
+                            target: Some(Language::Japanese),
+                            model: None,
+                        },
+                        CancelToken::new(),
+                        move |_| done.send(()).unwrap(),
+                    )
+                    .unwrap();
+            })
+            .unwrap();
+        loaded.recv().unwrap();
+        form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
+        cx.run_until_parked();
+        crate::support::scroll_settings_to(cx, "translation-device-in-use-Cpu");
+        assert!(cx.debug_bounds("translation-device-in-use-Cpu").is_some());
+        // Chosen and saved with the window left alone: the row follows.
+        form.update(cx, |form, cx| {
+            form.settings.values.experimental.translation_device = TranslationDevice::Gpu;
+            form.autosave_now(None, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("translation-device-in-use-GpuNext")
+                .is_some()
+        );
     }
 
     #[gpui::test]

@@ -378,8 +378,9 @@ impl Translations {
         let Some(translator) = &self.translator else {
             return DeviceStatus::NotLoaded;
         };
-        let running = translator.active_device().map(|(_, device)| device);
-        DeviceStatus::of(self.device, running, translator.fell_back_to_cpu())
+        let in_use = translator.device_in_use();
+        let fell_back = in_use.is_some_and(|(_, fell_back)| fell_back);
+        DeviceStatus::of(self.device, in_use.map(|(device, _)| device), fell_back)
     }
 
     /// The API key of the server was saved (for the address `key_url`) or

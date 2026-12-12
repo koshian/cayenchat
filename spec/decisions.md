@@ -6228,14 +6228,17 @@ import keeps this computer's value (the CPU when it has none).
 nothing running is cancelled) and to the one made later — so received messages,
 the translation window, translate and send, the copy helper and `cayenslate`
 all follow it. An external server ignores it. The settings window shows the
-device a loaded model actually uses (`Translator::active_device`, read when the
+device a loaded model actually uses (`Translator::device_in_use`, read when the
 row is drawn): `NotLoaded`, `Cpu`, `Gpu`, `FellBack` (the GPU was tried for the
-loaded model and failed, `Translator::fell_back_to_cpu`; shown with `gpu`
-only) and `GpuNext` (`gpu` was chosen while the CPU runs: the next translation
-tries it). Which use loaded the model does not matter: the translator tells
-the chat window when the loaded model or its device changes
-(`Translator::on_device_change`, also on idle release), and the chat window
-redraws the settings window, so no use has its own redraw and nothing polls.
+loaded model and failed; shown with `gpu` only) and `GpuNext` (`gpu` was chosen
+while the CPU runs: the next translation tries it). The device and the fallback
+are one value under a lock of their own, held only to copy it, so drawing never
+waits for the worker (which may be freeing a model). The row changes in two
+ways only, and nothing polls: the translator tells the chat window when a model
+was loaded or dropped (`Translator::on_device_change`, outside the worker's
+queue lock; which use loaded it does not matter), which redraws the settings
+window; and the settings window redraws itself after saving a change of the
+choice, which the worker does not announce.
 Applying the settings again with the same choice leaves the translator alone,
 so a recorded GPU failure is kept and the model is not loaded again to retry
 the GPU; only changing the choice retries. The row is offered where a model is
