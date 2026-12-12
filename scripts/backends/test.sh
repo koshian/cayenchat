@@ -132,6 +132,8 @@ done
 # The regular package carries the CPU modules of its own build and is given the key.
 grep -q 'collect.sh' ../../.github/workflows/package.yml || { echo "FAIL: package.yml does not collect the modules"; FAILED=1; }
 grep -q 'CAYENCHAT_BACKEND_KEY' ../../.github/workflows/package.yml || { echo "FAIL: package.yml does not pass the key"; FAILED=1; }
+grep -q 'backends/shlibdeps' ../../.github/workflows/package.yml && [ -x shlibdeps/dpkg-shlibdeps ] \
+  || { echo "FAIL: package.yml cannot resolve the dependencies of the .deb"; FAILED=1; }
 # The workflow that publishes holds the write permission alone.
 awk '/^  [a-z-]+:$/ {job=$1} /contents: write/ {print job}' ../../.github/workflows/gpu-modules.yml | grep -qx 'publish:' \
   && [ "$(grep -c 'contents: write' ../../.github/workflows/gpu-modules.yml)" = 1 ] || { echo "FAIL: write permission outside the publish job"; FAILED=1; }

@@ -119,7 +119,12 @@ jobs:
       # manifest and the checksums of this very build, and the app is given the
       # key the manifest must repeat. No SDK or other module is built here;
       # the optional ones come from a separate manual workflow.
+      #
+      # A Test Build may package a ref branched before this existed: without
+      # scripts/backends the key stays unset, and that ref is built and
+      # packaged statically linked, as it always was.
       - name: Compute the backend key
+        if: hashFiles('scripts/backends/collect.sh') != ''
         env:
           GGML_SSE42: "OFF"
           GGML_AVX: "OFF"
@@ -153,7 +158,7 @@ jobs:
           GGML_BMI2: "OFF"
           GGML_FMA: "OFF"
           GGML_F16C: "OFF"
-          RUSTFLAGS: --cfg cayenchat_dynamic_backends -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$ORIGIN/../lib/cayenchat
+          RUSTFLAGS: ${{ env.CAYENCHAT_BACKEND_KEY != '' && '--cfg cayenchat_dynamic_backends -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$ORIGIN/../lib/cayenchat' || '' }}
         run: |
           set -euo pipefail
           mkdir -p "target/$BUILD_PROFILE/build/deps"
@@ -163,6 +168,7 @@ jobs:
       # The libraries and CPU modules come from the build that made the app,
       # and the package is refused without them.
       - name: Collect the backend modules
+        if: env.CAYENCHAT_BACKEND_KEY != ''
         run: |
           set -euo pipefail
           out=$(jq -rs '[.[] | select(.reason == "build-script-executed" and (.package_id | test("llama-cpp-sys-2"))) | .out_dir] | last // empty' build-messages.json)
@@ -175,11 +181,26 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
+          # cargo-deb runs dpkg-shlibdeps, which finds the package's own
+          # libraries only when told where they are (see the script). When it
+          # fails, cargo-deb only warns and leaves the dependencies out, so
+          # the finished package is checked for them.
+          if [ -n "${CAYENCHAT_BACKEND_KEY:-}" ]; then
+            export PATH="$GITHUB_WORKSPACE/scripts/backends/shlibdeps:$PATH"
+            export CAYENCHAT_PRIVATE_LIBS="$GITHUB_WORKSPACE/target/backend-package/lib"
+          fi
+          finish() {
+            mv target/debian/*.deb "$PACKAGE.deb"
+            depends=$(dpkg-deb -f "$PACKAGE.deb" Depends)
+            for needed in libc6 libxkbcommon0; do
+              grep -qw "$needed" <<<"$depends" || { echo "::error::the package does not depend on $needed: $depends"; exit 1; }
+            done
+          }
           if [ "$TEST" != true ]; then
             # cargo-deb names the file after the Debian version, which has a
             # `~` in a pre-release; GitHub rewrites that in asset names.
             cargo deb --no-build --profile "$BUILD_PROFILE"
-            mv target/debian/*.deb "$PACKAGE.deb"
+            finish
             exit 0
           fi
           # The variant is defined here, not read from the ref, so that refs
@@ -205,8 +226,11 @@ jobs:
             ["../../licenses/*", "usr/share/doc/cayenchat-test/licenses/", "644"],
           ]
           EOF_VARIANT
+          if [ -z "${CAYENCHAT_BACKEND_KEY:-}" ]; then
+            sed -i '/target\/backend-package/d' crates/ui/Cargo.toml
+          fi
           cargo deb --no-build --profile "$BUILD_PROFILE" --variant test
-          mv target/debian/*.deb "$PACKAGE.deb"
+          finish
 
       - name: Upload package
         if: inputs.test

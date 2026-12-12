@@ -6206,4 +6206,5 @@ a CPU without a manifest is not possible in this build. The maintainer chose
 this (option A, #1467): a CPU module that is missing or does not verify is a
 broken installation, so it is not loaded, translation fails with an
 `Error::Engine` that names the reason, and nothing else is affected. Shipping
-the CPU module and its manifest from the same build is #1469.
+the CPU module and its manifest from the same build is #1469 (Linux x86_64),
+#1479 (Windows x86_64) and #1480 (macOS ARM64).
