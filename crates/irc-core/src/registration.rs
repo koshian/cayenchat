@@ -135,15 +135,14 @@ impl Registration {
         self.refusal = Some(format!("Nickname {nickname} is unavailable (432/433)."));
     }
 
-    /// The user gave a nickname: automatic tries end, and registration goes
-    /// on with a fresh time limit.
-    pub(crate) fn nickname_typed(&mut self) {
+    /// A `NICK` went out before registration: registration goes on with a
+    /// fresh time limit. Automatic tries end, as for a nickname the user
+    /// typed; an automatic try puts its count back ([`Self::set_tries`]).
+    pub(crate) fn nickname_sent(&mut self) {
         self.nick_tries = u32::MAX;
-        if self.awaiting_nick {
-            self.awaiting_nick = false;
-            self.refusal = None;
-            self.deadline = Instant::now() + self.timeout;
-        }
+        self.awaiting_nick = false;
+        self.refusal = None;
+        self.deadline = Instant::now() + self.timeout;
     }
 
     /// The JOINs to send for `message`: those of the configured channels at
@@ -202,9 +201,19 @@ mod tests {
         registration.reject_nickname("alice");
         assert!(!registration.waiting());
         assert!(registration.refusal.is_some());
-        registration.nickname_typed();
+        registration.nickname_sent();
         assert!(registration.waiting());
         assert_eq!(registration.refusal, None);
+    }
+
+    #[test]
+    fn a_nickname_sent_late_in_the_time_limit_gets_a_fresh_one() {
+        let mut registration = registration();
+        // As if most of the limit had passed when the server refused us.
+        registration.deadline = Instant::now() + Duration::from_secs(1);
+        let before = Instant::now();
+        registration.nickname_sent();
+        assert!(registration.deadline >= before + Duration::from_secs(90));
     }
 
     #[test]

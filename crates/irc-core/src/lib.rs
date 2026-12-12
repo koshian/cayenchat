@@ -3747,7 +3747,7 @@ impl Worker {
                     // user, never to another automatic try.
                     self.current_nick = nickname;
                     self.publish_relay_prefix();
-                    self.registration.nickname_typed();
+                    self.registration.nickname_sent();
                 }
                 ControlFlow::Continue(())
             }
