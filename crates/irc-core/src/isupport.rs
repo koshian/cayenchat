@@ -10,8 +10,8 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use cayenchat_model::{Member, names::CaseMapping};
+use irc::proto::Message;
 use irc::proto::mode::{ChannelMode, Mode};
-use irc::proto::{Command, Message, Response};
 
 /// Most ranks kept of one `PREFIX`; a server cannot grow the table.
 const MAX_RANKS: usize = 16;
@@ -273,14 +273,11 @@ impl Isupport {
     /// Takes the tokens of an `RPL_ISUPPORT` line; other lines are ignored.
     /// Whether it changed `PREFIX`.
     pub(crate) fn apply(&mut self, message: &Message) -> bool {
-        let Command::Response(Response::RPL_ISUPPORT, args) = &message.command else {
+        let Some(tokens) = crate::isupport_tokens(message) else {
             return false;
         };
-        // The first argument is our nickname, the last the trailing
-        // description: free text, even when it looks like a token.
-        let tokens = args.get(1..args.len().saturating_sub(1));
         let mut prefix_changed = false;
-        for token in tokens.unwrap_or_default() {
+        for token in tokens {
             let (name, value) = match token.strip_prefix('-') {
                 Some(name) => (name, None),
                 None => {
@@ -379,6 +376,7 @@ impl Isupport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use irc::proto::Command;
 
     /// The state after `005` lines with `tokens`.
     fn after(tokens: &[&str]) -> Isupport {
