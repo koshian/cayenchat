@@ -2108,6 +2108,20 @@ impl ChatWindow {
     }
 
     /// Our current nickname on `network`.
+    /// Whoever left (or renamed) is no longer chosen, so a later user of that
+    /// nickname is not.
+    fn retain_chosen_members(&mut self, network: NetworkId, channel: &str) {
+        if let Some(id) = self.state.channel_id(network, channel)
+            && let Some(conversation) = self.state.conversation(id)
+        {
+            self.member_selection.retain_present(
+                self.state.casemapping(network),
+                id,
+                &conversation.members,
+            );
+        }
+    }
+
     fn own_nickname(&self, network: NetworkId) -> Option<&str> {
         self.sessions
             .get(&network)
@@ -6028,6 +6042,9 @@ impl ChatWindow {
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.pending_parts.remove(&folded);
                 }
+                if let Some(id) = self.state.channel_id(network, &channel) {
+                    self.member_selection.forget_conversation(id);
+                }
                 self.state.parted_channel(network, &channel);
                 self.state
                     .append_server_message(network, self.i18n.event_parted(&channel));
@@ -6400,17 +6417,26 @@ impl ChatWindow {
             }
             Event::Names { channel, users } => {
                 self.state.set_members(network, &channel, users);
-                // Whoever left (or renamed) is no longer chosen, so a later
-                // user of that nickname is not.
-                if let Some(id) = self.state.channel_id(network, &channel)
-                    && let Some(conversation) = self.state.conversation(id)
-                {
-                    self.member_selection.retain_present(
-                        self.state.casemapping(network),
-                        id,
-                        &conversation.members,
-                    );
-                }
+                self.retain_chosen_members(network, &channel);
+            }
+            Event::MemberJoined { channel, nickname } => {
+                self.state.member_joined(network, &channel, &nickname);
+            }
+            Event::MemberLeft { channel, nickname } => {
+                self.state.member_left(network, &channel, &nickname);
+                self.retain_chosen_members(network, &channel);
+            }
+            Event::MemberRenamed { channel, from, to } => {
+                self.state.member_renamed(network, &channel, &from, &to);
+                self.retain_chosen_members(network, &channel);
+            }
+            Event::MemberRole {
+                channel,
+                nickname,
+                role,
+            } => {
+                self.state
+                    .member_role(network, &channel, &nickname, role.prefix());
             }
             Event::Topic {
                 channel,
