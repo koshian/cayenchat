@@ -249,8 +249,8 @@ pub fn replace_settings(settings: &Settings) -> Result<Option<PathBuf>, String> 
 mod tests {
     use super::*;
     use crate::{
-        CredentialBackendKind, SETTINGS_VERSION, TranslationBackend, TranslationModel,
-        TranslationTarget, load_from,
+        CredentialBackendKind, SETTINGS_VERSION, TranslationBackend, TranslationDevice,
+        TranslationModel, TranslationTarget, load_from,
     };
 
     fn directory(name: &str) -> PathBuf {
@@ -478,6 +478,7 @@ mod tests {
             translation_model: TranslationModel::Plamo31b,
             translate_panel_model: Some(TranslationModel::Plamo8b),
             translation_backend: TranslationBackend::External,
+            translation_device: TranslationDevice::Gpu,
             translation_server_url: "https://other.example".into(),
             translation_server_model: "other-model".into(),
             ..Experimental::default()
@@ -509,6 +510,11 @@ mod tests {
         assert_eq!(
             settings.experimental.translation_backend,
             TranslationBackend::Local
+        );
+        // The GPU of another machine says nothing about this one.
+        assert_eq!(
+            settings.experimental.translation_device,
+            TranslationDevice::Cpu
         );
         assert_eq!(settings.experimental.translation_server_url, "");
         assert_eq!(settings.experimental.translation_server_model, "");

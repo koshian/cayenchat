@@ -8,10 +8,13 @@
 //! image is kept at most [`MAX_WORKING_SIDE`] pixels a side while the editor
 //! is open. Nothing is fetched or uploaded here.
 
-use std::{borrow::Cow, io::Cursor};
+use std::{borrow::Cow, io::Cursor, marker::PhantomData};
 
 use cayenchat_model::attachment::ImageFormat as Sniffed;
-use image::{DynamicImage, ImageDecoder, ImageFormat, imageops::FilterType};
+use image::{
+    DynamicImage, GenericImageView, ImageBuffer, ImageDecoder, ImageFormat, LumaA, Pixel, Rgba,
+    imageops::{self, FilterType},
+};
 
 use crate::{Limits, LoadError, decode::Thumbnail};
 
@@ -144,7 +147,11 @@ fn decode_source(bytes: &[u8], weigh_alpha: bool) -> Result<AvatarSource, LoadEr
 /// `image`'s scaling mixes every pixel's colour with the same weight. With
 /// `weigh_alpha`, colours are multiplied by alpha around it: otherwise the
 /// colour of transparent pixels darkens (or tints) the edges next to them
-/// when the result is composited.
+/// when the result is composited. 8-bit samples are not multiplied in place:
+/// rounded back to 8 bits, the colour of a nearly transparent pixel would turn
+/// black or white (#1309). The box filter sums them exactly
+/// ([`area_average_weighted`]) and the others read them in 16 bits
+/// ([`Weighted`]), neither keeping a wide copy of the source or the result.
 pub(crate) fn scaled_to(
     image: Cow<'_, DynamicImage>,
     width: u32,
@@ -162,12 +169,150 @@ pub(crate) fn scaled_to(
     if !weigh_alpha || !image.color().has_alpha() {
         return scale(&image);
     }
+    match (&*image, filter) {
+        (DynamicImage::ImageRgba8(image), None) => {
+            return DynamicImage::ImageRgba8(area_average_weighted(image, width, height));
+        }
+        (DynamicImage::ImageLumaA8(image), None) => {
+            return DynamicImage::ImageLumaA8(area_average_weighted(image, width, height));
+        }
+        (DynamicImage::ImageRgba8(image), Some(filter)) => {
+            return DynamicImage::ImageRgba8(resized_weighted::<_, Rgba<u16>>(
+                image, width, height, filter,
+            ));
+        }
+        (DynamicImage::ImageLumaA8(image), Some(filter)) => {
+            return DynamicImage::ImageLumaA8(resized_weighted::<_, LumaA<u16>>(
+                image, width, height, filter,
+            ));
+        }
+        _ => {}
+    }
+    // 16 bits and floating point are multiplied in place: what their rounding
+    // loses is at alphas an 8-bit display or file shows as transparent.
     let mut image = image.into_owned();
     crate::decode::premultiply(&mut image);
     let mut scaled = scale(&image);
     drop(image);
     crate::decode::unpremultiply(&mut scaled);
     scaled
+}
+
+/// `image` (8 bits, alpha last) scaled to `width` × `height` by the average
+/// over the area each output pixel covers, colours weighted by alpha. The
+/// sums are exact integers, kept for one output row at a time.
+fn area_average_weighted<P: Pixel<Subpixel = u8>>(
+    image: &ImageBuffer<P, Vec<u8>>,
+    width: u32,
+    height: u32,
+) -> ImageBuffer<P, Vec<u8>> {
+    let channels = usize::from(P::CHANNEL_COUNT);
+    let alpha = channels - 1;
+    let (source_width, source_height) = image.dimensions();
+    // What every output pixel's weights add up to (see `overlaps`).
+    let area = u64::from(source_width) * u64::from(source_height);
+    let mut out = ImageBuffer::<P, Vec<u8>>::new(width, height);
+    // Per sample of an output row: colour × alpha × weight, then alpha ×
+    // weight. At most 255² × 16384² each, well inside `u64`.
+    let mut sums = vec![0u64; width as usize * channels];
+    let row_length = width as usize * channels;
+    for (y, row) in (0..height).zip(out.chunks_exact_mut(row_length)) {
+        sums.fill(0);
+        for (source_y, weight_y) in overlaps(y, source_height, height) {
+            for (x, sum) in (0..width).zip(sums.chunks_exact_mut(channels)) {
+                for (source_x, weight_x) in overlaps(x, source_width, width) {
+                    let pixel = image.get_pixel(source_x, source_y).channels();
+                    let weight = weight_x * weight_y * u64::from(pixel[alpha]);
+                    for (sum, &colour) in sum[..alpha].iter_mut().zip(pixel) {
+                        *sum += u64::from(colour) * weight;
+                    }
+                    sum[alpha] += weight;
+                }
+            }
+        }
+        for (pixel, sum) in row
+            .chunks_exact_mut(channels)
+            .zip(sums.chunks_exact(channels))
+        {
+            let weight = sum[alpha];
+            for (sample, &colour) in pixel[..alpha].iter_mut().zip(sum) {
+                // Rounded to the nearest value; fully transparent is black.
+                *sample = (colour + weight / 2).checked_div(weight).unwrap_or(0) as u8;
+            }
+            pixel[alpha] = ((weight + area / 2) / area) as u8;
+        }
+    }
+    out
+}
+
+/// The source pixels output pixel `at` of `outputs` covers along one axis of
+/// `sources`, each with the length it covers in units of 1 / `outputs` of a
+/// source pixel; the lengths add up to `sources`.
+fn overlaps(at: u32, sources: u32, outputs: u32) -> impl Iterator<Item = (u32, u64)> {
+    let (sources, outputs) = (u64::from(sources), u64::from(outputs));
+    let start = u64::from(at) * sources;
+    let end = start + sources;
+    (start / outputs..end.div_ceil(outputs)).map(move |source| {
+        let covered = end.min((source + 1) * outputs) - start.max(source * outputs);
+        (source as u32, covered)
+    })
+}
+
+/// An 8-bit image with alpha (alpha last) seen as 16-bit samples multiplied
+/// by alpha, without rounding: colour × alpha and alpha × 255, both at most
+/// 255². Read pixel by pixel, so there is no widened copy of the image.
+struct Weighted<'a, P: Pixel<Subpixel = u8>, W>(&'a ImageBuffer<P, Vec<u8>>, PhantomData<W>);
+
+impl<P: Pixel<Subpixel = u8>, W: Pixel<Subpixel = u16>> GenericImageView for Weighted<'_, P, W> {
+    type Pixel = W;
+
+    fn dimensions(&self) -> (u32, u32) {
+        self.0.dimensions()
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> W {
+        let samples = self.0.get_pixel(x, y).channels();
+        let mut wide = [0u16; 4];
+        if let Some((&alpha, colours)) = samples.split_last() {
+            let alpha = u16::from(alpha);
+            for (wide, &colour) in wide.iter_mut().zip(colours) {
+                *wide = u16::from(colour) * alpha;
+            }
+            wide[colours.len()] = alpha * 255;
+        }
+        *W::from_slice(&wide[..samples.len()])
+    }
+}
+
+/// `image` resized with `filter`, weighting by alpha in 16 bits
+/// ([`Weighted`]), and divided back into 8-bit straight alpha. Only for small
+/// results (the uploaded avatar): the 16-bit result is a second copy.
+fn resized_weighted<P: Pixel<Subpixel = u8>, W: Pixel<Subpixel = u16> + 'static>(
+    image: &ImageBuffer<P, Vec<u8>>,
+    width: u32,
+    height: u32,
+    filter: FilterType,
+) -> ImageBuffer<P, Vec<u8>> {
+    let view = Weighted::<P, W>(image, PhantomData);
+    let scaled = imageops::resize(&view, width, height, filter);
+    ImageBuffer::from_fn(width, height, |x, y| {
+        let samples = scaled.get_pixel(x, y).channels();
+        let mut narrow = [0u8; 4];
+        if let Some((&alpha, colours)) = samples.split_last() {
+            let alpha = u32::from(alpha);
+            for (narrow, &colour) in narrow.iter_mut().zip(colours) {
+                // Rounded to the nearest value; a colour above its alpha
+                // (ringing) saturates; fully transparent stays black.
+                *narrow = match alpha {
+                    0 => 0,
+                    _ => ((u32::from(colour) * 255 + alpha / 2) / alpha).min(255) as u8,
+                };
+            }
+            // Ringing may also take alpha past 255².
+            narrow[colours.len()] = ((alpha + 127) / 255).min(255) as u8;
+        }
+        *P::from_slice(&narrow[..samples.len()])
+    })
 }
 
 impl AvatarSource {
@@ -647,6 +792,73 @@ mod tests {
                 &what,
                 &source.region_preview(source.full_region(), 300).bgra,
             );
+        }
+    }
+
+    #[test]
+    fn shrinking_keeps_the_colour_of_nearly_transparent_pixels() {
+        // An opaque grey rectangle ending at output column 122, then two
+        // source columns of the same grey at alpha 1: 127 above, 128 below.
+        let grey = |y: u32| if y < 200 { 127 } else { 128 };
+        let image = image::RgbaImage::from_fn(800, 400, |x, y| {
+            let alpha = match x {
+                0..246 => 255,
+                246 | 247 => 1,
+                _ => 0,
+            };
+            let value = if alpha == 0 { 0 } else { grey(y) };
+            image::Rgba([value, value, value, alpha])
+        });
+        let rgba = DynamicImage::ImageRgba8(image);
+        let mut sources = Vec::new();
+        for image in [
+            rgba.clone(),
+            DynamicImage::ImageLumaA8(rgba.to_luma_alpha8()),
+        ] {
+            let mut bytes = Vec::new();
+            image
+                .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+                .unwrap();
+            sources.push((format!("{:?}", image.color()), open(&bytes).unwrap()));
+        }
+        for (what, source) in sources {
+            let preview = source.preview(400);
+            assert_eq!((preview.width, preview.height), (400, 200));
+            let pixel = |x: usize, y: usize| {
+                let at = (y * 400 + x) * 4;
+                preview.bgra[at..at + 4].to_vec()
+            };
+            assert_eq!(pixel(123, 50), [127, 127, 127, 1], "{what}");
+            assert_eq!(pixel(123, 150), [128, 128, 128, 1], "{what}");
+            assert_eq!(pixel(122, 50), [127, 127, 127, 255], "{what}");
+            // The uploaded square, 400 shrunk to 256, is made with another
+            // filter; near the middle row the two greys mix. Only partly
+            // transparent pixels are checked: Lanczos3 overshoots alpha
+            // past opaque at the edge, where it is cut off and the colour
+            // brightens (as before #1309, and not about faint pixels).
+            let crop = Crop {
+                x: 0.0,
+                y: 0.0,
+                side: 400.0,
+            };
+            let encoded = source.encode(crop).unwrap();
+            let encoded = image::load_from_memory(&encoded.bytes)
+                .unwrap()
+                .into_rgba8();
+            assert_eq!(encoded.dimensions(), (256, 256));
+            let mut faint = false;
+            for (x, y, pixel) in encoded.enumerate_pixels() {
+                if (1..255).contains(&pixel[3]) {
+                    let expected = grey(y * 400 / 256);
+                    assert!(
+                        pixel.0[..3].iter().all(|&c| c.abs_diff(expected) <= 1),
+                        "{what}: {pixel:?} at {x},{y}"
+                    );
+                    // At alpha 5, 8-bit weighting turned this grey to 102.
+                    faint |= pixel[3] <= 5;
+                }
+            }
+            assert!(faint, "{what}: no nearly transparent pixel was sampled");
         }
     }
 

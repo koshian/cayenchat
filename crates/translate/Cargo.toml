@@ -11,7 +11,16 @@ license = "MPL-2.0"
 # `Translator` answers every request with `Error::Unavailable`, so the app runs
 # on every system without a C++ toolchain. It is the only thing that pulls in
 # the git dependency below.
-llama = ["dep:llama-cpp-2"]
+#
+# The dynamic backends (#1467) are not a Cargo feature: they are selected by
+# `RUSTFLAGS="--cfg cayenchat_dynamic_backends"` together with `llama`, so that
+# `--all-features` (CI) cannot switch them on. Then llama.cpp is built with its
+# dynamic backends: the CPU and GPU backends become modules loaded from a
+# trusted directory after their manifest and SHA-256 checks (`backends.rs`,
+# `modules.rs`). Without the cfg `llama` stays statically linked, so the CPU
+# always translates. Windows ARM64 cannot build the modules: the cfg adds
+# nothing there (see the target table below).
+llama = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2", "dep:libloading"]
 
 [dependencies]
 hyper = { version = "1.11", features = ["client", "http1"] }
@@ -36,6 +45,18 @@ serde_json.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The dynamic backends (`--cfg cayenchat_dynamic_backends`, not on Windows
+# ARM64, where the pinned build cannot make modules): the feature of the same
+# checkout as llama-cpp-2, `ggml_backend_load` and the registry queries the
+# binding does not wrap, and `ggml_backend_score` of a CPU variant.
+[target.'cfg(all(cayenchat_dynamic_backends, not(all(windows, target_arch = "aarch64"))))'.dependencies]
+llama-cpp-2 = { workspace = true, features = ["dynamic-backends"], optional = true }
+llama-cpp-sys-2 = { workspace = true, optional = true }
+libloading = { version = "0.8", optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(cayenchat_dynamic_backends)"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
@@ -43,6 +64,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
   "Win32_System_IO",
+  "Win32_System_LibraryLoader",
   "Win32_System_Pipes",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",

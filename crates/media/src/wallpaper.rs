@@ -75,7 +75,7 @@ pub fn load(
         thumbnail_height: MAX_SIDE,
         ..Limits::default()
     };
-    let mut thumbnail = decode::thumbnail(&bytes, &limits, cancel)?;
+    let mut thumbnail = decode::wallpaper_thumbnail(&bytes, &limits, cancel)?;
     if cancel.is_cancelled() {
         return Err(LoadError::Cancelled);
     }
@@ -107,7 +107,7 @@ pub fn validate(bytes: &[u8]) -> Result<&'static str, LoadError> {
         thumbnail_height: MAX_SIDE,
         ..Limits::default()
     };
-    decode::thumbnail(bytes, &limits, &CancelFlag::default())?;
+    decode::wallpaper_thumbnail(bytes, &limits, &CancelFlag::default())?;
     Ok(extension)
 }
 

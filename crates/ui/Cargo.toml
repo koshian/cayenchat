@@ -12,6 +12,12 @@ ignored = ["native-theme-derive"]
 [package.metadata.deb]
 assets = [
   ["target/release/cayenchat", "usr/bin/", "755"],
+  # The dynamic backends of the same build (D121): the libraries the binary
+  # finds through its RPATH `../lib/cayenchat`, and the CPU modules with their
+  # manifest in `backends` below them. Made by `scripts/backends/collect.sh` in
+  # package.yml, not committed.
+  ["../../target/backend-package/lib/*", "usr/lib/cayenchat/", "644"],
+  ["../../target/backend-package/backends/*", "usr/lib/cayenchat/backends/", "644"],
   ["../../locales/*.json", "usr/share/cayenchat/locales/", "644"],
   ["../../assets/linux/cayenchat.desktop", "usr/share/applications/", "644"],
   ["../../assets/icons/cayenchat.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
@@ -84,6 +90,7 @@ unicode-segmentation = "1.12"
 serde_json.workspace = true
 jiff.workspace = true
 sys-locale = "0.3.2"
+tempfile = "3"
 log = "0.4"
 # OS notifications: org.freedesktop.Notifications over zbus on Linux/BSD,
 # NSUserNotification on macOS, WinRT toasts on Windows.
@@ -114,7 +121,6 @@ demo = ["cayenchat-storage/test-build", "preview-fixture"]
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-tempfile = "3"
 
 # The same systems as `cfg(unix_desktop)` in build.rs, which cannot be used here.
 [target.'cfg(target_os = "freebsd")'.dependencies]

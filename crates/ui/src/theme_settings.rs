@@ -171,9 +171,13 @@ fn wallpaper_refusal_key(error: &cayenchat_media::LoadError) -> Key {
     }
 }
 
-/// Reads at most `limit` bytes of `path`; a longer file is an error.
+/// Reads at most `limit` bytes of `path`; a longer file is an error. It is
+/// opened through `file_dialog::open_regular`, so only a regular file is read
+/// and a FIFO never leaves the read waiting for a writer (#1454).
 fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    let file = file_dialog::open_regular(options, path).map_err(|error| error.to_string())?;
     let mut bytes = Vec::new();
     file.take(limit + 1)
         .read_to_end(&mut bytes)
@@ -1919,5 +1923,32 @@ mod tests {
         assert_eq!(export_file_name("..\\x"), "_x.cayentheme");
         assert_eq!(export_file_name("..."), "theme.cayentheme");
         assert!(export_file_name("日本語").ends_with(".cayentheme"));
+    }
+
+    /// A theme file or wallpaper that is a FIFO without a writer is refused
+    /// instead of leaving the read waiting for one (#1454).
+    #[cfg(unix)]
+    #[test]
+    fn reading_a_fifo_never_waits_for_a_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("theme.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(super::read_limited(&fifo, 16).map(drop));
+        });
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("reading waited for a writer");
+        assert!(result.is_err());
+
+        let file = directory.path().join("theme");
+        std::fs::write(&file, b"theme").unwrap();
+        assert_eq!(super::read_limited(&file, 16).unwrap(), b"theme");
+        assert!(super::read_limited(&file, 4).is_err());
     }
 }

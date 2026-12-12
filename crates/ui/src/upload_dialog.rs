@@ -8,13 +8,16 @@
 //! describes and what Upload sends: nothing is converted again, and Upload does
 //! nothing until there is such a result. One conversion runs at a time: choices
 //! made meanwhile are converted when it ends. Cancel (or Escape) sends nothing.
+//!
+//! A file that is not an image, which only a connection's FILEHOST takes, is
+//! described and sent as it is: there is nothing to choose or convert.
 
 use std::sync::Arc;
 
 use cayenchat_app::attachments::UploadFailure;
 use cayenchat_media::resize::Options;
 use cayenchat_model::{
-    attachment::{Attachment, format_size},
+    attachment::{Outgoing, format_size},
     display,
 };
 use cayenchat_storage::{MIN_UPLOAD_JPEG_QUALITY, UPLOAD_JPEG_QUALITY_STEP, UPLOAD_LONG_EDGES};
@@ -40,7 +43,7 @@ type Choices = Entity<SelectState<Vec<SharedString>>>;
 pub(crate) struct UploadDialog {
     uploader: Arc<dyn ExternalUploader>,
     provider: String,
-    attachment: Attachment,
+    attachment: Outgoing,
     /// The choices of this upload.
     pub(crate) options: Options,
     pub(crate) filehost: Option<FileHostUpload>,
@@ -53,7 +56,7 @@ pub(crate) struct UploadDialog {
     /// The dimensions and length of what was made for `options`.
     pub(crate) made: Option<(Option<(u32, u32)>, usize)>,
     /// What Upload sends, or why nothing can be; `None` while converting.
-    pub(crate) ready: Option<Result<Attachment, UploadFailure>>,
+    pub(crate) ready: Option<Result<Outgoing, UploadFailure>>,
     /// The running conversion. Closing the dialog drops it with its result.
     converting: Option<Task<()>>,
     cancel: FocusHandle,
@@ -78,7 +81,7 @@ impl ChatWindow {
     pub(crate) fn open_upload_dialog(
         &mut self,
         uploader: Arc<dyn ExternalUploader>,
-        attachment: Attachment,
+        attachment: Outgoing,
         filehost: Option<FileHostUpload>,
         target: cayenchat_app::Selection,
         window: &mut Window,
@@ -124,6 +127,14 @@ impl ChatWindow {
         self.member_menu = None;
         self.channel_menu = None;
         self.log_menu = None;
+        // A file goes as it is, so it is ready at once.
+        let (made, ready) = match &attachment {
+            Outgoing::File(file) => (
+                Some((None, usize::try_from(file.len).unwrap_or(usize::MAX))),
+                Some(Ok(attachment.clone())),
+            ),
+            Outgoing::Image(_) => (None, None),
+        };
         self.upload_dialog = Some(UploadDialog {
             uploader,
             provider,
@@ -137,8 +148,8 @@ impl ChatWindow {
             sizes,
             qualities: quality,
             original: None,
-            made: None,
-            ready: None,
+            made,
+            ready,
             converting: None,
             cancel: cx.focus_handle().tab_stop(true),
             confirm: cx.focus_handle().tab_stop(true),
@@ -154,7 +165,7 @@ impl ChatWindow {
         let Some(dialog) = self.upload_dialog.as_mut() else {
             return;
         };
-        if dialog.filehost.is_none() {
+        if dialog.filehost.is_none() || !matches!(dialog.attachment, Outgoing::Image(_)) {
             return;
         }
         dialog.strip_metadata = !dialog.strip_metadata;
@@ -191,8 +202,10 @@ impl ChatWindow {
         let Some(dialog) = self.upload_dialog.as_mut() else {
             return;
         };
+        let Outgoing::Image(attachment) = dialog.attachment.clone() else {
+            return;
+        };
         let uploader = dialog.uploader.clone();
-        let attachment = dialog.attachment.clone();
         let options = dialog.options;
         let strip_metadata = dialog.strip_metadata;
         let converted = cx.background_spawn(async move {
@@ -230,7 +243,7 @@ impl ChatWindow {
             return;
         }
         dialog.made = preview.made;
-        dialog.ready = Some(preview.ready);
+        dialog.ready = Some(preview.ready.map(Outgoing::Image));
         cx.notify();
     }
 
@@ -292,8 +305,8 @@ impl ChatWindow {
         &mut self,
         filehost: FileHostUpload,
         credential: Option<Result<Option<FileHostCredential>, String>>,
-        prepared: Attachment,
-        attachment: Attachment,
+        prepared: Outgoing,
+        attachment: Outgoing,
         target: cayenchat_app::Selection,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -329,14 +342,17 @@ impl ChatWindow {
                 Err(error) => self.report(Some(error), cx),
             }
         }
-        let uploader = cayenchat_upload::connect_filehost(filehost.plan.endpoint, credential);
+        let uploader = match &self.filehost_override {
+            Some(uploader) => uploader.clone(),
+            None => cayenchat_upload::connect_filehost(filehost.plan.endpoint, credential),
+        };
         self.start_upload(uploader, prepared, window, cx);
     }
 
     /// Whether `filehost` is still what the server's settings and the same
     /// connection, in the same state, give.
     pub(crate) fn filehost_upload_is_current(&self, filehost: &FileHostUpload) -> bool {
-        self.filehost_upload(filehost.network)
+        self.filehost_upload(filehost.network, filehost.image)
             .is_some_and(|(profile, now)| {
                 profile.id == filehost.profile_id
                     && now.generation == filehost.generation
@@ -366,7 +382,7 @@ impl ChatWindow {
         if dialog.filehost.is_none() {
             order.push(dialog.sizes.focus_handle(cx));
             order.push(dialog.qualities.focus_handle(cx));
-        } else {
+        } else if matches!(dialog.attachment, Outgoing::Image(_)) {
             order.push(dialog.metadata_toggle.clone());
         }
         order.push(dialog.cancel.clone());
@@ -386,20 +402,57 @@ impl ChatWindow {
         }
     }
 
-    /// The dialog's title and what it says the upload means.
+    /// The dialog's title and what it says the upload means. For FILEHOST it
+    /// also names the size and the conversation whose draft gets the link.
     pub(crate) fn upload_dialog_question(&self) -> Option<[String; 2]> {
         let dialog = self.upload_dialog.as_ref()?;
-        let name = display::shown_line(&dialog.attachment.name, Some(NAME_CHARS));
-        Some([
-            self.i18n.upload_confirm_title(&dialog.provider),
-            self.i18n.upload_confirm_detail(&name, &dialog.provider),
-        ])
+        let name = display::shown_line(dialog.attachment.name(), Some(NAME_CHARS));
+        let provider = dialog.provider.as_str();
+        let title = match dialog.attachment {
+            Outgoing::Image(_) => self.i18n.upload_confirm_title(provider),
+            Outgoing::File(_) => self
+                .i18n
+                .format(Key::UploadConfirmFileTitle, &[("provider", provider)]),
+        };
+        let detail = match dialog.filehost {
+            Some(_) => self.i18n.format(
+                Key::UploadFilehostDetail,
+                &[
+                    ("name", &name),
+                    ("size", &dialog.attachment.size_text()),
+                    ("provider", provider),
+                    ("target", &self.upload_target_label(dialog.target)),
+                ],
+            ),
+            None => self.i18n.upload_confirm_detail(&name, provider),
+        };
+        Some([title, detail])
+    }
+
+    /// The conversation a draft belongs to, as the dialog names it:
+    /// `#channel (server)`, or the server for its own draft.
+    fn upload_target_label(&self, target: cayenchat_app::Selection) -> String {
+        let label = match target {
+            cayenchat_app::Selection::Channel(channel) => {
+                self.state.conversation(channel).map(|conversation| {
+                    let server = self.prompt_server_label(conversation.network);
+                    format!("{} ({server})", conversation.name)
+                })
+            }
+            cayenchat_app::Selection::Server(network) => Some(self.prompt_server_label(network)),
+            cayenchat_app::Selection::None => None,
+        };
+        display::shown_line(&label.unwrap_or_default(), Some(NAME_CHARS))
     }
 
     /// The lines saying what was chosen and what would be sent.
     pub(crate) fn upload_dialog_lines(&self) -> Option<[String; 2]> {
         let dialog = self.upload_dialog.as_ref()?;
-        let original = Self::image_description(dialog.original, dialog.attachment.bytes.len());
+        let length = match &dialog.attachment {
+            Outgoing::Image(image) => image.bytes.len(),
+            Outgoing::File(file) => usize::try_from(file.len).unwrap_or(usize::MAX),
+        };
+        let original = Self::image_description(dialog.original, length);
         let result = match (&dialog.ready, dialog.made) {
             (None, _) => self.i18n.text(Key::UploadDialogProcessing),
             (_, Some((dimensions, length))) => Self::image_description(dimensions, length),
@@ -496,7 +549,10 @@ impl ChatWindow {
             .as_ref()
             .filter(|filehost| filehost.needs_approval)
             .map(|_| self.i18n.text(Key::UploadFilehostFirstUse));
-        let metadata_button = dialog.filehost.as_ref().map(|_| {
+        let image = matches!(dialog.attachment, Outgoing::Image(_));
+        let metadata_note = (dialog.filehost.is_some() && !image)
+            .then(|| self.i18n.text(Key::UploadDialogMetadataNotApplied));
+        let metadata_button = dialog.filehost.as_ref().filter(|_| image).map(|_| {
             let state = self.i18n.text(if dialog.strip_metadata {
                 Key::On
             } else {
@@ -549,7 +605,10 @@ impl ChatWindow {
                                 .child(choice(Key::ImageJpegQuality, &dialog.qualities))
                         })
                         .when_some(metadata_button, |d, button| d.child(button))
-                        .child(div().child(self.i18n.text(Key::UploadDialogOnce)))
+                        .when_some(metadata_note, |d, note| d.child(div().child(note)))
+                        .when(image, |d| {
+                            d.child(div().child(self.i18n.text(Key::UploadDialogOnce)))
+                        })
                         .child(div().child(result))
                         .when_some(error, |d, error| {
                             d.child(div().text_color(theme.warning).child(error))

@@ -1,6 +1,6 @@
 # GPU backend の対応条件と再利用コスト（2026-12-11）
 
-Issue #1438（親 #1428 の 2/3）の記録。#1437 の PoC（`spec/translation-dynamic-backends-poc-2026-12-11.md`）を前提に、CPU・Metal・Vulkan・CUDA・ROCm/HIP の OS/arch 別の可否、別ビルドの module との ABI 互換条件、module の探索先と OS ごとの配置の制約、サイズとビルド時間、再配布条件、GPU 実機での検証手順をまとめる。CI workflow と配布構成は #1439 で決める。ここではどれも決めず、本番の workflow・配布物・`crates/` のコードも変えていない。
+Issue #1438（親 #1428 の 2/3）の記録。#1437 の PoC（`spec/translation-dynamic-backends-poc-2026-12-11.md`）を前提に、CPU・Metal・Vulkan・CUDA・ROCm/HIP の OS/arch 別の可否、別ビルドの module との ABI 互換条件、module の探索先と OS ごとの配置の制約、サイズとビルド時間、再配布条件、GPU 実機での検証手順をまとめる。CI と配布の設計は [`translation-gpu-ci-distribution-2026-12-11.md`](translation-gpu-ci-distribution-2026-12-11.md)（#1439）に記録した。本番の workflow・配布物・`crates/` のコードは変えていない。
 
 各項目には根拠を付ける。**実測**はこの環境で動かした結果、**コード読み**は固定版のソースを読んだ結果、**未検証**は実機・SDK がなく確かめていないものである。未測定の値は推測で埋めない。
 

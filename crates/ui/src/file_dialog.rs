@@ -208,8 +208,9 @@ fn confirm_unasked<V: FileDialogHost>(
 /// here, judged from the opened handle, not in the chooser or the path
 /// entry's check: those may be passed by or outdated by the time of writing
 /// (#1350). Links are followed. Unix opens with `O_NONBLOCK`, so a FIFO
-/// without a reader fails instead of waiting for one; it has no effect on
-/// writes to a regular file.
+/// without a reader fails instead of waiting for one, and one opened to read
+/// is refused instead of waiting for a writer (#1450); it has no effect on
+/// a regular file. Readers such as image attachments open through it too.
 pub(crate) fn open_regular(options: OpenOptions, path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     let options = {
@@ -220,7 +221,10 @@ pub(crate) fn open_regular(options: OpenOptions, path: &Path) -> io::Result<File
     };
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("Not a regular file"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Not a regular file",
+        ));
     }
     Ok(file)
 }
@@ -354,6 +358,30 @@ mod tests {
             assert_eq!(error.to_string(), "Not a regular file");
         }
         assert!(replace_file(directory.path(), b"x").is_err());
+    }
+
+    /// A file to read, such as an image attachment, swapped for a FIFO
+    /// without a writer after the reader's own check (#1450).
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_fifo_to_read_never_waits_for_a_writer() {
+        use std::os::unix::ffi::OsStrExt;
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a NUL-terminated string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut options = OpenOptions::new();
+            options.read(true);
+            let _ = sender.send(open_regular(options, &fifo).map(drop));
+        });
+        let error = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("opening waited for a writer")
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

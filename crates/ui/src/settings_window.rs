@@ -2550,9 +2550,16 @@ impl SettingsWindow {
         servers_changed: bool,
         cx: &mut Context<Self>,
     ) {
+        let device_changed =
+            previous.experimental.translation_device != saved.experimental.translation_device;
         let _ = self.owner.update(cx, |owner, window, cx| {
             owner.apply_settings_change(previous, saved, servers_changed, window, cx)
         });
+        // The row of the device in use (D122) was last drawn before the
+        // translator was given this choice, and the worker says nothing of it.
+        if device_changed {
+            cx.notify();
+        }
     }
 }
 

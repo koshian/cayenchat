@@ -54,7 +54,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | `LogList::sync` splices only rows whose sequences appeared or disappeared | `ui::log_list` | Measured row heights and scroll position survive appends, trims and channel switches. |
 | The four panes are separate views drawn with `AnyView::cached` | `ui` `ChatPane`, `ChatPanes` | A keystroke redraws only the window shell and the draft; a GPUI test (`typing_reuses_panes_and_new_messages_redraw_them`) asserts it. State changes that affect panes must `cx.notify()` the chat window. |
 | Message times stored as minutes (`TimeOfDay`); a retained `Message` is 64 bytes plus its sender and text | `model` | Smaller logs, one fewer allocation per line. |
-| QUIT/NICK republish rosters only for channels that contained the user; roster sort keys computed once per member | `irc-core` `RosterTracker`, `app` `sorted_members` | Large channels. |
+| Member changes are sent as deltas (the whole list only at the end of NAMES); a QUIT or NICK touches only the channels that listed the user; a delta is placed by binary search in the sorted list; roster sort keys computed once per member | `irc-core` `MemberTable`, `app` `member_joined` and the like, `sorted_members` | Large channels. |
 | Linux: bounded per-word shaping cache (swept every 128 lines, entries unused for four sweeps dropped). **Not applied since GPUI 0.3.12 (D094):** the cache key lacks the text direction | `vendor/gpui` (0.2.2 reference), see `PATCHES.md` | A channel switch does not reshape every newly visible line from scratch (issue #5). |
 | Image previews are requested only by channel-log rows being drawn; one application-wide `PreviewCache` bounds loads, queue, records and decoded bytes; loads run on GPUI's background executor | `media::cache`, `ui::previews` | Links are found once when a message's text is set (`app::links`); requesting, fetching and decoding image previews costs nothing until a row is on screen; nothing exists while previews are off (no timer, thread or HTTP agent). |
 | A preview reserves its full height only once the fetcher has confirmed an image (final 200 with an image type other than SVG); until then the row is a plain text link, with one status line once the load is slow (200 ms) or has failed (D110); rows whose height changes get only their own measured height replaced | `ui::previews`, `LogList::invalidate` | Images arriving do not move the scroll anchor, reset the list or relayout the history. |
@@ -77,17 +77,18 @@ Do not build a second mechanism for any of these; extend them instead.
 | IRC library outgoing queue | 1024 messages and 1 MiB | per connection | Vendored `irc` `client/queue.rs`; every send, automatic PONGs included, passes it. A full queue fails with `OutgoingQueueFull`, which ends the connection; the message is not queued and sent-message state (e.g. the channel list of a PART) is left unchanged. `QUIT` alone is always admitted (#678). |
 | Pasted lines (irc-core) | 100 lines per `send_lines` (one command); 4 sent at once, then one per 2 s; at most 228 waiting | per connection | The worker holds the rest and a timer runs only while some wait (like the CTCP AVATAR queries). A message typed meanwhile waits behind them to keep the order. Waiting lines are dropped when the link ends and not sent on the next connection. The rate follows irssi's default and keeps Excess Flood servers (IRCnet ircd, ratbox, hybrid) from cutting the link and fakelag servers (Ergo, solanum) from delaying PING replies (#629). |
 | WHOIS collection | 32 nicknames × 512 items | per connection | |
-| Rosters | 50,000 members and 16 MiB per channel, 100,000 members, 32 MiB and 2,000 channels per connection (bytes: nickname twice, user and host, 128 per entry) | per connection | Enforced by the vendored `irc` client where NAMES, JOIN and NICK add or lengthen a member (#677), from a ledger every list change updates in constant time. A user's access levels are a set (at most six), and a list that is replaced or shrinks gives back its capacity, so no retained memory scales with input that is not charged. Going over ends the connection with `ChannelListLimit` instead of showing an incomplete list. Only channels we joined are tracked; NAMES for others is ignored (#597). Kept in full three times: `irc`'s channel lists, `irc-core`'s `PresenceIndex` (see "Presence index"), and `app`'s sorted `members`; `RosterTracker` keeps only the members with a role (`ranked`). |
+| Rosters | 50,000 members and 16 MiB per channel, 100,000 members, 32 MiB and 2,000 channels per connection | per connection | Enforced by `irc-core`'s `MemberTable` (#1463), which counts members and bytes (128 plus the nickname twice per member, as the vendored ledger did, #677) per channel and in total as it adds them, NICK growth included. A list cut short is marked truncated and never taken for "alone" by the op regain. Going over leaves the member out of the list instead of ending the connection (the vendored `irc` client's ledger, #677, no longer tracks lists: its `channel-lists` feature is off). A member's roles are a bit set in one byte. A NAMES reply for a channel we did not join is ignored (#597). Kept in full three times: `irc-core`'s `MemberTable`, its `PresenceIndex` (see "Presence index"), and `app`'s sorted `members`. |
 | Per-selection UI state | none | per visited server/channel | `main_lists` (one `LogList` with measured heights) and one `TextInput` entity per conversation; cleared only when a connection is applied from settings (automatic reconnects keep them). |
 | Attachment | 32 MiB | one upload at a time | Upload only. |
+| FILEHOST file snapshot | 1 GiB on temporary storage, 4 KiB classification read | one file selection at a time | Selection only, off the UI thread; non-images are copied once and later streamed from the private snapshot. Images stay on the 32 MiB in-memory path. |
 | Shrinking an upload (D111) | one at a time, under the preview decode gate; ≤ 16384 px a side, ≤ 67 MP, decoded raster ≤ 256 MiB, which is also the decoder's allocation limit except for TIFF, given three times that (`Limits::own_file`) | process | Only for a picture over the asked longest side. See "Upload resize" below. |
-| Wayland clipboard read | 32 MiB and 5 s total; yields at most every 10 ms while waiting | one Paste | The synchronous read (Wayland's selection fallback and drag-and-drop file list) takes 32 MiB, 4 s without data and 5 s in total per pipe (#1142). Text and each supported image format share one deadline; nonblocking reads yield the background worker between readiness checks, and dropping/replacing the UI task drops the reader future and closes its pipe. |
+| Wayland clipboard read | 32 MiB and 5 s total; yields at most every 10 ms while waiting | one Paste | The synchronous read (Wayland's selection fallback and drag-and-drop file list) takes 32 MiB, 4 s without data and 5 s in total per pipe (#1142). Text, each supported image format and the file list (`text/uri-list`) share one deadline and byte limit; nonblocking reads yield the background worker between readiness checks, and dropping/replacing the UI task drops the reader future and closes its pipe. |
 | Preview loads in flight | 2 | application | Fetch plus decode; jobs started before previews were switched off still count until they return. |
 | Queued preview requests | 16, newest served first, oldest dropped | application | Requests come only from drawn rows; a dropped request is made again when its row is drawn. |
 | Preview records | 256 (ready, failed, queued and loading) | application | Least recently used ready or failed records go first; up to 4 waiting rows each. |
 | Ready thumbnails | 32 MiB charged, least recently used evicted | application | Each thumbnail is charged twice its BGRA bytes (the `RenderImage` copy and its GPU atlas tile); at the largest size (400×200) that is 640,000 bytes, so about 52 thumbnails. Evicted ones are removed from the atlas. |
 | Preview response | 8 MiB, 3 redirects, 5 s connect, 15 s total | per load | At most 16 MiB of response buffers at once (two loads). |
-| Preview decoding (PNG, JPEG, GIF, WebP, AVIF, BMP, ICO) | one at a time; ≤ 8192 px a side, ≤ 16.7 MP, decoder allocation ≤ 48 MiB | process | The decode gate covers decoder construction and header parsing as well as pixel decoding; one limited decoder supplies both dimensions and pixels. PNG iCCP/text metadata is discarded before decoding; its full input length is conservatively charged before making the filtered copy, and twice any eXIf length is charged because `png` keeps it twice under a limit fixed at construction, and the raster declared by IHDR is also taken off that limit (PNG only; a PNG not starting with a valid IHDR is rejected before stripping, and 512 KiB is kept aside for `png` buffers outside its limit, measured 283–299 KiB plain/Adam7 near the limit). The source raster and copy are charged before decoder intermediate buffers, including partial GIF frames, use the remaining budget. BMP and ICO (D018): BMP ignores `max_alloc` but allocates only the charged raster; ICO is reduced to its one chosen entry first (directory read once), a PNG entry going through the PNG handling above and a DIB entry being repacked with its copy charged. AVIF (D018, `avif.rs`, `rav1d` has no allocation limit): the sequence headers (primary and alpha item, each required to hold one header and one frame) are parsed first and the frame is refused unless an estimate (padded planes at their sample size and layout, the alpha item likewise with the primary planes held, 1 byte a pixel of working memory, two copies of the file) fits the budget, so 4096 × 4096 4:2:0 8-bit fits (measured peak 32 MiB, planes 24 MiB, working memory 0.6–0.7 B/px at 2048², 3000² and 4096²) and 4:4:4 10-bit (107 MiB) is refused up front; the picture is averaged straight down to the thumbnail with no full RGBA copy, film grain is off, one thread. Decoding 4096 × 4096 takes about 0.35 s (release, no assembly; plasma test image). TIFF is not previewed (nested JPEG strips escape the budget). Peaks are measured in `decode_allocations.rs`. The full image is freed once the thumbnail exists. |
+| Preview decoding (PNG, JPEG, GIF, WebP, AVIF, BMP, ICO) | one at a time; ≤ 8192 px a side, ≤ 16.7 MP, decoder allocation ≤ 48 MiB | process | The decode gate covers decoder construction and header parsing as well as pixel decoding; one limited decoder supplies both dimensions and pixels. PNG iCCP/text metadata is discarded before decoding; its full input length is conservatively charged before making the filtered copy, and twice any eXIf length is charged because `png` keeps it twice under a limit fixed at construction, and the raster declared by IHDR is also taken off that limit (PNG only; a PNG not starting with a valid IHDR is rejected before stripping, and 512 KiB is kept aside for `png` buffers outside its limit, measured 283–299 KiB plain/Adam7 near the limit). The source raster and copy are charged before decoder intermediate buffers, including partial GIF frames, use the remaining budget. BMP and ICO (D018): BMP ignores `max_alloc` but allocates only the charged raster; ICO is reduced to its one chosen entry first (directory read once), a PNG entry going through the PNG handling above and a DIB entry being repacked with its copy charged. AVIF (D018, `avif.rs`, `rav1d` has no allocation limit): the sequence headers (primary and alpha item, each required to hold one header and one frame) are parsed first and the frame is refused unless an estimate (padded planes at their sample size and layout, the alpha item likewise with the primary planes held, 1 byte a pixel of working memory, two copies of the file) fits the budget, so 4096 × 4096 4:2:0 8-bit fits (measured peak 32 MiB, planes 24 MiB, working memory 0.6–0.7 B/px at 2048², 3000² and 4096²) and 4:4:4 10-bit (107 MiB) is refused up front; the picture is averaged straight down to the thumbnail with no full RGBA copy, film grain is off, one thread. Decoding 4096 × 4096 takes about 0.35 s (release, no assembly; plasma test image). TIFF is not previewed (nested JPEG strips escape the budget). Peaks are measured in `decode_allocations.rs`. An image with alpha is shrunk with its colors multiplied by alpha, in place, so no buffer is added (#1296); `thumbnail` of an RGBA PNG (release, median of 15, background load present) took 4.2 → 6.1–6.8 ms at 1024² and 74 → 94–113 ms at 4096 × 3000, off the UI thread. The full image is freed once the thumbnail exists. |
 | Conversion of a chosen file for upload (HEIC/HEIF, BMP, TIFF; D109) | one at a time, under the preview decode gate; ≤ 16384 px a side, ≤ 67 MP, decoded raster ≤ 256 MiB (`Limits::own_file`); input file ≤ 32 MiB | process | Bounds for a local file the user chose, apart from the preview's, so that 24 MP (iPhone 15 and later) to 50 MP photos can be sent (#1325). Peaks exceed the raster: measured near these limits up to 229 MiB for BMP, 493 MiB for HEIC and 621 MiB for TIFF (#1399), so the limits were kept (#1401). See "Upload conversion memory and time" below. |
 | Preview retries | transient failures (network, 408/429/5xx) once more after 5 min; others never | per record | While the record is retained; redraws never retry. |
 | Avatar image retries (ui) | transient failures (same classification) every 5 min with no attempt limit; others never | per record | The failed avatar shows the default icon. A retry starts only when a visible row asks after the 5 minutes; one timer (none while nothing waits) redraws the avatar panes at the earliest due time so visible rows retry without input, and rows off screen cause no request. Ready images are never refreshed. A changed URL is a new record. |
@@ -174,9 +175,11 @@ long ASCII, Japanese, mixed text with a URL and a ~250-byte Japanese line.
 | S6 | After a second 30 s overload | idle (plateau check) |
 | S7 | Member list changes (only with `--churn-rate`, use a large `--members`) | JOIN and PART lines of extra users at that rate for 30 s, round-robin across channels |
 
-Every JOIN or PART republishes the whole roster of its channel (the worker
-sends `Event::Names`), so S7 with `--members 2000` measures the cost of a
-member list change in a large channel. The default baseline does not run it.
+Every JOIN or PART is one delta event (`Event::MemberJoined`, `MemberLeft`;
+the whole list is only sent at the end of NAMES), so S7 with `--members 2000`
+measures the cost of a member list change in a large channel. Before #1463 each
+change republished the whole roster (`Event::Names`). The default baseline does
+not run it.
 
 Input and channel switching are timed by the UI test, not the runner: 10
 channels with 50 members, 2,000 incoming lines per channel (each with its wire
@@ -852,9 +855,34 @@ Changes, measured in three alternating runs each:
   (master `9fe0f66` against `d660222`, headless UI test). `roster_2000` (one
   roster per batch) and the other steps stayed within noise.
 
-Not done before 1.0: the worker still builds a whole roster per change.
-Sending membership changes instead of rosters belongs with replacing the
-`irc` client's roster (#266), so it is not built twice.
+Then the worker still built a whole roster per change; membership changes
+are sent as deltas since #1463 (see "Member deltas instead of rosters").
+
+## Member deltas instead of rosters (2026-12-12, #1463)
+
+The worker keeps the member lists itself (`MemberTable`) and sends JOIN, PART,
+KICK, QUIT, NICK and MODE as one small event each; the whole list goes out
+only at the end of NAMES. The `irc` client no longer builds channel lists (its
+`channel-lists` feature is off), so there is one copy less in the worker.
+Measured against `4739be9d` (parent) in the Linux x86_64 container under Xvfb
+(not a visible desktop window, so CPU is only comparable between these builds),
+both `cargo build --release --locked -p cayenchat-ui`, three alternating runs
+each:
+
+```sh
+run_baseline.py --runs 1 --load-only --channels 3 --members 2000 --history 200 --churn-rate 100
+```
+
+| CPU % | S2 idle | S4a flood | S7 member churn |
+|---|---|---|---|
+| parent | 0.69, 0.62, 0.55 | 108.7, 109.2, 109.6 | 123.6, 124.2, 123.0 |
+| branch | 0.55, 0.65, 0.69 | 107.0, 106.1, 109.0 | 106.5, 104.1, 107.2 |
+
+S2 and S4a are the same within the spread; S7 fell by about 17 points (about
+14 %), which is the cost of republishing 2,000-member rosters 100 times a
+second. In this container the S4a/S7 level is much higher than the 2026-10-09
+figures above (a different machine and run order after the flood scenarios),
+so only the difference is meaningful. RSS stayed at 189–191 MiB.
 
 ## Mentions and keywords once per message (2026-10-09, PR #255)
 
@@ -1063,9 +1091,6 @@ Observed while measuring; each is a separate task if pursued:
 - Format wire diagnostics lazily.
 - Make the combined log rebuild incremental (the heap merge already
   bounds it by the rows shown; an incremental update would avoid it too).
-- Send roster deltas instead of full NAMES snapshots on JOIN/PART in large
-  channels (#266; the duplicate copies were removed, see "Member list
-  changes in large channels").
 - Drop per-conversation UI state (`main_lists`, draft inputs without text)
   for conversations that were parted and are no longer shown.
 

@@ -10,6 +10,7 @@ mod ctcp;
 mod ecdsa;
 mod echo;
 mod history;
+mod members;
 mod metadata;
 mod modes;
 mod peer_avatar;
@@ -33,6 +34,7 @@ pub use history::{
     HISTORY_LIMIT, HistoryMessage, HistoryResume, MAX_HISTORY_LINES, MessageReference,
     OlderHistoryStatus,
 };
+pub use members::Role;
 pub use metadata::{AvatarRequestFailure, MAX_PUBLISHED_AVATAR_BYTES, publishable_avatar};
 pub use modes::MemberMode;
 pub use peer_avatar::shareable as shareable_avatar;
@@ -40,7 +42,7 @@ pub use regain::OpRegainStatus;
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     fmt,
     hash::{BuildHasher as _, Hasher as _},
     ops::ControlFlow,
@@ -62,7 +64,6 @@ pub use irc::proto::charsets::{is_credential_service, is_credential_target};
 use irc::{
     client::{
         ClientStream,
-        data::user::AccessLevel,
         prelude::{Client, Config},
     },
     proto::{
@@ -778,16 +779,32 @@ impl NickLenCache {
     }
 }
 
-/// The `NICKLEN` a RPL_ISUPPORT line announces; `-NICKLEN` withdraws it
-/// (`Some(0)`). An unparsable value is ignored.
-fn advertised_nicklen(message: &IrcMessage) -> Option<usize> {
+/// The tokens of an `RPL_ISUPPORT` line: the parameters between our nickname
+/// and the trailing description, which is free text even when it looks like
+/// a token. `None` for other lines.
+///
+/// Only the description's parameter boundary is taken from the parser. With 13
+/// tokens, or repeated spaces, it leaves spaces or several words, our
+/// nickname among them, in one parameter, so the rest is split into words
+/// again before the nickname is dropped.
+fn isupport_tokens(message: &IrcMessage) -> Option<impl Iterator<Item = &str>> {
     let IrcCommand::Response(Response::RPL_ISUPPORT, args) = &message.command else {
         return None;
     };
-    // The first argument is our nickname, the last the trailing text.
-    args.iter()
-        .skip(1)
-        .flat_map(|arg| arg.split_whitespace())
+    Some(
+        args.split_last()
+            .map_or(&[][..], |(_description, params)| params)
+            .iter()
+            .flat_map(|arg| arg.split(' '))
+            .filter(|word| !word.is_empty())
+            .skip(1),
+    )
+}
+
+/// The `NICKLEN` a RPL_ISUPPORT line announces; `-NICKLEN` withdraws it
+/// (`Some(0)`). An unparsable value is ignored.
+fn advertised_nicklen(message: &IrcMessage) -> Option<usize> {
+    isupport_tokens(message)?
         .filter_map(|token| {
             if token.eq_ignore_ascii_case("-NICKLEN") {
                 Some(0)
@@ -798,7 +815,7 @@ fn advertised_nicklen(message: &IrcMessage) -> Option<usize> {
                     .flatten()
             }
         })
-        .next_back()
+        .last()
 }
 
 /// The channel-name comparison a RPL_ISUPPORT line sets: `CASEMAPPING=<name>`,
@@ -832,14 +849,7 @@ struct FileHostUpdate {
 }
 
 fn advertised_filehost(message: &IrcMessage) -> Option<FileHostUpdate> {
-    let IrcCommand::Response(Response::RPL_ISUPPORT, args) = &message.command else {
-        return None;
-    };
-    // Only the parameters between our nickname and the trailing description
-    // are tokens; the description is free text that may mention one.
-    let tokens = args
-        .get(1..args.len().saturating_sub(1))
-        .unwrap_or_default();
+    let tokens = isupport_tokens(message)?;
     let (mut draft, mut soju) = (None, None);
     for token in tokens {
         let (raw_name, value) = token.split_once('=').unwrap_or((token, ""));
@@ -889,8 +899,7 @@ impl FileHostState {
 }
 
 fn requires_utf8(message: &IrcMessage) -> bool {
-    matches!(&message.command, IrcCommand::Response(Response::RPL_ISUPPORT, args)
-        if args.iter().any(|arg| arg.split_whitespace().any(|token| token == "UTF8ONLY")))
+    isupport_tokens(message).is_some_and(|mut tokens| tokens.any(|token| token == "UTF8ONLY"))
 }
 
 /// Whether a name is a supported channel target, including IRCnet safe channels.
@@ -1054,9 +1063,36 @@ pub enum Event {
         nickname: String,
         reason: Option<String>,
     },
+    /// Every member of a channel we joined, as `<prefix><nickname>` with the
+    /// highest role's prefix. Sent once, at the end of a NAMES reply; the
+    /// changes after it come as [`Event::MemberJoined`], [`Event::MemberLeft`],
+    /// [`Event::MemberRenamed`] and [`Event::MemberRole`].
     Names {
         channel: String,
         users: Vec<String>,
+    },
+    /// Another user joined `channel`, with no role.
+    MemberJoined {
+        channel: String,
+        nickname: String,
+    },
+    /// A member left `channel` (PART, KICK or QUIT), named as the list had
+    /// them.
+    MemberLeft {
+        channel: String,
+        nickname: String,
+    },
+    /// A member of `channel` changed nickname; the role stays with them.
+    MemberRenamed {
+        channel: String,
+        from: String,
+        to: String,
+    },
+    /// A member's highest role in `channel` is now `role`.
+    MemberRole {
+        channel: String,
+        nickname: String,
+        role: Role,
     },
     /// What is known about a user we share a channel with (opt-in "user
     /// accounts"): their services account (`None`: not logged in or not
@@ -1273,10 +1309,12 @@ pub enum ChannelActivityKind {
         to: String,
     },
     ModeChanged {
-        /// The display text; arguments may be hidden or wrongly paired.
+        /// The display text in the received form (`+ooo a b c`); every
+        /// argument is hidden when a channel key is set or cleared.
         modes: String,
         /// The `+o`/`-o`/`+v`/`-v` changes whose targets are certain; empty
-        /// when the mode string cannot be paired with its arguments.
+        /// when the mode string cannot be paired with its arguments by the
+        /// server's `CHANMODES` and `PREFIX`.
         privileges: Vec<PrivilegeChange>,
         /// Inside an IRCv3 history batch.
         replayed: bool,
@@ -1468,91 +1506,77 @@ async fn diagnostic(events: &EventSender, started: Instant, message: impl Into<S
 
 const REDACTED_KEY: &str = "[redacted]";
 
-/// `modes` with every argument hidden when they set or clear a channel key.
-/// The parser pairs arguments with modes by its own table (a `-l` takes one),
-/// so in `-l+k key` the key lands on the limit; hiding only the key's own
-/// argument cannot be trusted.
-fn redact_key_modes(modes: &[Mode<ChannelMode>]) -> Vec<Mode<ChannelMode>> {
-    if !modes.iter().any(|mode| {
+/// The words of a `MODE` after the channel, as received: `+ooo a b c`, not
+/// the parser's `+o+o+o a b c`. When a mode sets or clears a channel key every
+/// argument is hidden: which one is the key depends on the server's
+/// `CHANMODES`, and the parser pairs by its own table (in `-l+k key` the key
+/// lands on the limit), so hiding only the key's own argument cannot be
+/// trusted. Transcript and display share this, so neither shows a key.
+fn mode_words(modes: &[Mode<ChannelMode>]) -> Vec<String> {
+    let hide = modes.iter().any(|mode| {
         matches!(
             mode,
             Mode::Plus(ChannelMode::Key, _) | Mode::Minus(ChannelMode::Key, _)
         )
-    }) {
-        return modes.to_vec();
+    });
+    let mut letters = String::new();
+    let mut sign = None;
+    let mut arguments = Vec::new();
+    for mode in modes {
+        if let Mode::Extra(argument) = mode {
+            arguments.push(if hide {
+                REDACTED_KEY.to_owned()
+            } else {
+                argument.clone()
+            });
+            continue;
+        }
+        let (new_sign, mode, argument) = match mode {
+            Mode::Plus(mode, argument) => (Some('+'), mode, argument),
+            Mode::Minus(mode, argument) => (Some('-'), mode, argument),
+            Mode::NoPrefix(mode) => (None, mode, &None),
+            Mode::Extra(_) => continue,
+        };
+        if new_sign != sign || new_sign.is_none() {
+            letters.extend(new_sign);
+            sign = new_sign;
+        }
+        letters.push_str(&mode.to_string());
+        arguments.extend(argument.as_ref().map(|argument| {
+            if hide {
+                REDACTED_KEY.to_owned()
+            } else {
+                argument.clone()
+            }
+        }));
     }
-    modes
-        .iter()
-        .map(|mode| match mode {
-            Mode::Plus(m, Some(_)) => Mode::Plus(m.clone(), Some(REDACTED_KEY.into())),
-            Mode::Minus(m, Some(_)) => Mode::Minus(m.clone(), Some(REDACTED_KEY.into())),
-            other => other.clone(),
-        })
-        .collect()
+    if letters.is_empty() {
+        return Vec::new();
+    }
+    let mut words = vec![letters];
+    words.extend(arguments);
+    words
 }
 
 /// The operator and voice changes of a `MODE`, for the conversation log.
 ///
-/// The parser pairs arguments with modes by its own table, which is wrong
-/// for a `-l` (no argument) and unknown for other letters, so the arguments
-/// it consumed (in order) are paired again here. Only modes whose argument
-/// count is the same on every server are understood; any other letter, a
-/// missing argument or an argument left over makes the whole line
-/// untrusted and yields nothing. `h`, `a` and `q` mean different things per
-/// server (`PREFIX`), so they are not privileges here.
-fn privilege_changes(modes: &[Mode<ChannelMode>]) -> Vec<PrivilegeChange> {
-    let mut flags = Vec::new();
-    let mut arguments = Vec::new();
-    for mode in modes {
-        let (granted, mode, argument) = match mode {
-            Mode::Plus(mode, argument) => (true, mode, argument),
-            Mode::Minus(mode, argument) => (false, mode, argument),
-            Mode::NoPrefix(_) => return Vec::new(),
-        };
-        flags.push((granted, mode));
-        arguments.extend(argument);
-    }
-    let mut arguments = arguments.into_iter();
-    let mut changes = Vec::new();
-    for (granted, mode) in flags {
-        let takes_argument = match mode {
-            ChannelMode::Oper
-            | ChannelMode::Voice
-            | ChannelMode::Ban
-            | ChannelMode::Exception
-            | ChannelMode::InviteException
-            | ChannelMode::Key => true,
-            ChannelMode::Limit => granted,
-            ChannelMode::InviteOnly
-            | ChannelMode::Moderated
-            | ChannelMode::RegisteredOnly
-            | ChannelMode::Secret
-            | ChannelMode::ProtectedTopic
-            | ChannelMode::NoExternalMessages => false,
-            _ => return Vec::new(),
-        };
-        let target = if takes_argument {
-            match arguments.next() {
-                Some(target) => Some(target),
-                None => return Vec::new(),
-            }
-        } else {
-            None
-        };
-        if let (ChannelMode::Oper | ChannelMode::Voice, Some(target)) = (mode, target)
-            && !target.is_empty()
-        {
-            changes.push(PrivilegeChange {
-                granted,
-                mode: if *mode == ChannelMode::Oper { 'o' } else { 'v' },
-                target: target.clone(),
-            });
-        }
-    }
-    if arguments.next().is_some() {
-        return Vec::new();
-    }
+/// `changes` comes from [`chanmodes::ChannelModes::changes`], which pairs the
+/// arguments by the server's `CHANMODES` and `PREFIX`; a line it could not
+/// understand yields nothing. `h`, `a` and `q` mean different things per
+/// server, so only `o` and `v` are privileges here.
+fn privilege_changes(changes: Option<Vec<chanmodes::ModeChange>>) -> Vec<PrivilegeChange> {
     changes
+        .into_iter()
+        .flatten()
+        .filter_map(|change| match (change.letter, change.argument) {
+            (mode @ ('o' | 'v'), Some(target)) if !target.is_empty() => Some(PrivilegeChange {
+                granted: change.granted,
+                mode,
+                target,
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Mode arguments as separate words (`MODE` after the target, or
@@ -1572,7 +1596,9 @@ fn redact_mode_words(words: &[String]) -> Option<Vec<String>> {
 fn without_channel_key(message: &IrcMessage) -> Option<IrcMessage> {
     let command = match &message.command {
         IrcCommand::ChannelMODE(channel, modes) => {
-            IrcCommand::ChannelMODE(channel.clone(), redact_key_modes(modes))
+            let mut words = vec![channel.clone()];
+            words.extend(mode_words(modes));
+            IrcCommand::Raw("MODE".into(), words)
         }
         IrcCommand::Raw(verb, args)
             if verb.eq_ignore_ascii_case("MODE")
@@ -1823,14 +1849,6 @@ fn error_chain(error: &dyn std::error::Error) -> String {
         source = next.source();
     }
     result
-}
-
-/// Whether we are in `channel`, under IRC case mapping. The library's channel
-/// list is copied only when this is asked, not for every message.
-fn is_joined(client: &Client, casemapping: CaseMapping, channel: &str) -> bool {
-    client
-        .list_channels()
-        .is_some_and(|joined| joined.iter().any(|name| casemapping.same(name, channel)))
 }
 
 fn stream_error_detail(error: &irc::error::Error) -> String {
@@ -4231,7 +4249,7 @@ impl Worker {
         {
             self.casemapping = announced;
             self.charsets.rekey(announced);
-            self.roster.presence.rekey(announced);
+            self.roster.rekey(announced);
             self.accounts.rekey(announced);
             self.channel_modes.rekey(announced);
             self.regain.rekey(announced);
@@ -4302,7 +4320,7 @@ impl Worker {
         // Enabled after registration (CAP NEW): the channels
         // already joined get their history too.
         if history_started && self.registered {
-            for channel in self.client.list_channels().unwrap_or_default() {
+            for channel in self.roster.members.channel_names() {
                 if let Some(note) = self.history.enqueue(self.casemapping, &channel) {
                     self.note(note).await;
                 }
@@ -4393,7 +4411,7 @@ impl Worker {
                 message,
                 tokio::time::Instant::now(),
                 &self.current_nick,
-                |channel| is_joined(&self.client, self.casemapping, channel),
+                |channel| self.roster.members.is_joined(channel),
             );
             if let Some(handled) = handled {
                 for note in handled.notes {
@@ -4538,9 +4556,9 @@ impl Worker {
         );
         let mut regain_steps = Vec::new();
         let translated = translate_message(
-            &self.client,
             &mut self.roster,
             &mut self.replay,
+            &self.channel_modes,
             self.casemapping,
             &self.current_nick,
             message,
@@ -4598,13 +4616,15 @@ impl Worker {
                 }
                 Event::Parted { channel } => regain_steps.extend(self.regain.parted(channel)),
                 Event::Topic { channel, topic, .. } => self.regain.topic(channel, topic),
-                Event::Names { channel, users } => regain_steps.extend(self.regain.roster(
-                    channel,
-                    users,
-                    &self.current_nick,
-                    names_end,
-                    tokio::time::Instant::now(),
-                )),
+                Event::Names { channel, .. } => {
+                    regain_steps.extend(self.regain_summary(channel, names_end))
+                }
+                Event::MemberJoined { channel, .. }
+                | Event::MemberLeft { channel, .. }
+                | Event::MemberRenamed { channel, .. }
+                | Event::MemberRole { channel, .. } => {
+                    regain_steps.extend(self.regain_summary(channel, false))
+                }
                 Event::ChannelActivity {
                     channel,
                     kind: ChannelActivityKind::JoinFailed { .. },
@@ -4648,6 +4668,16 @@ impl Worker {
             self.send_next_history().await?;
         }
         ControlFlow::Continue(())
+    }
+
+    /// Tells the regain logic how big `channel`'s roster is and what we are
+    /// in it.
+    fn regain_summary(&mut self, channel: &str, complete: bool) -> Vec<regain::Step> {
+        let Some(summary) = self.roster.members.summary(channel, &self.current_nick) else {
+            return Vec::new();
+        };
+        self.regain
+            .summary(channel, summary, complete, tokio::time::Instant::now())
     }
 
     /// Acts on what the settled channels, or a timed-out attempt, call for.
@@ -4824,7 +4854,7 @@ impl Worker {
 
     async fn on_metadata_deadline(&mut self) -> Flow {
         let handled = self.metadata.tick(tokio::time::Instant::now(), |channel| {
-            is_joined(&self.client, self.casemapping, channel)
+            self.roster.members.is_joined(channel)
         });
         for command in handled.send {
             let message = IrcMessage::from(command);
@@ -4998,62 +5028,150 @@ fn display_nickname(member: &str) -> &str {
     member.trim_start_matches(['~', '&', '@', '%', '+'])
 }
 
+/// Who is in the joined channels: the members with their roles
+/// (`members`) and the per-user index the other trackers ask (`presence`).
+/// Both follow the server's lines through [`RosterTracker::apply`].
 #[derive(Default)]
 struct RosterTracker {
-    /// The members with a role prefix (`@nick`) in each channel's last
-    /// published roster, so a NICK change can carry the role over. Members
-    /// without a role are not kept: large channels republish on every
-    /// change, and most of their members have none.
-    ranked: HashMap<String, Vec<String>>,
+    members: members::MemberTable,
     presence: presence::PresenceIndex,
-    renamed_roles: HashMap<(String, String), char>,
 }
 
 impl RosterTracker {
-    fn rename(&mut self, channels: &[String], old_nick: &str, new_nick: &str) {
-        for channel in channels {
-            let old_key = (channel.clone(), old_nick.to_lowercase());
-            let role = self.renamed_roles.remove(&old_key).or_else(|| {
-                self.ranked.get(channel).and_then(|members| {
-                    members
-                        .iter()
-                        .find(|member| display_nickname(member).eq_ignore_ascii_case(old_nick))
-                        .and_then(|member| member.chars().next())
-                        .filter(|prefix| "~&@%+".contains(*prefix))
-                })
-            });
-            if let Some(role) = role {
-                self.renamed_roles
-                    .insert((channel.clone(), new_nick.to_lowercase()), role);
+    fn rekey(&mut self, mapping: CaseMapping) {
+        self.members.rekey(mapping);
+        self.presence.rekey(mapping);
+    }
+
+    /// Applies `message` and returns what changed in the member lists.
+    /// Called after the trackers that need the membership as it was before
+    /// the line have looked at it.
+    fn apply(
+        &mut self,
+        message: &IrcMessage,
+        channel_modes: &chanmodes::ChannelModes,
+        is_own: impl Fn(&str) -> bool,
+    ) -> Vec<Event> {
+        let actor = message.source_nickname();
+        match &message.command {
+            IrcCommand::JOIN(channel, _, _) => match actor {
+                Some(actor) if is_own(actor) => {
+                    self.members.own_join(channel);
+                    self.presence.remove_channel(channel);
+                    Vec::new()
+                }
+                Some(actor) if self.members.join(channel, actor) => {
+                    self.presence.join(channel, actor);
+                    vec![Event::MemberJoined {
+                        channel: channel.clone(),
+                        nickname: actor.to_owned(),
+                    }]
+                }
+                _ => Vec::new(),
+            },
+            IrcCommand::PART(channel, _) => match actor {
+                Some(actor) if is_own(actor) => {
+                    self.forget_channel(channel);
+                    Vec::new()
+                }
+                Some(actor) => self.left(channel, actor),
+                None => Vec::new(),
+            },
+            IrcCommand::KICK(channel, nickname, _) => {
+                if is_own(nickname) {
+                    self.forget_channel(channel);
+                    Vec::new()
+                } else {
+                    self.left(channel, nickname)
+                }
             }
+            IrcCommand::QUIT(_) => {
+                let Some(actor) = actor else {
+                    return Vec::new();
+                };
+                self.presence.quit(actor);
+                self.members
+                    .quit(actor)
+                    .into_iter()
+                    .map(|(channel, nickname)| Event::MemberLeft { channel, nickname })
+                    .collect()
+            }
+            IrcCommand::NICK(new_nick) => {
+                let Some(actor) = actor else {
+                    return Vec::new();
+                };
+                self.presence.rename(actor, new_nick);
+                self.members
+                    .rename(actor, new_nick)
+                    .into_iter()
+                    .flat_map(|renamed| {
+                        let renamed_event = Event::MemberRenamed {
+                            channel: renamed.channel.clone(),
+                            from: renamed.from,
+                            to: new_nick.clone(),
+                        };
+                        // Left out of the list for a limit: gone for the app too.
+                        let dropped = (!renamed.kept).then(|| Event::MemberLeft {
+                            channel: renamed.channel,
+                            nickname: new_nick.clone(),
+                        });
+                        std::iter::once(renamed_event).chain(dropped)
+                    })
+                    .collect()
+            }
+            IrcCommand::ChannelMODE(channel, modes) => {
+                let Some(changes) = channel_modes.changes(modes) else {
+                    return Vec::new();
+                };
+                self.members
+                    .mode(channel, &changes)
+                    .into_iter()
+                    .map(|change| Event::MemberRole {
+                        channel: channel.clone(),
+                        nickname: change.nickname,
+                        role: change.role,
+                    })
+                    .collect()
+            }
+            IrcCommand::Response(Response::RPL_NAMREPLY, args) if args.len() == 4 => {
+                self.members.names_reply(&args[2], &args[3]);
+                Vec::new()
+            }
+            IrcCommand::Response(Response::RPL_ENDOFNAMES, args) => {
+                let Some(channel) = args.iter().find(|arg| valid_channel(arg)) else {
+                    return Vec::new();
+                };
+                // Only a channel we joined has a list, so an arbitrary
+                // end-of-NAMES cannot grow the tables.
+                let Some(users) = self.members.names_end(channel) else {
+                    return Vec::new();
+                };
+                self.presence.replace_channel(channel, &users);
+                vec![Event::Names {
+                    channel: channel.clone(),
+                    users,
+                }]
+            }
+            _ => Vec::new(),
         }
     }
 
-    fn clear_mode_targets(&mut self, channel: &str, modes: &[Mode<irc::proto::mode::ChannelMode>]) {
-        for mode in modes {
-            if let Mode::Plus(_, Some(nickname)) | Mode::Minus(_, Some(nickname)) = mode {
-                self.renamed_roles
-                    .remove(&(channel.to_owned(), nickname.to_lowercase()));
+    fn left(&mut self, channel: &str, nickname: &str) -> Vec<Event> {
+        match self.members.part(channel, nickname) {
+            Some(listed) => {
+                self.presence.part(channel, nickname);
+                vec![Event::MemberLeft {
+                    channel: channel.to_owned(),
+                    nickname: listed,
+                }]
             }
+            None => Vec::new(),
         }
-    }
-
-    /// Uses the snapshot published before the current message, because the
-    /// library has already removed a quitting user from its own roster.
-    fn had_member(&self, channel: &str, nickname: &str) -> bool {
-        self.presence.in_channel(channel, nickname)
     }
 
     fn forget_channel(&mut self, channel: &str) {
-        self.ranked.remove(channel);
+        self.members.forget_channel(channel);
         self.presence.remove_channel(channel);
-        self.renamed_roles
-            .retain(|(known_channel, _), _| known_channel != channel);
-    }
-
-    fn accept_names(&mut self, channel: &str) {
-        self.renamed_roles
-            .retain(|(known_channel, _), _| known_channel != channel);
     }
 }
 
@@ -5177,72 +5295,6 @@ fn topic_event(message: &IrcMessage, server_time: Option<SystemTime>) -> Option<
     })
 }
 
-/// The roster event for `channel`, or `None` when the library has no list for
-/// it: it keeps one only for channels we joined, so NAMES for any other
-/// channel is ignored.
-fn names_snapshot(client: &Client, roster: &mut RosterTracker, channel: &str) -> Option<Event> {
-    let tracked = client.list_users(channel)?;
-    let mut users: Vec<String> = tracked
-        .iter()
-        // Servers may pad NAMES with extra spaces, which the client library
-        // splits into users without a nickname.
-        .filter(|user| !user.get_nickname().is_empty())
-        .map(|user| {
-            let prefix = match user.highest_access_level() {
-                AccessLevel::Owner => "~",
-                AccessLevel::Admin => "&",
-                AccessLevel::Oper => "@",
-                AccessLevel::HalfOp => "%",
-                AccessLevel::Voice => "+",
-                AccessLevel::Member => "",
-            };
-            format!("{prefix}{}", user.get_nickname())
-        })
-        .collect();
-    // The vendored `irc` rebuilds the list on a repeated NAMES reply and keeps
-    // one entry per nickname (#597; our own KICK drops it, #342). This keeps
-    // the last entry per nickname as well, under the casemapping-insensitive
-    // comparison the library does not do.
-    let mut seen = HashSet::new();
-    users.reverse();
-    users.retain(|user| seen.insert(display_nickname(user).to_lowercase()));
-    users.reverse();
-    let has_renamed_roles = roster
-        .renamed_roles
-        .keys()
-        .any(|(known_channel, _)| known_channel == channel);
-    if has_renamed_roles {
-        for user in &mut users {
-            let nickname = display_nickname(user).to_owned();
-            if let Some(prefix) = roster
-                .renamed_roles
-                .get(&(channel.to_owned(), nickname.to_lowercase()))
-            {
-                *user = format!("{prefix}{nickname}");
-            }
-        }
-    }
-    roster.renamed_roles.retain(|(known_channel, nickname), _| {
-        known_channel != channel
-            || users
-                .iter()
-                .any(|user| display_nickname(user).eq_ignore_ascii_case(nickname))
-    });
-    // The library lists only channels we joined (its list starts at our own
-    // JOIN), so arbitrary end-of-NAMES replies cannot grow the roster cache.
-    roster.presence.replace_channel(channel, &users);
-    let ranked = users
-        .iter()
-        .filter(|user| display_nickname(user).len() < user.len());
-    roster
-        .ranked
-        .insert(channel.to_owned(), ranked.cloned().collect());
-    Some(Event::Names {
-        channel: channel.to_owned(),
-        users,
-    })
-}
-
 /// Translates a user's PRIVMSG or NOTICE addressed to `current_nick`.
 fn private_message(
     mapping: CaseMapping,
@@ -5296,9 +5348,9 @@ fn private_message(
 
 #[allow(clippy::too_many_arguments)]
 fn translate_message(
-    client: &Client,
     roster: &mut RosterTracker,
     replay: &mut replay::ReplayTracker,
+    channel_modes: &chanmodes::ChannelModes,
     casemapping: CaseMapping,
     current_nick: &str,
     message: IrcMessage,
@@ -5378,12 +5430,8 @@ fn translate_message(
             channel: channel.clone(),
             actor: actor.clone().unwrap_or_else(|| "server".into()),
             kind: ChannelActivityKind::ModeChanged {
-                modes: redact_key_modes(modes)
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                privileges: privilege_changes(modes),
+                modes: mode_words(modes).join(" "),
+                privileges: privilege_changes(channel_modes.changes(modes)),
                 // Only a history batch: a server's own live line has no
                 // user mask but is not a replay.
                 replayed: replay.in_history_batch(&message),
@@ -5392,58 +5440,17 @@ fn translate_message(
         }),
         _ => None,
     };
-    let changed_channels = match &message.command {
-        IrcCommand::JOIN(channel, _, _) | IrcCommand::ChannelMODE(channel, _) => {
-            vec![channel.clone()]
-        }
-        IrcCommand::PART(channel, _) if !own_source => {
-            vec![channel.clone()]
-        }
-        IrcCommand::KICK(channel, nickname, _) if !is_own(nickname) => {
-            vec![channel.clone()]
-        }
-        // Only rosters that contained the user change; republishing every
-        // joined channel on each QUIT or NICK made netsplits costly.
-        IrcCommand::QUIT(_) | IrcCommand::NICK(_) => {
-            let nickname = message.source_nickname().unwrap_or("");
-            client
-                .list_channels()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|channel| roster.had_member(channel, nickname))
-                .collect()
-        }
-        _ => Vec::new(),
-    };
-    match &message.command {
-        IrcCommand::NICK(new_nick) => {
-            let channels = client.list_channels().unwrap_or_default();
-            let old_nick = message.source_nickname().unwrap_or("");
-            roster.rename(&channels, old_nick, new_nick);
-            roster.presence.rename(old_nick, new_nick);
-        }
-        IrcCommand::QUIT(_) => {
-            roster
-                .presence
-                .quit(message.source_nickname().unwrap_or(""));
-        }
-        IrcCommand::ChannelMODE(channel, modes) => roster.clear_mode_targets(channel, modes),
-        IrcCommand::PART(channel, _) if own_source => {
-            roster.forget_channel(channel);
-        }
-        IrcCommand::KICK(channel, nickname, _) if is_own(nickname) => {
-            roster.forget_channel(channel);
-            // The library compares the kicked nickname with plain ASCII case
-            // folding and misses `nick{1}` for `nick[1]` under rfc1459.
-            client.forget_channel_list(channel);
-        }
-        IrcCommand::Response(Response::RPL_ENDOFNAMES, args) => {
-            if let Some(channel) = args.iter().find(|arg| valid_channel(arg)) {
-                roster.accept_names(channel);
+    let member_events = roster.apply(&message, channel_modes, is_own);
+    // The channels a QUIT or NICK changed: only those that listed the user.
+    let changed_channels: Vec<String> = member_events
+        .iter()
+        .filter_map(|event| match event {
+            Event::MemberLeft { channel, .. } | Event::MemberRenamed { channel, .. } => {
+                Some(channel.clone())
             }
-        }
-        _ => {}
-    }
+            _ => None,
+        })
+        .collect();
     let replayed = replay.replayed(&message);
     if let Some(private) =
         private_message(casemapping, &message, current_nick, replayed, server_time)
@@ -5502,14 +5509,8 @@ fn translate_message(
                 replayed,
             }]
         }
-        IrcCommand::Response(Response::RPL_ENDOFNAMES, args) => {
-            let Some(channel) = args.iter().find(|arg| valid_channel(arg)) else {
-                return Vec::new();
-            };
-            names_snapshot(client, roster, channel)
-                .into_iter()
-                .collect()
-        }
+        // The member list comes from `RosterTracker::apply` below.
+        IrcCommand::Response(Response::RPL_ENDOFNAMES, _) => Vec::new(),
         _ => {
             let mut events = topic_event(&message, server_time)
                 .into_iter()
@@ -5560,11 +5561,7 @@ fn translate_message(
                 }),
         );
     }
-    translated.extend(
-        changed_channels
-            .iter()
-            .filter_map(|channel| names_snapshot(client, roster, channel)),
-    );
+    translated.extend(member_events);
     translated
 }
 

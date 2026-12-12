@@ -221,6 +221,29 @@ the host as U+FFFD: `filename*` carries UTF-8 only. When on, `strip::strip_metad
 removes metadata from supported formats, converts BMP/TIFF using the bounded
 `media` decoder, and refuses unsupported or malformed formats before the
 request. FILEHOST uploads do not use the ImgBB resize settings.
+A file that is not an image (#1397) goes only to FILEHOST, whenever the draft's
+connection has one, whatever the image preference: images are classified and
+read into memory under `MAX_ATTACHMENT_BYTES`; larger images are refused. A
+non-image is copied at selection, up to `MAX_FILE_BYTES`, to an unlinked
+private temporary file; the snapshot is classified and later streamed so the
+confirmed content cannot change (a short copy is an error). The initial
+classification reads at most `SNIFF_BYTES`, and a changed source that becomes
+an image during copying is sent through the image path, where the image size
+limit still applies. No image is sent as a file to skip metadata removal.
+`ExternalUploader::upload_file` streams a non-image with
+`post_filehost_file`: the original name, `application/octet-stream`, its
+snapshot length as `Content-Length`, up to `MAX_FILE_BYTES` (1 GiB, a local
+guard; a 413 reply is reported as the host's size refusal). The body has a
+send time that grows with its length instead of the two-minute overall limit
+images keep, a 60-second limit on one blocked socket write (a stall, not a
+slow link), an `Expect: 100-continue` wait and a two-minute response wait.
+The attachment flow's per-job `cancelled` flag stops it between reads; a
+cancelled upload stuck in a blocked write ends at that write limit. Image
+metadata handling does not apply to such files. The chat window's flow holds
+`model::Outgoing` (an image or a file); the confirmation also names the size,
+the conversation whose draft receives the link, and that anyone with the link
+may fetch the file, and the link goes into the draft fixed when the file was
+chosen. A copied single file pastes as text where there is no FILEHOST.
 `strip::strip_metadata` (#1277, #1278,
 #1279, #1289) removes metadata from JPEG, PNG, WebP and GIF without re-encoding,
 and from BMP and TIFF by converting them
@@ -272,7 +295,9 @@ any other address sends nothing. `Translator::external` puts the backend behind
 the same worker, queue, cancellation and result clean-up as the local model,
 so every use of the `ui` crate's one shared translator (received messages,
 translate and send, the translation window with the copy helper, and
-`cayenslate`) follows the backend the settings choose (#1390).
+`cayenslate`) follows the backend the settings choose (#1390), and, for the
+local model, the device the settings choose (CPU, automatic or GPU; the
+settings also show the device the loaded model actually runs on, D122, #1468).
 
 Local translation of messages (#1162, D098), without GPUI or IRC types
 (MPL-2.0): the PFML3 prompt as segments (`prompt`), the model file and its
@@ -319,7 +344,9 @@ GPUI desktop interface.
 
 Consumes application state and emits application commands. Protocol details should not leak into UI components unless they are genuinely user-visible IRC concepts.
 
-Choosing files, folders and save destinations goes through one entry, `file_dialog` (D112). It handles a system chooser that could not be opened (on Linux and FreeBSD by asking for the path, `path_entry`), so callers only learn whether something was chosen. `clippy.toml` disallows GPUI's own path prompts elsewhere. A chosen save destination that is written in place (theme export, the debug log) is opened through `file_dialog::open_regular`, which refuses anything but a regular file from the opened handle and never waits on a FIFO; the path entry's own check is only early feedback (#1350).
+The shared parts `localization.rs`, `input.rs` (`TextInput`) and `dialog.rs` name no IRC, upload, `app`, attachment or `ChatWindow` code (#1466), so another window can use them; a test (`paste_hooks::tests`) reads their source and fails when one is named again. What the chat window needs from them is passed in: the text of a failed link or send comes from `failure_reason::localized`, and the clipboard rules of attachments, the Amazon link shortening and the spacing of an inserted link are plain functions in the `input::PasteHooks` global that `paste_hooks::hooks` fills at start-up (without it an input pastes text only, shortens nothing and inserts a link as it is). `dialog::check_row` is generic over its window type.
+
+Choosing files, folders and save destinations goes through one entry, `file_dialog` (D112). It handles a system chooser that could not be opened (on Linux and FreeBSD by asking for the path, `path_entry`), so callers only learn whether something was chosen. `clippy.toml` disallows GPUI's own path prompts elsewhere. A chosen save destination that is written in place (theme export, the debug log) is opened through `file_dialog::open_regular`, which refuses anything but a regular file from the opened handle and never waits on a FIFO; the path entry's own check is only early feedback (#1350). An attachment (image or file) is opened through it too, so a file swapped for a FIFO after the reader's own check is refused instead of leaving the read waiting for a writer (#1450). So is a theme file being imported and a wallpaper read into an exported theme (#1454).
 
 ## Event flow
 
@@ -620,15 +647,34 @@ server's network, redraws, and yields between batches of a burst, so a busy
 server cannot hold back another's lines beyond one batch. An earlier 50 ms poll handled at most 64
 events per tick (about 640 incoming lines per second, since each line also
 produces a wire diagnostic), delayed every line and woke 20 times a second while
-idle. QUIT and NICK republish rosters only for channels that contained the user;
-the worker's `PresenceIndex` (`irc-core/src/presence.rs`, #71) answers that, fed
-from the published NAMES snapshots. It indexes users by nickname and channel
+idle. The worker keeps who is in each joined channel itself (#1463): a
+`MemberTable` (`irc-core/src/members.rs`) holds each channel's members with their
+roles (`Role`, a typed set per member, so a NICK carries it over), and nothing
+is read from the `irc` client's channel lists any more (the `channel-lists`
+feature is off). Every line that changes a list is reported as a delta event
+(`MemberJoined`, `MemberLeft` for PART, KICK and QUIT, `MemberRenamed`,
+`MemberRole`); the whole list is published only at the end of a NAMES reply
+(`Event::Names`). Our own JOIN starts an empty table and our own PART or KICK
+drops it with everything the stay had left in the presence index, so a rejoin
+mixes in nothing old. The table holds at most 2,000 channels, 50,000 members
+per channel and 100,000 in all, and charges 128 bytes plus the nickname twice
+per member against 16 MiB per channel and 32 MiB in all (a NICK that
+lengthens a name is charged too; leaving or a new NAMES list gives the bytes
+back). A member past a limit is left out of the list (the vendored `irc` used
+to end the connection); the channel's list is then marked truncated until its
+next NAMES list, the regain logic does not take it for "alone" (a count of
+one from a cut list must not trigger a PART and JOIN), and a NICK whose new
+name no longer fits ends as a `MemberLeft` after the `MemberRenamed`. A MODE changes a role only
+when `CHANMODES` and `PREFIX` pair every argument (a line with a surplus
+argument changes nothing); only `q`, `a`, `o`, `h` and `v` carry roles.
+The worker's `PresenceIndex` (`irc-core/src/presence.rs`, #71) answers which
+channels contained a user, fed from the table's changes and its
+NAMES snapshots. It indexes users by nickname and channel
 both ways, both under the network's `CaseMapping`. A `UserId` (a `u64` never reused in a
 connection, never kept across connections) survives re-applied snapshots and NICK
 (the NICK line moves the id); QUIT or leaving the last shared channel ends it, so a
 returning nickname is a new presence. Only presence is held: accounts, metadata and
-peer-avatar state stay in their own tables, and the `renamed_roles` prefix
-correction stays in `RosterTracker`. Their shared-channel judgments (accounts'
+peer-avatar state stay in their own tables. Their shared-channel judgments (accounts'
 ACCOUNT lookup, metadata's and peer avatars' lifecycle, peer avatars' speaker,
 probe and reply checks) ask the index (`shares`, `in_channel`, `only_in`,
 `channel_keys_of`) instead of scanning the published rosters, and so compare
@@ -815,10 +861,12 @@ typed passwords go to the server saved then. Passwords the dialog did not ask
 for are carried on only while the server settings are those it opened with, and
 channel keys are read from the store as for any connection. A complete
 membership event reducer remains future work.
-The core emits fresh member snapshots after NAMES completion and incoming JOIN,
-PART, KICK, QUIT, NICK and channel MODE changes. Application state sorts each
-snapshot with operators first and case-insensitive nickname order within each
-group. The member list selects members like a file list: click chooses one,
+The core emits a member snapshot after NAMES completion and a small delta event
+for each incoming JOIN, PART, KICK, QUIT, NICK and channel MODE change.
+Application state sorts each snapshot with operators first and case-insensitive
+nickname order within each group, and puts each delta at its place in that
+order (`AppState::member_joined`, `member_left`, `member_renamed`,
+`member_role`). The member list selects members like a file list: click chooses one,
 Cmd/Ctrl-click adds or removes one, Shift-click chooses the range from the
 member clicked last. The choice is kept by nickname for one channel (it
 follows roster updates and starts empty in another channel), and a
@@ -833,7 +881,8 @@ member context menu routes Whois, invite and +o/-o through validated
 IRC commands; private-message composition sends directly to the selected nick.
 `Connection::send_member_modes` gives or takes op/voice for several members,
 as `MODE <channel> +ooo a b c` lines of at most the server's announced
-`MODES` (ISUPPORT, read by the worker; 3 when absent, never more than 12) and
+`MODES` (ISUPPORT, read by the worker; 3 when absent or withdrawn by
+`-MODES`, never more than 12) and
 a bounded length, validating everything and checking that the queue has room
 for every line before queuing anything. NAMES entries without a nickname
 (servers padding with spaces) are dropped from rosters in `names_snapshot`.
@@ -912,9 +961,9 @@ The WHOIS icon slot shows the user's avatar image (for ourselves
 while it loads, and otherwise the nickname's default icon (the log's
 `default_for`). The chat window pushes both into the window; unmarked users and
 ourselves are never queried for it.
-The core preserves displayed rank across nick changes because the current IRC
-library drops user access levels on rename; a later MODE or completed NAMES
-snapshot replaces that carried rank.
+A member's roles stay with the member across nick changes, because the core's
+member table keeps them per member (the `irc` library's list used to drop them
+on a rename).
 
 The upper channel log shapes each message body as selectable text, maps mouse
 positions through GPUI's text layout, and opens recognized HTTP(S) URLs on a
@@ -1037,7 +1086,7 @@ URLs. A failed name lookup is a plain `io::Error` and is not told apart. The ful
 error chain goes to the diagnostics only, for refused sends too (`Event::SendFailed`);
 a full outgoing queue keeps its own reason. Upload transport errors follow the same rule.
 The reasons are fixed English constants (`REASON_*`, `NETWORK_*`); the UI translates
-them through `Localizer::reason` (`reason_*`, `upload_net_*` in `locales/`) where it
+them through `failure_reason::localized` (`reason_*`, `upload_net_*` in `locales/`) where it
 shows them, and keeps the English text in the diagnostics.
 The connection diagnostics switch is in the View menu (Alt+V or hovering
 below the title bar reveals the menu bar on Linux/Windows; F10 only toggles whether it is hidden) and on Ctrl/Cmd+Shift+D. There are no permanent diagnostic
@@ -1263,8 +1312,8 @@ joining again gets it back (`crates/irc-core/src/regain.rs`, D055, D056).
   nickname prompt running, our JOIN synced (end of NAMES seen), the roster
   holds only us and shows no `~&@%` for us, and the channel modes are known
   (324 received; there is no time limit, the check goes on until they are).
-  Every roster change (`Event::Names`: JOIN, PART, KICK, QUIT, NICK, MODE,
-  end of NAMES) re-evaluates; the state must hold for 5 s (`STABLE`). Only
+  Every roster change (the member delta events and `Event::Names`: JOIN,
+  PART, KICK, QUIT, NICK, MODE, end of NAMES) re-evaluates; the state must hold for 5 s (`STABLE`). Only
   `#` and `&` channels qualify; `+` (no operators) and `!` (safe channels)
   never do. Names are used as the server gave them, so IRCnet server-mask
   channels keep working.
@@ -1695,7 +1744,9 @@ from the whole image and sharpened when its own preview is made off the
 UI thread), otherwise the whole image; "Whole Image" resets, and a 64 px
 result preview follows; `media::avatar_edit` decodes, crops and encodes at most
 256×256 off the UI thread. All its shrinking for an avatar weights colors by
-alpha, so transparent pixels do not darken the edges next to them; the
+alpha, so transparent pixels do not darken the edges next to them (8-bit
+samples are weighted without rounding to 8 bits and without a widened copy of
+the image, so a nearly transparent pixel keeps its color, #1309); the
 wallpaper chooser opens with `open_for_wallpaper`, which averages the stored
 colors, because a wallpaper is drawn without its alpha and a weighted result
 would outline shapes on a transparent background), and runs the encoded
@@ -2608,7 +2659,8 @@ image paste (draft TextInput propagates image-only Paste)   file drop on draft r
 In a draft (and the avatar URL field) Paste picks the clipboard format in this
 order: image data, with any text that comes with it ignored (a screenshot can
 carry its file path); else the system's file list (`ClipboardEntry::ExternalPaths`,
-for example Windows CF_HDROP) holding exactly one local file named like an image
+for example Windows CF_HDROP or the X11 and Wayland `text/uri-list`)
+holding exactly one local file named like an image
 (a network path is never taken, whichever of `\` and `/` starts it), read off the UI thread by the file-drop path;
 else the text. Text that merely looks like a path is never opened, a failed read
 or an unset uploader shows the usual notice and never inserts the path, and
@@ -2705,8 +2757,9 @@ media::cache::PreviewCache  (one per app: dedupe, bounded queue/in-flight,
         v
 GPUI background executor: media::load_thumbnail
         |   Fetcher (HttpFetcher: checked redirects, public addresses only)
-        |   decode: sniff, header dimensions, capped decode, resize, BGRA,
-        |   alpha bleed (not for wallpapers, #1303)
+        |   decode: sniff, header dimensions, capped decode, resize (colors
+        |   weighted by alpha, #1296), BGRA, alpha bleed (#1303); neither
+        |   for wallpapers
         v
 ui::previews: RenderImage in the cache; the row draws `img` below its text;
 evicted images are removed from the GPU sprite atlas (Window::drop_image)
@@ -3172,8 +3225,8 @@ if no further server line arrives.
 ## User accounts (D035)
 
 `irc-core::accounts::Accounts` sees each incoming line before translation
-(JOIN, ACCOUNT, PART, KICK, QUIT, NICK, its WHOX reply), the published member
-lists (`Event::Names`) and our own JOINs, and emits `Event::UserAccount` /
+(JOIN, ACCOUNT, PART, KICK, QUIT, NICK, its WHOX reply), the member lists
+published at the end of NAMES (`Event::Names`) and our own JOINs, and emits `Event::UserAccount` /
 `UserAccountForgotten`. `ServerSession::user_accounts` mirrors them;
 `complete_whois` uses it. Active only with the "User accounts" preference.
 

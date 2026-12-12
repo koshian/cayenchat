@@ -48,6 +48,7 @@ mod dialog;
 mod disconnect_dialog;
 mod double_enter;
 mod experimental_settings;
+mod failure_reason;
 mod file_dialog;
 mod focus_reveal;
 mod heic;
@@ -69,6 +70,7 @@ mod notifier;
 mod os_text;
 mod part_dialog;
 mod paste_dialog;
+mod paste_hooks;
 mod path_entry;
 #[cfg(test)]
 mod perf_baseline;
@@ -1233,8 +1235,9 @@ struct ChatWindow {
     /// Height of the member list; `None` splits the right column evenly.
     members_height: Option<f32>,
     right_column_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// Pasted or dropped images on their way to the external uploader.
-    attachments: AttachmentFlow,
+    /// Pasted or dropped images and files on their way to the external
+    /// uploader or FILEHOST.
+    attachments: AttachmentFlow<cayenchat_app::Selection, cayenchat_model::attachment::Outgoing>,
     /// Configured image hosting provider ID (IRC external uploads).
     image_provider: Option<String>,
     /// The saved size and JPEG quality, where the upload confirmation starts.
@@ -1243,6 +1246,9 @@ struct ChatWindow {
     upload_dialog: Option<upload_dialog::UploadDialog>,
     /// Replaces the configured uploader; tests use a fake one.
     uploader_override: Option<Arc<dyn cayenchat_upload::ExternalUploader>>,
+    /// Replaces the FILEHOST uploader once an upload is confirmed; tests use
+    /// a fake one.
+    filehost_override: Option<Arc<dyn cayenchat_upload::ExternalUploader>>,
     notifier: Notifier,
     notification_rules: NotificationRules,
     notification_burst: BurstLimiter,
@@ -1661,6 +1667,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.set_global(paste_hooks::hooks());
         cx.set_global(input::ShortenPastedAmazon(saved.shorten_amazon_urls));
         cx.set_global(input::ConfirmMultilinePaste(saved.confirm_multiline_paste));
         let i18n = Localizer::new(saved.language);
@@ -1857,6 +1864,7 @@ impl ChatWindow {
             reveal_flash: None,
             attachments: AttachmentFlow::default(),
             uploader_override: None,
+            filehost_override: None,
             notifier: Notifier::new(),
             notification_burst: BurstLimiter::default(),
             window_active: window.is_window_active(),
@@ -2100,6 +2108,20 @@ impl ChatWindow {
     }
 
     /// Our current nickname on `network`.
+    /// Whoever left (or renamed) is no longer chosen, so a later user of that
+    /// nickname is not.
+    fn retain_chosen_members(&mut self, network: NetworkId, channel: &str) {
+        if let Some(id) = self.state.channel_id(network, channel)
+            && let Some(conversation) = self.state.conversation(id)
+        {
+            self.member_selection.retain_present(
+                self.state.casemapping(network),
+                id,
+                &conversation.members,
+            );
+        }
+    }
+
     fn own_nickname(&self, network: NetworkId) -> Option<&str> {
         self.sessions
             .get(&network)
@@ -3399,7 +3421,7 @@ impl ChatWindow {
             session.push_diagnostic(&mut self.state, network, format!("Disconnected: {reason}"));
             session.pending_whois.clear();
         }
-        let reason = self.i18n.reason(reason);
+        let reason = failure_reason::localized(&self.i18n, reason);
         // Only a lost registered connection marks the conversations; failed
         // retries would repeat the line in every log.
         let was_registered = self.state.is_registered(network);
@@ -6020,6 +6042,9 @@ impl ChatWindow {
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.pending_parts.remove(&folded);
                 }
+                if let Some(id) = self.state.channel_id(network, &channel) {
+                    self.member_selection.forget_conversation(id);
+                }
                 self.state.parted_channel(network, &channel);
                 self.state
                     .append_server_message(network, self.i18n.event_parted(&channel));
@@ -6392,17 +6417,26 @@ impl ChatWindow {
             }
             Event::Names { channel, users } => {
                 self.state.set_members(network, &channel, users);
-                // Whoever left (or renamed) is no longer chosen, so a later
-                // user of that nickname is not.
-                if let Some(id) = self.state.channel_id(network, &channel)
-                    && let Some(conversation) = self.state.conversation(id)
-                {
-                    self.member_selection.retain_present(
-                        self.state.casemapping(network),
-                        id,
-                        &conversation.members,
-                    );
-                }
+                self.retain_chosen_members(network, &channel);
+            }
+            Event::MemberJoined { channel, nickname } => {
+                self.state.member_joined(network, &channel, &nickname);
+            }
+            Event::MemberLeft { channel, nickname } => {
+                self.state.member_left(network, &channel, &nickname);
+                self.retain_chosen_members(network, &channel);
+            }
+            Event::MemberRenamed { channel, from, to } => {
+                self.state.member_renamed(network, &channel, &from, &to);
+                self.retain_chosen_members(network, &channel);
+            }
+            Event::MemberRole {
+                channel,
+                nickname,
+                role,
+            } => {
+                self.state
+                    .member_role(network, &channel, &nickname, role.prefix());
             }
             Event::Topic {
                 channel,
@@ -6432,7 +6466,7 @@ impl ChatWindow {
                 } else {
                     Key::EventSendFailed
                 };
-                let reason = self.i18n.reason(reason);
+                let reason = failure_reason::localized(&self.i18n, reason);
                 let line = self.i18n.format(key, &[("reason", &reason)]);
                 self.state.append_server_message(network, line);
             }
@@ -6473,7 +6507,7 @@ impl ChatWindow {
                     RealNameFailure::Unsupported => self.i18n.text(Key::EventRealnameUnsupported),
                     RealNameFailure::Busy => self.i18n.text(Key::EventRealnameBusy),
                     RealNameFailure::Rejected(reason) => {
-                        let reason = self.i18n.reason(reason);
+                        let reason = failure_reason::localized(&self.i18n, reason);
                         self.i18n.event_realname_rejected(&reason)
                     }
                 };
@@ -6624,7 +6658,7 @@ impl ChatWindow {
                 if let Some((id, sequence, _)) = pending {
                     self.state.fail_message(id, sequence);
                 }
-                let reason = self.i18n.reason(reason);
+                let reason = failure_reason::localized(&self.i18n, reason);
                 let line = self.i18n.event_message_failed(&reason);
                 self.state.append_server_message(network, line);
             }

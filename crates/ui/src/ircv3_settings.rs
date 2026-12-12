@@ -627,7 +627,7 @@ impl SettingsWindow {
         if let Some(attachment) = clipboard_attachment(item) {
             let profile = self.selected_profile_id();
             self.offer_avatar_image(attachment, profile, window, cx);
-        } else if let Some(files) = input::clipboard_image_file(item) {
+        } else if let Some(files) = crate::paste_hooks::clipboard_image_file(item) {
             self.read_avatar_image(
                 files.paths().to_vec(),
                 files.keep_alive(),

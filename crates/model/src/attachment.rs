@@ -3,11 +3,28 @@
 //! transports them. IRC uploads them to an external host and sends a link;
 //! a protocol with native media (such as Matrix) would upload them itself.
 
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    sync::Arc,
+};
 
 /// Largest attachment read into memory. A local guard against unbounded
 /// reads, not a limit published by any hosting provider.
 pub const MAX_ATTACHMENT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Largest file that is not an image sent, streamed from disk. A local guard,
+/// not a host's limit: the host may refuse less (soju takes 50 MiB).
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// The media type a file that is not an image is sent with: the host is
+/// told nothing about its content, which only its name describes.
+pub const FILE_MEDIA_TYPE: &str = "application/octet-stream";
+
+/// How many leading bytes decide whether a file is an image
+/// ([`ImageFormat::sniff`] reads no further).
+pub const SNIFF_BYTES: usize = FTYP_SCAN_LIMIT;
 
 /// How the user supplied the attachment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,7 +247,100 @@ impl Attachment {
     }
 }
 
-/// A compact size such as `512 B`, `12.3 KB` or `4.0 MB` (1024-based).
+/// A file that is not an image, sent as it is. It is not read into memory:
+/// the file opened when it was chosen is streamed when it is sent, so a
+/// promised file the system deletes afterwards (macOS) or a path that is
+/// replaced meanwhile still sends what was chosen. Cloning shares the file.
+#[derive(Clone)]
+pub struct FileAttachment {
+    /// The name as it was read, control characters too (see
+    /// [`Attachment::image`]).
+    pub name: String,
+    file: Arc<File>,
+    /// The length when it was opened, which is what is sent.
+    pub len: u64,
+    pub source: AttachmentSource,
+}
+
+impl fmt::Debug for FileAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileAttachment")
+            .field("name", &self.name)
+            .field("len", &self.len)
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+impl FileAttachment {
+    /// Accepts an open file of `len` bytes within [`MAX_FILE_BYTES`]. A
+    /// missing or blank name becomes `file`.
+    pub fn new(
+        name: Option<&str>,
+        file: File,
+        len: u64,
+        source: AttachmentSource,
+    ) -> Result<Self, AttachmentError> {
+        if len > MAX_FILE_BYTES {
+            return Err(AttachmentError::TooLarge {
+                limit: usize::try_from(MAX_FILE_BYTES).unwrap_or(usize::MAX),
+            });
+        }
+        let name = name
+            .filter(|name| {
+                name.chars()
+                    .any(|ch| !ch.is_control() && !ch.is_whitespace())
+            })
+            .unwrap_or("file")
+            .to_owned();
+        Ok(Self {
+            name,
+            file: Arc::new(file),
+            len,
+            source,
+        })
+    }
+
+    /// The content from its start, [`len`](Self::len) bytes at most. A
+    /// file that shrank meanwhile ends early, which the sender reports. One
+    /// reader at a time: they share the file's position.
+    pub fn reader(&self) -> io::Result<impl Read + use<>> {
+        let mut file = self.file.try_clone()?;
+        file.seek(SeekFrom::Start(0))?;
+        Ok(file.take(self.len))
+    }
+
+    pub fn size_text(&self) -> String {
+        format_size(usize::try_from(self.len).unwrap_or(usize::MAX))
+    }
+}
+
+/// What the user chose to send: an image, which may be converted or
+/// stripped first, or another file, which is sent as it is.
+#[derive(Clone, Debug)]
+pub enum Outgoing {
+    Image(Attachment),
+    File(FileAttachment),
+}
+
+impl Outgoing {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Image(image) => &image.name,
+            Self::File(file) => &file.name,
+        }
+    }
+
+    pub fn size_text(&self) -> String {
+        match self {
+            Self::Image(image) => image.size_text(),
+            Self::File(file) => file.size_text(),
+        }
+    }
+}
+
+/// A compact size such as `512 B`, `12.3 KB`, `4.0 MB` or `1.5 GB`
+/// (1024-based).
 pub fn format_size(bytes: usize) -> String {
     const KB: f64 = 1024.0;
     let value = bytes as f64;
@@ -238,8 +348,10 @@ pub fn format_size(bytes: usize) -> String {
         format!("{bytes} B")
     } else if value < KB * KB {
         format!("{:.1} KB", value / KB)
-    } else {
+    } else if value < KB * KB * KB {
         format!("{:.1} MB", value / KB / KB)
+    } else {
+        format!("{:.1} GB", value / KB / KB / KB)
     }
 }
 
@@ -392,5 +504,26 @@ mod tests {
         assert_eq!(format_size(512), "512 B");
         assert_eq!(format_size(2048), "2.0 KB");
         assert_eq!(format_size(3 * 1024 * 1024), "3.0 MB");
+        assert_eq!(format_size(3 << 29), "1.5 GB");
+    }
+
+    #[test]
+    fn files_are_read_from_the_start_up_to_their_length() {
+        let open = || File::open(env!("CARGO_MANIFEST_PATH")).unwrap();
+        let whole = std::fs::read(env!("CARGO_MANIFEST_PATH")).unwrap();
+        let file =
+            FileAttachment::new(Some("Cargo.toml"), open(), 10, AttachmentSource::Drop).unwrap();
+        for _ in 0..2 {
+            let mut read = Vec::new();
+            file.reader().unwrap().read_to_end(&mut read).unwrap();
+            assert_eq!(read, whole[..10]);
+        }
+        assert_eq!(file.size_text(), "10 B");
+        let blank = FileAttachment::new(Some("\t "), open(), 1, AttachmentSource::Drop).unwrap();
+        assert_eq!(blank.name, "file");
+        assert!(matches!(
+            FileAttachment::new(None, open(), MAX_FILE_BYTES + 1, AttachmentSource::Drop),
+            Err(AttachmentError::TooLarge { .. })
+        ));
     }
 }

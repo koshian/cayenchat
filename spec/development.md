@@ -143,12 +143,14 @@ Rust's target CPU is `native`. This applies only to that CI step. CI does
 not exercise GUI interaction, IME, drag and drop or clipboard images.
 
 The "FreeBSD x86_64 (build only)" job runs `cargo check --workspace
---all-targets --locked` in a FreeBSD VM (`vmactions/freebsd-vm`) whenever the
-Linux job runs, since FreeBSD builds the same platform code. A cross `cargo
-check` does not work (the C dependencies such as aws-lc need a FreeBSD
-toolchain). It leaves out `--all-features`: the translation engine (D098) does not build on FreeBSD (the llama.cpp build script rejects the target), so FreeBSD is checked without it. It runs no tests and builds no package (`package.yml` does, see
-"FreeBSD package" below). The app's GUI is not started in CI; only testers run
-it on a real FreeBSD, so do not claim more than they have reported.
+--all-targets --all-features --locked` in a FreeBSD VM (`vmactions/freebsd-vm`)
+whenever the Linux job runs, since FreeBSD builds the same platform code. A
+cross `cargo check` does not work (the C dependencies such as aws-lc need a
+FreeBSD toolchain). `--all-features` includes the translation engine (D098,
+#1377), and the job also builds `cayenchat-translate`'s tests with the `llama`
+feature, so llama.cpp is compiled and linked against FreeBSD's libc++. It runs
+no tests and builds no package, and nobody has started the app or translated
+on a real FreeBSD, so do not claim more than that it builds.
 
 The "Dependency advisories" job runs `cargo deny check advisories` against
 the RustSec database on every pull request and push, whatever changed, since
@@ -242,21 +244,28 @@ reports as usual:
   moves. `rustybuzz` and `ttf-parser` parse font files, which are the user's
   installed fonts and embedded fonts, not network data.
 
-On pull requests, CI runs only the jobs the changed paths can affect
+On pull requests, CI runs only the Linux jobs the changed paths can affect
 (`scripts/ci-jobs.sh`): documentation (`*.md`, `spec/`, `.claude/`,
-`licenses/`) runs nothing, `scripts/check-windows-subsystem.ps1` runs only
-the Windows jobs, and the E2E scripts run only the GUI
-end-to-end test. Any other path, including every vendored crate under
-`vendor/` (`gpui-pre-windows`'s `clipboard_data.rs` is compiled into the `ui`
-tests on every platform), runs every job, so a new file that matters to
-several platforms is covered until the script names it. Pushes to master always
-run every job. The paths come from `git diff` of the checked-out pull request
+`licenses/`) runs nothing, `scripts/check-windows-subsystem.ps1` runs nothing
+(its Windows release check is in the final checks), and the E2E scripts run
+only the GUI end-to-end test. Any other path, including every vendored crate
+under `vendor/` (`gpui-pre-windows`'s `clipboard_data.rs` is compiled into the
+`ui` tests on every platform), runs every Linux job (Linux x86_64, the GUI
+end-to-end test and wasm32), so a new file that matters to several platforms is
+covered until the script names it. Windows, macOS and FreeBSD run once, as the
+final checks: when ghwatch approves a pull request and its Linux checks pass,
+it starts CI on the head branch by `workflow_dispatch`, which runs every job,
+and merges only when those pass too (`github.final_checks_workflow` in
+ghwatch's configuration). This keeps the scarce hosted macOS runners for one
+run per pull request instead of one per push while it is reworked. A new push
+to a pull request cancels the run of the head it replaced. Pushes to master
+always run every job. The paths come from `git diff` of the checked-out pull request
 merge commit against its first parent (renames count as both paths), so they
 always match the commit the other jobs build; `scripts/test-ci-jobs.sh` checks
 the selection and runs in the same job. Platform-specific code under `crates/` is not detected by path
 and runs everywhere.
 
-The separate `wasm32 model and app` job runs whenever the normal build matrix
+The separate `wasm32 model and app` job runs whenever the Linux build job
 runs, including `crates/model/`, `crates/app/` and workspace Cargo manifest /
 lockfile changes. It checks only those two crates with
 `wasm32-unknown-unknown`; it does not claim that the GPUI UI builds or runs in a
@@ -1336,7 +1345,13 @@ average) like previews; `smooth_resize` and `downscale` are removed. Accepted
 limitation: transparent pixels are no longer premultiplied, so the color of
 fully transparent pixels can tint an edge slightly, as in previews. The tests
 `avatars_use_the_area_average_of_previews_*` pin the result to
-`thumbnail_exact`. The text below is the earlier record.
+`thumbnail_exact`. **#1296 (2026-12-11)** lifted that limitation: `thumbnail`
+still uses `thumbnail_exact` for previews and avatars alike, but multiplies
+colors by alpha around it (`avatar_edit::scaled_to`, in place, no extra
+copy), so a white shape on transparent black keeps white edges; the test is
+`shrinking_weights_colours_by_alpha`. Wallpapers, drawn without alpha, keep
+the plain average (`wallpaper_thumbnail`). The text below is the earlier
+record.
 
 `media::decode::thumbnail` shrank avatars (`Limits::smooth_resize`, set by
 `Limits::avatar`) with Lanczos3 instead of `thumbnail_exact`, premultiplying
@@ -1522,6 +1537,13 @@ keeps the real app running under Xvfb between commands: `start`,
 `shot [--crop x0,y0,x1,y1 --scale N]`, `clipboard`, `opened`, `windows`, `quit` and
 `restart-app` (both with Ctrl+Q, as a user quits; a restart says so when it
 had to terminate the app instead, which skips what quitting saves), `stop`.
+`start` takes a free display (`Xvfb -displayfd`), so sessions and the tests
+built on it (`url_bubble_gui.py`, the pixel checks) can run side by side;
+`--display` names one instead.
+A session directory holds one session: sessions run at the same time each
+need their own `--session` (or `CAYENCHAT_GUI_SESSION`), since the default is
+one shared directory. `start` locks the directory while it runs and refuses a
+second `start` there, at the same time or while the session is running.
 The user's settings and passwords are never touched: the app's HOME, XDG
 directories and runtime directory are in the session directory, passwords
 go to the session's local file even when `--settings` names a copy of real
@@ -1582,6 +1604,10 @@ engine (CMake and a C++ compiler are needed; the first build compiles
 llama.cpp, about two minutes). Without the feature nothing of it is built and
 `cargo tree -p cayenchat-ui` has no llama crate (CI checks this on Linux;
 `clippy --all-features` builds the engine on every CI platform).
+On FreeBSD the base system's Clang and libc++ are the C++ compiler and library;
+only `cmake` is needed from packages (`pkg install cmake`, already in the
+CI job's list). The bindings are pre-generated, so libclang is not needed, and
+the engine is built without OpenMP.
 
 The real model is not part of the ordinary tests. To translate with it:
 
