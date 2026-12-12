@@ -6,7 +6,7 @@ Issue #1439（親 #1428 の 3/3）の設計記録。根拠となる PoC と互�
 
 - 通常の beta、Test Build、release workflow は GPU SDK を導入せず、GPU module をビルドしない。既定で全利用者に配るのは CPU backend を含む本体である。macOS の Metal は OS 標準 framework を使い、本体と同じ build の成果物として bundle に含める候補とする。Metal の実機動作は未検証であり、保証は別途実機確認後に行う。
 - Linux x86_64 の PoC では `dynamic-backends` の本体と、別 CMake build の Vulkan module を組み合わせて動作した。CPU 本体から GPU SDK 依存を切り離すことは可能である。ただし固定版では CPU 自体も module になり、CPU module は必須。通常成果物には本体と同じ llama.cpp build から作った CPU module を含める。
-- CUDA と ROCm/HIP は、SDK・toolchain が必要な独立 workflow と独立パッケージの候補とする。Vulkan も同じ仕組みで独立配布できるが、各 OS/arch の実機検証が済むまでは実験用成果物に限る。既定の本体が GPU module を探して見つからなくても CPU 翻訳できることを保つ。
+- CUDA と ROCm/HIP は、SDK・toolchain が必要な独立 workflow と独立パッケージの候補とする。Vulkan も同じ仕組みで独立配布できるが、各 OS/arch の実機検証が済むまでは実験用成果物に限る。既定の本体が GPU module を探して見つからなくても、同梱の検証済み CPU module で CPU 翻訳できることを保つ。
 - CUDA/HIP/Vulkan runtime と GPU driver は原則としてシステムに任せ、パッケージに含めない。Windows では CUDA/HIP runtime DLL の探索先が別途必要で、module の隣に置くだけでは見つからない。配布設計では利用者が公式 SDK/runtime を導入する前提を明示する。ドライバーは配布しない。Metal は OS framework を使う。
 - この設計は GPU 対応や性能向上の保証ではない。Radeon 780M の実 Vulkan/ROCm、CUDA、Metal、Windows/macOS/arm64 の配布・実機動作は未検証。GPU SDK や実機のない環境で数値を推定しない。
 
@@ -33,7 +33,7 @@ Issue #1439（親 #1428 の 3/3）の設計記録。根拠となる PoC と互�
 - key は完全一致とし、少なくとも llama-cpp-rs commit、同梱 llama.cpp commit、OS・arch・target triple/ABI、C/C++ compiler・runtime・toolchain、Rust build 側との対応、`GGML_BACKEND_DL` 等の ABI 関連 CMake 値、release/debug 構成と有効機能、GPU backend、SDK/header/compiler の版、GPU architecture、必要な runtime major を含める。`GGML_MAX_NAME` など ABI に影響する define も記録する。互換性の範囲指定や「近い版」の再利用はしない。
 - key の入力または build script/options が変わったとき、upstream llama.cpp revision を更新したとき、依存する ABI/toolchain/SDK の版を更新したときは再生成する。再利用時は manifest の key が要求 key と完全一致すること、checksum が一致することをロード前に確認する。`api_version` や SONAME だけで検証を代替しない。
 - manifest は機械可読 JSON とし、schema version、上記 key 全項目、backend 名、相対 artifact path、SHA-256、build workflow/run と source revision、runtime prerequisites、license/notice file path、検証状態（build-only / software Vulkan / real GPU）を記録する。manifest 自体の checksum は release metadata に記録するか署名付き provenance で保護する。artifact archive 内の paths は固定し、絶対 build path を含めない。
-- manifest と checksum の照合は信頼していない成果物を dynamic loader に渡す前に行う。照合不一致・manifest 欠落・CPU module 欠落なら GPU module をロードせず、CPU backend で継続する。ディレクトリ全走査で未検証ファイルを `dlopen` しない。探索先固定と登録確認は #1437 の採用時対策に従う。
+- manifest と checksum の照合は信頼していない成果物を dynamic loader に渡す前に行う。GPU module の照合不一致・欠落ならその module をロードせず、照合できた CPU module で継続する。CPU module が欠落・照合不一致、または manifest が欠落・破損しているときは、照合なしでロードせず、翻訳を理由付きの `Error::Engine` で使えないことにする（翻訳以外には影響させない）。CPU module は本体と同じビルドで同梱するので、これは壊れたインストールの扱いである（メンテナー決定 A、D121）。通常の配布物に CPU module と manifest を必ず入れること、動的構成のビルド修正は #1469 で扱う。ディレクトリ全走査で未検証ファイルを `dlopen` しない。探索先固定と登録確認は #1437 の採用時対策に従う。
 
 ## パッケージとライセンス
 
