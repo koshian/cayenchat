@@ -6195,7 +6195,7 @@ new layout when it builds shared libraries, and because the CPU is a module
 too: a build with it needs a verified CPU module, or no module is loaded and
 the local engine reports an `Error::Engine`. The default `llama` build stays
 statically linked, so the CPU always translates and nothing is searched or
-loaded. The packaging (#1469) turns the cfg on together with the manifest,
+loaded. The Linux x86_64 package (#1469) turns the cfg on together with the manifest,
 the key and a build layout the binding accepts; settings are #1468. The check
 does not cover someone who can write to the trusted directory after it; the
 directory belongs to the installation. Windows ARM64 stays statically linked: the cfg adds no dependency there. The
@@ -6206,7 +6206,8 @@ a CPU without a manifest is not possible in this build. The maintainer chose
 this (option A, #1467): a CPU module that is missing or does not verify is a
 broken installation, so it is not loaded, translation fails with an
 `Error::Engine` that names the reason, and nothing else is affected. Shipping
-the CPU module and its manifest from the same build is #1469.
+the CPU module and its manifest from the same build is #1469 (Linux x86_64),
+#1479 (Windows x86_64) and #1480 (macOS ARM64).
 
 ## D122 — The device of the local translation is a setting, and the settings show what runs (#1468)
 

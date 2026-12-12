@@ -12,6 +12,12 @@ ignored = ["native-theme-derive"]
 [package.metadata.deb]
 assets = [
   ["target/release/cayenchat", "usr/bin/", "755"],
+  # The dynamic backends of the same build (D121): the libraries the binary
+  # finds through its RPATH `../lib/cayenchat`, and the CPU modules with their
+  # manifest in `backends` beside it. Made by `scripts/backends/collect.sh` in
+  # package.yml, not committed.
+  ["../../target/backend-package/lib/*", "usr/lib/cayenchat/", "644"],
+  ["../../target/backend-package/backends/*", "usr/bin/backends/", "644"],
   ["../../locales/*.json", "usr/share/cayenchat/locales/", "644"],
   ["../../assets/linux/cayenchat.desktop", "usr/share/applications/", "644"],
   ["../../assets/icons/cayenchat.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
