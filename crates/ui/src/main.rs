@@ -2130,6 +2130,12 @@ impl ChatWindow {
             )
     }
 
+    /// The channels of a plain `/join` typed on `network`, whose saved keys
+    /// are used.
+    fn plain_join_channels(&self, network: NetworkId, text: &str) -> Option<Vec<String>> {
+        channel_keys::plain_join_channels(text, |name| self.is_channel(network, name))
+    }
+
     /// The channels a typed `/join` command names, as `network` reads them.
     fn join_targets<'a>(&self, network: NetworkId, command: &'a str) -> Vec<&'a str> {
         let mut channels = join_command_channels(command);
@@ -4859,7 +4865,11 @@ impl ChatWindow {
         let nickname = prompt.nickname.clone();
         // A channel list without a key joins with the saved keys.
         let plain_join = matches!(kind, MemberPromptKind::Join)
-            .then(|| channel_keys::plain_join_channels(&format!("/join {}", value.trim())))
+            .then(|| {
+                channel_keys::plain_join_channels(&format!("/join {}", value.trim()), |name| {
+                    self.is_channel(network, name)
+                })
+            })
             .flatten();
         let result = if let Some(channels) = &plain_join {
             self.join_channels(network, channels, cx)
@@ -6839,7 +6849,7 @@ impl ChatWindow {
                 connection.is_some()
                     && self.state.status(*network) == Some(&ConnectionStatus::Registered)
             })
-            .zip(channel_keys::plain_join_channels(text))
+            .and_then(|network| Some((network, self.plain_join_channels(network, text)?)))
         {
             // Joins with the saved keys; `/join #c key` is sent as typed.
             self.join_channels(network, &channels, cx)
@@ -6867,7 +6877,7 @@ impl ChatWindow {
         if result.is_ok() {
             // A plain `/join` was noted when it was sent, with its keys.
             if let Some(network) = network {
-                if channel_keys::plain_join_channels(text).is_none() {
+                if self.plain_join_channels(network, text).is_none() {
                     self.note_join_request(network, text);
                 }
                 self.note_join_switch(network, text, window, cx);

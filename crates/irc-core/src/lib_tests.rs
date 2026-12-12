@@ -9129,3 +9129,24 @@ fn isupport_ranks_and_channel_types_apply_to_one_connection() {
     connection.disconnect().unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn a_plus_word_is_modes_or_a_channel_by_what_follows_it() {
+    let mut isupport = Isupport::default();
+    isupport.apply(&":s 005 me CHANTYPES=#&!+ :are supported".parse().unwrap());
+    let wire = |line: &str, selected: Option<&str>| match super::parse_slash_command(
+        isupport.chantypes,
+        line,
+        selected,
+    )
+    .unwrap()
+    {
+        Outgoing::Raw(message) => message.to_string().trim_end().to_owned(),
+        _ => panic!("not a raw command"),
+    };
+    assert_eq!(wire("/mode +i", Some("#review")), "MODE #review +i");
+    assert_eq!(wire("/mode +o bob", Some("#review")), "MODE #review +o bob");
+    assert_eq!(wire("/mode +m", Some("+review")), "MODE +review +m");
+    assert_eq!(wire("/mode +review +t", Some("#a")), "MODE +review +t");
+    assert_eq!(wire("/mode +review", None), "MODE +review");
+}

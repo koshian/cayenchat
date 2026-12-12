@@ -521,7 +521,7 @@ impl ConnectionConfig {
             validate_wire(&format!("JOIN {channel}\r\n"), &self.encoding)?;
         }
         for (channel, key) in &self.channel_keys {
-            if !valid_channel(channel) || !valid_channel_key(key) {
+            if !ChanTypes::ALL.is_channel(channel) || !valid_channel_key(key) {
                 return Err("Channel key must not be empty or contain spaces or controls.".into());
             }
             validate_wire(&format!("JOIN {channel} {key}\r\n"), &self.encoding)
@@ -2181,8 +2181,14 @@ fn parse_slash_command(
             ))
         }
         "MODE" => {
-            let (first, _) = split_word(rest);
-            let wire = if types.is_channel(first) {
+            let (first, remainder) = split_word(rest);
+            // With `+` in `CHANTYPES`, `+i` is both a mode string and a
+            // channel name: it is modes for the selected channel unless mode
+            // letters follow it.
+            let modes = first.starts_with('+')
+                && !remainder.starts_with(['+', '-'])
+                && selected.is_some_and(|name| types.is_channel(name));
+            let wire = if types.is_channel(first) && !modes {
                 format!("MODE {rest}")
             } else {
                 format!("MODE {} {rest}", selected_channel(types, selected)?)

@@ -590,7 +590,9 @@ fn an_empty_or_malformed_key_keeps_the_dialog_open(cx: &mut TestAppContext) {
 
 #[test]
 fn only_a_plain_join_of_channels_is_looked_up() {
-    use crate::channel_keys::plain_join_channels;
+    let plain_join_channels = |text: &str| {
+        crate::channel_keys::plain_join_channels(text, cayenchat_irc_core::valid_channel)
+    };
     assert_eq!(
         plain_join_channels("/join #a,&b"),
         Some(vec!["#a".to_owned(), "&b".to_owned()])
@@ -610,6 +612,12 @@ fn only_a_plain_join_of_channels_is_looked_up() {
     ] {
         assert_eq!(plain_join_channels(text), None, "{text}");
     }
+    // The connection's channel types decide, not the defaults.
+    assert_eq!(plain_join_channels("/join +a"), None);
+    assert_eq!(
+        crate::channel_keys::plain_join_channels("/join +a", |name| name.starts_with('+')),
+        Some(vec!["+a".to_owned()])
+    );
 }
 
 #[gpui::test]

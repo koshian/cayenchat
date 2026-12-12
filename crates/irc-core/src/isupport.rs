@@ -44,6 +44,8 @@ impl ChanTypes {
     /// channel's or a nickname's.
     pub(crate) const ALL: Self = Self(0b1111);
 
+    /// An announced value is taken at its word: empty (or only types that
+    /// are not supported) means no channel.
     fn parse(value: &str) -> Self {
         let bits = value.chars().fold(0, |bits, ch| {
             bits | CHANTYPE_CHARS
@@ -51,13 +53,7 @@ impl ChanTypes {
                 .position(|known| *known == ch)
                 .map_or(0, |at| 1 << at)
         });
-        // A server without any channel type it could be used with: keep the
-        // defaults rather than refuse every channel.
-        if bits == 0 {
-            Self::default()
-        } else {
-            Self(bits)
-        }
+        Self(bits)
     }
 
     /// Whether `name` is a channel: one of these prefixes, and no space,
@@ -404,10 +400,13 @@ mod tests {
         for name in ["", "a", "#a b", "#a,b", "#\u{7}"] {
             assert!(!is(&["CHANTYPES=#"], name), "{name:?}");
         }
-        // No usable type leaves the defaults.
-        assert!(is(&["CHANTYPES="], "#a"));
-        assert!(is(&["CHANTYPES=abc"], "#a"));
-        assert!(!is(&["CHANTYPES=abc"], "a"));
+        // Announced empty, or with nothing supported: no channel. Withdrawn
+        // or not announced: the defaults.
+        for tokens in [["CHANTYPES="], ["CHANTYPES"], ["CHANTYPES=abc"]] {
+            assert!(!is(&tokens, "#a"), "{tokens:?}");
+            assert!(!is(&tokens, "a"), "{tokens:?}");
+        }
+        assert!(is(&["CHANTYPES=", "-CHANTYPES"], "#a"));
     }
 
     fn ranks(letters: &str) -> Ranks {
