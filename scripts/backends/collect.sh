@@ -40,7 +40,7 @@ sign() { # FILE... -> ad-hoc signatures, like the app bundle's
 rm -rf "$dest"
 mkdir -p "$dest/lib"
 for name in llama ggml ggml-base; do
-  # The file the soname names (`libllama.so.1` or `libllama.0.dylib`, a link to
+  # The file the soname names (`libllama.so.1` or `libllama.1.dylib`, a link to
   # the versioned real file), copied as a regular file.
   if [ "$macos" = 1 ]; then
     sonamed=("$out"/lib/lib"$name".[0-9].dylib)

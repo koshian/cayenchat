@@ -19,10 +19,13 @@ fail() { echo "verify-macos-bundle.sh: $*" >&2; exit 1; }
 
 [ -x "$exe" ] || fail "no executable"
 libraries=()
+shopt -s nullglob
 for name in llama ggml ggml-base; do
-  library="$frameworks/lib$name.0.dylib"
-  [ -f "$library" ] && [ ! -L "$library" ] || fail "no lib$name.0.dylib in Contents/Frameworks"
-  libraries+=("$library")
+  # The soname file, found as collect.sh finds it: its number is llama.cpp's.
+  sonamed=("$frameworks"/lib"$name".[0-9].dylib)
+  [ "${#sonamed[@]}" -eq 1 ] && [ -f "${sonamed[0]}" ] && [ ! -L "${sonamed[0]}" ] \
+    || fail "no unique lib$name soname file in Contents/Frameworks"
+  libraries+=("${sonamed[0]}")
 done
 
 # Manifest, key, checksums, a CPU and the Metal module, the notice.
@@ -39,19 +42,19 @@ done
 
 "$here/check-macho.sh" "$frameworks" "$exe" "${libraries[@]}" "$backends"/*.so
 # grep reads to the end: with pipefail, `grep -q` could fail the pipe.
-otool -L "$exe" | grep '@rpath/libllama\.0\.dylib' >/dev/null || fail "the executable does not use the bundled libllama"
+otool -L "$exe" | grep -F "@rpath/${libraries[0]##*/} " >/dev/null || fail "the executable does not use the bundled libllama"
 otool -l "$exe" | grep '@executable_path/\.\./Frameworks ' >/dev/null || fail "the executable has no rpath to Contents/Frameworks"
 
 # dyld resolves every library of the executable before this runs.
 "$exe" translate --help >/dev/null || fail "the executable does not start"
 
 # Registration as the app does it: the best CPU variant, then Metal.
-python3 -I - "$frameworks" "$backends" <<'EOF_PY'
+python3 -I - "${libraries[2]}" "${libraries[1]}" "$backends" <<'EOF_PY'
 import ctypes, glob, sys
 
-frameworks, backends = sys.argv[1:]
-base = ctypes.CDLL(frameworks + "/libggml-base.0.dylib", mode=ctypes.RTLD_GLOBAL)
-ggml = ctypes.CDLL(frameworks + "/libggml.0.dylib", mode=ctypes.RTLD_GLOBAL)
+base_path, ggml_path, backends = sys.argv[1:]
+base = ctypes.CDLL(base_path, mode=ctypes.RTLD_GLOBAL)
+ggml = ctypes.CDLL(ggml_path, mode=ctypes.RTLD_GLOBAL)
 ggml.ggml_backend_load.restype = ctypes.c_void_p
 ggml.ggml_backend_load.argtypes = [ctypes.c_char_p]
 base.ggml_backend_reg_name.restype = ctypes.c_char_p
