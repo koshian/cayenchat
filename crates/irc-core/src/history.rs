@@ -364,11 +364,7 @@ impl HistoryRequests {
     /// Reads `CHATHISTORY=<n>` and `MSGREFTYPES=<types>` (and their
     /// removal) from RPL_ISUPPORT.
     pub(crate) fn isupport(&mut self, message: &IrcMessage) {
-        let IrcCommand::Response(Response::RPL_ISUPPORT, args) = &message.command else {
-            return;
-        };
-        // The first argument is our nickname, the last the trailing text.
-        for token in args.iter().skip(1).flat_map(|arg| arg.split_whitespace()) {
+        for token in crate::isupport_tokens(message).into_iter().flatten() {
             if token.eq_ignore_ascii_case("-CHATHISTORY") {
                 self.server_limit = None;
             } else if token.eq_ignore_ascii_case("-MSGREFTYPES") {
@@ -1114,6 +1110,19 @@ mod tests {
         requests.isupport(&parse(":srv 005 me CHATHISTORY=10 :are supported"));
         requests.isupport(&parse(":srv 005 me -CHATHISTORY :are supported"));
         assert_eq!(requests.limit(), HISTORY_LIMIT);
+    }
+
+    #[test]
+    fn the_trailing_description_does_not_change_history_tokens() {
+        let mut requests = HistoryRequests::default();
+        requests.isupport(&parse(
+            ":srv 005 me CHATHISTORY=20 MSGREFTYPES=msgid :CHATHISTORY=1 MSGREFTYPES=timestamp",
+        ));
+        requests.isupport(&parse(":srv 005 me CHANTYPES=# :-CHATHISTORY"));
+        requests.isupport(&parse(":srv 005 me CHANTYPES=# :-MSGREFTYPES"));
+        assert_eq!(requests.limit(), 20);
+        assert!(requests.reference_types.msgid);
+        assert!(!requests.reference_types.timestamp);
     }
 
     #[test]
