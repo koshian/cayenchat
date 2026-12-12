@@ -162,8 +162,9 @@ jobs:
 
           cat > intro.md <<'EOF_NOTES'
           Downloads: the Linux x86_64 `.deb`, the Windows x86_64 and ARM64 `.zip`
-          files and the macOS ARM64 `.zip`. `SHA256SUMS` lists their SHA-256
-          checksums (`sha256sum -c SHA256SUMS`).
+          files, the macOS ARM64 `.zip` and the FreeBSD x86_64 `.tar.xz` (not yet
+          tried on a real FreeBSD; see `README.txt` inside it). `SHA256SUMS` lists
+          their SHA-256 checksums (`sha256sum -c SHA256SUMS`).
           EOF_NOTES
 
           gh release create "$TAG" "${ARGS[@]}" --notes-file intro.md dist/*
