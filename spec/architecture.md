@@ -645,15 +645,34 @@ server's network, redraws, and yields between batches of a burst, so a busy
 server cannot hold back another's lines beyond one batch. An earlier 50 ms poll handled at most 64
 events per tick (about 640 incoming lines per second, since each line also
 produces a wire diagnostic), delayed every line and woke 20 times a second while
-idle. QUIT and NICK republish rosters only for channels that contained the user;
-the worker's `PresenceIndex` (`irc-core/src/presence.rs`, #71) answers that, fed
-from the published NAMES snapshots. It indexes users by nickname and channel
+idle. The worker keeps who is in each joined channel itself (#1463): a
+`MemberTable` (`irc-core/src/members.rs`) holds each channel's members with their
+roles (`Role`, a typed set per member, so a NICK carries it over), and nothing
+is read from the `irc` client's channel lists any more (the `channel-lists`
+feature is off). Every line that changes a list is reported as a delta event
+(`MemberJoined`, `MemberLeft` for PART, KICK and QUIT, `MemberRenamed`,
+`MemberRole`); the whole list is published only at the end of a NAMES reply
+(`Event::Names`). Our own JOIN starts an empty table and our own PART or KICK
+drops it with everything the stay had left in the presence index, so a rejoin
+mixes in nothing old. The table holds at most 2,000 channels, 50,000 members
+per channel and 100,000 in all, and charges 128 bytes plus the nickname twice
+per member against 16 MiB per channel and 32 MiB in all (a NICK that
+lengthens a name is charged too; leaving or a new NAMES list gives the bytes
+back). A member past a limit is left out of the list (the vendored `irc` used
+to end the connection); the channel's list is then marked truncated until its
+next NAMES list, the regain logic does not take it for "alone" (a count of
+one from a cut list must not trigger a PART and JOIN), and a NICK whose new
+name no longer fits ends as a `MemberLeft` after the `MemberRenamed`. A MODE changes a role only
+when `CHANMODES` and `PREFIX` pair every argument (a line with a surplus
+argument changes nothing); only `q`, `a`, `o`, `h` and `v` carry roles.
+The worker's `PresenceIndex` (`irc-core/src/presence.rs`, #71) answers which
+channels contained a user, fed from the table's changes and its
+NAMES snapshots. It indexes users by nickname and channel
 both ways, both under the network's `CaseMapping`. A `UserId` (a `u64` never reused in a
 connection, never kept across connections) survives re-applied snapshots and NICK
 (the NICK line moves the id); QUIT or leaving the last shared channel ends it, so a
 returning nickname is a new presence. Only presence is held: accounts, metadata and
-peer-avatar state stay in their own tables, and the `renamed_roles` prefix
-correction stays in `RosterTracker`. Their shared-channel judgments (accounts'
+peer-avatar state stay in their own tables. Their shared-channel judgments (accounts'
 ACCOUNT lookup, metadata's and peer avatars' lifecycle, peer avatars' speaker,
 probe and reply checks) ask the index (`shares`, `in_channel`, `only_in`,
 `channel_keys_of`) instead of scanning the published rosters, and so compare
@@ -840,10 +859,12 @@ typed passwords go to the server saved then. Passwords the dialog did not ask
 for are carried on only while the server settings are those it opened with, and
 channel keys are read from the store as for any connection. A complete
 membership event reducer remains future work.
-The core emits fresh member snapshots after NAMES completion and incoming JOIN,
-PART, KICK, QUIT, NICK and channel MODE changes. Application state sorts each
-snapshot with operators first and case-insensitive nickname order within each
-group. The member list selects members like a file list: click chooses one,
+The core emits a member snapshot after NAMES completion and a small delta event
+for each incoming JOIN, PART, KICK, QUIT, NICK and channel MODE change.
+Application state sorts each snapshot with operators first and case-insensitive
+nickname order within each group, and puts each delta at its place in that
+order (`AppState::member_joined`, `member_left`, `member_renamed`,
+`member_role`). The member list selects members like a file list: click chooses one,
 Cmd/Ctrl-click adds or removes one, Shift-click chooses the range from the
 member clicked last. The choice is kept by nickname for one channel (it
 follows roster updates and starts empty in another channel), and a
@@ -937,9 +958,9 @@ The WHOIS icon slot shows the user's avatar image (for ourselves
 while it loads, and otherwise the nickname's default icon (the log's
 `default_for`). The chat window pushes both into the window; unmarked users and
 ourselves are never queried for it.
-The core preserves displayed rank across nick changes because the current IRC
-library drops user access levels on rename; a later MODE or completed NAMES
-snapshot replaces that carried rank.
+A member's roles stay with the member across nick changes, because the core's
+member table keeps them per member (the `irc` library's list used to drop them
+on a rename).
 
 The upper channel log shapes each message body as selectable text, maps mouse
 positions through GPUI's text layout, and opens recognized HTTP(S) URLs on a
@@ -1288,8 +1309,8 @@ joining again gets it back (`crates/irc-core/src/regain.rs`, D055, D056).
   nickname prompt running, our JOIN synced (end of NAMES seen), the roster
   holds only us and shows no `~&@%` for us, and the channel modes are known
   (324 received; there is no time limit, the check goes on until they are).
-  Every roster change (`Event::Names`: JOIN, PART, KICK, QUIT, NICK, MODE,
-  end of NAMES) re-evaluates; the state must hold for 5 s (`STABLE`). Only
+  Every roster change (the member delta events and `Event::Names`: JOIN,
+  PART, KICK, QUIT, NICK, MODE, end of NAMES) re-evaluates; the state must hold for 5 s (`STABLE`). Only
   `#` and `&` channels qualify; `+` (no operators) and `!` (safe channels)
   never do. Names are used as the server gave them, so IRCnet server-mask
   channels keep working.
@@ -3201,8 +3222,8 @@ if no further server line arrives.
 ## User accounts (D035)
 
 `irc-core::accounts::Accounts` sees each incoming line before translation
-(JOIN, ACCOUNT, PART, KICK, QUIT, NICK, its WHOX reply), the published member
-lists (`Event::Names`) and our own JOINs, and emits `Event::UserAccount` /
+(JOIN, ACCOUNT, PART, KICK, QUIT, NICK, its WHOX reply), the member lists
+published at the end of NAMES (`Event::Names`) and our own JOINs, and emits `Event::UserAccount` /
 `UserAccountForgotten`. `ServerSession::user_accounts` mirrors them;
 `complete_whois` uses it. Active only with the "User accounts" preference.
 

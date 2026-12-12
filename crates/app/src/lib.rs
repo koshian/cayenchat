@@ -1203,6 +1203,71 @@ impl AppState {
         }
     }
 
+    /// Another user joined the channel with no role. A member already listed
+    /// stays as it is.
+    pub fn member_joined(&mut self, network: NetworkId, name: &str, nickname: &str) {
+        self.change_members(network, name, |members| {
+            if member_position(members, nickname).is_none() {
+                insert_member(members, nickname.to_owned());
+            }
+        });
+    }
+
+    /// A member left the channel (PART, KICK or QUIT).
+    pub fn member_left(&mut self, network: NetworkId, name: &str, nickname: &str) {
+        self.change_members(network, name, |members| {
+            if let Some(position) = member_position(members, nickname) {
+                members.remove(position);
+            }
+        });
+    }
+
+    /// A member changed nickname; the role prefix is kept.
+    pub fn member_renamed(&mut self, network: NetworkId, name: &str, from: &str, to: &str) {
+        self.change_members(network, name, |members| {
+            if let Some(position) = member_position(members, from) {
+                let old = members.remove(position);
+                let prefix = &old[..old.len() - from.len()];
+                // A stale entry already called `to` is replaced.
+                if let Some(stale) = member_position(members, to) {
+                    members.remove(stale);
+                }
+                insert_member(members, format!("{prefix}{to}"));
+            }
+        });
+    }
+
+    /// A member's highest role is now the one shown by `prefix` (`None`: no
+    /// role).
+    pub fn member_role(
+        &mut self,
+        network: NetworkId,
+        name: &str,
+        nickname: &str,
+        prefix: Option<char>,
+    ) {
+        self.change_members(network, name, |members| {
+            if let Some(position) = member_position(members, nickname) {
+                members.remove(position);
+                let entry: String = prefix.into_iter().chain(nickname.chars()).collect();
+                insert_member(members, entry);
+            }
+        });
+    }
+
+    fn change_members(
+        &mut self,
+        network: NetworkId,
+        name: &str,
+        change: impl FnOnce(&mut Vec<String>),
+    ) {
+        if let Some(id) = self.channel_id(network, name)
+            && let Some(channel) = self.conversation_mut(id)
+        {
+            change(&mut channel.members);
+        }
+    }
+
     /// Sets the topic of a joined channel (empty clears it). Topics of
     /// channels not in the tree are ignored.
     pub fn set_topic(&mut self, network: NetworkId, name: &str, topic: &str) {
@@ -2295,6 +2360,42 @@ impl AppState {
             }
         }
     }
+}
+
+/// The order of the member list: operators first, then case-insensitively by
+/// nickname.
+fn member_key(member: &str) -> (bool, String, &str) {
+    let nickname = member.trim_start_matches(['~', '&', '@', '%', '+']);
+    (
+        !member.starts_with(['~', '&', '@', '%']),
+        nickname.to_lowercase(),
+        nickname,
+    )
+}
+
+/// Where the sorted `members` list `nickname`, whatever its role.
+fn member_position(members: &[String], nickname: &str) -> Option<usize> {
+    let lower = nickname.to_lowercase();
+    let search = |plain: bool| {
+        members.binary_search_by(|member| {
+            let (member_plain, member_lower, member_nick) = member_key(member);
+            (member_plain, member_lower.as_str(), member_nick).cmp(&(
+                plain,
+                lower.as_str(),
+                nickname,
+            ))
+        })
+    };
+    search(false).or_else(|_| search(true)).ok()
+}
+
+fn insert_member(members: &mut Vec<String>, entry: String) {
+    let (plain, lower, nickname) = member_key(&entry);
+    let position = members.partition_point(|member| {
+        let (member_plain, member_lower, member_nick) = member_key(member);
+        (member_plain, member_lower.as_str(), member_nick) < (plain, lower.as_str(), nickname)
+    });
+    members.insert(position, entry);
 }
 
 fn sorted_members(mut members: Vec<String>) -> Vec<String> {

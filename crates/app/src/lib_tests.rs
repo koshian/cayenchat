@@ -93,6 +93,41 @@ fn sorts_roster_after_every_update_with_operators_first() {
 }
 
 #[test]
+fn member_deltas_keep_the_roster_sorted_like_a_fresh_list() {
+    let mut state = live_state("irc.example.org".into(), vec!["#test".into()]);
+    let network = NetworkId(1);
+    state.set_members(
+        network,
+        "#test",
+        vec!["@op".into(), "bob".into(), "zoe".into()],
+    );
+    let members = |state: &AppState| state.selected_channel().unwrap().members.clone();
+
+    state.member_joined(network, "#test", "alice");
+    // Already listed: no second row, the role stays.
+    state.member_joined(network, "#test", "bob");
+    assert_eq!(members(&state), ["@op", "alice", "bob", "zoe"]);
+
+    state.member_role(network, "#test", "zoe", Some('+'));
+    assert_eq!(members(&state), ["@op", "alice", "bob", "+zoe"]);
+    state.member_role(network, "#test", "bob", Some('@'));
+    assert_eq!(members(&state), ["@bob", "@op", "alice", "+zoe"]);
+
+    // The role goes with the new nickname.
+    state.member_renamed(network, "#test", "bob", "Yan");
+    assert_eq!(members(&state), ["@op", "@Yan", "alice", "+zoe"]);
+
+    state.member_role(network, "#test", "Yan", None);
+    state.member_left(network, "#test", "alice");
+    state.member_left(network, "#test", "nobody");
+    assert_eq!(members(&state), ["@op", "Yan", "+zoe"]);
+
+    // Deltas of a channel not in the tree change nothing.
+    state.member_joined(network, "#other", "x");
+    assert_eq!(members(&state), ["@op", "Yan", "+zoe"]);
+}
+
+#[test]
 fn same_named_channels_keep_networks_and_logs_separate() {
     let mut state = mock();
     let original_network = state.selected_network().unwrap().id;

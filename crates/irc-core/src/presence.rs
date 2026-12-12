@@ -203,6 +203,64 @@ impl PresenceIndex {
         channels
     }
 
+    /// The id of `nickname`, a new one when it is not known; the spelling is
+    /// the latest seen.
+    fn id_of(&mut self, nickname: &str) -> UserId {
+        let key = nickname_key(self.casemapping, nickname);
+        if let Some(id) = self.by_nick.get(&key).copied() {
+            if let Some(presence) = self.users.get_mut(&id)
+                && presence.nick != nickname
+            {
+                presence.nick = nickname.to_owned();
+            }
+            return id;
+        }
+        let id = UserId(self.next);
+        self.next += 1;
+        self.by_nick.insert(key.clone(), id);
+        self.users.insert(
+            id,
+            Presence {
+                key,
+                nick: nickname.to_owned(),
+                channels: Vec::new(),
+            },
+        );
+        id
+    }
+
+    /// `nickname` joined `channel`, which must be one we hold.
+    pub(crate) fn join(&mut self, channel: &str, nickname: &str) {
+        let channel_key = self.channel_key(channel);
+        if !self.channels.contains_key(&channel_key) {
+            return;
+        }
+        let id = self.id_of(nickname);
+        let Some(entry) = self.channels.get_mut(&channel_key) else {
+            return;
+        };
+        entry.users.insert(id);
+        let key = entry.key.clone();
+        if let Some(presence) = self.users.get_mut(&id)
+            && !presence.channels.contains(&key)
+        {
+            presence.channels.push(key);
+        }
+    }
+
+    /// `nickname` left `channel` but not the network.
+    pub(crate) fn part(&mut self, channel: &str, nickname: &str) {
+        let channel_key = self.channel_key(channel);
+        let Some(id) = self.user(nickname) else {
+            return;
+        };
+        if let Some(entry) = self.channels.get_mut(&channel_key)
+            && entry.users.remove(&id)
+        {
+            self.leave(id, &channel_key);
+        }
+    }
+
     /// Replaces the membership of `channel` with `members` (nicknames,
     /// possibly with rank prefixes). Users already known keep their id.
     pub(crate) fn replace_channel(&mut self, channel: &str, members: &[String]) {
@@ -213,31 +271,7 @@ impl PresenceIndex {
             if nickname.is_empty() {
                 continue;
             }
-            let key = nickname_key(self.casemapping, nickname);
-            let id = match self.by_nick.get(&key) {
-                Some(id) => {
-                    if let Some(presence) = self.users.get_mut(id)
-                        && presence.nick != nickname
-                    {
-                        presence.nick = nickname.to_owned();
-                    }
-                    *id
-                }
-                None => {
-                    let id = UserId(self.next);
-                    self.next += 1;
-                    self.by_nick.insert(key.clone(), id);
-                    self.users.insert(
-                        id,
-                        Presence {
-                            key,
-                            nick: nickname.to_owned(),
-                            channels: Vec::new(),
-                        },
-                    );
-                    id
-                }
-            };
+            let id = self.id_of(nickname);
             present.insert(id);
         }
         let entry = self.channels.entry(channel_key.clone()).or_default();

@@ -115,7 +115,8 @@ cache for faster channel switching; see `vendor/gpui/PATCHES.md`. A local
 decoding (IBus/Mozc on X11), and `vendor/irc-proto` limits the received line
 length and keeps the channel `MODE` arguments its fixed table has no letter
 for (`Mode::Extra`), so irc-core can pair them by `CHANMODES`. `vendor/irc` drops a channel's user list when we are kicked (#342)
-until `Client` goes away (#266). Every vendored copy is temporary; `vendor/README.md` says when to
+until `Client` goes away (#266); the lists themselves are no longer used or
+built (the `channel-lists` feature is off since #1463, irc-core keeps its own). Every vendored copy is temporary; `vendor/README.md` says when to
 switch back to an upstream release. Use Rust edition 2024
 and resolver 3. Enable `font-kit` for macOS glyph rendering and `runtime_shaders` for
 Metal shader compilation at application startup. Keep unused default features off;
