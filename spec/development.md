@@ -1498,6 +1498,9 @@ keeps the real app running under Xvfb between commands: `start`,
 `shot [--crop x0,y0,x1,y1 --scale N]`, `clipboard`, `opened`, `windows`, `quit` and
 `restart-app` (both with Ctrl+Q, as a user quits; a restart says so when it
 had to terminate the app instead, which skips what quitting saves), `stop`.
+`start` takes a free display (`Xvfb -displayfd`), so sessions and the tests
+built on it (`url_bubble_gui.py`, the pixel checks) can run side by side;
+`--display` names one instead.
 The user's settings and passwords are never touched: the app's HOME, XDG
 directories and runtime directory are in the session directory, passwords
 go to the session's local file even when `--settings` names a copy of real
