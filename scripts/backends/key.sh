@@ -30,5 +30,5 @@ for input in "$@"; do
   key+="${key:+;}$input"
 done
 
-id=$(printf '%s' "$key" | sha256sum | cut -c1-32)
+id=$(printf '%s' "$key" | "$(dirname "$0")/sha256.sh" | cut -c1-32)
 printf '%s\n%s\n' "$key" "$id"

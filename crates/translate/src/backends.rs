@@ -63,13 +63,21 @@ pub fn set_directory(directory: PathBuf) {
     let _ = DIRECTORY.set(directory);
 }
 
-/// `backends` next to the executable. A Linux executable in a `bin` directory
-/// uses `../lib/cayenchat/backends` instead, where the package puts it: the
-/// FHS keeps sub directories out of `/usr/bin` (#1481).
+/// Where an installation keeps the modules of the executable `exe`: `backends`
+/// beside it, except in two layouts. A Linux executable in a `bin` directory
+/// uses `../lib/cayenchat/backends`, where the package puts it: the FHS keeps
+/// sub directories out of `/usr/bin` (#1481). A macOS app bundle keeps them in
+/// `Contents/Resources/backends`, because everything in `Contents/MacOS` has to
+/// be signed code and the manifest is not (#1480).
 fn default_directory(exe: &Path) -> Option<PathBuf> {
     let parent = exe.parent()?;
     if cfg!(target_os = "linux") && parent.file_name().is_some_and(|name| name == "bin") {
         return Some(parent.parent()?.join("lib/cayenchat/backends"));
+    }
+    if cfg!(target_os = "macos") && parent.ends_with("Contents/MacOS") {
+        return parent
+            .parent()
+            .map(|contents| contents.join("Resources/backends"));
     }
     Some(parent.join("backends"))
 }
@@ -321,6 +329,13 @@ mod tests {
             of("/src/target/release/cayenchat"),
             Path::new("/src/target/release/backends")
         );
+        let bundled = if cfg!(target_os = "macos") {
+            "/A/B.app/Contents/Resources/backends"
+        } else {
+            "/A/B.app/Contents/MacOS/backends"
+        };
+        assert_eq!(of("/A/B.app/Contents/MacOS/CayenChat"), Path::new(bundled));
+        assert_eq!(default_directory(Path::new("/")), None);
     }
 
     fn names(modules: &[Module]) -> Vec<String> {
