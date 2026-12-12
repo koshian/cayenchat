@@ -31,7 +31,7 @@ lines=$(jq -er '
 [ "$(printf '%s\n' "$lines" | head -n1)" = "$key" ] || { echo "key differs" >&2; exit 1; }
 
 sha256() {
-  if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
+  sha256sum "$1" | cut -d' ' -f1
 }
 safe_file() { # a plain file name directly in DIR
   [[ $1 =~ ^[A-Za-z0-9._-]+$ && $1 != .* ]] && [ -f "$dir/$1" ] && [ ! -L "$dir/$1" ]

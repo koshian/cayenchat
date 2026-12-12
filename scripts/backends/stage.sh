@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: stage.sh KEY OUT_DIR VERIFICATION MODULE_FILE...
 #
-# Copies backend modules (`[lib]ggml-<backend>[-<cpu variant>].<so|dll|dylib>`)
+# Copies backend modules (`libggml-<backend>[-<cpu variant>].so`)
 # into OUT_DIR and writes OUT_DIR/manifest.json in the format the app checks
 # before it loads anything (crates/translate/src/backends.rs): the key, and
 # each module's file name and SHA-256. The llama.cpp MIT notice goes next to
@@ -24,7 +24,7 @@ case $verification in build-only | same-build | software-vulkan | real-gpu) ;; *
 [ -f "$notice" ] || { echo "stage.sh: $notice is missing" >&2; exit 1; }
 
 sha256() {
-  if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
+  sha256sum "$1" | cut -d' ' -f1
 }
 
 mkdir -p "$out"

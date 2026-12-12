@@ -30,9 +30,5 @@ for input in "$@"; do
   key+="${key:+;}$input"
 done
 
-if command -v sha256sum >/dev/null; then
-  id=$(printf '%s' "$key" | sha256sum | cut -c1-32)
-else
-  id=$(printf '%s' "$key" | shasum -a 256 | cut -c1-32)
-fi
+id=$(printf '%s' "$key" | sha256sum | cut -c1-32)
 printf '%s\n%s\n' "$key" "$id"

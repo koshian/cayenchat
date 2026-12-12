@@ -15,10 +15,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 
 [ -d "$out/backends" ] && [ -d "$out/lib" ] || { echo "collect.sh: $out has no backends and lib" >&2; exit 1; }
 shopt -s nullglob
-modules=("$out"/backends/*ggml-cpu*.so "$out"/backends/*ggml-cpu*.dll "$out"/backends/*ggml-cpu*.dylib)
+modules=("$out"/backends/*ggml-cpu*.so)
 [ "${#modules[@]}" -gt 0 ] || { echo "collect.sh: no CPU module in $out/backends" >&2; exit 1; }
 # Every module of the build (a GPU module here would come from the same build).
-all=("$out"/backends/*ggml-*.so "$out"/backends/*ggml-*.dll "$out"/backends/*ggml-*.dylib)
+all=("$out"/backends/*ggml-*.so)
 
 rm -rf "$dest"
 mkdir -p "$dest/lib"
