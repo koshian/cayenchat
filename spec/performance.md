@@ -1951,3 +1951,21 @@ the decoded plane. Not measured: ImageIO, WIC.
 The WebP is written lossless, so a lossy source can grow: the 4.0 MB input above
 became 5.0 MB at 2048 and 18.2 MB at 4096. The host's size limit applies to
 what is sent.
+
+## Registration and ISUPPORT in irc-core (2026-12-12, #1464)
+
+The member list now reads each member's rank from the server's `PREFIX`, so
+the S7 load was compared with the parent (master `d02d6f9c`), release builds,
+alternating runs on one Linux machine (12 threads) under Xvfb:
+
+```sh
+run_baseline.py --runs 1 --load-only --channels 3 --members 2000 --history 200 --churn-rate 100
+```
+
+| CPU % | S2 idle | S4a flood | S7 member churn |
+|---|---|---|---|
+| parent | 0.83, 0.69, 0.72 | 105.6, 108.5, 107.6 | 104.3, 103.1, 104.2 |
+| branch | 0.65, 0.62, 0.48 | 107.5, 108.5, 107.6 | 107.8, 100.9, 105.2 |
+
+All are the same within the run-to-run spread. RSS stayed at 182–194 MiB and
+the PING round trip during S7 at 0.4–0.6 ms on both.
