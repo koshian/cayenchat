@@ -1344,7 +1344,7 @@ pub struct WhoisInfo {
     /// The real name carried a mark for a CTCP AVATAR avatar (removed from
     /// `realname`).
     pub avatar_mark: bool,
-    pub channels: Vec<String>,
+    pub channels: Vec<WhoisChannel>,
     pub server: Option<String>,
     pub server_info: Option<String>,
     pub away: Option<String>,
@@ -1355,6 +1355,15 @@ pub struct WhoisInfo {
     pub operator: Option<String>,
     /// Other WHOIS numerics (certificate, secure connection, real host...).
     pub extra: Vec<String>,
+}
+
+/// One channel of a WHOIS reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhoisChannel {
+    /// As the server listed it, rank symbols included.
+    pub entry: String,
+    /// The channel, read by the connection's `PREFIX` and `CHANTYPES`.
+    pub name: String,
 }
 
 impl WhoisInfo {
@@ -4504,7 +4513,7 @@ impl Worker {
             Vec::new()
         };
         lifecycle.extend(merged(&mut self.peers, metadata_events));
-        let whois_reply = self.whois.observe(&message);
+        let whois_reply = self.whois.observe(&message, &self.isupport);
         self.track_own_membership(&message).await?;
         let mode_events = self.track_channel_modes(&message).await;
         // Echoes, ACKs and errors of messages we sent.
@@ -5150,7 +5159,7 @@ struct WhoisCollector {
 }
 
 impl WhoisCollector {
-    fn observe(&mut self, message: &IrcMessage) -> Option<WhoisInfo> {
+    fn observe(&mut self, message: &IrcMessage, isupport: &Isupport) -> Option<WhoisInfo> {
         let (code, args) = match &message.command {
             IrcCommand::Response(response, args) => (*response as u16, args),
             IrcCommand::Raw(command, args) => (command.parse::<u16>().ok()?, args),
@@ -5207,7 +5216,14 @@ impl WhoisCollector {
                 if let Some(list) = args.last() {
                     let room = MAX_WHOIS_ITEMS.saturating_sub(info.channels.len());
                     info.channels
-                        .extend(list.split_whitespace().take(room).map(str::to_owned));
+                        .extend(
+                            list.split_whitespace()
+                                .take(room)
+                                .map(|entry| WhoisChannel {
+                                    entry: entry.to_owned(),
+                                    name: isupport.whois_channel(entry).to_owned(),
+                                }),
+                        );
                 }
             }
             330 => info.account = arg(2),

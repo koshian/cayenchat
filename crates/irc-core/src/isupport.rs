@@ -271,6 +271,29 @@ impl Default for Isupport {
 
 impl Isupport {
     /// Takes the tokens of an `RPL_ISUPPORT` line; other lines are ignored.
+    /// The channel of a `319` (WHOIS channels) entry: `entry` without the
+    /// `PREFIX` symbols before the name. `+` and `&` may be both a rank and a
+    /// channel type, so the most symbols that still leave a channel are taken;
+    /// an entry that leaves none is returned whole.
+    pub(crate) fn whois_channel<'a>(&self, entry: &'a str) -> &'a str {
+        let mut start = 0;
+        for (at, ch) in entry.char_indices() {
+            // A name of one character: whether `ch` is a channel type.
+            if self.chantypes.is_channel(ch.encode_utf8(&mut [0; 4])) {
+                start = at;
+            }
+            if self.prefixes.mode_of(ch).is_none() {
+                break;
+            }
+        }
+        let name = &entry[start..];
+        if self.chantypes.is_channel(name) {
+            name
+        } else {
+            entry
+        }
+    }
+
     /// Whether it changed `PREFIX`.
     pub(crate) fn apply(&mut self, message: &Message) -> bool {
         let Some(tokens) = crate::isupport_tokens(message) else {
@@ -412,6 +435,62 @@ mod tests {
         let mut isupport = Isupport::default();
         isupport.apply(&":srv 001 me :CASEMAPPING=ascii".parse().unwrap());
         assert_eq!(isupport.casemapping, CaseMapping::Rfc1459);
+    }
+
+    #[test]
+    fn whois_channels_lose_only_the_rank_symbols() {
+        let check = |tokens: &[&str], cases: &[(&str, &str)]| {
+            let isupport = after(tokens);
+            for (entry, name) in cases {
+                assert_eq!(isupport.whois_channel(entry), *name, "{tokens:?} {entry}");
+            }
+        };
+        check(
+            &[],
+            &[
+                ("#plain", "#plain"),
+                ("@#えふわん721@irc:*.jp", "#えふわん721@irc:*.jp"),
+                ("@+#test", "#test"),
+                ("&#test", "#test"),
+                ("&local", "&local"),
+                ("@&local", "&local"),
+                ("!ABCDEtest", "!ABCDEtest"),
+                ("@!ABCDEtest", "!ABCDEtest"),
+                ("@+!ABCDE日本語", "!ABCDE日本語"),
+                // `+` is no channel type unless announced.
+                ("+review", "+review"),
+            ],
+        );
+        check(
+            &["CHANTYPES=#&!+"],
+            &[
+                ("+review", "+review"),
+                ("++review", "+review"),
+                ("@+review", "+review"),
+                ("+#test", "#test"),
+                ("@+", "+"),
+            ],
+        );
+        // IRCnet: `&` is no rank.
+        check(
+            &["PREFIX=(ov)@+", "CHANTYPES=#&!+"],
+            &[
+                ("&#test", "&#test"),
+                ("@&!x", "&!x"),
+                ("@+!ABCDEx", "!ABCDEx"),
+            ],
+        );
+        // A server's own symbols, and only those.
+        check(
+            &["PREFIX=(Yov)!@+"],
+            &[
+                ("!#test", "#test"),
+                ("!@#test", "#test"),
+                ("~#test", "~#test"),
+            ],
+        );
+        check(&["PREFIX="], &[("@#test", "@#test"), ("#test", "#test")]);
+        check(&[], &[("", ""), ("@", "@"), ("@nick", "@nick")]);
     }
 
     #[test]
