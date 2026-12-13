@@ -6,6 +6,7 @@ pub mod avatars;
 pub mod commands;
 pub mod events;
 pub mod groups;
+pub mod lifecycle;
 pub mod links;
 pub mod notifications;
 pub mod own_avatar;
