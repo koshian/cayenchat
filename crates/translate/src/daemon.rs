@@ -295,6 +295,8 @@ pub struct Client {
     models: PathBuf,
     idle: Duration,
     starts: Mutex<Starts>,
+    /// [`START_WAIT`], shorter in a test.
+    start_wait: Duration,
 }
 
 impl Client {
@@ -311,6 +313,7 @@ impl Client {
             models: models.into(),
             idle: IDLE_EXIT,
             starts: Mutex::default(),
+            start_wait: START_WAIT,
         }
     }
 
@@ -434,7 +437,9 @@ impl Client {
         }
     }
 
-    /// Starts the daemon and connects to it.
+    /// Starts the daemon and connects to it. While another one holds the
+    /// endpoint's lock (it is about to listen, or is letting go of its model)
+    /// none is started, and waiting for it in vain is not a failed start.
     fn start(&self, epoch: u64, cancel: &CancelToken) -> Result<Box<dyn Duplex>, Error> {
         let now = Instant::now();
         let failed = |error: Error| {
@@ -446,7 +451,7 @@ impl Client {
                 "the translation daemon keeps failing; it is not started again yet".into(),
             ));
         }
-        let give_up = now + START_WAIT;
+        let give_up = now + self.start_wait;
         let mut child: Option<Child> = None;
         let mut start_at = now;
         let result = loop {
@@ -458,7 +463,10 @@ impl Client {
             if cancel.is_cancelled() {
                 break Err(Error::Cancelled);
             }
-            if child.is_none() && Instant::now() >= start_at {
+            if child.is_none()
+                && Instant::now() >= start_at
+                && !platform::is_held(&self.endpoint).map_err(|e| unreachable_daemon(&e))?
+            {
                 match self.spawn() {
                     Ok(started) => child = Some(started),
                     Err(error) => {
@@ -481,6 +489,11 @@ impl Client {
                 start_at = Instant::now() + RESTART_AFTER;
             }
             if Instant::now() >= give_up {
+                if child.is_none() {
+                    break Err(Error::Engine(
+                        "another translation daemon is still starting or leaving".into(),
+                    ));
+                }
                 reap(child);
                 return failed(Error::Engine(
                     "the translation daemon did not start listening".into(),

@@ -27,6 +27,16 @@ fn endpoint(directory: &Path) -> PathBuf {
     directory.join("d").join("daemon-v1.sock")
 }
 
+/// The same destination written another way: a Windows pipe's name ignores
+/// case.
+fn respelled(endpoint: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let name = endpoint.to_string_lossy().to_ascii_uppercase();
+        return name.into();
+    }
+    endpoint.to_owned()
+}
+
 /// A daemon served on a thread; `ended` hears when it has exited.
 struct Running {
     _directory: tempfile::TempDir,
@@ -297,7 +307,23 @@ fn a_daemon_that_is_leaving_keeps_its_lock_and_release_waits_for_the_model() {
     // the model it cannot let go of yet.
     thread::sleep(Duration::from_secs(1));
     assert!(platform::is_held(&daemon.endpoint).unwrap());
-    let client = daemon.client();
+    // Requests that find it leaving start no daemon beside it (there is no
+    // program here) and count no failed start.
+    let mut successor = daemon.client();
+    successor.start_wait = Duration::from_millis(200);
+    for _ in 0..2 {
+        let error = ask(&successor, "a").unwrap_err().to_string();
+        assert!(error.contains("starting or leaving"), "{error}");
+    }
+    let other_spelling = respelled(&daemon.endpoint);
+    // A successor cannot start under the other spelling. (Elsewhere it is the
+    // same path, where this process waits for its own server instead.)
+    if cfg!(windows) {
+        assert!(is_taken(
+            &serve(&other_spelling, upper(Arc::default()), KEPT).unwrap_err()
+        ));
+    }
+    let client = Client::new(other_spelling, "/nonexistent/cayenslated", "/nonexistent");
     let released = thread::spawn(move || client.release(ModelId::default()));
     thread::sleep(Duration::from_millis(300));
     assert!(!released.is_finished(), "released while the model is held");
@@ -310,6 +336,9 @@ fn a_daemon_that_is_leaving_keeps_its_lock_and_release_waits_for_the_model() {
         .unwrap()
         .unwrap();
     assert!(!platform::is_held(&daemon.endpoint).unwrap());
+    // Once it is free, the very next request starts one.
+    let error = ask(&successor, "a").unwrap_err().to_string();
+    assert!(error.contains("could not start"), "{error}");
 }
 
 #[test]
