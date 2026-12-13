@@ -107,8 +107,8 @@ No line with a CR, LF or NUL reaches the socket (CRLF injection, #554), however
 it was made. The checks where a line is made (`checked_command`,
 `validate_message_text`, `valid_channel`, ...) stay for their clear errors, but
 they are not what protects the server. One gate does: `LineCodec::encode` of
-the vendored `irc-proto`, where every line of the `irc` crate (the worker's,
-configured JOINs included, and the library's own PONG and CTCP replies) is written to the
+the vendored `irc-proto`, where every line (the worker's, configured JOINs
+included, and the link's own PING and PONG) is written to the
 socket. It scans the already formatted line once, with no allocation, and drops
 a line with a CR, LF or NUL before the final CRLF whole; the lines after it go
 on and the link stays. The codec reports each drop through
@@ -634,11 +634,11 @@ The visual treatment should follow `spec/project.md`: compact, direct, and Choco
 The seven workspace members use the `cayenchat-` package prefix. Dependencies include
 `ui -> app -> model`, `ui -> irc-core`, `ui -> storage`, `ui -> notify-rust`, `ui -> upload ->
 storage/model/media`, `ui -> media -> model`, `storage -> keyring`, `upload -> ureq`,
-`media -> ureq/url/image` and `irc-core -> irc/Tokio`.
+`media -> ureq/url/image` and `irc-core -> irc-proto/Tokio/rustls`.
 There are no dependency cycles and GPUI occurs only in `ui`.
 
 `irc-core::Connection` owns a dedicated current-thread Tokio runtime. It translates
-the `irc` crate's messages into owned application events and accepts bounded outgoing
+the lines `irc-proto` parses into owned application events and accepts bounded outgoing
 commands. TCP/TLS connection and registration do not block GPUI. Each connected
 server has its own `Connection`, thread and runtime. The UI moves each
 connection's `Events` stream into its own GPUI task that sleeps until the worker
@@ -649,8 +649,22 @@ events per tick (about 640 incoming lines per second, since each line also
 produces a wire diagnostic), delayed every line and woke 20 times a second while
 idle.
 
-Registration and ISUPPORT are the worker's own state (#1464); the `irc` client
-only carries the connection. `irc-core/src/registration.rs` writes the opening
+The link to the server is `irc-core`'s own (#1465, `irc-core/src/transport.rs`;
+the `irc` crate is no longer used). `Link` owns both halves of the socket: TCP,
+TLS with rustls (the bundled and the system's roots; with verification off any
+certificate, handshake signatures still checked), one `irc-proto` codec each
+way, the `PONG` to the server's `PING`, a `PING` of its own every 180 s after
+the MOTD that must be answered within 120 s, and the bounded outgoing queue
+behind `Sender`. It moves only while the worker polls it for the next message.
+To end a connection the worker queues `QUIT` and calls `Link::close`: write
+what is queued, close the write side (with TLS `close_notify`, then FIN), read
+and discard until the server closes, and only then drop the socket. The bytes
+read there are not parsed, and reading goes on while writing, so a server
+waiting for us to read cannot stall the write. The server closing is taken as
+the end even before everything is written.
+
+Registration and ISUPPORT are the worker's own state (#1464).
+`irc-core/src/registration.rs` writes the opening
 lines (CAP opening, `PASS`, `NICK`, `USER`), tracks the deadline and the refusal
 and nickname retries, and joins the configured channels (with their keys) once,
 at the first end of the MOTD. `irc-core/src/isupport.rs` holds what
@@ -675,9 +689,7 @@ re-judges our role for operator regain, so a promotion ends a pending rejoin.
 
 The worker keeps who is in each joined channel itself (#1463): a
 `MemberTable` (`irc-core/src/members.rs`) holds each channel's members with their
-roles (`Ranks`, one bit per mode letter, so a NICK carries it over), and nothing
-is read from the `irc` client's channel lists any more (the `channel-lists`
-feature is off). Every line that changes a list is reported as a delta event
+roles (`Ranks`, one bit per mode letter, so a NICK carries it over). Every line that changes a list is reported as a delta event
 (`MemberJoined`, `MemberLeft` for PART, KICK and QUIT, `MemberRenamed`,
 `MemberRole`); the whole list is published only at the end of a NAMES reply
 (`Event::Names`). Our own JOIN starts an empty table and our own PART or KICK
@@ -686,8 +698,8 @@ mixes in nothing old. The table holds at most 2,000 channels, 50,000 members
 per channel and 100,000 in all, and charges 128 bytes plus the nickname twice
 per member against 16 MiB per channel and 32 MiB in all (a NICK that
 lengthens a name is charged too; leaving or a new NAMES list gives the bytes
-back). A member past a limit is left out of the list (the vendored `irc` used
-to end the connection); the channel's list is then marked truncated until its
+back). A member past a limit is left out of the list, without ending the
+connection; the channel's list is then marked truncated until its
 next NAMES list, the regain logic does not take it for "alone" (a count of
 one from a cut list must not trigger a PART and JOIN), and a NICK whose new
 name no longer fits ends as a `MemberLeft` after the `MemberRenamed`. A MODE changes a role only
@@ -708,11 +720,10 @@ ACCOUNT lookup, metadata's and peer avatars' lifecycle, peer avatars' speaker,
 probe and reply checks) ask the index (`shares`, `in_channel`, `only_in`,
 `channel_keys_of`) instead of scanning the published rosters, and so compare
 channel names and nicknames the same way. Like the rosters, the index shows the
-membership published before the line being handled, because the library has
-already applied that line.
+membership published before the line being handled.
 Before a TLS connection, the core installs rustls's ring crypto provider as the
-process default. The GUI dependency graph enables both ring and aws-lc-rs, so
-rustls cannot infer a provider from crate features alone.
+process default, so that it does not depend on which providers the dependency
+graph enables.
 The UI loads versioned preferences from the platform user configuration directory.
 The reader accepts versions 11 through the current writer version on every OS;
 versions 1–10 are rejected because they predate the supported pre-release
@@ -854,10 +865,9 @@ sends QUIT and flushes it before closing. The core reports a terminal `Refused` 
 for SASL failures (902 account locked or held, 904–907), a missing offer of the chosen SASL mechanism, a bad SCRAM or ECDSA challenge or a bad SCRAM signature, UTF8ONLY with a legacy encoding,
 and 464/465 during registration; the UI does not retry those automatically,
 because repeating rejected credentials risks account lockout or a server ban.
-The `irc` library consumes 432/433 and reports `NoUsableNick` because no
-alternate nicknames are configured; the stream stays usable afterwards. Before
-registration the core turns it into `NicknameRejected`, pauses its registration
-timeout and keeps the link open. First, though, the per-server
+The link stays usable after a 432/433. Before registration the core turns it
+into `NicknameRejected`, pauses its registration timeout and keeps the link
+open. First, though, the per-server
 `ServerProfile::nick_collision` policy (#1072; `Underscore` by default: the
 nickname plus one `_`, once; also `Underscores` and `Digits` for up to five
 tries, `Alternates` for the space-separated `ServerProfile::alt_nicks` (up to
@@ -991,8 +1001,7 @@ while it loads, and otherwise the nickname's default icon (the log's
 `default_for`). The chat window pushes both into the window; unmarked users and
 ourselves are never queried for it.
 A member's roles stay with the member across nick changes, because the core's
-member table keeps them per member (the `irc` library's list used to drop them
-on a rename).
+member table keeps them per member.
 
 The upper channel log shapes each message body as selectable text, maps mouse
 positions through GPUI's text layout, and opens recognized HTTP(S) URLs on a
@@ -1031,7 +1040,7 @@ verification under TLS; authentication (server password, SASL, with each
 password's saved-state widgets beside it); nickname and username; encoding;
 then the rest (real name, quit/part messages, auto-join, ...). Settings
 versions 11–12 migrate their shared identity into the selected profile.
-`irc-core` passes the profile's encoding to the `irc` line
+`irc-core` passes the profile's encoding to the `irc-proto` line
 codec so protocol parameters, including channel names, and message text use the
 same wire charset. It strictly validates outgoing encoding and wire length before
 queueing, avoiding silent replacement and preserving a draft on rejection. A
@@ -1249,7 +1258,7 @@ GPUI with an error and sends no QUIT.
 #### Waking from sleep (issue #437)
 
 A connection can be dead after the machine slept without the client OS ever
-saying so (the server or a router dropped the TCP session), and the library's
+saying so (the server or a router dropped the TCP session), and the link's
 own PING only runs every 180 s. `crates/ui/src/wake.rs` only notices the
 wake-up and wakes the UI thread through a channel; it knows nothing about
 connections. The OS is asked first: `NSWorkspaceDidWakeNotification` on
@@ -1318,10 +1327,10 @@ reconnects. Closing the main window or quitting sends QUIT on every connection a
 waits up to 2 s in total for the workers to end (`Connection::shutdown`,
 `Connection::wait_closed`; issue #234). The shutdown request bypasses the command
 queue, and the worker then drops events instead of waiting for the UI, so QUIT goes
-out even when either queue is full. After QUIT the worker reads and discards what the
-server sends until the server closes the connection, at most 1.5 s: dropping a socket
-with unread data sends RST, which can discard a QUIT not yet sent (the server then
-reports "EOF From client").
+out even when either queue is full. After QUIT the worker closes its write side and
+reads and discards what the server sends until the server closes the connection
+(`Link::close`), at most 1.5 s: dropping a socket with unread data sends RST, which
+can discard a QUIT not yet delivered (the server then reports "EOF From client").
 
 #### Regaining operator status when alone without it (issues #444, #478)
 
@@ -1394,7 +1403,7 @@ channels or extra lines each) and caches rosters only for joined channels. Typed
 `ConversationId` distinguish identity from display names. It also retains an offline
 mock for tests. `ui::ChatWindow` maps GPUI key actions to
 navigation and send commands. GPUI entities retain separate server/channel draft
-editing, selection, nickname completion and IME state. No `irc` library types enter
+editing, selection, nickname completion and IME state. No `irc-proto` types enter
 application state or rendering components.
 
 ## IRCv3 capabilities and message tags
@@ -2618,9 +2627,9 @@ as long as the connection lives and cannot be wiped from outside; the worker kee
 no copy of its own beyond the `PASS` command it sends, and the SASL handshake
 clears its password after use.
 
-The UI's stderr logger keeps `irc`, `ureq`, `rustls` and keyring crates at warning
-level even under `RUST_LOG=trace`, including the IRC library's raw PASS and
-AUTHENTICATE output. The copied connection transcript masks credential commands
+The UI's stderr logger keeps `ureq`, `rustls` and keyring crates at warning
+level even under `RUST_LOG=trace`; `irc-core` and `irc-proto` log no lines.
+The copied connection transcript masks credential commands
 as before; it is independent of the Experimental tab's debug file logging.
 The vendored XIM x11rb client (the one the app uses) logs only the name of
 each request it sends or receives, at every level: the requests carry the text
