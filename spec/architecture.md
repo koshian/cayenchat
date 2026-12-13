@@ -616,15 +616,16 @@ over the window's own elements) shows in none. A log redraws when what it
 compares with its last draw differs, and each value is of what that log shows
 alone. The channel log (`ChannelData`): the selection, the selected
 conversation's revision (or the newest line of the selected server's log), the
-avatar revision, own nickname, connection status and name rule of its network,
+own nickname, connection status and name rule of its network,
 automatic phrase breaks, the open log menu and the wallpaper picture. The
 combined log (`CombinedData`): the selected conversation, the newest revision
 of the other conversations, the system lines and the wallpaper picture. So a
 line in another channel or a member list update leaves the channel log as it
 is, and a line in the selected channel leaves the combined log. And
 everything else a row shows asks where it changes, with
-`ChatWindow::redraw_logs` (appearance, servers, removed conversations) or
-`redraw_channel_log` (search, translation, avatar pictures). **A new input of
+`ChatWindow::redraw_logs` (appearance, servers, removed conversations,
+avatar notifications from a server, even with avatars hidden or an unchanged
+URL) or `redraw_channel_log` (search, translation, avatar pictures). **A new input of
 a log row needs one of the two**, or the row stays stale. A log is leased while
 it builds rows, so nothing reached from there may read or update it through the
 chat window.

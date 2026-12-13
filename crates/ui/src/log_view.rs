@@ -38,8 +38,6 @@ struct ChannelData {
     /// The lines on show: the selected conversation's revision, or the newest
     /// line of the selected server's log, which only grows at its end.
     lines: u64,
-    /// Of the selected network alone.
-    avatars: u64,
     own_nickname: Option<String>,
     status: Option<ConnectionStatus>,
     name_rule: Option<names::NameRule>,
@@ -61,7 +59,6 @@ impl ChannelData {
         Self {
             selection: chat.state.selection(),
             lines,
-            avatars: network.map_or(0, |network| chat.state.avatars().revision(network)),
             own_nickname: network
                 .and_then(|network| chat.state.own_nickname(network))
                 .map(str::to_owned),

@@ -133,28 +133,12 @@ impl NetworkAvatars {
 #[derive(Debug, Default)]
 pub struct AvatarDirectory {
     networks: HashMap<NetworkId, NetworkAvatars>,
-    /// The revision of each network's last change; kept apart from
-    /// `networks`, whose emptied entries are dropped.
-    changed: HashMap<NetworkId, u64>,
-    newest_change: u64,
 }
 
 impl AvatarDirectory {
-    /// Changes whenever any answer of [`Self::for_message`] for `network` may
-    /// have changed, so a view that shows them can tell it must be redrawn.
-    pub fn revision(&self, network: NetworkId) -> u64 {
-        self.changed.get(&network).copied().unwrap_or(0)
-    }
-
-    fn touch(&mut self, network: NetworkId) {
-        self.newest_change += 1;
-        self.changed.insert(network, self.newest_change);
-    }
-
     /// Sets or removes a user's avatar. `next` is the sequence the next
     /// message will get.
     pub fn set(&mut self, network: NetworkId, key: &str, avatar: Option<&str>, next: u64) {
-        self.touch(network);
         let avatars = self.networks.entry(network).or_default();
         match avatar {
             Some(avatar) => {
@@ -182,7 +166,6 @@ impl AvatarDirectory {
     /// Sets or removes the CTCP AVATAR picture of a name (see the module
     /// documentation). It is independent of occupancies.
     pub fn set_peer(&mut self, network: NetworkId, key: &str, avatar: Option<&str>) {
-        self.touch(network);
         let avatars = self.networks.entry(network).or_default();
         avatars.set_peer(key, avatar);
         if avatars.is_empty() {
@@ -192,10 +175,6 @@ impl AvatarDirectory {
 
     /// A user changed name: the avatar follows them to `to`.
     pub fn rename(&mut self, network: NetworkId, from: &str, to: &str, next: u64) {
-        if !self.networks.contains_key(&network) {
-            return;
-        }
-        self.touch(network);
         let Some(avatars) = self.networks.get_mut(&network) else {
             return;
         };
@@ -219,10 +198,6 @@ impl AvatarDirectory {
     /// Ends every occupancy of a network (disconnect, capability lost).
     /// Older messages keep their avatars.
     pub fn end_all(&mut self, network: NetworkId, next: u64) {
-        if !self.networks.contains_key(&network) {
-            return;
-        }
-        self.touch(network);
         if let Some(avatars) = self.networks.get_mut(&network) {
             let keys: Vec<String> = avatars.current.keys().cloned().collect();
             for key in keys {
@@ -233,9 +208,7 @@ impl AvatarDirectory {
 
     /// Forgets a network entirely (removed, or its logs were cleared).
     pub fn remove_network(&mut self, network: NetworkId) {
-        if self.networks.remove(&network).is_some() {
-            self.touch(network);
-        }
+        self.networks.remove(&network);
     }
 
     /// The avatar for a message by `key` with `sequence`. A metadata avatar

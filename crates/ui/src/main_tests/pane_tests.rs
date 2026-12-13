@@ -367,20 +367,30 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     cx.run_until_parked();
     assert_eq!(renders(cx), before);
 
-    // Neither a member list update nor avatars on another network change
-    // anything a log shows.
+    // A member list update changes nothing a log shows.
     chat.update(cx, |chat, cx| {
         chat.state.set_members(
             NetworkId(1),
             "#a",
             crate::support::members(&["@op", "alice", "bob", "carol"]),
         );
-        chat.state
-            .set_avatar(NetworkId(2), "bob", Some("https://example.com/b.png"));
         cx.notify();
     });
     cx.run_until_parked();
     assert_eq!(renders(cx), before);
+
+    // An avatar notification redraws the logs.
+    chat.update(cx, |chat, cx| {
+        let event = cayenchat_irc_core::Event::UserAvatar {
+            nickname: "bob".into(),
+            url: Some("https://example.com/b.png".into()),
+        };
+        chat.handle_event(NetworkId(1), event, cx);
+    });
+    cx.run_until_parked();
+    let after_avatar = renders(cx);
+    assert!(after_avatar.0 > before.0 && after_avatar.1 > before.1);
+    let before = after_avatar;
 
     // A line in the selected channel redraws its log alone, one elsewhere
     // the combined log alone.
