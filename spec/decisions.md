@@ -4982,7 +4982,10 @@ stays in the app (D098); the command and any helper only hand text over.
   not trust the path either: on Unix, after connecting and before sending
   anything, it checks that the listening process has its own effective user
   (`SO_PEERCRED` on Linux, `getpeereid` elsewhere), else it refuses (#1538).
-  On Windows it does not trust the name: it opens the pipe with anonymous
+  Linux reports a user with no mapping in the client's user namespace as
+  `overflowuid`, so a client that runs as that id in a namespace that does not
+  map every id cannot tell who listens and refuses every server, as it does
+  when `/proc` does not tell. On Windows it does not trust the name: it opens the pipe with anonymous
   impersonation and, before sending anything, checks that the process serving
   it (`GetNamedPipeServerProcessId`) runs as the same user, else it refuses. A
   pipe that is momentarily busy (the server makes its next instance, already
