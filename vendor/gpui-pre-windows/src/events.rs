@@ -17,6 +17,7 @@ use windows::{
     core::PCWSTR,
 };
 
+use crate::ime_composition::target_clause;
 use crate::*;
 use gpui::*;
 
@@ -767,11 +768,17 @@ impl WindowsWindowInner {
                         };
                         pos..pos
                     });
+                // CayenChat patch (#1430): select the clause being converted,
+                // so that moving between clauses and resizing one shows.
+                let selection = (!comp_string.is_empty())
+                    .then(|| target_clause(&retrieve_composition_attributes(ctx)))
+                    .flatten()
+                    .or(caret_pos);
                 self.with_input_handler(|input_handler| {
                     input_handler.replace_and_mark_text_in_range(
                         None,
                         &String::from_utf16_lossy(&comp_string),
-                        caret_pos,
+                        selection,
                     );
                 })?;
             }
@@ -1757,12 +1764,13 @@ fn retrieve_composition_cursor_position(ctx: HIMC) -> usize {
     unsafe { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) as usize }
 }
 
-fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
-    let attrs_size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) } as usize;
-    if attrs_size == 0 {
-        return false;
-    }
-
+/// One `GCS_COMPATTR` byte per UTF-16 unit; empty when there is none.
+fn retrieve_composition_attributes(ctx: HIMC) -> Vec<u8> {
+    let attrs_size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) };
+    // Negative values are `IMM_ERROR_*`.
+    let Ok(attrs_size) = usize::try_from(attrs_size) else {
+        return Vec::new();
+    };
     let mut attrs = vec![0u8; attrs_size];
     let result = unsafe {
         ImmGetCompositionStringW(
@@ -1773,6 +1781,14 @@ fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
         )
     };
     if result <= 0 {
+        attrs.clear();
+    }
+    attrs
+}
+
+fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
+    let attrs = retrieve_composition_attributes(ctx);
+    if attrs.is_empty() {
         return false;
     }
 
