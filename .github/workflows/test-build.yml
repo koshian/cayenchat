@@ -25,6 +25,7 @@ on:
           - windows-arm64
           - linux-x86_64
           - macos-arm64
+          - freebsd-x86_64
       isolated:
         description: >-
           Build with the test-build feature (fresh settings on every launch,

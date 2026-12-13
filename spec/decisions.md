@@ -4792,7 +4792,9 @@ translation engine.
   not supported for translation in this pull request: the FreeBSD CI job
   checks the build without `--all-features`, so CayenChat builds there without
   the translation feature and the Experimental tab says the build has no
-  engine. Supporting it would need a change upstream.
+  engine. Supporting it would need a change upstream. (That change landed and
+  #1377 took it in; the FreeBSD package of #1410 includes the engine, linked
+  statically.)
 
 ## D099 — Translate and send: a key, a dialog, the draft's own send path (#1167)
 
@@ -6049,7 +6051,7 @@ settings files read as) or an external OpenAI-compatible server (D116).
   the model choices of the uses are not shown; the switch, the languages,
   the animation time and the copy helper are. The translation window has no
   model button then. The text sent to the server is said in a warning line
-  above the fields. A build without the engine (FreeBSD, D098) can use the
+  above the fields. A build without the engine (D098) can use the
   server too; with the local choice it still says it has no engine.
 - **One shared backend.** `Translations::translator` makes the one translator
   for the backend of the settings (`Translator::external` for the server), so

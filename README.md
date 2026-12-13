@@ -2,7 +2,7 @@
 
 [Japanese README](README.ja.md)
 
-A compact native IRC desktop client written in Rust and GPUI, for macOS, Windows and Linux. FreeBSD is only checked to build in CI; it has not been run on a real FreeBSD.
+A compact native IRC desktop client written in Rust and GPUI, for macOS, Windows and Linux. A FreeBSD x86_64 build is published too, but it has not yet been confirmed on a real FreeBSD (see [FreeBSD](#freebsd)).
 
 - Multiple servers at once, with per-server nickname, auto-join channels, TLS and SASL
 - UTF-8, ISO-2022-JP, Shift_JIS and EUC-JP encodings
@@ -40,6 +40,18 @@ See [development requirements](spec/development.md) for platform prerequisites a
 ## Usage
 
 Add a server in the settings window that opens at startup (`Cmd+,` / `Ctrl+,`), then choose **Connect**. See [keyboard shortcuts and IRC commands](SHORTCUTS.md).
+
+## FreeBSD
+
+The beta and the releases include `cayenchat-<version>-freebsd-x86_64.tar.xz`, a build for FreeBSD 14 made on 14.4. The packaging workflow runs it through argument parsing on 14.4 and on a FreeBSD 15.1 VM, but it has not been confirmed to work on a real FreeBSD machine, so please report what you find in an issue. It includes the experimental local translation (on the CPU) and runs on X11 only.
+
+Install the packages it uses and a Vulkan driver for your GPU, then unpack it and start `cayenchat` from the unpacked directory:
+
+```sh
+pkg install libxcb libxkbcommon vulkan-loader
+```
+
+`README.txt` in the archive repeats this and says how to add it to desktop menus. `libheif` (HEIC conversion for uploads) and the file chooser below are optional.
 
 ## File choosers on Linux and FreeBSD
 
