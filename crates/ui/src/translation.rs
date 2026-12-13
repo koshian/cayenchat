@@ -390,13 +390,16 @@ impl Translations {
     pub(crate) fn set_device(&mut self, device: TranslationDevice) {
         // Applying other settings again must not make the worker forget that
         // the GPU failed (the model would load again to try it): only a
-        // change of the choice does.
+        // change of the choice does. "Auto" and "GPU" ask for the same device,
+        // so the daemon, which remembers the failure, is told to try again
+        // ([`Translator::retry_gpu`]).
         if self.device == device {
             return;
         }
         self.device = device;
         if let Some(translator) = &self.translator {
             translator.set_device(engine_device(device));
+            translator.retry_gpu();
         }
     }
 
@@ -561,6 +564,9 @@ impl Translations {
         if self.translator.is_none() {
             let translator = make(self.server.as_ref())?;
             translator.set_device(engine_device(self.device));
+            // The choice may have changed while there was no translator, or
+            // the app restarted, with the daemon still running.
+            translator.retry_gpu();
             self.translator = Some(Arc::new(translator));
         }
         self.translator.clone()
@@ -1344,5 +1350,75 @@ mod device_tests {
         assert_eq!(translator.device(), Device::Gpu);
         translations.set_device(TranslationDevice::Cpu);
         assert_eq!(translator.device(), Device::Cpu);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod retry_tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, mpsc};
+
+    use cayenchat_storage::TranslationDevice;
+    use cayenchat_translate::daemon::Client;
+    use cayenchat_translate::{CancelToken, ModelId, Request};
+
+    use super::{Translations, backend_translator};
+
+    /// The daemon keeps a GPU failure until it is told the user chose again,
+    /// also between "auto" and "GPU", which are the same device to it.
+    #[test]
+    fn choosing_the_device_again_asks_the_daemon_to_retry_the_gpu() {
+        let directory = crate::support::tempdir().unwrap();
+        let endpoint = directory.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        // Answers every request and tells which device it asked for.
+        let (asked, devices) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let mut header = String::new();
+                stream.read_line(&mut header).unwrap();
+                let fields: Vec<String> = header.trim_end().split(' ').map(Into::into).collect();
+                let mut body = vec![0; fields[6].parse().unwrap()];
+                stream.read_exact(&mut body).unwrap();
+                stream.get_mut().write_all(b"ok 1 cpu-fallback\ny").unwrap();
+                asked.send(fields[5].clone()).unwrap();
+            }
+        });
+        let client = Client::new(endpoint, "/nonexistent/cayenslated", directory.path());
+        crate::support::put_model(directory.path(), ModelId::default());
+        crate::translate_daemon::set_daemon(Some((Arc::new(client), directory.path().into())));
+        let mut translations = Translations::new();
+        translations.set_device(TranslationDevice::Auto);
+        let translator = translations
+            .translator(|server| backend_translator(server, |_| Ok(None)))
+            .unwrap();
+        let ask = || {
+            let (done, result) = mpsc::channel();
+            let request = Request {
+                text: "x".into(),
+                source: None,
+                target: None,
+                model: None,
+            };
+            translator
+                .submit(request, CancelToken::new(), move |translated| {
+                    let _ = done.send(translated);
+                })
+                .unwrap();
+            result.recv().unwrap().unwrap();
+            devices.recv().unwrap()
+        };
+        assert_eq!(ask(), "gpu-retry");
+        assert_eq!(ask(), "gpu");
+        translations.set_device(TranslationDevice::Gpu);
+        assert_eq!(ask(), "gpu-retry");
+        assert_eq!(ask(), "gpu");
+        translations.set_device(TranslationDevice::Cpu);
+        assert_eq!(ask(), "cpu");
+        translations.set_device(TranslationDevice::Auto);
+        assert_eq!(ask(), "gpu-retry");
+        crate::translate_daemon::set_daemon(None);
     }
 }

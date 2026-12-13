@@ -46,18 +46,28 @@ pub(crate) trait Backend {
     fn ran(&self) -> crate::daemon::Ran {
         None
     }
+
+    /// Whether the next [`Backend::translate`] is to try the GPU again for its
+    /// model: for a model that runs elsewhere, whose fallback is remembered
+    /// there.
+    fn retry_gpu(&mut self, _retry: bool) {}
 }
 
 /// [`Translator::daemon`]'s end of the daemon.
 struct Remote {
     client: Arc<daemon::Client>,
     device: Device,
+    retry_gpu: bool,
     ran: daemon::Ran,
 }
 
 impl Backend for Remote {
     fn translate(&mut self, request: &Request, cancel: &CancelToken) -> Result<String, Error> {
-        let translation = self.client.translate(request, self.device, cancel)?;
+        let translation = if self.retry_gpu && self.device == Device::Gpu {
+            self.client.translate_retrying_gpu(request, cancel)?
+        } else {
+            self.client.translate(request, self.device, cancel)?
+        };
         self.ran = translation.device;
         Ok(translation.text)
     }
@@ -73,10 +83,14 @@ impl Backend for Remote {
     fn ran(&self) -> daemon::Ran {
         self.ran
     }
+
+    fn retry_gpu(&mut self, retry: bool) {
+        self.retry_gpu = retry;
+    }
 }
 
 /// Loads a model on a device and says which one it ended up on.
-type Loader =
+pub(crate) type Loader =
     Box<dyn Fn(ModelId, Device, &CancelToken) -> Result<(Box<dyn Backend>, Device), Error> + Send>;
 
 /// Loads with `load` on `device`. A GPU that cannot be used (an
@@ -110,6 +124,9 @@ struct Job {
     /// The device this request asks for, chosen when the thread takes it up;
     /// `None` keeps the one chosen.
     device: Option<Device>,
+    /// Whether it tries the GPU again for its model, also set when the thread
+    /// takes it up ([`Translator::retry_gpu`]).
+    retry_gpu: bool,
 }
 
 #[derive(Default)]
@@ -129,6 +146,9 @@ struct Queue {
     /// Models whose GPU load failed since `device` was last chosen: they load
     /// on the CPU without trying the GPU again.
     gpu_failed: Vec<ModelId>,
+    /// Models whose next request asks the backend to try the GPU again
+    /// ([`Translator::retry_gpu`]).
+    retry_gpu: Vec<ModelId>,
 }
 
 impl Queue {
@@ -325,6 +345,7 @@ impl Translator {
             let remote = Remote {
                 client: client.clone(),
                 device,
+                retry_gpu: false,
                 ran: None,
             };
             Ok((Box::new(remote) as Box<dyn Backend>, device))
@@ -333,7 +354,7 @@ impl Translator {
     }
 
     #[cfg(test)]
-    fn with_loader(loader: Loader, idle: Duration) -> Self {
+    pub(crate) fn with_loader(loader: Loader, idle: Duration) -> Self {
         Self::build(None, loader, idle, Some(Box::leak(Box::new(Slot::new()))))
     }
 
@@ -364,6 +385,14 @@ impl Translator {
     pub fn set_device(&self, device: Device) {
         let mut queue = self.shared.queue.lock().unwrap();
         self.shared.choose_device(&mut queue, device);
+    }
+
+    /// For a [`Translator::daemon`], where the daemon remembers that a model's
+    /// GPU load failed: the next request for each model asks it to try the GPU
+    /// again, if a GPU is chosen then. For when the user chooses the device,
+    /// not for every translator.
+    pub fn retry_gpu(&self) {
+        self.shared.queue.lock().unwrap().retry_gpu = ModelId::ALL.to_vec();
     }
 
     /// The device chosen with [`Translator::set_device`].
@@ -451,27 +480,30 @@ impl Translator {
         cancel: CancelToken,
         done: impl FnOnce(Result<String, Error>) + Send + 'static,
     ) -> Result<(), Error> {
-        self.enqueue(request, None, cancel, Box::new(done))
+        self.enqueue(request, None, false, cancel, Box::new(done))
     }
 
     /// Like [`Translator::submit`] for a request with a device of its own (the
     /// daemon's): it is chosen as by [`Translator::set_device`], if it is
     /// another one, when the thread takes the request up, so a refused or
-    /// waiting request changes nothing for the running one.
+    /// waiting request changes nothing for the running one. With `retry_gpu`,
+    /// a model whose GPU load failed tries the GPU again.
     pub(crate) fn submit_on(
         &self,
         device: Device,
+        retry_gpu: bool,
         request: Request,
         cancel: CancelToken,
         done: impl FnOnce(Result<String, Error>) + Send + 'static,
     ) -> Result<(), Error> {
-        self.enqueue(request, Some(device), cancel, Box::new(done))
+        self.enqueue(request, Some(device), retry_gpu, cancel, Box::new(done))
     }
 
     fn enqueue(
         &self,
         mut request: Request,
         device: Option<Device>,
+        retry_gpu: bool,
         cancel: CancelToken,
         done: Done,
     ) -> Result<(), Error> {
@@ -503,6 +535,7 @@ impl Translator {
             cancel,
             done,
             device,
+            retry_gpu,
         });
         if !queue.started {
             queue.started = true;
@@ -597,16 +630,21 @@ fn run(shared: &Shared, loader: Loader, idle: Duration, slot: Option<&'static Sl
                         std::mem::take(&mut queue.release),
                     );
                 }
-                if let Some(job) = queue.jobs.pop_front() {
+                if let Some(mut job) = queue.jobs.pop_front() {
+                    let model = job.request.model.unwrap_or_default();
                     if let Some(chosen) = job.device
-                        && chosen != queue.device
                         && !job.cancel.is_cancelled()
                     {
-                        shared.choose_device(&mut queue, chosen);
+                        if chosen != queue.device {
+                            shared.choose_device(&mut queue, chosen);
+                        } else if job.retry_gpu {
+                            // This model only: the others keep what is known.
+                            queue.gpu_failed.retain(|failed| *failed != model);
+                        }
                     }
-                    let model = job.request.model.unwrap_or_default();
                     let device = queue.device_for(model);
                     let device_revision = queue.device_revision;
+                    job.retry_gpu |= take(&mut queue.retry_gpu, model);
                     queue.running = Some((model, job.cancel.clone()));
                     break (Some(job), device, device_revision, Vec::new());
                 }
@@ -648,9 +686,25 @@ fn run(shared: &Shared, loader: Loader, idle: Duration, slot: Option<&'static Sl
                 slot,
             )
         };
-        shared.queue.lock().unwrap().running = None;
+        {
+            let mut queue = shared.queue.lock().unwrap();
+            queue.running = None;
+            // A request that failed may never have reached the backend: the
+            // next one asks again.
+            let model = job.request.model.unwrap_or_default();
+            if job.retry_gpu && result.is_err() && !queue.retry_gpu.contains(&model) {
+                queue.retry_gpu.push(model);
+            }
+        }
         (job.done)(result);
     }
+}
+
+/// Removes `model` from `models`; whether it was there.
+fn take(models: &mut Vec<ModelId>, model: ModelId) -> bool {
+    let before = models.len();
+    models.retain(|other| *other != model);
+    models.len() != before
 }
 
 /// The model in memory, which one it is and the device it runs on.
@@ -763,6 +817,7 @@ fn translate<'a>(
     // request, down; the model is dropped and loaded again next time.
     let mut result = {
         let loaded = &mut backend.as_mut().expect("loaded above").backend;
+        loaded.retry_gpu(job.retry_gpu);
         catch_unwind(AssertUnwindSafe(|| {
             loaded.translate(&job.request, &job.cancel)
         }))

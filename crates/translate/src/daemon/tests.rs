@@ -444,3 +444,87 @@ fn the_command_line_is_read() {
     assert_eq!(parse(&["--endpoint"]), None);
     assert_eq!(parse(&["--other", "x"]), None);
 }
+
+/// Answers with the text; its GPU load fails while `broken` says so.
+fn gpu_translator(broken: Arc<AtomicBool>) -> Translator {
+    struct Echo;
+    impl crate::worker::Backend for Echo {
+        fn translate(&mut self, request: &Request, _: &CancelToken) -> Result<String, Error> {
+            Ok(request.text.clone())
+        }
+    }
+    let loader: crate::worker::Loader = Box::new(move |_, device, _| {
+        let ran = if broken.load(Ordering::SeqCst) {
+            Device::Cpu
+        } else {
+            device
+        };
+        Ok((Box::new(Echo) as Box<dyn crate::worker::Backend>, ran))
+    });
+    Translator::with_loader(loader, KEPT)
+}
+
+#[test]
+fn a_fallback_is_kept_until_a_retry_is_asked_for_that_model() {
+    let broken = Arc::new(AtomicBool::new(true));
+    let daemon = run(gpu_translator(broken.clone()), KEPT);
+    let models = tempdir();
+    for model in [ModelId::Plamo0_8b, ModelId::Plamo2b] {
+        let store = crate::model::ModelStore::for_model(models.path(), model);
+        std::fs::File::create(store.path())
+            .unwrap()
+            .set_len(model.spec().bytes)
+            .unwrap();
+    }
+    let client = Arc::new(Client::new(
+        &daemon.endpoint,
+        "/nonexistent/cayenslated",
+        "/nonexistent",
+    ));
+    // The app's translator, whose requests go to the daemon.
+    let app = Translator::daemon(client, models.path());
+    app.set_device(Device::Gpu);
+    let ask = |model| {
+        let (done, result) = mpsc::channel();
+        let request = Request {
+            model: Some(model),
+            ..request("x")
+        };
+        app.submit(request, CancelToken::new(), move |translated| {
+            let _ = done.send(translated);
+        })
+        .unwrap();
+        result.recv().unwrap().unwrap();
+        app.device_in_use()
+    };
+    let fell_back = Some((Device::Cpu, true));
+    let gpu = Some((Device::Gpu, false));
+    assert_eq!(ask(ModelId::Plamo0_8b), fell_back);
+    assert_eq!(ask(ModelId::Plamo2b), fell_back);
+    broken.store(false, Ordering::SeqCst);
+    // The same device again is not a retry.
+    app.set_device(Device::Gpu);
+    assert_eq!(ask(ModelId::Plamo0_8b), fell_back);
+    // Another client's plain request keeps it too.
+    let other = daemon
+        .client()
+        .translate(&request("x"), Device::Gpu, &CancelToken::new())
+        .unwrap();
+    assert_eq!(other.device, fell_back);
+    app.retry_gpu();
+    assert_eq!(ask(ModelId::Plamo0_8b), gpu);
+    // Only the model asked for was tried again.
+    let other = daemon
+        .client()
+        .translate(
+            &Request {
+                model: Some(ModelId::Plamo2b),
+                ..request("x")
+            },
+            Device::Gpu,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(other.device, fell_back);
+    assert_eq!(ask(ModelId::Plamo2b), gpu);
+}

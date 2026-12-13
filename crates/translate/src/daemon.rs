@@ -6,13 +6,15 @@
 //! and the one-request-per-connection framing of [`crate::ipc`]:
 //!
 //! ```text
-//! cayenslated/1 translate <source|-> <target|-> <model> <cpu|gpu> <bytes>\n<text>
+//! cayenslated/1 translate <source|-> <target|-> <model> <cpu|gpu|gpu-retry> <bytes>\n<text>
 //! cayenslated/1 release <model>\n
 //! ok <bytes>[ <cpu|gpu|cpu-fallback>]\n<text>
 //! err <reason> <bytes>\n<message>
 //! ```
 //!
 //! It reads no settings: each request names its model, languages and device.
+//! `gpu-retry` is `gpu` for a model whose GPU load failed before: it is tried
+//! again, after the user chose the device.
 //! Closing the connection cancels that request only. `release` lets go of a
 //! model before its file is deleted, cancelling the requests for it from every
 //! client. Nothing here writes a text anywhere.
@@ -64,6 +66,9 @@ fn device_code(device: Device) -> &'static str {
     }
 }
 
+/// [`Device::Gpu`], trying the GPU again for the model of the request.
+const GPU_RETRY: &str = "gpu-retry";
+
 /// The device a translation ran on, as [`Translator::device_in_use`] says it:
 /// the device and whether it is the CPU because the GPU failed.
 pub type Ran = Option<(Device, bool)>;
@@ -91,16 +96,28 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn translate(&self, request: Request, device: Device, peer: &Peer) -> Result<Answer, Reason> {
+    fn translate(
+        &self,
+        request: Request,
+        device: Device,
+        retry_gpu: bool,
+        peer: &Peer,
+    ) -> Result<Answer, Reason> {
         let cancel = CancelToken::new();
         let (done, result) = mpsc::channel();
         let translator = Arc::downgrade(&self.translator);
         self.translator
-            .submit_on(device, request, cancel.clone(), move |translated| {
-                // On the worker, before it can load another model.
-                let ran = translator.upgrade().and_then(|t| t.device_in_use());
-                let _ = done.send((translated, ran));
-            })
+            .submit_on(
+                device,
+                retry_gpu,
+                request,
+                cancel.clone(),
+                move |translated| {
+                    // On the worker, before it can load another model.
+                    let ran = translator.upgrade().and_then(|t| t.device_in_use());
+                    let _ = done.send((translated, ran));
+                },
+            )
             .map_err(|error| Reason::from(&error))?;
         loop {
             match result.recv_timeout(PEER_POLL) {
@@ -150,9 +167,10 @@ impl Service for Daemon {
                 None => Err(Reason::BadInput),
             }),
             [PROTOCOL, "translate", source, target, model, device, length] => {
-                let device = match device {
-                    "cpu" => Device::Cpu,
-                    "gpu" => Device::Gpu,
+                let (device, retry_gpu) = match device {
+                    "cpu" => (Device::Cpu, false),
+                    "gpu" => (Device::Gpu, false),
+                    GPU_RETRY => (Device::Gpu, true),
                     _ => return Ok(Err(Reason::BadInput)),
                 };
                 let (Ok(source), Ok(target), Some(model), Ok(length)) = (
@@ -178,7 +196,7 @@ impl Service for Daemon {
                     model: Some(model),
                 };
                 Ok(Ok(Box::new(move |peer: &Peer| {
-                    self.translate(request, device, peer)
+                    self.translate(request, device, retry_gpu, peer)
                 })))
             }
             _ => Ok(Err(Reason::BadInput)),
@@ -333,6 +351,25 @@ impl Client {
         device: Device,
         cancel: &CancelToken,
     ) -> Result<Translation, Error> {
+        self.ask(request, device_code(device), cancel)
+    }
+
+    /// [`Client::translate`] on a GPU, asking the daemon to try it again for
+    /// the model even if its GPU load failed before.
+    pub(crate) fn translate_retrying_gpu(
+        &self,
+        request: &Request,
+        cancel: &CancelToken,
+    ) -> Result<Translation, Error> {
+        self.ask(request, GPU_RETRY, cancel)
+    }
+
+    fn ask(
+        &self,
+        request: &Request,
+        device: &str,
+        cancel: &CancelToken,
+    ) -> Result<Translation, Error> {
         // Refused here rather than by a daemon started for it.
         if request.text.is_empty() || request.text.len() > MAX_INPUT_BYTES {
             return Err(Error::BadInput);
@@ -343,7 +380,7 @@ impl Client {
             code(request.source),
             code(request.target),
             request.model.unwrap_or_default().code(),
-            device_code(device),
+            device,
             request.text.len()
         )
         .into_bytes();
