@@ -4983,8 +4983,10 @@ stays in the app (D098); the command and any helper only hand text over.
   pipe that is momentarily busy (the server makes its next instance, already
   made before a client is handed on) is retried, not reported as "not
   running". The listener also holds a named mutex,
-  `Global\cayenchat-lock-<pipe name>` (owner only), which outlasts the last
-  pipe instance while a server is closing (#1526).
+  `Global\cayenchat-lock-<pipe name, lowercased>` (owner only), which outlasts
+  the last pipe instance while a server is closing (#1526). Pipe names ignore
+  case and mutex names do not, so an endpoint is taken only as
+  `\\.\pipe\<ASCII name>`.
 - **Only while the translation is on.** The door is opened when the
   experimental translation is switched on and closed (the socket removed) when
   it goes off, so with it off nothing listens and the model is never loaded for
@@ -6405,7 +6407,9 @@ executable, `cayenchat_translate::daemon` what it serves and its client):
   `flock` beside the socket named after its whole name, or the pipe's named
   mutex. It, not whether the endpoint takes clients, says that a daemon is
   there: `release` returns success without an answer only when the lock is
-  free, and otherwise waits for a daemon that is leaving.
+  free, and otherwise waits for a daemon that is leaving. A client likewise
+  starts no daemon while the lock is held, and waiting in vain for that one is
+  not a failed start.
 - **Idle exit** after 5 minutes (`IDLE_UNLOAD`) without a connection. The
   daemon first stops taking clients (removes the socket, or makes no further
   pipe instance), serves those already connected, lets go of the model and
