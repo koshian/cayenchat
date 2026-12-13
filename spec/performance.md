@@ -1044,6 +1044,40 @@ all in the 15 KiB, 750-link lines (a quarter of the lines); the ordinary
 Accepted: bounded by the 16 KiB line limit and linear in the line length.
 Limits: headless test platform, one container, no IRC worker.
 
+## Chat logs as their own entities (2026-12-13, issue #1507)
+
+The channel log and the combined log became views that own their state. No
+per-message work changed. Parent (8fa1c195) / branch, release builds,
+alternating, one Linux machine (Ryzen 7 PRO 8840U, kernel 6.12, rustc 1.99.1)
+with other work on it (load average 1–8).
+
+Process (`run_baseline.py` under Xvfb, one run per invocation, runs 1–3):
+
+| Scenario | RSS MiB | CPU % |
+| --- | --- | --- |
+| S2 connected, idle | 183.1, 182.4, 183.4 / 182.3, 182.4, 179.5 | 0.59–0.83 / 0.65–0.69 |
+| S3 after 2,000 lines per channel | 194.5, 193.6, 194.7 / 193.3, 193.8, 190.8 | 0.62–0.69 / 0.62–0.76 |
+| S4a 200 lines/s | 195.0, 194.2, 195.1 / 193.7, 194.2, 191.2 | 109.5–110.5 / 106.7–108.4 |
+| S4b overload | 195.0, 194.2, 195.4 / 193.9, 194.3, 191.3 | 259.8–260.8 / 258.3–262.9 |
+| S6 idle after the second flood | 195.2, 194.4, 195.5 / 194.2, 194.5, 191.6 | 0.59–0.76 / 0.52–0.83 |
+
+Headless UI test (medians in µs, runs 1–3; the parent's run 3 of
+`perf_baseline` was slow in every step while the machine was busy):
+
+| Step | `perf_baseline` | `perf_baseline_previews` |
+| --- | --- | --- |
+| typing | 222, 240, 305 / 240, 240, 241 | 237, 238, 251 / 245, 238, 236 |
+| channel_switch | 1,550, 1,974, 2,245 / 1,653, 1,662, 1,670 | 1,683, 1,665, 1,692 / 1,670, 1,690, 1,707 |
+| switch_unread | 1,660, 1,722, 1,720 / 1,670, 1,672, 1,661 | 1,688, 1,666, 1,744 / 1,699, 1,787, 1,725 |
+| scroll_20_rows | 1,282, 1,423, 1,754 / 1,280, 1,285, 1,334 | 1,333, 1,295, 1,317 / 1,299, 1,310, 1,353 |
+| event_batch_256 | 1,764, 1,761, 2,446 / 1,774, 1,796, 1,788 | 1,846, 1,825, 2,071 / 1,856, 1,821, 1,832 |
+| resize | 2,125, 2,083, 2,910 / 2,100, 2,055, 2,071 | 2,115, 2,031, 2,332 / 2,038, 2,770, 2,162 |
+
+No difference beyond the run-to-run spread. The steps drive none of the cases
+that got cheaper (a selection drag, a URL hover, the jump emphasis and a
+finished preview now redraw the channel log alone), so no gain is claimed
+from these numbers.
+
 ## Resource limit candidates (proposal)
 
 These are not agreed. Each needs a decision before it is implemented. The
