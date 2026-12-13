@@ -512,3 +512,180 @@ fn saved_leaving_messages_reach_the_open_connection(cx: &mut TestAppContext) {
         assert_eq!(config.checked_sleep_quit_message(), "Bye all");
     });
 }
+
+/// A store whose reads wait until the test lets each one go.
+struct HeldReads {
+    inner: cayenchat_storage::credentials::MemoryBackend,
+    gate: std::sync::Mutex<mpsc::Receiver<()>>,
+    holding: std::sync::atomic::AtomicBool,
+}
+
+impl cayenchat_storage::credentials::CredentialBackend for HeldReads {
+    fn kind(&self) -> cayenchat_storage::CredentialBackendKind {
+        self.inner.kind()
+    }
+
+    fn is_memory(&self) -> bool {
+        true
+    }
+
+    fn get(
+        &self,
+        key: &cayenchat_storage::SecretKey,
+    ) -> Result<Option<cayenchat_storage::Secret>, cayenchat_storage::CredentialError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.holding.store(true, SeqCst);
+        let released = self
+            .gate
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(20));
+        self.holding.store(false, SeqCst);
+        released.expect("the test lets the read go");
+        self.inner.get(key)
+    }
+
+    fn set(
+        &self,
+        key: &cayenchat_storage::SecretKey,
+        value: &cayenchat_storage::Secret,
+    ) -> Result<(), cayenchat_storage::CredentialError> {
+        self.inner.set(key, value)
+    }
+
+    fn delete(
+        &self,
+        key: &cayenchat_storage::SecretKey,
+    ) -> Result<(), cayenchat_storage::CredentialError> {
+        self.inner.delete(key)
+    }
+}
+
+#[gpui::test]
+fn sleep_holds_back_a_retry_that_is_reading_passwords(cx: &mut TestAppContext) {
+    use cayenchat_storage::credentials::CredentialBackend;
+    use std::sync::atomic::Ordering::SeqCst;
+    crate::support::install_test_globals(cx);
+    let settings = crate::settings_with_channels("#a");
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    let network = NetworkId(1);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (release, gate) = mpsc::channel();
+    let backend = std::sync::Arc::new(HeldReads {
+        inner: cayenchat_storage::credentials::MemoryBackend::new(
+            cayenchat_storage::CredentialBackendKind::System,
+        ),
+        gate: std::sync::Mutex::new(gate),
+        holding: Default::default(),
+    });
+    let key = chat.update(cx, |chat, _| {
+        match_profile(chat, network, port);
+        let id = chat.sessions[&network].profile_id.clone();
+        let profile = chat.saved.profile_mut(&id).unwrap();
+        profile.allow_plaintext_pass = true;
+        profile.set_server_password_saved(true);
+        profile.server_password_key()
+    });
+    backend
+        .set(&key, &cayenchat_storage::Secret::new("pass"))
+        .unwrap();
+    cx.update(|_, cx| {
+        cx.set_global(crate::secrets::Worker::start(
+            cayenchat_storage::CredentialStore::with_backend(backend.clone()),
+        ));
+    });
+    cx.executor().allow_parking();
+
+    // Registered, then the server drops the link: a retry is scheduled.
+    let (drop_link, wait_drop) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let link = accept_registered(&listener);
+        wait_drop.recv().unwrap();
+        drop(link);
+        listener
+    });
+    chat.update(cx, |chat, _| {
+        let mut config = config(port);
+        config.allow_plaintext_pass = true;
+        let session = chat.sessions.get_mut(&network).unwrap();
+        session.irc = Some(Connection::connect(config.clone()).unwrap());
+        session.active_config = Some(config);
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut dropped = false;
+    while !chat.update(cx, |chat, cx| {
+        let mut batch = Vec::new();
+        while let Some(event) = chat
+            .sessions
+            .get_mut(&network)
+            .and_then(|session| session.irc.as_mut())
+            .and_then(Connection::try_recv)
+        {
+            if matches!(event, Event::Registered { .. }) && !dropped {
+                drop_link.send(()).unwrap();
+                dropped = true;
+            }
+            batch.push(event);
+        }
+        if !batch.is_empty() {
+            chat.handle_events(network, batch, Worker::Running, cx);
+        }
+        chat.sessions[&network].lifecycle.retry_pending()
+    }) {
+        assert!(Instant::now() < deadline, "no retry");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let listener = server.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    // The retry is due and its read is held: the machine sleeps now.
+    cx.executor().advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    while !backend.holding.load(SeqCst) {
+        assert!(Instant::now() < deadline, "no read");
+        thread::sleep(Duration::from_millis(5));
+    }
+    chat.update(cx, |chat, cx| chat.prepare_for_sleep(cx));
+    let finish = |cx: &mut gpui::VisualTestContext| {
+        release.send(()).unwrap();
+        cx.update(|_, cx| crate::secrets::flush(cx, Duration::from_secs(10)));
+        cx.run_until_parked();
+    };
+    finish(cx);
+    chat.update(cx, |chat, _| {
+        let session = &chat.sessions[&network];
+        assert!(session.lifecycle.asleep());
+        assert!(session.irc.is_none(), "connected while asleep");
+    });
+    assert!(listener.accept().is_err());
+
+    chat.update(cx, |chat, cx| {
+        chat.check_connections_after_wake(WakeSource::Os, cx)
+    });
+    finish(cx);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut socket, _) = loop {
+        match listener.accept() {
+            Ok(accepted) => break accepted,
+            Err(error) => assert!(Instant::now() < deadline, "no connection: {error}"),
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(socket.try_clone().unwrap());
+    assert!(next_line(&mut reader, "PASS ").is_some());
+    socket.flush().unwrap();
+    chat.update(cx, |chat, _| {
+        assert!(!chat.sessions[&network].lifecycle.asleep());
+        if let Some(connection) = chat.sessions.get_mut(&network).and_then(|s| s.irc.take()) {
+            let _ = connection.disconnect();
+            connection.wait_closed(Duration::from_secs(5));
+        }
+    });
+}

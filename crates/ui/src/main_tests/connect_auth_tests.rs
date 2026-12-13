@@ -146,6 +146,17 @@ fn a_reconnect_after_the_settings_changed_does_not_use_the_new_secrets(cx: &mut 
         );
         assert!(!session.lifecycle.retry_pending());
     });
+    // The reconnect is over: a sleep holds nothing and the wake-up does not
+    // try it again (#1524).
+    chat.update(cx, |chat, cx| {
+        let error = chat.i18n.text(Key::ReconnectSettingsChanged);
+        chat.prepare_for_sleep(cx);
+        assert!(!chat.sessions[&NET].lifecycle.asleep());
+        chat.check_connections_after_wake(crate::wake::WakeSource::Os, cx);
+        let messages = chat.state.server_messages(NET);
+        let errors = messages.iter().filter(|line| line.text == error).count();
+        assert_eq!(errors, 1, "not tried again");
+    });
 }
 
 /// The other direction (#976): a session made with ECDSA, a profile changed

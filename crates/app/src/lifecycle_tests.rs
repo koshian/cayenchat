@@ -319,3 +319,31 @@ fn sleep_and_wake_leave_alone_what_the_user_ended() {
 fn a_server_never_connected_has_nothing_to_do_on_sleep() {
     assert_eq!(Lifecycle::default().sleep(false), Sleep::NoConnection);
 }
+
+#[test]
+fn sleep_holds_a_read_that_would_connect() {
+    let mut lifecycle = Lifecycle::default();
+    let attempt = lifecycle.new_attempt();
+    lifecycle.connect_after_read();
+    assert_eq!(lifecycle.sleep(false), Sleep::RetryHeld);
+    assert!(
+        !lifecycle.attempt_wanted(attempt),
+        "what it reads is dropped"
+    );
+
+    // The read the wake-up starts is held by another sleep too.
+    assert_eq!(lifecycle.wake(), Wake::Reconnect);
+    let attempt = lifecycle.new_attempt();
+    lifecycle.connect_after_read();
+    assert_eq!(lifecycle.sleep(false), Sleep::RetryHeld);
+    assert!(!lifecycle.attempt_wanted(attempt));
+
+    // A read that is over, or that never connects, holds nothing.
+    let mut lifecycle = Lifecycle::default();
+    lifecycle.new_attempt();
+    lifecycle.connect_after_read();
+    lifecycle.read_done();
+    assert_eq!(lifecycle.sleep(false), Sleep::NoConnection);
+    lifecycle.new_attempt();
+    assert_eq!(lifecycle.sleep(false), Sleep::NoConnection);
+}
