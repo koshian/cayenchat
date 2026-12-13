@@ -1111,6 +1111,34 @@ the branch here, where the first comparison had it 0–4 MiB lower; the parent
 binary alone moved by 2–4 MiB between the two sessions, so this is not read
 as a change.
 
+### Comparing each log with only what it shows
+
+Each log is now compared with the revision of the lines it shows instead of
+counters shared by every conversation (`architecture.md`). Same machine and
+parent binaries (8fa1c195), branch built from 7ea542ef, load average 1–4,
+parent / branch, runs 1–3.
+
+| Scenario | RSS MiB | CPU % |
+| --- | --- | --- |
+| S2 connected, idle | 181.2, 182.4, 180.3 / 183.5, 182.2, 179.6 | 0.48–0.62 / 0.59–0.65 |
+| S3 after 2,000 lines per channel | 192.7, 193.5, 191.5 / 195.0, 193.5, 191.2 | 0.55–0.62 / 0.55–0.62 |
+| S4a 200 lines/s | 192.8, 194.0, 191.9 / 195.5, 193.9, 191.7 | 105.8–109.8 / 107.7–111.2 |
+| S4b overload | 193.0, 194.1, 192.1 / 195.6, 194.1, 191.7 | 257.9–262.6 / 258.7–260.4 |
+| S6 idle after the second flood | 193.4, 194.3, 192.2 / 195.7, 194.2, 191.9 | 0.59–0.62 / 0.62–0.76 |
+
+| Step | `perf_baseline` | `perf_baseline_previews` |
+| --- | --- | --- |
+| typing | 271, 226, 228 / 224, 227, 224 | 255, 248, 250 / 510, 256, 299 |
+| channel_switch | 1,671, 1,547, 1,597 / 1,652, 1,556, 1,552 | 1,866, 1,761, 1,747 / 2,598, 1,757, 1,748 |
+| switch_unread | 1,716, 1,672, 1,703 / 1,744, 1,691, 1,712 | 1,897, 1,809, 1,794 / 1,861, 1,789, 1,776 |
+| scroll_20_rows | 1,282, 1,278, 1,312 / 1,313, 1,333, 1,280 | 1,499, 1,460, 1,400 / 1,390, 1,397, 1,394 |
+| event_batch_256 | 1,790, 1,783, 1,785 / 1,782, 2,259, 1,783 | 1,962, 2,968, 1,944 / 2,066, 1,940, 1,919 |
+| resize | 2,063, 2,084, 2,134 / 2,069, 2,114, 2,092 | 2,320, 2,937, 2,307 / 2,327, 2,233, 2,225 |
+
+No difference beyond the run-to-run spread; single slow runs occur on both
+sides (the branch's first run with previews in typing and channel_switch, the
+parent's second in event_batch_256 and resize).
+
 ## Resource limit candidates (proposal)
 
 These are not agreed. Each needs a decision before it is implemented. The
