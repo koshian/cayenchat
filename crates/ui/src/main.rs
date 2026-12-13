@@ -1530,24 +1530,25 @@ impl ChatWindow {
     }
 
     /// The label for a server: its saved display name when set, else the
-    /// name the connection reports.
+    /// name the connection reports, made safe to show.
     fn network_label(&self, network: &Network) -> String {
-        self.sessions
+        let label = self
+            .sessions
             .get(&network.id)
             .and_then(|session| self.saved.profile(&session.profile_id))
             .map(|profile| profile.display_name.as_str())
             .filter(|alias| !alias.is_empty())
-            .unwrap_or(network.name.as_str())
-            .to_string()
+            .unwrap_or(network.name.as_str());
+        display::neutralize_bidi(label).into_owned()
     }
 
-    /// The server heading of a prompt: `network_label`, made safe to show.
+    /// The server heading of a prompt: `network_label` by ID.
     pub(crate) fn prompt_server_label(&self, network: NetworkId) -> String {
         self.state
             .networks()
             .iter()
             .find(|server| server.id == network)
-            .map(|server| display::neutralize_bidi_owned(self.network_label(server)))
+            .map(|server| self.network_label(server))
             .unwrap_or_default()
     }
 
@@ -6825,14 +6826,7 @@ impl ChatWindow {
                 let grouped = matches!(parent, Some(Parent::Group(_)));
                 // Channels of one name on several servers are told apart by
                 // the server shown after the name.
-                let server_label = grouped.then(|| {
-                    self.state
-                        .networks()
-                        .iter()
-                        .find(|n| n.id == conversation.network)
-                        .map(|n| display::neutralize_bidi(&self.network_label(n)).into_owned())
-                        .unwrap_or_default()
-                });
+                let server_label = grouped.then(|| self.prompt_server_label(conversation.network));
                 let unread = self.state.is_unread(id);
                 let highlighted = self.state.is_highlighted(id);
                 let name = conversation.name.clone();

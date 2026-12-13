@@ -23,7 +23,7 @@ The exact crate boundaries may evolve as implementation experience accumulates.
 ### License boundary (D042)
 
 The GPUI-free crates (`model`, `irc-core`, `storage`, `media`, `upload`, `translate`,
-`app`) are MPL-2.0; `ui` is GPL-3.0-only. Each crate states its own
+`cayenslated`, `app`) are MPL-2.0; `ui` is GPL-3.0-only. Each crate states its own
 `license` in `Cargo.toml` and core crates carry a `LICENSE` notice in their
 directory. A core crate must not depend on `ui` or on GPL-only code, and
 code from other projects is not copied into one. Moving code out of `ui`
@@ -304,19 +304,23 @@ translate and send, the translation window with the copy helper, and
 local model, the device the settings choose (CPU, automatic or GPU; the
 settings also show the device the loaded model actually runs on, D122, #1468).
 
-Planned (D125, not implemented): the local engine moves into `cayenslated`, an
-on-demand daemon of one per user that depends on this crate. The app and
-`cayenslate translate` ask it over the `ipc` framing, at a destination of its
-own, `ui` stops linking llama.cpp, and `cayenslate panel` stays on the app's
-socket. The text here describes the code as it is now.
+`cayenslated` (`crates/cayenslated`, MPL-2.0, feature `llama`) is the on-demand
+translation daemon of D125, one per user: a thin executable over `daemon`,
+which serves a `Translator` over the `ipc` transport at a destination of its
+own and holds the client that starts it when needed. Not used yet (D125): the
+app and `cayenslate translate` will ask it, `ui` will stop linking llama.cpp,
+and `cayenslate panel` stays on the app's socket. The rest of this section
+describes what the app does now.
 
 Local translation of messages (#1162, D098), without GPUI or IRC types
 (MPL-2.0): the PFML3 prompt as segments (`prompt`), the model file and its
 store (`model`), a resumable SHA-256 checked download (`download`; one writer
-per partial file in the process: a download started while a cancelled one is
-still waiting for the server waits for it, #1195; a verified file gets its
-name only from `download::Verified::install`, which the caller runs where it
-applies the result, #1232), and
+per partial file among all processes, through a file lock beside it: a download
+started while a cancelled one is still waiting for the server, or another
+process's is running, waits for it, and a removal does not touch another
+process's download, #1195, #1534; a verified file gets its name only from
+`download::Verified::install`, which the caller runs where it applies the
+result, #1232), and
 `Translator`, one background thread with a bounded queue that loads the model
 for the first request and drops it when idle. The llama.cpp engine is behind
 the `llama` feature (the `ui` crate's `translation` feature); without it
@@ -484,7 +488,7 @@ goes through its gate; a change that cannot should say why.
 | Log file paths | `storage::chatlog::path_component` (Windows reserved names include `CONIN$`, `CONOUT$`, `COM¹`–`COM³`, `LPT¹`–`LPT³`) | Done (#553) |
 | Log file contents | The line escaping in `storage::chatlog` (controls, bidirectional controls) | Done |
 | Retained lines: messages, topics, server lines | `app::new_message` (and the topic and edit paths): bidirectional controls become U+200B, of the same length, so offsets for links and selection hold. It is the only way a retained line is built | Done |
-| Names drawn in the app (nicknames, channel and server names, WHOIS fields) | `model::display::neutralize_bidi` at each draw site | Done, per site |
+| Names drawn in the app (nicknames, channel and server names, WHOIS fields) | `model::display::neutralize_bidi` at each draw site; server labels (display name or reported name) come already neutralized from `ChatWindow::network_label` (#1535) | Done, per site |
 | Connection status rows (server-provided disconnection reasons) | `model::display::neutralize_bidi` on the formatted row text | Done (#689) |
 | Settings window auto-join summary (channel names from an imported settings file) | `model::display::neutralize_bidi` on each name (#715) | Done |
 | Accessible names of the auto-join list's checkboxes (typed or imported channel names) | `model::display::shown_line(name, Some(100))` where the name is built (#1237) | Done |

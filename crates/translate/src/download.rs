@@ -8,10 +8,10 @@
 //! final name, so [`ModelStore::is_installed`] never sees a half file.
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -93,10 +93,10 @@ impl Verified {
     /// Only reads and changes directory entries, so it is cheap enough for
     /// the UI thread.
     ///
-    /// Another process sharing the directory may have named the file since it
-    /// was verified here. A model file that is there is kept, and nothing is
-    /// removed before the rename (which replaces a file of the wrong size),
-    /// so a failure loses nothing.
+    /// A process sharing the directory that does not take the lock (an older
+    /// CayenChat) may have named the file since it was verified here. A model
+    /// file that is there is kept, and nothing is removed before the rename
+    /// (which replaces a file of the wrong size), so a failure loses nothing.
     pub fn install(self, cancel: &CancelToken) -> Result<(), DownloadError> {
         if cancel.is_cancelled() {
             return Err(DownloadError::Cancelled);
@@ -147,14 +147,26 @@ fn download_from(
     if store.is_installed() {
         return Ok(verified(None));
     }
-    // One writer per partial file: a call that comes while an earlier one
-    // (cancelled, but still waiting for the server) is running, or verified
-    // and not yet installed, waits for it.
-    let writer = WriterGuard::acquire(store.partial_path(), cancel)?;
+    fs::create_dir_all(store.directory())?;
+    // One writer per partial file among all processes: a call that comes while
+    // an earlier one (cancelled, but still waiting for the server; or another
+    // process's) is running, or verified and not yet installed, waits for it.
+    // Another process's progress is shown meanwhile, once per percent.
+    let mut shown = store.partial_bytes().min(total) * 100 / total;
+    let writer = WriterGuard::acquire(store.lock_path(), cancel, &mut || {
+        let done = store.partial_bytes().min(total);
+        if done * 100 / total > shown {
+            shown = done * 100 / total;
+            progress(Progress {
+                phase: Phase::Downloading,
+                done,
+                total,
+            });
+        }
+    })?;
     if store.is_installed() {
         return Ok(verified(None));
     }
-    fs::create_dir_all(store.directory())?;
     let partial = store.partial_path();
     let mut have = store.partial_bytes();
     if have > total {
@@ -173,40 +185,110 @@ fn download_from(
     Ok(verified(Some(writer)))
 }
 
-/// The partial files being written by this process. The window that started a
-/// download only cancels it on close and does not wait, so a download started
-/// right after may find the old one still waiting for the server.
-static WRITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// The lock files this process holds, each with its open, locked handle. The
+/// window that started a download only cancels it on close and does not wait,
+/// so a download started right after may find the old one still waiting for
+/// the server; and a removal has to tell this process's lock from another's.
+static WRITING: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
 
-/// Holds the right to write one partial file until dropped.
+fn writing() -> MutexGuard<'static, Vec<(PathBuf, File)>> {
+    WRITING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Takes the lock on `path` (a [`ModelStore::lock_path`]) that keeps the
+/// processes sharing a model directory off each other's partial file; `None`
+/// when another one holds it. The system gives it back when the handle is
+/// closed, also when the process dies, so the file is left in place (removing
+/// it would let two processes lock two different files).
+fn try_lock(path: &Path) -> io::Result<Option<File>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// Runs `remove` while no other process can write the partial file of `lock`;
+/// does not wait, but fails with `WouldBlock` when one is. A download of this
+/// process does not stop it: its lock keeps the others out, and it has been
+/// cancelled by whoever removes the files.
+pub(crate) fn exclude_other_processes(
+    lock: &Path,
+    remove: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    // Held during `remove`, so this process's lock cannot go away meanwhile.
+    let writing = writing();
+    if writing.iter().any(|(path, _)| path == lock) {
+        return remove();
+    }
+    let file = match try_lock(lock) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Err(io::ErrorKind::WouldBlock.into()),
+        // No model directory, so nothing to remove.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let result = remove();
+    // Closing alone may release it late on Windows.
+    let _ = file.unlock();
+    result
+}
+
+/// Holds the right to write one partial file until dropped, against this and
+/// every other process.
 #[derive(Debug)]
 struct WriterGuard(PathBuf);
 
 impl WriterGuard {
     /// Waits for the current writer of `path` to finish; gives up with
-    /// `Cancelled` when `cancel` is set meanwhile. The old writer ends within
-    /// `READ_TIMEOUT` of its own cancel.
-    fn acquire(path: PathBuf, cancel: &CancelToken) -> Result<Self, DownloadError> {
+    /// `Cancelled` when `cancel` is set meanwhile. A cancelled writer of this
+    /// process ends within `READ_TIMEOUT`; one of another process may take as
+    /// long as its download, and `other_process` is called while it does.
+    fn acquire(
+        path: PathBuf,
+        cancel: &CancelToken,
+        other_process: &mut dyn FnMut(),
+    ) -> Result<Self, DownloadError> {
         loop {
             if cancel.is_cancelled() {
                 return Err(DownloadError::Cancelled);
             }
+            let mut in_other_process = false;
             {
-                let mut writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-                if !writing.contains(&path) {
-                    writing.push(path.clone());
-                    return Ok(WriterGuard(path));
+                let mut writing = writing();
+                if !writing.iter().any(|(held, _)| *held == path) {
+                    match try_lock(&path)? {
+                        Some(file) => {
+                            writing.push((path.clone(), file));
+                            return Ok(WriterGuard(path));
+                        }
+                        None => in_other_process = true,
+                    }
                 }
             }
-            thread::sleep(Duration::from_millis(20));
+            if in_other_process {
+                other_process();
+            }
+            thread::sleep(Duration::from_millis(50));
         }
     }
 }
 
 impl Drop for WriterGuard {
     fn drop(&mut self) {
-        let mut writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-        writing.retain(|path| *path != self.0);
+        writing().retain(|(path, file)| {
+            let ours = *path == self.0;
+            if ours {
+                let _ = file.unlock();
+            }
+            !ours
+        });
     }
 }
 
@@ -362,6 +444,7 @@ fn verify(
 mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
+    use std::process::{Child, Command, Stdio};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
@@ -508,8 +591,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path(), sha256(BODY));
         let verified = pending(&store);
-        // Another process, which this one's writer guard does not stop,
-        // verifies the same partial file and names it first.
+        // Another process, which does not take the lock, verifies the same
+        // partial file and names it first.
         fs::rename(store.partial_path(), store.path()).unwrap();
         verified.install(&CancelToken::new()).unwrap();
         assert_eq!(fs::read(store.path()).unwrap(), BODY);
@@ -780,6 +863,172 @@ mod tests {
         let result = download_from(&url, false, &store, &cancel, &mut |_| {});
         assert!(matches!(result, Err(DownloadError::Cancelled)));
         assert_eq!(fs::read(store.partial_path()).unwrap(), &BODY[..8]);
+    }
+
+    const CHILD_DIRECTORY: &str = "CAYENCHAT_TEST_DOWNLOAD_DIRECTORY";
+    const CHILD_URL: &str = "CAYENCHAT_TEST_DOWNLOAD_URL";
+
+    /// The other process of [`OtherProcess`], not a test of its own: it
+    /// downloads, and after its first chunk says so and stays there, holding
+    /// the lock, until a line arrives on its standard input.
+    #[test]
+    #[ignore = "run by the tests of two processes"]
+    fn the_other_process() {
+        let (Ok(directory), Ok(url)) = (std::env::var(CHILD_DIRECTORY), std::env::var(CHILD_URL))
+        else {
+            return;
+        };
+        let store = store(Path::new(&directory), sha256(BODY));
+        let mut held = false;
+        install(download_from(
+            &url,
+            false,
+            &store,
+            &CancelToken::new(),
+            &mut |_| {
+                if !held {
+                    held = true;
+                    fs::write(store.directory().join("holding"), b"").unwrap();
+                    io::stdin().read_line(&mut String::new()).unwrap();
+                }
+            },
+        ));
+    }
+
+    /// A second process of this test binary in the middle of a download into
+    /// `directory`: five bytes are in the partial file.
+    struct OtherProcess(Child);
+
+    impl OtherProcess {
+        fn downloading(directory: &Path) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/model.gguf", listener.local_addr().unwrap());
+            thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    BODY.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&BODY[..5]);
+                // The rest after the child has taken the first bytes; it
+                // reads them once it is told to go on.
+                thread::sleep(Duration::from_millis(200));
+                let _ = stream.write_all(&BODY[5..]);
+            });
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "download::tests::the_other_process", "--ignored"])
+                .env(CHILD_DIRECTORY, directory)
+                .env(CHILD_URL, url)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut other = OtherProcess(child);
+            let started = Instant::now();
+            while !directory.join("holding").exists() {
+                assert!(other.0.try_wait().unwrap().is_none(), "it ended early");
+                assert!(started.elapsed() < Duration::from_secs(30));
+                thread::sleep(Duration::from_millis(10));
+            }
+            other
+        }
+
+        /// Lets it finish its download.
+        fn finish(mut self) {
+            self.0.stdin.take().unwrap().write_all(b"\n").unwrap();
+            assert!(self.0.wait().unwrap().success());
+        }
+    }
+
+    impl Drop for OtherProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn a_download_waits_for_the_one_of_another_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        let other = OtherProcess::downloading(dir.path());
+        let (url, count) = serve(true);
+
+        // Waiting can be cancelled.
+        let cancel = CancelToken::new();
+        let canceller = cancel.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            canceller.cancel();
+        });
+        let result = download_from(&url, false, &store, &cancel, &mut |_| {});
+        assert!(matches!(result, Err(DownloadError::Cancelled)));
+
+        let waiting = {
+            let (store, url) = (store.clone(), url.clone());
+            thread::spawn(move || {
+                install(download_from(
+                    &url,
+                    false,
+                    &store,
+                    &CancelToken::new(),
+                    &mut |_| {},
+                ));
+            })
+        };
+        thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished());
+        other.finish();
+        waiting.join().unwrap();
+        assert_eq!(fs::read(store.path()).unwrap(), BODY);
+        // What the other one fetched was used.
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn another_process_keeps_its_partial_file_from_being_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        let other = OtherProcess::downloading(dir.path());
+        assert_eq!(
+            store.remove().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(fs::read(store.partial_path()).unwrap(), &BODY[..5]);
+        other.finish();
+        assert!(store.is_installed());
+        store.remove().unwrap();
+        assert!(!store.path().exists());
+    }
+
+    #[test]
+    fn a_process_that_died_leaves_no_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        drop(OtherProcess::downloading(dir.path()));
+        store.remove().unwrap();
+        assert!(!store.partial_path().exists());
+    }
+
+    /// A cancelled download of this process may still wait for the server
+    /// when its partial file is removed.
+    #[test]
+    fn the_own_lock_does_not_stop_a_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path(), sha256(BODY));
+        let verified = pending(&store);
+        store.remove().unwrap();
+        assert!(!store.partial_path().exists());
+        drop(verified);
     }
 
     #[test]

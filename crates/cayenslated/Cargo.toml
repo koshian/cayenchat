@@ -1,0 +1,18 @@
+[package]
+name = "cayenslated"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "MPL-2.0"
+
+[features]
+# The llama.cpp engine (D125). Without it the daemon answers every translation
+# with `unavailable`, so the workspace builds without a C++ toolchain.
+llama = ["cayenchat-translate/llama"]
+
+[dependencies]
+cayenchat-translate.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

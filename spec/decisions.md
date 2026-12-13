@@ -4957,8 +4957,10 @@ stays in the app (D098); the command and any helper only hand text over.
   `$XDG_RUNTIME_DIR` or the data directory, `/CayenChat/ipc/translate.sock`
   (the test build's directory in a test build; when that path would be longer
   than 100 bytes, which does not fit a socket address (`SUN_LEN`),
-  `/tmp/CayenChat-<uid>/translate.sock`, a directory held to the same owner
-  checks, #1196), and
+  `/tmp/CayenChat-<uid>/translate.sock`, or `translate-test.sock` in a test
+  build so that the two stay apart, #1533, a directory held to the same owner
+  checks, #1196; the short name does not depend on the longer path, so test
+  builds with different long directories still share one, as on Windows), and
   `\\.\pipe\CayenChat-translate` on Windows, to which the transport appends
   `-<the user's SID>`. Never TCP, never the network.
 - **Owner only.** The socket's directory is made mode 0700 and must belong to
@@ -4982,7 +4984,11 @@ stays in the app (D098); the command and any helper only hand text over.
   (`GetNamedPipeServerProcessId`) runs as the same user, else it refuses. A
   pipe that is momentarily busy (the server makes its next instance, already
   made before a client is handed on) is retried, not reported as "not
-  running".
+  running". The listener also holds a named mutex,
+  `Global\cayenchat-lock-<pipe name, lowercased>` (owner only), which outlasts
+  the last pipe instance while a server is closing (#1526). Pipe names ignore
+  case and mutex names do not, so an endpoint is taken only as
+  `\\.\pipe\<ASCII name>`.
 - **Only while the translation is on.** The door is opened when the
   experimental translation is switched on and closed (the socket removed) when
   it goes off, so with it off nothing listens and the model is never loaded for
@@ -5527,12 +5533,26 @@ looked dead. Extends D098 and D103.
   setup only). An earlier version renamed in the background and passed a
   result that outlived its window on to another window; counting the models
   afterwards went wrong with two such results or a quit (review of #1233).
-- **Naming never removes a model file.** Processes that share the model
-  directory do not lock each other, so another one may name the same model
-  between the check here and this step. A model file that is there is then
-  kept and counts as the result; otherwise the partial file is renamed over
-  whatever has the name, with nothing removed first, so a failed rename loses
-  nothing (review of #1233).
+- **Naming never removes a model file.** A process that shares the model
+  directory without taking the lock below (an older CayenChat) may name the
+  same model between the check here and this step. A model file that is there
+  is then kept and counts as the result; otherwise the partial file is renamed
+  over whatever has the name, with nothing removed first, so a failed rename
+  loses nothing (review of #1233).
+- **One downloader of a model among all processes (#1534).** A download holds
+  an OS file lock on `<file>.lock` in the model directory (`File::try_lock`;
+  `flock` or `LockFileEx`) from before it looks at the partial file until the
+  file has its name (`Verified::install`) or is given up. Another process's
+  download waits for it, can be cancelled, shows the partial file's progress,
+  and then finds the model or resumes. Removing a model does not wait (it runs
+  on the UI thread): while another process holds the lock it removes nothing
+  and the row says so. A removal that failed is not a failed download: the
+  row offers no retry of a download, so getting the model asks for the license
+  first as usual. A lock held by the removing process itself (its own
+  cancelled download still waiting for the server) does not stop it. The system
+  releases the lock of a process that died; the empty lock file stays. Where
+  the file system cannot lock, the download and the removal fail with an I/O
+  error. Not covered: CayenChat versions from before this.
 - **Older settings** lack the field. A start with a model installed records the
   setup and changes nothing else. On with no model stays on. Off with no model cannot be told apart from never used
   (every file saved since D098 holds `translation: false` by default), so it
@@ -6302,8 +6322,9 @@ the file's, older or newer, so a tester can also go back. Details in
 
 ## D125 — One on-demand translation daemon per user: `cayenslated` (#1522)
 
-**Status:** Accepted; not implemented yet (#1526 daemon, #1527 clients, #1528
-packaging). Until then D098, D102 and D103 describe what the app does.
+**Status:** Accepted; the daemon and its client are implemented (#1526, below),
+but nothing uses them yet (#1527 clients, #1528 packaging). Until then D098,
+D102 and D103 describe what the app does.
 
 The local translation engine moves out of the app into a process that CayenChat,
 a standalone translation app and `cayenslate` share, so a model is not loaded
@@ -6375,6 +6396,48 @@ Not decided here, to be settled by the parts that need them:
   client has to honour it; whether `cayenslate translate` reads
   `experimental.translation` and refuses when it is off needs a decision
   (recommended: it does).
-- **The device (#1526, #1527).** How a request names it, and how the settings
-  learn which device runs and whether it fell back (D122 reads that from the
-  in-process `Translator`; neither operation reports it).
+- **The device in the settings (#1527).** How the settings show which device
+  runs and whether it fell back (D122 reads that from the in-process
+  `Translator`); a translation's answer now says it (below).
+
+Decided while building the daemon (#1526; `crates/cayenslated` is the
+executable, `cayenchat_translate::daemon` what it serves and its client):
+
+- **Protocol.** `cayenslated/1 translate <source|-> <target|-> <model>
+  <cpu|gpu> <bytes>` and `cayenslated/1 release <model>`, answered by
+  `ok <bytes> [<cpu|gpu|cpu-fallback>]` (where the translation ran) or
+  `err <reason> <bytes>`. The model is always named. The device belongs to the
+  request and is chosen when the worker takes it up, only if it differs from
+  the one chosen, so a refused or waiting request does not change what the
+  running one reports, and choosing the same GPU again does not retry it until
+  the daemon has exited. Clients alternating between devices make the model
+  load again each time.
+- **The destination** is `storage::translation_daemon_path`: the runtime, else
+  data, directory's `cayenslate/daemon-v1.sock` (a hashed name under
+  `/tmp/cayenslate-<uid>/` when too long for a socket), and
+  `\\.\pipe\cayenslated-v1` on Windows, where a Test Build's name also holds a
+  hash of its test directory. The client passes it, and the model directory,
+  on the daemon's command line, so the daemon needs no knowledge of a build's
+  directories.
+- **The lock** is the one the `ipc` transport already holds while it listens: a
+  `flock` beside the socket named after its whole name, or the pipe's named
+  mutex. It, not whether the endpoint takes clients, says that a daemon is
+  there: `release` returns success without an answer only when the lock is
+  free, and otherwise waits for a daemon that is leaving. A client likewise
+  starts no daemon while the lock is held, and waiting in vain for that one is
+  not a failed start.
+- **Idle exit** after 5 minutes (`IDLE_UNLOAD`) without a connection. The
+  daemon first stops taking clients (removes the socket, or makes no further
+  pipe instance), serves those already connected, lets go of the model and
+  only then gives up the lock, so no request is cut off by the exit.
+- **Failures.** A request is never sent twice. A daemon that did not start, or
+  stopped before answering, is one failure however many of the client's
+  requests it takes along. The first costs nothing; further ones in a row
+  double a pause before the client starts the daemon again, up to 60 seconds. `release` starts no
+  daemon. The daemon serves 16 connections, more than the queue, so a
+  `release` gets through when translations are refused as busy.
+- **Owner check by the client.** On Unix the client asks the system who runs
+  the server it has connected to (`SO_PEERCRED`, `getpeereid`) and sends
+  nothing to another user's; the path is not trusted, since a directory above
+  it may be somebody else's. The Windows transport already checks the server's
+  user.
