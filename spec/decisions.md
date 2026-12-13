@@ -4957,8 +4957,10 @@ stays in the app (D098); the command and any helper only hand text over.
   `$XDG_RUNTIME_DIR` or the data directory, `/CayenChat/ipc/translate.sock`
   (the test build's directory in a test build; when that path would be longer
   than 100 bytes, which does not fit a socket address (`SUN_LEN`),
-  `/tmp/CayenChat-<uid>/translate.sock`, a directory held to the same owner
-  checks, #1196), and
+  `/tmp/CayenChat-<uid>/translate.sock`, or `translate-test.sock` in a test
+  build so that the two stay apart, #1533, a directory held to the same owner
+  checks, #1196; the short name does not depend on the longer path, so test
+  builds with different long directories still share one, as on Windows), and
   `\\.\pipe\CayenChat-translate` on Windows, to which the transport appends
   `-<the user's SID>`. Never TCP, never the network.
 - **Owner only.** The socket's directory is made mode 0700 and must belong to
