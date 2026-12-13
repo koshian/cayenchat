@@ -1265,7 +1265,7 @@
   "translation_model_mismatch": "The downloaded file did not match its checksum and was deleted. Try again.",
   "translation_model_io": "The model file could not be written or deleted.",
   "translation_model_busy": "Another CayenChat is downloading this model, so it cannot be deleted now.",
-  "translation_model_in_use": "The translation process has not let go of this model, so it was not deleted. Wait a moment and delete it again.",
+  "translation_model_in_use": "Not deleted: the model is in use. Try later.",
   "translation_model_no_directory": "No folder for the model was found.",
   "translation_default_model": "Default model",
   "translation_default_model_hint": "Translates received messages. Translate and send and the translation window use it unless they have a model of their own below.",
