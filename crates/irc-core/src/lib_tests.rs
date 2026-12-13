@@ -344,6 +344,70 @@ fn whois_collector_bounds_unfinished_replies() {
 }
 
 #[test]
+fn whois_channel_bytes_are_bounded_and_completion_is_still_emitted() {
+    let mut collector = WhoisCollector::default();
+    collector.observe(
+        &":srv 311 me Alice u h * :Alice".parse().unwrap(),
+        &Isupport::default(),
+    );
+    let channel = format!("#{}", "a".repeat(1023));
+    let line = format!(":srv 319 me Alice :{channel}");
+    for _ in 0..MAX_WHOIS_CHANNEL_BYTES / channel.len() + 1 {
+        collector.observe(&line.parse().unwrap(), &Isupport::default());
+    }
+    assert!(collector.channel_bytes <= MAX_WHOIS_CHANNEL_BYTES);
+    assert_eq!(
+        collector.channel_bytes,
+        MAX_WHOIS_CHANNEL_BYTES / channel.len() * channel.len()
+    );
+
+    let info = collector
+        .observe(
+            &":srv 318 me Alice :End of WHOIS list.".parse().unwrap(),
+            &Isupport::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        info.channels
+            .iter()
+            .map(|channel| channel.entry().len())
+            .sum::<usize>(),
+        MAX_WHOIS_CHANNEL_BYTES
+    );
+    assert_eq!(collector.channel_bytes, 0);
+}
+
+#[test]
+fn whois_skips_oversized_channel_and_keeps_later_fitting_channel() {
+    let mut collector = WhoisCollector::default();
+    collector.observe(
+        &":srv 311 me Alice u h * :Alice".parse().unwrap(),
+        &Isupport::default(),
+    );
+    collector.channel_bytes = MAX_WHOIS_CHANNEL_BYTES - 10;
+
+    collector.observe(
+        &":srv 319 me Alice :#toolong123 #ok".parse().unwrap(),
+        &Isupport::default(),
+    );
+    let info = collector
+        .observe(
+            &":srv 318 me Alice :End of WHOIS list.".parse().unwrap(),
+            &Isupport::default(),
+        )
+        .unwrap();
+
+    assert_eq!(
+        info.channels
+            .iter()
+            .map(|channel| channel.entry())
+            .collect::<Vec<_>>(),
+        ["#ok"]
+    );
+    assert_eq!(collector.channel_bytes, MAX_WHOIS_CHANNEL_BYTES - 10);
+}
+
+#[test]
 fn whois_realname_hides_both_avatar_marks() {
     for (wire, shown, marked) in [
         ("\\x034\\x03Alice", "Alice", true),
