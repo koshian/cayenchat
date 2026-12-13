@@ -2832,18 +2832,27 @@ pub fn translation_ipc_path() -> Result<PathBuf, String> {
 const MAX_SOCKET_PATH: usize = 100;
 
 /// `path` when it fits a socket address, else a socket in a directory of the
-/// user's own under `/tmp` (`/tmp/CayenChat-<uid>/translate.sock`). The
-/// transport makes that directory mode 0700 and refuses one that belongs to
-/// another user, so a name taken by someone else is an error, not a door.
+/// user's own under `/tmp`, named after `path`
+/// (`/tmp/CayenChat-<uid>/translate-<hash>.sock`), so that destinations which
+/// differ (the app and a test build, or two test directories) stay apart
+/// (#1533). The transport makes that directory mode 0700 and refuses one that
+/// belongs to another user, so a name taken by someone else is an error, not a
+/// door.
 #[cfg(not(windows))]
 fn short_socket_path(path: PathBuf) -> PathBuf {
+    use sha2::{Digest, Sha256};
     use std::os::unix::ffi::OsStrExt;
-    if path.as_os_str().as_bytes().len() <= MAX_SOCKET_PATH {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() <= MAX_SOCKET_PATH {
         return path;
     }
+    let hash: String = Sha256::digest(bytes)[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/CayenChat-{uid}")).join("translate.sock")
+    PathBuf::from(format!("/tmp/CayenChat-{uid}")).join(format!("translate-{hash}.sock"))
 }
 
 #[cfg(all(test, not(windows)))]
@@ -2862,6 +2871,17 @@ mod short_socket_path_tests {
         let short = short_socket_path(long);
         assert!(short.to_str().unwrap().starts_with("/tmp/CayenChat-"));
         assert!(short.as_os_str().len() <= MAX_SOCKET_PATH);
+    }
+
+    #[test]
+    fn long_paths_that_differ_stay_apart() {
+        let socket = |directory: &str| {
+            let directory = directory.repeat(MAX_SOCKET_PATH);
+            short_socket_path(PathBuf::from(format!("/{directory}/translate.sock")))
+        };
+        assert_ne!(socket("a"), socket("t"));
+        // The app and its command line must still agree on the name.
+        assert_eq!(socket("a"), socket("a"));
     }
 }
 
