@@ -2813,26 +2813,16 @@ pub fn translation_ipc_path() -> Result<PathBuf, String> {
     #[cfg(not(windows))]
     {
         #[cfg(feature = "test-build")]
-        let (base, socket) = (test_build_directory()?, "ipc/translate.sock");
+        let path = test_build_directory()?.join("ipc").join("translate.sock");
         #[cfg(not(feature = "test-build"))]
-        let (base, socket) = (
-            dirs::runtime_dir()
+        let path = {
+            let base = dirs::runtime_dir()
                 .or_else(dirs::data_dir)
-                .ok_or("Could not find the user runtime or data directory.")?,
-            "CayenChat/ipc/translate.sock",
-        );
-        Ok(socket_path_in(base, socket))
+                .ok_or("Could not find the user runtime or data directory.")?;
+            base.join("CayenChat").join("ipc").join("translate.sock")
+        };
+        Ok(short_socket_path(path))
     }
-}
-
-/// `socket` under `base`, with `base` resolved first: the app and its command
-/// line may be given the same directory through a link or with `./` in it, and
-/// must still name one socket (#1533). Only `base` is resolved, so that the
-/// transport still sees, and refuses, a link put where the socket's directory
-/// belongs. A `base` that does not exist is used as given.
-#[cfg(not(windows))]
-fn socket_path_in(base: PathBuf, socket: &str) -> PathBuf {
-    short_socket_path(fs::canonicalize(&base).unwrap_or(base).join(socket))
 }
 
 /// The longest socket path `translation_ipc_path` hands out: below the
@@ -2842,27 +2832,26 @@ fn socket_path_in(base: PathBuf, socket: &str) -> PathBuf {
 const MAX_SOCKET_PATH: usize = 100;
 
 /// `path` when it fits a socket address, else a socket in a directory of the
-/// user's own under `/tmp`, named after `path`
-/// (`/tmp/CayenChat-<uid>/translate-<hash>.sock`), so that destinations which
-/// differ (the app and a test build, or two test directories) stay apart
-/// (#1533). The transport makes that directory mode 0700 and refuses one that
-/// belongs to another user, so a name taken by someone else is an error, not a
-/// door.
+/// user's own under `/tmp` (`/tmp/CayenChat-<uid>/translate.sock`,
+/// `translate-test.sock` in a test build, so that the two stay apart, #1533).
+/// The name does not depend on `path`: the app and its command line may spell
+/// one directory differently. The transport makes that directory mode 0700 and
+/// refuses one that belongs to another user, so a name taken by someone else is
+/// an error, not a door.
 #[cfg(not(windows))]
 fn short_socket_path(path: PathBuf) -> PathBuf {
-    use sha2::{Digest, Sha256};
     use std::os::unix::ffi::OsStrExt;
-    let bytes = path.as_os_str().as_bytes();
-    if bytes.len() <= MAX_SOCKET_PATH {
+    if path.as_os_str().as_bytes().len() <= MAX_SOCKET_PATH {
         return path;
     }
-    let hash: String = Sha256::digest(bytes)[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/CayenChat-{uid}")).join(format!("translate-{hash}.sock"))
+    let name = if cfg!(feature = "test-build") {
+        "translate-test.sock"
+    } else {
+        "translate.sock"
+    };
+    PathBuf::from(format!("/tmp/CayenChat-{uid}")).join(name)
 }
 
 #[cfg(all(test, not(windows)))]
@@ -2883,44 +2872,16 @@ mod short_socket_path_tests {
         assert!(short.as_os_str().len() <= MAX_SOCKET_PATH);
     }
 
+    /// Run with and without `test-build`, this keeps the two apart.
     #[test]
-    fn one_directory_spelled_differently_is_one_socket() {
-        let temporary = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(temporary.path()).unwrap();
-        let long = root.join("d".repeat(MAX_SOCKET_PATH));
-        fs::create_dir(&long).unwrap();
-        let long_link = root.join("l".repeat(MAX_SOCKET_PATH));
-        std::os::unix::fs::symlink(&long, &long_link).unwrap();
-        let short_link = root.join("s");
-        std::os::unix::fs::symlink(&long, &short_link).unwrap();
-        let mut dotted = root.clone().into_os_string();
-        dotted.push(format!("/./{}", "d".repeat(MAX_SOCKET_PATH)));
-
-        let socket = |base: &Path| socket_path_in(base.to_owned(), "ipc/translate.sock");
-        let expected = socket(&long);
-        for spelling in [long_link, short_link, dotted.into()] {
-            // Compared as bytes: `Path` equality overlooks `./`.
-            assert_eq!(socket(&spelling).as_os_str(), expected.as_os_str());
-        }
-    }
-
-    #[test]
-    fn a_directory_that_does_not_exist_is_used_as_given() {
-        assert_eq!(
-            socket_path_in(PathBuf::from("/nonexistent/base"), "ipc/translate.sock"),
-            PathBuf::from("/nonexistent/base/ipc/translate.sock")
-        );
-    }
-
-    #[test]
-    fn long_paths_that_differ_stay_apart() {
-        let socket = |directory: &str| {
-            let directory = directory.repeat(MAX_SOCKET_PATH);
-            short_socket_path(PathBuf::from(format!("/{directory}/translate.sock")))
+    fn a_test_build_has_its_own_short_name() {
+        let long = PathBuf::from(format!("/{}/translate.sock", "d".repeat(MAX_SOCKET_PATH)));
+        let expected = if cfg!(feature = "test-build") {
+            "translate-test.sock"
+        } else {
+            "translate.sock"
         };
-        assert_ne!(socket("a"), socket("t"));
-        // The app and its command line must still agree on the name.
-        assert_eq!(socket("a"), socket("a"));
+        assert_eq!(short_socket_path(long).file_name().unwrap(), expected);
     }
 }
 
