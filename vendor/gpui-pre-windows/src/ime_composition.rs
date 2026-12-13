@@ -21,9 +21,27 @@ pub(crate) fn target_clause(attrs: &[u8]) -> Option<Range<usize>> {
     Some(start..start + len)
 }
 
+/// Attribute changes can move the target clause without changing the text.
+/// Do not treat attributes accompanying a result as a live composition update.
+pub(crate) fn should_update_composition(
+    has_compstr: bool,
+    has_compattr: bool,
+    has_resultstr: bool,
+) -> bool {
+    has_compstr || (has_compattr && !has_resultstr)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::target_clause;
+    use super::{should_update_composition, target_clause};
+
+    #[test]
+    fn refreshes_for_attribute_only_changes_but_not_a_result_only_change() {
+        assert!(should_update_composition(false, true, false));
+        assert!(should_update_composition(true, true, true));
+        assert!(!should_update_composition(false, true, true));
+        assert!(!should_update_composition(false, false, true));
+    }
 
     // Attribute runs as recorded from MS-IME and ATOK for CayenChat #1430.
     #[test]

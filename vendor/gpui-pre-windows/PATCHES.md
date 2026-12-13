@@ -31,7 +31,7 @@ CayenChat's workspace (`crates/ui/src/main.rs`).
 
 Check on Windows with MS-IME and ATOK: convert a sentence of several clauses,
 move with ← / → and resize with Shift+← / Shift+→; the clause in work is
-highlighted and the candidate window is under it.
+highlighted. Candidate-window positioning is tracked separately in #1502.
 
 ## Window teardown and activation (#1081)
 
