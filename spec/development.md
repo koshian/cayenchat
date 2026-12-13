@@ -145,7 +145,7 @@ not exercise GUI interaction, IME, drag and drop or clipboard images.
 The "FreeBSD x86_64 (build only)" job runs `cargo check --workspace
 --all-targets --all-features --locked` in a FreeBSD VM (`vmactions/freebsd-vm`)
 whenever the Linux job runs, since FreeBSD builds the same platform code. A
-cross `cargo check` does not work (the C dependencies such as aws-lc need a
+cross `cargo check` does not work (the C dependencies such as ring need a
 FreeBSD toolchain). `--all-features` includes the translation engine (D098,
 #1377), and the job also builds `cayenchat-translate`'s tests with the `llama`
 feature, so llama.cpp is compiled and linked against FreeBSD's libc++. It runs
@@ -240,7 +240,8 @@ reports as usual:
   `ttf-parser` (three versions), `unsafe-libyaml`, `zbus_names`, `zvariant`,
   `zvariant_derive`. They are not vulnerabilities, only notices, and they
   arrive through GPUI, `gpui-component` (`rust-i18n` brings
-  `unsafe-libyaml`), `ashpd`/`oo7` and `vendor/irc` (`rustls-pemfile`). Nothing
+  `unsafe-libyaml`, and `gpui-kit-assets`' HTTP client brings
+  `rustls-pemfile`) and `ashpd`/`oo7`. Nothing
   here can replace them; they are accepted until GPUI or the upstream crate
   moves. `rustybuzz` and `ttf-parser` parse font files, which are the user's
   installed fonts and embedded fonts, not network data.

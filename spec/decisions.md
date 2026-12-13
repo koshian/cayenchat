@@ -57,7 +57,7 @@ Use a dedicated thread with a current-thread Tokio runtime for IRC work. GPUI aw
 
 ## D007 — IRC implementation dependency
 
-**Status:** Accepted for the initial connection layer
+**Status:** Superseded by D123; the `irc` crate is no longer used
 
 Use `irc` 1.1.0 with its rustls and channel-list features, hidden inside `irc-core`. Its Tokio-based `Client`, 1.x API, TLS support, and MPL-2.0 license make it the lowest-effort fit for registration, channel join, message I/O, and roster retrieval. TLS certificate verification is enabled by default and can be disabled per server. The app receives owned events and never exposes `irc` types.
 
@@ -114,9 +114,7 @@ cache for faster channel switching; see `vendor/gpui/PATCHES.md`. A local
 `vendor/zed-xim` likewise replaces the XIM client's panicking COMPOUND_TEXT
 decoding (IBus/Mozc on X11), and `vendor/irc-proto` limits the received line
 length and keeps the channel `MODE` arguments its fixed table has no letter
-for (`Mode::Extra`), so irc-core can pair them by `CHANMODES`. `vendor/irc` drops a channel's user list when we are kicked (#342)
-until `Client` goes away (#266); the lists themselves are no longer used or
-built (the `channel-lists` feature is off since #1463, irc-core keeps its own). Every vendored copy is temporary; `vendor/README.md` says when to
+for (`Mode::Extra`), so irc-core can pair them by `CHANMODES`. Every vendored copy is temporary; `vendor/README.md` says when to
 switch back to an upstream release. Use Rust edition 2024
 and resolver 3. Enable `font-kit` for macOS glyph rendering and `runtime_shaders` for
 Metal shader compilation at application startup. Keep unused default features off;
@@ -6255,7 +6253,30 @@ installed; a build without the engine shows only the "no engine" note, and a
 build without a GPU module always runs on the CPU, which `auto` reports as the
 CPU running and `gpu` as a fallback.
 
-## D123 — FreeBSD is distributed as one `pkg` package per release series (#1435)
+## D123 — irc-core owns the link to the server (#266, #1465)
+
+**Status:** Accepted
+
+The `irc` crate (D007) is removed, with its vendored copy. `irc-core` keeps
+`irc-proto` (vendored) for the lines and their codec, and owns the socket, TLS,
+`PING`/`PONG` and the outgoing queue itself (`transport.rs`).
+
+The reason is the order in which a connection ends: queue `QUIT`, write the
+queue, close the write side, read the server to its end, drop the socket. With
+`Client` the sending side could not be closed (its state and pinger kept the
+queue open, #234), and after registration, ISUPPORT and the member lists had
+moved to `irc-core` (#1463, #1464) the library only carried the connection.
+
+Kept as before: the roots and the unverified mode, the 180 s `PING` with 120 s
+to answer (#272), the queue limits of 1024 messages and 1 MiB with `QUIT`
+always admitted (#678), and the 1.5 s (1 s before sleep) wait after `QUIT`.
+
+Closing the write side right after `QUIT` assumes the server handles the lines
+it has received before it acts on the end of file, as the order of the stream
+suggests. A server that throttles a backlog and drops it at end of file would
+show its own reason instead of the `QUIT` message.
+
+## D124 — FreeBSD is distributed as one `pkg` package per release series (#1435)
 
 **Status:** Accepted
 

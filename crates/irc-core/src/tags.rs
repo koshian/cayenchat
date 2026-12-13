@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! IRCv3 message tags, read from the `irc` library's parsed messages.
+//! IRCv3 message tags, read from `irc-proto`'s parsed messages.
 //!
 //! irc-proto 1.1.0 splits tags and unescapes values (`\:`, `\s`, `\\`, `\r`,
 //! `\n`; an invalid escape keeps the character and a trailing lone backslash
@@ -10,11 +10,11 @@
 
 use std::time::{Duration, SystemTime};
 
-use irc::proto::{Message as IrcMessage, message::Tag};
+use irc_proto::{Message as IrcMessage, message::Tag};
 
 /// Server-to-client tag data limit, including the leading `@` and the space
 /// after the tags. The body keeps its own 512-byte limit.
-pub const MAX_TAG_BYTES: usize = irc::proto::message::MAX_TAG_BYTES;
+pub const MAX_TAG_BYTES: usize = irc_proto::message::MAX_TAG_BYTES;
 
 /// Tags longer than this are shortened in the diagnostic transcript before
 /// registration completes, when nobody asked for it.
@@ -239,7 +239,7 @@ mod tests {
         );
         assert_eq!(tag_value(&message, "!odd~key"), Some("1"));
         assert!(
-            matches!(message.command, irc::proto::Command::PRIVMSG(_, ref text) if text == "body")
+            matches!(message.command, irc_proto::Command::PRIVMSG(_, ref text) if text == "body")
         );
     }
 
@@ -258,7 +258,7 @@ mod tests {
         assert_eq!(tag_value(&message, "k"), None);
         // The body is still parsed independently of the tag limit.
         assert!(
-            matches!(message.command, irc::proto::Command::PRIVMSG(_, ref text) if text == "body")
+            matches!(message.command, irc_proto::Command::PRIVMSG(_, ref text) if text == "body")
         );
     }
 

@@ -1084,29 +1084,12 @@ fn diagnostic_wire_preserves_messages_and_redacts_credentials() {
         )),
         "PRIVMSG #test :hello from the channel"
     );
-    let error = irc::error::Error::CodecFailed {
-        codec: "ISO-2022-JP",
-        data: "PASS server-secret".into(),
-    };
+    let error = transport::Error::from(irc_proto::error::ProtocolError::InvalidMessage {
+        string: "PASS server-secret".into(),
+        cause: irc_proto::error::MessageParseError::InvalidCommand,
+    });
     assert!(!stream_error_detail(&error).contains("server-secret"));
-}
-
-#[test]
-fn library_config_sets_the_ping_timeout() {
-    let config = ConnectionConfig::tls("irc.example.org".into(), "alice".into(), vec![]);
-    let timeout = library_config(&config).ping_timeout();
-    assert_eq!(timeout, PING_TIMEOUT_SECS);
-    assert!(timeout > 60);
-}
-
-#[test]
-fn certificate_verification_is_opt_out_for_tls_only() {
-    let mut config = ConnectionConfig::tls("irc.example.org".into(), "alice".into(), vec![]);
-    assert!(!library_config(&config).dangerously_accept_invalid_certs());
-    config.verify_tls_certificates = false;
-    assert!(library_config(&config).dangerously_accept_invalid_certs());
-    config.use_tls = false;
-    assert!(!library_config(&config).dangerously_accept_invalid_certs());
+    assert!(!stream_error_reason(&error).contains("server-secret"));
 }
 
 #[test]
@@ -1127,8 +1110,6 @@ fn debug_output_redacts_credentials_and_username_is_validated() {
     config.username = "ident".into();
     config.validate().unwrap();
     assert_eq!(config.nickname, "alice");
-    assert_eq!(library_config(&config).username.as_deref(), Some("ident"));
-    assert_eq!(library_config(&config).nickname.as_deref(), Some("alice"));
     for bad in ["", "two words", "a@b", "bad\r\nQUIT"] {
         config.username = bad.into();
         assert!(config.validate().is_err(), "{bad:?}");
@@ -1725,7 +1706,7 @@ fn every_offered_encoding_round_trips() {
             let bytes =
                 encode_strict(&line, wire).unwrap_or_else(|error| panic!("{label}: {error}"));
             let encoding_rs = charsets::resolve(label).unwrap().encoding;
-            let back = irc::proto::charsets::decode_line(&bytes, encoding_rs, charsets);
+            let back = irc_proto::charsets::decode_line(&bytes, encoding_rs, charsets);
             assert_eq!(back, line, "{label}");
         }
     }
@@ -8163,8 +8144,8 @@ fn input_too_long_and_unknown_error_replies_are_reported_and_kept_in_the_log() {
 }
 
 /// Lines made without the checks of the places that send (here queued as raw
-/// messages) with a CR, LF or NUL anywhere are not written by the `irc`
-/// crate's codec, the last stop before the socket; the line after them is.
+/// messages) with a CR, LF or NUL anywhere are not written by the line
+/// codec, the last stop before the socket; the line after them is.
 #[test]
 fn a_line_with_a_line_break_or_nul_never_reaches_the_socket() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -8189,7 +8170,7 @@ fn a_line_with_a_line_break_or_nul_never_reaches_the_socket() {
     config.use_tls = false;
     let mut connection = Connection::connect(config).unwrap();
     connection.set_transcript(true);
-    let tag = |key: &str| vec![irc::proto::message::Tag(key.into(), None)];
+    let tag = |key: &str| vec![irc_proto::message::Tag(key.into(), None)];
     let bad = [
         IrcMessage::from(IrcCommand::PRIVMSG("#t".into(), "a\r\nQUIT".into())),
         IrcMessage::from(IrcCommand::PRIVMSG("#t\nQUIT".into(), "a".into())),
@@ -8282,7 +8263,7 @@ fn transcript_refuses_unsafe_bytes_before_trimming_or_shortening() {
             "private-secret\r\n".into(),
         )),
         IrcMessage {
-            tags: Some(vec![irc::proto::message::Tag(
+            tags: Some(vec![irc_proto::message::Tag(
                 format!("{}\r", "k".repeat(600)),
                 None,
             )]),
@@ -8765,7 +8746,7 @@ fn sasl_ecdsa_with_a_missing_or_unreadable_key_never_starts() {
 #[test]
 fn link_failures_get_short_reasons_without_library_text() {
     use std::io::{Error as IoError, ErrorKind};
-    let close_notify = irc::error::Error::Io(IoError::new(
+    let close_notify = transport::Error::Io(IoError::new(
         ErrorKind::UnexpectedEof,
         "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/0.23/rustls/manual/_03_howto/index.html#unexpected-eof",
     ));
@@ -8774,11 +8755,11 @@ fn link_failures_get_short_reasons_without_library_text() {
         "The connection to the server was lost."
     );
     assert_eq!(
-        user_reason(&irc::error::Error::Io(IoError::from(ErrorKind::TimedOut))),
+        user_reason(&transport::Error::Io(IoError::from(ErrorKind::TimedOut))),
         "No response from the server."
     );
     assert_eq!(
-        user_reason(&irc::error::Error::PingTimeout),
+        user_reason(&transport::Error::PingTimeout),
         "No response from the server."
     );
     // A handshake failure is an `io::Error` wrapping the rustls error.
@@ -8787,17 +8768,15 @@ fn link_failures_get_short_reasons_without_library_text() {
         rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
     );
     assert_eq!(
-        user_reason(&irc::error::Error::Io(certificate)),
+        user_reason(&transport::Error::Io(certificate)),
         "The server's certificate could not be verified."
     );
     assert_eq!(
-        user_reason(&irc::error::Error::Tls(
-            rustls::Error::NoCertificatesPresented
-        )),
+        user_reason(&rustls::Error::NoCertificatesPresented),
         "The server's certificate could not be verified."
     );
     // Unknown errors are not guessed at.
-    let unknown = irc::error::Error::Io(IoError::other("failed to lookup address information"));
+    let unknown = transport::Error::Io(IoError::other("failed to lookup address information"));
     assert_eq!(user_reason(&unknown), "A communication error occurred.");
     for error in [&close_notify, &unknown] {
         let reason = user_reason(error);
@@ -8817,7 +8796,7 @@ async fn link_failure_keeps_the_technical_cause_in_diagnostics_only() {
         registered: false,
         requested: Arc::new(AtomicBool::new(false)),
     };
-    let error = irc::error::Error::Io(std::io::Error::new(
+    let error = transport::Error::Io(std::io::Error::new(
         std::io::ErrorKind::UnexpectedEof,
         "peer closed connection without sending TLS close_notify",
     ));
@@ -8833,11 +8812,11 @@ async fn link_failure_keeps_the_technical_cause_in_diagnostics_only() {
 async fn a_refused_send_keeps_the_queue_reason_and_logs_the_cause() {
     // A full queue is a reason the user can act on, not a generic error.
     assert_eq!(
-        stream_error_reason(&irc::error::Error::OutgoingQueueFull),
+        stream_error_reason(&transport::Error::OutgoingQueueFull),
         REASON_QUEUE_FULL
     );
     assert_eq!(
-        user_reason(&irc::error::Error::OutgoingQueueFull),
+        user_reason(&transport::Error::OutgoingQueueFull),
         REASON_QUEUE_FULL
     );
     let (sender, mut received) = mpsc::channel(8);
@@ -8847,7 +8826,7 @@ async fn a_refused_send_keeps_the_queue_reason_and_logs_the_cause() {
         registered: true,
         requested: Arc::new(AtomicBool::new(false)),
     };
-    let error = irc::error::Error::Io(std::io::Error::new(
+    let error = transport::Error::Io(std::io::Error::new(
         std::io::ErrorKind::BrokenPipe,
         "peer closed connection without sending TLS close_notify",
     ));
@@ -8871,8 +8850,8 @@ async fn refused_sends_get_the_same_short_reasons() {
         registered: true,
         requested: Arc::new(AtomicBool::new(false)),
     };
-    let full = irc::error::Error::OutgoingQueueFull;
-    let broken = irc::error::Error::Io(std::io::Error::new(
+    let full = transport::Error::OutgoingQueueFull;
+    let broken = transport::Error::Io(std::io::Error::new(
         std::io::ErrorKind::BrokenPipe,
         "write failed in the vendored library",
     ));
@@ -8919,7 +8898,7 @@ fn has_line_break_matches_the_codec_gate() {
         let text = format!("a{ch}b");
         assert_eq!(
             has_line_break(&text),
-            !irc::proto::line::is_single_line(&text),
+            !irc_proto::line::is_single_line(&text),
             "disagree on {ch:?}"
         );
     }
@@ -9272,5 +9251,166 @@ fn a_prefix_change_that_promotes_us_cancels_the_pending_rejoin() {
         };
         assert_eq!(labels(&users), [expected]);
     }
+    server.join().unwrap();
+}
+
+// The order a connection is closed in, over TCP and TLS (#1465).
+
+/// The server end of a fake connection, plain or TLS with the upload
+/// fixture's certificate, which no client trusts.
+trait ServerStream: std::io::Read + Write {
+    fn close(&mut self);
+}
+
+impl ServerStream for std::net::TcpStream {
+    fn close(&mut self) {
+        self.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+}
+
+impl ServerStream for rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream> {
+    fn close(&mut self) {
+        self.conn.send_close_notify();
+        self.flush().unwrap();
+        self.sock.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+}
+
+fn tls_server(socket: std::net::TcpStream) -> Box<dyn ServerStream> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(
+            include_bytes!("../../upload/src/testdata/filehost-leaf.der").to_vec(),
+        )],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            include_bytes!("../../upload/src/testdata/filehost-leaf.key.der").to_vec(),
+        )),
+    )
+    .unwrap();
+    let connection = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+    Box::new(rustls::StreamOwned::new(connection, socket))
+}
+
+fn read_until_command(server: &mut BufReader<Box<dyn ServerStream>>, command: &str) -> String {
+    loop {
+        let mut line = String::new();
+        assert_ne!(server.read_line(&mut line).unwrap(), 0, "no {command}");
+        if line.starts_with(command) {
+            break line.trim_end().to_owned();
+        }
+    }
+}
+
+/// Starts a server that registers the client and hands it to `script`, and
+/// returns the registered connection with the script's thread.
+fn registered_with<T: Send + 'static>(
+    tls: bool,
+    script: impl FnOnce(BufReader<Box<dyn ServerStream>>) -> T + Send + 'static,
+) -> (Connection, thread::JoinHandle<T>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let stream = if tls {
+            tls_server(socket)
+        } else {
+            Box::new(socket) as Box<dyn ServerStream>
+        };
+        let mut server = BufReader::new(stream);
+        read_until_command(&mut server, "USER ");
+        server
+            .get_mut()
+            .write_all(b":server 001 alice :Welcome\r\n:server 376 alice :End of MOTD\r\n")
+            .unwrap();
+        server.get_mut().flush().unwrap();
+        script(server)
+    });
+    let mut config = ConnectionConfig::tls("127.0.0.1".into(), "alice".into(), vec![]);
+    config.port = port;
+    config.use_tls = tls;
+    config.verify_tls_certificates = false;
+    let mut connection = Connection::connect(config).unwrap();
+    wait_for(&mut connection, |e| matches!(e, Event::Registered { .. }));
+    (connection, server)
+}
+
+#[test]
+fn quit_closes_the_write_side_and_then_reads_the_server_to_its_end() {
+    for tls in [false, true] {
+        let (half_closed, client_half_closed) = std_mpsc::channel();
+        let (go_on, server_may_close) = std_mpsc::channel::<()>();
+        let (mut connection, server) = registered_with(tls, move |mut server| {
+            let quit = read_until_command(&mut server, "QUIT ");
+            // End of file while we have not closed anything: the client shut
+            // its side down (with TLS, by close_notify; a bare FIN would be
+            // an error here).
+            let mut rest = Vec::new();
+            std::io::Read::read_to_end(&mut server, &mut rest).unwrap();
+            half_closed.send(()).unwrap();
+            server_may_close.recv().unwrap();
+            // The client still reads.
+            server
+                .get_mut()
+                .write_all(b"ERROR :Closing Link\r\n")
+                .unwrap();
+            server.get_mut().close();
+            (quit, rest)
+        });
+        connection.disconnect().unwrap();
+        client_half_closed
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            !connection.wait_closed(Duration::from_millis(100)),
+            "tls={tls}: dropped the link before the server closed it"
+        );
+        go_on.send(()).unwrap();
+        wait_for(&mut connection, |e| matches!(e, Event::Closed(_)));
+        assert!(connection.wait_closed(Duration::from_secs(5)));
+        let (quit, rest) = server.join().unwrap();
+        assert_eq!(quit, "QUIT :Leaving CayenChat", "tls={tls}");
+        assert!(rest.is_empty(), "tls={tls}: {rest:?}");
+    }
+}
+
+#[test]
+fn a_server_that_closes_the_link_ends_the_connection() {
+    for tls in [false, true] {
+        let (mut connection, server) = registered_with(tls, |mut server| server.get_mut().close());
+        let ended = wait_for(&mut connection, |e| matches!(e, Event::Disconnected(_)));
+        assert_eq!(
+            ended,
+            Event::Disconnected("Server closed the connection.".into()),
+            "tls={tls}"
+        );
+        assert!(connection.wait_closed(Duration::from_secs(5)));
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn an_untrusted_certificate_is_refused_unless_verification_is_off() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        // The handshake fails on the client's alert.
+        let mut server = tls_server(socket);
+        let _ = server.read(&mut [0; 1]);
+    });
+    let mut config = ConnectionConfig::tls("127.0.0.1".into(), "alice".into(), vec![]);
+    config.port = port;
+    let mut connection = Connection::connect(config).unwrap();
+    let ended = wait_for(&mut connection, |e| matches!(e, Event::Disconnected(_)));
+    assert_eq!(ended, Event::Disconnected(REASON_CERTIFICATE.into()));
     server.join().unwrap();
 }
