@@ -7,7 +7,7 @@ use cayenchat_storage::ChannelNumberModifier;
 /// The navigation command a typed key combination runs, and that no other
 /// navigation binding takes the same keys.
 #[cfg(target_os = "macos")]
-fn command_for(keys: &str) -> Option<Command> {
+fn command_for(keys: &str) -> Option<Command<'_>> {
     let typed = gpui::Keystroke::parse_with_os(keys, crate::shortcuts::HOST_OS).unwrap();
     let bindings = gpui::TestAppContext::single()
         .update(|cx| shortcut_bindings(ChannelNumberModifier::Ctrl, &Default::default(), cx));
