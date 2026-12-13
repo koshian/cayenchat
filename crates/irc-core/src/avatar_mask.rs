@@ -18,7 +18,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use cayenchat_model::names::CaseMapping;
+use crate::CaseMapping;
 
 /// Masks remembered per network; the least recently used go first.
 pub const MAX_REMEMBERED_MASKS: usize = 512;

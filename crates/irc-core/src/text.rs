@@ -3,7 +3,7 @@
 
 use cayenchat_model::{
     display::{each_plain_char, is_formatting_code},
-    names::CaseMapping,
+    names::NameRule,
 };
 use std::ops::Range;
 
@@ -42,12 +42,13 @@ pub fn action_text(text: &str) -> Option<&str> {
 /// Neighbouring nickname characters (letters, digits and `-_[]\`^{}|`) make
 /// it part of another word, so `bob` does not match `bobby`, while `@bob` and
 /// `bob:` match.
-pub fn mention_ranges(mapping: CaseMapping, text: &str, nickname: &str) -> Vec<Range<usize>> {
+pub fn mention_ranges(rule: impl Into<NameRule>, text: &str, nickname: &str) -> Vec<Range<usize>> {
     if nickname.is_empty() {
         return Vec::new();
     }
-    let lower = mapping.fold(text);
-    let nickname = mapping.fold(nickname);
+    let rule = rule.into();
+    let lower = rule.fold(text);
+    let nickname = rule.fold(nickname);
     lower
         .match_indices(&nickname)
         .map(|(start, found)| start..start + found.len())
@@ -59,24 +60,25 @@ pub fn mention_ranges(mapping: CaseMapping, text: &str, nickname: &str) -> Vec<R
         .collect()
 }
 
-/// Nickname equality under the network's case mapping.
-pub fn same_nickname(mapping: CaseMapping, left: &str, right: &str) -> bool {
-    mapping.same(left, right)
+/// Nickname equality under the network's name rule.
+pub fn same_nickname(rule: impl Into<NameRule>, left: &str, right: &str) -> bool {
+    rule.into().same(left, right)
 }
 
 fn is_nick_char(ch: char) -> bool {
     ch.is_alphanumeric() || "-_[]\\`^{}|".contains(ch)
 }
 
-/// A nickname folded for comparison under the network's case mapping,
-/// usable as a map key.
-pub fn nickname_key(mapping: CaseMapping, nickname: &str) -> String {
-    mapping.fold(nickname)
+/// A nickname folded for comparison under the network's name rule, usable
+/// as a map key.
+pub fn nickname_key(rule: impl Into<NameRule>, nickname: &str) -> String {
+    rule.into().fold(nickname)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CaseMapping;
 
     #[test]
     fn nickname_mentions_need_word_boundaries() {

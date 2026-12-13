@@ -14,7 +14,7 @@ use std::{
     },
 };
 
-use cayenchat_model::names::CaseMapping;
+use crate::CaseMapping;
 use encoding_rs::Encoding;
 use irc_proto::charsets::{BodyCharsets, Charset, Pin, encode_text};
 

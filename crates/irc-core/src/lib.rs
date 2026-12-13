@@ -4,6 +4,7 @@
 mod accounts;
 mod avatar_mask;
 mod cap;
+mod casemap;
 mod chanmodes;
 mod charsets;
 mod ctcp;
@@ -28,6 +29,7 @@ mod transport;
 
 pub use avatar_mask::{MAX_REMEMBERED_MASKS, PeerAvatarCache};
 pub use cap::Ircv3Options;
+pub use casemap::CaseMapping;
 pub use charsets::{ChannelEncoding, CharRefMode};
 pub use ecdsa::{
     KeyError, SecretText, generate as generate_sasl_key, import_pem as import_sasl_key_pem,
@@ -57,7 +59,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use cayenchat_model::{Member, names::CaseMapping};
+use cayenchat_model::{Member, names::NameRule};
 use charsets::ChannelCharsets;
 use futures_util::StreamExt;
 /// Anything sent to these is hidden and keeps its characters; the line codec
@@ -939,9 +941,10 @@ pub enum Event {
     Registered {
         nickname: String,
     },
-    /// The server advertised how it compares channel names. Until then (and
-    /// on each new connection) RFC 1459 applies.
-    CaseMapping(CaseMapping),
+    /// The server advertised how it compares channel names and nicknames.
+    /// Until then (and on each new connection) [`CaseMapping::default`]'s
+    /// rule applies.
+    NameRule(NameRule),
     /// Current connection's advertised file upload endpoint, or `None` when withdrawn.
     FileHost(Option<String>),
     Joined {
@@ -4212,7 +4215,7 @@ impl Worker {
             if let Some(peers) = self.peers.as_mut() {
                 peers.rekey(announced);
             }
-            self.emit(Event::CaseMapping(announced)).await?;
+            self.emit(Event::NameRule(announced.rule())).await?;
         }
         if prefix_changed {
             // One channel at a time: its list, then what the regain logic

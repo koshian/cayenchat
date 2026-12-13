@@ -40,13 +40,14 @@ use std::{
 use irc_proto::{Command as IrcCommand, Message as IrcMessage, Prefix};
 use tokio::time::Instant;
 
+use crate::CaseMapping;
 use crate::{
     Event,
     isupport::ChanTypes,
     metadata::Handled,
     text::{nickname_key, strip_formatting},
 };
-use cayenchat_model::{display::shown_line, names::CaseMapping};
+use cayenchat_model::display::shown_line;
 
 /// The window of the overall reply limit, shared with the CTCP AVATAR replies
 /// in `peer_avatar` (each keeps its own count within it).

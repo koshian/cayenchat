@@ -90,7 +90,7 @@ use std::{
     time::Duration,
 };
 
-use cayenchat_model::names::CaseMapping;
+use crate::CaseMapping;
 use irc_proto::{Command as IrcCommand, Message as IrcMessage, Prefix};
 use tokio::time::Instant;
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+use super::test_rules::{ASCII, BRACKETS, TILDE};
 use super::*;
 
 /// One network (ID 1) with the given channels, connecting.
@@ -7,6 +8,7 @@ fn live_state(host: String, channels: Vec<String>) -> AppState {
         id: NetworkId(1),
         name: host,
         channels,
+        name_rule: TILDE,
     }]);
     state.set_status(NetworkId(1), ConnectionStatus::Connecting);
     state
@@ -44,11 +46,13 @@ fn mock() -> AppState {
             id: NetworkId(1),
             name: "Libera".into(),
             channels: vec!["#general".into(), "#rust".into()],
+            name_rule: TILDE,
         },
         NetworkConfig {
             id: NetworkId(2),
             name: "Local friends".into(),
             channels: vec!["#general".into(), "#random".into()],
+            name_rule: TILDE,
         },
     ]);
     for (network, name, text) in [
@@ -456,8 +460,7 @@ fn channels_are_found_under_irc_case_mapping() {
         state
             .conversations()
             .iter()
-            .filter(|c| c.network == NetworkId(1)
-                && cayenchat_model::names::CaseMapping::Rfc1459.same(&c.name, "#foo[1]"))
+            .filter(|c| c.network == NetworkId(1) && TILDE.same(&c.name, "#foo[1]"))
             .count(),
         1
     );
@@ -465,13 +468,12 @@ fn channels_are_found_under_irc_case_mapping() {
     assert_eq!(state.channel_id(NetworkId(1), "#foo[1]"), None);
 }
 
-/// A server that advertises another `CASEMAPPING` keeps the channels
-/// RFC 1459 would merge apart, per network, and the mapping is forgotten
-/// when the network is reset.
+/// A network that states another name rule keeps the channels the first
+/// rule would merge apart, per network.
 #[test]
-fn advertised_casemapping_keeps_distinct_channels_apart() {
+fn a_changed_name_rule_keeps_distinct_channels_apart() {
     let mut state = two_networks();
-    state.set_casemapping(NetworkId(1), CaseMapping::Ascii);
+    state.set_name_rule(NetworkId(1), ASCII);
     state.joined_channel(NetworkId(1), "#foo[1]");
     state.joined_channel(NetworkId(1), "#foo{1}");
     state.joined_channel(NetworkId(2), "#foo[1]");
@@ -479,7 +481,7 @@ fn advertised_casemapping_keeps_distinct_channels_apart() {
     let square = state.channel_id(NetworkId(1), "#FOO[1]").unwrap();
     let curly = state.channel_id(NetworkId(1), "#Foo{1}").unwrap();
     assert_ne!(square, curly);
-    // Another network still uses the default mapping.
+    // Another network keeps the rule it was configured with.
     assert_eq!(
         state.channel_id(NetworkId(2), "#foo[1]"),
         state.channel_id(NetworkId(2), "#foo{1}")
@@ -503,8 +505,8 @@ fn advertised_casemapping_keeps_distinct_channels_apart() {
     };
     assert_eq!((messages(square), messages(curly)), (0, 1));
 
-    // Strict RFC 1459 merges brackets but not `~` and `^`.
-    state.set_casemapping(NetworkId(1), CaseMapping::Rfc1459Strict);
+    // A rule that pairs brackets merges those, but not `~` and `^`.
+    state.set_name_rule(NetworkId(1), BRACKETS);
     assert_eq!(
         state.channel_id(NetworkId(1), "#foo[1]"),
         state.channel_id(NetworkId(1), "#foo{1}")
@@ -516,8 +518,35 @@ fn advertised_casemapping_keeps_distinct_channels_apart() {
         state.channel_id(NetworkId(1), "#t^")
     );
 
+    // The rule is the backend's: a fresh session leaves it until it says.
     state.reset_network(NetworkId(1), vec!["#x".into()]);
-    assert_eq!(state.casemapping(NetworkId(1)), CaseMapping::default());
+    assert_eq!(state.name_rule(NetworkId(1)), BRACKETS);
+}
+
+/// Under an exact rule names differing only in case are two channels and two
+/// peers, each selectable on its own.
+#[test]
+fn an_exact_name_rule_selects_names_differing_in_case_separately() {
+    let network = NetworkId(1);
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: network,
+        name: "one.example".into(),
+        channels: vec!["#Room".into(), "#room".into()],
+        name_rule: NameRule::EXACT,
+    }]);
+    let upper = state.channel_id(network, "#Room").unwrap();
+    let lower = state.channel_id(network, "#room").unwrap();
+    assert_ne!(upper, lower);
+    assert_eq!(state.channel_id(network, "#ROOM"), None);
+    for id in [lower, upper] {
+        state.dispatch(Command::SelectChannel(id));
+        assert_eq!(state.selection(), Selection::Channel(id));
+    }
+
+    // Stating the same rule again keeps them apart.
+    state.set_name_rule(network, NameRule::EXACT);
+    assert_eq!(state.channel_id(network, "#Room"), Some(upper));
+    assert_eq!(state.channel_id(network, "#room"), Some(lower));
 }
 
 /// Configured channels exist before the server advertises its mapping;
@@ -529,18 +558,19 @@ fn configured_channels_are_not_merged_before_the_mapping_is_known() {
         id: NetworkId(1),
         name: "one.example".into(),
         channels: channels.iter().map(|name| (*name).into()).collect(),
+        name_rule: TILDE,
     };
     let count = |state: &AppState| state.conversations().len();
     let mut state = AppState::with_networks(vec![configured(&["#foo[1]", "#foo{1}"])]);
     assert_eq!(count(&state), 2);
-    state.set_casemapping(NetworkId(1), CaseMapping::Ascii);
+    state.set_name_rule(NetworkId(1), ASCII);
     let square = state.channel_id(NetworkId(1), "#foo[1]").unwrap();
     let curly = state.channel_id(NetworkId(1), "#foo{1}").unwrap();
     assert_ne!(square, curly);
 
     // An advertised default mapping also re-keys, and both stay listed.
     let mut state = AppState::with_networks(vec![configured(&["#foo[1]", "#foo{1}"])]);
-    state.set_casemapping(NetworkId(1), CaseMapping::Rfc1459);
+    state.set_name_rule(NetworkId(1), TILDE);
     assert_eq!(count(&state), 2);
     assert_eq!(
         state.channel_id(NetworkId(1), "#foo{1}"),
@@ -550,7 +580,7 @@ fn configured_channels_are_not_merged_before_the_mapping_is_known() {
     // A reset keeps them apart as well, and a refused join leaves both.
     state.reset_network(NetworkId(1), vec!["#foo[1]".into(), "#foo{1}".into()]);
     assert_eq!(count(&state), 2);
-    state.set_casemapping(NetworkId(1), CaseMapping::Ascii);
+    state.set_name_rule(NetworkId(1), ASCII);
     assert_ne!(
         state.channel_id(NetworkId(1), "#foo[1]"),
         state.channel_id(NetworkId(1), "#foo{1}")
@@ -563,11 +593,13 @@ fn two_networks() -> AppState {
             id: NetworkId(1),
             name: "one.example".into(),
             channels: vec!["#a".into(), "#b".into()],
+            name_rule: TILDE,
         },
         NetworkConfig {
             id: NetworkId(2),
             name: "two.example".into(),
             channels: vec!["#a".into()],
+            name_rule: TILDE,
         },
     ])
 }
@@ -818,11 +850,13 @@ fn syncing_networks_adds_renames_reorders_and_removes() {
             id: NetworkId(3),
             name: "three.example".into(),
             channels: vec!["#new".into()],
+            name_rule: TILDE,
         },
         NetworkConfig {
             id: NetworkId(1),
             name: "renamed.example".into(),
             channels: vec!["#ignored-for-existing".into()],
+            name_rule: TILDE,
         },
     ]);
     assert_eq!(removed.len(), 1, "the second network's #a");
@@ -879,6 +913,7 @@ fn no_servers_select_nothing_until_one_is_added() {
         id: NetworkId(1),
         name: "one.example".into(),
         channels: Vec::new(),
+        name_rule: TILDE,
     }]);
     assert_eq!(state.selection(), Selection::Server(NetworkId(1)));
     state.sync_networks(&[]);

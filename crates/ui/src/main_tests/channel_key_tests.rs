@@ -667,7 +667,7 @@ fn names_are_matched_under_the_casemapping_announced_later(cx: &mut TestAppConte
         event(chat, registered(), cx);
         event(
             chat,
-            Event::CaseMapping(cayenchat_model::names::CaseMapping::Ascii),
+            Event::NameRule(cayenchat_irc_core::CaseMapping::Ascii.rule()),
             cx,
         );
         // `[` and `{` are different channels now; each has its own JOIN.

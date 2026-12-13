@@ -18,7 +18,7 @@ use std::{
 use cayenchat_model::{
     Conversation, ConversationId, ConversationKind, Highlights, Links, Member, Message,
     NativeMessageId, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display,
-    names::CaseMapping,
+    names::NameRule,
 };
 pub use groups::{
     ChannelGroup, DisplayTree, GroupId, GroupMember, GroupSpec, HeadingMarks, Parent,
@@ -155,12 +155,11 @@ enum ChannelFilter {
 pub struct AppState {
     networks: Vec<Network>,
     conversations: Vec<Conversation>,
-    /// Channel conversations by network and folded name (`CaseMapping::fold`), so
-    /// an incoming line finds its channel under IRC case mapping without
+    /// Channel conversations by network and folded name (`NameRule::fold`), so
+    /// an incoming line finds its channel under the network's name rule without
     /// comparing it with every conversation.
     channel_ids: HashMap<(NetworkId, String), ConversationId>,
-    /// Networks whose server advertised other than the default mapping.
-    casemappings: HashMap<NetworkId, CaseMapping>,
+    name_rules: HashMap<NetworkId, NameRule>,
     selected: Selection,
     previous_channel: Option<ConversationId>,
     unread: HashSet<ConversationId>,
@@ -334,6 +333,9 @@ pub struct NetworkConfig {
     pub id: NetworkId,
     pub name: String,
     pub channels: Vec<String>,
+    /// How names compare until the backend says otherwise
+    /// ([`AppState::set_name_rule`]).
+    pub name_rule: NameRule,
 }
 
 impl AppState {
@@ -345,7 +347,7 @@ impl AppState {
             networks: Vec::new(),
             conversations: Vec::new(),
             channel_ids: HashMap::new(),
-            casemappings: HashMap::new(),
+            name_rules: HashMap::new(),
             selected: networks
                 .first()
                 .map_or(Selection::None, |network| Selection::Server(network.id)),
@@ -385,6 +387,7 @@ impl AppState {
                 config.id,
                 ConnectionStatus::Disconnected("Not connected.".into()),
             );
+            state.name_rules.insert(config.id, config.name_rule);
             for channel in config.channels {
                 state.ensure_configured_channel(config.id, &channel);
             }
@@ -421,6 +424,7 @@ impl AppState {
             self.avatars.remove_network(id);
             self.channel_orders.remove(&id);
             self.channel_ranks.remove(&id);
+            self.name_rules.remove(&id);
             for group in &mut self.groups {
                 group.members.retain(|member| member.network != id);
             }
@@ -439,6 +443,7 @@ impl AppState {
         }
         self.sort_conversations();
         for config in added {
+            self.name_rules.insert(config.id, config.name_rule);
             for channel in &config.channels {
                 self.ensure_configured_channel(config.id, channel);
             }
@@ -491,7 +496,6 @@ impl AppState {
         self.conversations
             .retain(|channel| channel.network != network);
         self.channel_ids.retain(|(owner, _), _| *owner != network);
-        self.casemappings.remove(&network);
         self.attention.retain(|(id, _)| !removed.contains(id));
         for id in &removed {
             self.duplicates.remove(id);
@@ -836,52 +840,48 @@ impl AppState {
         self.next_message_sequence
     }
 
-    /// How `network`'s server compares names: RFC 1459 until it
-    /// advertises otherwise.
-    pub fn casemapping(&self, network: NetworkId) -> CaseMapping {
-        self.casemappings.get(&network).copied().unwrap_or_default()
+    /// How `network` compares names: as its backend last said
+    /// ([`NetworkConfig::name_rule`], [`Self::set_name_rule`]).
+    pub fn name_rule(&self, network: NetworkId) -> NameRule {
+        self.name_rules.get(&network).copied().unwrap_or_default()
     }
 
-    /// Records the server's name comparison and re-keys the network's
-    /// channels under it, also when it is the default: configured channels
-    /// were added without merging. Channels that differ under the new mapping
-    /// stay separate conversations; where they fold alike, the first one is
-    /// reached. Only names and IDs are read, never the logs.
+    /// Records how the network compares names and re-keys its channels under
+    /// that rule, also when it is unchanged: configured channels were added
+    /// without merging. Channels that differ under the new rule stay separate
+    /// conversations; where they fold alike, the first one is reached. Only
+    /// names and IDs are read, never the logs.
     ///
-    /// Nicknames follow the same mapping: a change re-keys the network's
-    /// private conversations by their peer's name and drops its avatar keys
-    /// (the worker announces the mapping before anyone is seen, so little is
-    /// lost; two peers the new mapping folds alike keep separate rows).
-    pub fn set_casemapping(&mut self, network: NetworkId, mapping: CaseMapping) {
-        if self.casemapping(network) != mapping {
+    /// Nicknames follow the same rule: a change re-keys the network's private
+    /// conversations by their peer's name and drops its avatar keys (a backend
+    /// states its rule before anyone is seen, so little is lost; two peers the
+    /// new rule folds alike keep separate rows).
+    pub fn set_name_rule(&mut self, network: NetworkId, rule: NameRule) {
+        if self.name_rule(network) != rule {
             for conversation in &mut self.conversations {
                 if conversation.network == network
                     && let ConversationKind::Private { peer_key } = &mut conversation.kind
                 {
-                    *peer_key = mapping.fold(&conversation.name);
+                    *peer_key = rule.fold(&conversation.name);
                 }
             }
             self.avatars.remove_network(network);
         }
-        if mapping == CaseMapping::default() {
-            self.casemappings.remove(&network);
-        } else {
-            self.casemappings.insert(network, mapping);
-        }
+        self.name_rules.insert(network, rule);
         self.channel_ids.retain(|(owner, _), _| *owner != network);
         for conversation in &self.conversations {
             if conversation.network == network && conversation.kind == ConversationKind::Channel {
                 self.channel_ids
-                    .entry((network, mapping.fold(&conversation.name)))
+                    .entry((network, rule.fold(&conversation.name)))
                     .or_insert(conversation.id);
             }
         }
     }
 
     /// The channel conversation `name` of `network`.
-    /// Names compare as the server compares them ([`Self::casemapping`]).
+    /// Names compare under the network's rule ([`Self::name_rule`]).
     pub fn channel_id(&self, network: NetworkId, name: &str) -> Option<ConversationId> {
-        let key = (network, self.casemapping(network).fold(name));
+        let key = (network, self.name_rule(network).fold(name));
         self.channel_ids.get(&key).copied()
     }
 
@@ -986,7 +986,7 @@ impl AppState {
         // Another channel of the same folded name (configured before the
         // server's case mapping was known) takes the index over.
         self.channel_ids.retain(|_, channel| *channel != id);
-        let mapping = self.casemapping(network);
+        let mapping = self.name_rule(network);
         for channel in &self.conversations {
             if channel.network == network && channel.kind == ConversationKind::Channel {
                 self.channel_ids
@@ -1066,7 +1066,7 @@ impl AppState {
 
     /// A configured channel, added before the server has said how it
     /// compares names. Only an identical name is the same conversation, so
-    /// names the server may keep apart are not merged; [`Self::set_casemapping`]
+    /// names the server may keep apart are not merged; [`Self::set_name_rule`]
     /// then decides which of them the index reaches.
     fn ensure_configured_channel(
         &mut self,
@@ -1115,7 +1115,7 @@ impl AppState {
         self.next_conversation_id += 1;
         let private = kind != ConversationKind::Channel;
         if !private {
-            let key = (network, self.casemapping(network).fold(name));
+            let key = (network, self.name_rule(network).fold(name));
             self.channel_ids.entry(key).or_insert(id);
         }
         let index = self
@@ -2474,6 +2474,20 @@ fn trim_retained(messages: &mut Vec<Message>) -> bool {
         messages.drain(..1_000);
     }
     trimmed
+}
+
+/// Name rules for tests, shaped like the ones the IRC adapter passes.
+#[cfg(test)]
+pub(crate) mod test_rules {
+    use cayenchat_model::names::NameRule;
+
+    /// ASCII letters only.
+    pub const ASCII: NameRule = NameRule::ascii_caseless(&[]);
+    /// And `[]\` as `{}|`.
+    pub const BRACKETS: NameRule = NameRule::ascii_caseless(&[('[', '{'), (']', '}'), ('\\', '|')]);
+    /// And `~` as `^`.
+    pub const TILDE: NameRule =
+        NameRule::ascii_caseless(&[('[', '{'), (']', '}'), ('\\', '|'), ('~', '^')]);
 }
 
 #[cfg(test)]

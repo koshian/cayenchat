@@ -73,7 +73,7 @@ impl ChatWindow {
         if self.registered_connection(network).is_err() {
             return;
         }
-        let folded = self.state.casemapping(network).fold(&name);
+        let folded = self.state.name_rule(network).fold(&name);
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
@@ -212,7 +212,7 @@ impl ChatWindow {
     ) -> Result<(), String> {
         self.registered_connection(network)
             .and_then(|connection| connection.part_channel(channel, reason))?;
-        let folded = self.state.casemapping(network).fold(channel);
+        let folded = self.state.name_rule(network).fold(channel);
         if let Some(session) = self.sessions.get_mut(&network) {
             expire_pending(&mut session.pending_parts);
             if session.pending_parts.len() >= PENDING_PARTS_LIMIT {

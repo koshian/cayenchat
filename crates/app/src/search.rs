@@ -478,11 +478,13 @@ mod tests {
                 id: NetworkId(1),
                 name: "one".into(),
                 channels: vec!["#a".into()],
+                name_rule: crate::test_rules::TILDE,
             },
             NetworkConfig {
                 id: NetworkId(2),
                 name: "two".into(),
                 channels: vec!["#b".into()],
+                name_rule: crate::test_rules::TILDE,
             },
         ]);
         let networks: Vec<_> = state.networks().iter().map(|n| n.id).collect();
@@ -568,6 +570,7 @@ mod tests {
             id: NetworkId(1),
             name: "one".into(),
             channels: channels.clone(),
+            name_rule: crate::test_rules::TILDE,
         }]);
         for name in &channels {
             let id = state.channel_id(NetworkId(1), name).unwrap();
@@ -610,6 +613,7 @@ mod tests {
             id: NetworkId(1),
             name: "one".into(),
             channels: vec!["#c".into()],
+            name_rule: crate::test_rules::TILDE,
         }]);
         let id = state.channel_id(NetworkId(1), "#c").unwrap();
         for _ in 0..2_000 {
@@ -725,6 +729,7 @@ mod measurement {
             id: NetworkId(1),
             name: "one".into(),
             channels: channels.clone(),
+            name_rule: crate::test_rules::TILDE,
         }]);
         for name in &channels {
             let id = state.channel_id(NetworkId(1), name).unwrap();
