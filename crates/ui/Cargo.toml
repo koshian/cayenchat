@@ -12,7 +12,10 @@ ignored = ["native-theme-derive"]
 [package.metadata.deb]
 assets = [
   ["target/release/cayenchat", "usr/bin/", "755"],
-  # The dynamic backends of the same build (D121): the libraries the binary
+  # The translation daemon (D125, crates/cayenslated), beside the app, which
+  # starts it from there. package.yml builds both.
+  ["target/release/cayenslated", "usr/bin/", "755"],
+  # The dynamic backends of the same build (D121): the libraries the daemon
   # finds through its RPATH `../lib/cayenchat`, and the CPU modules with their
   # manifest in `backends` below them. Made by `scripts/backends/collect.sh` in
   # package.yml, not committed.
@@ -104,8 +107,8 @@ zeroize = "1"
 [features]
 # Local translation (#1162) no longer needs a feature here: the app asks the
 # daemon `cayenslated` (D125), whose `llama` feature builds the engine. This
-# one does nothing and is kept for the package builds that still name it
-# (#1528).
+# one does nothing and is kept because package.yml names it for every ref: a
+# ref from before the daemon still needs it (Test Build).
 translation = []
 # See cayenchat-storage's `test-build`; also marks the window title.
 test-build = ["cayenchat-storage/test-build"]
