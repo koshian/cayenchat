@@ -3209,11 +3209,13 @@ scroll to the row or expand anything; the Kit shows the matching rows in place.
 
 `storage::chatlog` knows nothing of IRC: it takes `Record`s (network, scope,
 folded conversation, kind, nick, text without formatting) and appends them to
-the day's file on a thread of its own. `ui::conversation_log` decides what
-becomes a record: the live arms of `ChatWindow::handle_event` (channel and
-private messages, channel activity, topic changes, a peer's quit or nick
-change, and our own sends after `OutgoingAccepted`, held until
-`OutgoingConfirmed` when the connection echoes). `ChatWindow` owns the
+the day's file on a thread of its own. `app`'s `AppState::apply` decides what
+is logged and returns it as effects, only for live lines (channel and private
+messages, channel activity, topic changes, a peer's quit or nick change, our
+own quit, and our own sends after `OutgoingAccepted`, held until
+`OutgoingConfirmed` when the connection echoes); a received line that only the
+server log keeps is not logged. `ui::conversation_log` turns them into records
+and writes them. `ChatWindow` owns the
 `ConversationLogs` (settings applied from `apply_to_chat_window`), is woken by
 the logger's `Notify` callback (a channel read by a task of the window) to
 announce a failure or a lock, and retires the logger without waiting when a

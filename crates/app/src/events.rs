@@ -1050,15 +1050,16 @@ impl AppState {
             },
             context,
         );
-        // A private message is logged even when only the server log had room.
-        if !replayed || notify.is_some() {
+        // A line that only the server log keeps is never written to a file.
+        let log = !replayed && conversation.is_some();
+        if log || notify.is_some() {
             effects.push(Effect::Received(Received {
                 channel: None,
                 sender: message.sender,
                 text: message.text,
                 kind: message.kind,
                 server_time,
-                log: !replayed,
+                log,
                 notify,
             }));
         }

@@ -220,17 +220,43 @@ fn a_private_message_opens_a_conversation_but_a_notice_does_not() {
     let effects = apply(&mut state, Event::PrivateMessage(notice));
     assert!(state.private_id(NET, "serv").is_none());
     assert_eq!(server_texts(&state).last().unwrap(), "-Serv- welcome");
-    assert!(
-        matches!(&effects[..], [Effect::Received(received)]
-            if received.log && received.notify.is_none() && received.channel.is_none()),
-        "{effects:?}"
-    );
+    // A line only the server log keeps is not written to a file.
+    assert!(effects.is_empty(), "{effects:?}");
     let effects = apply(&mut state, Event::PrivateMessage(incoming("Bob", "hi")));
     let bob = state.private_id(NET, "bob").unwrap();
     assert!(state.is_unread(bob));
     assert!(
         matches!(&effects[..], [Effect::Received(received)]
-            if received.notify == Some(Trigger::PrivateMessage)),
+            if received.log && received.notify == Some(Trigger::PrivateMessage)),
+        "{effects:?}"
+    );
+    // A notice that joins an existing conversation is logged.
+    let mut notice = incoming("Bob", "away");
+    notice.kind = Kind::Notice;
+    let effects = apply(&mut state, Event::PrivateMessage(notice));
+    assert!(
+        matches!(&effects[..], [Effect::Received(received)]
+            if received.log && received.notify.is_none()),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn a_private_message_past_the_conversation_limit_is_not_logged() {
+    let mut state = state();
+    online(&mut state);
+    for index in 0..crate::MAX_PRIVATE_CONVERSATIONS_PER_NETWORK {
+        apply(
+            &mut state,
+            Event::PrivateMessage(incoming(&format!("u{index}"), "hi")),
+        );
+    }
+    let effects = apply(&mut state, Event::PrivateMessage(incoming("late", "hello")));
+    assert!(state.private_id(NET, "late").is_none());
+    assert_eq!(server_texts(&state).last().unwrap(), "<late> hello");
+    assert!(
+        matches!(&effects[..], [Effect::Received(received)]
+            if !received.log && received.notify == Some(Trigger::PrivateMessage)),
         "{effects:?}"
     );
 }
