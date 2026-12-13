@@ -6302,8 +6302,9 @@ the file's, older or newer, so a tester can also go back. Details in
 
 ## D125 — One on-demand translation daemon per user: `cayenslated` (#1522)
 
-**Status:** Accepted; not implemented yet (#1526 daemon, #1527 clients, #1528
-packaging). Until then D098, D102 and D103 describe what the app does.
+**Status:** Accepted; the daemon and its client are implemented (#1526, below),
+but nothing uses them yet (#1527 clients, #1528 packaging). Until then D098,
+D102 and D103 describe what the app does.
 
 The local translation engine moves out of the app into a process that CayenChat,
 a standalone translation app and `cayenslate` share, so a model is not loaded
@@ -6375,6 +6376,39 @@ Not decided here, to be settled by the parts that need them:
   client has to honour it; whether `cayenslate translate` reads
   `experimental.translation` and refuses when it is off needs a decision
   (recommended: it does).
-- **The device (#1526, #1527).** How a request names it, and how the settings
-  learn which device runs and whether it fell back (D122 reads that from the
-  in-process `Translator`; neither operation reports it).
+- **The device in the settings (#1527).** How the settings show which device
+  runs and whether it fell back (D122 reads that from the in-process
+  `Translator`); a translation's answer now says it (below).
+
+Decided while building the daemon (#1526; `crates/cayenslated` is the
+executable, `cayenchat_translate::daemon` what it serves and its client):
+
+- **Protocol.** `cayenslated/1 translate <source|-> <target|-> <model>
+  <cpu|gpu> <bytes>` and `cayenslated/1 release <model>`, answered by
+  `ok <bytes> [<cpu|gpu|cpu-fallback>]` (where the translation ran) or
+  `err <reason> <bytes>`. The model is always named. The daemon chooses the
+  device again only when a request asks for another one, so choosing the same
+  GPU again does not retry it until the daemon has exited. Clients that ask
+  for different devices at once may get either for a waiting request.
+- **The destination** is `storage::translation_daemon_path`: the runtime, else
+  data, directory's `cayenslate/daemon-v1.sock` (a hashed name under
+  `/tmp/cayenslate-<uid>/` when too long for a socket), and
+  `\\.\pipe\cayenslated-v1` on Windows, where a Test Build's name also holds a
+  hash of its test directory. The client passes it, and the model directory,
+  on the daemon's command line, so the daemon needs no knowledge of a build's
+  directories.
+- **The lock** is the one the `ipc` transport already holds while it listens: a
+  `flock` beside the socket named after its whole name, or the pipe's first
+  instance.
+- **Idle exit** after 5 minutes (`IDLE_UNLOAD`) without a connection. The
+  daemon first stops taking clients (removes the socket, or makes no further
+  pipe instance), serves those already connected, lets go of the model and
+  only then gives up the lock, so no request is cut off by the exit.
+- **Failures.** A request is never sent twice. The first failed start or lost
+  connection costs nothing; further ones in a row double a pause before the
+  client starts the daemon again, up to 60 seconds. `release` starts no
+  daemon. The daemon serves 16 connections, more than the queue, so a
+  `release` gets through when translations are refused as busy.
+- **Owner check by the client.** On Unix the client connects only when the
+  socket's directory is this user's with no access for others (the Windows
+  transport already checks the server's user).

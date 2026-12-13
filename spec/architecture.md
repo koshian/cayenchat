@@ -23,7 +23,7 @@ The exact crate boundaries may evolve as implementation experience accumulates.
 ### License boundary (D042)
 
 The GPUI-free crates (`model`, `irc-core`, `storage`, `media`, `upload`, `translate`,
-`app`) are MPL-2.0; `ui` is GPL-3.0-only. Each crate states its own
+`cayenslated`, `app`) are MPL-2.0; `ui` is GPL-3.0-only. Each crate states its own
 `license` in `Cargo.toml` and core crates carry a `LICENSE` notice in their
 directory. A core crate must not depend on `ui` or on GPL-only code, and
 code from other projects is not copied into one. Moving code out of `ui`
@@ -304,11 +304,13 @@ translate and send, the translation window with the copy helper, and
 local model, the device the settings choose (CPU, automatic or GPU; the
 settings also show the device the loaded model actually runs on, D122, #1468).
 
-Planned (D125, not implemented): the local engine moves into `cayenslated`, an
-on-demand daemon of one per user that depends on this crate. The app and
-`cayenslate translate` ask it over the `ipc` framing, at a destination of its
-own, `ui` stops linking llama.cpp, and `cayenslate panel` stays on the app's
-socket. The text here describes the code as it is now.
+`cayenslated` (`crates/cayenslated`, MPL-2.0, feature `llama`) is the on-demand
+translation daemon of D125, one per user: a thin executable over `daemon`,
+which serves a `Translator` over the `ipc` transport at a destination of its
+own and holds the client that starts it when needed. Not used yet (D125): the
+app and `cayenslate translate` will ask it, `ui` will stop linking llama.cpp,
+and `cayenslate panel` stays on the app's socket. The rest of this section
+describes what the app does now.
 
 Local translation of messages (#1162, D098), without GPUI or IRC types
 (MPL-2.0): the PFML3 prompt as segments (`prompt`), the model file and its
