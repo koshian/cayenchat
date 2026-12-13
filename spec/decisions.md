@@ -2530,9 +2530,7 @@ OS-wide settings stay untouched.
   It also collapses a selection left there (the clause being converted,
   #1430), so the next typing does not replace it. While a composition is
   marked, that clause highlight is visual only: context-menu Cut and Delete
-  are disabled, and their actions leave the marked text intact. IME attribute
-  updates refresh the highlight even when the composition string is unchanged;
-  attributes accompanying a result do not re-mark committed text.
+  are disabled, and their actions leave the marked text intact.
 
 ## D048 — Confirm/Cancel button order per OS (#378)
 

@@ -17,10 +17,7 @@ use windows::{
     core::PCWSTR,
 };
 
-use crate::ime_composition::{
-    attribute_only_selection, should_refresh_attribute_only, should_update_composition,
-    target_clause,
-};
+use crate::ime_composition::target_clause;
 use crate::*;
 use gpui::*;
 
@@ -759,14 +756,9 @@ impl WindowsWindowInner {
                         .replace_text_in_range(None, &String::from_utf16_lossy(&comp_result));
                 })?;
             }
-            let has_compstr = lparam & GCS_COMPSTR.0 > 0;
-            let has_compattr = lparam & GCS_COMPATTR.0 > 0;
-            let has_resultstr = lparam & GCS_RESULTSTR.0 > 0;
-            let mut composition_updated = false;
-            if should_update_composition(has_compstr, has_compattr, has_resultstr) {
+            if lparam & GCS_COMPSTR.0 > 0 {
                 let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
                 let attrs = retrieve_composition_attributes(ctx, comp_string.len());
-                let attrs = (attrs.len() == comp_string.len()).then_some(attrs);
                 let caret_pos =
                     (!comp_string.is_empty() && lparam & GCS_CURSORPOS.0 > 0).then(|| {
                         let cursor_pos = retrieve_composition_cursor_position(ctx);
@@ -779,10 +771,7 @@ impl WindowsWindowInner {
                     });
                 // CayenChat patch (#1430): select the clause being converted,
                 // so that moving between clauses and resizing one shows.
-                let selection = (!comp_string.is_empty())
-                    .then(|| attrs.as_deref().and_then(target_clause))
-                    .flatten()
-                    .or(caret_pos);
+                let selection = target_clause(&attrs).or(caret_pos);
                 self.with_input_handler(|input_handler| {
                     input_handler.replace_and_mark_text_in_range(
                         None,
@@ -790,46 +779,8 @@ impl WindowsWindowInner {
                         selection,
                     );
                 })?;
-                composition_updated = true;
-            } else if has_compattr
-                && should_refresh_attribute_only(has_compstr, has_resultstr)
-            {
-                // Attribute-only notifications must not resurrect a composition
-                // the input handler has already unmarked, or replace its caret.
-                let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
-                let attrs = retrieve_composition_attributes(ctx, comp_string.len());
-                let updated = self.with_input_handler(|input_handler| {
-                    let Some(marked_range) = input_handler.marked_text_range() else {
-                        return false;
-                    };
-                    if attrs.len() != comp_string.len() {
-                        return false;
-                    }
-                    let current_caret = input_handler.selected_text_range(false).map(|selected| {
-                        if selected.reversed {
-                            selected.range.start
-                        } else {
-                            selected.range.end
-                        }
-                    });
-                    let Some(selection) = attribute_only_selection(
-                        &attrs,
-                        comp_string.len(),
-                        true,
-                        current_caret,
-                    ) else {
-                        return false;
-                    };
-                    input_handler.replace_and_mark_text_in_range(
-                        Some(marked_range),
-                        &String::from_utf16_lossy(&comp_string),
-                        Some(selection),
-                    );
-                    true
-                });
-                composition_updated = updated.unwrap_or(false);
             }
-            if lparam & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) > 0 || composition_updated {
+            if lparam & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) > 0 {
                 return Some(0);
             }
 
@@ -1836,11 +1787,7 @@ fn retrieve_composition_attributes(ctx: HIMC, expected_len: usize) -> Vec<u8> {
     attrs
 }
 
-fn should_use_ime_cursor_position(attrs: &Option<Vec<u8>>, cursor_pos: usize) -> bool {
-    let Some(attrs) = attrs else {
-        return false;
-    };
-
+fn should_use_ime_cursor_position(attrs: &[u8], cursor_pos: usize) -> bool {
     // Keep the cursor adjacent to the inserted text by only using the suggested position
     // if it's adjacent to unconverted text.
     let at_cursor_is_input = cursor_pos < attrs.len() && attrs[cursor_pos] == (ATTR_INPUT as u8);

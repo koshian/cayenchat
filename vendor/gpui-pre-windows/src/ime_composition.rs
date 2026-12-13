@@ -21,73 +21,9 @@ pub(crate) fn target_clause(attrs: &[u8]) -> Option<Range<usize>> {
     Some(start..start + len)
 }
 
-/// Attribute changes can move the target clause without changing the text.
-/// Do not treat attributes accompanying a result as a live composition update.
-pub(crate) fn should_update_composition(
-    has_compstr: bool,
-    has_compattr: bool,
-    has_resultstr: bool,
-) -> bool {
-    has_compstr || (has_compattr && !has_resultstr)
-}
-
-/// Attribute-only notifications may refresh a live target clause, but must not
-/// rebuild the composition when there is no target to display.
-pub(crate) fn should_refresh_attribute_only(has_compstr: bool, has_resultstr: bool) -> bool {
-    !has_compstr && !has_resultstr
-}
-
-/// An attribute-only refresh is safe only for the still-marked composition and
-/// a complete attribute vector that identifies a target clause.
-pub(crate) fn attribute_only_selection(
-    attrs: &[u8],
-    composition_len: usize,
-    has_marked_text: bool,
-    current_caret: Option<usize>,
-) -> Option<Range<usize>> {
-    if !has_marked_text || attrs.len() != composition_len {
-        return None;
-    }
-    target_clause(attrs).or_else(|| current_caret.map(|caret| caret..caret))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        attribute_only_selection, should_refresh_attribute_only, should_update_composition,
-        target_clause,
-    };
-
-    #[test]
-    fn refreshes_for_attribute_only_changes_but_not_a_result_only_change() {
-        assert!(should_update_composition(false, true, false));
-        assert!(should_update_composition(true, true, true));
-        assert!(!should_update_composition(false, true, true));
-        assert!(!should_update_composition(false, false, true));
-    }
-
-    #[test]
-    fn refreshes_attributes_only_for_an_existing_composition() {
-        assert!(should_refresh_attribute_only(false, false));
-        assert!(!should_refresh_attribute_only(true, false));
-        assert!(!should_refresh_attribute_only(false, true));
-    }
-
-    #[test]
-    fn attribute_only_refresh_requires_a_live_mark_and_target_clause() {
-        let attrs = [2, 2, 1, 1, 2, 2];
-        assert_eq!(
-            attribute_only_selection(&attrs, 6, true, Some(3)),
-            Some(2..4)
-        );
-        assert_eq!(attribute_only_selection(&attrs, 6, false, Some(3)), None);
-        assert_eq!(attribute_only_selection(&attrs, 5, true, Some(3)), None);
-        assert_eq!(
-            attribute_only_selection(&[0; 6], 6, true, Some(4)),
-            Some(4..4)
-        );
-        assert_eq!(attribute_only_selection(&[0; 6], 6, true, None), None);
-    }
+    use super::target_clause;
 
     // Attribute runs as recorded from MS-IME and ATOK for CayenChat #1430.
     #[test]
