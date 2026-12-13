@@ -339,11 +339,6 @@ impl ChatWindow {
         };
         // A newer attempt, Disconnect or Connect makes this one stale.
         let attempt = session.lifecycle.new_attempt();
-        // After a refusal the read never connects, it ends in the dialog or
-        // an error, so the sleep notice has nothing to hold.
-        if refused.is_none() {
-            session.lifecycle.connect_after_read();
-        }
         let profile = self.saved.profile(&session.profile_id).cloned();
         // The settings changed after this connection was made: the stored
         // secrets are those of the new settings. Reconnecting with them
@@ -356,6 +351,13 @@ impl ChatWindow {
             self.state.append_server_message(network, text.clone());
             self.raise_error(Some(network), text, crate::notices::Origin::Background, cx);
             return;
+        }
+        // After a refusal the read never connects, it ends in the dialog or
+        // an error, so the sleep notice has nothing to hold.
+        if refused.is_none()
+            && let Some(session) = self.sessions.get_mut(&network)
+        {
+            session.lifecycle.connect_after_read();
         }
         // The store is read only for what the profile notes as saved, on the
         // store thread; the connection goes on when the passwords are in.
