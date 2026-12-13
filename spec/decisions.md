@@ -4955,7 +4955,9 @@ stays in the app (D098); the command and any helper only hand text over.
   connection (header line, then bytes; the format is in the module's
   documentation). `storage::translation_ipc_path` names it:
   `$XDG_RUNTIME_DIR` or the data directory, `/CayenChat/ipc/translate.sock`
-  (the test build's directory in a test build; when that path would be longer
+  (the test build's directory in a test build; that base directory is
+  canonicalized first, so that a link or `./` in how the app or the command was
+  given it names the same socket; when the path would be longer
   than 100 bytes, which does not fit a socket address (`SUN_LEN`),
   `/tmp/CayenChat-<uid>/translate-<hash>.sock`, a directory held to the same
   owner checks, #1196; the hash of the longer path keeps the app's and a test

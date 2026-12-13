@@ -2813,16 +2813,26 @@ pub fn translation_ipc_path() -> Result<PathBuf, String> {
     #[cfg(not(windows))]
     {
         #[cfg(feature = "test-build")]
-        let path = test_build_directory()?.join("ipc").join("translate.sock");
+        let (base, socket) = (test_build_directory()?, "ipc/translate.sock");
         #[cfg(not(feature = "test-build"))]
-        let path = {
-            let base = dirs::runtime_dir()
+        let (base, socket) = (
+            dirs::runtime_dir()
                 .or_else(dirs::data_dir)
-                .ok_or("Could not find the user runtime or data directory.")?;
-            base.join("CayenChat").join("ipc").join("translate.sock")
-        };
-        Ok(short_socket_path(path))
+                .ok_or("Could not find the user runtime or data directory.")?,
+            "CayenChat/ipc/translate.sock",
+        );
+        Ok(socket_path_in(base, socket))
     }
+}
+
+/// `socket` under `base`, with `base` resolved first: the app and its command
+/// line may be given the same directory through a link or with `./` in it, and
+/// must still name one socket (#1533). Only `base` is resolved, so that the
+/// transport still sees, and refuses, a link put where the socket's directory
+/// belongs. A `base` that does not exist is used as given.
+#[cfg(not(windows))]
+fn socket_path_in(base: PathBuf, socket: &str) -> PathBuf {
+    short_socket_path(fs::canonicalize(&base).unwrap_or(base).join(socket))
 }
 
 /// The longest socket path `translation_ipc_path` hands out: below the
@@ -2871,6 +2881,35 @@ mod short_socket_path_tests {
         let short = short_socket_path(long);
         assert!(short.to_str().unwrap().starts_with("/tmp/CayenChat-"));
         assert!(short.as_os_str().len() <= MAX_SOCKET_PATH);
+    }
+
+    #[test]
+    fn one_directory_spelled_differently_is_one_socket() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temporary.path()).unwrap();
+        let long = root.join("d".repeat(MAX_SOCKET_PATH));
+        fs::create_dir(&long).unwrap();
+        let long_link = root.join("l".repeat(MAX_SOCKET_PATH));
+        std::os::unix::fs::symlink(&long, &long_link).unwrap();
+        let short_link = root.join("s");
+        std::os::unix::fs::symlink(&long, &short_link).unwrap();
+        let mut dotted = root.clone().into_os_string();
+        dotted.push(format!("/./{}", "d".repeat(MAX_SOCKET_PATH)));
+
+        let socket = |base: &Path| socket_path_in(base.to_owned(), "ipc/translate.sock");
+        let expected = socket(&long);
+        for spelling in [long_link, short_link, dotted.into()] {
+            // Compared as bytes: `Path` equality overlooks `./`.
+            assert_eq!(socket(&spelling).as_os_str(), expected.as_os_str());
+        }
+    }
+
+    #[test]
+    fn a_directory_that_does_not_exist_is_used_as_given() {
+        assert_eq!(
+            socket_path_in(PathBuf::from("/nonexistent/base"), "ipc/translate.sock"),
+            PathBuf::from("/nonexistent/base/ipc/translate.sock")
+        );
     }
 
     #[test]
