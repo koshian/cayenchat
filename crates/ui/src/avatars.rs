@@ -680,8 +680,8 @@ mod tests {
 
     /// Heights of the rows laid out on screen, by row index.
     fn row_heights(chat: &Entity<ChatWindow>, cx: &VisualTestContext) -> Vec<(usize, Pixels)> {
-        chat.read_with(cx, |chat, _| {
-            let list = &chat.channel_log_lists[&chat.state.selection()].state;
+        chat.read_with(cx, |chat, cx| {
+            let list = &chat.channel_log.read(cx).lists[&chat.state.selection()].state;
             (0..list.item_count())
                 .filter_map(|index| Some((index, list.bounds_for_item(index)?.size.height)))
                 .collect()
@@ -783,7 +783,7 @@ mod tests {
         // A bottom-following list reports no rows; look at a scrolled-up
         // window of rows instead.
         chat.update(cx, |chat, cx| {
-            let list = &chat.channel_log_lists[&chat.state.selection()].state;
+            let list = &chat.channel_log.read(cx).lists[&chat.state.selection()].state;
             list.scroll_to(gpui::ListOffset {
                 item_ix: 4,
                 offset_in_item: gpui::px(0.),

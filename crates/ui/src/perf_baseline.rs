@@ -508,8 +508,10 @@ fn run_with(
     // Scrolling the selected channel log up through its history, 20 rows (one
     // image line with previews on) per step, and back down.
     let selected = chat.read_with(cx, |chat, _| chat.state.selection());
-    let rows = chat.read_with(cx, |chat, _| {
-        chat.channel_log_lists[&selected].state.item_count()
+    let rows = chat.read_with(cx, |chat, cx| {
+        chat.channel_log.read(cx).lists[&selected]
+            .state
+            .item_count()
     });
     let mut scrolling = Timings::new(servers, "scroll_20_rows");
     for index in 0..SCROLL_SAMPLES {
@@ -521,8 +523,8 @@ fn run_with(
         let item_ix = rows.saturating_sub(step * IMAGE_EVERY);
         scrolling.time(|| {
             cx.update(|window, cx| {
-                chat.update(cx, |chat, _| {
-                    chat.channel_log_lists[&selected]
+                chat.update(cx, |chat, cx| {
+                    chat.channel_log.read(cx).lists[&selected]
                         .state
                         .scroll_to(gpui::ListOffset {
                             item_ix,
@@ -534,8 +536,8 @@ fn run_with(
         });
         cx.run_until_parked();
         if index == SCROLL_SAMPLES / 2 - 1 {
-            let top = chat.read_with(cx, |chat, _| {
-                chat.channel_log_lists[&selected]
+            let top = chat.read_with(cx, |chat, cx| {
+                chat.channel_log.read(cx).lists[&selected]
                     .state
                     .logical_scroll_top()
                     .item_ix

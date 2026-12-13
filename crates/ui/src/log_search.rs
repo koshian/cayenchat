@@ -471,21 +471,23 @@ impl ChatWindow {
         if self.state.selection() != selection {
             self.dispatch_keeping_focus(command, window, cx);
         }
-        self.sync_log_lists();
-        if let Some(list) = self.channel_log_lists.get_mut(&selection) {
-            // The hit's own row goes to the top: rows above it may be taller
-            // than the log and would push the match out of view. If the row
-            // itself is taller than the log, `search_reveal_step` moves on to
-            // where the row painted the match.
-            list.scroll_to_sequence(hit.sequence);
-            if let Some(search) = self.search.as_mut() {
-                search.probe.set(None);
-                search.reveal_shown = false;
-                search.reveal = Some(Reveal {
-                    sequence: hit.sequence,
-                    tries: 0,
-                });
-            }
+        self.sync_log_lists(cx);
+        // The hit's own row goes to the top: rows above it may be taller
+        // than the log and would push the match out of view. If the row
+        // itself is taller than the log, `search_reveal_step` moves on to
+        // where the row painted the match.
+        let found = self.channel_log.update(cx, |log, _| {
+            let list = log.lists.get_mut(&selection);
+            list.map(|list| list.scroll_to_sequence(hit.sequence))
+                .is_some()
+        });
+        if found && let Some(search) = self.search.as_mut() {
+            search.probe.set(None);
+            search.reveal_shown = false;
+            search.reveal = Some(Reveal {
+                sequence: hit.sequence,
+                tries: 0,
+            });
         }
         cx.notify();
     }
@@ -528,7 +530,7 @@ impl ChatWindow {
     /// last frame (from the real wrapped layout) and scrolls until that is
     /// inside the log. Asks for another frame while the match is not in view
     /// or the line has not been painted yet, a few times at most.
-    pub(crate) fn search_reveal_step(&mut self, window: &mut Window) {
+    pub(crate) fn search_reveal_step(&mut self, window: &mut Window, cx: &App) {
         let selection = self.state.selection();
         let Some(search) = self.search.as_mut() else {
             return;
@@ -536,7 +538,7 @@ impl ChatWindow {
         let Some(mut reveal) = search.reveal else {
             return;
         };
-        let Some(list) = self.channel_log_lists.get(&selection) else {
+        let Some(list) = self.channel_log.read(cx).lists.get(&selection) else {
             search.reveal = None;
             return;
         };

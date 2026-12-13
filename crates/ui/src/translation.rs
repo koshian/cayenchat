@@ -907,11 +907,13 @@ impl ChatWindow {
     /// Redraws the rows of `keys`: the row's height changed, so the one the
     /// list measured is forgotten.
     fn redraw_translations(&mut self, keys: &[Key], cx: &mut Context<Self>) {
-        for &(id, sequence) in keys {
-            if let Some(list) = self.channel_log_lists.get_mut(&Selection::Channel(id)) {
-                list.invalidate(sequence);
+        self.channel_log.update(cx, |log, _| {
+            for &(id, sequence) in keys {
+                if let Some(list) = log.lists.get_mut(&Selection::Channel(id)) {
+                    list.invalidate(sequence);
+                }
             }
-        }
+        });
         if !keys.is_empty() {
             cx.notify();
         }

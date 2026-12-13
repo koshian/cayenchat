@@ -63,6 +63,7 @@ mod list_keys;
 mod localization;
 mod log_list;
 mod log_search;
+mod log_view;
 mod member_selection;
 mod menu_bar;
 mod multiline;
@@ -154,6 +155,7 @@ use input::TextInput;
 use ircv3_settings::own_avatar_failure;
 use localization::{Key, Localizer};
 use log_list::LogList;
+use log_view::{ChannelLog, CombinedLog};
 use notifier::{DesktopNotification, Notifier};
 use os_text::WindowOsText;
 use session::ServerSession;
@@ -161,7 +163,7 @@ use settings_window::{SettingsTab, SettingsWindow, settings_field};
 use std::ops::Range;
 use std::{
     borrow::Cow,
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::HashMap,
     rc::Rc,
     sync::Arc,
@@ -1001,11 +1003,12 @@ fn i18n_error(language: Language, key: Key) -> String {
 
 struct ChatWindow {
     state: AppState,
-    // Virtualized logs keep a separate scroll position per server or channel.
-    channel_log_lists: HashMap<Selection, LogList>,
+    /// The logs, views of their own that keep their scroll positions,
+    /// selection and rows.
+    channel_log: Entity<ChannelLog>,
+    combined_log: Entity<CombinedLog>,
     // The wallpapers of the four areas (#928, #962).
     wallpapers: channel_look::Wallpapers,
-    combined_list: LogList,
     // Created on first render, when this window's entity exists.
     panes: Option<ChatPanes>,
     tree_list: LogList,
@@ -1021,13 +1024,6 @@ struct ChatWindow {
     tree_reveal_pending: bool,
     // The group name field was just opened; its row is scrolled into view.
     group_edit_reveal: bool,
-    // Selection, newest message sequence and log revision the combined log was
-    // built for.
-    combined_source: Option<(Option<ConversationId>, u64, u64)>,
-    // The Reiwa mode leads of the selected channel's lines, with what they
-    // were derived from: rebuilt only when that changes, not on every redraw.
-    reiwa_shapes: Option<(ReiwaShapeKey, Vec<u8>)>,
-    combined_rows: Vec<CombinedRow>,
     // Editing and IME state belong to each server or channel.
     inputs: HashMap<Selection, Entity<TextInput>>,
     /// The error of the open member prompt, drawn inside it. Errors anywhere
@@ -1193,10 +1189,8 @@ struct ChatWindow {
     search: Option<log_search::LogSearch>,
     appearance: Appearance,
     /// Experimental "Auto Phrase": wrap Japanese chat text at phrase
-    /// boundaries. The cache is behind a `RefCell` because rows borrow the
-    /// window state while they are drawn.
+    /// boundaries.
     auto_phrase: bool,
-    phrase_joins: RefCell<phrase_wrap::PhraseJoins>,
     /// Experimental translation of received messages (#1162).
     translation: translation::Translations,
     theme_mode: ThemeMode,
@@ -1207,17 +1201,6 @@ struct ChatWindow {
     tree_focus: FocusHandle,
     members_focus: FocusHandle,
     members_scroll: UniformListScrollHandle,
-    log_selection: Option<LogSelection>,
-    log_dragging: bool,
-    /// Set by a double or triple click and cleared by every new selection:
-    /// the drag that follows widens the selection by this unit from the
-    /// range that click selected (its two ends).
-    log_unit: Option<(select_unit::SelectUnit, LogPosition, LogPosition)>,
-    /// The channel log row whose URL the pointer is over; it shows a hand.
-    url_hover: Option<(ConversationId, usize)>,
-    /// The line a jump just chose and when, drawn emphasized while
-    /// `reveal_strength` has anything left.
-    reveal_flash: Option<(ConversationId, u64, Instant)>,
     /// Share of the two logs' height taken by the channel log; changed by
     /// dragging the bottom edge of the draft input, kept for this run only.
     log_split: f32,
@@ -1257,9 +1240,6 @@ struct ChatWindow {
     window_active: bool,
     #[cfg(test)]
     pane_renders: usize,
-    /// Whether the last draw of the channel log included the jump button.
-    #[cfg(test)]
-    latest_button_drawn: bool,
 }
 
 /// What an incoming message's text mentions: found once when it arrives, and
@@ -1705,11 +1685,13 @@ impl ChatWindow {
         let log_notify: cayenchat_storage::chatlog::Notify = Arc::new(move || {
             let _ = log_wake.clone().try_send(());
         });
+        let chat = cx.entity();
+        let log_focus = cx.focus_handle();
         let mut this = Self {
             state,
-            channel_log_lists: HashMap::new(),
+            channel_log: cx.new(|cx| ChannelLog::new(&chat, log_focus.clone(), cx)),
+            combined_log: cx.new(|cx| CombinedLog::new(&chat, cx)),
             wallpapers: channel_look::Wallpapers::default(),
-            combined_list: LogList::new(),
             panes: None,
             tree_list: LogList::new_top(),
             tree_rows: Vec::new(),
@@ -1718,9 +1700,6 @@ impl ChatWindow {
             join_selected: None,
             tree_reveal_pending: false,
             group_edit_reveal: false,
-            combined_source: None,
-            reiwa_shapes: None,
-            combined_rows: Vec::new(),
             inputs,
             startup_notice: feedback.clone(),
             prompt_feedback: None,
@@ -1813,7 +1792,6 @@ impl ChatWindow {
             },
             appearance: saved.appearance.clone(),
             auto_phrase: saved.experimental.auto_phrase,
-            phrase_joins: RefCell::default(),
             translation: translation::Translations::new(),
             theme_mode: saved.theme,
             image_provider: saved.image_upload.provider.clone(),
@@ -1830,21 +1808,16 @@ impl ChatWindow {
             key_write_clock: 0,
             key_notes_applied: Default::default(),
             i18n,
-            log_focus: cx.focus_handle(),
+            log_focus,
             tree_focus: cx.focus_handle(),
             members_focus: cx.focus_handle(),
             members_scroll: UniformListScrollHandle::new(),
-            log_selection: None,
             log_split: DEFAULT_LOG_SPLIT,
             log_split_dragging: false,
             left_column_bounds: Rc::new(Cell::new(None)),
             right_width: DEFAULT_RIGHT_WIDTH,
             members_height: None,
             right_column_bounds: Rc::new(Cell::new(None)),
-            log_dragging: false,
-            log_unit: None,
-            url_hover: None,
-            reveal_flash: None,
             attachments: AttachmentFlow::default(),
             uploader_override: None,
             filehost_override: None,
@@ -1853,8 +1826,6 @@ impl ChatWindow {
             window_active: window.is_window_active(),
             #[cfg(test)]
             pane_renders: 0,
-            #[cfg(test)]
-            latest_button_drawn: false,
         };
         this.update_title(window);
         this.note_earlier_translation_setup(cx);
@@ -2517,10 +2488,11 @@ impl ChatWindow {
     }
 
     /// Drops UI state kept for conversations that no longer exist.
-    fn forget_conversations(&mut self, removed: &[ConversationId]) {
+    fn forget_conversations(&mut self, removed: &[ConversationId], cx: &mut Context<Self>) {
         for id in removed {
             self.inputs.remove(&Selection::Channel(*id));
-            self.channel_log_lists.remove(&Selection::Channel(*id));
+            self.channel_log
+                .update(cx, |log, _| log.forget(Selection::Channel(*id)));
         }
         // Their translations are cancelled.
         self.translation.forget_conversations(removed);
@@ -2528,16 +2500,7 @@ impl ChatWindow {
             Selection::Channel(id) => !removed.contains(&id),
             _ => true,
         });
-        if self
-            .log_selection
-            .is_some_and(|selection| match selection.source {
-                Selection::Channel(id) => removed.contains(&id),
-                _ => false,
-            })
-        {
-            self.log_selection = None;
-        }
-        self.combined_source = None;
+        self.combined_log.update(cx, |log, _| log.invalidate());
     }
 
     /// Makes the networks follow the saved server profiles: new servers
@@ -2652,13 +2615,8 @@ impl ChatWindow {
                 session.close();
             }
             self.inputs.remove(&Selection::Server(id));
-            self.channel_log_lists.remove(&Selection::Server(id));
-            if self
-                .log_selection
-                .is_some_and(|selection| selection.source == Selection::Server(id))
-            {
-                self.log_selection = None;
-            }
+            self.channel_log
+                .update(cx, |log, _| log.forget(Selection::Server(id)));
             self.whois_windows.retain(|(network, _), _| *network != id);
             self.nick_prompts.retain(|prompt| prompt.network != id);
             self.key_prompts.retain(|prompt| prompt.network != id);
@@ -2709,7 +2667,7 @@ impl ChatWindow {
         }
         let removed = self.state.sync_networks(&networks);
         self.restore_channel_orders();
-        self.forget_conversations(&removed);
+        self.forget_conversations(&removed, cx);
         self.ensure_inputs(cx);
         // The shared cache and fetcher live while any server shows avatars;
         // a server turned off only stops asking (loads it started may finish,
@@ -2860,8 +2818,10 @@ impl ChatWindow {
         self.credential_prompts
             .retain(|prompt| prompt.network != network);
         let removed = self.state.reset_network(network, config.channels.clone());
-        self.forget_conversations(&removed);
-        self.channel_log_lists.remove(&Selection::Server(network));
+        self.forget_conversations(&removed, cx);
+        self.channel_log.update(cx, |log, _| {
+            log.lists.remove(&Selection::Server(network));
+        });
         self.ensure_inputs(cx);
         let outcome = match Connection::connect(config) {
             Ok(connection) => {
@@ -3712,11 +3672,8 @@ impl ChatWindow {
     }
 
     /// Whether `source` has a non-empty text selection in its log.
-    fn has_log_selection(&self, source: Selection) -> bool {
-        self.log_selection.is_some_and(|selection| {
-            let (start, end) = selection.bounds();
-            selection.source == source && start != end
-        })
+    fn has_log_selection(&self, source: Selection, cx: &App) -> bool {
+        self.channel_log.read(cx).has_selection(source)
     }
 
     /// Opens the log menu at `position` for the selected log.
@@ -5011,9 +4968,11 @@ impl ChatWindow {
     /// `first_visible` is at its top. Close to the oldest line, one older
     /// page is asked for; nothing is asked while the log is only open, and
     /// nothing while a page is on its way or history has run out.
-    fn scrolled_channel_log(&mut self, id: ConversationId, first_visible: usize) {
+    fn scrolled_channel_log(&mut self, id: ConversationId, first_visible: usize, cx: &App) {
         let near_top = self
-            .channel_log_lists
+            .channel_log
+            .read(cx)
+            .lists
             .get(&Selection::Channel(id))
             .is_some_and(|list| {
                 list.message_rows_above(first_visible) <= OLDER_HISTORY_TRIGGER_ROWS
@@ -5048,97 +5007,8 @@ impl ChatWindow {
         }
     }
 
-    fn start_log_selection(
-        &mut self,
-        source: Selection,
-        row: LineKey,
-        byte: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let position = LogPosition { row, byte };
-        self.log_selection = Some(LogSelection {
-            source,
-            anchor: position,
-            cursor: position,
-        });
-        self.log_unit = None;
-        self.log_dragging = true;
-        window.focus(&self.log_focus, cx);
-        cx.notify();
-    }
-
-    /// A double or triple click: selects `range` of the line `row` (the
-    /// unit around the click) and remembers the unit for the drag.
-    fn start_log_unit_selection(
-        &mut self,
-        source: Selection,
-        row: LineKey,
-        range: std::ops::Range<usize>,
-        unit: select_unit::SelectUnit,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let start = LogPosition {
-            row,
-            byte: range.start,
-        };
-        let end = LogPosition {
-            row,
-            byte: range.end,
-        };
-        self.start_log_selection(source, row, range.start, window, cx);
-        if let Some(selection) = self.log_selection.as_mut() {
-            selection.cursor = end;
-            self.log_unit = Some((unit, start, end));
-        }
-    }
-
-    /// Moves the selection's moving end to `byte` of `row`. After a double or
-    /// triple click, `unit_range` gives the unit around that point (as an
-    /// original byte range) and the selection grows by whole units.
-    fn extend_log_selection(
-        &mut self,
-        source: Selection,
-        row: LineKey,
-        byte: usize,
-        unit_range: impl FnOnce(select_unit::SelectUnit) -> std::ops::Range<usize>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.log_dragging
-            && let Some(selection) = self.log_selection.as_mut()
-            && selection.source == source
-        {
-            match self.log_unit {
-                Some((unit, first, last)) => {
-                    let range = unit_range(unit);
-                    let before = LogPosition {
-                        row,
-                        byte: range.start,
-                    };
-                    if before < first {
-                        selection.anchor = last;
-                        selection.cursor = before;
-                    } else {
-                        selection.anchor = first;
-                        selection.cursor = LogPosition {
-                            row,
-                            byte: range.end,
-                        };
-                    }
-                }
-                None => selection.cursor = LogPosition { row, byte },
-            }
-            cx.notify();
-        }
-    }
-
-    fn finish_log_selection(&mut self) {
-        self.log_dragging = false;
-    }
-
     fn copy_selected_log(&mut self, cx: &mut Context<Self>) {
-        let Some(selection) = self.log_selection else {
+        let Some(selection) = self.channel_log.read(cx).selection else {
             return;
         };
         if selection.source != self.state.selection() {
@@ -5305,11 +5175,14 @@ impl ChatWindow {
         if self.dialog_open() {
             return;
         }
-        self.sync_log_lists();
-        if let Some(list) = self.channel_log_lists.get(&self.state.selection()) {
-            list.scroll_to_end();
-            cx.notify();
-        }
+        self.sync_log_lists(cx);
+        let selection = self.state.selection();
+        self.channel_log.update(cx, |log, cx| {
+            if let Some(list) = log.lists.get(&selection) {
+                list.scroll_to_end();
+                cx.notify();
+            }
+        });
     }
 
     fn copy_log_selection_menu(&mut self, _: &input::Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -5508,7 +5381,7 @@ impl ChatWindow {
         self.channel_menu = None;
         self.log_menu = None;
         let effects = self.state.dispatch(command);
-        self.log_selection = None;
+        self.channel_log.update(cx, |log, _| log.selection = None);
         self.prompt_feedback = None;
         for effect in effects {
             self.carry_out(effect, cx);
@@ -5539,14 +5412,15 @@ impl ChatWindow {
             } => self.reveal_message(conversation, sequence, cx),
             CommandEffect::OpenedUnread(id) => {
                 if self.unread_log_position == UnreadLogPosition::Latest {
-                    self.sync_log_lists();
-                    if let Some(list) = self.channel_log_lists.get(&Selection::Channel(id)) {
+                    self.sync_log_lists(cx);
+                    if let Some(list) = self.channel_log.read(cx).lists.get(&Selection::Channel(id))
+                    {
                         list.scroll_to_end();
                     }
                 }
             }
             CommandEffect::SaveLayout(network) => self.save_channel_layout(network, cx),
-            CommandEffect::Forget(id) => self.forget_conversations(&[id]),
+            CommandEffect::Forget(id) => self.forget_conversations(&[id], cx),
             // Only the commands whose callers hold the window or the draft
             // answer with these, and they handle them there.
             CommandEffect::Select(_)
@@ -5558,43 +5432,9 @@ impl ChatWindow {
     /// Scrolls the selected conversation's log to the line `sequence` and
     /// emphasizes it for a moment.
     fn reveal_message(&mut self, id: ConversationId, sequence: u64, cx: &mut Context<Self>) {
-        self.sync_log_lists();
-        if let Some(list) = self.channel_log_lists.get_mut(&Selection::Channel(id)) {
-            list.scroll_to_sequence(sequence);
-        }
-        let started = Instant::now();
-        self.reveal_flash = Some((id, sequence, started));
-        // Repaint only while the emphasis fades; a later jump replaces
-        // `started`, which ends this task without touching the new one.
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(REVEAL_HOLD).await;
-            loop {
-                let Ok(more) = this.update(cx, |this, cx| {
-                    if !matches!(this.reveal_flash, Some((_, _, s)) if s == started) {
-                        return false;
-                    }
-                    let more = reveal_strength(started.elapsed()).is_some();
-                    if !more {
-                        this.reveal_flash = None;
-                    }
-                    // Only the channel log shows the line, and only while its
-                    // conversation is selected; the other panes stay cached.
-                    if let Some(panes) = &this.panes
-                        && this.state.selected_channel().map(|c| c.id) == Some(id)
-                    {
-                        App::notify(cx, panes.channel_log.entity_id());
-                    }
-                    more
-                }) else {
-                    return;
-                };
-                if !more {
-                    return;
-                }
-                cx.background_executor().timer(REVEAL_FRAME).await;
-            }
-        })
-        .detach();
+        self.sync_log_lists(cx);
+        self.channel_log
+            .update(cx, |log, cx| log.reveal(id, sequence, cx));
     }
 
     fn navigate(&mut self, action: &Navigate, window: &mut Window, cx: &mut Context<Self>) {
@@ -7187,45 +7027,6 @@ impl ChatWindow {
         }
     }
 
-    /// On a translucent log pane the rows paint themselves and the pane paints
-    /// nothing under them (`log_surface`), so the part below the last row of a
-    /// short log would show the desktop at no opacity. This fills that part
-    /// with the plain row color; `unfilled` is the height the rows take
-    /// (`LogList::unfilled_from`). Under a wallpaper the filler shows the
-    /// picture's `slice` below its color, like the rows.
-    /// The layout it follows is the previous frame's, so one check after this
-    /// frame redraws the pane if the answer changed.
-    fn log_tail_filler(
-        unfilled: Option<Pixels>,
-        bg: Rgba,
-        slice: Option<&channel_look::Slice>,
-        list: impl Fn(&Self) -> Option<&LogList> + 'static,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        if bg.a >= 1. {
-            return None;
-        }
-        let chat = cx.weak_entity();
-        cx.defer(move |cx| {
-            let _ = chat.update(cx, |chat, cx| {
-                if list(chat).map(LogList::unfilled_from) != Some(unfilled) {
-                    cx.notify();
-                }
-            });
-        });
-        // A short log's rows sit at the bottom of the list, `from` tall: the
-        // filler is the part above them.
-        unfilled.map(|rows_height| {
-            let filler = div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .top_0()
-                .bottom(rows_height);
-            channel_look::alternate_row(filler, bg, slice)
-        })
-    }
-
     /// Content of a cached pane; see [`ChatPane`].
     fn render_pane(
         &mut self,
@@ -7239,114 +7040,6 @@ impl ChatWindow {
         }
         let theme = theme::current(cx);
         match kind {
-            PaneKind::ChannelLog => {
-                let selection = self.state.selection();
-                let look = self.channel_log_look(theme);
-                let slice = self.wallpapers.channel_log.slice(look.background);
-                let main = self
-                    .channel_log_lists
-                    .get_mut(&selection)
-                    .expect("synced before drawing");
-                let unfilled = main.unfilled_from();
-                if let Selection::Channel(id) = selection {
-                    let chat = cx.weak_entity();
-                    main.on_scroll(move |first_visible, cx| {
-                        let chat = chat.clone();
-                        cx.defer(move |cx| {
-                            let _ = chat.update(cx, |chat, _| {
-                                chat.scrolled_channel_log(id, first_visible);
-                            });
-                        });
-                    });
-                }
-                let bar = log_scrollbar(
-                    "scrollbar-main",
-                    scrollbar::scrollbar("scrollbar-main", &main.state, theme.text_muted),
-                );
-                let latest_button = main
-                    .is_behind_latest()
-                    .then(|| Self::render_latest_button(&theme, cx));
-                #[cfg(test)]
-                {
-                    self.latest_button_drawn = latest_button.is_some();
-                }
-                // The button follows the previous frame's layout, which
-                // changes without a scroll when the window is resized or a
-                // row is measured. Check once after this frame is laid out and
-                // draw again only when the answer changed.
-                let shown = latest_button.is_some();
-                let selected = selection;
-                let chat = cx.weak_entity();
-                cx.defer(move |cx| {
-                    let _ = chat.update(cx, |chat, cx| {
-                        let behind = chat
-                            .channel_log_lists
-                            .get(&selected)
-                            .is_some_and(|list| list.is_behind_latest());
-                        if behind != shown && chat.state.selection() == selected {
-                            cx.notify();
-                        }
-                    });
-                });
-                // The log's own background (a channel's color included), over
-                // the wallpaper's picture when there is one.
-                let filler = Self::log_tail_filler(
-                    unfilled,
-                    look.theme.panes.channel_log,
-                    slice.as_ref(),
-                    move |chat| chat.channel_log_lists.get(&selected),
-                    cx,
-                );
-                div()
-                    .relative()
-                    .size_full()
-                    .child(
-                        list(
-                            main.state.clone(),
-                            cx.processor(Self::render_channel_log_row),
-                        )
-                        .size_full(),
-                    )
-                    .children(filler)
-                    .child(bar)
-                    .children(latest_button)
-                    .into_any_element()
-            }
-            PaneKind::CombinedLog => {
-                let layers = channel_look::region_wallpaper(
-                    &self.appearance.wallpapers(theme.dark).combined_log,
-                    theme.panes.combined_log,
-                    theme.dark,
-                )
-                .1;
-                let filler = Self::log_tail_filler(
-                    self.combined_list.unfilled_from(),
-                    theme.panes.combined_log,
-                    self.wallpapers.combined_log.slice(layers).as_ref(),
-                    |chat| Some(&chat.combined_list),
-                    cx,
-                );
-                div()
-                    .relative()
-                    .size_full()
-                    .child(
-                        list(
-                            self.combined_list.state.clone(),
-                            cx.processor(Self::render_combined_row),
-                        )
-                        .size_full(),
-                    )
-                    .children(filler)
-                    .child(log_scrollbar(
-                        "scrollbar-sub",
-                        scrollbar::scrollbar(
-                            "scrollbar-sub",
-                            &self.combined_list.state,
-                            theme.text_muted,
-                        ),
-                    ))
-                    .into_any_element()
-            }
             PaneKind::MemberList => {
                 let member_count = self.participants().len();
                 div()
@@ -7372,55 +7065,11 @@ impl ChatWindow {
         }
     }
 
-    /// The button over the channel log's lower right corner that scrolls to the
-    /// newest line (#546). Drawn only while the end of the log is out of
-    /// view. It sits left of the scrollbar's strip and takes its own clicks,
-    /// so neither the log's selection nor the focus is touched.
-    fn render_latest_button(theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        const SIZE: f32 = 28.;
-        let hover = theme.hover_strong;
-        let chat = cx.weak_entity();
-        div()
-            .id("scroll-to-latest")
-            .debug_selector(|| "scroll-to-latest".to_owned())
-            .absolute()
-            .right(px(channel_look::SCROLLBAR_OVERLAP + 6.))
-            .bottom(px(8.))
-            .size(px(SIZE))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(SIZE / 2.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.surface)
-            .shadow_sm()
-            .cursor_pointer()
-            .hover(move |style| style.bg(hover))
-            .occlude()
-            .child(
-                svg()
-                    .path("icons/ui/arrow-down-to-line.svg")
-                    .size(px(16.))
-                    .text_color(theme.text),
-            )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| this.scroll_channel_log_to_latest(cx)))
-            .tooltip(move |_, cx| {
-                let name = chat
-                    .read_with(cx, |chat, _| chat.i18n.text(Key::ShortcutScrollToLatest))
-                    .unwrap_or_default();
-                let text = toolbar::action_tooltip(&name, "scroll_to_latest", cx);
-                cx.new(|_| tooltip::TextTooltip(text.into())).into()
-            })
-            .into_any_element()
-    }
-
     fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme::current(cx);
-        self.sync_log_lists();
+        self.sync_log_lists(cx);
         self.search_refresh_if_stale(window, cx);
-        self.search_reveal_step(window);
+        self.search_reveal_step(window, cx);
         let search_bar = self.render_search_bar(cx);
         let selection = self.state.selection();
         let mut origin = decorations::content_origin(window);
@@ -7533,7 +7182,14 @@ impl ChatWindow {
         // and paint until the chat state they show is notified.
         let panes = self
             .panes
-            .get_or_insert_with(|| ChatPanes::new(self.previews.spinners.clone(), cx))
+            .get_or_insert_with(|| {
+                ChatPanes::new(
+                    self.channel_log.clone().into(),
+                    self.combined_log.clone().into(),
+                    self.previews.spinners.clone(),
+                    cx,
+                )
+            })
             .clone();
         let channel_log = div()
             .id(("channel-log", log_id))
@@ -7553,11 +7209,15 @@ impl ChatWindow {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.finish_log_selection()),
+                cx.listener(|this, _, _, cx| {
+                    this.channel_log.update(cx, |log, _| log.finish_selection())
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.finish_log_selection()),
+                cx.listener(|this, _, _, cx| {
+                    this.channel_log.update(cx, |log, _| log.finish_selection())
+                }),
             )
             .relative()
             .overflow_hidden()
@@ -8122,7 +7782,7 @@ impl ChatWindow {
                 (
                     LogMenuChoice::Copy,
                     self.i18n.text(Key::LogMenuCopy),
-                    self.has_log_selection(menu.source),
+                    self.has_log_selection(menu.source, cx),
                 ),
                 (
                     LogMenuChoice::Paste,
@@ -8735,8 +8395,6 @@ fn drop_line_on_top(rows: &[TreeRow], dragged: ConversationId, index: usize) -> 
 
 #[derive(Clone, Copy)]
 enum PaneKind {
-    ChannelLog,
-    CombinedLog,
     MemberList,
     ChannelTree,
 }
@@ -8745,7 +8403,8 @@ enum PaneKind {
 /// whenever the draft input changes; used with [`AnyView::cached`], a pane
 /// instead reuses its previous layout and paint unless it was notified. The
 /// pane re-renders whenever the chat window is notified (state changes) and
-/// when its own list scrolls or a row's hover state changes.
+/// when its own list scrolls or a row's hover state changes. The logs are
+/// views of their own with their own state ([`log_view`]).
 struct ChatPane {
     chat: WeakEntity<ChatWindow>,
     kind: PaneKind,
@@ -8759,22 +8418,11 @@ impl Render for ChatPane {
         // its context; it is not being updated while panes lay out.
         self.chat
             .update(cx, |chat, cx| {
-                // Only while the channel log redraws: a reused (cached) pane
-                // replays sprites that may still point at these images.
-                if matches!(kind, PaneKind::ChannelLog) {
-                    chat.previews.release(window);
-                    // The rows about to be drawn mark theirs again.
-                    chat.previews.spinners.borrow_mut().clear();
-                }
-                // Avatars appear in two cached panes; an image is freed only
-                // after both redrew. Redraw both once more if one lags.
-                let avatar_pane = match kind {
-                    PaneKind::ChannelLog => Some(avatars::Pane::ChannelLog),
-                    PaneKind::MemberList => Some(avatars::Pane::MemberList),
-                    _ => None,
-                };
-                if let Some(pane) = avatar_pane
-                    && chat.avatars.release(pane, window)
+                // Avatars appear in two cached views (this and the channel
+                // log); an image is freed only after both redrew. Redraw both
+                // once more if one lags.
+                if matches!(kind, PaneKind::MemberList)
+                    && chat.avatars.release(avatars::Pane::MemberList, window)
                 {
                     cx.on_next_frame(window, |_, _, cx| cx.notify());
                 }
@@ -8794,7 +8442,12 @@ struct ChatPanes {
 }
 
 impl ChatPanes {
-    fn new(spinners: previews::SpinnerSlots, cx: &mut Context<ChatWindow>) -> Self {
+    fn new(
+        channel_log: AnyView,
+        combined_log: AnyView,
+        spinners: previews::SpinnerSlots,
+        cx: &mut Context<ChatWindow>,
+    ) -> Self {
         let chat = cx.entity();
         let mut pane = |kind| {
             let chat = chat.clone();
@@ -8805,8 +8458,8 @@ impl ChatPanes {
             }))
         };
         Self {
-            channel_log: pane(PaneKind::ChannelLog),
-            combined_log: pane(PaneKind::CombinedLog),
+            channel_log,
+            combined_log,
             member_list: pane(PaneKind::MemberList),
             channel_tree: pane(PaneKind::ChannelTree),
             preview_spinners: cx
@@ -8977,14 +8630,6 @@ impl LogStyle {
 /// Width of the time column of a log line.
 const TIME_WIDTH: f32 = 42.;
 
-/// What the cached Reiwa mode leads of a channel were derived from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ReiwaShapeKey {
-    channel: ConversationId,
-    revision: u64,
-    mapping: names::NameRule,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChannelLogRow {
     Status,
@@ -8997,10 +8642,6 @@ struct ChannelLogLayout {
 }
 
 impl ChannelLogLayout {
-    fn prefix(&self) -> usize {
-        usize::from(self.status)
-    }
-
     fn row(&self, index: usize) -> ChannelLogRow {
         if self.status {
             if index == 0 {
@@ -9027,705 +8668,12 @@ impl ChatWindow {
 
     /// Updates the virtualized log lists to match application state before
     /// they lay out their visible rows.
-    fn sync_log_lists(&mut self) {
-        let prefix = self.channel_log_layout().prefix();
-        let mut shapes: Vec<u8> = Vec::new();
-        let sequences: Vec<u64> = match self.state.selected_channel() {
-            Some(channel) => {
-                // A Reiwa mode line's height follows the line above it. The
-                // leads are derived again only when the lines, the case
-                // mapping or the mode changed.
-                if self.appearance.reiwa_mode {
-                    let mapping = self.state.name_rule(channel.network);
-                    let key = ReiwaShapeKey {
-                        channel: channel.id,
-                        revision: self.state.log_revision(),
-                        mapping,
-                    };
-                    if self.reiwa_shapes.as_ref().map(|(k, _)| k) != Some(&key) {
-                        let leads = channel.messages.iter().enumerate().map(|(index, message)| {
-                            let above = index.checked_sub(1).map(|above| &channel.messages[above]);
-                            reiwa_group::lead(above, message, mapping) as u8
-                        });
-                        self.reiwa_shapes = Some((key, leads.collect()));
-                    }
-                    if let Some((_, cached)) = &self.reiwa_shapes {
-                        shapes.extend_from_slice(cached);
-                    }
-                }
-                channel.messages.iter().map(|m| m.sequence).collect()
-            }
-            None => self
-                .selected_network_id()
-                .map(|network| {
-                    self.state
-                        .server_messages(network)
-                        .iter()
-                        .map(|m| m.sequence)
-                        .collect()
-                })
-                .unwrap_or_default(),
-        };
-        self.channel_log_lists
-            .entry(self.state.selection())
-            .or_insert_with(LogList::new)
-            .sync_shaped(prefix, &sequences, &shapes);
-
-        // The combined log shows the newest lines every other conversation
-        // holds, whatever their provenance or kind. Only the tail of each
-        // channel can reach the combined tail. Rebuild it only when a message
-        // arrives, history is inserted or edited (the log revision; inserted
-        // history does not move the newest sequence) or the selection changes,
-        // not on every redraw (each keystroke redraws the window).
-        let selected = self.state.selected_channel().map(|channel| channel.id);
-        let source = (
-            selected,
-            self.state.last_message_sequence(),
-            self.state.log_revision(),
-        );
-        if self.combined_source == Some(source) {
-            return;
-        }
-        self.combined_source = Some(source);
-        let lines = newest_lines(self.state.conversations(), selected, COMBINED_LOG_LIMIT);
-        let rows = combined_rows(lines, self.state.system_messages(), COMBINED_LOG_LIMIT);
-        let sequences: Vec<u64> = rows.iter().map(|(sequence, _)| *sequence).collect();
-        self.combined_list.sync(0, &sequences);
-        self.combined_rows = rows.into_iter().map(|(_, row)| row).collect();
-    }
-
-    fn render_channel_log_row(
-        &mut self,
-        row: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = theme::current(cx);
-        let look = self.channel_log_look(theme);
-        let mut style = LogStyle::new(&self.appearance, look.theme);
-        style.slice = self.wallpapers.channel_log.slice(look.background);
-        match self.channel_log_layout().row(row) {
-            ChannelLogRow::Status => {
-                let text = match self.selected_network_id() {
-                    Some(network) => self.status_text(self.state.status(network)),
-                    None => format!(
-                        "{} — {}",
-                        self.i18n.text(Key::NoServers),
-                        self.i18n.text(Key::NoServersHint)
-                    ),
-                };
-                div()
-                    .w_full()
-                    .when(self.state.selected_channel().is_some(), |d| {
-                        d.text_color(theme.warning)
-                    })
-                    .child(text)
-                    .into_any_element()
-            }
-            ChannelLogRow::Message(index) => match self.state.selected_channel() {
-                Some(channel) => self.render_channel_message(
-                    channel.id,
-                    index,
-                    &style,
-                    window.scale_factor(),
-                    cx,
-                ),
-                None => {
-                    let Some(network) = self.selected_network_id() else {
-                        return div().into_any_element();
-                    };
-                    let Some(message) = self.state.server_messages(network).get(index) else {
-                        return div().into_any_element();
-                    };
-                    let (found, current) = self.search_ranges(&message.text, message.sequence);
-                    let source = Selection::Server(network);
-                    let row = (LineKind::Message, message.sequence);
-                    let selected = self
-                        .log_selection
-                        .filter(|selection| selection.source == source)
-                        .and_then(|selection| selection.range(row, message.text.len()));
-                    let text_len = message.text.len();
-                    let styled = styled_log_text(
-                        "",
-                        &message.text,
-                        &[],
-                        &[],
-                        &[],
-                        &found,
-                        current,
-                        selected,
-                        &style.theme,
-                    );
-                    let layout = styled.layout().clone();
-                    let probe = (!found.is_empty())
-                        .then(|| {
-                            self.search_probe_canvas(
-                                message.sequence,
-                                layout.clone(),
-                                found.first().map(|range| range.start),
-                            )
-                        })
-                        .flatten();
-                    let down_layout = layout.clone();
-                    let (down_text, move_text) = {
-                        let text: Rc<str> = Rc::from(message.text.as_str());
-                        (text.clone(), text)
-                    };
-                    // A connection diagnostic line is drawn muted, apart
-                    // from the server's own notices.
-                    let diagnostic = message.sender == cayenchat_app::DIAGNOSTIC_SENDER;
-                    let text = div()
-                        .debug_selector(move || format!("server-text-{index}"))
-                        .flex_1()
-                        .min_w_0()
-                        .when(diagnostic, |d| d.text_color(style.theme.text_secondary))
-                        .cursor(CursorStyle::IBeam)
-                        .child(styled)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                let byte = down_layout
-                                    .index_for_position(event.position)
-                                    .unwrap_or_else(|index| index)
-                                    .min(text_len);
-                                match select_unit::of_click(event.click_count) {
-                                    Some(unit) => {
-                                        let range = select_unit::range(&down_text, byte, unit);
-                                        this.start_log_unit_selection(
-                                            source, row, range, unit, window, cx,
-                                        );
-                                    }
-                                    None => this.start_log_selection(source, row, byte, window, cx),
-                                }
-                            }),
-                        )
-                        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                            let byte = layout
-                                .index_for_position(event.position)
-                                .unwrap_or_else(|index| index)
-                                .min(text_len);
-                            this.extend_log_selection(
-                                source,
-                                row,
-                                byte,
-                                |unit| select_unit::range(&move_text, byte, unit),
-                                cx,
-                            );
-                        }));
-                    div()
-                        .w_full()
-                        .flex()
-                        .gap_1()
-                        .py(px(1.))
-                        .map(|d| style.channel_plain_row(d, index, style.slice.as_ref()))
-                        .when(style.alternate_rows && index % 2 == 1, |d| {
-                            channel_look::alternate_row(d, style.channel_alt, style.slice.as_ref())
-                        })
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                this.open_log_menu(event.position, None, window, cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .child(style.time(message.time))
-                        .child(text)
-                        .children(probe)
-                        .into_any_element()
-                }
-            },
-        }
-    }
-
-    fn render_channel_message(
-        &self,
-        selected_channel: ConversationId,
-        index: usize,
-        style: &LogStyle,
-        scale_factor: f32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        // The channel's own colors are in the style's theme.
-        let theme = style.theme;
-        let Some(channel) = self.state.selected_channel() else {
-            return div().into_any_element();
-        };
-        let network = channel.network;
-        let Some(message) = channel.messages.get(index) else {
-            return div().into_any_element();
-        };
-        let sequence = message.sequence;
-        let urls = message.links.as_slice();
-        // Channel activity lines stay text-only.
-        let preview = if message.activity {
-            None
-        } else {
-            self.previews.lookup(
-                urls,
-                previews::RowRef {
-                    selection: Selection::Channel(selected_channel),
-                    sequence: message.sequence,
-                },
-            )
-        };
-        // A request that is not yet known to be an image shows no preview but
-        // still starts its load.
-        if self.previews.queued() > 0 {
-            self.pump_previews(cx);
-        }
-        // Drawn text may differ from the message's; positions map back.
-        let compact = Rc::new(compact_urls::Compact::new(
-            &message.text,
-            urls,
-            style.compact_urls,
-            style.decode_char_refs,
-        ));
-        let originals: Vec<_> = compact
-            .decoded(&message.text)
-            .map(|(range, original)| (range, SharedString::from(original.to_owned())))
-            .collect();
-        let urls = compact.shown_urls(urls);
-        // Every URL shows its full form on hover, shortened or not.
-        let full_urls: Vec<_> = urls
-            .iter()
-            .map(|(range, url)| (range.clone(), SharedString::from(url.clone())))
-            .collect();
-        let chips: Vec<_> = compact.linked().collect();
-        let selected_range = self
-            .log_selection
-            .filter(|selection| selection.source == Selection::Channel(selected_channel))
-            .and_then(|selection| {
-                selection.range((LineKind::Message, message.sequence), message.text.len())
-            })
-            .map(|range| compact.shown_range(range));
-        let highlights: Vec<_> = message
-            .highlights
-            .as_slice()
-            .iter()
-            .map(|range| compact.shown_range(range.clone()))
-            .collect();
-        // Default layout: the nickname flows into the message text, so
-        // wrapped lines return to the left edge of the text column. Reiwa
-        // mode shows it on its own first line instead.
-        let reiwa = style.reiwa_mode && !message.activity;
-        // The same speaker right below their own line continues it; decided
-        // from the line above as it is now, never stored.
-        let lead = if reiwa {
-            let above = index
-                .checked_sub(1)
-                .and_then(|above| channel.messages.get(above));
-            reiwa_group::lead(above, message, self.state.name_rule(network))
-        } else {
-            reiwa_group::Lead::Header
-        };
-        let prefix = if message.activity || (reiwa && !message.action) {
-            String::new()
-        } else {
-            sender_prefix(message)
-        };
-        let prefix_len = prefix.len();
-        let (found, found_current) = self.search_ranges(&message.text, message.sequence);
-        let found: Vec<_> = found
-            .into_iter()
-            .map(|range| compact.shown_range(range))
-            .collect();
-        let first_found_start = found.first().map(|range| range.start);
-        let styled = styled_log_text(
-            &prefix,
-            compact.text(),
-            &urls,
-            &chips,
-            &highlights,
-            &found,
-            found_current,
-            selected_range,
-            &style.theme,
-        );
-        // Links, link chips and nick highlights keep their normal wrapping,
-        // as do activity lines; the prefix is never analysed.
-        let protected: Vec<_> = urls
-            .iter()
-            .map(|(range, _)| range.clone())
-            .chain(chips.iter().cloned())
-            .chain(highlights.iter().cloned())
-            .collect();
-        let styled = match self.phrase_joins.borrow_mut().joins(
-            self.auto_phrase && !message.activity,
-            prefix_len,
-            compact.text(),
-            &protected,
-        ) {
-            Some(joins) => styled.with_wrap_joins(joins),
-            None => styled,
-        };
-        let layout = styled.layout().clone();
-        // While a search jump to this line is unfinished, report where its
-        // first match is painted (the layout is only valid once painted).
-        let probe = self.search_probe_canvas(
-            message.sequence,
-            layout.clone(),
-            first_found_start.map(|start| start + prefix_len),
-        );
-        let icons = (!chips.is_empty()).then(|| {
-            link_icons(
-                layout.clone(),
-                chips.iter().map(|chip| chip.start + prefix_len).collect(),
-                style.theme.panes.log_link,
-            )
+    fn sync_log_lists(&mut self, cx: &mut Context<Self>) {
+        let status = self.channel_log_layout().status;
+        self.channel_log.update(cx, |log, _| {
+            log.sync(&self.state, status, self.appearance.reiwa_mode)
         });
-        let down_layout = layout.clone();
-        let move_layout = layout.clone();
-        let menu_layout = layout.clone();
-        let click_layout = layout;
-        let menu_urls = urls.clone();
-        let move_urls = urls.clone();
-        let down_urls = urls.clone();
-        let (down_compact, move_compact) = (compact.clone(), compact.clone());
-        let over_url = self.url_hover == Some((selected_channel, index));
-        let text_len = compact.text().len();
-        // Only rows with decoded references pay for the bubble's texts.
-        let labels = (!originals.is_empty()).then(|| {
-            (
-                self.i18n.text(Key::CharRefOrigin),
-                self.i18n.text(Key::CopyOriginalText),
-            )
-        });
-        // While the log menu is open the hover bubbles are left out (a
-        // bubble shown already is dropped with them): they would overlap it.
-        let menu_open = self.log_menu.is_some();
-        let styled = if full_urls.is_empty() && originals.is_empty() {
-            styled.into_any_element()
-        } else if menu_open {
-            InteractiveText::new(("message-urls", index), styled).into_any_element()
-        } else {
-            // The full URL of any link shows on hover; clicking it
-            // opens the URL. A decoded character reference shows its
-            // original text, which a button copies.
-            InteractiveText::new(("message-urls", index), styled)
-                .hoverable_tooltip(
-                    {
-                        let full_urls = full_urls.clone();
-                        let originals = originals.clone();
-                        move |byte| {
-                            let byte = byte.checked_sub(prefix_len)?;
-                            let (range, _) = full_urls
-                                .iter()
-                                .chain(&originals)
-                                .find(|(range, _)| range.contains(&byte))?;
-                            Some(range.start + prefix_len..range.end + prefix_len)
-                        }
-                    },
-                    move |range, _, cx| {
-                        let start = range.start - prefix_len;
-                        if let Some((_, original)) =
-                            originals.iter().find(|(range, _)| range.start == start)
-                        {
-                            let (title, copy) = labels.clone().unwrap_or_default();
-                            let original = original.clone();
-                            return cx
-                                .new(|_| tooltip::CharRefTooltip::new(original, title, copy))
-                                .into();
-                        }
-                        let url = full_urls
-                            .iter()
-                            .find(|(url, _)| url.start == start)
-                            .map(|(_, url)| url.clone())
-                            .unwrap_or_default();
-                        cx.new(|_| tooltip::UrlTooltip(url)).into()
-                    },
-                )
-                .tooltip_bridge(tooltip::TOOLTIP_OFFSET.0, tooltip::TOOLTIP_OFFSET.1)
-                .into_any_element()
-        };
-        let avatars_on = self.avatars_shown(network);
-        let avatar =
-            (!message.activity && avatars_on && lead == reiwa_group::Lead::Header).then(|| {
-                self.avatar_slot(
-                    self.own_avatar_for(network, &message.sender)
-                        .unwrap_or_else(|| {
-                            self.state
-                                .avatars()
-                                .for_message(
-                                    network,
-                                    &cayenchat_irc_core::text::nickname_key(
-                                        self.state.name_rule(network),
-                                        &message.sender,
-                                    ),
-                                    message.sequence,
-                                )
-                                .cloned()
-                        }),
-                    &message.sender,
-                    if reiwa {
-                        avatars::SLOT * 2.
-                    } else {
-                        avatars::SLOT
-                    },
-                    scale_factor,
-                    cx,
-                )
-            });
-        // One element for the whole message, so both lines of Reiwa mode
-        // share the row's alternating background.
-        // Only a message line names a speaker to open a conversation with;
-        // activity lines (JOIN, MODE, ...) offer the rest of the menu only.
-        let speaker = (!message.activity).then(|| message.sender.clone());
-        let flash = self
-            .reveal_flash
-            .filter(|&(id, sequence, _)| id == selected_channel && sequence == message.sequence)
-            .and_then(|(_, _, started)| reveal_strength(started.elapsed()));
-        // Experimental translation: the button at the right end of the row
-        // while the pointer is on it, and the translation under the text.
-        let translatable = self.translatable(message);
-        let row = div()
-            .w_full()
-            .flex()
-            .items_start()
-            .gap_1()
-            .py(px(1.))
-            .when(translatable, |d| d.group(translation::ROW_GROUP))
-            .map(|d| {
-                let slice = style.slice.as_ref().filter(|_| flash.is_none());
-                style.channel_plain_row(d, index, slice)
-            })
-            .when(style.alternate_rows && index % 2 == 1, |d| {
-                // The flash below is the row's own background, which a
-                // picture layer would hide: the row keeps the plain color
-                // while it flashes.
-                let slice = style.slice.as_ref().filter(|_| flash.is_none());
-                channel_look::alternate_row(d, style.channel_alt, slice)
-            })
-            .when_some(flash, |d, strength| {
-                let row = if style.alternate_rows && index % 2 == 1 {
-                    style.channel_alt
-                } else {
-                    theme.panes.channel_log
-                };
-                d.bg(reveal_background(
-                    row,
-                    theme.panes.channel_log,
-                    theme.panes.highlight,
-                    strength,
-                ))
-            })
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    // On a link (not the nickname prefix) the menu offers
-                    // to copy it.
-                    let url = menu_layout
-                        .index_for_position(event.position)
-                        .ok()
-                        .and_then(|raw| raw.checked_sub(prefix_len))
-                        .and_then(|byte| {
-                            menu_urls
-                                .iter()
-                                .find(|(range, _)| range.contains(&byte))
-                                .map(|(_, url)| url.clone())
-                        });
-                    this.open_log_menu_on(event.position, speaker.as_deref(), url, window, cx);
-                    if let Some(menu) = this.log_menu.as_mut() {
-                        menu.translate = translatable.then_some(sequence);
-                    }
-                    cx.stop_propagation();
-                }),
-            );
-        // Reiwa mode keeps one lead column left of the text, so it starts at
-        // the same x on every line: the avatar, the time of a continuation in
-        // another minute, or blank. It is as wide as a time (`StyleCtx::time`)
-        // at least, which the avatar alone is not.
-        let lead_width = if avatars_on {
-            (avatars::SLOT * 2.).max(style.time_width())
-        } else {
-            style.time_width()
-        };
-        let row = if reiwa {
-            let column = |width: f32| div().w(px(width)).flex_shrink_0();
-            match lead {
-                reiwa_group::Lead::Header => row.child(column(lead_width).children(avatar)),
-                reiwa_group::Lead::Text => row.child(column(lead_width)),
-                reiwa_group::Lead::Time => row.child(
-                    column(lead_width)
-                        .mt(px(2.))
-                        .text_xs()
-                        .font_family(style.time_font.clone())
-                        .when_some(style.time_size, |d, size| d.text_size(size))
-                        .text_color(theme.time)
-                        .child(message.time.to_string()),
-                ),
-            }
-        } else {
-            row.child(style.time(message.time)).children(avatar)
-        };
-        let body = {
-            let text = div()
-                .id(("message-text", index))
-                .debug_selector(move || format!("message-text-{index}"))
-                .when(preview.is_none(), |d| d.flex_1())
-                .min_w_0()
-                .when(message.activity, |d| d.text_color(style.event_color))
-                .when(message.alert, |d| d.text_color(theme.warning))
-                .when(message.notice, |d| d.text_color(style.notice_color))
-                .when(message.delivery_failed, |d| d.text_color(theme.warning))
-                .cursor(if over_url {
-                    CursorStyle::PointingHand
-                } else {
-                    CursorStyle::IBeam
-                })
-                .child(styled)
-                .children(icons)
-                .children(probe)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        let source = Selection::Channel(selected_channel);
-                        let row = (LineKind::Message, sequence);
-                        let raw = down_layout
-                            .index_for_position(event.position)
-                            .unwrap_or_else(|index| index);
-                        let byte = raw.saturating_sub(prefix_len).min(text_len);
-                        // Units are found in the drawn text, then mapped back
-                        // like the click. The nickname prefix is not text of
-                        // the message, and a double click on a link opens it
-                        // instead (`on_click`).
-                        let unit = select_unit::of_click(event.click_count).filter(|unit| {
-                            raw >= prefix_len
-                                && (*unit != select_unit::SelectUnit::Word
-                                    || !down_urls.iter().any(|(range, _)| range.contains(&byte)))
-                        });
-                        match unit {
-                            Some(unit) => {
-                                let range = select_unit::range(down_compact.text(), byte, unit);
-                                let range = down_compact.original(range.start)
-                                    ..down_compact.original(range.end);
-                                this.start_log_unit_selection(source, row, range, unit, window, cx);
-                            }
-                            None => this.start_log_selection(
-                                source,
-                                row,
-                                down_compact.original(byte),
-                                window,
-                                cx,
-                            ),
-                        }
-                    }),
-                )
-                .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                    let position = move_layout.index_for_position(event.position);
-                    let raw = position.unwrap_or_else(|index| index);
-                    let byte = raw.saturating_sub(prefix_len).min(text_len);
-                    this.extend_log_selection(
-                        Selection::Channel(selected_channel),
-                        (LineKind::Message, sequence),
-                        move_compact.original(byte),
-                        |unit| {
-                            let range = select_unit::range(move_compact.text(), byte, unit);
-                            move_compact.original(range.start)..move_compact.original(range.end)
-                        },
-                        cx,
-                    );
-                    // Over a URL (not while selecting) the pointer is a
-                    // hand: a double click opens it.
-                    let hover = (event.pressed_button.is_none()
-                        && position.is_ok()
-                        && raw >= prefix_len
-                        && move_urls.iter().any(|(range, _)| range.contains(&byte)))
-                    .then_some((selected_channel, index));
-                    if this.url_hover != hover {
-                        this.url_hover = hover;
-                        cx.notify();
-                    }
-                }))
-                .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
-                    if event.click_count() == 2 {
-                        // A click on the nickname prefix is not on a link.
-                        let Some(byte) = click_layout
-                            .index_for_position(event.position())
-                            .unwrap_or_else(|index| index)
-                            .checked_sub(prefix_len)
-                        else {
-                            return;
-                        };
-                        if let Some((_, url)) = urls.iter().find(|(range, _)| range.contains(&byte))
-                        {
-                            cx.open_url(url);
-                        }
-                    }
-                }));
-            match preview {
-                None => text.into_any_element(),
-                Some((link, shown)) => div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(text)
-                    .child(self.preview_element(
-                        link,
-                        shown,
-                        index,
-                        previews::RowRef {
-                            selection: Selection::Channel(selected_channel),
-                            sequence,
-                        },
-                        &theme,
-                        cx,
-                    ))
-                    .into_any_element(),
-            }
-        };
-        let body = match self.translation_row(selected_channel, sequence, index, theme, cx) {
-            Some(translation) => div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(body)
-                .child(translation)
-                .into_any_element(),
-            None => body,
-        };
-        let row = if reiwa && lead != reiwa_group::Lead::Header {
-            row.child(body)
-        } else if reiwa {
-            // Line one: nickname and time; line two: the message.
-            row.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_color(theme.nickname)
-                                    .child(display::neutralize_bidi(&message.sender).into_owned()),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .font_family(style.time_font.clone())
-                                    .when_some(style.time_size, |d, size| d.text_size(size))
-                                    .text_color(theme.time)
-                                    .child(message.time.to_string()),
-                            ),
-                    )
-                    .child(body),
-            )
-        } else {
-            row.child(body)
-        };
-        row.children(
-            translatable
-                .then(|| self.translation_button(selected_channel, sequence, index, theme, cx)),
-        )
-        .into_any_element()
+        self.combined_log.update(cx, |log, _| log.sync(&self.state));
     }
 
     /// The fixed avatar slot of a message or member row: the image when it
@@ -9760,196 +8708,6 @@ impl ChatWindow {
                 slot.child(img(self.avatars.default_sized(nickname, pixels)).size_full())
             }
         }
-    }
-
-    fn render_combined_row(
-        &mut self,
-        row: usize,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = theme::current(cx);
-        let mut style = LogStyle::new(&self.appearance, theme);
-        // The picture shows through the rows at the pane's opacities.
-        let layers = channel_look::region_wallpaper(
-            &self.appearance.wallpapers(theme.dark).combined_log,
-            theme.panes.combined_log,
-            theme.dark,
-        )
-        .1;
-        style.slice = self.wallpapers.combined_log.slice(layers);
-        let (id, index) = match self.combined_rows.get(row) {
-            Some(&CombinedRow::Line(id, index)) => (id, index),
-            Some(&CombinedRow::System(index)) => {
-                return self.render_system_combined_row(row, index, &style, cx);
-            }
-            None => return div().into_any_element(),
-        };
-        let Some(conversation) = self.state.conversation(id) else {
-            return div().into_any_element();
-        };
-        let Some(message) = conversation.messages.get(index) else {
-            return div().into_any_element();
-        };
-        let sequence = message.sequence;
-        let network = self
-            .state
-            .networks()
-            .iter()
-            .find(|network| network.id == conversation.network)
-            .map(|network| self.network_label(network))
-            .unwrap_or_default();
-        // Same flow as the channel log's default layout: channel, network and
-        // nickname lead the text, so wrapped lines return to the text column.
-        let prefix = if message.activity {
-            format!(
-                "{} [{network}] ",
-                display::neutralize_bidi(&conversation.name)
-            )
-        } else {
-            format!(
-                "{} [{network}] {}",
-                display::neutralize_bidi(&conversation.name),
-                sender_prefix(message)
-            )
-        };
-        // Long URLs and character references are drawn as in the channel
-        // log, but stay plain text.
-        let compact = compact_urls::Compact::new(
-            &message.text,
-            message.links.as_slice(),
-            style.compact_urls,
-            style.decode_char_refs,
-        );
-        let highlights: Vec<_> = message
-            .highlights
-            .as_slice()
-            .iter()
-            .map(|range| compact.shown_range(range.clone()))
-            .collect();
-        // Drawn like the channel log's links, but never clickable.
-        let chips: Vec<_> = compact.linked().collect();
-        let urls = compact.shown_urls(message.links.as_slice());
-        let urls = if style.compact_urls { urls } else { Vec::new() };
-        let styled = styled_log_text(
-            &prefix,
-            compact.text(),
-            &urls,
-            &chips,
-            &highlights,
-            &[],
-            false,
-            None,
-            &style.theme,
-        );
-        let icons = (!chips.is_empty()).then(|| {
-            link_icons(
-                styled.layout().clone(),
-                chips.iter().map(|chip| chip.start + prefix.len()).collect(),
-                style.theme.panes.log_link,
-            )
-        });
-        div()
-            .id(("sub-message", row))
-            .w_full()
-            .flex()
-            .items_start()
-            .gap_1()
-            .py(px(1.))
-            .map(|d| style.combined_row(d, row))
-            .cursor_pointer()
-            .hover(|d| d.bg(theme.hover))
-            .child(style.time(message.time))
-            .child(
-                div()
-                    .debug_selector(move || format!("sub-text-{row}"))
-                    .flex_1()
-                    .min_w_0()
-                    .when(message.activity, |d| d.text_color(style.event_color))
-                    .when(message.alert, |d| d.text_color(theme.warning))
-                    .when(message.notice, |d| d.text_color(style.notice_color))
-                    .child(styled)
-                    .children(icons),
-            )
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                // A single click is too easy to hit while reading the combined log.
-                if event.click_count() == 2 {
-                    this.dispatch(Command::SelectChannel(id), window, cx);
-                    // The line is found by its sequence, not by the row's
-                    // index, which may have moved since this row was drawn.
-                    if this.state.selected_channel().map(|channel| channel.id) == Some(id)
-                        && this.state.conversation(id).is_some_and(|conversation| {
-                            conversation
-                                .messages
-                                .binary_search_by_key(&sequence, |message| message.sequence)
-                                .is_ok()
-                        })
-                    {
-                        this.reveal_message(id, sequence, cx);
-                    }
-                }
-            }))
-            .into_any_element()
-    }
-
-    /// A system line (CTCP) in the combined log: `[network] text` in the
-    /// system message color; a double-click opens the server log.
-    fn render_system_combined_row(
-        &mut self,
-        row: usize,
-        index: usize,
-        style: &LogStyle,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = theme::current(cx);
-        let Some((network_id, message)) = self.state.system_messages().get(index) else {
-            return div().into_any_element();
-        };
-        let network_id = *network_id;
-        let network = self
-            .state
-            .networks()
-            .iter()
-            .find(|network| network.id == network_id)
-            .map(|network| self.network_label(network))
-            .unwrap_or_default();
-        let prefix = format!("[{network}] ");
-        let styled = styled_log_text(
-            &prefix,
-            &message.text,
-            &[],
-            &[],
-            &[],
-            &[],
-            false,
-            None,
-            &style.theme,
-        );
-        div()
-            .id(("sub-message", row))
-            .w_full()
-            .flex()
-            .items_start()
-            .gap_1()
-            .py(px(1.))
-            .map(|d| style.combined_row(d, row))
-            .cursor_pointer()
-            .hover(|d| d.bg(theme.hover))
-            .child(style.time(message.time))
-            .child(
-                div()
-                    .debug_selector(move || format!("sub-text-{row}"))
-                    .flex_1()
-                    .min_w_0()
-                    .text_color(style.event_color)
-                    .child(styled),
-            )
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if event.click_count() == 2 {
-                    this.dispatch(Command::SelectServer(network_id), window, cx);
-                }
-            }))
-            .into_any_element()
     }
 
     fn render_member_rows(

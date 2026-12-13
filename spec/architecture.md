@@ -593,6 +593,15 @@ with `AnyView::cached`: a keystroke redraws only the window shell and the input,
 while each pane reuses its previous layout and paint until the chat window is
 notified of a state change (or the pane itself scrolls or changes hover state).
 State changes that affect panes must call `cx.notify()` on the chat window.
+The two logs are views with their own state (#1507, `ui` `log_view.rs`):
+`ChannelLog` keeps the scroll positions, the text selection, the URL hover, the
+jump emphasis and the row caches, `CombinedLog` its list and rows. A change of
+that state (a selection drag, a hover, the emphasis fading, a finished preview,
+a scroll) notifies only that view, so the other panes stay cached. Messages,
+settings and everything else a row shows stay in the chat window: rows are
+built in its context, and a log still redraws on every notification of the
+window. A log is leased while it builds rows, so nothing reached from there may
+read or update it through the chat window.
 GPUI still reshapes rows it did not draw in the previous frame; on Linux the
 vendored GPUI caches cosmic-text shaping per word (bounded) so a switch does not
 pay full shaping cost for every newly visible line (issue #5). The
@@ -2915,8 +2924,7 @@ height differs (a wide image, or a failure's one line, D110),
 the rows that showed the placeholder have their measured height replaced in
 their `LogList` (`LogList::invalidate`), except the row at the scroll top,
 which is on screen and remeasured anyway; the list is not reset. A finished
-load notifies the chat window, which redraws the cached panes; typing still
-reuses them.
+load notifies the channel log, the only pane that shows previews.
 
 Turning the setting off takes effect immediately: the cache stops answering,
 cancels running loads (checked between reads and before decoding), forgets

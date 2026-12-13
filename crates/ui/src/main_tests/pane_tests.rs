@@ -1660,8 +1660,8 @@ fn history_inserted_later_reaches_the_combined_log(cx: &mut TestAppContext) {
         let a = chat.state.channel_id(NetworkId(1), "#a").unwrap();
         chat.state
             .dispatch(cayenchat_app::Command::SelectChannel(a));
-        chat.sync_log_lists();
-        let before = chat.combined_rows.len();
+        chat.sync_log_lists(cx);
+        let before = chat.combined_log.read(cx).rows.len();
         // The history is appended with an ordinary sequence; the combined
         // log must be rebuilt.
         let sequence = chat.state.last_message_sequence();
@@ -1685,8 +1685,8 @@ fn history_inserted_later_reaches_the_combined_log(cx: &mut TestAppContext) {
             cx,
         );
         assert_eq!(chat.state.last_message_sequence(), sequence + 1);
-        chat.sync_log_lists();
-        assert_eq!(chat.combined_rows.len(), before + 1);
+        chat.sync_log_lists(cx);
+        assert_eq!(chat.combined_log.read(cx).rows.len(), before + 1);
     });
 }
 
@@ -1863,27 +1863,27 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
         let b = chat.state.channel_id(NetworkId(1), "#b").unwrap();
         chat.state
             .dispatch(cayenchat_app::Command::SelectChannel(b));
-        chat.sync_log_lists();
+        chat.sync_log_lists(cx);
         (
             b,
-            chat.channel_log_lists[&Selection::Channel(b)]
+            chat.channel_log.read(cx).lists[&Selection::Channel(b)]
                 .state
                 .item_count(),
         )
     });
     cx.run_until_parked();
 
-    let request = chat.update(cx, |chat, _| {
+    let request = chat.update(cx, |chat, cx| {
         // Far from the top, or another conversation: nothing is asked.
-        chat.scrolled_channel_log(b, 40);
+        chat.scrolled_channel_log(b, 40, cx);
         let a = chat.state.channel_id(NetworkId(1), "#a").unwrap();
-        chat.scrolled_channel_log(a, 0);
+        chat.scrolled_channel_log(a, 0, cx);
         assert!(chat.state.older_history_in_flight(b).is_none());
         assert!(chat.state.older_history_in_flight(a).is_none());
         // Scrolled to the top: one page is asked for, and only one.
-        chat.scrolled_channel_log(b, 0);
+        chat.scrolled_channel_log(b, 0, cx);
         let request = chat.state.older_history_in_flight(b).expect("asked");
-        chat.scrolled_channel_log(b, 1);
+        chat.scrolled_channel_log(b, 1, cx);
         assert_eq!(chat.state.older_history_in_flight(b), Some(request));
         request
     });
@@ -1893,16 +1893,18 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
             cayenchat_app::LineKind::Message,
             chat.state.conversation(b).unwrap().messages[0].sequence,
         );
-        chat.log_selection = Some(LogSelection {
-            source: Selection::Channel(b),
-            anchor: LogPosition {
-                row: on_screen,
-                byte: 0,
-            },
-            cursor: LogPosition {
-                row: on_screen,
-                byte: 3,
-            },
+        chat.channel_log.update(cx, |log, _| {
+            log.selection = Some(LogSelection {
+                source: Selection::Channel(b),
+                anchor: LogPosition {
+                    row: on_screen,
+                    byte: 0,
+                },
+                cursor: LogPosition {
+                    row: on_screen,
+                    byte: 3,
+                },
+            });
         });
         let before = chat.notifier.shown.len();
         chat.handle_events(
@@ -1951,7 +1953,7 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
             .collect();
         assert_eq!(marked, ["alice"]);
         assert!(!chat.state.is_highlighted(b));
-        let selection = chat.log_selection.unwrap();
+        let selection = chat.channel_log.read(cx).selection.unwrap();
         let recent = &chat.state.conversations()[1].messages[1];
         assert_eq!(recent.text, "recent");
         assert_eq!(
@@ -1962,15 +1964,15 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
             ),
             "still on \"recent\""
         );
-        chat.sync_log_lists();
+        chat.sync_log_lists(cx);
         assert_eq!(
-            chat.channel_log_lists[&Selection::Channel(b)]
+            chat.channel_log.read(cx).lists[&Selection::Channel(b)]
                 .state
                 .item_count(),
             channel_log_rows + 2
         );
         // The beginning was reached: scrolling asks nothing more.
-        chat.scrolled_channel_log(b, 0);
+        chat.scrolled_channel_log(b, 0, cx);
         assert!(chat.state.older_history_in_flight(b).is_none());
         // A page answering an old request is ignored.
         chat.handle_events(
@@ -3574,12 +3576,27 @@ fn typing_reuses_panes_and_new_messages_redraw_them(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(chat.read_with(cx, |chat, _| chat.pane_renders) > rendered);
-    let rows = chat.read_with(cx, |chat, _| {
-        chat.channel_log_lists[&Selection::Channel(channel)]
+    let rows = chat.read_with(cx, |chat, cx| {
+        chat.channel_log.read(cx).lists[&Selection::Channel(channel)]
             .state
             .item_count()
     });
     assert!(rows >= 1);
+
+    // What only the channel log shows redraws it alone: the other three
+    // panes stay cached.
+    let rendered = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let log = chat.read_with(cx, |chat, _| chat.channel_log.clone());
+    log.update(cx, |log, cx| {
+        log.url_hover = Some((channel, 0));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        chat.read_with(cx, |chat, _| chat.pane_renders),
+        rendered + 1,
+        "only the channel log redraws"
+    );
 }
 
 #[gpui::test]
