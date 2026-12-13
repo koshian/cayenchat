@@ -486,7 +486,7 @@ goes through its gate; a change that cannot should say why.
 | Log file paths | `storage::chatlog::path_component` (Windows reserved names include `CONIN$`, `CONOUT$`, `COM¹`–`COM³`, `LPT¹`–`LPT³`) | Done (#553) |
 | Log file contents | The line escaping in `storage::chatlog` (controls, bidirectional controls) | Done |
 | Retained lines: messages, topics, server lines | `app::new_message` (and the topic and edit paths): bidirectional controls become U+200B, of the same length, so offsets for links and selection hold. It is the only way a retained line is built | Done |
-| Names drawn in the app (nicknames, channel and server names, WHOIS fields) | `model::display::neutralize_bidi` at each draw site | Done, per site |
+| Names drawn in the app (nicknames, channel and server names, WHOIS fields) | `model::display::neutralize_bidi` at each draw site; server labels (display name or reported name) come already neutralized from `ChatWindow::network_label` (#1535) | Done, per site |
 | Connection status rows (server-provided disconnection reasons) | `model::display::neutralize_bidi` on the formatted row text | Done (#689) |
 | Settings window auto-join summary (channel names from an imported settings file) | `model::display::neutralize_bidi` on each name (#715) | Done |
 | Accessible names of the auto-join list's checkboxes (typed or imported channel names) | `model::display::shown_line(name, Some(100))` where the name is built (#1237) | Done |
