@@ -33,7 +33,8 @@ use std::{
 use irc_proto::{Command as IrcCommand, Message as IrcMessage};
 use tokio::time::Instant;
 
-use cayenchat_model::{Member, names::CaseMapping};
+use crate::CaseMapping;
+use cayenchat_model::Member;
 
 use crate::{Event, presence::PresenceIndex, text::nickname_key};
 

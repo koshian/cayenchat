@@ -49,7 +49,7 @@ use std::{collections::VecDeque, time::Duration, time::SystemTime};
 use irc_proto::{Command as IrcCommand, Message as IrcMessage, Prefix, Response};
 use tokio::time::Instant;
 
-use cayenchat_model::names::CaseMapping;
+use crate::CaseMapping;
 use encoding_rs::Encoding;
 
 use crate::isupport::ChanTypes;

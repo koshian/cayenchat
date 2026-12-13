@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use crate::wallpaper_crop::CropState;
 
-use cayenchat_model::{display, names::CaseMapping};
+use cayenchat_model::{display, names::NameRule};
 use cayenchat_storage::{
     AutoJoinEntry, ChannelLook, CharRefMode, DEFAULT_WALLPAPER_BLUR, MAX_FONT_SIZE,
     MAX_WALLPAPER_BLUR, MAX_WALLPAPER_BRIGHTNESS, MAX_WALLPAPER_PATH_BYTES,
@@ -61,7 +61,7 @@ pub(crate) struct Choices {
 
 impl Choices {
     /// What `profile` holds for `channel` now.
-    pub(crate) fn of(profile: &ServerProfile, channel: &str, mapping: CaseMapping) -> Self {
+    pub(crate) fn of(profile: &ServerProfile, channel: &str, mapping: NameRule) -> Self {
         let same = |left: &str, right: &str| mapping.same(left, right);
         let saved = profile.channel_charset(channel, same);
         Self {
@@ -102,7 +102,7 @@ pub(crate) fn channel_encodings_allowed(
 pub(crate) fn apply_charsets(
     profile: &mut ServerProfile,
     channel: &str,
-    mapping: CaseMapping,
+    mapping: NameRule,
     choices: Choices,
     utf8_only: bool,
     i18n: &Localizer,
@@ -125,7 +125,7 @@ pub(crate) fn apply_charsets(
 pub(crate) fn apply_auto_join(
     profile: &mut ServerProfile,
     channel: &str,
-    mapping: CaseMapping,
+    mapping: NameRule,
     enabled: bool,
 ) -> String {
     let mut entries = profile.auto_join_entries();
@@ -146,11 +146,7 @@ pub(crate) fn apply_auto_join(
 }
 
 /// Whether the profile's auto-join list holds `channel`, on or off.
-pub(crate) fn auto_join_listed(
-    profile: &ServerProfile,
-    channel: &str,
-    mapping: CaseMapping,
-) -> bool {
+pub(crate) fn auto_join_listed(profile: &ServerProfile, channel: &str, mapping: NameRule) -> bool {
     profile
         .auto_join_entries()
         .iter()
@@ -163,7 +159,7 @@ pub(crate) fn auto_join_listed(
 pub(crate) fn remove_auto_join(
     profile: &mut ServerProfile,
     channel: &str,
-    mapping: CaseMapping,
+    mapping: NameRule,
 ) -> bool {
     let mut entries = profile.auto_join_entries();
     let before = entries.len();
@@ -184,7 +180,7 @@ pub(crate) fn save_channel_choices(
     settings: &mut Settings,
     profile_id: &str,
     channel: &str,
-    mapping: CaseMapping,
+    mapping: NameRule,
     choices: Choices,
     mut look: ChannelLook,
     utf8_only: bool,
@@ -568,7 +564,7 @@ pub(crate) struct ChannelSettingsView {
     owner: WindowHandle<ChatWindow>,
     profile_id: String,
     channel: String,
-    mapping: CaseMapping,
+    mapping: NameRule,
     /// The server's name as shown under the title.
     server: String,
     /// Whether the server allows only UTF-8, read when the window opened so
@@ -611,7 +607,7 @@ impl ChannelSettingsView {
         owner: WindowHandle<ChatWindow>,
         profile_id: String,
         channel: &str,
-        mapping: CaseMapping,
+        mapping: NameRule,
         server: String,
         utf8_only: bool,
         choices: Choices,
@@ -1506,7 +1502,7 @@ impl ChatWindow {
         &mut self,
         profile_id: &str,
         channel: &str,
-        mapping: CaseMapping,
+        mapping: NameRule,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1631,7 +1627,7 @@ impl ChatWindow {
         &mut self,
         profile_id: &str,
         channel: &str,
-        mapping: CaseMapping,
+        mapping: NameRule,
         base: &ChannelLook,
         look: &ChannelLook,
         cx: &mut Context<Self>,
@@ -1668,7 +1664,7 @@ impl ChatWindow {
         &mut self,
         profile_id: &str,
         channel: &str,
-        mapping: CaseMapping,
+        mapping: NameRule,
         base: &(Choices, ChannelLook),
         choices: Choices,
         look: ChannelLook,
@@ -1697,7 +1693,7 @@ impl ChatWindow {
         &mut self,
         profile_id: &str,
         channel: &str,
-        mapping: CaseMapping,
+        mapping: NameRule,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -1746,7 +1742,7 @@ pub(crate) struct SaveJob {
     owner: WindowHandle<ChatWindow>,
     profile_id: String,
     channel: String,
-    mapping: CaseMapping,
+    mapping: NameRule,
     base: (Choices, ChannelLook),
     choices: Choices,
     look: ChannelLook,

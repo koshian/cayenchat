@@ -1998,3 +1998,25 @@ run_baseline.py --runs 1 --load-only --channels 3 --members 2000 --history 200 -
 
 All are within the run-to-run spread; RSS stayed at 179–190 MiB and the PING
 round trip during S4a and S7 at 0.5–0.6 ms on both.
+
+## Name rule in `model` (2026-12-13, #1503)
+
+Names are folded through `model::names::NameRule` (ASCII letters plus a list
+of punctuation pairs the backend supplies) instead of a `match` on IRC's case
+mapping. Folding is on the receive path (`AppState::channel_id`, nickname
+comparisons), so it was measured both ways.
+
+- Folding alone, a temporary release-mode test (not committed), names of 8 to
+  15 characters: about 50 ns a name with the `match`, about 60 ns with the
+  rule. A received line folds a few names.
+- S2–S4b under Xvfb on Linux x86_64, release builds, `run_baseline.py --runs 1`
+  alternating, parent (master `9fd39d5d`) and branch, three runs each:
+
+| | S2 idle CPU % | S4a CPU % | S4b max CPU % | RSS MiB (S4b) |
+|---|---|---|---|---|
+| parent | 0.48, 0.55, 0.59 | 139.9, 106.1, 108.9 | 160, 260, 261 | 192 |
+| branch | 0.59, 0.69, 0.83 | 108.5, 109.0, 107.1 | 260, 261, 260 | 191–194 |
+
+The parent's first run is an outlier (S4a and S4b unlike its other two). The
+rest are within the run-to-run spread; lines read per second in S4b were
+128k–135k on both.

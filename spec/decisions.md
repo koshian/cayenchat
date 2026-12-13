@@ -2407,8 +2407,8 @@ conversation titles are unchanged.
 - **Queried by `irc-core` on every own JOIN** (auto-join, `/join`, menu,
   rejoin after reconnect) with `MODE <channel>`. `RPL_CHANNELMODEIS` (324)
   sets the channel's letters; later `MODE` lines change them. `Event::ChannelModes`
-  carries the letters; a 324 is not a `ChannelActivity` and is not logged as a
-  mode change. The existing key redaction of logs and the wire transcript is
+  carries the label to show (`+` and the letters); a 324 is not a
+  `ChannelActivity` and is not logged as a mode change. The existing key redaction of logs and the wire transcript is
   unchanged.
 - **Letters only.** Arguments (a key, a limit) are never read, so they cannot
   reach the title whatever the server's `CHANMODES` says. Letters of `CHANMODES`
@@ -2419,7 +2419,7 @@ conversation titles are unchanged.
   not applied (no baseline), and history replay does not change the modes.
   Own JOIN, PART, KICK and disconnect discard the state. The state is kept per
   connection and folded channel name in `irc-core`, and per conversation
-  (`Conversation::modes`) in the app, so equal names on two servers never mix.
+  (`Conversation::mode_label`) in the app, so equal names on two servers never mix.
 - A reply is not awaited: a server that never answers just leaves the modes out.
 - **Bounded.** At most 512 channels per connection are tracked; a join beyond
   that keeps unknown modes (no prefix) and is reported once as a diagnostic.

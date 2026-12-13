@@ -5,7 +5,7 @@ use super::ChatWindow;
 use crate::channel_settings_dialog::ChannelSettingsView;
 use crate::localization::Key;
 use crate::support::{click_checkbox_box, press_and_release as press};
-use cayenchat_model::names::CaseMapping;
+use cayenchat_irc_core::CaseMapping;
 use cayenchat_storage::{
     CharRefMode, DEFAULT_WALLPAPER_BLUR, TextEncoding, WallpaperFit, WallpaperRegion,
 };
@@ -16,7 +16,7 @@ fn install_globals(cx: &mut TestAppContext) {
 }
 
 fn same(left: &str, right: &str) -> bool {
-    CaseMapping::default().same(left, right)
+    CaseMapping::default().rule().same(left, right)
 }
 
 /// Opens the window of `channel` and returns its view and a context drawing
@@ -32,7 +32,13 @@ pub(super) fn open_channel_window(
     cx.update(|window, cx| {
         chat.update(cx, |chat, cx| {
             let id = chat.saved.selected_profile().unwrap().id.clone();
-            chat.open_channel_settings_window(&id, channel, CaseMapping::default(), window, cx);
+            chat.open_channel_settings_window(
+                &id,
+                channel,
+                CaseMapping::default().rule(),
+                window,
+                cx,
+            );
         })
     });
     let handle = chat.read_with(cx, |chat, _| {
@@ -196,7 +202,13 @@ fn a_second_request_raises_the_open_window(cx: &mut TestAppContext) {
         cx.update(|window, cx| {
             chat.update(cx, |chat, cx| {
                 let id = chat.saved.selected_profile().unwrap().id.clone();
-                chat.open_channel_settings_window(&id, channel, CaseMapping::default(), window, cx);
+                chat.open_channel_settings_window(
+                    &id,
+                    channel,
+                    CaseMapping::default().rule(),
+                    window,
+                    cx,
+                );
             })
         });
     };

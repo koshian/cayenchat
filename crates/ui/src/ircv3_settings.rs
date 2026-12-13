@@ -1105,8 +1105,8 @@ impl ChatWindow {
             return OwnAvatarStatus::default();
         };
         let session = &self.sessions[&network];
-        let connected = session.irc.is_some()
-            && self.state.status(network) == Some(&ConnectionStatus::Registered);
+        let connected =
+            session.irc.is_some() && self.state.status(network) == Some(&ConnectionStatus::Online);
         let own = &session.own_avatar;
         OwnAvatarStatus {
             connected,
@@ -1129,7 +1129,7 @@ impl ChatWindow {
         let network = self
             .network_of_profile(profile_id)
             .ok_or(Key::Ircv3AvatarUnavailable)?;
-        let registered = self.state.status(network) == Some(&ConnectionStatus::Registered);
+        let registered = self.state.status(network) == Some(&ConnectionStatus::Online);
         let session = self
             .sessions
             .get_mut(&network)

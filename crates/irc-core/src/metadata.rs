@@ -53,7 +53,7 @@
 
 use std::{collections::HashSet, time::Duration};
 
-use cayenchat_model::names::CaseMapping;
+use crate::CaseMapping;
 use irc_proto::{Command as IrcCommand, Message as IrcMessage};
 use tokio::time::Instant;
 

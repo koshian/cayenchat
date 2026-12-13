@@ -1,48 +1,54 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Nicknames and channel names compared the way IRC servers compare them.
-//! The case mapping a server uses is advertised as `CASEMAPPING` in
-//! RPL_ISUPPORT; RFC 1459 applies until it says otherwise. Nicknames and
-//! channel names both follow the network's [`CaseMapping`]
-//! ([`CaseMapping::fold`], [`CaseMapping::same`]) so two names the server keeps
-//! apart never share a conversation or a user.
+//! Nicknames and channel names compared the way their network compares them.
+//! A backend describes that as a [`NameRule`]; nicknames and channel names
+//! both follow it, so two names the server keeps apart never share a
+//! conversation or a user.
 
-/// How a server folds names for comparison.
+/// How names fold for comparison and keys. The default compares them exactly.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CaseMapping {
-    /// ASCII letters only (`CASEMAPPING=ascii`). Also the safe choice for a
-    /// mapping we do not know (for example `rfc7613`): it merges the fewest
-    /// names.
-    Ascii,
-    /// ASCII letters, and `[]\` as the uppercase forms of `{}|`.
-    Rfc1459Strict,
-    /// `Rfc1459Strict` plus `~` as the uppercase form of `^`. The default
-    /// when a server advertises nothing.
-    #[default]
-    Rfc1459,
+pub struct NameRule {
+    /// ASCII letters compare without case.
+    ascii_caseless: bool,
+    /// Further characters that fold to another one.
+    pairs: &'static [(char, char)],
 }
 
-impl CaseMapping {
-    /// The mapping named by a `CASEMAPPING` value (case-insensitive).
-    pub fn parse(value: &str) -> Self {
-        if value.eq_ignore_ascii_case("rfc1459") {
-            Self::Rfc1459
-        } else if value.eq_ignore_ascii_case("rfc1459-strict") {
-            Self::Rfc1459Strict
-        } else {
-            Self::Ascii
+impl NameRule {
+    /// Every character counts: names differing in case are different.
+    pub const EXACT: Self = Self {
+        ascii_caseless: false,
+        pairs: &[],
+    };
+
+    /// ASCII letters compare without case, and the first character of each
+    /// pair folds to the second. Both are ASCII punctuation, so folding never
+    /// changes a name's UTF-8 length.
+    pub const fn ascii_caseless(pairs: &'static [(char, char)]) -> Self {
+        let mut index = 0;
+        while index < pairs.len() {
+            let (from, to) = pairs[index];
+            assert!(from.is_ascii_punctuation() && to.is_ascii_punctuation());
+            index += 1;
+        }
+        Self {
+            ascii_caseless: true,
+            pairs,
         }
     }
 
-    /// `ch` in its folded (lowercase) form. The UTF-8 length never changes.
+    /// `ch` in its folded form. The UTF-8 length never changes.
+    #[inline]
     pub fn fold_char(self, ch: char) -> char {
-        match (self, ch) {
-            (Self::Ascii, ch) => ch.to_ascii_lowercase(),
-            (_, '[') => '{',
-            (_, ']') => '}',
-            (_, '\\') => '|',
-            (Self::Rfc1459, '~') => '^',
-            (_, ch) => ch.to_ascii_lowercase(),
+        if !self.ascii_caseless {
+            return ch;
         }
+        // Letters and other scripts, nearly every character, skip the pairs.
+        if ch.is_ascii_punctuation()
+            && let Some(&(_, to)) = self.pairs.iter().find(|(from, _)| *from == ch)
+        {
+            return to;
+        }
+        ch.to_ascii_lowercase()
     }
 
     /// `name` folded for use as a key. Byte offsets stay valid in the
@@ -51,8 +57,7 @@ impl CaseMapping {
         name.chars().map(|ch| self.fold_char(ch)).collect()
     }
 
-    /// Whether two names are the same under this mapping, without
-    /// allocating.
+    /// Whether two names are the same under this rule, without allocating.
     pub fn same(self, left: &str, right: &str) -> bool {
         left.len() == right.len()
             && left
@@ -67,38 +72,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rfc1459_pairs_and_ascii_letters_fold_and_nothing_else() {
-        assert!(CaseMapping::Rfc1459.same("#Foo[1]\\~", "#foo{1}|^"));
-        assert_eq!(CaseMapping::Rfc1459.fold("#Foo[1]\\~"), "#foo{1}|^");
-        // Only ASCII letters change case; other scripts compare exactly.
-        assert!(!CaseMapping::Rfc1459.same("#Ä", "#ä"));
-        assert!(CaseMapping::Rfc1459.same("#日本語", "#日本語"));
-        assert!(!CaseMapping::Rfc1459.same("#a", "#ab"));
-        assert_eq!(CaseMapping::Rfc1459.fold("#Ä日本").len(), "#Ä日本".len());
+    fn an_exact_rule_folds_nothing() {
+        assert_eq!(NameRule::default(), NameRule::EXACT);
+        assert!(!NameRule::EXACT.same("#Room", "#room"));
+        assert!(NameRule::EXACT.same("#Room", "#Room"));
+        assert_eq!(NameRule::EXACT.fold("#Room[~"), "#Room[~");
     }
 
     #[test]
-    fn each_mapping_merges_only_its_own_pairs() {
-        use CaseMapping::*;
-        assert!(Ascii.same("#Foo", "#fOO"));
-        assert!(!Ascii.same("#foo[1]", "#foo{1}"));
-        assert!(!Ascii.same("#foo~", "#foo^"));
-        assert!(Rfc1459Strict.same("#foo[1]\\", "#foo{1}|"));
-        assert!(!Rfc1459Strict.same("#foo~", "#foo^"));
-        assert!(Rfc1459.same("#foo~", "#foo^"));
-        assert_eq!(Ascii.fold("#A[~"), "#a[~");
-        assert_eq!(Rfc1459Strict.fold("#A[~"), "#a{~");
-        assert_eq!(CaseMapping::default(), Rfc1459);
-    }
-
-    #[test]
-    fn casemapping_values_parse_and_unknown_ones_merge_least() {
-        assert_eq!(CaseMapping::parse("rfc1459"), CaseMapping::Rfc1459);
-        assert_eq!(
-            CaseMapping::parse("RFC1459-Strict"),
-            CaseMapping::Rfc1459Strict
-        );
-        assert_eq!(CaseMapping::parse("ascii"), CaseMapping::Ascii);
-        assert_eq!(CaseMapping::parse("rfc7613"), CaseMapping::Ascii);
+    fn a_caseless_rule_folds_ascii_letters_and_its_pairs_only() {
+        let rule = NameRule::ascii_caseless(&[('[', '{')]);
+        assert!(rule.same("#Foo[", "#fOO{"));
+        assert!(!rule.same("#foo]", "#foo}"));
+        // Other scripts compare exactly, and lengths never change.
+        assert!(!rule.same("#Ä", "#ä"));
+        assert!(!rule.same("#a", "#ab"));
+        assert_eq!(rule.fold("#Ä日本").len(), "#Ä日本".len());
     }
 }
