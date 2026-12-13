@@ -32,6 +32,8 @@ D042 では `model`、`storage`、`translate` など GPUI-free コアは MPL-2.0
 
 ## 4. 識別子、設定、CLI 名
 
+翻訳の IPC 宛先をアプリごとに分ける推奨（この章と 6・7 章）は、D125（`spec/decisions.md`、#1522）の共有デーモンに置き換わりました。
+
 - 既存 macOS バンドルは `com.cayenchat.app`、テスト版は `com.cayenchat.test` です。独立版は製品名が未決なので、識別子を決める前に名前空間と通知・ログイン項目の衝突を確認します。
 - 既存 IPC は Unix の `CayenChat/ipc/translate.sock`、Windows の `CayenChat-translate-<SID>`、モデルは `CayenChat/models`、設定は CayenChat の `settings.json` です。#1382 の推奨は IPC 名と設定をアプリごとに分け、モデルだけ共有することです。新しい識別子／名前から IPC と独立設定のパスを決め、二度コピーの補助プロセスもアプリごとの起動先にします。取得・削除はモデルごとのプロセス間ロックを前提にします。
 - `cayenslate` は現在すでに `/usr/bin/cayenslate`（Debian のリンク）、macOS の `~/.local/bin/cayenslate`（ユーザー作成リンク）、Windows の `cayenslate.cmd`（利用者作成）で CayenChat の CLI を指します。独立版の CLI に同名を割り当てると PATH と既存スクリプトの競合になります。既存名を互換用に保つか、独立版に別名を設けるかは配布設計時に決め、両方を同時導入した場合の選択順を明記します。製品名や CLI 名は本調査では決めません。
