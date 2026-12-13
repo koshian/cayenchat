@@ -516,7 +516,7 @@ impl Translations {
             .collect();
         self.installed = installed;
         for &model in &lost {
-            self.release_then(model, || {});
+            self.release_then(model, |_| {});
         }
         lost
     }
@@ -525,8 +525,9 @@ impl Translations {
     /// the file is removed.
     /// `done` is called once the daemon has let go of the model, which it may
     /// hold for any client, or at once when there is nothing to wait for
-    /// (#1201).
-    pub(crate) fn release_then(&self, model: ModelId, done: impl FnOnce() + Send + 'static) {
+    /// (#1201), with false when it could not be made to
+    /// ([`translate_daemon::release`]).
+    pub(crate) fn release_then(&self, model: ModelId, done: impl FnOnce(bool) + Send + 'static) {
         if let Some(translator) = &self.translator {
             translator.release(model);
         }

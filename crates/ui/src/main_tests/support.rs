@@ -26,11 +26,18 @@ pub(crate) fn tempdir() -> std::io::Result<tempfile::TempDir> {
 /// the running test's translations reach.
 pub(crate) struct FakeDaemon {
     directory: tempfile::TempDir,
+    endpoint: std::path::PathBuf,
 }
 
 impl FakeDaemon {
     pub(crate) fn install(&self, model: cayenchat_translate::ModelId) {
         put_model(self.directory.path(), model);
+    }
+
+    /// Where it listens.
+    #[cfg(unix)]
+    pub(crate) fn endpoint(&self) -> &std::path::Path {
+        &self.endpoint
     }
 }
 
@@ -98,12 +105,15 @@ pub(crate) fn daemon(
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     // Never started as a program: the thread above is the daemon.
-    let client = Client::new(endpoint, "/nonexistent/cayenslated", directory.path());
+    let client = Client::new(&endpoint, "/nonexistent/cayenslated", directory.path());
     crate::translate_daemon::set_daemon(Some((
         std::sync::Arc::new(client),
         directory.path().to_owned(),
     )));
-    FakeDaemon { directory }
+    FakeDaemon {
+        directory,
+        endpoint,
+    }
 }
 
 /// Installs the globals every UI test needs: the in-memory secret store and

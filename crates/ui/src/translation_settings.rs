@@ -71,6 +71,9 @@ pub(crate) struct Entry {
     installed: bool,
     /// A partial file may be there (an interrupted or failed download).
     partial: bool,
+    /// A removal waits for the model to be let go; pressing again adds
+    /// nothing.
+    removing: bool,
 }
 
 pub(crate) struct TranslationSettings {
@@ -104,6 +107,7 @@ impl TranslationSettings {
                 state: Model::Idle,
                 installed: on_disk.contains(&model),
                 partial: partial_model_on_disk(model),
+                removing: false,
             }),
             consent: None,
             consent_bounds: Rc::default(),
@@ -467,36 +471,46 @@ impl SettingsWindow {
     }
 
     fn remove_translation_model(&mut self, model: ModelId, cx: &mut Context<Self>) {
+        let entry = self.translation.entry_mut(model);
+        if entry.removing || matches!(entry.state, Model::Downloading { .. }) {
+            return;
+        }
+        entry.removing = true;
+        // What uses the model stops and the loaded one is dropped first, so
+        // the file is not in use when it goes (#1189). The thread drops it
+        // later, and Windows cannot delete a mapped file, so the file goes
+        // once the thread says it is done (#1201).
+        let (released_tx, released_rx) = futures_channel::oneshot::channel::<bool>();
+        let _ = self.owner.update(cx, |owner, _, _| {
+            owner.translation.release_then(model, move |released| {
+                let _ = released_tx.send(released);
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            // An Err means nobody asked the daemon.
+            let released = released_rx.await.unwrap_or(false);
+            let _ = this.update(cx, |this, cx| {
+                this.remove_released_model(model, released, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn remove_released_model(&mut self, model: ModelId, released: bool, cx: &mut Context<Self>) {
+        self.translation.entry_mut(model).removing = false;
+        // A download started while the release was pending owns the files.
         if matches!(
             self.translation.entry(model).state,
             Model::Downloading { .. }
         ) {
             return;
         }
-        // What uses the model stops and the loaded one is dropped first, so
-        // the file is not in use when it goes (#1189). The thread drops it
-        // later, and Windows cannot delete a mapped file, so the file goes
-        // once the thread says it is done (#1201).
-        let (released_tx, released_rx) = futures_channel::oneshot::channel::<()>();
-        let _ = self.owner.update(cx, |owner, _, _| {
-            owner.translation.release_then(model, move || {
-                let _ = released_tx.send(());
-            })
-        });
-        cx.spawn(async move |this, cx| {
-            // An Err means the thread ended without answering: the model is gone too.
-            let _ = released_rx.await;
-            let _ = this.update(cx, |this, cx| this.remove_released_model(model, cx));
-        })
-        .detach();
-    }
-
-    fn remove_released_model(&mut self, model: ModelId, cx: &mut Context<Self>) {
-        // A download started while the release was pending owns the files.
-        if matches!(
-            self.translation.entry(model).state,
-            Model::Downloading { .. }
-        ) {
+        // The daemon may still hold the file: it stays, and can be removed
+        // again.
+        if !released {
+            let text = self.i18n.text(Key::TranslationModelInUse);
+            self.translation.entry_mut(model).state = Model::RemovalFailed(text);
+            cx.notify();
             return;
         }
         if let Some(store) = store(model)
@@ -1831,6 +1845,64 @@ mod tests {
         assert!(!partial.exists());
         super::TEST_DIRECTORY.set(None);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A daemon that does not let go of the model (here too busy to be
+    /// asked) keeps the file, which can be removed again later.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_model_the_daemon_did_not_let_go_is_not_removed(cx: &mut TestAppContext) {
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        // The daemon is asked on a thread of its own, which wakes the task.
+        cx.executor().allow_parking();
+        let daemon = crate::support::daemon(|_, _| Ok(String::new()));
+        let model = ModelId::Plamo2b;
+        let directory = crate::support::tempdir().unwrap();
+        super::TEST_DIRECTORY.set(Some(directory.path().to_owned()));
+        let partial = directory
+            .path()
+            .join(format!("{}.part", model.spec().file_name));
+        std::fs::write(&partial, b"part").unwrap();
+        // All the connections the daemon serves at once, held open.
+        let held: Vec<_> = (0..2 * cayenchat_translate::MAX_QUEUED)
+            .map(|_| std::os::unix::net::UnixStream::connect(daemon.endpoint()).unwrap())
+            .collect();
+        let remove = |cx: &mut VisualTestContext| {
+            form.update(cx, |form, cx| {
+                form.translation.entry_mut(model).partial = true;
+                form.remove_translation_model(model, cx);
+                assert!(form.translation.entry(model).removing);
+                // Pressed again while it waits: nothing more is asked.
+                form.remove_translation_model(model, cx);
+            });
+            for _ in 0..2000 {
+                cx.run_until_parked();
+                if !form.read_with(cx, |form, _| form.translation.entry(model).removing) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the removal did not end");
+        };
+        remove(cx);
+        form.read_with(cx, |form, _| {
+            assert!(matches!(
+                form.translation.entry(model).state,
+                Model::RemovalFailed(_)
+            ));
+        });
+        assert!(partial.exists());
+        drop(held);
+        // The daemon gives the connections back shortly after.
+        for _ in 0..200 {
+            remove(cx);
+            if !partial.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!partial.exists());
+        super::TEST_DIRECTORY.set(None);
     }
 
     #[gpui::test]

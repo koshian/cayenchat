@@ -1265,6 +1265,7 @@
   "translation_model_mismatch": "取得したファイルがチェックサムと一致しなかったため削除しました。やり直してください。",
   "translation_model_io": "モデルのファイルを書き込めないか、削除できませんでした。",
   "translation_model_busy": "別の CayenChat がこのモデルを取得中のため、削除できません。",
+  "translation_model_in_use": "翻訳の処理がこのモデルを解放していないため、削除しませんでした。少し待ってから、もう一度削除してください。",
   "translation_model_no_directory": "モデルを置くフォルダーが見つかりません。",
   "translation_default_model": "既定のモデル",
   "translation_default_model_hint": "受信した発言の翻訳に使います。「翻訳して送信」と翻訳パネルは、下で個別に選ばない限りこれを使います。",

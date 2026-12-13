@@ -24,22 +24,24 @@ pub(crate) fn translator() -> Option<Translator> {
 }
 
 /// Makes the daemon let go of `model`, whose file is going away, then calls
-/// `done`. The wait is on a thread of its own; without a daemon `done` runs
-/// at once.
-pub(crate) fn release(model: ModelId, done: impl FnOnce() + Send + 'static) {
+/// `done` with whether it has: false when it refused or could not be asked,
+/// and may still hold the file. The wait is on a thread of its own; without a
+/// daemon `done` runs at once. When the thread cannot be started `done` is
+/// dropped uncalled, and the model was not let go.
+pub(crate) fn release(model: ModelId, done: impl FnOnce(bool) + Send + 'static) {
     let Some((client, _)) = daemon() else {
-        done();
+        done(true);
         return;
     };
     let spawned = thread::Builder::new()
         .name("translate-release".into())
         .spawn(move || {
-            if let Err(error) = client.release(model) {
+            let released = client.release(model);
+            if let Err(error) = &released {
                 log::warn!("translation daemon: {error}");
             }
-            done();
+            done(released.is_ok());
         });
-    // `done` went with the closure; whoever waits for it sees it dropped.
     if let Err(error) = spawned {
         log::warn!("could not release the translation model: {error}");
     }
