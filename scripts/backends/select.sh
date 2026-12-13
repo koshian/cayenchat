@@ -30,9 +30,6 @@ lines=$(jq -er '
 
 [ "$(printf '%s\n' "$lines" | head -n1)" = "$key" ] || { echo "key differs" >&2; exit 1; }
 
-sha256() {
-  sha256sum "$1" | cut -d' ' -f1
-}
 safe_file() { # a plain file name directly in DIR
   [[ $1 =~ ^[A-Za-z0-9._-]+$ && $1 != .* ]] && [ -f "$dir/$1" ] && [ ! -L "$dir/$1" ]
 }
@@ -46,7 +43,7 @@ while IFS=$'\t' read -r kind a b c; do
       ;;
     M)
       safe_file "$b" || { echo "$b is missing or not a plain file name" >&2; exit 1; }
-      [ "$(sha256 "$dir/$b")" = "$c" ] || { echo "$b does not match its checksum" >&2; exit 1; }
+      [ "$("$here/sha256.sh" "$dir/$b")" = "$c" ] || { echo "$b does not match its checksum" >&2; exit 1; }
       [ "$a" = cpu ] && cpu=1
       [ -n "$want" ] && [ "$a" = "$want" ] && gpu=1
       ;;

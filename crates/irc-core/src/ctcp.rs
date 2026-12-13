@@ -37,14 +37,14 @@ use std::{
     time::Duration,
 };
 
-use irc::proto::{Command as IrcCommand, Message as IrcMessage, Prefix};
+use irc_proto::{Command as IrcCommand, Message as IrcMessage, Prefix};
 use tokio::time::Instant;
 
 use crate::{
     Event,
+    isupport::ChanTypes,
     metadata::Handled,
     text::{nickname_key, strip_formatting},
-    valid_channel,
 };
 use cayenchat_model::{display::shown_line, names::CaseMapping};
 
@@ -300,7 +300,8 @@ impl CtcpReplies {
             return Some(handled);
         }
         // STATUSMSG (`@#chan`) reaches part of a channel; still a channel.
-        let to_channel = valid_channel(target.trim_start_matches(['~', '@', '%', '+']));
+        let to_channel = ChanTypes::ALL.is_channel(target)
+            || ChanTypes::ALL.is_channel(target.trim_start_matches(['~', '@', '%', '+']));
         if !to_channel && !mapping.same(target, current_nick) {
             return Some(handled);
         }

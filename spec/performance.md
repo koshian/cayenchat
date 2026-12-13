@@ -42,7 +42,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | Bounded queues: 512 events worker→UI, 128 commands UI→worker | `irc-core` `EVENT_CAPACITY`, `COMMAND_CAPACITY` | A slow UI back-pressures the worker, which stops reading the socket, instead of buffering without limit. |
 | Event pump awaits events; no timer polling. One pump task per connection, up to 256 events per update, yielding between batches | `ui` `spawn_event_pump`, `EVENT_BATCH_LIMIT` | An idle connection wakes nothing; input, redraws and other servers interleave with bursts. The earlier 50 ms poll capped throughput and woke 20 times a second. |
 | Wake-up watching costs two idle threads and at most 1 wakeup/s (the sleep notice, #445, adds no thread or timer: it uses the same OS listener, and on Linux one idle inhibitor lock) | `ui` `wake.rs`: a clock-check thread sleeping 60 s (5 s when the OS gives no wake notice, e.g. Linux without logind; none on macOS, #808) that reads `SystemTime` and does nothing else, plus the OS notice listener (blocked, no polling) | The only periodic work added for sleep recovery; no per-message or per-frame cost. Not part of the baseline run: re-measure idle wakeups with the baseline procedure if the intervals shrink. |
-| No periodic timers while idle | registration progress/timeout timers stop at 001; the watchdog ends once connected; menu-bar hover polling runs only while the bar is hover-revealed | Idle CPU and wakeups stay near zero. The `irc` crate still sends its own PING every 180 s per connection. |
+| No periodic timers while idle | registration progress/timeout timers stop at 001; the watchdog ends once connected; menu-bar hover polling runs only while the bar is hover-revealed | Idle CPU and wakeups stay near zero. The link still sends its own PING every 180 s per connection. |
 | All credential-store access (Keychain, Credential Manager, Secret Service, local file) runs on one `credential-store` thread, one job at a time; the UI thread only queues a job and receives the result as an event | `ui::secrets::run`, `Worker` (D087) | A permission dialog or a slow D-Bus answer cannot stop the window, and two threads cannot stop it by taking turns at the backend's lock (#638). The queue is unbounded but holds one job per user action or connection attempt; nothing polls. `a_slow_store_does_not_stop_the_window` gates a read and checks that the window keeps working. |
 | Per-channel log cap: 2,000 lines, trimmed to 1,000 when exceeded; server log the same | `app` `push_bounded` | Memory per log is bounded; trimming in chunks amortizes the shift. |
 | Diagnostics transcript: lines of the server log, whose limit it shares (`MAX_RETAINED`, 2,000 per server) | `AppState::append_diagnostic_message`, `push_bounded` | While the connection diagnostics are on every IRC line is recorded, so it must be bounded; the oldest 1,000 are dropped in one step past the limit. Wire lines may push out older server notices (D080). |
@@ -54,7 +54,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | `LogList::sync` splices only rows whose sequences appeared or disappeared | `ui::log_list` | Measured row heights and scroll position survive appends, trims and channel switches. |
 | The four panes are separate views drawn with `AnyView::cached` | `ui` `ChatPane`, `ChatPanes` | A keystroke redraws only the window shell and the draft; a GPUI test (`typing_reuses_panes_and_new_messages_redraw_them`) asserts it. State changes that affect panes must `cx.notify()` the chat window. |
 | Message times stored as minutes (`TimeOfDay`); a retained `Message` is 64 bytes plus its sender and text | `model` | Smaller logs, one fewer allocation per line. |
-| QUIT/NICK republish rosters only for channels that contained the user; roster sort keys computed once per member | `irc-core` `RosterTracker`, `app` `sorted_members` | Large channels. |
+| Member changes are sent as deltas (the whole list only at the end of NAMES); a QUIT or NICK touches only the channels that listed the user; a delta is placed by binary search in the sorted list; roster sort keys computed once per member | `irc-core` `MemberTable`, `app` `member_joined` and the like, `sorted_members` | Large channels. |
 | Linux: bounded per-word shaping cache (swept every 128 lines, entries unused for four sweeps dropped). **Not applied since GPUI 0.3.12 (D094):** the cache key lacks the text direction | `vendor/gpui` (0.2.2 reference), see `PATCHES.md` | A channel switch does not reshape every newly visible line from scratch (issue #5). |
 | Image previews are requested only by channel-log rows being drawn; one application-wide `PreviewCache` bounds loads, queue, records and decoded bytes; loads run on GPUI's background executor | `media::cache`, `ui::previews` | Links are found once when a message's text is set (`app::links`); requesting, fetching and decoding image previews costs nothing until a row is on screen; nothing exists while previews are off (no timer, thread or HTTP agent). |
 | A preview reserves its full height only once the fetcher has confirmed an image (final 200 with an image type other than SVG); until then the row is a plain text link, with one status line once the load is slow (200 ms) or has failed (D110); rows whose height changes get only their own measured height replaced | `ui::previews`, `LogList::invalidate` | Images arriving do not move the scroll anchor, reset the list or relayout the history. |
@@ -74,10 +74,10 @@ Do not build a second mechanism for any of these; extend them instead.
 | Received IRC line | 16 KiB including the line ending | per connection | Enforced by the vendored irc-proto codec while reading; a longer line ends the connection. Also bounds the text of every message. |
 | Worker→UI events | 512 | per connection | Back-pressure, not a drop. |
 | UI→worker commands | 128 | per connection | `try_send`; a full queue rejects the command. |
-| IRC library outgoing queue | 1024 messages and 1 MiB | per connection | Vendored `irc` `client/queue.rs`; every send, automatic PONGs included, passes it. A full queue fails with `OutgoingQueueFull`, which ends the connection; the message is not queued and sent-message state (e.g. the channel list of a PART) is left unchanged. `QUIT` alone is always admitted (#678). |
+| Outgoing queue of the link | 1024 messages and 1 MiB | per connection | `irc-core` `transport::Sender`; every send, automatic PONGs included, passes it. A full queue fails with `OutgoingQueueFull` and the message is not queued. `QUIT` alone is always admitted (#678). |
 | Pasted lines (irc-core) | 100 lines per `send_lines` (one command); 4 sent at once, then one per 2 s; at most 228 waiting | per connection | The worker holds the rest and a timer runs only while some wait (like the CTCP AVATAR queries). A message typed meanwhile waits behind them to keep the order. Waiting lines are dropped when the link ends and not sent on the next connection. The rate follows irssi's default and keeps Excess Flood servers (IRCnet ircd, ratbox, hybrid) from cutting the link and fakelag servers (Ergo, solanum) from delaying PING replies (#629). |
 | WHOIS collection | 32 nicknames × 512 items | per connection | |
-| Rosters | 50,000 members and 16 MiB per channel, 100,000 members, 32 MiB and 2,000 channels per connection (bytes: nickname twice, user and host, 128 per entry) | per connection | Enforced by the vendored `irc` client where NAMES, JOIN and NICK add or lengthen a member (#677), from a ledger every list change updates in constant time. A user's access levels are a set (at most six), and a list that is replaced or shrinks gives back its capacity, so no retained memory scales with input that is not charged. Going over ends the connection with `ChannelListLimit` instead of showing an incomplete list. Only channels we joined are tracked; NAMES for others is ignored (#597). Kept in full three times: `irc`'s channel lists, `irc-core`'s `PresenceIndex` (see "Presence index"), and `app`'s sorted `members`; `RosterTracker` keeps only the members with a role (`ranked`). |
+| Rosters | 50,000 members and 16 MiB per channel, 100,000 members, 32 MiB and 2,000 channels per connection | per connection | Enforced by `irc-core`'s `MemberTable` (#1463), which counts members and bytes (128 plus the nickname twice per member, as the `irc` crate's ledger did, #677) per channel and in total as it adds them, NICK growth included. A list cut short is marked truncated and never taken for "alone" by the op regain. Going over leaves the member out of the list instead of ending the connection. A member's roles are a bit set of mode letters in a `u64`. A NAMES reply for a channel we did not join is ignored (#597). Kept in full three times: `irc-core`'s `MemberTable`, its `PresenceIndex` (see "Presence index"), and `app`'s sorted `members`. |
 | Per-selection UI state | none | per visited server/channel | `main_lists` (one `LogList` with measured heights) and one `TextInput` entity per conversation; cleared only when a connection is applied from settings (automatic reconnects keep them). |
 | Attachment | 32 MiB | one upload at a time | Upload only. |
 | FILEHOST file snapshot | 1 GiB on temporary storage, 4 KiB classification read | one file selection at a time | Selection only, off the UI thread; non-images are copied once and later streamed from the private snapshot. Images stay on the 32 MiB in-memory path. |
@@ -175,9 +175,11 @@ long ASCII, Japanese, mixed text with a URL and a ~250-byte Japanese line.
 | S6 | After a second 30 s overload | idle (plateau check) |
 | S7 | Member list changes (only with `--churn-rate`, use a large `--members`) | JOIN and PART lines of extra users at that rate for 30 s, round-robin across channels |
 
-Every JOIN or PART republishes the whole roster of its channel (the worker
-sends `Event::Names`), so S7 with `--members 2000` measures the cost of a
-member list change in a large channel. The default baseline does not run it.
+Every JOIN or PART is one delta event (`Event::MemberJoined`, `MemberLeft`;
+the whole list is only sent at the end of NAMES), so S7 with `--members 2000`
+measures the cost of a member list change in a large channel. Before #1463 each
+change republished the whole roster (`Event::Names`). The default baseline does
+not run it.
 
 Input and channel switching are timed by the UI test, not the runner: 10
 channels with 50 members, 2,000 incoming lines per channel (each with its wire
@@ -303,7 +305,7 @@ machine, and add these:
 - S2 with 1, 2 and 4 servers (same fixture on different ports, 10 channels
   each): threads, idle CPU and idle wakeups per added connection. Each
   connection currently adds one thread and a current-thread Tokio runtime; the
-  `irc` crate's 180 s PING is the only idle timer. Idle wakeups must not grow
+  link's 180 s PING is the only idle timer. Idle wakeups must not grow
   with any polling.
 - S3 with 4 servers × 10 channels × 2,000 lines: footprint growth per
   retained line, to check that per-line cost does not change.
@@ -853,9 +855,34 @@ Changes, measured in three alternating runs each:
   (master `9fe0f66` against `d660222`, headless UI test). `roster_2000` (one
   roster per batch) and the other steps stayed within noise.
 
-Not done before 1.0: the worker still builds a whole roster per change.
-Sending membership changes instead of rosters belongs with replacing the
-`irc` client's roster (#266), so it is not built twice.
+Then the worker still built a whole roster per change; membership changes
+are sent as deltas since #1463 (see "Member deltas instead of rosters").
+
+## Member deltas instead of rosters (2026-12-12, #1463)
+
+The worker keeps the member lists itself (`MemberTable`) and sends JOIN, PART,
+KICK, QUIT, NICK and MODE as one small event each; the whole list goes out
+only at the end of NAMES. The `irc` client no longer builds channel lists (its
+`channel-lists` feature is off), so there is one copy less in the worker.
+Measured against `4739be9d` (parent) in the Linux x86_64 container under Xvfb
+(not a visible desktop window, so CPU is only comparable between these builds),
+both `cargo build --release --locked -p cayenchat-ui`, three alternating runs
+each:
+
+```sh
+run_baseline.py --runs 1 --load-only --channels 3 --members 2000 --history 200 --churn-rate 100
+```
+
+| CPU % | S2 idle | S4a flood | S7 member churn |
+|---|---|---|---|
+| parent | 0.69, 0.62, 0.55 | 108.7, 109.2, 109.6 | 123.6, 124.2, 123.0 |
+| branch | 0.55, 0.65, 0.69 | 107.0, 106.1, 109.0 | 106.5, 104.1, 107.2 |
+
+S2 and S4a are the same within the spread; S7 fell by about 17 points (about
+14 %), which is the cost of republishing 2,000-member rosters 100 times a
+second. In this container the S4a/S7 level is much higher than the 2026-10-09
+figures above (a different machine and run order after the flood scenarios),
+so only the difference is meaningful. RSS stayed at 189–191 MiB.
 
 ## Mentions and keywords once per message (2026-10-09, PR #255)
 
@@ -1064,9 +1091,6 @@ Observed while measuring; each is a separate task if pursued:
 - Format wire diagnostics lazily.
 - Make the combined log rebuild incremental (the heap merge already
   bounds it by the rows shown; an incremental update would avoid it too).
-- Send roster deltas instead of full NAMES snapshots on JOIN/PART in large
-  channels (#266; the duplicate copies were removed, see "Member list
-  changes in large channels").
 - Drop per-conversation UI state (`main_lists`, draft inputs without text)
   for conversations that were parted and are no longer shown.
 
@@ -1927,3 +1951,50 @@ the decoded plane. Not measured: ImageIO, WIC.
 The WebP is written lossless, so a lossy source can grow: the 4.0 MB input above
 became 5.0 MB at 2048 and 18.2 MB at 4096. The host's size limit applies to
 what is sent.
+
+## Registration and ISUPPORT in irc-core (2026-12-12, #1464)
+
+The member list now reads each member's rank from the server's `PREFIX`, so
+the S7 load was compared with the parent (master `d02d6f9c`), release builds,
+alternating runs on one Linux machine (12 threads) under Xvfb:
+
+```sh
+run_baseline.py --runs 1 --load-only --channels 3 --members 2000 --history 200 --churn-rate 100
+```
+
+| CPU % | S2 idle | S4a flood | S7 member churn |
+|---|---|---|---|
+| parent | 0.83, 0.69, 0.72 | 105.6, 108.5, 107.6 | 104.3, 103.1, 104.2 |
+| branch | 0.65, 0.62, 0.48 | 107.5, 108.5, 107.6 | 107.8, 100.9, 105.2 |
+
+All are the same within the run-to-run spread. RSS stayed at 182–194 MiB and
+the PING round trip during S7 at 0.4–0.6 ms on both.
+
+After the review rework the member list holds `model::Member` values instead of
+strings. The same command, against the head before it (`b2a1ab85`):
+
+| CPU % | S2 idle | S4a flood | S7 member churn |
+|---|---|---|---|
+| before | 0.65, 0.65, 0.76 | 104.6, 108.4, 110.2 | 104.5, 104.8, 107.2 |
+| after | 0.79, 0.69, 0.62 | 101.8, 109.9, 109.8 | 105.8, 103.9, 102.0 |
+
+All are within the run-to-run spread; RSS stayed at 182–194 MiB.
+
+## The link in irc-core (2026-12-13, #1465)
+
+The `irc` crate's `Client` is replaced by `irc-core`'s own link (D123), which
+every received and sent line passes, so S2–S4b and S7 were compared with the
+parent (master `0f056280`), release builds, alternating runs on one Linux
+machine (12 threads) under Xvfb:
+
+```sh
+run_baseline.py --runs 1 --load-only --channels 3 --members 2000 --history 200 --churn-rate 100
+```
+
+| | S2 idle CPU % | S4a flood CPU % | S4b max CPU % | S4b lines/s | S7 churn CPU % |
+|---|---|---|---|---|---|
+| parent | 0.72, 0.72, 0.62 | 109.6, 112.4, 107.7 | 257.8, 261.3, 257.4 | 132k, 132k, 130k | 106.4, 104.5, 105.0 |
+| branch | 0.69, 0.72, 0.76 | 109.4, 110.4, 108.9 | 261.1, 260.2, 259.0 | 129k, 132k, 135k | 107.3, 105.4, 102.8 |
+
+All are within the run-to-run spread; RSS stayed at 179–190 MiB and the PING
+round trip during S4a and S7 at 0.5–0.6 ms on both.

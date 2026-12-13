@@ -13,11 +13,12 @@ and remains under Apache License 2.0. The license is retained in
 Modifications cover styling, focus, scoped shortcuts, line-break normalization,
 and IME selection offsets. No LimeChat implementation code is included.
 
-The IRC connection adapter depends on [`irc` 1.1.0](https://github.com/aatxe/irc),
-licensed under MPL-2.0. No source code from that crate is copied into this project;
-its types remain inside `crates/irc-core`. The crate's license is retained in
-`licenses/IRC-MPL-2.0.md`. Include the dependency's required license and source
-availability materials when preparing a distributable binary.
+The IRC line parser and codec are [`irc-proto` 1.1.0](https://github.com/aatxe/irc),
+from the `irc` project, licensed under MPL-2.0. A copy with local changes is in
+`vendor/irc-proto` (see `vendor/README.md`); no source code from it is copied into
+this project's crates. The license is retained in `licenses/IRC-MPL-2.0.md`.
+Include the dependency's required license and source availability materials when
+preparing a distributable binary.
 
 Settings appearance uses [native-theme and native-theme-gpui 0.7.1](https://github.com/tiborgats/native-theme)
 (MIT OR Apache-2.0 OR 0BSD) and [gpui-component 0.9.1](https://github.com/longbridge/gpui-component)

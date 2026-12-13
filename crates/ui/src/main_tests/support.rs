@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::Settings;
+use cayenchat_model::Member;
 
 /// Default settings whose selected server auto-joins `channels`.
 pub(crate) fn settings_with_channels(channels: &str) -> Settings {
@@ -106,4 +107,29 @@ pub(crate) fn click_checkbox_box(cx: &mut gpui::VisualTestContext, row: &'static
     }
     cx.simulate_click(at, gpui::Modifiers::default());
     cx.run_until_parked();
+}
+
+/// Members from entries as the list shows them (`@alice`), with the usual
+/// symbols.
+pub(crate) fn members(entries: &[&str]) -> Vec<Member> {
+    entries
+        .iter()
+        .map(|entry| {
+            let nickname = entry.trim_start_matches(['~', '&', '@', '%', '+']);
+            let symbol = entry
+                .chars()
+                .next()
+                .filter(|_| nickname.len() < entry.len());
+            Member {
+                nickname: nickname.to_owned(),
+                symbol,
+                operator: symbol.is_some_and(|symbol| symbol != '+'),
+            }
+        })
+        .collect()
+}
+
+/// The member list as it is shown.
+pub(crate) fn labels(members: &[Member]) -> Vec<String> {
+    members.iter().map(|m| m.label().into_owned()).collect()
 }

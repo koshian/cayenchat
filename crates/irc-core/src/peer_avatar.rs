@@ -91,13 +91,14 @@ use std::{
 };
 
 use cayenchat_model::names::CaseMapping;
-use irc::proto::{Command as IrcCommand, Message as IrcMessage, Prefix};
+use irc_proto::{Command as IrcCommand, Message as IrcMessage, Prefix};
 use tokio::time::Instant;
 
 use crate::{
     Event, PeerAvatarCache,
     avatar_mask::AvatarMask,
     ctcp::{MAX_PER_WINDOW, WINDOW},
+    isupport::ChanTypes,
     metadata::{Handled, MAX_AVATAR_USERS, MAX_PUBLISHED_AVATAR_BYTES, avatar_value, numeric},
     presence::PresenceIndex,
     text::{nickname_key, same_nickname},
@@ -143,7 +144,7 @@ pub(crate) fn realname(base: &str, advertise: bool) -> String {
 /// its shift-in code and `encoding_rs` turns it into U+FFFD on receiving and
 /// `&#65533;` on sending.
 pub(crate) fn carries_mark(encoding: &str) -> bool {
-    !irc::proto::charsets::Charset::for_label(encoding)
+    !irc_proto::charsets::Charset::for_label(encoding)
         .is_some_and(|charset| charset.is_iso_2022_jp())
 }
 
@@ -586,7 +587,7 @@ impl PeerAvatars {
                 let present = if same_nickname(self.casemapping, target, current_nick) {
                     presence.shares(sender, None)
                 } else {
-                    valid_channel(target) && presence.in_channel(target, sender)
+                    ChanTypes::ALL.is_channel(target) && presence.in_channel(target, sender)
                 };
                 if !present {
                     return Some(handled);

@@ -5,7 +5,7 @@
 //! signature, nonce or password is ever put into a note.
 
 use base64::Engine;
-use irc::proto::{Command as IrcCommand, Message as IrcMessage, Response};
+use irc_proto::{Command as IrcCommand, Message as IrcMessage, Response};
 use zeroize::Zeroize;
 
 use crate::ecdsa;

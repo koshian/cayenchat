@@ -3,15 +3,16 @@
 //! are kept: arguments (a key, a limit) are never read, so they cannot reach
 //! the UI whatever the server's `CHANMODES` says.
 
-use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
-use irc::proto::mode::{ChannelMode, Mode};
-use irc::proto::{Command, Message, Response};
+use irc_proto::mode::Mode;
+use irc_proto::{Command, Message, Response};
 
-use crate::{CaseMapping, valid_channel};
+use crate::CaseMapping;
+use crate::isupport::{ChanTypes, Isupport};
 
 /// Most letters kept for one channel; a server cannot grow the state.
 const MAX_FLAGS: usize = 64;
@@ -22,28 +23,9 @@ const MAX_TRACKED: usize = 512;
 /// waited for; a channel that never answers keeps unknown modes.
 const MAX_IN_FLIGHT: usize = 4;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
-/// List modes (type A) when the server announces no `CHANMODES`, and the
-/// membership modes when it announces no `PREFIX`.
-const DEFAULT_PREFIX_MODES: &str = "ov";
-/// `CHANMODES` types A, B, C and D when the server announces none: the
-/// letters RFC 2811 and the common servers share.
-const DEFAULT_CHANMODES: [&str; 4] = ["beI", "k", "l", "imnprst"];
 
-/// One change of a `MODE` line, its argument paired by the server's rules.
-pub(crate) struct ModeChange {
-    pub(crate) granted: bool,
-    pub(crate) letter: char,
-    pub(crate) argument: Option<String>,
-}
-
+#[derive(Default)]
 pub(crate) struct ChannelModes {
-    /// `CHANMODES` by type: A (list, argument always), B (argument always),
-    /// C (argument only when set), D (none).
-    chanmodes: [String; 4],
-    prefix_modes: String,
-    /// The letters that are not channel flags: they take a list entry or a
-    /// member as argument.
-    not_flags: HashSet<char>,
     /// The channels we are in, by folded name: the name as the server wrote
     /// it (to fold again when `CASEMAPPING` changes) and the flags, `None`
     /// until the `324`.
@@ -58,124 +40,23 @@ pub(crate) struct ChannelModes {
     warned: bool,
 }
 
-impl Default for ChannelModes {
-    fn default() -> Self {
-        Self {
-            chanmodes: DEFAULT_CHANMODES.map(String::from),
-            prefix_modes: DEFAULT_PREFIX_MODES.into(),
-            not_flags: DEFAULT_CHANMODES[0]
-                .chars()
-                .chain(DEFAULT_PREFIX_MODES.chars())
-                .collect(),
-            channels: HashMap::new(),
-            pending: VecDeque::new(),
-            in_flight: Vec::new(),
-            warned: false,
-        }
-    }
-}
-
 impl ChannelModes {
-    /// Learns `CHANMODES` and `PREFIX` from an `RPL_ISUPPORT` line.
-    pub(crate) fn isupport(&mut self, message: &Message) {
-        let Command::Response(Response::RPL_ISUPPORT, args) = &message.command else {
-            return;
-        };
-        let mut changed = false;
-        for token in args.iter().skip(1).flat_map(|arg| arg.split_whitespace()) {
-            if token.eq_ignore_ascii_case("-CHANMODES") {
-                self.chanmodes = DEFAULT_CHANMODES.map(String::from);
-                changed = true;
-            } else if token.eq_ignore_ascii_case("-PREFIX") {
-                self.prefix_modes = DEFAULT_PREFIX_MODES.into();
-                changed = true;
-            } else if let Some((name, value)) = token.split_once('=') {
-                if name.eq_ignore_ascii_case("CHANMODES") {
-                    let mut types = value.split(',');
-                    self.chanmodes = std::array::from_fn(|_| types.next().unwrap_or("").to_owned());
-                    changed = true;
-                } else if name.eq_ignore_ascii_case("PREFIX") {
-                    // `(ov)@+`
-                    self.prefix_modes = value
-                        .strip_prefix('(')
-                        .and_then(|rest| rest.split_once(')'))
-                        .map(|(letters, _)| letters.to_owned())
-                        .unwrap_or_default();
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.not_flags = self.chanmodes[0]
-                .chars()
-                .chain(self.prefix_modes.chars())
-                .collect();
-        }
-    }
-
-    /// The changes of a `MODE` line with each argument paired once, by sign,
-    /// `CHANMODES` and `PREFIX`; the parser's own pairing is not trusted (a
-    /// `-l` takes none). `None` when the line cannot be understood: an
-    /// unknown letter, a missing or a surplus argument, or no sign.
-    pub(crate) fn changes(&self, modes: &[Mode<ChannelMode>]) -> Option<Vec<ModeChange>> {
-        let mut arguments = modes.iter().filter_map(Mode::arg);
-        let mut changes = Vec::new();
-        for mode in modes {
-            let (granted, mode) = match mode {
-                Mode::Plus(mode, _) => (true, mode),
-                Mode::Minus(mode, _) => (false, mode),
-                Mode::Extra(_) => continue,
-                Mode::NoPrefix(_) => return None,
-            };
-            let letter = mode.to_string().chars().next()?;
-            let [list, always, when_set, none] = &self.chanmodes;
-            let takes_argument = if self.prefix_modes.contains(letter)
-                || list.contains(letter)
-                || always.contains(letter)
-            {
-                true
-            } else if when_set.contains(letter) {
-                granted
-            } else if none.contains(letter) {
-                false
-            } else {
-                return None;
-            };
-            // A `k` the server announces without an argument cannot be told
-            // from a nick: no privilege is read from such a line, so a key
-            // never reaches the conversation log as a target.
-            if letter == 'k' && !takes_argument {
-                return None;
-            }
-            let argument = if takes_argument {
-                Some(arguments.next()?.to_owned())
-            } else {
-                None
-            };
-            changes.push(ModeChange {
-                granted,
-                letter,
-                argument,
-            });
-        }
-        arguments.next().is_none().then_some(changes)
-    }
-
     /// The channel's flags after `message`, when it is a `324` or a `MODE`
     /// of a channel we are in. A `MODE` before the `324` is not applied:
     /// its changes have no baseline.
     pub(crate) fn observe(
         &mut self,
         message: &Message,
-        mapping: CaseMapping,
+        isupport: &Isupport,
         replayed: bool,
     ) -> Option<(String, String)> {
         if replayed {
             return None;
         }
+        let mapping = isupport.casemapping;
         match &message.command {
             Command::Response(Response::RPL_CHANNELMODEIS, args) => {
-                let channel = args.get(1).filter(|name| valid_channel(name))?;
+                let channel = args.get(1).filter(|name| ChanTypes::ALL.is_channel(name))?;
                 let key = mapping.fold(channel);
                 self.in_flight
                     .retain(|(queried, _)| mapping.fold(queried) != key);
@@ -184,7 +65,7 @@ impl ChannelModes {
                 }
                 let mut flags = Vec::new();
                 let letters = args.get(2).map(String::as_str).unwrap_or("");
-                self.apply(&mut flags, true, letters.chars());
+                apply(isupport, &mut flags, true, letters.chars());
                 let shown = flags.iter().collect();
                 if let Some(entry) = self.channels.get_mut(&key) {
                     entry.1 = Some(flags);
@@ -201,7 +82,7 @@ impl ChannelModes {
                         Mode::Extra(_) | Mode::NoPrefix(_) => continue,
                     };
                     if let Some(letter) = mode.to_string().chars().next() {
-                        self.set(&mut updated, plus, letter);
+                        set(isupport, &mut updated, plus, letter);
                     }
                 }
                 let shown = updated.iter().collect();
@@ -293,29 +174,36 @@ impl ChannelModes {
         self.pending.retain(tracked);
         self.in_flight.retain(|(name, _)| tracked(name));
     }
+}
 
-    fn apply(&self, flags: &mut Vec<char>, plus: bool, letters: impl Iterator<Item = char>) {
-        let mut plus = plus;
-        for letter in letters {
-            match letter {
-                '+' => plus = true,
-                '-' => plus = false,
-                letter => self.set(flags, plus, letter),
-            }
+fn apply(
+    isupport: &Isupport,
+    flags: &mut Vec<char>,
+    plus: bool,
+    letters: impl Iterator<Item = char>,
+) {
+    let mut plus = plus;
+    for letter in letters {
+        match letter {
+            '+' => plus = true,
+            '-' => plus = false,
+            letter => set(isupport, flags, plus, letter),
         }
     }
+}
 
-    fn set(&self, flags: &mut Vec<char>, plus: bool, letter: char) {
-        if !letter.is_ascii_alphabetic() || self.not_flags.contains(&letter) {
-            return;
+/// Sets or clears one channel flag; a letter that takes a list entry or a
+/// member is not one.
+fn set(isupport: &Isupport, flags: &mut Vec<char>, plus: bool, letter: char) {
+    if !letter.is_ascii_alphabetic() || isupport.is_list_or_rank_mode(letter) {
+        return;
+    }
+    if plus {
+        if !flags.contains(&letter) && flags.len() < MAX_FLAGS {
+            flags.push(letter);
         }
-        if plus {
-            if !flags.contains(&letter) && flags.len() < MAX_FLAGS {
-                flags.push(letter);
-            }
-        } else {
-            flags.retain(|known| *known != letter);
-        }
+    } else {
+        flags.retain(|known| *known != letter);
     }
 }
 
@@ -328,7 +216,13 @@ mod tests {
     }
 
     fn feed(modes: &mut ChannelModes, line: &str) -> Option<(String, String)> {
-        modes.observe(&parse(line), CaseMapping::default(), false)
+        modes.observe(&parse(line), &Isupport::default(), false)
+    }
+
+    fn mapped(casemapping: CaseMapping) -> Isupport {
+        let mut isupport = Isupport::default();
+        isupport.casemapping = casemapping;
+        isupport
     }
 
     /// Tracking `#x`, as after our own join.
@@ -378,7 +272,7 @@ mod tests {
     #[test]
     fn replay_leaves_no_state_and_leaving_or_rejoining_forgets() {
         let mut modes = in_x();
-        let replayed = modes.observe(&parse(":s 324 me #x +n"), CaseMapping::default(), true);
+        let replayed = modes.observe(&parse(":s 324 me #x +n"), &Isupport::default(), true);
         assert_eq!(replayed, None);
         feed(&mut modes, ":s 324 me #x +n");
         modes.joined("#X", CaseMapping::default());
@@ -392,10 +286,14 @@ mod tests {
     #[test]
     fn isupport_overrides_the_grammar() {
         let mut modes = in_x();
-        modes.isupport(&parse(
+        let mut isupport = Isupport::default();
+        isupport.apply(&parse(
             ":s 005 me CHANMODES=beI,k,l,imnpst PREFIX=(qaohv)~&@%+ :are supported",
         ));
-        let shown = feed(&mut modes, ":s 324 me #x +nqa").unwrap().1;
+        let shown = modes
+            .observe(&parse(":s 324 me #x +nqa"), &isupport, false)
+            .unwrap()
+            .1;
         assert_eq!(shown, "n");
     }
 
@@ -477,7 +375,7 @@ mod tests {
             for name in ["#x[", "#x{"] {
                 modes.observe(
                     &parse(&format!(":s 324 me {name} +n")),
-                    CaseMapping::Ascii,
+                    &mapped(CaseMapping::Ascii),
                     false,
                 );
             }
@@ -493,7 +391,11 @@ mod tests {
         modes.joined("#foo[", CaseMapping::default());
         feed(&mut modes, ":s 324 me #foo[ +n");
         modes.rekey(CaseMapping::Ascii);
-        let seen = modes.observe(&parse(":a!u@h MODE #foo[ +m"), CaseMapping::Ascii, false);
+        let seen = modes.observe(
+            &parse(":a!u@h MODE #foo[ +m"),
+            &mapped(CaseMapping::Ascii),
+            false,
+        );
         assert_eq!(seen, Some(("#foo[".into(), "nm".into())));
         modes.left("#foo[", CaseMapping::Ascii);
         assert!(modes.channels.is_empty());

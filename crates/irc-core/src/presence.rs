@@ -15,8 +15,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cayenchat_model::names::CaseMapping;
-use irc::proto::{Command as IrcCommand, Message as IrcMessage};
+use cayenchat_model::{Member, names::CaseMapping};
+use irc_proto::{Command as IrcCommand, Message as IrcMessage};
 
 use crate::text::nickname_key;
 
@@ -203,41 +203,75 @@ impl PresenceIndex {
         channels
     }
 
-    /// Replaces the membership of `channel` with `members` (nicknames,
-    /// possibly with rank prefixes). Users already known keep their id.
-    pub(crate) fn replace_channel(&mut self, channel: &str, members: &[String]) {
+    /// The id of `nickname`, a new one when it is not known; the spelling is
+    /// the latest seen.
+    fn id_of(&mut self, nickname: &str) -> UserId {
+        let key = nickname_key(self.casemapping, nickname);
+        if let Some(id) = self.by_nick.get(&key).copied() {
+            if let Some(presence) = self.users.get_mut(&id)
+                && presence.nick != nickname
+            {
+                presence.nick = nickname.to_owned();
+            }
+            return id;
+        }
+        let id = UserId(self.next);
+        self.next += 1;
+        self.by_nick.insert(key.clone(), id);
+        self.users.insert(
+            id,
+            Presence {
+                key,
+                nick: nickname.to_owned(),
+                channels: Vec::new(),
+            },
+        );
+        id
+    }
+
+    /// `nickname` joined `channel`, which must be one we hold.
+    pub(crate) fn join(&mut self, channel: &str, nickname: &str) {
+        let channel_key = self.channel_key(channel);
+        if !self.channels.contains_key(&channel_key) {
+            return;
+        }
+        let id = self.id_of(nickname);
+        let Some(entry) = self.channels.get_mut(&channel_key) else {
+            return;
+        };
+        entry.users.insert(id);
+        let key = entry.key.clone();
+        if let Some(presence) = self.users.get_mut(&id)
+            && !presence.channels.contains(&key)
+        {
+            presence.channels.push(key);
+        }
+    }
+
+    /// `nickname` left `channel` but not the network.
+    pub(crate) fn part(&mut self, channel: &str, nickname: &str) {
+        let channel_key = self.channel_key(channel);
+        let Some(id) = self.user(nickname) else {
+            return;
+        };
+        if let Some(entry) = self.channels.get_mut(&channel_key)
+            && entry.users.remove(&id)
+        {
+            self.leave(id, &channel_key);
+        }
+    }
+
+    /// Replaces the membership of `channel` with `members`. Users already
+    /// known keep their id.
+    pub(crate) fn replace_channel(&mut self, channel: &str, members: &[Member]) {
         let channel_key = self.channel_key(channel);
         let mut present = HashSet::new();
         for member in members {
-            let nickname = member.trim_start_matches(['~', '&', '@', '%', '+']);
+            let nickname = &member.nickname;
             if nickname.is_empty() {
                 continue;
             }
-            let key = nickname_key(self.casemapping, nickname);
-            let id = match self.by_nick.get(&key) {
-                Some(id) => {
-                    if let Some(presence) = self.users.get_mut(id)
-                        && presence.nick != nickname
-                    {
-                        presence.nick = nickname.to_owned();
-                    }
-                    *id
-                }
-                None => {
-                    let id = UserId(self.next);
-                    self.next += 1;
-                    self.by_nick.insert(key.clone(), id);
-                    self.users.insert(
-                        id,
-                        Presence {
-                            key,
-                            nick: nickname.to_owned(),
-                            channels: Vec::new(),
-                        },
-                    );
-                    id
-                }
-            };
+            let id = self.id_of(nickname);
             present.insert(id);
         }
         let entry = self.channels.entry(channel_key.clone()).or_default();
@@ -295,7 +329,11 @@ impl PresenceIndex {
     pub(crate) fn from_rosters(rosters: &HashMap<String, Vec<String>>) -> Self {
         let mut index = Self::default();
         for (channel, members) in rosters {
-            index.replace_channel(channel, members);
+            let members: Vec<Member> = members
+                .iter()
+                .map(|name| Member::plain(name.trim_start_matches(['~', '&', '@', '%', '+'])))
+                .collect();
+            index.replace_channel(channel, &members);
         }
         index
     }
@@ -361,8 +399,11 @@ impl PresenceIndex {
 mod tests {
     use super::*;
 
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|name| (*name).to_owned()).collect()
+    /// Members of a snapshot; their ranks do not matter here.
+    fn names(list: &[&str]) -> Vec<Member> {
+        list.iter()
+            .map(|name| Member::plain(name.trim_start_matches(['~', '&', '@', '%', '+'])))
+            .collect()
     }
 
     #[test]
@@ -565,13 +606,11 @@ mod cost {
         LIVE.load(Ordering::Relaxed)
     }
 
-    fn scan(rosters: &HashMap<String, Vec<String>>, channel: &str, nick: &str) -> bool {
+    fn scan(rosters: &HashMap<String, Vec<Member>>, channel: &str, nick: &str) -> bool {
         rosters.get(channel).is_some_and(|members| {
-            members.iter().any(|member| {
-                member
-                    .trim_start_matches(['~', '&', '@', '%', '+'])
-                    .eq_ignore_ascii_case(nick)
-            })
+            members
+                .iter()
+                .any(|member| member.nickname.eq_ignore_ascii_case(nick))
         })
     }
 
@@ -586,12 +625,15 @@ mod cost {
             (20, 5_000, 20_000),
         ] {
             let before = live();
-            let mut rosters: HashMap<String, Vec<String>> = HashMap::new();
+            let mut rosters: HashMap<String, Vec<Member>> = HashMap::new();
             for c in 0..channels {
                 let list = (0..members)
                     .map(|m| {
                         let user = (c * 7919 + m * 31) % distinct;
-                        format!("{}user{user}", if m % 10 == 0 { "@" } else { "" })
+                        let mut member = Member::plain(format!("user{user}"));
+                        member.operator = m % 10 == 0;
+                        member.symbol = member.operator.then_some('@');
+                        member
                     })
                     .collect();
                 rosters.insert(format!("#perf{c:02}"), list);

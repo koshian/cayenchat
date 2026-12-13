@@ -45,7 +45,7 @@ fn the_title_shows_the_member_count_of_a_channel(cx: &mut TestAppContext) {
             "{}",
             chat.window_title()
         );
-        let members = ["@op", "alice", "bob"].map(String::from).to_vec();
+        let members = crate::support::members(&["@op", "alice", "bob"]);
         chat.state.set_members(NetworkId(1), "#a", members);
         assert!(
             chat.window_title().starts_with("#a (3) @ "),
@@ -74,13 +74,13 @@ fn rosters_around_a_case_mapping_change_update_both_conversations(cx: &mut TestA
     });
     let names = |channel: &str, user: &str| Event::Names {
         channel: channel.into(),
-        users: vec![user.into()],
+        users: vec![cayenchat_model::Member::plain(user)],
     };
     let rosters = |chat: &ChatWindow| {
         chat.state
             .conversations()
             .iter()
-            .map(|c| (c.name.clone(), c.members.clone()))
+            .map(|c| (c.name.clone(), crate::support::labels(&c.members)))
             .collect::<Vec<_>>()
     };
     // Servers announce ASCII before the batch under test, so the two
@@ -160,7 +160,7 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
             Worker::Running,
             cx,
         );
-        let members = ["@op", "alice", "bob", "carol"].map(String::from).to_vec();
+        let members = crate::support::members(&["@op", "alice", "bob", "carol"]);
         chat.state.set_members(NetworkId(1), "#a", members);
         let channel = chat.state.conversations()[0].id;
         chat.state
@@ -353,11 +353,11 @@ fn member_rows_do_not_overlap(cx: &mut TestAppContext) {
                         channel: "#a".into(),
                         // The middle one is too long for the list and
                         // has places where a line could break.
-                        users: vec![
-                            "@op".into(),
-                            "a-very-long-nickname-that-does-not-fit|in[the]narrow-list".into(),
-                            "bob".into(),
-                        ],
+                        users: crate::support::members(&[
+                            "@op",
+                            "a-very-long-nickname-that-does-not-fit|in[the]narrow-list",
+                            "bob",
+                        ]),
                     },
                 ],
                 Worker::Running,
@@ -404,7 +404,7 @@ fn focused_lists_take_the_standard_movement_keys(cx: &mut TestAppContext) {
             });
             events.push(Event::Names {
                 channel: channel.into(),
-                users: vec!["@op".into(), "alice".into(), "bob".into()],
+                users: crate::support::members(&["@op", "alice", "bob"]),
             });
         }
         chat.handle_events(NetworkId(1), events, Worker::Running, cx);
@@ -614,7 +614,9 @@ fn member_keys_scroll_only_when_the_row_leaves_the_view(cx: &mut TestAppContext)
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     chat.update(cx, |chat, cx| {
-        let users = (0..200).map(|n| format!("user{n:03}")).collect();
+        let users = (0..200)
+            .map(|n| cayenchat_model::Member::plain(format!("user{n:03}")))
+            .collect();
         chat.handle_events(
             NetworkId(1),
             vec![
@@ -728,7 +730,7 @@ fn a_member_who_leaves_stays_unchosen_when_the_nickname_is_taken_again(cx: &mut 
     });
     let names = |users: &[&str]| Event::Names {
         channel: "#a".into(),
-        users: users.iter().map(|user| (*user).to_owned()).collect(),
+        users: crate::support::members(users),
     };
     chat.update(cx, |chat, cx| {
         chat.handle_events(
@@ -799,7 +801,10 @@ fn a_member_who_leaves_stays_unchosen_when_the_nickname_is_taken_again(cx: &mut 
     assert!(chosen(&chat, cx).is_empty());
     chat.read_with(cx, |chat, _| {
         let members = &chat.state.selected_channel().unwrap().members;
-        assert_eq!(members, &["@op", "alice", "bob", "carol"]);
+        assert_eq!(
+            crate::support::labels(members),
+            ["@op", "alice", "bob", "carol"]
+        );
     });
     chat.update(cx, |chat, cx| {
         chat.handle_events(
@@ -3199,7 +3204,7 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
                 },
                 Event::Names {
                     channel: channel.into(),
-                    users: vec!["@alice".into(), "bob".into()],
+                    users: crate::support::members(&["@alice", "bob"]),
                 },
                 Event::ChannelMessage {
                     channel: channel.into(),
@@ -3234,7 +3239,10 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
         let conversation = &conversations[0];
         assert_eq!(conversation.name, channel);
         assert!(chat.state.is_active_channel(conversation.id));
-        assert_eq!(conversation.members, ["@alice", "bob"]);
+        assert_eq!(
+            crate::support::labels(&conversation.members),
+            ["@alice", "bob"]
+        );
         assert_eq!(conversation.messages.len(), 3);
         assert_eq!(conversation.messages[0].text, "hello");
         assert_eq!(conversation.messages[1].text, "reply");

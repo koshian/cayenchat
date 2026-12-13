@@ -7,9 +7,25 @@ use std::{
     time::Instant,
 };
 
+// These stand in for the functions of the same name, with the channel types
+// of a server that announced none.
+fn parse_slash_command(line: &str, selected: Option<&str>) -> Result<Outgoing, String> {
+    super::parse_slash_command(ChanTypes::default(), line, selected)
+}
+
+fn member_outgoing(nickname: &str, action: MemberCommand) -> Result<Outgoing, String> {
+    super::member_outgoing(ChanTypes::default(), nickname, action)
+}
+
 #[test]
 fn topic_lines_become_topic_events() {
-    let topic = |line: &str| topic_event(&line.parse::<IrcMessage>().unwrap(), None);
+    let topic = |line: &str| {
+        topic_event(
+            &line.parse::<IrcMessage>().unwrap(),
+            ChanTypes::default(),
+            None,
+        )
+    };
     let event = |channel: &str, text: &str, changed_by: Option<&str>| {
         Some(Event::Topic {
             channel: channel.into(),
@@ -416,6 +432,7 @@ fn closed_worker_keeps_buffered_diagnostics_readable() {
         char_refs: CharRefMode::Auto,
         part_message: None,
         modes_per_line: Arc::new(AtomicUsize::new(0)),
+        chantypes: Arc::default(),
         relay_prefix: Arc::new(AtomicUsize::new(0)),
         closed: None,
         transcript: Arc::default(),
@@ -452,6 +469,7 @@ fn queueing_connection(
         },
         part_message: None,
         modes_per_line: Arc::new(AtomicUsize::new(0)),
+        chantypes: Arc::default(),
         relay_prefix: Arc::new(AtomicUsize::new(0)),
         closed: None,
         transcript: Arc::default(),
@@ -719,6 +737,7 @@ fn member_modes_are_split_to_the_announced_limit_and_validated_first() {
         char_refs: CharRefMode::Auto,
         part_message: None,
         modes_per_line: Arc::new(AtomicUsize::new(2)),
+        chantypes: Arc::default(),
         relay_prefix: Arc::new(AtomicUsize::new(0)),
         closed: None,
         transcript: Arc::default(),
@@ -762,6 +781,7 @@ fn member_modes_are_not_sent_in_part_when_the_queue_is_nearly_full() {
         char_refs: CharRefMode::Auto,
         part_message: None,
         modes_per_line: Arc::new(AtomicUsize::new(1)),
+        chantypes: Arc::default(),
         relay_prefix: Arc::new(AtomicUsize::new(0)),
         closed: None,
         transcript: Arc::default(),
@@ -936,6 +956,7 @@ fn taken_events_can_be_awaited_until_the_worker_ends() {
         char_refs: CharRefMode::Auto,
         part_message: None,
         modes_per_line: Arc::new(AtomicUsize::new(0)),
+        chantypes: Arc::default(),
         relay_prefix: Arc::new(AtomicUsize::new(0)),
         closed: None,
         transcript: Arc::default(),
@@ -1063,29 +1084,12 @@ fn diagnostic_wire_preserves_messages_and_redacts_credentials() {
         )),
         "PRIVMSG #test :hello from the channel"
     );
-    let error = irc::error::Error::CodecFailed {
-        codec: "ISO-2022-JP",
-        data: "PASS server-secret".into(),
-    };
+    let error = transport::Error::from(irc_proto::error::ProtocolError::InvalidMessage {
+        string: "PASS server-secret".into(),
+        cause: irc_proto::error::MessageParseError::InvalidCommand,
+    });
     assert!(!stream_error_detail(&error).contains("server-secret"));
-}
-
-#[test]
-fn library_config_sets_the_ping_timeout() {
-    let config = ConnectionConfig::tls("irc.example.org".into(), "alice".into(), vec![]);
-    let timeout = library_config(&config).ping_timeout();
-    assert_eq!(timeout, PING_TIMEOUT_SECS);
-    assert!(timeout > 60);
-}
-
-#[test]
-fn certificate_verification_is_opt_out_for_tls_only() {
-    let mut config = ConnectionConfig::tls("irc.example.org".into(), "alice".into(), vec![]);
-    assert!(!library_config(&config).dangerously_accept_invalid_certs());
-    config.verify_tls_certificates = false;
-    assert!(library_config(&config).dangerously_accept_invalid_certs());
-    config.use_tls = false;
-    assert!(!library_config(&config).dangerously_accept_invalid_certs());
+    assert!(!stream_error_reason(&error).contains("server-secret"));
 }
 
 #[test]
@@ -1106,8 +1110,6 @@ fn debug_output_redacts_credentials_and_username_is_validated() {
     config.username = "ident".into();
     config.validate().unwrap();
     assert_eq!(config.nickname, "alice");
-    assert_eq!(library_config(&config).username.as_deref(), Some("ident"));
-    assert_eq!(library_config(&config).nickname.as_deref(), Some("alice"));
     for bad in ["", "two words", "a@b", "bad\r\nQUIT"] {
         config.username = bad.into();
         assert!(config.validate().is_err(), "{bad:?}");
@@ -1150,32 +1152,37 @@ fn utf8_only_isupport_is_detected() {
         .parse()
         .unwrap();
     assert!(!requires_utf8(&message));
+    let message: IrcMessage = ":server 005 alice CHANTYPES=# :see UTF8ONLY"
+        .parse()
+        .unwrap();
+    assert!(!requires_utf8(&message));
 }
 
 #[test]
-fn casemapping_is_read_from_isupport_and_withdrawn_by_its_removal() {
-    let read = |line: &str| {
-        let message: IrcMessage = line.parse().unwrap();
-        advertised_casemapping(&message)
-    };
+fn isupport_tokens_left_joined_by_the_parser_are_read() {
+    let parse = |line: &str| line.parse::<IrcMessage>().unwrap();
+    // With 13 tokens the parser keeps the space before the description.
+    let twelve = "A B C D E F G H I J K L";
+    let thirteenth = |token: &str| parse(&format!(":s 005 me {twelve} {token} :NICKLEN=1"));
+    assert_eq!(advertised_nicklen(&thirteenth("NICKLEN=15")), Some(15));
+    assert!(requires_utf8(&thirteenth("UTF8ONLY")));
     assert_eq!(
-        read(":srv 005 alice CHANTYPES=# CASEMAPPING=ascii :are supported"),
-        Some(CaseMapping::Ascii)
+        advertised_filehost(&thirteenth("draft/FILEHOST=https://files.example/u")),
+        Some(FileHostUpdate {
+            draft: Some(Some("https://files.example/u".to_owned())),
+            soju: None,
+        })
     );
-    assert_eq!(
-        read(":srv 005 alice casemapping=rfc1459-strict :are supported"),
-        Some(CaseMapping::Rfc1459Strict)
-    );
-    assert_eq!(
-        read(":srv 005 alice CASEMAPPING=rfc7613 :are supported"),
-        Some(CaseMapping::Ascii)
-    );
-    assert_eq!(
-        read(":srv 005 alice -CASEMAPPING :are supported"),
-        Some(CaseMapping::Rfc1459)
-    );
-    assert_eq!(read(":srv 005 alice CHANTYPES=# :are supported"), None);
-    assert_eq!(read(":srv 001 alice :CASEMAPPING=ascii"), None);
+    // Repeated spaces use up the parameters, so the last holds several tokens.
+    let spaced = parse(":s 005 me A  B  C  D  E  F  G  NICKLEN=15  UTF8ONLY :NICKLEN=1");
+    assert_eq!(advertised_nicklen(&spaced), Some(15));
+    assert!(requires_utf8(&spaced));
+    // Spaces before our nickname can use them up too, leaving it in the same
+    // parameter as the tokens.
+    let gap = " ".repeat(14);
+    let led = parse(&format!(":s 005{gap}me NICKLEN=15 UTF8ONLY :see NICKLEN=1"));
+    assert_eq!(advertised_nicklen(&led), Some(15));
+    assert!(requires_utf8(&led));
 }
 
 #[test]
@@ -1699,7 +1706,7 @@ fn every_offered_encoding_round_trips() {
             let bytes =
                 encode_strict(&line, wire).unwrap_or_else(|error| panic!("{label}: {error}"));
             let encoding_rs = charsets::resolve(label).unwrap().encoding;
-            let back = irc::proto::charsets::decode_line(&bytes, encoding_rs, charsets);
+            let back = irc_proto::charsets::decode_line(&bytes, encoding_rs, charsets);
             assert_eq!(back, line, "{label}");
         }
     }
@@ -2040,8 +2047,8 @@ fn safe_channel_join_names_messages_and_part_round_trip() {
             }
             Some(Event::Names { channel, users }) if users.len() == 2 => {
                 assert_eq!(channel, "!ABCDEtest");
-                assert!(users.contains(&"@alice".into()));
-                assert!(users.contains(&"bob".into()));
+                assert!(users.contains(&member("@alice")));
+                assert!(users.contains(&member("bob")));
                 names = true;
             }
             Some(Event::ChannelMessage {
@@ -2126,16 +2133,17 @@ fn rejoining_after_a_kick_lists_each_member_once() {
     let mut connection = Connection::connect(config).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut rosters = Vec::new();
-    while Instant::now() < deadline && rosters.len() < 4 {
+    while Instant::now() < deadline && rosters.len() < 2 {
         match connection.try_recv() {
-            Some(Event::Names { users, .. }) => rosters.push(users),
+            Some(Event::Names { users, .. }) => rosters.push(labels(&users)),
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(5)),
         }
     }
-    // Each JOIN also publishes a snapshot; the last one follows the final NAMES.
-    assert_eq!(rosters.len(), 4, "{rosters:?}");
-    let mut last = rosters[3].clone();
+    // Only the end of each NAMES publishes a snapshot; the KICK between them
+    // dropped the first list, so the second holds nobody from it.
+    assert_eq!(rosters.len(), 2, "{rosters:?}");
+    let mut last = rosters[1].clone();
     last.sort();
     assert_eq!(last, ["@bob", "alice"], "{rosters:?}");
     server.join().unwrap();
@@ -2257,6 +2265,75 @@ fn a_join_burst_sends_only_a_few_mode_queries_until_they_are_answered() {
     server.join().unwrap();
 }
 
+/// A member from an entry as the list shows it, with the usual symbols.
+fn member(entry: &str) -> Member {
+    let nickname = entry.trim_start_matches(['~', '&', '@', '%', '+']);
+    let symbol = entry
+        .chars()
+        .next()
+        .filter(|_| nickname.len() < entry.len());
+    Member {
+        nickname: nickname.to_owned(),
+        symbol,
+        operator: symbol.is_some_and(|symbol| symbol != '+'),
+    }
+}
+
+fn labels(members: &[Member]) -> Vec<String> {
+    members.iter().map(|m| m.label().into_owned()).collect()
+}
+
+/// Applies a member event of `channel` to `list`, the way the application
+/// keeps its member list: NAMES replaces it, the deltas edit it.
+fn follow_members(list: &mut Vec<String>, channel: &str, event: &Event) {
+    fn nickname(entry: &str) -> &str {
+        entry.trim_start_matches(['~', '&', '@', '%', '+'])
+    }
+    match event {
+        Event::Names { channel: c, users } if c == channel => *list = labels(users),
+        Event::Parted { channel: c } if c == channel => list.clear(),
+        Event::MemberJoined {
+            channel: c,
+            nickname: n,
+        } if c == channel => list.push(n.clone()),
+        Event::MemberLeft {
+            channel: c,
+            nickname: n,
+        } if c == channel => {
+            list.retain(|entry| nickname(entry) != n);
+        }
+        Event::MemberRenamed {
+            channel: c,
+            from,
+            to,
+        } if c == channel => {
+            for entry in list.iter_mut().filter(|entry| nickname(entry) == from) {
+                *entry = format!("{}{to}", &entry[..entry.len() - from.len()]);
+            }
+        }
+        Event::MemberRole { channel: c, member } if c == channel => {
+            for entry in list
+                .iter_mut()
+                .filter(|entry| nickname(entry) == member.nickname)
+            {
+                *entry = member.label().into_owned();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_member_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Names { .. }
+            | Event::MemberJoined { .. }
+            | Event::MemberLeft { .. }
+            | Event::MemberRenamed { .. }
+            | Event::MemberRole { .. }
+    )
+}
+
 #[test]
 fn modes_after_rejoining_from_a_kick_reach_the_roster() {
     let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
@@ -2283,21 +2360,25 @@ fn modes_after_rejoining_from_a_kick_reach_the_roster() {
     let mut modes = 0;
     while Instant::now() < deadline && modes < 2 {
         match connection.try_recv() {
-            Some(Event::Names { users, .. }) => last = users,
-            Some(Event::ChannelActivity {
-                kind: ChannelActivityKind::ModeChanged { .. },
-                ..
-            }) => modes += 1,
-            Some(_) => {}
+            Some(event) => {
+                follow_members(&mut last, "#a", &event);
+                if matches!(
+                    event,
+                    Event::ChannelActivity {
+                        kind: ChannelActivityKind::ModeChanged { .. },
+                        ..
+                    }
+                ) {
+                    modes += 1;
+                }
+            }
             None => thread::sleep(Duration::from_millis(5)),
         }
     }
-    // A roster snapshot may follow the last mode change.
+    // The role changes come before their mode lines; nothing follows.
     thread::sleep(Duration::from_millis(100));
     while let Some(event) = connection.try_recv() {
-        if let Event::Names { users, .. } = event {
-            last = users;
-        }
+        follow_members(&mut last, "#a", &event);
     }
     last.sort();
     assert_eq!(last, ["+bob", "@alice", "@op", "me"], "modes: {modes}");
@@ -2337,23 +2418,118 @@ fn roster_after_script_as(
     let mut seen = 0;
     while Instant::now() < deadline && seen < settle_events {
         match connection.try_recv() {
-            Some(Event::Names { users, .. }) => {
-                last = users;
-                seen += 1;
+            Some(event) => {
+                follow_members(&mut last, "#a", &event);
+                seen += usize::from(is_member_event(&event));
             }
-            Some(_) => {}
             None => thread::sleep(Duration::from_millis(5)),
         }
     }
     thread::sleep(Duration::from_millis(100));
     while let Some(event) = connection.try_recv() {
-        if let Event::Names { users, .. } = event {
-            last = users;
-        }
+        follow_members(&mut last, "#a", &event);
     }
     last.sort();
     server.join().unwrap();
     last
+}
+
+/// The member list is published once per NAMES; JOIN, PART, NICK, MODE and
+/// KICK arrive as deltas, a rename keeps the role, and nothing of the stay
+/// that ended with our KICK is in the list after rejoining.
+#[test]
+fn member_changes_arrive_as_deltas_and_a_kick_leaves_nothing_behind() {
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
+        let FakeServerIo { mut socket, reader } = io;
+        let mut lines = reader.lines();
+        while !lines.next().unwrap().unwrap().starts_with("USER ") {}
+        socket
+            .write_all(b":server 001 me :Welcome\r\n:server 376 me :End of MOTD\r\n")
+            .unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "JOIN #a");
+        socket.write_all(b":me!u@h JOIN #a\r\n:server 353 me = #a :@op bob alice me\r\n:server 366 me #a :End of NAMES\r\n:carol!u@h JOIN #a\r\n:op!o@h MODE #a +o bob\r\n:bob!u@h NICK bobby\r\n:op!o@h MODE #a +v alice\r\n:op!o@h MODE #a -o bobby\r\n:alice!u@h PART #a\r\n:op!o@h KICK #a carol :out\r\n:op!o@h KICK #a me :out\r\n:me!u@h JOIN #a\r\n:server 353 me = #a :me dave\r\n:server 366 me #a :End of NAMES\r\n:dave!u@h QUIT :bye\r\nPING :done\r\n").unwrap();
+        for line in lines {
+            if line.unwrap().starts_with("PONG") {
+                break;
+            }
+        }
+    });
+    let mut config = ConnectionConfig::tls("127.0.0.1".into(), "me".into(), vec!["#a".into()]);
+    config.port = port;
+    config.use_tls = false;
+    let mut connection = Connection::connect(config).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen = Vec::new();
+    while Instant::now() < deadline
+        && !seen.contains(&Event::MemberLeft {
+            channel: "#a".into(),
+            nickname: "dave".into(),
+        })
+    {
+        match connection.try_recv() {
+            Some(Event::Names { channel, mut users }) => {
+                users.sort_by_key(|user| user.label().into_owned());
+                seen.push(Event::Names { channel, users });
+            }
+            Some(event @ (Event::Parted { .. } | Event::Joined { .. })) => seen.push(event),
+            Some(event) if is_member_event(&event) => seen.push(event),
+            Some(_) => {}
+            None => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    let channel = || "#a".to_owned();
+    let nick = |name: &str| name.to_owned();
+    assert_eq!(
+        seen,
+        [
+            Event::Joined { channel: channel() },
+            Event::Names {
+                channel: channel(),
+                users: ["@op", "alice", "bob", "me"].map(member).to_vec(),
+            },
+            Event::MemberJoined {
+                channel: channel(),
+                nickname: nick("carol")
+            },
+            Event::MemberRole {
+                channel: channel(),
+                member: member("@bob"),
+            },
+            Event::MemberRenamed {
+                channel: channel(),
+                from: nick("bob"),
+                to: nick("bobby")
+            },
+            Event::MemberRole {
+                channel: channel(),
+                member: member("+alice"),
+            },
+            Event::MemberRole {
+                channel: channel(),
+                member: member("bobby"),
+            },
+            Event::MemberLeft {
+                channel: channel(),
+                nickname: nick("alice")
+            },
+            Event::MemberLeft {
+                channel: channel(),
+                nickname: nick("carol")
+            },
+            Event::Parted { channel: channel() },
+            Event::Joined { channel: channel() },
+            Event::Names {
+                channel: channel(),
+                users: ["dave", "me"].map(member).to_vec()
+            },
+            Event::MemberLeft {
+                channel: channel(),
+                nickname: nick("dave")
+            },
+        ]
+    );
+    connection.disconnect().unwrap();
+    server.join().unwrap();
 }
 
 #[test]
@@ -2413,12 +2589,16 @@ fn unjoined_names_are_ignored_and_a_repeated_names_rebuilds_the_roster() {
     assert!(joins.is_empty(), "joined again: {joins:?}");
     thread::sleep(Duration::from_millis(100));
     let mut last = Vec::new();
+    let mut snapshots = 0;
     while let Some(event) = connection.try_recv() {
-        if let Event::Names { channel, users } = event {
+        if let Event::Names { channel, .. } | Event::MemberLeft { channel, .. } = &event {
             assert_eq!(channel, "#a", "roster published for an unjoined channel");
-            last = users;
         }
+        snapshots += usize::from(matches!(event, Event::Names { .. }));
+        follow_members(&mut last, "#a", &event);
     }
+    // One snapshot per end of NAMES of the joined channel, none for #ghost1.
+    assert_eq!(snapshots, 2);
     last.sort();
     assert_eq!(last, ["@bob", "@op", "me"]);
 }
@@ -2653,6 +2833,8 @@ fn local_server_registration_join_receive_and_send() {
     let mut activities = Vec::new();
     let mut people = Vec::new();
     let mut rosters = Vec::new();
+    let mut roster = Vec::new();
+    let mut snapshots: Vec<String> = Vec::new();
     let mut transcript = Vec::new();
     while Instant::now() < deadline
         && !(seen_registered
@@ -2675,31 +2857,44 @@ fn local_server_registration_join_receive_and_send() {
                 } => {
                     seen_message = channel == "#test" && sender == "alice" && text == "hello";
                 }
-                Event::Names { channel, users } => {
+                event @ (Event::Names { .. }
+                | Event::MemberJoined { .. }
+                | Event::MemberLeft { .. }
+                | Event::MemberRenamed { .. }
+                | Event::MemberRole { .. }) => {
+                    if let Event::Names { channel, users } = &event {
+                        // Extra spaces in NAMES must not become members.
+                        assert!(
+                            users.iter().all(|user| !user.nickname.is_empty()),
+                            "empty roster entry in {users:?}"
+                        );
+                        // The snapshot comes once per end of NAMES.
+                        assert!(
+                            !snapshots.contains(channel),
+                            "{channel} published twice: {snapshots:?}"
+                        );
+                        snapshots.push(channel.clone());
+                    }
                     // charlie only ever joins #test, so its NICK and QUIT
-                    // must not republish #other.
-                    assert!(
-                        channel != "#other"
-                            || !activities.iter().any(|(actor, _)| actor == "charlie"),
-                        "#other roster republished for an unrelated user"
-                    );
-                    // Extra spaces in NAMES must not become members.
-                    assert!(
-                        users.iter().all(|user| !display_nickname(user).is_empty()),
-                        "empty roster entry in {users:?}"
-                    );
-                    rosters.push(users.clone());
-                    seen_names |= channel == "#test"
-                        && users.contains(&"@alice".to_owned())
-                        && users.contains(&"bob".to_owned());
-                    seen_roster_updated |= channel == "#test"
-                        && users.contains(&"@alice".to_owned())
+                    // must not change #other.
+                    if let Event::MemberJoined { channel, .. }
+                    | Event::MemberLeft { channel, .. }
+                    | Event::MemberRenamed { channel, .. }
+                    | Event::MemberRole { channel, .. } = &event
+                    {
+                        assert_eq!(channel, "#test", "#other changed for an unrelated user");
+                    }
+                    follow_members(&mut roster, "#test", &event);
+                    rosters.push(roster.clone());
+                    let users = &roster;
+                    seen_names |=
+                        users.contains(&"@alice".to_owned()) && users.contains(&"bob".to_owned());
+                    seen_roster_updated |= users.contains(&"@alice".to_owned())
                         && users.contains(&"@charlie".to_owned())
                         && !users.contains(&"bob".to_owned());
-                    seen_nick_update |= channel == "#test"
-                        && users.contains(&"@dave".to_owned())
+                    seen_nick_update |= users.contains(&"@dave".to_owned())
                         && !users.contains(&"@charlie".to_owned());
-                    seen_quit_update |= channel == "#test" && users == ["@alice"];
+                    seen_quit_update |= *users == ["@alice"];
                 }
                 Event::ChannelActivity {
                     channel,
@@ -3844,6 +4039,10 @@ fn nicklen_is_read_from_isupport() {
     assert_eq!(parse(":s 005 me -NICKLEN :are supported"), Some(0));
     assert_eq!(parse(":s 005 me NICKLEN=x :are supported"), None);
     assert_eq!(parse(":s 005 me CHANTYPES=# :are supported"), None);
+    // The trailing description is not a token, even when it reads like one.
+    assert_eq!(parse(":s 005 me NICKLEN=15 :NICKLEN=1"), Some(15));
+    assert_eq!(parse(":s 005 me NICKLEN=15 :see -NICKLEN"), Some(15));
+    assert_eq!(parse(":s 005 me CHANTYPES=# :NICKLEN=1"), None);
 }
 
 /// Whether a client line is the query of a channel's modes sent after a join.
@@ -6987,14 +7186,14 @@ fn privileges_of(line: &str) -> Vec<String> {
 
 /// The privileges of `line` after the server announced `isupport` tokens.
 fn privileges_announced(line: &str, isupport: &[&str]) -> Vec<String> {
-    let mut table = chanmodes::ChannelModes::default();
+    let mut table = Isupport::default();
     for token in isupport {
         let announce: IrcMessage = format!(":srv 005 me {token} :are supported")
             .parse()
             .unwrap();
-        table.isupport(&announce);
+        table.apply(&announce);
     }
-    privilege_changes(table.changes(&modes_of(line)))
+    privilege_changes(table.mode_changes(&modes_of(line)))
         .iter()
         .map(|change| {
             let sign = if change.granted { '+' } else { '-' };
@@ -7945,8 +8144,8 @@ fn input_too_long_and_unknown_error_replies_are_reported_and_kept_in_the_log() {
 }
 
 /// Lines made without the checks of the places that send (here queued as raw
-/// messages) with a CR, LF or NUL anywhere are not written by the `irc`
-/// crate's codec, the last stop before the socket; the line after them is.
+/// messages) with a CR, LF or NUL anywhere are not written by the line
+/// codec, the last stop before the socket; the line after them is.
 #[test]
 fn a_line_with_a_line_break_or_nul_never_reaches_the_socket() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7971,7 +8170,7 @@ fn a_line_with_a_line_break_or_nul_never_reaches_the_socket() {
     config.use_tls = false;
     let mut connection = Connection::connect(config).unwrap();
     connection.set_transcript(true);
-    let tag = |key: &str| vec![irc::proto::message::Tag(key.into(), None)];
+    let tag = |key: &str| vec![irc_proto::message::Tag(key.into(), None)];
     let bad = [
         IrcMessage::from(IrcCommand::PRIVMSG("#t".into(), "a\r\nQUIT".into())),
         IrcMessage::from(IrcCommand::PRIVMSG("#t\nQUIT".into(), "a".into())),
@@ -8064,7 +8263,7 @@ fn transcript_refuses_unsafe_bytes_before_trimming_or_shortening() {
             "private-secret\r\n".into(),
         )),
         IrcMessage {
-            tags: Some(vec![irc::proto::message::Tag(
+            tags: Some(vec![irc_proto::message::Tag(
                 format!("{}\r", "k".repeat(600)),
                 None,
             )]),
@@ -8547,7 +8746,7 @@ fn sasl_ecdsa_with_a_missing_or_unreadable_key_never_starts() {
 #[test]
 fn link_failures_get_short_reasons_without_library_text() {
     use std::io::{Error as IoError, ErrorKind};
-    let close_notify = irc::error::Error::Io(IoError::new(
+    let close_notify = transport::Error::Io(IoError::new(
         ErrorKind::UnexpectedEof,
         "peer closed connection without sending TLS close_notify: https://docs.rs/rustls/0.23/rustls/manual/_03_howto/index.html#unexpected-eof",
     ));
@@ -8556,11 +8755,11 @@ fn link_failures_get_short_reasons_without_library_text() {
         "The connection to the server was lost."
     );
     assert_eq!(
-        user_reason(&irc::error::Error::Io(IoError::from(ErrorKind::TimedOut))),
+        user_reason(&transport::Error::Io(IoError::from(ErrorKind::TimedOut))),
         "No response from the server."
     );
     assert_eq!(
-        user_reason(&irc::error::Error::PingTimeout),
+        user_reason(&transport::Error::PingTimeout),
         "No response from the server."
     );
     // A handshake failure is an `io::Error` wrapping the rustls error.
@@ -8569,17 +8768,15 @@ fn link_failures_get_short_reasons_without_library_text() {
         rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
     );
     assert_eq!(
-        user_reason(&irc::error::Error::Io(certificate)),
+        user_reason(&transport::Error::Io(certificate)),
         "The server's certificate could not be verified."
     );
     assert_eq!(
-        user_reason(&irc::error::Error::Tls(
-            rustls::Error::NoCertificatesPresented
-        )),
+        user_reason(&rustls::Error::NoCertificatesPresented),
         "The server's certificate could not be verified."
     );
     // Unknown errors are not guessed at.
-    let unknown = irc::error::Error::Io(IoError::other("failed to lookup address information"));
+    let unknown = transport::Error::Io(IoError::other("failed to lookup address information"));
     assert_eq!(user_reason(&unknown), "A communication error occurred.");
     for error in [&close_notify, &unknown] {
         let reason = user_reason(error);
@@ -8599,7 +8796,7 @@ async fn link_failure_keeps_the_technical_cause_in_diagnostics_only() {
         registered: false,
         requested: Arc::new(AtomicBool::new(false)),
     };
-    let error = irc::error::Error::Io(std::io::Error::new(
+    let error = transport::Error::Io(std::io::Error::new(
         std::io::ErrorKind::UnexpectedEof,
         "peer closed connection without sending TLS close_notify",
     ));
@@ -8615,11 +8812,11 @@ async fn link_failure_keeps_the_technical_cause_in_diagnostics_only() {
 async fn a_refused_send_keeps_the_queue_reason_and_logs_the_cause() {
     // A full queue is a reason the user can act on, not a generic error.
     assert_eq!(
-        stream_error_reason(&irc::error::Error::OutgoingQueueFull),
+        stream_error_reason(&transport::Error::OutgoingQueueFull),
         REASON_QUEUE_FULL
     );
     assert_eq!(
-        user_reason(&irc::error::Error::OutgoingQueueFull),
+        user_reason(&transport::Error::OutgoingQueueFull),
         REASON_QUEUE_FULL
     );
     let (sender, mut received) = mpsc::channel(8);
@@ -8629,7 +8826,7 @@ async fn a_refused_send_keeps_the_queue_reason_and_logs_the_cause() {
         registered: true,
         requested: Arc::new(AtomicBool::new(false)),
     };
-    let error = irc::error::Error::Io(std::io::Error::new(
+    let error = transport::Error::Io(std::io::Error::new(
         std::io::ErrorKind::BrokenPipe,
         "peer closed connection without sending TLS close_notify",
     ));
@@ -8653,8 +8850,8 @@ async fn refused_sends_get_the_same_short_reasons() {
         registered: true,
         requested: Arc::new(AtomicBool::new(false)),
     };
-    let full = irc::error::Error::OutgoingQueueFull;
-    let broken = irc::error::Error::Io(std::io::Error::new(
+    let full = transport::Error::OutgoingQueueFull;
+    let broken = transport::Error::Io(std::io::Error::new(
         std::io::ErrorKind::BrokenPipe,
         "write failed in the vendored library",
     ));
@@ -8701,7 +8898,7 @@ fn has_line_break_matches_the_codec_gate() {
         let text = format!("a{ch}b");
         assert_eq!(
             has_line_break(&text),
-            !irc::proto::line::is_single_line(&text),
+            !irc_proto::line::is_single_line(&text),
             "disagree on {ch:?}"
         );
     }
@@ -8827,22 +9024,393 @@ fn iso2022jp_passwords_and_ctcp_arguments_are_not_replaced() {
 #[test]
 fn surplus_mode_argument_keeps_renamed_role() {
     let mut roster = RosterTracker::default();
-    let channels = vec!["#c".to_owned()];
-    roster
-        .ranked
-        .insert("#c".to_owned(), vec!["@old".to_owned()]);
-    roster.rename(&channels, "old", "renamed");
-    let key = ("#c".to_owned(), "renamed".to_owned());
-    // An argument the CHANMODES table does not tie to a user is no role change.
-    roster.clear_mode_targets("#c", &[Mode::Extra("renamed".into())]);
-    assert!(roster.renamed_roles.contains_key(&key));
-    // A real `-o` clears the carried role.
-    roster.clear_mode_targets(
-        "#c",
-        &[Mode::Minus(
-            irc::proto::mode::ChannelMode::Oper,
-            Some("renamed".into()),
-        )],
+    let isupport = Isupport::default();
+    let mut feed = |line: &str| {
+        let message: IrcMessage = line.parse().unwrap();
+        roster.apply(&message, &isupport, |nickname| nickname == "me")
+    };
+    feed(":me!u@h JOIN #c");
+    feed(":irc 353 me = #c :@old me");
+    feed(":irc 366 me #c :End of /NAMES list.");
+    assert_eq!(
+        feed(":old!u@h NICK renamed"),
+        [Event::MemberRenamed {
+            channel: "#c".into(),
+            from: "old".into(),
+            to: "renamed".into(),
+        }]
     );
-    assert!(!roster.renamed_roles.contains_key(&key));
+    // An argument the CHANMODES table does not tie to a user is no role change.
+    assert!(feed(":irc MODE #c +v renamed extra").is_empty());
+    // A real `-o` takes the role away.
+    assert_eq!(
+        feed(":irc MODE #c -o renamed"),
+        [Event::MemberRole {
+            channel: "#c".into(),
+            member: member("renamed"),
+        }]
+    );
+}
+
+/// Registration with CAP and PASS, then what the server's 005 changes: the
+/// rank symbols of `PREFIX` and the channel types of `CHANTYPES`. The next
+/// connection starts again from the defaults.
+#[test]
+fn isupport_ranks_and_channel_types_apply_to_one_connection() {
+    // The server's 005 waits for the check of what applies before it.
+    let (checked, check) = std::sync::mpsc::channel();
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
+        let FakeServerIo {
+            mut socket,
+            mut reader,
+        } = io;
+        assert_eq!(read_client_line(&mut reader), "CAP LS 302");
+        assert_eq!(read_client_line(&mut reader), "PASS secret");
+        assert_eq!(read_client_line(&mut reader), "NICK alice");
+        assert!(read_client_line(&mut reader).starts_with("USER "));
+        socket
+            .write_all(b":server CAP * LS :server-time\r\n")
+            .unwrap();
+        while !read_client_line(&mut reader).starts_with("CAP REQ") {}
+        socket
+            .write_all(b":server CAP * ACK :server-time\r\n")
+            .unwrap();
+        while read_client_line(&mut reader) != "CAP END" {}
+        check.recv().unwrap();
+        socket
+            .write_all(
+                b":server 001 alice :Welcome\r\n\
+                  :server 005 alice PREFIX=(Yov)!@+ CHANTYPES=#+ :are supported\r\n\
+                  :server 376 alice :End of MOTD\r\n",
+            )
+            .unwrap();
+        assert_eq!(read_client_line(&mut reader), "JOIN #test");
+        assert_eq!(read_client_line(&mut reader), "JOIN +plus");
+        socket
+            .write_all(
+                b":alice!u@h JOIN +plus\r\n\
+                  :server 353 alice = +plus :!@boss +carol alice\r\n\
+                  :server 366 alice +plus :End of NAMES\r\n\
+                  :carol!u@h PRIVMSG +plus :hi\r\n\
+                  :server MODE +plus +o carol\r\n\
+                  :server 005 alice PREFIX=(Yov)$@+ :are supported\r\n\
+                  :server 005 alice -PREFIX :are supported\r\n",
+            )
+            .unwrap();
+        let _ = reader.read_line(&mut String::new());
+    });
+    let mut config = plain_config(
+        port,
+        Ircv3Options {
+            server_time: true,
+            ..Ircv3Options::default()
+        },
+    );
+    config.server_password = Some("secret".into());
+    config.allow_plaintext_pass = true;
+    let mut connection = Connection::connect(config.clone()).unwrap();
+    assert!(!connection.is_channel("+plus"));
+    checked.send(()).unwrap();
+    wait_for(&mut connection, |e| matches!(e, Event::Registered { .. }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !connection.is_channel("+plus") {
+        assert!(Instant::now() < deadline, "CHANTYPES did not apply");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!connection.is_channel("&local"));
+    connection.send_command("/join +plus", None).unwrap();
+    let names = wait_for(&mut connection, |e| matches!(e, Event::Names { .. }));
+    let Event::Names { channel, mut users } = names else {
+        unreachable!();
+    };
+    users.sort_by_key(|user| user.label().into_owned());
+    assert_eq!(channel, "+plus");
+    assert_eq!(labels(&users), ["!boss", "+carol", "alice"]);
+    wait_for(
+        &mut connection,
+        |e| matches!(e, Event::ChannelMessage { channel, .. } if channel == "+plus"),
+    );
+    let role = wait_for(&mut connection, |e| matches!(e, Event::MemberRole { .. }));
+    assert_eq!(
+        role,
+        Event::MemberRole {
+            channel: "+plus".into(),
+            member: member("@carol"),
+        }
+    );
+    // A changed PREFIX lists the members again, and so does withdrawing it.
+    for expected in [["$boss", "@carol", "alice"], ["@boss", "@carol", "alice"]] {
+        let names = wait_for(&mut connection, |e| matches!(e, Event::Names { .. }));
+        let Event::Names { users, .. } = names else {
+            unreachable!();
+        };
+        let mut users = labels(&users);
+        users.sort();
+        assert_eq!(users, expected);
+    }
+    connection.disconnect().unwrap();
+    server.join().unwrap();
+
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), |io| {
+        let FakeServerIo {
+            mut socket,
+            mut reader,
+        } = io;
+        while !read_client_line(&mut reader).starts_with("USER ") {}
+        socket.write_all(b":server 001 alice :Welcome\r\n").unwrap();
+        let _ = reader.read_line(&mut String::new());
+    });
+    config.port = port;
+    config.server_password = None;
+    config.ircv3 = Ircv3Options::default();
+    let mut connection = Connection::connect(config).unwrap();
+    wait_for(&mut connection, |e| matches!(e, Event::Registered { .. }));
+    assert!(!connection.is_channel("+plus"));
+    assert!(connection.is_channel("&local"));
+    connection.disconnect().unwrap();
+    server.join().unwrap();
+}
+
+/// The words of a command are read with the fixed rule, whatever the server
+/// announced; the selected channel is one by the server's `CHANTYPES`.
+#[test]
+fn a_plus_word_in_a_command_is_not_a_channel() {
+    let mut isupport = Isupport::default();
+    isupport.apply(&":s 005 me CHANTYPES=#&!+ :are supported".parse().unwrap());
+    let parse = |line: &str, selected: Option<&str>| {
+        super::parse_slash_command(isupport.chantypes, line, selected).map(
+            |outgoing| match outgoing {
+                Outgoing::Raw(message) => message.to_string().trim_end().to_owned(),
+                _ => panic!("not a raw command"),
+            },
+        )
+    };
+    for (line, selected, wire) in [
+        (
+            "/part +locked thanks",
+            "#review",
+            "PART #review :+locked thanks",
+        ),
+        ("/topic +1 to this", "#review", "TOPIC #review :+1 to this"),
+        ("/mode +i", "#review", "MODE #review +i"),
+        ("/kick +x", "#review", "KICK #review +x"),
+        ("/part bye", "+review", "PART +review bye"),
+        ("/topic", "+review", "TOPIC +review"),
+        ("/mode +m", "+review", "MODE +review +m"),
+        ("/kick bob", "+review", "KICK +review bob"),
+        ("/invite bob", "+review", "INVITE bob +review"),
+        ("/part #other bye", "+review", "PART #other bye"),
+        ("/quote MODE +i", "#review", "MODE +i"),
+    ] {
+        assert_eq!(parse(line, Some(selected)).as_deref(), Ok(wire), "{line}");
+    }
+    assert!(parse("/part +locked", None).is_err());
+    assert!(parse("/invite bob +locked", Some("#review")).is_err());
+}
+
+/// A `PREFIX` change that makes our role more than voice ends the pending
+/// rejoin to regain operator status.
+#[test]
+fn a_prefix_change_that_promotes_us_cancels_the_pending_rejoin() {
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), |io| {
+        let FakeServerIo { mut socket, reader } = io;
+        let mut lines = reader.lines();
+        while !lines.next().unwrap().unwrap().starts_with("USER ") {}
+        socket
+            .write_all(
+                b":server 001 me :Welcome\r\n:server 005 me PREFIX=(ovY)@+% :are supported\r\n\
+                  :server 376 me :End of MOTD\r\n",
+            )
+            .unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "JOIN #a");
+        // Alone, with a role below voice: a rejoin is now pending, and the
+        // new PREFIX follows before it is due.
+        socket
+            .write_all(
+                b":me!u@h JOIN #a\r\n:server 353 me = #a :%me\r\n:server 366 me #a :End\r\n\
+                  :server 005 me PREFIX=(oYv)@%+ :are supported\r\n",
+            )
+            .unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "MODE #a");
+        // A rejoin also waits for the channel's modes.
+        socket.write_all(b":server 324 me #a +nt\r\n").unwrap();
+        thread::sleep(Duration::from_millis(600));
+        socket.write_all(b"PING :still\r\n").unwrap();
+        let next = lines.next().unwrap().unwrap();
+        assert!(next.starts_with("PONG"), "{next}");
+    });
+    let mut config = ConnectionConfig::tls("127.0.0.1".into(), "me".into(), vec!["#a".into()]);
+    config.port = port;
+    config.use_tls = false;
+    config.regain_ops = true;
+    let mut connection = Connection::connect(config).unwrap();
+    for expected in ["%me", "%me"] {
+        let names = wait_for(&mut connection, |e| matches!(e, Event::Names { .. }));
+        let Event::Names { users, .. } = names else {
+            unreachable!();
+        };
+        assert_eq!(labels(&users), [expected]);
+    }
+    server.join().unwrap();
+}
+
+// The order a connection is closed in, over TCP and TLS (#1465).
+
+/// The server end of a fake connection, plain or TLS with the upload
+/// fixture's certificate, which no client trusts.
+trait ServerStream: std::io::Read + Write {
+    fn close(&mut self);
+}
+
+impl ServerStream for std::net::TcpStream {
+    fn close(&mut self) {
+        self.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+}
+
+impl ServerStream for rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream> {
+    fn close(&mut self) {
+        self.conn.send_close_notify();
+        self.flush().unwrap();
+        self.sock.shutdown(std::net::Shutdown::Write).unwrap();
+    }
+}
+
+fn tls_server(socket: std::net::TcpStream) -> Box<dyn ServerStream> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(
+            include_bytes!("../../upload/src/testdata/filehost-leaf.der").to_vec(),
+        )],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            include_bytes!("../../upload/src/testdata/filehost-leaf.key.der").to_vec(),
+        )),
+    )
+    .unwrap();
+    let connection = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+    Box::new(rustls::StreamOwned::new(connection, socket))
+}
+
+fn read_until_command(server: &mut BufReader<Box<dyn ServerStream>>, command: &str) -> String {
+    loop {
+        let mut line = String::new();
+        assert_ne!(server.read_line(&mut line).unwrap(), 0, "no {command}");
+        if line.starts_with(command) {
+            break line.trim_end().to_owned();
+        }
+    }
+}
+
+/// Starts a server that registers the client and hands it to `script`, and
+/// returns the registered connection with the script's thread.
+fn registered_with<T: Send + 'static>(
+    tls: bool,
+    script: impl FnOnce(BufReader<Box<dyn ServerStream>>) -> T + Send + 'static,
+) -> (Connection, thread::JoinHandle<T>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let stream = if tls {
+            tls_server(socket)
+        } else {
+            Box::new(socket) as Box<dyn ServerStream>
+        };
+        let mut server = BufReader::new(stream);
+        read_until_command(&mut server, "USER ");
+        server
+            .get_mut()
+            .write_all(b":server 001 alice :Welcome\r\n:server 376 alice :End of MOTD\r\n")
+            .unwrap();
+        server.get_mut().flush().unwrap();
+        script(server)
+    });
+    let mut config = ConnectionConfig::tls("127.0.0.1".into(), "alice".into(), vec![]);
+    config.port = port;
+    config.use_tls = tls;
+    config.verify_tls_certificates = false;
+    let mut connection = Connection::connect(config).unwrap();
+    wait_for(&mut connection, |e| matches!(e, Event::Registered { .. }));
+    (connection, server)
+}
+
+#[test]
+fn quit_closes_the_write_side_and_then_reads_the_server_to_its_end() {
+    for tls in [false, true] {
+        let (half_closed, client_half_closed) = std_mpsc::channel();
+        let (go_on, server_may_close) = std_mpsc::channel::<()>();
+        let (mut connection, server) = registered_with(tls, move |mut server| {
+            let quit = read_until_command(&mut server, "QUIT ");
+            // End of file while we have not closed anything: the client shut
+            // its side down (with TLS, by close_notify; a bare FIN would be
+            // an error here).
+            let mut rest = Vec::new();
+            std::io::Read::read_to_end(&mut server, &mut rest).unwrap();
+            half_closed.send(()).unwrap();
+            server_may_close.recv().unwrap();
+            // The client still reads.
+            server
+                .get_mut()
+                .write_all(b"ERROR :Closing Link\r\n")
+                .unwrap();
+            server.get_mut().close();
+            (quit, rest)
+        });
+        connection.disconnect().unwrap();
+        client_half_closed
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            !connection.wait_closed(Duration::from_millis(100)),
+            "tls={tls}: dropped the link before the server closed it"
+        );
+        go_on.send(()).unwrap();
+        wait_for(&mut connection, |e| matches!(e, Event::Closed(_)));
+        assert!(connection.wait_closed(Duration::from_secs(5)));
+        let (quit, rest) = server.join().unwrap();
+        assert_eq!(quit, "QUIT :Leaving CayenChat", "tls={tls}");
+        assert!(rest.is_empty(), "tls={tls}: {rest:?}");
+    }
+}
+
+#[test]
+fn a_server_that_closes_the_link_ends_the_connection() {
+    for tls in [false, true] {
+        let (mut connection, server) = registered_with(tls, |mut server| server.get_mut().close());
+        let ended = wait_for(&mut connection, |e| matches!(e, Event::Disconnected(_)));
+        assert_eq!(
+            ended,
+            Event::Disconnected("Server closed the connection.".into()),
+            "tls={tls}"
+        );
+        assert!(connection.wait_closed(Duration::from_secs(5)));
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn an_untrusted_certificate_is_refused_unless_verification_is_off() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        // The handshake fails on the client's alert.
+        let mut server = tls_server(socket);
+        let _ = server.read(&mut [0; 1]);
+    });
+    let mut config = ConnectionConfig::tls("127.0.0.1".into(), "alice".into(), vec![]);
+    config.port = port;
+    let mut connection = Connection::connect(config).unwrap();
+    let ended = wait_for(&mut connection, |e| matches!(e, Event::Disconnected(_)));
+    assert_eq!(ended, Event::Disconnected(REASON_CERTIFICATE.into()));
+    server.join().unwrap();
 }

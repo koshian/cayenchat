@@ -7,7 +7,7 @@ pub mod names;
 pub mod phrase;
 pub mod uri;
 
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NetworkId(pub u32);
@@ -34,6 +34,36 @@ pub enum ConversationKind {
     Private { peer_key: String },
 }
 
+/// Someone in a channel. The rank is kept apart from the nickname, so no
+/// character of a nickname is ever read as a rank.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Member {
+    pub nickname: String,
+    /// Shown before the nickname: the symbol of the highest rank held.
+    pub symbol: Option<char>,
+    /// Listed with the operators: the highest rank held is above voice.
+    pub operator: bool,
+}
+
+impl Member {
+    /// A member without a rank.
+    pub fn plain(nickname: impl Into<String>) -> Self {
+        Self {
+            nickname: nickname.into(),
+            symbol: None,
+            operator: false,
+        }
+    }
+
+    /// The entry as the member list shows it (`@alice`).
+    pub fn label(&self) -> Cow<'_, str> {
+        match self.symbol {
+            Some(symbol) => Cow::Owned(format!("{symbol}{}", self.nickname)),
+            None => Cow::Borrowed(&self.nickname),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Conversation {
     pub id: ConversationId,
@@ -45,7 +75,7 @@ pub struct Conversation {
     pub topic: String,
     pub messages: Vec<Message>,
     /// Display-only mock roster; live membership will arrive as application events.
-    pub members: Vec<String>,
+    pub members: Vec<Member>,
     /// The mode letters set on a joined channel, as the server last stated
     /// or changed them; `None` while they are not known. Never holds mode
     /// arguments.

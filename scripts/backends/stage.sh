@@ -23,10 +23,6 @@ notice="$here/../../licenses/LLAMA-CPP-MIT.txt"
 case $verification in build-only | same-build | software-vulkan | real-gpu) ;; *) echo "stage.sh: bad verification '$verification'" >&2; exit 2 ;; esac
 [ -f "$notice" ] || { echo "stage.sh: $notice is missing" >&2; exit 1; }
 
-sha256() {
-  sha256sum "$1" | cut -d' ' -f1
-}
-
 mkdir -p "$out"
 entries=""
 cpu=0
@@ -41,7 +37,7 @@ for module in "$@"; do
   [[ $backend =~ ^[a-z0-9_]+$ ]] || { echo "stage.sh: no backend name in $file" >&2; exit 1; }
   [ "$backend" = cpu ] && cpu=1
   cp "$module" "$out/$file"
-  entries+="${entries:+,}{\"backend\":\"$backend\",\"path\":\"$file\",\"sha256\":\"$(sha256 "$out/$file")\"}"
+  entries+="${entries:+,}{\"backend\":\"$backend\",\"path\":\"$file\",\"sha256\":\"$("$here/sha256.sh" "$out/$file")\"}"
 done
 [ "$cpu" = 1 ] || { echo "stage.sh: no CPU module in the set" >&2; exit 1; }
 

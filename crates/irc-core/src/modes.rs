@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cayenchat_model::names::CaseMapping;
-use irc::proto::{Command, Message, Response};
+use irc_proto::Message;
 
 /// Modes per `MODE` line when the server announces no `MODES` limit: the
 /// number RFC 2812 and IRCnet allow.
@@ -42,25 +42,23 @@ impl MemberMode {
     }
 }
 
-/// The `MODES=<n>` value of an `RPL_ISUPPORT` line. `None` for other lines
-/// and for `MODES` without a usable number (a bare `MODES` means the server
-/// sets no fixed limit); either way the default per-line count applies.
+/// The `MODES=<n>` value of an `RPL_ISUPPORT` line; `-MODES` withdraws it
+/// (`Some(0)`). `None` for other lines and for `MODES` without a usable
+/// number (a bare `MODES` means the server sets no fixed limit). The default
+/// per-line count applies while no number is announced.
 pub(crate) fn announced_limit(message: &Message) -> Option<usize> {
-    let Command::Response(Response::RPL_ISUPPORT, args) = &message.command else {
-        return None;
-    };
-    args.iter()
-        .skip(1)
-        .flat_map(|arg| arg.split_whitespace())
-        .find_map(|token| {
-            let (name, value) = token.split_once('=')?;
-            name.eq_ignore_ascii_case("MODES")
-                .then(|| value.parse().ok().filter(|limit| *limit > 0))
-                .flatten()
-        })
+    crate::isupport_tokens(message)?.find_map(|token| {
+        if token.eq_ignore_ascii_case("-MODES") {
+            return Some(0);
+        }
+        let (name, value) = token.split_once('=')?;
+        name.eq_ignore_ascii_case("MODES")
+            .then(|| value.parse().ok().filter(|limit| *limit > 0))
+            .flatten()
+    })
 }
 
-/// Remembers the announced limit; 0 means none was announced.
+/// Remembers the announced limit; 0 means none is announced.
 pub(crate) fn observe(message: &Message, limit: &AtomicUsize) {
     if let Some(announced) = announced_limit(message) {
         limit.store(announced, Ordering::Relaxed);
@@ -204,9 +202,24 @@ mod tests {
         assert_eq!(limit(":srv 005 me modes=6 :are supported"), Some(6));
         assert_eq!(limit(":srv 005 me MODES :are supported"), None);
         assert_eq!(limit(":srv 005 me MODES=0 :are supported"), None);
+        assert_eq!(limit(":srv 005 me -modes :are supported"), Some(0));
         assert_eq!(limit(":srv 001 me :MODES=4"), None);
+        // The trailing description is not a token.
+        assert_eq!(limit(":srv 005 me MODES=4 :MODES=1"), Some(4));
+        assert_eq!(limit(":srv 005 me CHANTYPES=# :use MODES=1"), None);
         assert_eq!(effective_limit(0), DEFAULT_MODES_PER_LINE);
         assert_eq!(effective_limit(4), 4);
         assert_eq!(effective_limit(100), MAX_MODES_PER_LINE);
+    }
+
+    #[test]
+    fn a_withdrawn_limit_goes_back_to_the_default() {
+        let limit = AtomicUsize::new(0);
+        let see = |line: &str| observe(&line.parse().unwrap(), &limit);
+        let per_line = || effective_limit(limit.load(Ordering::Relaxed));
+        see(":srv 005 me MODES=6 :are supported");
+        assert_eq!(per_line(), 6);
+        see(":srv 005 me -MODES :are supported");
+        assert_eq!(per_line(), DEFAULT_MODES_PER_LINE);
     }
 }

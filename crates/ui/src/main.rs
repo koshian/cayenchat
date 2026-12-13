@@ -135,7 +135,7 @@ use cayenchat_irc_core::{
     valid_channel,
 };
 use cayenchat_model::{
-    ConversationId, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display, names,
+    ConversationId, Member, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display, names,
 };
 use cayenchat_storage::chatlog::{Kind as LogKind, Scope};
 use cayenchat_storage::{
@@ -2108,6 +2108,32 @@ impl ChatWindow {
     }
 
     /// Our current nickname on `network`.
+    /// Whoever left (or renamed) is no longer chosen, so a later user of that
+    /// nickname is not.
+    fn retain_chosen_members(&mut self, network: NetworkId, channel: &str) {
+        if let Some(id) = self.state.channel_id(network, channel)
+            && let Some(conversation) = self.state.conversation(id)
+        {
+            self.member_selection.retain_present(
+                self.state.casemapping(network),
+                id,
+                &conversation.members,
+            );
+        }
+    }
+
+    /// Whether `name` is a channel on `network`, by its server's
+    /// `CHANTYPES`.
+    fn is_channel(&self, network: NetworkId, name: &str) -> bool {
+        self.sessions
+            .get(&network)
+            .and_then(|session| session.irc.as_ref())
+            .map_or_else(
+                || valid_channel(name),
+                |connection| connection.is_channel(name),
+            )
+    }
+
     fn own_nickname(&self, network: NetworkId) -> Option<&str> {
         self.sessions
             .get(&network)
@@ -6028,6 +6054,9 @@ impl ChatWindow {
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.pending_parts.remove(&folded);
                 }
+                if let Some(id) = self.state.channel_id(network, &channel) {
+                    self.member_selection.forget_conversation(id);
+                }
                 self.state.parted_channel(network, &channel);
                 self.state
                     .append_server_message(network, self.i18n.event_parted(&channel));
@@ -6304,7 +6333,7 @@ impl ChatWindow {
             Event::HistoryRequested {
                 channel,
                 resumed: false,
-            } if !valid_channel(&channel) => {
+            } if !self.is_channel(network, &channel) => {
                 let key = cayenchat_irc_core::text::nickname_key(
                     self.state.casemapping(network),
                     &channel,
@@ -6335,7 +6364,7 @@ impl ChatWindow {
                 request,
                 message,
             } => {
-                let is_channel = valid_channel(&channel);
+                let is_channel = self.is_channel(network, &channel);
                 let mut lines = self.history_lines(network, is_channel, vec![message]);
                 let Some(line) = lines.pop() else {
                     return;
@@ -6365,7 +6394,7 @@ impl ChatWindow {
                 incomplete,
             } => {
                 let gap = incomplete.then(|| HISTORY_GAP_NOTE.to_owned());
-                let id = if valid_channel(&channel) {
+                let id = if self.is_channel(network, &channel) {
                     self.state.channel_id(network, &channel)
                 } else {
                     let key = cayenchat_irc_core::text::nickname_key(
@@ -6400,17 +6429,21 @@ impl ChatWindow {
             }
             Event::Names { channel, users } => {
                 self.state.set_members(network, &channel, users);
-                // Whoever left (or renamed) is no longer chosen, so a later
-                // user of that nickname is not.
-                if let Some(id) = self.state.channel_id(network, &channel)
-                    && let Some(conversation) = self.state.conversation(id)
-                {
-                    self.member_selection.retain_present(
-                        self.state.casemapping(network),
-                        id,
-                        &conversation.members,
-                    );
-                }
+                self.retain_chosen_members(network, &channel);
+            }
+            Event::MemberJoined { channel, nickname } => {
+                self.state.member_joined(network, &channel, &nickname);
+            }
+            Event::MemberLeft { channel, nickname } => {
+                self.state.member_left(network, &channel, &nickname);
+                self.retain_chosen_members(network, &channel);
+            }
+            Event::MemberRenamed { channel, from, to } => {
+                self.state.member_renamed(network, &channel, &from, &to);
+                self.retain_chosen_members(network, &channel);
+            }
+            Event::MemberRole { channel, member } => {
+                self.state.member_role(network, &channel, member);
             }
             Event::Topic {
                 channel,
@@ -6528,7 +6561,7 @@ impl ChatWindow {
                     Some(action) => (Kind::Action, action),
                     None => (Kind::from_notice(notice), text.as_str()),
                 };
-                if valid_channel(&channel) {
+                if self.is_channel(network, &channel) {
                     let nickname = self
                         .sessions
                         .get(&network)
@@ -6551,7 +6584,7 @@ impl ChatWindow {
                 // Our line is logged once the server's echo confirms it, or
                 // at once when the server sends none.
                 if self.state.latest_sequence() > before {
-                    let scope = if valid_channel(&channel) {
+                    let scope = if self.is_channel(network, &channel) {
                         Scope::Channel
                     } else {
                         Scope::Private
@@ -6579,7 +6612,7 @@ impl ChatWindow {
                 if let Some(local_id) = local_id
                     && self.state.latest_sequence() > before
                 {
-                    let id = if valid_channel(&channel) {
+                    let id = if self.is_channel(network, &channel) {
                         self.state.channel_id(network, &channel)
                     } else {
                         let key = cayenchat_irc_core::text::nickname_key(
@@ -10898,9 +10931,10 @@ impl ChatWindow {
                     &member,
                 );
                 let channel = channel.name.clone();
-                let nickname = member
-                    .trim_start_matches(['~', '&', '@', '%', '+'])
-                    .to_owned();
+                let nickname = member.nickname.clone();
+                let label: SharedString = display::neutralize_bidi(&member.label())
+                    .into_owned()
+                    .into();
                 let avatar = avatars_shown.then(|| {
                     self.own_avatar_for(network, &nickname).unwrap_or_else(|| {
                         self.state
@@ -10941,14 +10975,12 @@ impl ChatWindow {
                             .when(has_avatar, |name| name.flex_1())
                             .min_w_0()
                             .truncate()
-                            .child(display::neutralize_bidi(&member).into_owned()),
+                            .child(label.clone()),
                     )
                     // A shortened name is read in full on hover.
                     .tooltip({
-                        let full: SharedString =
-                            display::neutralize_bidi(&member).into_owned().into();
                         move |_, cx| {
-                            let full = full.clone();
+                            let full = label.clone();
                             cx.new(|_| tooltip::TextTooltip(full)).into()
                         }
                     })
@@ -12046,9 +12078,9 @@ fn conversation_participants<'a>(
     if let Some(own) = own_nickname
         && !cayenchat_irc_core::text::same_nickname(mapping, own, &conversation.name)
     {
-        participants.push(own.to_owned());
+        participants.push(Member::plain(own));
     }
-    participants.push(conversation.name.clone());
+    participants.push(Member::plain(conversation.name.clone()));
     member_selection::Participants::plain(Cow::Owned(participants))
 }
 

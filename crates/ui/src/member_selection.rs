@@ -9,8 +9,8 @@
 use std::borrow::Cow;
 
 use cayenchat_irc_core::text::{nickname_key, same_nickname};
-use cayenchat_model::ConversationId;
 use cayenchat_model::names::CaseMapping;
+use cayenchat_model::{ConversationId, Member};
 
 /// What a click on a row asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,24 +33,19 @@ pub struct MemberSelection {
     anchor: Option<String>,
 }
 
-/// The nickname of a roster entry, without its role prefix.
-pub fn nickname(entry: &str) -> &str {
-    entry.trim_start_matches(['~', '&', '@', '%', '+'])
-}
-
 /// The rows of the member list in display order.
 pub trait Roster {
-    fn entries(&self) -> impl Iterator<Item = &String>;
+    fn entries(&self) -> impl Iterator<Item = &Member>;
 }
 
-impl Roster for [String] {
-    fn entries(&self) -> impl Iterator<Item = &String> {
+impl Roster for [Member] {
+    fn entries(&self) -> impl Iterator<Item = &Member> {
         self.iter()
     }
 }
 
-impl Roster for Vec<String> {
-    fn entries(&self) -> impl Iterator<Item = &String> {
+impl Roster for Vec<Member> {
+    fn entries(&self) -> impl Iterator<Item = &Member> {
         self.iter()
     }
 }
@@ -59,25 +54,25 @@ impl Roster for Vec<String> {
 /// The roster is borrowed as it is, so drawing never copies it; a row's
 /// index here is its position on screen.
 pub struct Participants<'a> {
-    rows: Cow<'a, [String]>,
+    rows: Cow<'a, [Member]>,
     /// Index in `rows` of the row shown first, when it is not row 0.
     first: Option<usize>,
 }
 
 impl<'a> Participants<'a> {
     /// `rows` as they are.
-    pub fn plain(rows: Cow<'a, [String]>) -> Self {
+    pub fn plain(rows: Cow<'a, [Member]>) -> Self {
         Self { rows, first: None }
     }
 
-    /// `members` with our own entry (`own`, compared as IRC nicknames, role
-    /// prefix ignored) first and the others in their order. Unchanged when we
+    /// `members` with our own entry (`own`, compared as IRC nicknames)
+    /// first and the others in their order. Unchanged when we
     /// are not listed.
-    pub fn own_first(mapping: CaseMapping, members: &'a [String], own: Option<&str>) -> Self {
+    pub fn own_first(mapping: CaseMapping, members: &'a [Member], own: Option<&str>) -> Self {
         let first = own.and_then(|own| {
             members
                 .iter()
-                .position(|member| same_nickname(mapping, nickname(member), own))
+                .position(|member| same_nickname(mapping, &member.nickname, own))
         });
         Self {
             rows: Cow::Borrowed(members),
@@ -89,7 +84,7 @@ impl<'a> Participants<'a> {
         self.rows.len()
     }
 
-    pub fn get(&self, index: usize) -> Option<&String> {
+    pub fn get(&self, index: usize) -> Option<&Member> {
         let at = match self.first {
             Some(first) if index == 0 => first,
             Some(first) if index <= first => index - 1,
@@ -100,7 +95,7 @@ impl<'a> Participants<'a> {
 }
 
 impl Roster for Participants<'_> {
-    fn entries(&self) -> impl Iterator<Item = &String> {
+    fn entries(&self) -> impl Iterator<Item = &Member> {
         let first = self.first.and_then(|at| self.rows.get(at));
         let skipped = self.first;
         first.into_iter().chain(
@@ -129,7 +124,7 @@ impl MemberSelection {
             *self = Self::default();
             self.conversation = Some(conversation);
         }
-        let key = nickname_key(mapping, nickname(entry));
+        let key = nickname_key(mapping, &entry.nickname);
         match click {
             Click::Only => {
                 self.chosen = vec![key.clone()];
@@ -150,7 +145,7 @@ impl MemberSelection {
                     .and_then(|anchor| {
                         members
                             .entries()
-                            .position(|member| nickname_key(mapping, nickname(member)) == *anchor)
+                            .position(|member| nickname_key(mapping, &member.nickname) == *anchor)
                     })
                     .unwrap_or(index);
                 let (low, high) = (from.min(index), from.max(index));
@@ -158,7 +153,7 @@ impl MemberSelection {
                     .entries()
                     .skip(low)
                     .take(high - low + 1)
-                    .map(|member| nickname_key(mapping, nickname(member)))
+                    .map(|member| nickname_key(mapping, &member.nickname))
                     .collect();
                 // The anchor stays, so the range can be widened or narrowed.
             }
@@ -178,7 +173,7 @@ impl MemberSelection {
         let anchor = self.anchor.as_ref()?;
         members
             .entries()
-            .position(|member| nickname_key(mapping, nickname(member)) == *anchor)
+            .position(|member| nickname_key(mapping, &member.nickname) == *anchor)
     }
 
     /// Forgets the choice, e.g. when the member list loses focus.
@@ -186,17 +181,26 @@ impl MemberSelection {
         *self = Self::default();
     }
 
+    /// Forgets the choice and the range start when it belongs to
+    /// `conversation`, e.g. after we left that channel: whoever is listed on
+    /// a rejoin is not the member who was chosen before.
+    pub fn forget_conversation(&mut self, conversation: ConversationId) {
+        if self.conversation == Some(conversation) {
+            self.clear();
+        }
+    }
+
     /// Whether the roster entry `entry` of `conversation` is chosen.
     pub fn contains(
         &self,
         mapping: CaseMapping,
         conversation: ConversationId,
-        entry: &str,
+        entry: &Member,
     ) -> bool {
         self.conversation == Some(conversation)
             && self
                 .chosen
-                .contains(&nickname_key(mapping, nickname(entry)))
+                .contains(&nickname_key(mapping, &entry.nickname))
     }
 
     /// Forgets chosen members who are no longer in `members`. Called with
@@ -207,7 +211,7 @@ impl MemberSelection {
         &mut self,
         mapping: CaseMapping,
         conversation: ConversationId,
-        members: &[String],
+        members: &[Member],
     ) {
         if self.conversation != Some(conversation)
             || (self.chosen.is_empty() && self.anchor.is_none())
@@ -216,7 +220,7 @@ impl MemberSelection {
         }
         let present: Vec<String> = members
             .iter()
-            .map(|member| nickname_key(mapping, nickname(member)))
+            .map(|member| nickname_key(mapping, &member.nickname))
             .collect();
         self.chosen.retain(|key| present.contains(key));
         if self
@@ -252,7 +256,7 @@ impl MemberSelection {
         }
         members
             .entries()
-            .map(|member| nickname(member))
+            .map(|member| member.nickname.as_str())
             .filter(|name| self.chosen.contains(&nickname_key(mapping, name)))
             .map(str::to_owned)
             .collect()
@@ -262,15 +266,14 @@ impl MemberSelection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::support::members as entries;
 
     const M: CaseMapping = CaseMapping::Rfc1459;
     const A: ConversationId = ConversationId(1);
     const B: ConversationId = ConversationId(2);
 
-    fn roster() -> Vec<String> {
-        ["@op", "+voiced", "alice", "Bob", "carol"]
-            .map(str::to_owned)
-            .to_vec()
+    fn roster() -> Vec<Member> {
+        entries(&["@op", "+voiced", "alice", "Bob", "carol"])
     }
 
     #[test]
@@ -280,10 +283,10 @@ mod tests {
         selection.click(M, A, &members, 3, Click::Only);
         assert_eq!(selection.nicknames(M, A, &members), ["Bob"]);
         assert!(
-            selection.contains(M, A, "bob"),
+            selection.contains(M, A, &entries(&["bob"])[0]),
             "nicknames compare like IRC"
         );
-        assert!(!selection.contains(M, A, "alice"));
+        assert!(!selection.contains(M, A, &entries(&["alice"])[0]));
     }
 
     #[test]
@@ -324,9 +327,9 @@ mod tests {
         selection.click(M, A, &members, 2, Click::Only);
         selection.click(M, A, &members, 3, Click::Toggle);
         // alice got op and moved; Bob left; a newcomer appeared.
-        let later = ["@alice", "@op", "dave"].map(str::to_owned).to_vec();
+        let later = entries(&["@alice", "@op", "dave"]);
         assert_eq!(selection.nicknames(M, A, &later), ["alice"]);
-        assert!(selection.contains(M, A, "@alice"));
+        assert!(selection.contains(M, A, &entries(&["@alice"])[0]));
     }
 
     #[test]
@@ -339,7 +342,7 @@ mod tests {
         assert_eq!(selection.count(A), 2);
         assert_eq!(selection.count(B), 0);
         // Members who left are dropped, so the count needs no roster.
-        selection.retain_present(M, A, &["@alice".to_owned()]);
+        selection.retain_present(M, A, &entries(&["@alice"]));
         assert_eq!(selection.count(A), 1);
     }
 
@@ -348,7 +351,7 @@ mod tests {
         let (mut selection, members) = (MemberSelection::default(), roster());
         selection.click(M, A, &members, 2, Click::Only);
         assert!(selection.nicknames(M, B, &members).is_empty());
-        assert!(!selection.contains(M, B, "alice"));
+        assert!(!selection.contains(M, B, &entries(&["alice"])[0]));
         selection.click(M, B, &members, 3, Click::Toggle);
         assert_eq!(selection.nicknames(M, B, &members), ["Bob"]);
         assert!(
@@ -363,24 +366,22 @@ mod tests {
         selection.click(M, A, &members, 2, Click::Only); // alice
         selection.click(M, A, &members, 3, Click::Toggle); // Bob
         // alice quits; the roster no longer has her.
-        let without_alice: Vec<String> = members
+        let without_alice: Vec<Member> = members
             .iter()
-            .filter(|member| nickname(member) != "alice")
+            .filter(|member| member.nickname != "alice")
             .cloned()
             .collect();
         selection.retain_present(M, A, &without_alice);
         // Someone else takes the nickname: not chosen.
         selection.retain_present(M, A, &members);
-        assert!(!selection.contains(M, A, "alice"));
+        assert!(!selection.contains(M, A, &entries(&["alice"])[0]));
         assert_eq!(selection.nicknames(M, A, &members), ["Bob"], "Bob stays");
         // A nickname change is a leave as well as a join: the old name is
         // forgotten and the new one is not chosen.
-        let renamed = ["@op", "+voiced", "alice", "Robert", "carol"]
-            .map(str::to_owned)
-            .to_vec();
+        let renamed = entries(&["@op", "+voiced", "alice", "Robert", "carol"]);
         selection.retain_present(M, A, &renamed);
         assert!(selection.nicknames(M, A, &renamed).is_empty());
-        assert!(!selection.contains(M, A, "Robert"));
+        assert!(!selection.contains(M, A, &entries(&["Robert"])[0]));
         // Other conversations' rosters do not touch this choice.
         selection.click(M, A, &members, 0, Click::Only);
         selection.retain_present(M, B, &[]);
@@ -388,10 +389,23 @@ mod tests {
     }
 
     #[test]
+    fn leaving_the_channel_forgets_its_choice_only() {
+        let (mut selection, members) = (MemberSelection::default(), roster());
+        selection.click(M, A, &members, 1, Click::Only);
+        selection.forget_conversation(B);
+        assert_eq!(selection.count(A), 1);
+        selection.forget_conversation(A);
+        assert_eq!(selection.count(A), 0);
+        assert_eq!(selection.anchor_index(M, A, &members), None);
+        // The same member listed again after a rejoin is not chosen.
+        assert!(selection.nicknames(M, A, &members).is_empty());
+    }
+
+    #[test]
     fn a_range_cannot_start_from_a_member_who_left() {
         let (mut selection, members) = (MemberSelection::default(), roster());
         selection.click(M, A, &members, 1, Click::Only); // voiced is the anchor
-        let without: Vec<String> = members[2..].to_vec();
+        let without: Vec<Member> = members[2..].to_vec();
         selection.retain_present(M, A, &without);
         // With the anchor gone, a range is the clicked member alone.
         selection.click(M, A, &without, 1, Click::Range);

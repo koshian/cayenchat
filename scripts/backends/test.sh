@@ -108,15 +108,21 @@ for n in llama ggml ggml-base; do
   ln -s "lib$n.so.1.0.0" "$OUT/lib/lib$n.so.1"
   ln -s "lib$n.so.1" "$OUT/lib/lib$n.so"
 done
-echo a > "$OUT/backends/libggml-cpu-x64.so"
-echo b > "$OUT/backends/libggml-cpu-haswell.so"
+variants=$(cat linux-x86_64-cpu-variants.txt)
+for v in $variants; do
+  echo "$v" > "$OUT/backends/libggml-cpu-$v.so"
+done
 expect pass "collect a complete build" ./collect.sh "$OUT" "$KEY1" "$WORK/pkg"
 [ -f "$WORK/pkg/lib/libllama.so.1" ] && [ ! -L "$WORK/pkg/lib/libllama.so.1" ] || { echo "FAIL: soname file"; FAILED=1; }
-[ "$(jq -r '.modules | length' "$WORK/pkg/backends/manifest.json")" = 2 ] || { echo "FAIL: collected modules"; FAILED=1; }
+[ "$(jq -r '.modules | length' "$WORK/pkg/backends/manifest.json")" = "$(wc -w <<<"$variants")" ] \
+  || { echo "FAIL: collected modules"; FAILED=1; }
 [ "$(jq -r '.key' "$WORK/pkg/backends/manifest.json")" = "$KEY1" ] || { echo "FAIL: collected key"; FAILED=1; }
-rm "$OUT/backends"/*cpu*
-expect fail "collect without a CPU module" ./collect.sh "$OUT" "$KEY1" "$WORK/pkg2"
-echo a > "$OUT/backends/libggml-cpu-x64.so"
+for v in $variants; do
+  mv "$OUT/backends/libggml-cpu-$v.so" "$WORK/kept.so"
+  expect fail "collect without the $v CPU module" ./collect.sh "$OUT" "$KEY1" "$WORK/pkg2"
+  mv "$WORK/kept.so" "$OUT/backends/libggml-cpu-$v.so"
+done
+expect pass "collect the restored build" ./collect.sh "$OUT" "$KEY1" "$WORK/pkg2"
 rm "$OUT/lib/libllama.so.1"
 expect fail "collect without a library" ./collect.sh "$OUT" "$KEY1" "$WORK/pkg3"
 
@@ -147,10 +153,110 @@ else
   echo "pwsh not found: Windows script tests skipped"
 fi
 
+# A macOS build: `.dylib` libraries, `.so` modules, and Metal among them.
+MAC="$WORK/mac"
+mkdir -p "$MAC/lib" "$MAC/backends"
+for n in llama ggml ggml-base; do
+  # The sonames of the pinned llama.cpp.
+  echo "$n" > "$MAC/lib/lib$n.1.0.0.dylib"
+  ln -s "lib$n.1.0.0.dylib" "$MAC/lib/lib$n.1.dylib"
+  ln -s "lib$n.1.dylib" "$MAC/lib/lib$n.dylib"
+done
+for v in apple_m1 apple_m2_m3 apple_m4; do
+  echo "$v" > "$MAC/backends/libggml-cpu-$v.so"
+done
+echo m > "$MAC/backends/libggml-metal.so"
+expect pass "collect a complete macOS build" ./collect.sh "$MAC" "$KEY1" "$WORK/macpkg"
+[ -f "$WORK/macpkg/lib/libllama.1.dylib" ] && [ ! -L "$WORK/macpkg/lib/libllama.1.dylib" ] \
+  && [ "$(ls "$WORK/macpkg/lib" | wc -l | tr -d ' ')" = 3 ] || { echo "FAIL: macOS soname files"; FAILED=1; }
+[ "$(jq -r '[.modules[].backend] | join(",")' "$WORK/macpkg/backends/manifest.json")" = cpu,cpu,cpu,metal ] \
+  || { echo "FAIL: macOS modules"; FAILED=1; }
+expect pass "every macOS CPU variant" ./check-cpu-variants.sh macos "$WORK/macpkg/backends"
+for v in apple_m1 apple_m2_m3 apple_m4; do
+  mv "$MAC/backends/libggml-cpu-$v.so" "$WORK/kept.so"
+  expect fail "collect a macOS build without $v" ./collect.sh "$MAC" "$KEY1" "$WORK/macpkg-$v"
+  mv "$WORK/kept.so" "$MAC/backends/libggml-cpu-$v.so"
+  mv "$WORK/macpkg/backends/libggml-cpu-$v.so" "$WORK/kept.so"
+  expect fail "a macOS package without $v" ./check-cpu-variants.sh macos "$WORK/macpkg/backends"
+  mv "$WORK/kept.so" "$WORK/macpkg/backends/libggml-cpu-$v.so"
+done
+
+# --- verify-macos-bundle.sh on a bundle made from the collected result, with
+# the macOS tools faked: what it expects there is what collect.sh leaves.
+APP="$WORK/CayenChat.app"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources" "$WORK/mactools"
+cp "$WORK/macpkg/lib/"*.dylib "$APP/Contents/Frameworks/"
+cp -R "$WORK/macpkg/backends" "$APP/Contents/Resources/backends"
+printf '#!/bin/sh\n' > "$APP/Contents/MacOS/CayenChat"
+chmod +x "$APP/Contents/MacOS/CayenChat"
+printf '#!/bin/sh\n' > "$WORK/mactools/codesign"
+printf '#!/bin/sh\ncat >/dev/null\n' > "$WORK/mactools/python3"
+cat > "$WORK/mactools/otool" <<'EOF'
+#!/bin/sh
+echo "$2:"
+case $1 in
+  -L) printf '\t@rpath/libllama.1.dylib (compatibility version 1.0.0)\n' ;;
+  -l) printf '          cmd LC_RPATH\n         path @executable_path/../Frameworks (offset 12)\n' ;;
+esac
+EOF
+chmod +x "$WORK/mactools/"*
+verify_app() { PATH="$WORK/mactools:$PATH" ./verify-macos-bundle.sh "$APP" "$KEY1"; }
+expect pass "verify a bundle of the collected files" verify_app
+for n in llama ggml ggml-base; do
+  mv "$APP/Contents/Frameworks/lib$n.1.dylib" "$WORK/kept.dylib"
+  expect fail "verify a bundle without lib$n" verify_app
+  mv "$WORK/kept.dylib" "$APP/Contents/Frameworks/lib$n.1.dylib"
+done
+rm "$MAC/backends/libggml-metal.so"
+expect fail "collect a macOS build without Metal" ./collect.sh "$MAC" "$KEY1" "$WORK/macpkg2"
+echo m > "$MAC/backends/libggml-metal.so"
+rm "$MAC/lib/libggml.1.dylib"
+expect fail "collect a macOS build without a library" ./collect.sh "$MAC" "$KEY1" "$WORK/macpkg3"
+
+# --- check-macho.sh, with a fake otool that prints FILE.L and FILE.l
+FAKE="$WORK/fake"
+mkdir -p "$FAKE/bin" "$FAKE/Frameworks"
+cat > "$FAKE/bin/otool" <<'EOF'
+#!/bin/sh
+echo "$2:"
+cat "$2.${1#-}"
+EOF
+chmod +x "$FAKE/bin/otool"
+touch "$FAKE/Frameworks/libllama.1.dylib"
+macho() { # macho DEPENDENCY RPATH... -> the otool output of $FAKE/module.so
+  printf '\t%s (compatibility version 0.0.0, current version 0.0.0)\n' /usr/lib/libSystem.B.dylib "$1" > "$FAKE/module.so.L"
+  local r
+  shift
+  : > "$FAKE/module.so.l"
+  for r in "$@"; do
+    printf 'Load command 1\n          cmd LC_RPATH\n      cmdsize 48\n         path %s (offset 12)\n' "$r" >> "$FAKE/module.so.l"
+  done
+}
+check_macho() { PATH="$FAKE/bin:$PATH" ./check-macho.sh "$FAKE/Frameworks" "$FAKE/module.so"; }
+macho @rpath/libllama.1.dylib @executable_path/../Frameworks @loader_path
+expect pass "bundle and system libraries only" check_macho
+for r in /opt/homebrew/lib "/usr/lib/../local/lib" "/Users/runner/work/target" "@loader_path/../../../lib"; do
+  macho @rpath/libllama.1.dylib "$r" @executable_path/../Frameworks
+  expect fail "rpath $r beside the bundle's" check_macho
+done
+macho /opt/homebrew/lib/libomp.dylib
+expect fail "a dependency outside the bundle and the system" check_macho
+macho @rpath/libmissing.dylib
+expect fail "a dependency the bundle does not have" check_macho
+macho @rpath/libllama.1.dylib
+rm "$FAKE/module.so.l"
+expect fail "otool -l failing" check_macho
+macho @rpath/libllama.1.dylib
+rm "$FAKE/module.so.L"
+expect fail "otool -L failing" check_macho
+
 # --- the regular workflows build no GPU module and set up no GPU SDK
+# The FreeBSD package names the Vulkan loader and driver the app's drawing
+# (wgpu) needs at run time; those words alone are not a GPU backend.
+runtime='vulkan-loader|libvulkan\\\.so|Vulkan (loader|driver)'
 for workflow in package beta-release test-build release; do
   file="../../.github/workflows/$workflow.yml"
-  if grep -Eiq 'vulkan|cuda|rocm|hipcc|glslc|gpu-modules' "$file"; then
+  if sed -E "s/$runtime//g" "$file" | grep -Eiq 'vulkan|cuda|rocm|hipcc|glslc|gpu-modules'; then
     echo "FAIL: $workflow.yml mentions a GPU backend, SDK or module"
     FAILED=1
   fi
@@ -158,6 +264,7 @@ done
 
 # The regular package carries the CPU modules of its own build and is given the key.
 grep -q 'collect.sh' ../../.github/workflows/package.yml || { echo "FAIL: package.yml does not collect the modules"; FAILED=1; }
+grep -q 'verify-macos-bundle.sh "' ../../.github/workflows/package.yml || { echo "FAIL: package.yml does not check the macOS bundle"; FAILED=1; }
 grep -q 'CAYENCHAT_BACKEND_KEY' ../../.github/workflows/package.yml || { echo "FAIL: package.yml does not pass the key"; FAILED=1; }
 grep -q 'backends/shlibdeps' ../../.github/workflows/package.yml && [ -x shlibdeps/dpkg-shlibdeps ] \
   || { echo "FAIL: package.yml cannot resolve the dependencies of the .deb"; FAILED=1; }

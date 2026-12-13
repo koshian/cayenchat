@@ -57,7 +57,7 @@ Use a dedicated thread with a current-thread Tokio runtime for IRC work. GPUI aw
 
 ## D007 — IRC implementation dependency
 
-**Status:** Accepted for the initial connection layer
+**Status:** Superseded by D123; the `irc` crate is no longer used
 
 Use `irc` 1.1.0 with its rustls and channel-list features, hidden inside `irc-core`. Its Tokio-based `Client`, 1.x API, TLS support, and MPL-2.0 license make it the lowest-effort fit for registration, channel join, message I/O, and roster retrieval. TLS certificate verification is enabled by default and can be disabled per server. The app receives owned events and never exposes `irc` types.
 
@@ -114,8 +114,7 @@ cache for faster channel switching; see `vendor/gpui/PATCHES.md`. A local
 `vendor/zed-xim` likewise replaces the XIM client's panicking COMPOUND_TEXT
 decoding (IBus/Mozc on X11), and `vendor/irc-proto` limits the received line
 length and keeps the channel `MODE` arguments its fixed table has no letter
-for (`Mode::Extra`), so irc-core can pair them by `CHANMODES`. `vendor/irc` drops a channel's user list when we are kicked (#342)
-until `Client` goes away (#266). Every vendored copy is temporary; `vendor/README.md` says when to
+for (`Mode::Extra`), so irc-core can pair them by `CHANMODES`. Every vendored copy is temporary; `vendor/README.md` says when to
 switch back to an upstream release. Use Rust edition 2024
 and resolver 3. Enable `font-kit` for macOS glyph rendering and `runtime_shaders` for
 Metal shader compilation at application startup. Keep unused default features off;
@@ -4793,7 +4792,9 @@ translation engine.
   not supported for translation in this pull request: the FreeBSD CI job
   checks the build without `--all-features`, so CayenChat builds there without
   the translation feature and the Experimental tab says the build has no
-  engine. Supporting it would need a change upstream.
+  engine. Supporting it would need a change upstream. (That change landed and
+  #1377 took it in; the FreeBSD package of #1410 includes the engine, linked
+  statically.)
 
 ## D099 — Translate and send: a key, a dialog, the draft's own send path (#1167)
 
@@ -6050,7 +6051,7 @@ settings files read as) or an external OpenAI-compatible server (D116).
   the model choices of the uses are not shown; the switch, the languages,
   the animation time and the copy helper are. The translation window has no
   model button then. The text sent to the server is said in a warning line
-  above the fields. A build without the engine (FreeBSD, D098) can use the
+  above the fields. A build without the engine (D098) can use the
   server too; with the local choice it still says it has no engine.
 - **One shared backend.** `Translations::translator` makes the one translator
   for the backend of the settings (`Translator::external` for the server), so
@@ -6165,7 +6166,11 @@ shared libraries, and loading one runs its code. When `ggml_backend_reg_count()`
 is 0, the engine therefore does not let `LlamaBackend::init` search for modules
 (it would look at the executable's and the current directory). It loads, before
 `init`, only the files that match `manifest.json` in one trusted directory
-(`backends` next to the executable; `set_backend_directory` overrides it), each
+(`backends` next to the executable; `../lib/cayenchat/backends` for a Linux
+executable in a `bin` directory, as installed by the package, #1481; or
+`Contents/Resources/backends` of a macOS app bundle, whose `Contents/MacOS`
+may only hold signed code, #1480;
+`set_backend_directory` overrides it), each
 by `ggml_backend_load`:
 
 - The manifest's `key` must equal the key of the build, which is
@@ -6188,8 +6193,8 @@ by `ggml_backend_load`:
   of that name already in the process (#1479). The process's DLL search is
   limited to the application directory, System32 and the module directory
   (`SetDefaultDllDirectories`, `AddDllDirectory`), which keeps the current
-  directory out of the search for a module's dependencies. These two Windows
-  parts are not yet exercised on Windows.
+  directory out of the search for a module's dependencies. Both Windows parts
+  ran on a real x86_64 machine, from ASCII and Japanese folders (#1479).
 
 The build is opt-in because the pinned binding's `build.rs` finds the cargo
 target directory from `OUT_DIR` by a fixed depth and fails with Cargo 1.100's
@@ -6197,7 +6202,8 @@ new layout when it builds shared libraries, and because the CPU is a module
 too: a build with it needs a verified CPU module, or no module is loaded and
 the local engine reports an `Error::Engine`. The default `llama` build stays
 statically linked, so the CPU always translates and nothing is searched or
-loaded. The Linux x86_64 package (#1469) turns the cfg on together with the manifest,
+loaded. The Linux x86_64 (#1469), Windows x86_64 (#1479) and macOS ARM64 (#1480)
+packages turn the cfg on together with the manifest,
 the key and a build layout the binding accepts; settings are #1468. The check
 does not cover someone who can write to the trusted directory after it; the
 directory belongs to the installation. Windows ARM64 stays statically linked: the cfg adds no dependency there. The
@@ -6248,3 +6254,26 @@ the GPU; only changing the choice retries. The row is offered where a model is
 installed; a build without the engine shows only the "no engine" note, and a
 build without a GPU module always runs on the CPU, which `auto` reports as the
 CPU running and `gpu` as a fallback.
+
+## D123 — irc-core owns the link to the server (#266, #1465)
+
+**Status:** Accepted
+
+The `irc` crate (D007) is removed, with its vendored copy. `irc-core` keeps
+`irc-proto` (vendored) for the lines and their codec, and owns the socket, TLS,
+`PING`/`PONG` and the outgoing queue itself (`transport.rs`).
+
+The reason is the order in which a connection ends: queue `QUIT`, write the
+queue, close the write side, read the server to its end, drop the socket. With
+`Client` the sending side could not be closed (its state and pinger kept the
+queue open, #234), and after registration, ISUPPORT and the member lists had
+moved to `irc-core` (#1463, #1464) the library only carried the connection.
+
+Kept as before: the roots and the unverified mode, the 180 s `PING` with 120 s
+to answer (#272), the queue limits of 1024 messages and 1 MiB with `QUIT`
+always admitted (#678), and the 1.5 s (1 s before sleep) wait after `QUIT`.
+
+Closing the write side right after `QUIT` assumes the server handles the lines
+it has received before it acts on the end of file, as the order of the stream
+suggests. A server that throttles a backlog and drops it at end of file would
+show its own reason instead of the `QUIT` message.

@@ -30,12 +30,12 @@ use std::{
     time::Duration,
 };
 
-use irc::proto::{Command as IrcCommand, Message as IrcMessage, Response};
+use irc_proto::{Command as IrcCommand, Message as IrcMessage};
 use tokio::time::Instant;
 
-use cayenchat_model::names::CaseMapping;
+use cayenchat_model::{Member, names::CaseMapping};
 
-use crate::{Event, display_nickname, presence::PresenceIndex, text::nickname_key};
+use crate::{Event, presence::PresenceIndex, text::nickname_key};
 
 /// Users remembered per connection; more are ignored.
 const MAX_USERS: usize = 4096;
@@ -123,10 +123,7 @@ impl Accounts {
     /// Reads the `WHOX` token from RPL_ISUPPORT (and its removal). The token
     /// may carry a value (`WHOX=...`); it is recognized by its name.
     pub(crate) fn isupport(&mut self, message: &IrcMessage) {
-        let IrcCommand::Response(Response::RPL_ISUPPORT, args) = &message.command else {
-            return;
-        };
-        for token in args.iter().skip(1).flat_map(|arg| arg.split_whitespace()) {
+        for token in crate::isupport_tokens(message).into_iter().flatten() {
             let name = token.split_once('=').map_or(token, |(name, _)| name);
             if name.eq_ignore_ascii_case("WHOX") {
                 self.whox = true;
@@ -379,12 +376,12 @@ impl Accounts {
 
     /// A channel's member list was published: users who are no longer in
     /// it lose the channel, users who are in it and known gain it.
-    pub(crate) fn names(&mut self, channel: &str, users: &[String]) -> Vec<Event> {
+    pub(crate) fn names(&mut self, channel: &str, users: &[Member]) -> Vec<Event> {
         let mut events = Vec::new();
         let key = self.channel_key(channel);
         let present: HashSet<String> = users
             .iter()
-            .map(|user| nickname_key(self.casemapping, display_nickname(user)))
+            .map(|user| nickname_key(self.casemapping, &user.nickname))
             .collect();
         let mut departed = Vec::new();
         for (user, known) in &mut self.users {
@@ -665,9 +662,9 @@ mod tests {
         let none = PresenceIndex::default();
         feed(&mut accounts, ":alice!u@h JOIN #a acct :A", &none);
         feed(&mut accounts, ":bob!u@h JOIN #a b :B", &none);
-        let events = accounts.names("#A", &["@bob".to_owned()]);
+        let events = accounts.names("#A", &[Member::plain("bob")]);
         assert_eq!(shown(events), ["alice gone"]);
-        assert!(accounts.names("#a", &["bob".to_owned()]).is_empty());
+        assert!(accounts.names("#a", &[Member::plain("bob")]).is_empty());
     }
 
     #[test]
@@ -845,6 +842,15 @@ mod tests {
         assert!(shown(old.unwrap()).is_empty());
         let new = accounts.observe_who(&line(":srv 354 me 1 carla c-acct :Carol"));
         assert_eq!(shown(new.unwrap()), ["carla account=c-acct real=Carol"]);
+    }
+
+    #[test]
+    fn the_trailing_description_does_not_change_whox() {
+        let mut accounts = Accounts::default();
+        accounts.isupport(&line(":srv 005 me CHANTYPES=# :try WHOX"));
+        assert!(!accounts.whox);
+        accounts.isupport(&line(":srv 005 me WHOX :not -WHOX"));
+        assert!(accounts.whox);
     }
 
     #[test]

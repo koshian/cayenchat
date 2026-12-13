@@ -50,8 +50,9 @@ Primary targets:
 - Windows
 
 Linux is supported as well. FreeBSD builds on the same X11/Wayland code
-(`cfg(unix_desktop)`, see `spec/architecture.md`, "Platform boundary"); CI only
-checks that it builds, and the app has not been started on a real FreeBSD.
+(`cfg(unix_desktop)`, see `spec/architecture.md`, "Platform boundary"). An
+x86_64 package is published (#1410, `spec/development.md`), but only testers
+check it on a real FreeBSD; CI does not start its GUI.
 OpenBSD and NetBSD are out of scope, since GPUI has no port for them. Portable
 core logic is preferred.
 
@@ -64,7 +65,7 @@ core logic is preferred.
 - the GPUI-free core is MPL-2.0 so others can build their own front ends on it;
   the GPUI application is GPL-3.0-only (D042)
 
-The initial connection layer uses `irc` 1.1.0 behind the GPUI-free `irc-core` boundary (see D007). The dependency can be revisited as IRCv3 and authentication requirements develop.
+The connection layer is `irc-core`'s own, over the vendored `irc-proto` line parser and behind the GPUI-free `irc-core` boundary (see D123).
 
 ## Product principles
 

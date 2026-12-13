@@ -10,7 +10,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use irc::proto::{Command, Message, Prefix, Response};
+use irc_proto::{Command, Message, Prefix, Response};
 
 /// A username's size assumed until the server shows ours: the usual limit
 /// (`USERLEN`) of 10.

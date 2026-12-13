@@ -16,8 +16,9 @@ use std::{
 };
 
 use cayenchat_model::{
-    Conversation, ConversationId, ConversationKind, Highlights, Links, Message, NativeMessageId,
-    Network, NetworkId, Provenance, TimeOfDay, Timestamp, display, names::CaseMapping,
+    Conversation, ConversationId, ConversationKind, Highlights, Links, Member, Message,
+    NativeMessageId, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display,
+    names::CaseMapping,
 };
 pub use groups::{
     ChannelGroup, DisplayTree, GroupId, GroupMember, GroupSpec, HeadingMarks, Parent,
@@ -1195,11 +1196,68 @@ impl AppState {
         }
     }
 
-    pub fn set_members(&mut self, network: NetworkId, name: &str, members: Vec<String>) {
+    pub fn set_members(&mut self, network: NetworkId, name: &str, members: Vec<Member>) {
         if let Some(id) = self.channel_id(network, name)
             && let Some(channel) = self.conversation_mut(id)
         {
             channel.members = sorted_members(members);
+        }
+    }
+
+    /// Another user joined the channel with no role. A member already listed
+    /// stays as it is.
+    pub fn member_joined(&mut self, network: NetworkId, name: &str, nickname: &str) {
+        self.change_members(network, name, |members| {
+            if member_position(members, nickname).is_none() {
+                insert_member(members, Member::plain(nickname));
+            }
+        });
+    }
+
+    /// A member left the channel (PART, KICK or QUIT).
+    pub fn member_left(&mut self, network: NetworkId, name: &str, nickname: &str) {
+        self.change_members(network, name, |members| {
+            if let Some(position) = member_position(members, nickname) {
+                members.remove(position);
+            }
+        });
+    }
+
+    /// A member changed nickname; the role is kept.
+    pub fn member_renamed(&mut self, network: NetworkId, name: &str, from: &str, to: &str) {
+        self.change_members(network, name, |members| {
+            if let Some(position) = member_position(members, from) {
+                let mut member = members.remove(position);
+                // A stale entry already called `to` is replaced.
+                if let Some(stale) = member_position(members, to) {
+                    members.remove(stale);
+                }
+                to.clone_into(&mut member.nickname);
+                insert_member(members, member);
+            }
+        });
+    }
+
+    /// A listed member's role is now that of `member`.
+    pub fn member_role(&mut self, network: NetworkId, name: &str, member: Member) {
+        self.change_members(network, name, |members| {
+            if let Some(position) = member_position(members, &member.nickname) {
+                members.remove(position);
+                insert_member(members, member);
+            }
+        });
+    }
+
+    fn change_members(
+        &mut self,
+        network: NetworkId,
+        name: &str,
+        change: impl FnOnce(&mut Vec<Member>),
+    ) {
+        if let Some(id) = self.channel_id(network, name)
+            && let Some(channel) = self.conversation_mut(id)
+        {
+            change(&mut channel.members);
         }
     }
 
@@ -2297,22 +2355,51 @@ impl AppState {
     }
 }
 
-fn sorted_members(mut members: Vec<String>) -> Vec<String> {
-    // Servers can pad NAMES with extra spaces; an entry without a nickname is
-    // not a member and must not become a row.
-    members.retain(|member| {
-        !member
-            .trim_start_matches(['~', '&', '@', '%', '+'])
-            .is_empty()
+/// The order of the member list: operators first, then case-insensitively by
+/// nickname.
+fn member_key(member: &Member) -> (bool, String, &str) {
+    (
+        !member.operator,
+        member.nickname.to_lowercase(),
+        &member.nickname,
+    )
+}
+
+/// Where the sorted `members` list `nickname`, whatever its role.
+fn member_position(members: &[Member], nickname: &str) -> Option<usize> {
+    let lower = nickname.to_lowercase();
+    let search = |plain: bool| {
+        members.binary_search_by(|member| {
+            let (member_plain, member_lower, member_nick) = member_key(member);
+            (member_plain, member_lower.as_str(), member_nick).cmp(&(
+                plain,
+                lower.as_str(),
+                nickname,
+            ))
+        })
+    };
+    search(false).or_else(|_| search(true)).ok()
+}
+
+fn insert_member(members: &mut Vec<Member>, entry: Member) {
+    let (plain, lower, nickname) = member_key(&entry);
+    let position = members.partition_point(|member| {
+        let (member_plain, member_lower, member_nick) = member_key(member);
+        (member_plain, member_lower.as_str(), member_nick) < (plain, lower.as_str(), nickname)
     });
+    members.insert(position, entry);
+}
+
+fn sorted_members(mut members: Vec<Member>) -> Vec<Member> {
+    // An entry without a nickname is not a member and must not become a row.
+    members.retain(|member| !member.nickname.is_empty());
     // Operators first, then case-insensitively by nickname. Keys are computed
     // once per member; large channels republish their roster on every change.
     members.sort_by_cached_key(|member| {
-        let nickname = member.trim_start_matches(['~', '&', '@', '%', '+']);
         (
-            !member.starts_with(['~', '&', '@', '%']),
-            nickname.to_lowercase(),
-            nickname.to_owned(),
+            !member.operator,
+            member.nickname.to_lowercase(),
+            member.nickname.clone(),
         )
     });
     members

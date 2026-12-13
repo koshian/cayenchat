@@ -23,7 +23,9 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::{CaseMapping, text::same_nickname};
+#[cfg(test)]
+use crate::text::same_nickname;
+use crate::{CaseMapping, members::Summary};
 
 /// How long the roster must stay "only us, no operator" before acting, so a
 /// netsplit rejoin, a late NAMES or a queued JOIN of someone else is seen.
@@ -60,12 +62,6 @@ const MAX_TOPIC: usize = 400;
 /// anew: moderated, invite-only, no outside messages, private, secret and
 /// topic-locked. Keys, limits and anything unknown are never restored.
 const RESTORED_FLAGS: &str = "imnpst";
-
-/// Whether a roster entry shows operator status (or more); only voice is
-/// less. A half-op alone also counts, because it is not what we lost.
-fn privileged(entry: &str) -> bool {
-    entry.starts_with(['~', '&', '@', '%'])
-}
 
 /// Where an attempt is, as the worker reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,6 +302,7 @@ impl OpRegain {
     }
 
     /// A roster of `name`; `complete`: it came from the end of NAMES.
+    #[cfg(test)]
     pub(crate) fn roster(
         &mut self,
         name: &str,
@@ -314,7 +311,35 @@ impl OpRegain {
         complete: bool,
         now: Instant,
     ) -> Vec<Step> {
-        let steps = self.roster_changed(name, users, nick, complete, now);
+        fn display(entry: &str) -> &str {
+            entry.trim_start_matches(['~', '&', '@', '%', '+'])
+        }
+        let entries: Vec<&String> = users
+            .iter()
+            .filter(|user| !display(user).is_empty())
+            .collect();
+        let own = entries
+            .iter()
+            .find(|entry| same_nickname(self.mapping, display(entry), nick))
+            .map(|entry| entry.starts_with(['~', '&', '@', '%']));
+        let summary = Summary {
+            members: entries.len(),
+            truncated: false,
+            own,
+        };
+        self.summary(name, summary, complete, now)
+    }
+
+    /// What the roster of `name` is now (`summary`); `complete`: it came
+    /// from the end of NAMES.
+    pub(crate) fn summary(
+        &mut self,
+        name: &str,
+        summary: Summary,
+        complete: bool,
+        now: Instant,
+    ) -> Vec<Step> {
+        let steps = self.roster_changed(name, summary, complete, now);
         self.touch();
         steps
     }
@@ -322,8 +347,7 @@ impl OpRegain {
     fn roster_changed(
         &mut self,
         name: &str,
-        users: &[String],
-        nick: &str,
+        summary: Summary,
         complete: bool,
         now: Instant,
     ) -> Vec<Step> {
@@ -339,18 +363,9 @@ impl OpRegain {
         if !channel.synced {
             return Vec::new();
         }
-        fn display(entry: &str) -> &str {
-            entry.trim_start_matches(['~', '&', '@', '%', '+'])
-        }
-        let entries: Vec<&String> = users
-            .iter()
-            .filter(|user| !display(user).is_empty())
-            .collect();
-        let own = entries
-            .iter()
-            .find(|entry| same_nickname(self.mapping, display(entry), nick));
-        channel.op = own.is_some_and(|entry| privileged(entry));
-        channel.alone = entries.len() == 1 && own.is_some();
+        channel.op = summary.own.unwrap_or(false);
+        // A list cut short by a limit says nothing about being alone.
+        channel.alone = !summary.truncated && summary.members == 1 && summary.own.is_some();
         // Having been operator earns another attempt should we be left
         // alone without it again.
         if channel.op {

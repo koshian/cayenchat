@@ -6,7 +6,7 @@ use cayenchat_model::names::CaseMapping;
 fn names(channel: &str) -> Event {
     Event::Names {
         channel: channel.into(),
-        users: vec!["alice".into()],
+        users: vec![cayenchat_model::Member::plain("alice")],
     }
 }
 

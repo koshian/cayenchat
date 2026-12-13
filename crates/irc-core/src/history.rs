@@ -46,12 +46,13 @@
 
 use std::{collections::VecDeque, time::Duration, time::SystemTime};
 
-use irc::proto::{Command as IrcCommand, Message as IrcMessage, Prefix, Response};
+use irc_proto::{Command as IrcCommand, Message as IrcMessage, Prefix, Response};
 use tokio::time::Instant;
 
 use cayenchat_model::names::CaseMapping;
 use encoding_rs::Encoding;
 
+use crate::isupport::ChanTypes;
 use crate::tags;
 
 /// Lines asked for per request. The server's `CHATHISTORY` limit lowers it;
@@ -307,7 +308,7 @@ impl HistoryRequests {
     /// Reads the connection's encoding (a WHATWG label); UTF-8 and unknown
     /// labels need no wire-side comparison.
     pub(crate) fn with_wire_encoding(mut self, label: &str) -> Self {
-        self.wire = irc::proto::charsets::Charset::for_label(label)
+        self.wire = irc_proto::charsets::Charset::for_label(label)
             .map(|charset| charset.encoding)
             .filter(|e| *e != encoding_rs::UTF_8);
         self
@@ -364,11 +365,7 @@ impl HistoryRequests {
     /// Reads `CHATHISTORY=<n>` and `MSGREFTYPES=<types>` (and their
     /// removal) from RPL_ISUPPORT.
     pub(crate) fn isupport(&mut self, message: &IrcMessage) {
-        let IrcCommand::Response(Response::RPL_ISUPPORT, args) = &message.command else {
-            return;
-        };
-        // The first argument is our nickname, the last the trailing text.
-        for token in args.iter().skip(1).flat_map(|arg| arg.split_whitespace()) {
+        for token in crate::isupport_tokens(message).into_iter().flatten() {
             if token.eq_ignore_ascii_case("-CHATHISTORY") {
                 self.server_limit = None;
             } else if token.eq_ignore_ascii_case("-MSGREFTYPES") {
@@ -981,7 +978,7 @@ fn history_line(
         IrcCommand::NOTICE(target, text) => (target, text, true),
         _ => return None,
     };
-    if crate::valid_channel(channel) {
+    if ChanTypes::ALL.is_channel(channel) {
         if !mapping.same(target, channel) {
             return None;
         }
@@ -1004,7 +1001,7 @@ fn history_line(
         None => "server".into(),
     };
     // What we sent to a password service (replayed by a bouncer) is not kept.
-    let text = if crate::valid_channel(channel) {
+    let text = if ChanTypes::ALL.is_channel(channel) {
         text.clone()
     } else {
         crate::echo_text(target, text.clone())
@@ -1114,6 +1111,19 @@ mod tests {
         requests.isupport(&parse(":srv 005 me CHATHISTORY=10 :are supported"));
         requests.isupport(&parse(":srv 005 me -CHATHISTORY :are supported"));
         assert_eq!(requests.limit(), HISTORY_LIMIT);
+    }
+
+    #[test]
+    fn the_trailing_description_does_not_change_history_tokens() {
+        let mut requests = HistoryRequests::default();
+        requests.isupport(&parse(
+            ":srv 005 me CHATHISTORY=20 MSGREFTYPES=msgid :CHATHISTORY=1 MSGREFTYPES=timestamp",
+        ));
+        requests.isupport(&parse(":srv 005 me CHANTYPES=# :-CHATHISTORY"));
+        requests.isupport(&parse(":srv 005 me CHANTYPES=# :-MSGREFTYPES"));
+        assert_eq!(requests.limit(), 20);
+        assert!(requests.reference_types.msgid);
+        assert!(!requests.reference_types.timestamp);
     }
 
     #[test]
@@ -2262,7 +2272,7 @@ mod tests {
         let mut line = b"@draft/chathistory-end :srv BATCH +r1 chathistory ".to_vec();
         line.extend(bytes.iter().map(u8::to_ascii_lowercase));
         line.extend(b"\r\n");
-        irc::proto::charsets::decode_line(&line, encoding, None)
+        irc_proto::charsets::decode_line(&line, encoding, None)
     }
 
     #[test]

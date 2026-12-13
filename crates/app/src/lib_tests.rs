@@ -53,15 +53,64 @@ fn mock() -> AppState {
     state
 }
 
+/// A roster from entries as the list shows them, with the usual symbols.
+fn roster(entries: &[&str]) -> Vec<Member> {
+    entries.iter().map(|entry| entry_member(entry)).collect()
+}
+
+fn entry_member(entry: &str) -> Member {
+    match entry.chars().next() {
+        Some(symbol @ ('~' | '&' | '@' | '%' | '+')) => Member {
+            nickname: entry[1..].to_owned(),
+            symbol: Some(symbol),
+            operator: symbol != '+',
+        },
+        _ => Member::plain(entry),
+    }
+}
+
+/// The selected channel's member list as it is shown.
+fn listed(state: &AppState) -> Vec<String> {
+    let members = &state.selected_channel().unwrap().members;
+    members.iter().map(|m| m.label().into_owned()).collect()
+}
+
+#[test]
+fn the_order_and_the_nickname_do_not_depend_on_the_symbol() {
+    let mut state = live_state("irc.example.org".into(), vec!["#test".into()]);
+    let network = NetworkId(1);
+    let ranked = |symbol, operator, nickname: &str| Member {
+        nickname: nickname.to_owned(),
+        symbol: Some(symbol),
+        operator,
+    };
+    // `PREFIX=(Yov)!+%`: `+` is above voice, `%` is voice.
+    state.set_members(
+        network,
+        "#test",
+        vec![
+            ranked('%', false, "amy"),
+            ranked('!', true, "zoe"),
+            Member::plain("aaron"),
+            ranked('+', true, "ben"),
+            Member::plain("=bob"),
+            ranked('@', true, "bob"),
+        ],
+    );
+    assert_eq!(
+        listed(&state),
+        ["+ben", "@bob", "!zoe", "=bob", "aaron", "%amy"]
+    );
+    // `=bob` and `bob` are two members.
+    state.member_left(network, "#test", "bob");
+    assert_eq!(listed(&state), ["+ben", "!zoe", "=bob", "aaron", "%amy"]);
+}
+
 #[test]
 fn roster_drops_entries_without_a_nickname() {
     let mut state = live_state("irc.example.org".into(), vec!["#test".into()]);
-    state.set_members(
-        NetworkId(1),
-        "#test",
-        vec!["".into(), "@op".into(), "@".into(), "".into(), "bob".into()],
-    );
-    assert_eq!(state.selected_channel().unwrap().members, ["@op", "bob"]);
+    state.set_members(NetworkId(1), "#test", roster(&["", "@op", "@", "", "bob"]));
+    assert_eq!(listed(&state), ["@op", "bob"]);
 }
 
 #[test]
@@ -70,26 +119,50 @@ fn sorts_roster_after_every_update_with_operators_first() {
     state.set_members(
         NetworkId(1),
         "#test",
-        vec![
-            "zoe".into(),
-            "+bob".into(),
-            "@Alice".into(),
-            "%carol".into(),
-        ],
+        roster(&["zoe", "+bob", "@Alice", "%carol"]),
     );
-    assert_eq!(
-        state.selected_channel().unwrap().members,
-        ["@Alice", "%carol", "+bob", "zoe"]
-    );
-    state.set_members(
-        NetworkId(1),
-        "#test",
-        vec!["zoe".into(), "@bob".into(), "alice".into()],
-    );
-    assert_eq!(
-        state.selected_channel().unwrap().members,
-        ["@bob", "alice", "zoe"]
-    );
+    assert_eq!(listed(&state), ["@Alice", "%carol", "+bob", "zoe"]);
+    state.set_members(NetworkId(1), "#test", roster(&["zoe", "@bob", "alice"]));
+    assert_eq!(listed(&state), ["@bob", "alice", "zoe"]);
+}
+
+#[test]
+fn member_deltas_keep_the_roster_sorted_like_a_fresh_list() {
+    let mut state = live_state("irc.example.org".into(), vec!["#test".into()]);
+    let network = NetworkId(1);
+    state.set_members(network, "#test", roster(&["@op", "bob", "zoe"]));
+    let members = listed;
+    let role = |state: &mut AppState, nickname: &str, symbol: Option<char>| {
+        let member = Member {
+            nickname: nickname.to_owned(),
+            symbol,
+            operator: symbol.is_some_and(|symbol| symbol != '+'),
+        };
+        state.member_role(network, "#test", member);
+    };
+
+    state.member_joined(network, "#test", "alice");
+    // Already listed: no second row, the role stays.
+    state.member_joined(network, "#test", "bob");
+    assert_eq!(members(&state), ["@op", "alice", "bob", "zoe"]);
+
+    role(&mut state, "zoe", Some('+'));
+    assert_eq!(members(&state), ["@op", "alice", "bob", "+zoe"]);
+    role(&mut state, "bob", Some('@'));
+    assert_eq!(members(&state), ["@bob", "@op", "alice", "+zoe"]);
+
+    // The role goes with the new nickname.
+    state.member_renamed(network, "#test", "bob", "Yan");
+    assert_eq!(members(&state), ["@op", "@Yan", "alice", "+zoe"]);
+
+    role(&mut state, "Yan", None);
+    state.member_left(network, "#test", "alice");
+    state.member_left(network, "#test", "nobody");
+    assert_eq!(members(&state), ["@op", "Yan", "+zoe"]);
+
+    // Deltas of a channel not in the tree change nothing.
+    state.member_joined(network, "#other", "x");
+    assert_eq!(members(&state), ["@op", "Yan", "+zoe"]);
 }
 
 #[test]
@@ -176,7 +249,7 @@ fn live_events_update_channel_roster_unread_and_connection_state() {
     );
     state.set_status(NetworkId(1), ConnectionStatus::Registered);
     state.joined_channel(NetworkId(1), "#two");
-    state.set_members(NetworkId(1), "#two", vec!["@alice".into()]);
+    state.set_members(NetworkId(1), "#two", roster(&["@alice"]));
     state.append_channel_message(
         NetworkId(1),
         "#two",
@@ -189,14 +262,14 @@ fn live_events_update_channel_roster_unread_and_connection_state() {
     assert!(state.is_unread(ConversationId(2)));
     state.dispatch(Command::SelectChannel(ConversationId(2)));
     assert!(!state.is_unread(ConversationId(2)));
-    assert_eq!(state.selected_channel().unwrap().members, ["@alice"]);
+    assert_eq!(listed(&state), ["@alice"]);
     assert_eq!(state.selected_channel().unwrap().messages[0].text, "hello");
     state.parted_channel(NetworkId(1), "#two");
     assert!(!state.is_active_channel(ConversationId(2)));
     assert!(state.selected_channel().unwrap().members.is_empty());
     state.joined_channel(NetworkId(1), "#two");
     assert!(state.is_active_channel(ConversationId(2)));
-    state.set_members(NetworkId(1), "#two", vec!["@alice".into()]);
+    state.set_members(NetworkId(1), "#two", roster(&["@alice"]));
     state.set_status(
         NetworkId(1),
         ConnectionStatus::Disconnected("closed".into()),
@@ -320,7 +393,7 @@ fn server_traffic_for_unjoined_channels_does_not_create_conversations() {
         Provenance::Live,
     );
     state.append_channel_activity(NetworkId(1), "#stray", "mallory has joined".into());
-    state.set_members(NetworkId(1), "#stray", vec!["mallory".into()]);
+    state.set_members(NetworkId(1), "#stray", roster(&["mallory"]));
     assert_eq!(state.conversations().len(), 1);
     assert!(
         state

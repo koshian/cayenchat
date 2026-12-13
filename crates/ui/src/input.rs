@@ -6,6 +6,7 @@ use crate::localization::Key;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use cayenchat_model::Member;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
@@ -386,7 +387,7 @@ impl TextInput {
 
     pub fn complete_nickname(
         &mut self,
-        members: &[String],
+        members: &[Member],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1354,14 +1355,14 @@ fn nickname_start(text: &str, cursor: usize) -> usize {
         .unwrap_or(0)
 }
 
-fn nickname_matches(prefix: &str, members: &[String]) -> Vec<String> {
+fn nickname_matches(prefix: &str, members: &[Member]) -> Vec<String> {
     if prefix.is_empty() {
         return Vec::new();
     }
     let prefix = prefix.to_lowercase();
     members
         .iter()
-        .map(|member| member.trim_start_matches(|ch| "@+%&~".contains(ch)))
+        .map(|member| member.nickname.as_str())
         .filter(|nick| nick.to_lowercase().starts_with(&prefix))
         .map(str::to_owned)
         .collect()
@@ -2822,7 +2823,7 @@ mod tests {
         assert_eq!(
             nickname_matches(
                 &draft[7..],
-                &["@alice".into(), "alex".into(), "+bob".into()]
+                &crate::support::members(&["@alice", "alex", "+bob"])
             ),
             ["alice", "alex"]
         );
