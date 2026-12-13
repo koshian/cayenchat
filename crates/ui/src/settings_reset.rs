@@ -683,7 +683,11 @@ mod tests {
                 let network = chat
                     .network_of_profile(&settings.selected_server)
                     .expect("a session for the server");
-                chat.sessions.get_mut(&network).unwrap().retry_pending = true;
+                chat.sessions
+                    .get_mut(&network)
+                    .unwrap()
+                    .lifecycle
+                    .schedule_retry(true);
                 cx.notify();
             })
             .unwrap();
@@ -729,7 +733,11 @@ mod tests {
                 let network = chat
                     .network_of_profile(&settings.selected_server)
                     .expect("a session for the server");
-                chat.sessions.get_mut(&network).unwrap().retry_pending = true;
+                chat.sessions
+                    .get_mut(&network)
+                    .unwrap()
+                    .lifecycle
+                    .schedule_retry(true);
                 cx.notify();
             })
             .unwrap();

@@ -180,7 +180,7 @@ fn delayed_join_key_read_uses_the_registered_connection_and_drops_replaced_conne
     let (new_connection, new_config, new_join) = local_connection();
     chat.update(cx, |chat, cx| {
         let session = chat.sessions.get_mut(&NET).unwrap();
-        session.generation += 1;
+        session.lifecycle.connecting();
         let mut new_config = new_config;
         new_config.host = "localhost".into();
         session.active_config = Some(new_config);
@@ -262,7 +262,7 @@ fn a_refresh_snapshot_captured_during_a_key_write_cannot_restore_a_forgotten_key
             .profile(&chat.sessions[&NET].profile_id)
             .unwrap()
             .clone();
-        let generation = chat.sessions[&NET].generation;
+        let generation = chat.sessions[&NET].lifecycle.generation();
         let session = &chat.sessions[&NET];
         let revision = session.channel_key_revision;
         assert_eq!(session.channel_key_writes_pending, 1);
@@ -388,13 +388,13 @@ fn join_targets_match_only_the_same_generation() {
         "me".into(),
         vec![],
     ));
-    let captured = session.generation;
-    assert_eq!(session.generation, captured);
+    let captured = session.lifecycle.generation();
+    assert_eq!(session.lifecycle.generation(), captured);
 
     // A new destination always comes with a new generation.
-    session.generation += 1;
+    session.lifecycle.connecting();
     session.active_config.as_mut().unwrap().host = "irc.other.example".into();
-    assert_ne!(session.generation, captured);
+    assert_ne!(session.lifecycle.generation(), captured);
 }
 
 #[gpui::test]
@@ -743,7 +743,8 @@ fn written(
     crate::channel_keys::KeyStoreWrite {
         profile: chat.sessions[&NET].profile_id.clone(),
         generation: chat.sessions[&NET]
-            .generation
+            .lifecycle
+            .generation()
             .wrapping_add(generation_offset),
         revision: u64::MAX,
         order,
@@ -968,7 +969,7 @@ fn a_queued_key_write_finished_after_a_reconnect_is_noted(cx: &mut TestAppContex
     queue_key_write(&chat, "late", true, false, cx);
     chat.update(cx, |chat, _| {
         let session = chat.sessions.get_mut(&NET).unwrap();
-        session.generation = session.generation.wrapping_add(1);
+        session.lifecycle.connecting();
         assert!(!chat.saved.servers[0].channel_key_noted("#Secret"));
     });
     release.send(()).unwrap();

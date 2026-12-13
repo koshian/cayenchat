@@ -337,13 +337,13 @@ impl ChatWindow {
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
-        session.retry_pending = false;
         // A newer attempt, Disconnect or Connect makes this one stale.
-        session.retry_token += 1;
-        let token = session.retry_token;
+        let attempt = session.lifecycle.new_attempt();
         // After a refusal the read never connects, it ends in the dialog or
         // an error, so the sleep notice has nothing to hold.
-        session.reconnect_read = refused.is_none().then_some(token);
+        if refused.is_none() {
+            session.lifecycle.connect_after_read();
+        }
         let profile = self.saved.profile(&session.profile_id).cloned();
         // The settings changed after this connection was made: the stored
         // secrets are those of the new settings. Reconnecting with them
@@ -387,7 +387,7 @@ impl ChatWindow {
                 // attempt this read belongs to hears of it, and nothing is
                 // retried.
                 let _ = this.update(cx, |this, cx| {
-                    this.stored_secrets_unavailable(network, token, cx);
+                    this.stored_secrets_unavailable(network, attempt, cx);
                 });
                 return;
             };
@@ -402,7 +402,7 @@ impl ChatWindow {
                 let current = this
                     .sessions
                     .get(&network)
-                    .is_some_and(|session| session.retry_token == token);
+                    .is_some_and(|session| session.lifecycle.is_latest_attempt(attempt));
                 if let Some(profile) = profile.as_ref().filter(|_| current) {
                     let found = |result: &Result<Option<Secret>, _>| {
                         result.as_ref().ok().map(Option::is_some)
@@ -413,7 +413,7 @@ impl ChatWindow {
                     );
                     this.note_stored_passwords(&profile.id, noted.0, noted.1);
                 }
-                this.stored_secrets_read(network, token, config, refused, announce, read, cx);
+                this.stored_secrets_read(network, attempt, config, refused, announce, read, cx);
             });
         })
         .detach();
@@ -454,10 +454,10 @@ impl ChatWindow {
     fn stored_secrets_unavailable(
         &mut self,
         network: NetworkId,
-        token: u64,
+        attempt: u64,
         cx: &mut Context<Self>,
     ) {
-        if !self.end_reconnect_read(network, token) {
+        if !self.end_reconnect_read(network, attempt) {
             return;
         }
         let text = secrets::error_text(&self.i18n, &secrets::stopped());
@@ -465,16 +465,16 @@ impl ChatWindow {
         self.raise_error(Some(network), text, crate::notices::Origin::Background, cx);
     }
 
-    /// The stored-password read of the reconnect `token` is over. `false`:
+    /// The stored-password read of the reconnect `attempt` is over. `false`:
     /// that attempt is stale and changes nothing.
-    fn end_reconnect_read(&mut self, network: NetworkId, token: u64) -> bool {
+    fn end_reconnect_read(&mut self, network: NetworkId, attempt: u64) -> bool {
         let Some(session) = self.sessions.get_mut(&network) else {
             return false;
         };
-        if session.retry_token != token || session.manual_disconnect {
+        if !session.lifecycle.attempt_wanted(attempt) {
             return false;
         }
-        session.reconnect_read = None;
+        session.lifecycle.read_done();
         true
     }
 
@@ -490,7 +490,7 @@ impl ChatWindow {
     fn stored_secrets_read(
         &mut self,
         network: NetworkId,
-        token: u64,
+        attempt: u64,
         mut config: ConnectionConfig,
         refused: Option<Refusal>,
         announce: bool,
@@ -500,7 +500,7 @@ impl ChatWindow {
         ),
         cx: &mut Context<Self>,
     ) {
-        if !self.end_reconnect_read(network, token) {
+        if !self.end_reconnect_read(network, attempt) {
             return;
         }
         // An unreadable store is the same as an empty one here: the dialog
@@ -943,9 +943,8 @@ impl ChatWindow {
         if let Some(index) = self.credential_prompt_index(network) {
             self.close_credential_prompt(index, window, cx);
             if let Some(session) = self.sessions.get_mut(&network) {
-                session.manual_disconnect = true;
-                session.retry_pending = false;
-                session.retry_token += 1;
+                // Only the marks: nothing is ended or logged here.
+                session.lifecycle.disconnect(session.irc.is_some());
             }
             let cancelled = self.i18n.text(Key::EventPasswordCancelled);
             // A start shown as connecting (D068, Launch) ends here.
