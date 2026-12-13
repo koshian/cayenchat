@@ -702,6 +702,11 @@ fn prompt_headings_use_the_display_name_without_bidi_controls(cx: &mut TestAppCo
             .unwrap()
             .display_name = "Home\u{202e}Net".into();
         assert_eq!(chat.prompt_server_label(NET), "Home\u{200b}Net");
+        // The tree and the combined log draw this one.
+        assert_eq!(
+            chat.network_label(&chat.state.networks()[0]),
+            "Home\u{200b}Net"
+        );
     });
 }
 
