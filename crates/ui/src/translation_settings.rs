@@ -481,8 +481,12 @@ impl SettingsWindow {
             && let Err(error) = store.remove()
         {
             log::warn!("translation model removal failed: {error}");
-            self.translation.entry_mut(model).state =
-                Model::Failed(self.i18n.text(Key::TranslationModelIo));
+            let key = if error.kind() == std::io::ErrorKind::WouldBlock {
+                Key::TranslationModelBusy
+            } else {
+                Key::TranslationModelIo
+            };
+            self.translation.entry_mut(model).state = Model::Failed(self.i18n.text(key));
             cx.notify();
             return;
         }

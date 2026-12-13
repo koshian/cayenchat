@@ -311,16 +311,26 @@ impl ModelStore {
         fs::metadata(self.partial_path()).map_or(0, |meta| meta.len())
     }
 
+    /// The file processes sharing the directory lock while they write or
+    /// remove the files of this model (`download`). It is empty and stays.
+    pub(crate) fn lock_path(&self) -> PathBuf {
+        self.directory.join(format!("{}.lock", self.spec.file_name))
+    }
+
     /// Deletes the finished file and any partial one. Missing files are fine.
+    /// Removes nothing and fails with `WouldBlock` while another process is
+    /// downloading this model. Does not block.
     pub fn remove(&self) -> io::Result<()> {
-        for path in [self.path(), self.partial_path()] {
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+        crate::download::exclude_other_processes(&self.lock_path(), || {
+            for path in [self.path(), self.partial_path()] {
+                match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
