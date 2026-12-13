@@ -1349,10 +1349,28 @@ pub struct WhoisInfo {
 /// One channel of a WHOIS reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WhoisChannel {
+    entry: String,
+    /// Where the channel name starts in `entry`; it runs to the end.
+    name_start: usize,
+}
+
+impl WhoisChannel {
+    fn read(entry: &str, isupport: &Isupport) -> Self {
+        Self {
+            name_start: entry.len() - isupport.whois_channel(entry).len(),
+            entry: entry.to_owned(),
+        }
+    }
+
     /// As the server listed it, rank symbols included.
-    pub entry: String,
+    pub fn entry(&self) -> &str {
+        &self.entry
+    }
+
     /// The channel, read by the connection's `PREFIX` and `CHANTYPES`.
-    pub name: String,
+    pub fn name(&self) -> &str {
+        &self.entry[self.name_start..]
+    }
 }
 
 impl WhoisInfo {
@@ -5176,15 +5194,11 @@ impl WhoisCollector {
             319 => {
                 if let Some(list) = args.last() {
                     let room = MAX_WHOIS_ITEMS.saturating_sub(info.channels.len());
-                    info.channels
-                        .extend(
-                            list.split_whitespace()
-                                .take(room)
-                                .map(|entry| WhoisChannel {
-                                    entry: entry.to_owned(),
-                                    name: isupport.whois_channel(entry).to_owned(),
-                                }),
-                        );
+                    info.channels.extend(
+                        list.split_whitespace()
+                            .take(room)
+                            .map(|entry| WhoisChannel::read(entry, isupport)),
+                    );
                 }
             }
             330 => info.account = arg(2),

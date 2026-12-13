@@ -248,8 +248,8 @@ impl WhoisWindow {
         let theme = crate::theme::current(cx);
         let index = self.selected_channel.min(self.info.channels.len() - 1);
         let selected = &self.info.channels[index];
-        let entry = selected.entry.clone();
-        let channel = selected.name.clone();
+        let entry = selected.entry().to_owned();
+        let channel = selected.name().to_owned();
         let action = if self.joined.contains(&channel) {
             div()
                 .flex_shrink_0()
@@ -311,7 +311,7 @@ impl WhoisWindow {
                 .border_t_0()
                 .border_color(theme.border);
             for (option, listed) in self.info.channels.iter().enumerate() {
-                let joined = self.joined.contains(&listed.name);
+                let joined = self.joined.contains(listed.name());
                 menu = menu.child(
                     div()
                         .id(("whois-channel-option", option))
@@ -327,7 +327,7 @@ impl WhoisWindow {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .child(display::neutralize_bidi(&listed.entry).into_owned()),
+                                .child(display::neutralize_bidi(listed.entry()).into_owned()),
                         )
                         .when(joined, |d| {
                             d.child(
@@ -361,7 +361,6 @@ fn window_title(info: &WhoisInfo) -> String {
     display::neutralize_bidi(&info.nickname).into_owned()
 }
 
-/// Strips the membership prefix a 319 reply puts before each channel.
 fn idle_text(seconds: u64) -> String {
     let (days, rest) = (seconds / 86_400, seconds % 86_400);
     let clock = format!("{}:{:02}:{:02}", rest / 3600, rest % 3600 / 60, rest % 60);

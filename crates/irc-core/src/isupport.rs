@@ -270,7 +270,6 @@ impl Default for Isupport {
 }
 
 impl Isupport {
-    /// Takes the tokens of an `RPL_ISUPPORT` line; other lines are ignored.
     /// The channel of a `319` (WHOIS channels) entry: `entry` without the
     /// `PREFIX` symbols before the name. `+` and `&` may be both a rank and a
     /// channel type, so the most symbols that still leave a channel are taken;
@@ -294,6 +293,7 @@ impl Isupport {
         }
     }
 
+    /// Takes the tokens of an `RPL_ISUPPORT` line; other lines are ignored.
     /// Whether it changed `PREFIX`.
     pub(crate) fn apply(&mut self, message: &Message) -> bool {
         let Some(tokens) = crate::isupport_tokens(message) else {

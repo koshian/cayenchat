@@ -399,12 +399,19 @@ fn whois_collector_merges_replies_until_end_of_whois() {
     let channels: Vec<_> = info
         .channels
         .iter()
-        .map(|channel| (channel.entry.as_str(), channel.name.as_str()))
+        .map(|channel| (channel.entry(), channel.name()))
         .collect();
     assert_eq!(
         channels,
         [("@#one", "#one"), ("+#two", "#two"), ("+review", "+review")]
     );
+    // The name is a slice of the entry, not a second copy of it.
+    for channel in &info.channels {
+        assert_eq!(
+            channel.name().as_bytes().as_ptr_range().end,
+            channel.entry().as_bytes().as_ptr_range().end
+        );
+    }
     assert_eq!(info.server.as_deref(), Some("irc.example.org"));
     assert_eq!(info.server_info.as_deref(), Some("Example server"));
     assert_eq!(info.away.as_deref(), Some("gone fishing"));
