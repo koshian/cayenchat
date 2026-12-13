@@ -5540,7 +5540,9 @@ looked dead. Extends D098 and D103.
   download waits for it, can be cancelled, shows the partial file's progress,
   and then finds the model or resumes. Removing a model does not wait (it runs
   on the UI thread): while another process holds the lock it removes nothing
-  and the row says so. A lock held by the removing process itself (its own
+  and the row says so. A removal that failed is not a failed download: the
+  row offers no retry of a download, so getting the model asks for the license
+  first as usual. A lock held by the removing process itself (its own
   cancelled download still waiting for the server) does not stop it. The system
   releases the lock of a process that died; the empty lock file stays. Where
   the file system cannot lock, the download and the removal fail with an I/O
