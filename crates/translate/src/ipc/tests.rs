@@ -369,6 +369,31 @@ fn closing_ends_a_connection_that_waits_for_the_rest_of_its_request() {
     assert!(handler.0.lock().unwrap().is_empty());
 }
 
+/// The expected user is made different from the server's, which a test cannot
+/// run as another account.
+#[cfg(unix)]
+#[test]
+fn a_server_of_another_user_is_refused_before_anything_is_written() {
+    use std::os::unix::net::UnixListener;
+    let directory = tempdir().unwrap();
+    let path = endpoint(directory.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(&path).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    // SAFETY: geteuid has no preconditions.
+    let own = unsafe { libc::geteuid() };
+
+    let error = platform::connect_owned(&path, deadline, own.wrapping_add(1)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    let (mut refused, _) = listener.accept().unwrap();
+    let mut received = Vec::new();
+    refused.read_to_end(&mut received).unwrap();
+    assert!(received.is_empty(), "{received:?}");
+
+    // The same server passes for its own user.
+    platform::connect_owned(&path, deadline, own).unwrap();
+}
+
 /// A client that has connected and sent part of its request, then stays.
 fn half_request(path: &Path) -> impl Sized {
     // The same connection a client makes (the named pipe carries the user's

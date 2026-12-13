@@ -296,8 +296,59 @@ pub(super) fn connect_until(path: &Path, deadline: Instant) -> io::Result<UnixSt
     Ok(stream)
 }
 
-pub(super) fn connect(path: &Path, deadline: Instant) -> io::Result<Box<dyn Duplex>> {
+/// The effective user of the process listening at the other end, as the system
+/// recorded it for the connection.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_user(stream: &UnixStream) -> io::Result<libc::uid_t> {
+    // SAFETY: an all-zero ucred is valid.
+    let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `peer` and `length` live through the call and agree in size.
+    let done = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut peer).cast(),
+            &mut length,
+        )
+    };
+    if done != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(peer.uid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn peer_user(stream: &UnixStream) -> io::Result<libc::uid_t> {
+    let (mut user, mut group) = (0, 0);
+    // SAFETY: two valid out pointers and a descriptor the stream owns.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut user, &mut group) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(user)
+}
+
+/// Connects to a server that runs as `owner`, and refuses any other before a
+/// byte is written: the path alone does not say who listens there (#1538).
+pub(super) fn connect_owned(
+    path: &Path,
+    deadline: Instant,
+    owner: libc::uid_t,
+) -> io::Result<UnixStream> {
     let stream = connect_until(path, deadline)?;
+    if peer_user(&stream)? != owner {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the socket is not served by this user's CayenChat",
+        ));
+    }
+    Ok(stream)
+}
+
+pub(super) fn connect(path: &Path, deadline: Instant) -> io::Result<Box<dyn Duplex>> {
+    // SAFETY: geteuid has no preconditions.
+    let stream = connect_owned(path, deadline, unsafe { libc::geteuid() })?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     // The answer waits for the translation: the caller's watchdog ends the
     // call at the deadline.
