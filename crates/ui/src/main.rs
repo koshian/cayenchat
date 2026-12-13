@@ -2337,7 +2337,7 @@ impl ChatWindow {
                         );
                         cx.notify();
                     }
-                    self.start_lifecycle_timer(network, timer, after, cx);
+                    self.start_lifecycle_timer(network, timer, None, after, cx);
                 }
                 lifecycle::Effect::StartStallTimer { timer, since_start } => {
                     let Some(started) = self
@@ -2347,8 +2347,7 @@ impl ChatWindow {
                     else {
                         continue;
                     };
-                    let after = since_start.saturating_sub(started.elapsed());
-                    self.start_lifecycle_timer(network, timer, after, cx);
+                    self.start_lifecycle_timer(network, timer, Some(started), since_start, cx);
                 }
                 lifecycle::Effect::Reconnect => self.start_reconnect(network, false, cx),
                 lifecycle::Effect::ReportStall => {
@@ -2364,15 +2363,21 @@ impl ChatWindow {
         }
     }
 
+    /// Waits for `after`, counted from `since` when given: what has passed
+    /// by the time the task runs is taken off.
     fn start_lifecycle_timer(
         &self,
         network: NetworkId,
         timer: lifecycle::Timer,
+        since: Option<Instant>,
         after: Duration,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(after).await;
+            let passed = since.map_or(Duration::ZERO, |since| since.elapsed());
+            cx.background_executor()
+                .timer(after.saturating_sub(passed))
+                .await;
             let _ = this.update(cx, |this, cx| {
                 let Some(session) = this.sessions.get_mut(&network) else {
                     return;
