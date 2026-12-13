@@ -2231,7 +2231,7 @@ impl ChatWindow {
         self.appearance = appearance;
         self.theme_mode = mode;
         // Fonts and row styles are drawn by the cached panes.
-        cx.notify();
+        self.redraw_logs(cx);
     }
 
     /// Handles one server's worker events as they arrive. The task sleeps
@@ -2501,6 +2501,7 @@ impl ChatWindow {
             _ => true,
         });
         self.combined_log.update(cx, |log, _| log.invalidate());
+        self.redraw_logs(cx);
     }
 
     /// Makes the networks follow the saved server profiles: new servers
@@ -2680,7 +2681,8 @@ impl ChatWindow {
         self.overlay_pending_notes(&mut settings);
         self.saved = settings;
         self.refresh_whois_avatars(cx);
-        cx.notify();
+        // Server labels and whose avatars show are read from these.
+        self.redraw_logs(cx);
     }
 
     /// Fetches the saved icon of server `profile_id` again: the explicit
@@ -2696,7 +2698,7 @@ impl ChatWindow {
             // An open WHOIS holds its own copy of the image and starts the
             // new load itself, even if no log or member list shows us.
             self.refresh_whois_avatars(cx);
-            cx.notify();
+            self.redraw_channel_log(cx);
         }
     }
 
@@ -8424,7 +8426,7 @@ impl Render for ChatPane {
                 if matches!(kind, PaneKind::MemberList)
                     && chat.avatars.release(avatars::Pane::MemberList, window)
                 {
-                    cx.on_next_frame(window, |_, _, cx| cx.notify());
+                    cx.on_next_frame(window, |chat, _, cx| chat.redraw_channel_log(cx));
                 }
                 chat.render_pane(kind, window, cx)
             })
@@ -8674,6 +8676,21 @@ impl ChatWindow {
             log.sync(&self.state, status, self.appearance.reiwa_mode)
         });
         self.combined_log.update(cx, |log, _| log.sync(&self.state));
+    }
+
+    /// Redraws the window and the channel log: for a change of what its rows
+    /// show that a notification alone does not redraw it for (see
+    /// `log_view`).
+    pub(crate) fn redraw_channel_log(&mut self, cx: &mut Context<Self>) {
+        // By id: the log may be building its rows, which leases it.
+        App::notify(cx, self.channel_log.entity_id());
+        cx.notify();
+    }
+
+    /// [`Self::redraw_channel_log`] for what the combined log shows too.
+    pub(crate) fn redraw_logs(&mut self, cx: &mut Context<Self>) {
+        App::notify(cx, self.combined_log.entity_id());
+        self.redraw_channel_log(cx);
     }
 
     /// The fixed avatar slot of a message or member row: the image when it

@@ -5,7 +5,17 @@
 //! text selection, the hover and the jump emphasis. A change of that state
 //! redraws that log alone. Everything else a row shows (messages, settings,
 //! images, search, translation) stays in [`ChatWindow`]; rows are built in its
-//! context, and a log redraws whenever the window is notified.
+//! context.
+//!
+//! The window is notified for much that no log shows (menus, member selection,
+//! GPUI's own notifications for hovering over the window's elements), so a
+//! notification alone redraws no log:
+//!
+//! - What [`ChannelData`] and [`CombinedData`] hold is compared with what the
+//!   log last drew.
+//! - Everything else a row shows asks for the redraw where it changes, with
+//!   [`ChatWindow::redraw_logs`] or [`ChatWindow::redraw_channel_log`]. A new
+//!   input of a row needs one of the two.
 //!
 //! A log is leased while it builds its rows, so nothing reached from there
 //! may read or update it through [`ChatWindow`]; listeners that do run later.
@@ -18,6 +28,62 @@ struct ReiwaShapeKey {
     channel: ConversationId,
     revision: u64,
     mapping: names::NameRule,
+}
+
+/// The window state the channel log draws that tells by its value whether it
+/// changed (see the module documentation).
+#[derive(PartialEq)]
+struct ChannelData {
+    selection: Selection,
+    /// `log_revision` and `last_message_sequence`: every log's lines.
+    lines: (u64, u64),
+    avatars: u64,
+    status: Option<ConnectionStatus>,
+    name_rule: Option<names::NameRule>,
+    auto_phrase: bool,
+    /// The open log menu leaves the rows without hover bubbles.
+    menu_open: bool,
+    wallpaper: Option<ImageId>,
+}
+
+impl ChannelData {
+    fn of(chat: &ChatWindow) -> Self {
+        let network = chat.selected_network_id();
+        Self {
+            selection: chat.state.selection(),
+            lines: (
+                chat.state.log_revision(),
+                chat.state.last_message_sequence(),
+            ),
+            avatars: chat.state.avatars().revision(),
+            status: network.and_then(|network| chat.state.status(network).cloned()),
+            name_rule: network.map(|network| chat.state.name_rule(network)),
+            auto_phrase: chat.auto_phrase,
+            menu_open: chat.log_menu.is_some(),
+            wallpaper: chat.wallpapers.channel_log.image_id(),
+        }
+    }
+}
+
+/// [`ChannelData`] of the combined log.
+#[derive(PartialEq)]
+struct CombinedData {
+    selected: Option<ConversationId>,
+    lines: (u64, u64),
+    wallpaper: Option<ImageId>,
+}
+
+impl CombinedData {
+    fn of(chat: &ChatWindow) -> Self {
+        Self {
+            selected: chat.state.selected_channel().map(|channel| channel.id),
+            lines: (
+                chat.state.log_revision(),
+                chat.state.last_message_sequence(),
+            ),
+            wallpaper: chat.wallpapers.combined_log.image_id(),
+        }
+    }
 }
 
 /// The log of the selected conversation or server.
@@ -44,6 +110,10 @@ pub(crate) struct ChannelLog {
     /// Whether the last draw included the jump button.
     #[cfg(test)]
     pub(crate) latest_button_drawn: bool,
+    /// What the last draw showed.
+    drawn: Option<ChannelData>,
+    #[cfg(test)]
+    pub(crate) renders: usize,
     _chat_changed: Subscription,
 }
 
@@ -67,7 +137,14 @@ impl ChannelLog {
             phrase_joins: Default::default(),
             #[cfg(test)]
             latest_button_drawn: false,
-            _chat_changed: cx.observe(chat, |_, _, cx| cx.notify()),
+            drawn: None,
+            #[cfg(test)]
+            renders: 0,
+            _chat_changed: cx.observe(chat, |log, chat, cx| {
+                if log.drawn.as_ref() != Some(&ChannelData::of(chat.read(cx))) {
+                    cx.notify();
+                }
+            }),
         }
     }
 
@@ -972,7 +1049,11 @@ impl Render for ChannelLog {
             return div().into_any_element();
         };
         let theme = theme::current(cx);
-        let (selection, background, slice) = chat.update(cx, |chat, cx| {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        let (data, selection, background, slice) = chat.update(cx, |chat, cx| {
             #[cfg(test)]
             {
                 chat.pane_renders += 1;
@@ -985,15 +1066,17 @@ impl Render for ChannelLog {
             // Avatars appear in two cached views; an image is freed only
             // after both redrew. Redraw both once more if one lags.
             if chat.avatars.release(avatars::Pane::ChannelLog, window) {
-                cx.on_next_frame(window, |_, _, cx| cx.notify());
+                cx.on_next_frame(window, |chat, _, cx| chat.redraw_channel_log(cx));
             }
             let look = chat.channel_log_look(theme);
             (
+                ChannelData::of(chat),
                 chat.state.selection(),
                 look.theme.panes.channel_log,
                 chat.wallpapers.channel_log.slice(look.background),
             )
         });
+        self.drawn = Some(data);
         let this = cx.weak_entity();
         let main = self
             .lists
@@ -1065,6 +1148,10 @@ pub(crate) struct CombinedLog {
     // Selection, newest message sequence and log revision the rows were
     // built for.
     source: Option<(Option<ConversationId>, u64, u64)>,
+    /// What the last draw showed.
+    drawn: Option<CombinedData>,
+    #[cfg(test)]
+    pub(crate) renders: usize,
     _chat_changed: Subscription,
 }
 
@@ -1075,7 +1162,14 @@ impl CombinedLog {
             list: LogList::new(),
             rows: Vec::new(),
             source: None,
-            _chat_changed: cx.observe(chat, |_, _, cx| cx.notify()),
+            drawn: None,
+            #[cfg(test)]
+            renders: 0,
+            _chat_changed: cx.observe(chat, |log, chat, cx| {
+                if log.drawn.as_ref() != Some(&CombinedData::of(chat.read(cx))) {
+                    cx.notify();
+                }
+            }),
         }
     }
 
@@ -1136,15 +1230,23 @@ impl Render for CombinedLog {
             return div().into_any_element();
         };
         let theme = theme::current(cx);
-        let slice = chat.update(cx, |chat, _| {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        let (data, slice) = chat.update(cx, |chat, _| {
             #[cfg(test)]
             {
                 chat.pane_renders += 1;
             }
-            chat.wallpapers
-                .combined_log
-                .slice(combined_layers(&chat.appearance, &theme))
+            (
+                CombinedData::of(chat),
+                chat.wallpapers
+                    .combined_log
+                    .slice(combined_layers(&chat.appearance, &theme)),
+            )
         });
+        self.drawn = Some(data);
         let filler = log_tail_filler(
             self.list.unfilled_from(),
             theme.panes.combined_log,

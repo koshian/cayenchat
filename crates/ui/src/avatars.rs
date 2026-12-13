@@ -486,7 +486,7 @@ impl ChatWindow {
             self.refresh_whois_avatars(cx);
             // The settings icon draws from this cache too.
             self.refresh_settings(cx);
-            cx.notify();
+            self.redraw_channel_log(cx);
         }
         self.schedule_avatar_retry(cx);
         self.pump_avatars(cx);
@@ -510,7 +510,7 @@ impl ChatWindow {
             cx.background_executor().timer(delay).await;
             this.update(cx, |chat, cx| {
                 chat.avatars.retry_wake = None;
-                cx.notify();
+                chat.redraw_channel_log(cx);
                 chat.schedule_avatar_retry(cx);
             })
             .ok();

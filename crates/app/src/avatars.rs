@@ -133,12 +133,20 @@ impl NetworkAvatars {
 #[derive(Debug, Default)]
 pub struct AvatarDirectory {
     networks: HashMap<NetworkId, NetworkAvatars>,
+    revision: u64,
 }
 
 impl AvatarDirectory {
+    /// Changes whenever any answer of [`Self::for_message`] may have changed,
+    /// so a view that shows them can tell it must be redrawn.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Sets or removes a user's avatar. `next` is the sequence the next
     /// message will get.
     pub fn set(&mut self, network: NetworkId, key: &str, avatar: Option<&str>, next: u64) {
+        self.revision += 1;
         let avatars = self.networks.entry(network).or_default();
         match avatar {
             Some(avatar) => {
@@ -166,6 +174,7 @@ impl AvatarDirectory {
     /// Sets or removes the CTCP AVATAR picture of a name (see the module
     /// documentation). It is independent of occupancies.
     pub fn set_peer(&mut self, network: NetworkId, key: &str, avatar: Option<&str>) {
+        self.revision += 1;
         let avatars = self.networks.entry(network).or_default();
         avatars.set_peer(key, avatar);
         if avatars.is_empty() {
@@ -175,6 +184,7 @@ impl AvatarDirectory {
 
     /// A user changed name: the avatar follows them to `to`.
     pub fn rename(&mut self, network: NetworkId, from: &str, to: &str, next: u64) {
+        self.revision += 1;
         let Some(avatars) = self.networks.get_mut(&network) else {
             return;
         };
@@ -198,6 +208,7 @@ impl AvatarDirectory {
     /// Ends every occupancy of a network (disconnect, capability lost).
     /// Older messages keep their avatars.
     pub fn end_all(&mut self, network: NetworkId, next: u64) {
+        self.revision += 1;
         if let Some(avatars) = self.networks.get_mut(&network) {
             let keys: Vec<String> = avatars.current.keys().cloned().collect();
             for key in keys {
@@ -208,6 +219,7 @@ impl AvatarDirectory {
 
     /// Forgets a network entirely (removed, or its logs were cleared).
     pub fn remove_network(&mut self, network: NetworkId) {
+        self.revision += 1;
         self.networks.remove(&network);
     }
 

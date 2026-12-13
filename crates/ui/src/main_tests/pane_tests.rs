@@ -263,6 +263,146 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
     });
 }
 
+#[gpui::test]
+fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppContext) {
+    use cayenchat_app::Kind;
+    use cayenchat_irc_core::Event;
+    use cayenchat_model::Provenance;
+    use gpui::{Modifiers, point, px};
+
+    crate::support::install_test_globals(cx);
+    let mut settings = crate::settings_with_channels("#a,#b");
+    settings.menu_bar_auto_hide = true;
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    let say = |chat: &mut ChatWindow, channel: &str, text: &str| {
+        chat.state.append_channel_message(
+            NetworkId(1),
+            channel,
+            "bob",
+            text,
+            Kind::Message,
+            Provenance::Live,
+        );
+    };
+    chat.update(cx, |chat, cx| {
+        let joined = |channel: &str| Event::Joined {
+            channel: channel.into(),
+        };
+        chat.handle_events(
+            NetworkId(1),
+            vec![
+                Event::Registered {
+                    nickname: "me".into(),
+                },
+                joined("#a"),
+                joined("#b"),
+            ],
+            Worker::Running,
+            cx,
+        );
+        let members = crate::support::members(&["@op", "alice", "bob"]);
+        chat.state.set_members(NetworkId(1), "#a", members);
+        let channel = chat.state.conversations()[0].id;
+        chat.state
+            .dispatch(cayenchat_app::Command::SelectChannel(channel));
+        say(chat, "#a", "here");
+        say(chat, "#b", "there");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let renders = |cx: &mut gpui::VisualTestContext| {
+        chat.read_with(cx, |chat, cx| {
+            (
+                chat.channel_log.read(cx).renders,
+                chat.combined_log.read(cx).renders,
+            )
+        })
+    };
+    let before = renders(cx);
+    assert!(before.0 > 0 && before.1 > 0);
+
+    // Selecting a member, opening the menu, moving over the rows, the menu
+    // and its submenu, and closing it: none of this is shown in a log. The
+    // state is changed directly, as the click handlers do, because GPUI
+    // itself redraws the whole window for a click on a clickable element.
+    let viewport = cx.update(|window, _| window.viewport_size());
+    let x = f32::from(viewport.width) - 240. + 30.;
+    let toolbar = f32::from(crate::toolbar::HEIGHT);
+    let row = |index: usize| point(px(x), px(toolbar + 22. * index as f32 + 11.));
+    let hover = |cx: &mut gpui::VisualTestContext, at| {
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+    };
+    hover(cx, row(0));
+    hover(cx, row(1));
+    chat.update(cx, |chat, cx| {
+        chat.click_member(1, crate::member_selection::Click::Only);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    chat.update(cx, |chat, cx| {
+        chat.member_menu = Some(crate::MemberMenu {
+            position: row(1),
+            network: NetworkId(1),
+            nickname: "alice".into(),
+            channel: "#a".into(),
+            private: false,
+            group: Vec::new(),
+            ctcp_open: false,
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    for step in 1..30 {
+        hover(cx, row(1) + point(px(-20.), px(8. * step as f32)));
+    }
+    chat.update(cx, |chat, cx| chat.set_member_ctcp_open(true, cx));
+    cx.run_until_parked();
+    chat.update(cx, |chat, cx| {
+        assert!(chat.dismiss_menus());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(renders(cx), before);
+
+    // A line in the selected channel redraws its log, one elsewhere the
+    // combined log, and so does history put above the lines shown.
+    chat.update(cx, |chat, cx| {
+        say(chat, "#a", "more");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let after_line = renders(cx);
+    assert!(after_line.0 > before.0);
+    chat.update(cx, |chat, cx| {
+        say(chat, "#b", "more");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let after_other = renders(cx);
+    assert!(after_other.1 > after_line.1);
+    chat.update(cx, |chat, cx| {
+        chat.state.history_requested(NetworkId(1), "#a");
+        let older = cayenchat_app::timeline::TimelineLine {
+            sender: "bob".into(),
+            text: "older".into(),
+            notice: false,
+            action: false,
+            attention: false,
+            meta: Default::default(),
+        };
+        let added = chat
+            .state
+            .insert_channel_history(NetworkId(1), "#a", vec![older]);
+        assert_eq!(added, 1);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(renders(cx).0 > after_other.0);
+}
+
 use gpui::{Context, IntoElement, Window, div, prelude::*, px};
 
 /// Two rows one above the other, each noting whether it is hovered.

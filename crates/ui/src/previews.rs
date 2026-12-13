@@ -1106,7 +1106,7 @@ mod tests {
             assert_eq!(cache.in_flight(), 0);
         });
         // The row is visible again after the next draw and loads anew.
-        chat.update(cx, |_, cx| cx.notify());
+        chat.update(cx, |chat, cx| chat.redraw_channel_log(cx));
         cx.run_until_parked();
         chat.read_with(cx, |chat, _| {
             assert_eq!(chat.previews.cache().stats().ready, 1);

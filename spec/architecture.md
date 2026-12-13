@@ -599,9 +599,22 @@ jump emphasis and the row caches, `CombinedLog` its list and rows. A change of
 that state (a selection drag, a hover, the emphasis fading, a finished preview,
 a scroll) notifies only that view, so the other panes stay cached. Messages,
 settings and everything else a row shows stay in the chat window: rows are
-built in its context, and a log still redraws on every notification of the
-window. A log is leased while it builds rows, so nothing reached from there may
-read or update it through the chat window.
+built in its context. A notification of the window alone redraws no log,
+because much of what notifies it (menus, the member selection, GPUI's hover
+over the window's own elements) shows in none. A log redraws when what it
+compares with its last draw differs (`ChannelData`, `CombinedData`: selection,
+log revision and newest sequence, avatar revision, connection status, name
+rule, automatic phrase breaks, the open log menu, the wallpaper picture), and
+everything else a row shows asks where it changes, with
+`ChatWindow::redraw_logs` (appearance, servers, removed conversations) or
+`redraw_channel_log` (search, translation, avatar pictures). **A new input of
+a log row needs one of the two**, or the row stays stale. A log is leased while
+it builds rows, so nothing reached from there may read or update it through the
+chat window.
+GPUI redraws every view, cached or not, after `window.refresh()`, which it
+calls itself when the focus moves and when a mouse button goes down or up on a
+clickable element. So a click still redraws the logs; this is not something a
+view's subscription can change.
 GPUI still reshapes rows it did not draw in the previous frame; on Linux the
 vendored GPUI caches cosmic-text shaping per word (bounded) so a switch does not
 pay full shaping cost for every newly visible line (issue #5). The

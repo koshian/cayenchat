@@ -185,7 +185,7 @@ impl ChatWindow {
             // they are now.
             self.search_begin(false, window, cx);
         }
-        cx.notify();
+        self.redraw_channel_log(cx);
     }
 
     /// The toolbar's magnifier: closes the bar when it is open, opens it
@@ -220,7 +220,7 @@ impl ChatWindow {
         if let Some(input) = self.inputs.get(&self.state.selection()) {
             window.focus(&input.focus_handle(cx), cx);
         }
-        cx.notify();
+        self.redraw_channel_log(cx);
     }
 
     /// The matches of the open search in a line's `text`, and whether the
@@ -278,7 +278,7 @@ impl ChatWindow {
             search.scan = None;
             search.revision = None;
             search.current = None;
-            cx.notify();
+            self.redraw_channel_log(cx);
             return;
         };
         let scope = search.scope;
@@ -324,7 +324,8 @@ impl ChatWindow {
                 }
             }
         }));
-        cx.notify();
+        // The new term's matches show before the scan ends.
+        self.redraw_channel_log(cx);
     }
 
     /// Reads one slice of the newest scan; returns whether it is done. A
@@ -369,7 +370,8 @@ impl ChatWindow {
                 self.search_goto(hit, window, cx);
             }
         }
-        cx.notify();
+        // The current match is drawn apart from the others.
+        self.redraw_channel_log(cx);
         self.search_start_reread()
     }
 
@@ -489,7 +491,7 @@ impl ChatWindow {
                 tries: 0,
             });
         }
-        cx.notify();
+        self.redraw_channel_log(cx);
     }
 
     /// Where the line `sequence` is to report its first match when painted,
@@ -530,7 +532,7 @@ impl ChatWindow {
     /// last frame (from the real wrapped layout) and scrolls until that is
     /// inside the log. Asks for another frame while the match is not in view
     /// or the line has not been painted yet, a few times at most.
-    pub(crate) fn search_reveal_step(&mut self, window: &mut Window, cx: &App) {
+    pub(crate) fn search_reveal_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let selection = self.state.selection();
         let Some(search) = self.search.as_mut() else {
             return;
@@ -558,9 +560,9 @@ impl ChatWindow {
         }
         reveal.tries += 1;
         search.reveal = (reveal.tries < REVEAL_TRIES).then_some(reveal);
-        if search.reveal.is_some() {
-            window.request_animation_frame();
-        }
+        // The next frame draws the log again: for the scroll above, and for
+        // the line to report its match.
+        cx.on_next_frame(window, |this, _, cx| this.redraw_channel_log(cx));
     }
 
     /// Empties the field and puts the cursor back in it.
