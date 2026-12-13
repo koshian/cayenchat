@@ -151,12 +151,12 @@ fn download_from(
     // One writer per partial file among all processes: a call that comes while
     // an earlier one (cancelled, but still waiting for the server; or another
     // process's) is running, or verified and not yet installed, waits for it.
-    // Another process's progress is shown meanwhile.
-    let mut shown = store.partial_bytes();
+    // Another process's progress is shown meanwhile, once per percent.
+    let mut shown = store.partial_bytes().min(total) * 100 / total;
     let writer = WriterGuard::acquire(store.lock_path(), cancel, &mut || {
         let done = store.partial_bytes().min(total);
-        if done > shown {
-            shown = done;
+        if done * 100 / total > shown {
+            shown = done * 100 / total;
             progress(Progress {
                 phase: Phase::Downloading,
                 done,
