@@ -3,7 +3,7 @@
 //!
 //! A connection reads and writes lines in the server's encoding. A channel
 //! may override that for the text of its messages, in either direction; the
-//! line codec applies it ([`irc::proto::charsets`]), while everything else on
+//! line codec applies it ([`irc_proto::charsets`]), while everything else on
 //! the line, the channel name above all, keeps the server's encoding.
 
 use std::{
@@ -16,7 +16,7 @@ use std::{
 
 use cayenchat_model::names::CaseMapping;
 use encoding_rs::Encoding;
-use irc::proto::charsets::{BodyCharsets, Charset, Pin, encode_text};
+use irc_proto::charsets::{BodyCharsets, Charset, Pin, encode_text};
 
 use crate::isupport::ChanTypes;
 

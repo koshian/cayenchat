@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Who is in each joined channel, and with which ranks.
 //!
-//! The worker keeps this from the server's lines instead of asking the `irc`
-//! client for its channel lists. Every change is returned as a small delta
+//! The worker keeps this from the server's lines. Every change is returned as a
+//! small delta
 //! (who joined, left, was renamed or changed role); the whole list is only
 //! handed out at the end of a NAMES reply ([`MemberTable::names_end`]).
 //! A member's ranks are a set of `PREFIX` mode letters kept with the member,

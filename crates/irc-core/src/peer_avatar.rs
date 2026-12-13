@@ -91,7 +91,7 @@ use std::{
 };
 
 use cayenchat_model::names::CaseMapping;
-use irc::proto::{Command as IrcCommand, Message as IrcMessage, Prefix};
+use irc_proto::{Command as IrcCommand, Message as IrcMessage, Prefix};
 use tokio::time::Instant;
 
 use crate::{
@@ -144,7 +144,7 @@ pub(crate) fn realname(base: &str, advertise: bool) -> String {
 /// its shift-in code and `encoding_rs` turns it into U+FFFD on receiving and
 /// `&#65533;` on sending.
 pub(crate) fn carries_mark(encoding: &str) -> bool {
-    !irc::proto::charsets::Charset::for_label(encoding)
+    !irc_proto::charsets::Charset::for_label(encoding)
         .is_some_and(|charset| charset.is_iso_2022_jp())
 }
 

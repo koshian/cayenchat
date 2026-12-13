@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use irc::proto::mode::Mode;
-use irc::proto::{Command, Message, Response};
+use irc_proto::mode::Mode;
+use irc_proto::{Command, Message, Response};
 
 use crate::CaseMapping;
 use crate::isupport::{ChanTypes, Isupport};
