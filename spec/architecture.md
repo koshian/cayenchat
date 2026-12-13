@@ -1419,7 +1419,10 @@ asks or reports). On the wake-up `check_connections_after_wake`
 reconnects the `asleep` sessions with `start_reconnect` (retry waits reset, so a
 failure backs off 3→6→12→24→30 s, with auto-join and history resume as for any
 reconnect) and checks the other live ones as before. Disconnect, Connect,
-Reconnect and quitting clear `asleep`.
+Reconnect and quitting clear `asleep`. Choosing `Wake::Reconnect` also consumes
+`asleep` immediately: if the reconnect is refused before a connection starts
+(for example, because the server settings changed), another sleep/wake cycle
+does not report the same reconnect again.
 
 `/quit [reason]` takes the same path as Disconnect (a typed reason wins). The worker
 reports a connection the user ended as `Event::Closed`, which the UI never
