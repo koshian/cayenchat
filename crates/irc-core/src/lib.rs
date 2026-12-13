@@ -5175,11 +5175,13 @@ impl WhoisCollector {
             }
             319 => {
                 if let Some(list) = args.last() {
-                    let room = MAX_WHOIS_ITEMS.saturating_sub(info.channels.len());
-                    for channel in list.split_whitespace().take(room) {
+                    for channel in list.split_whitespace() {
+                        if info.channels.len() >= MAX_WHOIS_ITEMS {
+                            break;
+                        }
                         let bytes = channel.len();
                         if bytes > MAX_WHOIS_CHANNEL_BYTES.saturating_sub(self.channel_bytes) {
-                            break;
+                            continue;
                         }
                         info.channels.push(channel.to_owned());
                         self.channel_bytes += bytes;

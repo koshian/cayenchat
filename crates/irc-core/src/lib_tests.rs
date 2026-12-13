@@ -363,6 +363,21 @@ fn whois_channel_bytes_are_bounded_and_completion_is_still_emitted() {
 }
 
 #[test]
+fn whois_skips_oversized_channel_and_keeps_later_fitting_channel() {
+    let mut collector = WhoisCollector::default();
+    collector.observe(&":srv 311 me Alice u h * :Alice".parse().unwrap());
+    collector.channel_bytes = MAX_WHOIS_CHANNEL_BYTES - 10;
+
+    collector.observe(&":srv 319 me Alice :#toolong123 #ok".parse().unwrap());
+    let info = collector
+        .observe(&":srv 318 me Alice :End of WHOIS list.".parse().unwrap())
+        .unwrap();
+
+    assert_eq!(info.channels, ["#ok"]);
+    assert_eq!(collector.channel_bytes, MAX_WHOIS_CHANNEL_BYTES - 10);
+}
+
+#[test]
 fn whois_realname_hides_both_avatar_marks() {
     for (wire, shown, marked) in [
         ("\\x034\\x03Alice", "Alice", true),
