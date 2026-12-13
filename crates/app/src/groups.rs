@@ -515,6 +515,7 @@ mod tests {
             id: NetworkId(id),
             name: name.into(),
             channels: channels.iter().map(|c| c.to_string()).collect(),
+            name_rule: crate::test_rules::TILDE,
         };
         AppState::with_networks(vec![
             config(1, "ircnet", &["#a", "#b"]),
@@ -961,6 +962,7 @@ mod tests {
                 id: NetworkId(n),
                 name: format!("n{n}"),
                 channels: vec![],
+                name_rule: crate::test_rules::TILDE,
             })
             .collect();
         state.sync_networks(&keep);

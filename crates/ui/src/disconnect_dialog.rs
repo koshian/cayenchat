@@ -66,10 +66,7 @@ impl ChatWindow {
     }
 
     fn is_registered_status(&self, network: NetworkId) -> bool {
-        matches!(
-            self.state.status(network),
-            Some(ConnectionStatus::Registered)
-        )
+        matches!(self.state.status(network), Some(ConnectionStatus::Online))
     }
 
     fn open_disconnect_prompt(

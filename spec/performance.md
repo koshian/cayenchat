@@ -49,7 +49,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | IRC lines reach the transcript only during registration or while the debug transcript is on | `irc-core` `Transcript`, `Connection::set_transcript` | An established session does no per-line formatting, allocation or extra event for the transcript, which halves the worker→UI events of incoming traffic. |
 | combined log: newest 1,000 lines held by other channels (any provenance or activity), rebuilt only when the last message sequence, the log revision (history insertions and edits) or the selection changes, by merging conversation tails newest-first | `ui` `SUB_LOG_LIMIT`, `sync_log_lists`, `newest_lines` | Keystrokes do not rebuild it, and the rebuild does not grow with every retained line when there are many conversations. |
 | At most 1,000 conversations per network; messages for unknown channels go to the bounded server log | `app` `MAX_CONVERSATIONS_PER_NETWORK` | A hostile server or bouncer cannot grow memory without limit. |
-| WHOIS collection capped (32 pending nicknames, 512 items each); rosters cached only for joined channels | `irc-core` `MAX_PENDING_WHOIS`, `MAX_WHOIS_ITEMS` | Same. |
+| WHOIS collection capped (32 pending nicknames, 512 items each, 256 KiB total channel-entry bytes and 256 KiB total extra-line bytes); rosters cached only for joined channels | `irc-core` `MAX_PENDING_WHOIS`, `MAX_WHOIS_ITEMS`, `MAX_WHOIS_CHANNEL_BYTES`, `MAX_WHOIS_EXTRA_BYTES` | Same. |
 | Virtualized panes: both logs, member list and channel tree use GPUI `list`/`uniform_list` with 400 px overdraw | `ui::log_list` | Only rows near the viewport are laid out. |
 | `LogList::sync` splices only rows whose sequences appeared or disappeared | `ui::log_list` | Measured row heights and scroll position survive appends, trims and channel switches. |
 | The four panes are separate views drawn with `AnyView::cached` | `ui` `ChatPane`, `ChatPanes` | A keystroke redraws only the window shell and the draft; a GPUI test (`typing_reuses_panes_and_new_messages_redraw_them`) asserts it. State changes that affect panes must `cx.notify()` the chat window. |
@@ -76,7 +76,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | UI→worker commands | 128 | per connection | `try_send`; a full queue rejects the command. |
 | Outgoing queue of the link | 1024 messages and 1 MiB | per connection | `irc-core` `transport::Sender`; every send, automatic PONGs included, passes it. A full queue fails with `OutgoingQueueFull` and the message is not queued. `QUIT` alone is always admitted (#678). |
 | Pasted lines (irc-core) | 100 lines per `send_lines` (one command); 4 sent at once, then one per 2 s; at most 228 waiting | per connection | The worker holds the rest and a timer runs only while some wait (like the CTCP AVATAR queries). A message typed meanwhile waits behind them to keep the order. Waiting lines are dropped when the link ends and not sent on the next connection. The rate follows irssi's default and keeps Excess Flood servers (IRCnet ircd, ratbox, hybrid) from cutting the link and fakelag servers (Ergo, solanum) from delaying PING replies (#629). |
-| WHOIS collection | 32 nicknames × 512 items | per connection | |
+| WHOIS collection | 32 nicknames × 512 items; 256 KiB of channel-entry bytes and 256 KiB of extra lines in total | per connection | Channel entries and extra lines (320, 671 and the like) that do not fit are skipped; later fitting entries on the same 319 line are retained; end-of-WHOIS (318) still completes the collected reply. |
 | Rosters | 50,000 members and 16 MiB per channel, 100,000 members, 32 MiB and 2,000 channels per connection | per connection | Enforced by `irc-core`'s `MemberTable` (#1463), which counts members and bytes (128 plus the nickname twice per member, as the `irc` crate's ledger did, #677) per channel and in total as it adds them, NICK growth included. A list cut short is marked truncated and never taken for "alone" by the op regain. Going over leaves the member out of the list instead of ending the connection. A member's roles are a bit set of mode letters in a `u64`. A NAMES reply for a channel we did not join is ignored (#597). Kept in full three times: `irc-core`'s `MemberTable`, its `PresenceIndex` (see "Presence index"), and `app`'s sorted `members`. |
 | Per-selection UI state | none | per visited server/channel | `main_lists` (one `LogList` with measured heights) and one `TextInput` entity per conversation; cleared only when a connection is applied from settings (automatic reconnects keep them). |
 | Attachment | 32 MiB | one upload at a time | Upload only. |
@@ -1998,3 +1998,25 @@ run_baseline.py --runs 1 --load-only --channels 3 --members 2000 --history 200 -
 
 All are within the run-to-run spread; RSS stayed at 179–190 MiB and the PING
 round trip during S4a and S7 at 0.5–0.6 ms on both.
+
+## Name rule in `model` (2026-12-13, #1503)
+
+Names are folded through `model::names::NameRule` (ASCII letters plus a list
+of punctuation pairs the backend supplies) instead of a `match` on IRC's case
+mapping. Folding is on the receive path (`AppState::channel_id`, nickname
+comparisons), so it was measured both ways.
+
+- Folding alone, a temporary release-mode test (not committed), names of 8 to
+  15 characters: about 50 ns a name with the `match`, about 60 ns with the
+  rule. A received line folds a few names.
+- S2–S4b under Xvfb on Linux x86_64, release builds, `run_baseline.py --runs 1`
+  alternating, parent (master `9fd39d5d`) and branch, three runs each:
+
+| | S2 idle CPU % | S4a CPU % | S4b max CPU % | RSS MiB (S4b) |
+|---|---|---|---|---|
+| parent | 0.48, 0.55, 0.59 | 139.9, 106.1, 108.9 | 160, 260, 261 | 192 |
+| branch | 0.59, 0.69, 0.83 | 108.5, 109.0, 107.1 | 260, 261, 260 | 191–194 |
+
+The parent's first run is an outlier (S4a and S4b unlike its other two). The
+rest are within the run-to-run spread; lines read per second in S4b were
+128k–135k on both.

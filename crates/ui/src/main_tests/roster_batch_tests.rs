@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::superseded_rosters;
-use cayenchat_irc_core::Event;
-use cayenchat_model::names::CaseMapping;
+use cayenchat_irc_core::{CaseMapping, Event};
 
 fn names(channel: &str) -> Event {
     Event::Names {
@@ -20,7 +19,7 @@ fn only_the_last_roster_of_a_channel_is_applied() {
 fn rosters_are_kept_across_a_case_mapping_change() {
     let batch = [
         names("#foo{1}"),
-        Event::CaseMapping(CaseMapping::Rfc1459),
+        Event::NameRule(CaseMapping::Rfc1459.rule()),
         names("#foo{1}"),
         Event::TransportConnected,
         names("#foo{1}"),

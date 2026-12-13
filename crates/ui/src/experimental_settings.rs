@@ -5,13 +5,13 @@
 
 use crate::localization::Key;
 use gpui::{prelude::*, *};
-use gpui_component::setting::{SettingGroup, SettingItem, SettingPage};
+use gpui_component::setting::{SettingItem, SettingPage};
 
 use crate::{
     SettingsTab, SettingsWindow, diagnostics, file_dialog,
     path_entry::Saving,
     settings_items,
-    settings_kit::{EnglishSearch as _, element_item, field_item, footer_item, group, page},
+    settings_kit::{EnglishSearch as _, Group, element_item, field_item, footer_item, group, page},
     settings_theme::{self, switch_field},
 };
 
@@ -151,7 +151,7 @@ impl SettingsWindow {
                     Some(i18n.text(Key::DebugLogHint)),
                     vec![switch, file, status],
                 ),
-                SettingGroup::new().item(footer_item(this, SettingsTab::Experimental)),
+                Group::untitled(footer_item(this, SettingsTab::Experimental)),
             ],
             cx,
         )

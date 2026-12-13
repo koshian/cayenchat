@@ -36,7 +36,7 @@
 
 use std::{collections::VecDeque, time::Duration};
 
-use cayenchat_model::names::CaseMapping;
+use crate::CaseMapping;
 use irc_proto::{Command as IrcCommand, Message as IrcMessage, Response, message::Tag};
 use tokio::time::Instant;
 

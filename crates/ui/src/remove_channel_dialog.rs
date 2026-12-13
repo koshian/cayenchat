@@ -85,7 +85,7 @@ impl ChatWindow {
             .as_ref()
             .filter(|settings| settings.profile(&profile_id).is_some())
             .unwrap_or(&self.saved);
-        let mapping = self.state.casemapping(network);
+        let mapping = self.state.name_rule(network);
         let listed = settings
             .profile(&profile_id)
             .is_some_and(|profile| auto_join_listed(profile, &channel, mapping));
@@ -150,7 +150,7 @@ impl ChatWindow {
             self.close_remove_channel_prompt(window, cx);
             return;
         }
-        let mapping = self.state.casemapping(network);
+        let mapping = self.state.name_rule(network);
         let parting = self.sessions.get_mut(&network).is_some_and(|session| {
             part_dialog::expire_pending(&mut session.pending_parts);
             session.pending_parts.contains_key(&mapping.fold(&channel))

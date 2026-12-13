@@ -5353,7 +5353,7 @@ mod escape_tests {
     use super::{KeyError, KeyFileError, SecretKey, SettingsWindow, read_key_file};
     use crate::channel_settings_dialog::channel_encodings_allowed;
     use crate::localization::Key;
-    use cayenchat_model::names::CaseMapping;
+    use cayenchat_irc_core::CaseMapping;
     use cayenchat_storage::TextEncoding;
     use gpui::TestAppContext;
 
@@ -5810,7 +5810,7 @@ mod escape_tests {
         cx: &mut gpui::VisualTestContext,
         change: impl FnOnce(&mut crate::channel_settings_dialog::Choices),
     ) {
-        let mapping = CaseMapping::default();
+        let mapping = CaseMapping::default().rule();
         owner
             .update(cx, |chat, window, cx| {
                 let profile = chat.saved.selected_profile().unwrap();

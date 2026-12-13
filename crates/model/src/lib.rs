@@ -74,12 +74,14 @@ pub struct Conversation {
     pub name: String,
     pub topic: String,
     pub messages: Vec<Message>,
-    /// Display-only mock roster; live membership will arrive as application events.
+    /// The participants of a joined channel, as the adapter last reported
+    /// them; empty while not known.
     pub members: Vec<Member>,
-    /// The mode letters set on a joined channel, as the server last stated
-    /// or changed them; `None` while they are not known. Never holds mode
-    /// arguments.
-    pub modes: Option<String>,
+    /// The settings in force on a joined channel as one short label, already
+    /// in the source's notation (IRC: `+nt`, never with mode arguments).
+    /// Presentation shows it as it is. `None` while not known, empty when
+    /// nothing is set.
+    pub mode_label: Option<String>,
 }
 
 impl Conversation {

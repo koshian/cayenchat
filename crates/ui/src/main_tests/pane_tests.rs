@@ -64,8 +64,7 @@ fn the_title_shows_the_member_count_of_a_channel(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn rosters_around_a_case_mapping_change_update_both_conversations(cx: &mut TestAppContext) {
-    use cayenchat_irc_core::Event;
-    use cayenchat_model::names::CaseMapping;
+    use cayenchat_irc_core::{CaseMapping, Event};
 
     crate::support::install_test_globals(cx);
     let settings = crate::settings_with_channels("#foo[1],#foo{1}");
@@ -90,7 +89,7 @@ fn rosters_around_a_case_mapping_change_update_both_conversations(cx: &mut TestA
             Event::Registered {
                 nickname: "me".into(),
             },
-            Event::CaseMapping(CaseMapping::Ascii),
+            Event::NameRule(CaseMapping::Ascii.rule()),
             Event::Joined {
                 channel: "#foo[1]".into(),
             },
@@ -102,7 +101,7 @@ fn rosters_around_a_case_mapping_change_update_both_conversations(cx: &mut TestA
     let events = || {
         vec![
             names("#foo{1}", "before"),
-            Event::CaseMapping(CaseMapping::Rfc1459),
+            Event::NameRule(CaseMapping::Rfc1459.rule()),
             names("#foo{1}", "after"),
         ]
     };
@@ -179,7 +178,7 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
         chat.read_with(cx, |chat, _| {
             let channel = chat.state.selected_channel().unwrap();
             chat.member_selection.nicknames(
-                cayenchat_model::names::CaseMapping::Rfc1459,
+                cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 channel.id,
                 &channel.members,
             )
@@ -461,7 +460,7 @@ fn focused_lists_take_the_standard_movement_keys(cx: &mut TestAppContext) {
         chat.read_with(cx, |chat, _| {
             let channel = chat.state.selected_channel().unwrap();
             chat.member_selection.nicknames(
-                cayenchat_model::names::CaseMapping::Rfc1459,
+                cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 channel.id,
                 &channel.members,
             )
@@ -651,7 +650,7 @@ fn member_keys_scroll_only_when_the_row_leaves_the_view(cx: &mut TestAppContext)
         chat.read_with(cx, |chat, _| {
             let channel = chat.state.selected_channel().unwrap();
             chat.member_selection.anchor_index(
-                cayenchat_model::names::CaseMapping::Rfc1459,
+                cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 channel.id,
                 &channel.members,
             )
@@ -757,7 +756,7 @@ fn a_member_who_leaves_stays_unchosen_when_the_nickname_is_taken_again(cx: &mut 
         chat.read_with(cx, |chat, _| {
             let channel = chat.state.selected_channel().unwrap();
             chat.member_selection.nicknames(
-                cayenchat_model::names::CaseMapping::Rfc1459,
+                cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 channel.id,
                 &channel.members,
             )
@@ -1746,7 +1745,7 @@ fn discovered_direct_messages_open_quietly_and_overlap_is_dropped(cx: &mut TestA
         );
         let key = |nick: &str| {
             cayenchat_irc_core::text::nickname_key(
-                cayenchat_model::names::CaseMapping::Rfc1459,
+                cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 nick,
             )
         };
@@ -2128,7 +2127,7 @@ fn tracked_accounts_fill_whois_and_are_forgotten_with_the_connection(cx: &mut Te
             ..WhoisInfo::default()
         };
         super::complete_whois(
-            cayenchat_model::names::CaseMapping::Rfc1459,
+            cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
             &mut info,
             &tracked,
         );
@@ -2140,7 +2139,7 @@ fn tracked_accounts_fill_whois_and_are_forgotten_with_the_connection(cx: &mut Te
             ..WhoisInfo::default()
         };
         super::complete_whois(
-            cayenchat_model::names::CaseMapping::Rfc1459,
+            cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
             &mut said,
             &tracked,
         );
@@ -3359,10 +3358,7 @@ fn events_stay_with_their_server_and_removed_servers_disappear(cx: &mut TestAppC
             chat.state.status(custom_net),
             Some(ConnectionStatus::Disconnected(_))
         ));
-        assert_eq!(
-            chat.state.status(ircnet),
-            Some(&ConnectionStatus::Registered)
-        );
+        assert_eq!(chat.state.status(ircnet), Some(&ConnectionStatus::Online));
 
         // Removing the server from the settings drops it and its state.
         let removed: Vec<_> = chat
@@ -4120,9 +4116,9 @@ fn the_title_leads_with_the_known_modes_of_the_selected_channel(cx: &mut TestApp
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     chat.update(cx, |chat, cx| {
-        let modes = |flags: &str| Event::ChannelModes {
+        let modes = |label: &str| Event::ChannelModes {
             channel: "#a".into(),
-            flags: flags.into(),
+            label: label.into(),
         };
         chat.handle_events(
             NetworkId(1),
@@ -4142,7 +4138,7 @@ fn the_title_leads_with_the_known_modes_of_the_selected_channel(cx: &mut TestApp
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         // Unknown modes are left out rather than shown as `[+]`.
         assert!(chat.window_title().starts_with("#a @ "));
-        chat.handle_events(NetworkId(1), vec![modes("snt")], Worker::Running, cx);
+        chat.handle_events(NetworkId(1), vec![modes("+snt")], Worker::Running, cx);
         assert!(
             chat.window_title().starts_with("[+snt] #a @ "),
             "{}",
@@ -4152,7 +4148,7 @@ fn the_title_leads_with_the_known_modes_of_the_selected_channel(cx: &mut TestApp
         chat.handle_events(NetworkId(1), vec![modes("")], Worker::Running, cx);
         assert!(chat.window_title().starts_with("#a @ "));
         // Leaving forgets the modes.
-        chat.handle_events(NetworkId(1), vec![modes("m")], Worker::Running, cx);
+        chat.handle_events(NetworkId(1), vec![modes("+m")], Worker::Running, cx);
         chat.handle_events(
             NetworkId(1),
             vec![Event::Parted {
@@ -4167,7 +4163,7 @@ fn the_title_leads_with_the_known_modes_of_the_selected_channel(cx: &mut TestApp
             chat.window_title()
         );
         // A late reply for a channel that is no longer joined is ignored.
-        chat.handle_events(NetworkId(1), vec![modes("m")], Worker::Running, cx);
+        chat.handle_events(NetworkId(1), vec![modes("+m")], Worker::Running, cx);
         assert!(
             !chat.window_title().contains("[+"),
             "{}",
@@ -4391,8 +4387,7 @@ fn quit_question_answered_after_a_failed_settings_save_keeps_the_app_open(cx: &m
 
 #[gpui::test]
 fn nicknames_are_compared_under_the_networks_casemapping(cx: &mut TestAppContext) {
-    use cayenchat_irc_core::Event;
-    use cayenchat_model::names::CaseMapping;
+    use cayenchat_irc_core::{CaseMapping, Event};
 
     crate::support::install_test_globals(cx);
     let (chat, cx) = cx.add_window_view(|window, cx| {
@@ -4413,7 +4408,7 @@ fn nicknames_are_compared_under_the_networks_casemapping(cx: &mut TestAppContext
         assert!(!chat.find_mentions(net, "bob", "hi me{m}").ranges.is_empty());
         chat.handle_events(
             net,
-            vec![Event::CaseMapping(CaseMapping::Ascii)],
+            vec![Event::NameRule(CaseMapping::Ascii.rule())],
             Worker::Running,
             cx,
         );
@@ -4429,8 +4424,8 @@ fn nicknames_are_compared_under_the_networks_casemapping(cx: &mut TestAppContext
                 .is_empty()
         );
         assert_ne!(
-            cayenchat_irc_core::text::nickname_key(chat.state.casemapping(net), "me[m]"),
-            cayenchat_irc_core::text::nickname_key(chat.state.casemapping(net), "me{m}")
+            cayenchat_irc_core::text::nickname_key(chat.state.name_rule(net), "me[m]"),
+            cayenchat_irc_core::text::nickname_key(chat.state.name_rule(net), "me{m}")
         );
     });
 }

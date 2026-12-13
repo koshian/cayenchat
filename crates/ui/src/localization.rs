@@ -195,6 +195,9 @@ fn read_catalog(language: &str) -> Option<HashMap<String, String>> {
     }
     #[cfg(unix_desktop)]
     paths.push(PathBuf::from("/usr/share/cayenchat/locales").join(&filename));
+    // The FreeBSD package installs below `/usr/local`.
+    #[cfg(target_os = "freebsd")]
+    paths.push(PathBuf::from("/usr/local/share/cayenchat/locales").join(&filename));
     paths.into_iter().find_map(|path| {
         fs::read_to_string(path)
             .ok()

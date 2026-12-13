@@ -23,7 +23,7 @@ artifacts() { # artifacts VERSION [LINUX_FILE] -> directory
   mkdir -p "$dir"
   touch "$dir/cayenchat-$1-macos-arm64.zip" "$dir/cayenchat-$1-windows-arm64.zip" \
     "$dir/cayenchat-$1-windows-x86_64.zip" "$dir/${2:-cayenchat-$1-linux-x86_64.deb}" \
-    "$dir/cayenchat-$1-freebsd-x86_64.tar.xz"
+    "$dir/cayenchat-$1-freebsd14-x86_64.pkg" "$dir/cayenchat-$1-freebsd15-x86_64.pkg"
   echo "$dir"
 }
 
@@ -44,6 +44,16 @@ mkdir "$WORK/missing-freebsd" && cp "$(artifacts 0.9.0)"/* "$WORK/missing-freebs
 expect fail "missing FreeBSD" "$ROOT/check-artifacts.sh" "$WORK/missing-freebsd" 0.9.0
 mkdir "$WORK/extra" && cp "$(artifacts 0.9.0)"/* "$WORK/extra" && touch "$WORK/extra/stray"
 expect fail "extra file" "$ROOT/check-artifacts.sh" "$WORK/extra" 0.9.0
+
+PKG_VERSION="$ROOT/../freebsd/pkg-version.sh"
+pkg_version() { # pkg_version EXPECTED ARGS...
+  [ "$("$PKG_VERSION" "${@:2}")" = "$1" ]
+}
+expect pass "FreeBSD release version" pkg_version 1.3.0 1.3.0
+expect pass "FreeBSD release candidate version" pkg_version 1.0.0.rc1 1.0.0-rc.1
+expect pass "FreeBSD beta version" pkg_version 1.3.0.beta202612130105 1.3.0 202612130105
+expect fail "unknown pre-release name" "$PKG_VERSION" 1.3.0-nightly.1
+expect fail "bad build time" "$PKG_VERSION" 1.3.0 today
 
 # gh stub: `gh api .../git/ref/tags/*` prints $STUB_REF, `.../git/tags/*` prints
 # $STUB_TAG; STUB_FAIL makes every call fail. A real create would print here.

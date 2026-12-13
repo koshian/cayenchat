@@ -344,6 +344,89 @@ fn whois_collector_bounds_unfinished_replies() {
 }
 
 #[test]
+fn whois_extra_bytes_are_bounded_per_connection_and_replies_still_complete() {
+    let mut collector = WhoisCollector::default();
+    let mut feed =
+        |line: &str| collector.observe(&line.parse::<IrcMessage>().unwrap(), &Isupport::default());
+    // 64 lines of 4 KiB fill the budget, shared by both nicknames.
+    let text = "a".repeat(4096);
+    for _ in 0..40 {
+        for nick in ["alice", "bob"] {
+            assert_eq!(feed(&format!(":srv 320 me {nick} :{text}")), None);
+        }
+    }
+    for nick in ["alice", "bob"] {
+        let info = feed(&format!(":srv 318 me {nick} :End of WHOIS list.")).unwrap();
+        assert_eq!(info.extra.len(), MAX_WHOIS_EXTRA_BYTES / text.len() / 2);
+    }
+    assert_eq!(collector.extra_bytes, 0);
+}
+
+#[test]
+fn whois_channel_bytes_are_bounded_and_completion_is_still_emitted() {
+    let mut collector = WhoisCollector::default();
+    collector.observe(
+        &":srv 311 me Alice u h * :Alice".parse().unwrap(),
+        &Isupport::default(),
+    );
+    let channel = format!("#{}", "a".repeat(1023));
+    let line = format!(":srv 319 me Alice :{channel}");
+    for _ in 0..MAX_WHOIS_CHANNEL_BYTES / channel.len() + 1 {
+        collector.observe(&line.parse().unwrap(), &Isupport::default());
+    }
+    assert!(collector.channel_bytes <= MAX_WHOIS_CHANNEL_BYTES);
+    assert_eq!(
+        collector.channel_bytes,
+        MAX_WHOIS_CHANNEL_BYTES / channel.len() * channel.len()
+    );
+
+    let info = collector
+        .observe(
+            &":srv 318 me Alice :End of WHOIS list.".parse().unwrap(),
+            &Isupport::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        info.channels
+            .iter()
+            .map(|channel| channel.entry().len())
+            .sum::<usize>(),
+        MAX_WHOIS_CHANNEL_BYTES
+    );
+    assert_eq!(collector.channel_bytes, 0);
+}
+
+#[test]
+fn whois_skips_oversized_channel_and_keeps_later_fitting_channel() {
+    let mut collector = WhoisCollector::default();
+    collector.observe(
+        &":srv 311 me Alice u h * :Alice".parse().unwrap(),
+        &Isupport::default(),
+    );
+    collector.channel_bytes = MAX_WHOIS_CHANNEL_BYTES - 10;
+
+    collector.observe(
+        &":srv 319 me Alice :#toolong123 #ok".parse().unwrap(),
+        &Isupport::default(),
+    );
+    let info = collector
+        .observe(
+            &":srv 318 me Alice :End of WHOIS list.".parse().unwrap(),
+            &Isupport::default(),
+        )
+        .unwrap();
+
+    assert_eq!(
+        info.channels
+            .iter()
+            .map(|channel| channel.entry())
+            .collect::<Vec<_>>(),
+        ["#ok"]
+    );
+    assert_eq!(collector.channel_bytes, MAX_WHOIS_CHANNEL_BYTES - 10);
+}
+
+#[test]
 fn whois_realname_hides_both_avatar_marks() {
     for (wire, shown, marked) in [
         ("\\x034\\x03Alice", "Alice", true),
@@ -2201,9 +2284,9 @@ fn joining_queries_the_channel_modes_and_follows_changes_without_arguments() {
     let mut logged = Vec::new();
     while Instant::now() < deadline && flags.len() < 3 {
         match connection.try_recv() {
-            Some(Event::ChannelModes { channel, flags: f }) => {
+            Some(Event::ChannelModes { channel, label }) => {
                 assert_eq!(channel, "#a");
-                flags.push(f);
+                flags.push(label);
             }
             Some(Event::ChannelActivity {
                 kind: ChannelActivityKind::ModeChanged { modes, .. },
@@ -2213,7 +2296,7 @@ fn joining_queries_the_channel_modes_and_follows_changes_without_arguments() {
             None => thread::sleep(Duration::from_millis(5)),
         }
     }
-    assert_eq!(flags, ["sntkl", "ntklm", "ntklm"]);
+    assert_eq!(flags, ["+sntkl", "+ntklm", "+ntklm"]);
     // Only the MODE lines are activity; the 324 is not a mode change.
     assert_eq!(logged.len(), 2, "{logged:?}");
     assert!(logged.iter().all(|modes| !modes.contains("secret")));
@@ -2666,7 +2749,7 @@ fn own_kick_with_spelling(casemapping: &str, nick: &str, kicked: &str) {
         && kicked_at.is_none_or(|at| at.elapsed() < Duration::from_millis(300))
     {
         match connection.try_recv() {
-            Some(Event::ChannelModes { flags, .. }) => modes.push(flags),
+            Some(Event::ChannelModes { label, .. }) => modes.push(label),
             Some(Event::ChannelActivity {
                 kind: ChannelActivityKind::Kicked { own, .. },
                 ..
@@ -2682,7 +2765,7 @@ fn own_kick_with_spelling(casemapping: &str, nick: &str, kicked: &str) {
     assert_eq!(kicked_own, Some(true));
     assert!(parted);
     // The 324 after the kick finds no tracked channel.
-    assert_eq!(modes, ["n"]);
+    assert_eq!(modes, ["+n"]);
     drop(connection);
     server.join().unwrap();
 }

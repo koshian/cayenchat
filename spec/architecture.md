@@ -46,21 +46,26 @@ crates gets the identifier of its new crate.
 
 Small domain types shared by the application, such as networks, conversations, users, messages, IDs, and connection state.
 
-`model::names::CaseMapping` is the one definition of "the same nickname or
-channel". Nicknames and channel names both use the network's `CaseMapping`, the
-server's `CASEMAPPING` token (`ascii`, `rfc1459-strict`, `rfc1459`; an unknown
-value counts as `ascii`, which merges the fewest names), so on `ascii` the
+`model::names::NameRule` is the one definition of "the same nickname or
+channel". It names no protocol: it says whether ASCII letters compare without
+case and which other characters fold to one another, and its default compares
+names exactly. Which rule applies is the backend's choice. IRC's choice lives
+in `irc-core`: `CaseMapping` reads the server's `CASEMAPPING` token (`ascii`,
+`rfc1459-strict`, `rfc1459`; an unknown value counts as `ascii`, which merges
+the fewest names), and `CaseMapping::rule` turns it into the `NameRule`.
+Nicknames and channel names both use the network's rule, so on `ascii` the
 nicknames `foo[m]` and `foo{m}` are two people: neither is "us" for the other,
 and they do not share presence, account, metadata, avatar or private
 conversation keys. RFC 1459 applies
-until the server advertises one, and again on each new connection. The worker
-sends `Event::CaseMapping` when it changes; `AppState::set_casemapping` re-keys
-the network's channel index (behind `AppState::channel_id`, a hash lookup
+until the server advertises one (the UI's IRC adapter configures each network
+with it, `NetworkConfig::name_rule`), and again on each new connection. The
+worker sends `Event::NameRule` when the mapping changes;
+`AppState::set_name_rule` re-keys the network's channel index (behind `AppState::channel_id`, a hash lookup
 rather than a scan of every conversation) and its private conversations (from
 the peer's name), and drops its avatar keys. The worker decides "is this
 nickname ours" in one place (`Worker::is_own_nick`, or the `CaseMapping`
 passed to the free functions that cannot reach it), and the UI asks
-`AppState::casemapping` (`is_own_nickname`, avatar, member-selection and log
+`AppState::name_rule` (`is_own_nickname`, avatar, member-selection and log
 keys). In `irc-core` the worker alone owns the value and passes it as an
 argument on each call to CTCP and history (channel names only); only the
 modules that key stored state by it (presence index, accounts, channel modes,
@@ -73,12 +78,12 @@ announced late forgets avatars already learned for the network. WHOIS's joined
 marks, request keys and window keys follow it too. Rebuilding the index reads only
 names and IDs. Configured channels are added before the server advertises
 anything and are never merged then (only an identical name is the same
-conversation); `set_casemapping` decides which one the index reaches. Channels
+conversation); `set_name_rule` decides which one the index reaches. Channels
 the mapping keeps apart stay separate conversations with their own logs,
 rosters and send target; where names fold alike, the first conversation keeps
 the index entry. The saved tree order and rank are still ASCII-folded (earlier
 behaviour, unchanged). `irc-core`'s `text::same_nickname`, `nickname_key` and `mention_ranges`
-take the `CaseMapping`.
+take a `NameRule` (or a `CaseMapping`, which converts into one).
 
 `model::uri` checks the structure of URI references a server sends (FILEHOST
 endpoints, upload `Location`) before a URL parser can normalize them.
@@ -337,6 +342,23 @@ Ctrl and C down, C let go between them), neither of which calls the system. With
 Application state and orchestration: selected conversation, unread state, commands, event routing, network lifecycle, and services.
 
 Must not contain rendering code.
+
+The state `AppState` publishes to the UI (connection status, conversations,
+logs, participants, selection) names no protocol stage or notation and no
+host facility (credentials, connection handles, paths, settings, wire or
+storage formats) (#1503). A backend's adapter translates on the way in:
+
+- `ConnectionStatus` is `Connecting`, `SigningIn`, `Online` or
+  `Disconnected` with a text to show (IRC: `SigningIn` is registration,
+  `Online` is after `001`).
+- `Conversation::mode_label` is shown as it is; the adapter writes its own
+  notation (IRC: `irc-core` sends `+nt`).
+- `Member` carries the display name, the rank mark to show before it and
+  whether it is listed with the operators; `ConversationKind::Private` has a
+  peer key the adapter folded.
+- `AppState::name_rule` is how the network compares names, a
+  `model::names::NameRule` the backend supplies (IRC: `irc-core` converts
+  `CASEMAPPING`). `app` chooses no protocol's default.
 
 ### ui
 
@@ -984,8 +1006,12 @@ at the window, whichever pane has focus) or a click
 outside closes it, and it is closed by any other menu, a prompt or a change of
 selection.
 The core merges WHOIS numerics (311–319, 330, 301 while pending, and other
-WHOIS-only lines) per nickname and emits one `Whois` event at end-of-WHOIS (318);
-the raw lines still reach the server log. Each 319 entry keeps the server's text
+WHOIS-only lines) per nickname and emits one `Whois` event at end-of-WHOIS (318).
+Unfinished replies keep at most 256 KiB of channel-entry bytes and, separately,
+256 KiB of those other lines (`extra`) across the connection; an entry or line
+that exceeds the remaining budget is skipped, while 318 still completes and
+emits the collected reply. The raw lines still reach the server log. Each 319
+entry keeps the server's text
 for display and carries the channel to join (`WhoisChannel`), read in the core by
 the connection's `PREFIX` and `CHANTYPES`: only `PREFIX` symbols are removed, and
 as `+` and `&` can be both a rank and a channel type, as many as still leave a
@@ -3126,11 +3152,21 @@ macOS, a real login and the native file dialogs (backends unchanged).
 
 ### Settings search (#623)
 
-The search is the Kit's: the field above the sidebar filters pages, groups and
-rows by their shown name, description and `SettingItem::keywords`, shows the
-Kit's "no matching settings" state, and clears with its clear button. Nothing
-of ours is drawn over it, and a filter never changes a value (a row stays the
-same row, its setter is not called).
+The search is the Kit's: the field above the sidebar filters rows by their
+shown name, description and `SettingItem::keywords` (a group or a page is shown
+when one of its rows is), shows the Kit's "no matching settings" state, and
+clears with its clear button. Nothing of ours is drawn over it, and a filter
+never changes a value (a row stays the same row, its setter is not called).
+
+The Kit does not look at page or group names, so `settings_kit::page` adds
+them to the keywords of every row under them (#1513): a page's name shows the
+whole page, a group's name the whole group, and both also match by their
+English wording in Japanese mode. This is why `settings_kit::group` returns our
+own `Group`: the Kit's `SettingGroup` gives no access to its rows. Every page
+is built by `page`. The shortcut list and the translation window's shortcut row
+are also found by the words of `shortcut_search_keywords` (key bindings,
+hotkeys). Rows a build or an OS does not have are not built, so no search shows
+them.
 
 In Japanese a row is also found by its English wording ("アバター" and
 "avatar" give the same rows). `settings_kit::EnglishSearch::english` puts the
@@ -3140,7 +3176,8 @@ English counterparts of the shown name and description into the row's keywords;
 second list of names exists. English mode adds nothing. Texts that are not a
 bundled Japanese catalog text have no counterpart: a formatted text (the font
 size row, which holds a font name) and a catalog edited on disk. Rows drawn by
-`element_item` (no name of their own) are not searchable, as in the Kit.
+`element_item` (no name of their own) are not searchable by what they show,
+as in the Kit; they are found by their page's and group's names.
 
 Accepted limits of using the Kit as it is: the placeholder ("Search..."), the
 empty-result text and the keyboard handling are the Kit's English texts and
@@ -3326,7 +3363,7 @@ Each item is its own task; the order is the suggested one.
 4. **One owner for per-connection protocol state.** Our nickname is held by
    the worker (`current_nick`) and by `ServerSession::own_nickname`. The worker
    owns the ISUPPORT values and passes them to the modules per call;
-   `CaseMapping` is reported by an event (the five modules that key state by it
+   `CaseMapping` is reported by an event as its `NameRule` (the five modules that key state by it
    keep a copy only to re-key) and `CHANTYPES` is shared with the `Connection`
    handle.
 5. **Vendored crates.** `vendor/gpui-pre*`, `vendor/irc-proto` and

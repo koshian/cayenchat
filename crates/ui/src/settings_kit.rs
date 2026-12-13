@@ -226,34 +226,104 @@ pub(crate) fn footer_item(this: &WeakEntity<SettingsWindow>, tab: SettingsTab) -
 }
 
 /// A group of rows under a heading.
-pub(crate) fn group(
-    title: String,
+pub(crate) fn group(title: String, description: Option<String>, items: Vec<SettingItem>) -> Group {
+    Group {
+        title: Some(title),
+        description,
+        items,
+    }
+}
+
+/// A group of rows before [`page`] makes it the Kit's. The Kit searches only
+/// rows, so the names of the page and of the group are added to each row
+/// while the rows can still be reached (#1513).
+pub(crate) struct Group {
+    title: Option<String>,
     description: Option<String>,
     items: Vec<SettingItem>,
-) -> SettingGroup {
-    let group = SettingGroup::new().title(title).items(items);
-    match description {
-        Some(description) => group.description(description),
-        None => group,
+}
+
+impl Group {
+    /// A group without a heading, holding one item (a page's footer).
+    pub(crate) fn untitled(item: SettingItem) -> Self {
+        Self {
+            title: None,
+            description: None,
+            items: vec![item],
+        }
+    }
+
+    /// Makes every row of the group findable by `texts` too.
+    pub(crate) fn search_also(mut self, texts: &[&str]) -> Self {
+        let terms = search_terms(texts);
+        for item in &mut self.items {
+            add_keywords(item, &terms);
+        }
+        self
+    }
+}
+
+/// The keywords for the shown `texts`: each as it is and, in Japanese mode,
+/// in English.
+pub(crate) fn search_terms(texts: &[&str]) -> Vec<SharedString> {
+    texts
+        .iter()
+        .flat_map(|&text| {
+            let english = crate::localization::english_of(text);
+            std::iter::once(text).chain(english.iter().map(String::as_str))
+        })
+        .map(|text| SharedString::from(text.to_owned()))
+        .collect()
+}
+
+/// Adds `more` to the row's keywords; `SettingItem::keywords` would replace
+/// the ones it has.
+pub(crate) fn add_keywords(item: &mut SettingItem, more: &[SharedString]) {
+    match item {
+        SettingItem::Item { keywords, .. } | SettingItem::Element { keywords, .. } => {
+            keywords.extend_from_slice(more);
+        }
     }
 }
 
 /// A page of groups. Every group after the first gets a line above it, in
 /// the Kit theme's border color, so that where one group ends and the next
 /// begins shows (the first one sits under the page title's own line).
+///
+/// A search for the page's name shows the whole page, and one for a group's
+/// name the whole group (#1513).
 pub(crate) fn page(
     title: String,
-    groups: impl IntoIterator<Item = SettingGroup>,
+    groups: impl IntoIterator<Item = Group>,
     cx: &App,
 ) -> SettingPage {
     let border = cx.theme().border;
-    SettingPage::new(title).groups(groups.into_iter().enumerate().map(|(at, group)| {
-        if at == 0 {
-            group
-        } else {
-            group.border_t_1().border_color(border)
-        }
-    }))
+    let groups: Vec<SettingGroup> = groups
+        .into_iter()
+        .enumerate()
+        .map(|(at, group)| {
+            let mut names = vec![title.as_str()];
+            names.extend(group.title.as_deref());
+            let terms = search_terms(&names);
+            let mut items = group.items;
+            for item in &mut items {
+                add_keywords(item, &terms);
+            }
+            let mut kit = SettingGroup::new().items(items);
+            if let Some(title) = group.title {
+                kit = kit.title(title);
+            }
+            if let Some(description) = group.description {
+                kit = kit.description(description);
+            }
+            if at == 0 {
+                kit
+            } else {
+                kit.border_t_1().border_color(border)
+            }
+        })
+        .collect();
+    SettingPage::new(title).groups(groups)
 }
 
 impl SettingsWindow {
@@ -276,7 +346,7 @@ impl SettingsWindow {
                     SettingsTab::Experimental => self.experimental_page(title, &this, cx),
                     SettingsTab::Keyboard => self.keyboard_page(title, &this, cx),
                     SettingsTab::Connection => self.connection_page(title, &this, cx),
-                    SettingsTab::Credentials => self.credentials_page(title, &this),
+                    SettingsTab::Credentials => self.credentials_page(title, &this, cx),
                     SettingsTab::ImageUpload => self.image_upload_page(title, &this, cx),
                     SettingsTab::Ircv3 => self.ircv3_page(title, &this, cx),
                 };
@@ -323,7 +393,7 @@ impl SettingsWindow {
                     None,
                     self.kit_table(settings_items::NOTIFICATIONS_KEYWORDS, this),
                 ),
-                SettingGroup::new().item(footer_item(this, SettingsTab::Notifications)),
+                Group::untitled(footer_item(this, SettingsTab::Notifications)),
             ],
             cx,
         )
@@ -667,7 +737,7 @@ impl SettingsWindow {
                     self.wallpaper_items(this, cx),
                 ),
                 group(i18n.text(Key::GroupDisplay), None, display),
-                SettingGroup::new().item(footer),
+                Group::untitled(footer),
             ],
             cx,
         )
@@ -756,5 +826,174 @@ impl SettingsWindow {
             &self.i18n.text(Key::FontEditingHint),
         ])
         .description(self.i18n.text(Key::FontEditingHint))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Group, add_keywords, group, page, search_terms};
+    use crate::localization::{Key, Localizer};
+    use cayenchat_storage::Language;
+    use gpui::{Context, Modifiers, Render, TestAppContext, VisualTestContext, Window, point};
+    use gpui::{div, prelude::*, px, size};
+    use gpui_component::setting::{SettingItem, Settings};
+
+    /// A row drawn under the debug selector `name`, found by `keyword` as its
+    /// own name is in a real row.
+    fn row(name: &'static str, keyword: &str) -> SettingItem {
+        let mut item = SettingItem::render(move |_, _, _| {
+            div().h(px(20.)).debug_selector(move || name.into())
+        });
+        add_keywords(&mut item, &search_terms(&[keyword]));
+        item
+    }
+
+    struct Probe;
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let i18n = Localizer::new(Language::Japanese);
+            div().size_full().child(
+                Settings::new("probe").sidebar_width(px(190.)).pages([
+                    page(
+                        i18n.text(Key::Keyboard),
+                        [
+                            group(
+                                i18n.text(Key::GroupKeysSend),
+                                None,
+                                vec![row("send", "りんご")],
+                            ),
+                            group(
+                                i18n.text(Key::GroupKeysShortcuts),
+                                None,
+                                vec![row("first", "みかん"), row("second", "ぶどう")],
+                            )
+                            .search_also(&[&i18n.text(Key::ShortcutSearchKeywords)]),
+                            Group::untitled(row("footer", "")),
+                        ],
+                        cx,
+                    ),
+                    page(
+                        i18n.text(Key::NotificationsTab),
+                        [group(
+                            i18n.text(Key::GroupNotifyKeywords),
+                            None,
+                            vec![row("other", "すいか")],
+                        )],
+                        cx,
+                    ),
+                ]),
+            )
+        }
+    }
+
+    /// Replaces the text of the search field above the sidebar.
+    fn search(query: &str, cx: &mut VisualTestContext) {
+        cx.simulate_click(point(px(60.), px(24.)), Modifiers::default());
+        cx.simulate_keystrokes("secondary-a backspace");
+        cx.simulate_input(query);
+        cx.run_until_parked();
+    }
+
+    fn shown(cx: &mut VisualTestContext) -> Vec<&'static str> {
+        ["send", "first", "second", "footer", "other"]
+            .into_iter()
+            .filter(|name| cx.debug_bounds(name).is_some())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn a_page_or_group_name_shows_all_of_its_rows(cx: &mut TestAppContext) {
+        crate::support::install_test_globals(cx);
+        cx.update(crate::settings_theme::ensure_kit);
+        let (_, cx) = cx.add_window_view(|_, _| Probe);
+        cx.simulate_resize(size(px(900.), px(2000.)));
+        cx.run_until_parked();
+        let whole_page = ["send", "first", "second", "footer"];
+        assert_eq!(shown(cx), whole_page);
+        for (query, rows) in [
+            // The page, in either language.
+            ("キー操作", &whole_page[..]),
+            ("keyboard", &whole_page),
+            // A group, in either language.
+            ("ショートカット", &["first", "second"]),
+            ("Shortcuts", &["first", "second"]),
+            // Its synonyms.
+            ("キーバインド", &["first", "second"]),
+            ("keybinding", &["first", "second"]),
+            // One row.
+            ("ぶどう", &["second"]),
+            // Another page's group.
+            ("keywords", &["other"]),
+            ("そんな設定はない", &[]),
+        ] {
+            search(query, cx);
+            assert_eq!(shown(cx), rows, "{query}");
+        }
+        // Cleared, the page last shown is whole again.
+        search("ぶどう", cx);
+        search("", cx);
+        assert_eq!(shown(cx), whole_page);
+    }
+
+    #[gpui::test]
+    fn the_shortcut_list_is_found_with_and_without_translation(cx: &mut TestAppContext) {
+        use crate::SettingsWindow;
+        use cayenchat_storage::TranslationBackend;
+
+        crate::support::install_test_globals(cx);
+        let mut settings = crate::settings_with_channels("#a");
+        for (language, translation) in [
+            (Language::Japanese, false),
+            (Language::Japanese, true),
+            (Language::English, false),
+            (Language::English, true),
+        ] {
+            settings.language = language;
+            settings.experimental.translation = translation;
+            settings.experimental.translation_backend = if translation {
+                TranslationBackend::External
+            } else {
+                TranslationBackend::default()
+            };
+            let owner = cx.add_window(|window, cx| {
+                crate::ChatWindow::with_settings(settings.clone(), None, window, cx)
+            });
+            let (_, cx) = cx.add_window_view(|window, cx| {
+                SettingsWindow::new(owner, settings.clone(), window, cx)
+            });
+            cx.simulate_resize(size(px(900.), px(3000.)));
+            cx.run_until_parked();
+            let listed = |cx: &mut VisualTestContext| {
+                let first = cx.debug_bounds("shortcut-change-previous_channel");
+                let last = cx.debug_bounds("shortcut-change-previous_selected_channel");
+                assert_eq!(first.is_some(), last.is_some());
+                first.is_some()
+            };
+            // The window opens on the Connection page.
+            assert!(!listed(cx));
+            let queries: &[&str] = if language == Language::Japanese {
+                &[
+                    "ショートカット",
+                    "shortcut",
+                    "キーバインド",
+                    "keybinding",
+                    "キー操作",
+                    "keyboard",
+                ]
+            } else {
+                &["shortcut", "keybinding", "keyboard"]
+            };
+            for query in queries {
+                search(query, cx);
+                assert!(listed(cx), "{language:?} {translation} {query}");
+                search("zzzz", cx);
+                assert!(!listed(cx), "{language:?} {translation} {query}");
+            }
+            // Cleared, the page the search led to is shown whole again.
+            search("shortcut", cx);
+            search("", cx);
+            assert!(listed(cx), "{language:?} {translation}");
+        }
     }
 }

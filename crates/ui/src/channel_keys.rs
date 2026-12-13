@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 
 use cayenchat_irc_core::{ConnectionConfig, valid_channel_key};
-use cayenchat_model::{NetworkId, names::CaseMapping};
+use cayenchat_model::{NetworkId, names::NameRule};
 use cayenchat_storage::{CredentialStore, Secret, SecretKey, ServerProfile};
 use gpui::{prelude::*, *};
 
@@ -330,7 +330,7 @@ impl ChatWindow {
     /// yet can be shown, and a 475 for it asks for the key. `stale` says a
     /// saved key was sent.
     pub(crate) fn note_join(&mut self, network: NetworkId, channel: &str, stale: bool) {
-        let casemapping = self.state.casemapping(network);
+        let casemapping = self.state.name_rule(network);
         let folded = casemapping.fold(channel);
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
@@ -378,7 +378,7 @@ impl ChatWindow {
 
     /// Takes the tracked JOIN of `channel`, if there is one.
     fn take_key_join(&mut self, network: NetworkId, channel: &str) -> Option<KeyJoin> {
-        let casemapping = self.state.casemapping(network);
+        let casemapping = self.state.name_rule(network);
         let folded = casemapping.fold(channel);
         let session = self.sessions.get_mut(&network)?;
         let index = session
@@ -389,7 +389,7 @@ impl ChatWindow {
     }
 
     fn key_prompt_index(&self, network: NetworkId, channel: &str) -> Option<usize> {
-        let casemapping = self.state.casemapping(network);
+        let casemapping = self.state.name_rule(network);
         self.key_prompts.iter().position(|prompt| {
             prompt.network == network && same_channel(casemapping, &prompt.channel, channel)
         })
@@ -883,7 +883,7 @@ impl ChatWindow {
 
     /// Keeps the configuration reconnects reuse in step with the store.
     fn sync_config_key(&mut self, network: NetworkId, channel: &str, key: Option<String>) {
-        let casemapping = self.state.casemapping(network);
+        let casemapping = self.state.name_rule(network);
         let Some(config) = self
             .sessions
             .get_mut(&network)
@@ -944,7 +944,7 @@ impl ChatWindow {
         };
         match sent {
             Ok(()) => {
-                let casemapping = self.state.casemapping(network);
+                let casemapping = self.state.name_rule(network);
                 if let Some(session) = self.sessions.get_mut(&network) {
                     if session.pending_joins.len() >= 32 {
                         session.pending_joins.clear();
@@ -1148,7 +1148,7 @@ fn track(session: &mut ServerSession, join: KeyJoin) {
     }
 }
 
-fn same_channel(casemapping: CaseMapping, a: &str, b: &str) -> bool {
+fn same_channel(casemapping: NameRule, a: &str, b: &str) -> bool {
     casemapping.fold(a) == casemapping.fold(b)
 }
 

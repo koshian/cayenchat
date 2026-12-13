@@ -225,7 +225,7 @@ fn stage_notes_of_a_lost_registered_connection_stay_with_diagnostics_off(
         let network = NetworkId(1);
         assert!(!chat.debug_enabled);
         chat.state
-            .set_status(network, cayenchat_app::ConnectionStatus::Registered);
+            .set_status(network, cayenchat_app::ConnectionStatus::Online);
         chat.handle_events(
             network,
             vec![
