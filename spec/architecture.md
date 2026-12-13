@@ -985,9 +985,11 @@ outside closes it, and it is closed by any other menu, a prompt or a change of
 selection.
 The core merges WHOIS numerics (311–319, 330, 301 while pending, and other
 WHOIS-only lines) per nickname and emits one `Whois` event at end-of-WHOIS (318).
-Unfinished replies keep at most 256 KiB of those other lines (`extra`) across
-the connection; a line that does not fit is left out of the reply, which still
-completes. The raw lines still reach the server log. Each 319 entry keeps the server's text
+Unfinished replies keep at most 256 KiB of channel-entry bytes and, separately,
+256 KiB of those other lines (`extra`) across the connection; an entry or line
+that exceeds the remaining budget is skipped, while 318 still completes and
+emits the collected reply. The raw lines still reach the server log. Each 319
+entry keeps the server's text
 for display and carries the channel to join (`WhoisChannel`), read in the core by
 the connection's `PREFIX` and `CHANTYPES`: only `PREFIX` symbols are removed, and
 as `+` and `&` can be both a rank and a channel type, as many as still leave a

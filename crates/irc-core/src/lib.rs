@@ -122,6 +122,8 @@ const ALIVE_CHECK_FAILED: &str = "No response from the server after waking from 
 /// hostile server cannot grow memory by never finishing them.
 const MAX_PENDING_WHOIS: usize = 32;
 const MAX_WHOIS_ITEMS: usize = 512;
+/// Total WHOIS channel-entry bytes retained in unfinished replies per connection.
+const MAX_WHOIS_CHANNEL_BYTES: usize = 256 * 1024;
 /// Total bytes of `WhoisInfo::extra` kept in unfinished replies per connection.
 const MAX_WHOIS_EXTRA_BYTES: usize = 256 * 1024;
 /// The realname sent in `USER` when none is configured; with a shared peer
@@ -5137,6 +5139,8 @@ impl RosterTracker {
 #[derive(Default)]
 struct WhoisCollector {
     pending: HashMap<String, WhoisInfo>,
+    /// Bytes of channel entries held by `pending`.
+    channel_bytes: usize,
     /// Bytes of `extra` held by `pending`.
     extra_bytes: usize,
 }
@@ -5156,6 +5160,12 @@ impl WhoisCollector {
                 nickname: nickname.clone(),
                 ..Default::default()
             });
+            self.channel_bytes = self.channel_bytes.saturating_sub(
+                info.channels
+                    .iter()
+                    .map(|channel| channel.entry.len())
+                    .sum(),
+            );
             self.extra_bytes -= info.extra.iter().map(String::len).sum::<usize>();
             return Some(info);
         }
@@ -5199,12 +5209,17 @@ impl WhoisCollector {
             }
             319 => {
                 if let Some(list) = args.last() {
-                    let room = MAX_WHOIS_ITEMS.saturating_sub(info.channels.len());
-                    info.channels.extend(
-                        list.split_whitespace()
-                            .take(room)
-                            .map(|entry| WhoisChannel::read(entry, isupport)),
-                    );
+                    for entry in list.split_whitespace() {
+                        if info.channels.len() >= MAX_WHOIS_ITEMS {
+                            break;
+                        }
+                        let bytes = entry.len();
+                        if bytes > MAX_WHOIS_CHANNEL_BYTES.saturating_sub(self.channel_bytes) {
+                            continue;
+                        }
+                        info.channels.push(WhoisChannel::read(entry, isupport));
+                        self.channel_bytes += bytes;
+                    }
                 }
             }
             330 => info.account = arg(2),
