@@ -367,36 +367,85 @@ fn peer_user(stream: &UnixStream) -> io::Result<libc::uid_t> {
     Ok(user)
 }
 
-/// [`connect`] to a server that runs as `user`; any other gets nothing.
+/// Whether `user`, as the system reports a peer, can only mean that user.
+/// Linux reports a peer whose id has no mapping in our user namespace as the
+/// overflow id, so where we run as that id it names anybody, unless the
+/// namespace maps every id. What cannot be read counts as ambiguous.
+///
+/// `overflow` is read after the peer query and assumed unchanged in between:
+/// only the host's root can change it, and that root can read the text anyway.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn names_one_user(user: libc::uid_t, overflow: Option<&str>, uid_map: Option<&str>) -> bool {
+    let Some(Ok(overflow)) = overflow.map(|id| id.trim().parse::<libc::uid_t>()) else {
+        return false;
+    };
+    user != overflow
+        || uid_map.is_some_and(|map| map.split_whitespace().eq(["0", "0", "4294967295"]))
+}
+
+/// Whether the server of `stream` is known to run as `user`.
+fn served_by(stream: &UnixStream, user: libc::uid_t) -> io::Result<bool> {
+    let same = peer_user(stream)? == user;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let same = same && {
+        let read = |path| fs::read_to_string(path).ok();
+        names_one_user(
+            user,
+            read("/proc/sys/kernel/overflowuid").as_deref(),
+            read("/proc/self/uid_map").as_deref(),
+        )
+    };
+    Ok(same)
+}
+
+/// Connects to a server that runs as `user`; any other gets nothing.
 pub(crate) fn connect_to_user(
     path: &Path,
     deadline: Instant,
     user: libc::uid_t,
 ) -> io::Result<Box<dyn Duplex>> {
     let stream = connect_until(path, deadline)?;
-    if peer_user(&stream)? != user {
+    if !served_by(&stream, user)? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "the socket is not served by this user",
         ));
     }
-    ready(stream)
-}
-
-/// [`connect`] to a server of this user only: in a shared place (`/tmp`, for a
-/// path too long for a socket address) somebody else could be listening.
-pub(crate) fn connect_own_user(path: &Path, deadline: Instant) -> io::Result<Box<dyn Duplex>> {
-    // SAFETY: geteuid has no preconditions.
-    connect_to_user(path, deadline, unsafe { libc::geteuid() })
-}
-
-pub(crate) fn connect(path: &Path, deadline: Instant) -> io::Result<Box<dyn Duplex>> {
-    ready(connect_until(path, deadline)?)
-}
-
-fn ready(stream: UnixStream) -> io::Result<Box<dyn Duplex>> {
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     // The answer waits for the translation: the caller's watchdog ends the
     // call at the deadline.
     Ok(Box::new(stream))
+}
+
+/// Connects to a server of this user only: the path alone does not say who
+/// listens there, least of all in a shared place (`/tmp`, for a path too long
+/// for a socket address).
+pub(crate) fn connect(path: &Path, deadline: Instant) -> io::Result<Box<dyn Duplex>> {
+    // SAFETY: geteuid has no preconditions.
+    connect_to_user(path, deadline, unsafe { libc::geteuid() })
+}
+
+pub(crate) use connect as connect_own_user;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod tests {
+    use super::names_one_user;
+
+    #[test]
+    fn the_overflow_id_names_nobody_where_ids_are_unmapped() {
+        let all = Some("         0          0 4294967295\n");
+        let some = Some("65534 1000 1\n");
+        let overflow = Some("65534\n");
+        // An unmapped peer is reported as our own id here.
+        assert!(!names_one_user(65534, overflow, some));
+        assert!(!names_one_user(65534, overflow, Some("")));
+        // Another overflow id than the default one.
+        assert!(!names_one_user(1000, Some("1000\n"), some));
+        // Nothing is unmapped, or the id is not the overflow id.
+        assert!(names_one_user(65534, overflow, all));
+        assert!(names_one_user(1000, overflow, some));
+        // Unknown counts as ambiguous.
+        assert!(!names_one_user(1000, None, all));
+        assert!(!names_one_user(65534, overflow, None));
+    }
 }
