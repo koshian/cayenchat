@@ -247,8 +247,9 @@ impl WhoisWindow {
     fn channel_selector(&self, cx: &mut Context<Self>) -> Div {
         let theme = crate::theme::current(cx);
         let index = self.selected_channel.min(self.info.channels.len() - 1);
-        let entry = self.info.channels[index].clone();
-        let channel = channel_name(&entry).to_owned();
+        let selected = &self.info.channels[index];
+        let entry = selected.entry().to_owned();
+        let channel = selected.name().to_owned();
         let action = if self.joined.contains(&channel) {
             div()
                 .flex_shrink_0()
@@ -309,8 +310,8 @@ impl WhoisWindow {
                 .border_1()
                 .border_t_0()
                 .border_color(theme.border);
-            for (option, entry) in self.info.channels.iter().enumerate() {
-                let joined = self.joined.contains(channel_name(entry));
+            for (option, listed) in self.info.channels.iter().enumerate() {
+                let joined = self.joined.contains(listed.name());
                 menu = menu.child(
                     div()
                         .id(("whois-channel-option", option))
@@ -326,7 +327,7 @@ impl WhoisWindow {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .child(display::neutralize_bidi(entry).into_owned()),
+                                .child(display::neutralize_bidi(listed.entry()).into_owned()),
                         )
                         .when(joined, |d| {
                             d.child(
@@ -358,19 +359,6 @@ impl WhoisWindow {
 /// The window title, at open and on every refresh: the nickname as drawn.
 fn window_title(info: &WhoisInfo) -> String {
     display::neutralize_bidi(&info.nickname).into_owned()
-}
-
-/// Strips the membership prefix a 319 reply puts before each channel.
-fn channel_name(entry: &str) -> &str {
-    let mut name = entry;
-    loop {
-        let mut chars = name.chars();
-        match (chars.next(), chars.next()) {
-            (Some('~' | '@' | '%' | '+'), Some(_)) => name = &name[1..],
-            (Some('&' | '!'), Some('#' | '&' | '!')) => name = &name[1..],
-            _ => return name,
-        }
-    }
 }
 
 fn idle_text(seconds: u64) -> String {
@@ -630,9 +618,7 @@ pub fn slot_contents<D>(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        WhoisInfo, channel_name, idle_text, same_arc, slot_contents, swap_avatar, window_title,
-    };
+    use super::{WhoisInfo, idle_text, same_arc, slot_contents, swap_avatar, window_title};
     use crate::avatars::Shown;
     use gpui::RenderImage;
     use std::sync::Arc;
@@ -693,24 +679,6 @@ mod tests {
         assert!(swap_avatar(&mut current, &mut retired, None));
         assert!(Arc::ptr_eq(&retired[1], &b));
         assert!(current.is_none());
-    }
-
-    #[test]
-    fn strips_membership_prefixes_but_keeps_channel_prefixes() {
-        assert_eq!(
-            channel_name("@#えふわん721@irc:*.jp"),
-            "#えふわん721@irc:*.jp"
-        );
-        assert_eq!(channel_name("@+#test"), "#test");
-        assert_eq!(channel_name("&#test"), "#test");
-        assert_eq!(channel_name("&local"), "&local");
-        assert_eq!(channel_name("@&local"), "&local");
-        assert_eq!(channel_name("#plain"), "#plain");
-        assert_eq!(channel_name("!ABCDEtest"), "!ABCDEtest");
-        assert_eq!(channel_name("@!ABCDEtest"), "!ABCDEtest");
-        assert_eq!(channel_name("@+!ABCDE日本語"), "!ABCDE日本語");
-        assert_eq!(channel_name("&!ABCDEtest"), "!ABCDEtest");
-        assert_eq!(channel_name("!#test"), "#test");
     }
 
     #[test]

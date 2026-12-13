@@ -985,7 +985,12 @@ outside closes it, and it is closed by any other menu, a prompt or a change of
 selection.
 The core merges WHOIS numerics (311–319, 330, 301 while pending, and other
 WHOIS-only lines) per nickname and emits one `Whois` event at end-of-WHOIS (318);
-the raw lines still reach the server log. The UI opens a separate WHOIS window
+the raw lines still reach the server log. Each 319 entry keeps the server's text
+for display and carries the channel to join (`WhoisChannel`), read in the core by
+the connection's `PREFIX` and `CHANTYPES`: only `PREFIX` symbols are removed, and
+as `+` and `&` can be both a rank and a channel type, as many as still leave a
+channel (`+review` stays itself where `+` is a channel type, `++review` is a
+voiced `+review`). The UI opens a separate WHOIS window
 only for nicknames this client requested, because a bouncer such as Tiarra relays
 replies to every attached client; an open window for the same nick is updated and
 raised instead. The window offers private message, a channel dropdown with join for the selected
@@ -3323,7 +3328,7 @@ Each item is its own task; the order is the suggested one.
    owns the ISUPPORT values and passes them to the modules per call;
    `CaseMapping` is reported by an event (the five modules that key state by it
    keep a copy only to re-key) and `CHANTYPES` is shared with the `Connection`
-   handle. `whois.rs` still strips the fixed `~@%+` and `&!`.
+   handle.
 5. **Vendored crates.** `vendor/gpui-pre*`, `vendor/irc-proto` and
    `vendor/zed-xim` cost a merge on every upstream update. Check the
    switch-back conditions in `vendor/README.md` when updating dependencies.
