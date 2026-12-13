@@ -99,11 +99,15 @@ pub(super) struct Listener {
 }
 
 /// The name of the mutex that stands for the pipe at `path`, in the namespace
-/// all sessions of the machine share, as pipe names are.
+/// all sessions of the machine share, as pipe names are. Pipe names ignore
+/// case and mutex names do not, so it is made of one spelling.
 fn lock_name(path: &Path) -> Vec<u16> {
     let path = path.to_string_lossy();
     let name = path.rsplit('\\').next().unwrap_or_default();
-    wide(&format!(r"Global\cayenchat-lock-{name}"))
+    wide(&format!(
+        r"Global\cayenchat-lock-{}",
+        name.to_ascii_lowercase()
+    ))
 }
 
 /// Creates the mutex, owner only; fails when another server holds it. Only its
@@ -215,7 +219,24 @@ fn current_user() -> io::Result<TokenUserBuffer> {
 
 /// The prefix of the pipe name with this user's SID (`S-1-5-…`, which holds
 /// only letters, digits and `-`), and the SID.
+///
+/// The prefix is `\\.\pipe\<name>`, the name ASCII and with no separator:
+/// another way to write one pipe (`//./pipe/`, letters outside ASCII that
+/// differ in case) could stand for another lock.
 fn pipe_name(prefix: &Path) -> io::Result<(PathBuf, String)> {
+    const ROOT: &str = r"\\.\pipe\";
+    let plain = prefix
+        .to_str()
+        .and_then(|prefix| prefix.split_at_checked(ROOT.len()))
+        .is_some_and(|(root, name)| {
+            root.eq_ignore_ascii_case(ROOT)
+                && !name.is_empty()
+                && name.is_ascii()
+                && !name.contains(['\\', '/'])
+        });
+    if !plain {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let user = current_user()?;
     unsafe {
         let mut text: *mut u16 = ptr::null_mut();
