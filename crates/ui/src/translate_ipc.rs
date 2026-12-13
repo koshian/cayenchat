@@ -7,6 +7,10 @@
 //! and waits for the answer; the window answers from the same translator, with
 //! the same queue and limits, as the rest of the translation (the model's
 //! input is the text of the request and nothing else).
+//!
+//! `cayenslate` asks here for its translation window (`--panel`). It translates
+//! through the daemon itself (D125); `translate` is still answered for a
+//! command of an earlier version.
 
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -19,6 +23,7 @@ use futures_util::StreamExt;
 use gpui::*;
 
 use crate::ChatWindow;
+use crate::translate_daemon;
 use crate::translation::Use;
 
 pub(crate) type Answer = mpsc::Sender<Result<String, Reason>>;
@@ -196,7 +201,7 @@ impl ChatWindow {
                 Reason::Disabled
             } else if self.translation.server().is_some() {
                 Reason::Server
-            } else if cayenchat_translate::engine_available() {
+            } else if translate_daemon::available() {
                 Reason::NoModel
             } else {
                 Reason::Unavailable

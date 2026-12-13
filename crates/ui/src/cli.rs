@@ -1,22 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! `cayenchat translate` and `cayenslate` (#1179): translate text through the
-//! running CayenChat, which holds the model. This process loads no model, no
-//! GPUI and no credentials; it reads the text and hands it to the socket.
+//! `cayenchat translate` and `cayenslate` (#1179): translate text with the
+//! translation of CayenChat's settings. This process loads no model and no
+//! GPUI.
 //!
 //! Without `--panel` it reads standard input to the end and writes the
-//! translation to standard output. With `--panel` it asks CayenChat to open
-//! its translation window with the text and prints nothing. When CayenChat
-//! cannot translate (not running, translation off, no model) it says why on
-//! standard error and exits with a non-zero status.
+//! translation to standard output, asking the shared daemon (D125) or the
+//! external server of the settings; CayenChat need not be running. With
+//! `--panel` it asks the running CayenChat to open its translation window with
+//! the text and prints nothing. When it cannot (translation off, no model,
+//! for `--panel` no CayenChat) it says why on standard error and exits with a
+//! non-zero status. The only credential it reads is the API key of the
+//! external server, when one is saved for it.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::Path;
 
 use cayenchat_model::display;
-use cayenchat_storage::TranslationTarget;
+use cayenchat_storage::{CredentialStore, Experimental, SecretKey, Settings, TranslationTarget};
 use cayenchat_translate::ipc;
-use cayenchat_translate::{Language, MAX_INPUT_BYTES, ModelId, Request};
+use cayenchat_translate::{CancelToken, Error, Language, MAX_INPUT_BYTES, ModelId, Request};
+
+use crate::translate_daemon;
+use crate::translation::{self, Server};
 
 /// The name the command is also known by, as a link or a copy of the
 /// executable (like `vi` and `view`).
@@ -51,8 +57,8 @@ struct Options {
     /// `Some(None)` is `--from auto`.
     from: Option<Option<Language>>,
     to: Option<Language>,
-    /// `None`: CayenChat chooses (the default model of its settings, or with
-    /// `--panel` the one of the translation window).
+    /// `None`: the default model of CayenChat's settings, or with `--panel`
+    /// the one of its translation window.
     model: Option<ModelId>,
     panel: bool,
 }
@@ -61,9 +67,10 @@ const USAGE: &str = "\
 Usage: cayenslate [--from LANG] [--to LANG] [--model MODEL] [--panel]
        cayenchat translate [--from LANG] [--to LANG] [--model MODEL] [--panel]
 
-Translates the text read from standard input with the running CayenChat and
-writes the translation to standard output. CayenChat must be running with
-its experimental translation switched on and the model downloaded.
+Translates the text read from standard input and writes the translation to
+standard output. CayenChat's experimental translation must be switched on in
+its settings, with the model downloaded or an external server set up.
+CayenChat itself need not be running, except for --panel.
 
 Options:
   -f, --from LANG   language of the text: a code such as ja, en, zh-hans, or
@@ -209,10 +216,62 @@ fn read_text(input: &mut impl Read) -> Result<String, String> {
     Ok(text)
 }
 
+/// [`translate_by`] with the saved settings.
+fn translate_with_settings(request: Request) -> Result<String, String> {
+    let settings = cayenchat_storage::load()
+        .map_err(|error| format!("could not read CayenChat's settings: {error}"))?
+        .unwrap_or_default();
+    translate_by(&settings, request)
+}
+
+/// Translates `request` with the backend `settings` choose, the daemon or the
+/// external server, through the same translator as the app's.
+fn translate_by(settings: &Settings, request: Request) -> Result<String, String> {
+    let experimental: &Experimental = &settings.experimental;
+    // The daemon cannot see the switch, so each of its clients honors it
+    // (D102, D125).
+    if !experimental.translation {
+        return Err("the translation is switched off in CayenChat's settings".into());
+    }
+    let server = Server::of(experimental);
+    if server.as_ref().is_some_and(|server| !server.is_set_up()) {
+        return Err("the translation server is not set up in CayenChat's settings".into());
+    }
+    if server.is_none() && !translate_daemon::available() {
+        return Err(Error::Unavailable.to_string());
+    }
+    let backend = settings.credential_backend;
+    let read_key = move |_: &CancelToken| {
+        CredentialStore::open(backend)
+            .get(&SecretKey::TranslationServerKey)
+            .map_err(|_| Error::Server)
+    };
+    let translator = translation::backend_translator(server.as_ref(), read_key)
+        .ok_or("could not find the translation daemon's directories")?;
+    translator.set_device(translation::engine_device(experimental.translation_device));
+    let request = Request {
+        model: request
+            .model
+            .or(Some(translation::model_id(experimental.translation_model))),
+        ..request
+    };
+    let (done, result) = std::sync::mpsc::channel();
+    translator
+        .submit(request, CancelToken::new(), move |translated| {
+            let _ = done.send(translated);
+        })
+        .map_err(|error| error.to_string())?;
+    result
+        .recv()
+        .map_err(|_| "the translation stopped unexpectedly".to_owned())?
+        .map_err(|error| error.to_string())
+}
+
 /// Runs the command; the result is the exit status.
 pub fn run(
     args: &[OsString],
     defaults: impl FnOnce() -> Defaults,
+    translate: impl FnOnce(Request) -> Result<String, String>,
     socket: &Result<std::path::PathBuf, String>,
     input: &mut impl Read,
     out: &mut impl Write,
@@ -245,10 +304,6 @@ pub fn run(
         Ok(text) => text,
         Err(message) => return fail(err, EXIT_FAILURE, &message),
     };
-    let path = match socket {
-        Ok(path) => path,
-        Err(message) => return fail(err, EXIT_FAILURE, message),
-    };
     let request = Request {
         text,
         source: from,
@@ -256,12 +311,16 @@ pub fn run(
         model: options.model,
     };
     if options.panel {
+        let path = match socket {
+            Ok(path) => path,
+            Err(message) => return fail(err, EXIT_FAILURE, message),
+        };
         return match ipc::open_panel(path, &request) {
             Ok(()) => 0,
             Err(error) => fail(err, EXIT_FAILURE, &error.to_string()),
         };
     }
-    match ipc::translate(path, &request) {
+    match translate(request) {
         Ok(translation) => {
             // The answer is the model's: control characters (escape
             // sequences) and bidirectional controls do not reach the terminal.
@@ -271,18 +330,20 @@ pub fn run(
                 Err(error) => fail(err, EXIT_FAILURE, &format!("could not write: {error}")),
             }
         }
-        Err(error) => fail(err, EXIT_FAILURE, &error.to_string()),
+        // The daemon's or a server's words may carry anything.
+        Err(message) => fail(err, EXIT_FAILURE, &display::terminal_text(&message)),
     }
 }
 
-/// The process entry of the command: the real standard streams and the
-/// socket of this user.
+/// The process entry of the command: the real standard streams, and the
+/// daemon and the socket of this user.
 pub fn main(args: &[OsString]) -> i32 {
     #[cfg(windows)]
     attach_console();
     run(
         args,
         Defaults::from_settings,
+        translate_with_settings,
         &cayenchat_storage::translation_ipc_path(),
         &mut std::io::stdin().lock(),
         &mut std::io::stdout().lock(),

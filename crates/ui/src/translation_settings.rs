@@ -26,7 +26,7 @@ use cayenchat_storage::{CredentialError, SecretKey, TranslationBackend};
 use cayenchat_translate::download::{self, DownloadError, Phase, Progress};
 use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
 use cayenchat_translate::openai::{self, ServerUrlError};
-use cayenchat_translate::{CancelToken, ModelId, engine_available};
+use cayenchat_translate::{CancelToken, ModelId};
 use futures_util::StreamExt;
 use gpui::{prelude::*, *};
 use gpui_component::setting::{NumberFieldOptions, SettingField, SettingItem};
@@ -37,6 +37,7 @@ use crate::{
     secrets, settings_file,
     settings_kit::{EnglishSearch as _, element_item, field_item},
     settings_theme::{self, switch_field},
+    translate_daemon,
     translation::{model_id, model_key, model_setting, models_on_disk},
 };
 
@@ -543,7 +544,7 @@ impl SettingsWindow {
             items.push(self.command_item(this));
             return items;
         }
-        if !engine_available() {
+        if !translate_daemon::available() {
             items.push(element_item(this, |this, _, cx| {
                 div()
                     .text_color(settings_theme::palette(cx).text_secondary)
@@ -1545,9 +1546,6 @@ mod tests {
     fn the_other_settings_are_shown_only_with_a_model(cx: &mut TestAppContext) {
         use crate::settings_window::SettingsTab;
         let (form, cx) = open_without_models(cx, M::Plamo0_8b, true);
-        if !super::engine_available() {
-            return;
-        }
         form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
         cx.run_until_parked();
         let rows = |form: &Entity<SettingsWindow>, cx: &mut VisualTestContext| {
@@ -1575,9 +1573,6 @@ mod tests {
     fn the_device_and_where_the_model_runs_are_shown_with_a_model(cx: &mut TestAppContext) {
         use crate::settings_window::SettingsTab;
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, true);
-        if !super::engine_available() {
-            return;
-        }
         form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
         cx.run_until_parked();
         let rows = |form: &Entity<SettingsWindow>, cx: &mut VisualTestContext| {
@@ -1599,9 +1594,6 @@ mod tests {
         use cayenchat_storage::TranslationDevice;
         use cayenchat_translate::{Language, Request, Translator};
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, true);
-        if !super::engine_available() {
-            return;
-        }
         // A model loaded on the CPU, before any choice.
         let owner = form.read_with(cx, |form, _| form.owner);
         let (done, loaded) = std::sync::mpsc::channel();
@@ -1645,9 +1637,6 @@ mod tests {
     fn the_question_opens_below_its_model_and_moves_to_another(cx: &mut TestAppContext) {
         use crate::settings_window::SettingsTab;
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
-        if !super::engine_available() {
-            return;
-        }
         form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
         cx.run_until_parked();
         crate::support::scroll_settings_to(cx, "translation-model-download-31b");
@@ -1674,9 +1663,6 @@ mod tests {
         use crate::settings_window::SettingsTab;
         use gpui::Modifiers;
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
-        if !super::engine_available() {
-            return;
-        }
         form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
         cx.run_until_parked();
         form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo2b, cx));
@@ -1799,19 +1785,17 @@ mod tests {
             ));
         });
         assert!(partial.exists());
-        if super::engine_available() {
-            crate::support::scroll_settings_to(cx, "translation-model-download-2b");
-            let button = cx.debug_bounds("translation-model-download-2b").unwrap();
-            cx.simulate_click(button.center(), Modifiers::default());
-            cx.run_until_parked();
-            form.read_with(cx, |form, _| {
-                assert_eq!(form.translation.consent, Some(model));
-                assert!(!matches!(
-                    form.translation.entry(model).state,
-                    Model::Downloading { .. }
-                ));
-            });
-        }
+        crate::support::scroll_settings_to(cx, "translation-model-download-2b");
+        let button = cx.debug_bounds("translation-model-download-2b").unwrap();
+        cx.simulate_click(button.center(), Modifiers::default());
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.translation.consent, Some(model));
+            assert!(!matches!(
+                form.translation.entry(model).state,
+                Model::Downloading { .. }
+            ));
+        });
         // The removal can be tried again once the other one is done.
         drop(lock);
         form.update(cx, |form, cx| form.remove_translation_model(model, cx));

@@ -102,11 +102,11 @@ futures-util.workspace = true
 zeroize = "1"
 
 [features]
-# Local translation of received messages (#1162, experimental): builds the
-# llama.cpp engine, which needs CMake and a C++ compiler, and takes the
-# llama-cpp-rs git dependency (D098). Without it the app builds and runs
-# everywhere and the Experimental tab says the build has no translation engine.
-translation = ["cayenchat-translate/llama"]
+# Local translation (#1162) no longer needs a feature here: the app asks the
+# daemon `cayenslated` (D125), whose `llama` feature builds the engine. This
+# one does nothing and is kept for the package builds that still name it
+# (#1528).
+translation = []
 # See cayenchat-storage's `test-build`; also marks the window title.
 test-build = ["cayenchat-storage/test-build"]
 # Measurement and GUI checks only: links to images.cayenchat.test are read

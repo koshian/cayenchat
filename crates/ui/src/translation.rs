@@ -13,7 +13,6 @@
 //! translation that was cancelled, pressed again or removed is dropped.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +34,7 @@ use crate::copy_helper;
 use crate::localization::Key as TextKey;
 use crate::theme::Theme;
 use crate::tooltip::TextTooltip;
+use crate::translate_daemon;
 
 /// The group of a message row: its button shows while the row is hovered.
 pub(crate) const ROW_GROUP: &str = "message-row";
@@ -261,8 +261,8 @@ pub(crate) fn model_key(model: ModelId) -> TextKey {
 
 pub(crate) struct Translations {
     enabled: bool,
-    /// The model files that are there. Whether the engine is in this build
-    /// is not part of it ([`cayenchat_translate::engine_available`]).
+    /// The model files that are there. Whether this install has the daemon is
+    /// not part of it ([`translate_daemon::available`]).
     installed: HashSet<ModelId>,
     /// The model of received messages, and of the uses that name none.
     model: ModelId,
@@ -488,23 +488,22 @@ impl Translations {
             .filter(|model| self.installed.contains(model) && !installed.contains(model))
             .collect();
         self.installed = installed;
-        if let Some(translator) = &self.translator {
-            for &model in &lost {
-                translator.release(model);
-            }
+        for &model in &lost {
+            self.release_then(model, || {});
         }
         lost
     }
 
     /// The model of `model`'s file is about to go: stops what uses it before
     /// the file is removed.
-    /// `done` is called once the model is dropped, at once when there is
-    /// nothing to wait for (#1201).
+    /// `done` is called once the daemon has let go of the model, which it may
+    /// hold for any client, or at once when there is nothing to wait for
+    /// (#1201).
     pub(crate) fn release_then(&self, model: ModelId, done: impl FnOnce() + Send + 'static) {
-        match &self.translator {
-            Some(translator) => translator.release_then(model, done),
-            None => done(),
+        if let Some(translator) = &self.translator {
+            translator.release(model);
         }
+        translate_daemon::release(model, done);
     }
 
     fn clear(&mut self) -> Vec<Key> {
@@ -664,7 +663,7 @@ impl Translations {
 
 /// The engine's device for a choice of the settings: both GPU choices ask for
 /// a GPU, which the worker replaces by the CPU when none can be used (D120).
-fn engine_device(choice: TranslationDevice) -> Device {
+pub(crate) fn engine_device(choice: TranslationDevice) -> Device {
     match choice {
         TranslationDevice::Cpu => Device::Cpu,
         TranslationDevice::Auto | TranslationDevice::Gpu => Device::Gpu,
@@ -716,12 +715,47 @@ fn key_for<'a>(secret: &'a Secret, url: &str) -> Option<&'a str> {
     (saved_for == url && !key.is_empty()).then_some(key)
 }
 
+/// The translator of the backend the settings choose, for the app and
+/// `cayenslate` alike: `server`, or the shared daemon (D125) with the model
+/// files of this user. `None` without the daemon. `read_key` reads the saved
+/// API key of the server.
+pub(crate) fn backend_translator(
+    server: Option<&Server>,
+    read_key: impl Fn(&CancelToken) -> Result<Option<Secret>, Error> + Send + 'static,
+) -> Option<Translator> {
+    match server {
+        Some(server) => Some(server_translator(server, read_key)),
+        None => translate_daemon::translator(),
+    }
+}
+
+/// Reads the saved API key through the app's store thread (D087).
+fn app_key_reader(cx: &App) -> impl Fn(&CancelToken) -> Result<Option<Secret>, Error> + use<> {
+    let reader = crate::secrets::Reader::new(cx);
+    move |cancel| {
+        let mut reading = reader.get(SecretKey::TranslationServerKey);
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            match reading.try_recv() {
+                Ok(Some(Ok(secret))) => return Ok(secret),
+                // The read failed, or the store thread is gone.
+                Ok(Some(Err(_))) | Err(_) => return Err(Error::Server),
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+}
+
 /// A translator for `server`. Without a key saved for its address, nothing
 /// is read from the store. With one, the key is read each time the worker
-/// connects, through the store thread (D087), so a failed read is tried
-/// again with the next request, and it is sent only if it was saved for this
-/// address.
-fn server_translator(server: &Server, cx: &App) -> Translator {
+/// connects, so a failed read is tried again with the next request, and it is
+/// sent only if it was saved for this address.
+fn server_translator(
+    server: &Server,
+    read_key: impl Fn(&CancelToken) -> Result<Option<Secret>, Error> + Send + 'static,
+) -> Translator {
     let sends_key = server.sends_key();
     let Server { url, model, .. } = server.clone();
     if !sends_key {
@@ -729,20 +763,8 @@ fn server_translator(server: &Server, cx: &App) -> Translator {
             Ok(openai::OpenAiBackend::new(&url, model.clone(), None))
         });
     }
-    let reader = crate::secrets::Reader::new(cx);
     Translator::external(move |cancel| {
-        let mut reading = reader.get(SecretKey::TranslationServerKey);
-        let secret = loop {
-            if cancel.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            match reading.try_recv() {
-                Ok(Some(Ok(secret))) => break secret,
-                // The read failed, or the store thread is gone.
-                Ok(Some(Err(_))) | Err(_) => return Err(Error::Server),
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            }
-        };
+        let secret = read_key(cancel)?;
         let key = secret
             .as_ref()
             .and_then(|secret| key_for(secret, &url))
@@ -752,18 +774,11 @@ fn server_translator(server: &Server, cx: &App) -> Translator {
 }
 
 impl ChatWindow {
-    pub(crate) fn translation_directory() -> Option<PathBuf> {
-        cayenchat_storage::translation_model_directory().ok()
-    }
-
     /// The shared translator of every use, for the backend of the settings.
     pub(crate) fn shared_translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>> {
         let mut changes = None;
         let translator = self.translation.translator(|server| {
-            let translator = match server {
-                Some(server) => server_translator(server, cx),
-                None => Translator::new(Self::translation_directory()?),
-            };
+            let translator = backend_translator(server, app_key_reader(cx))?;
             // Whatever the use that loads, drops or falls back the model, the
             // settings window shows it: one notice from the worker instead
             // of one redraw per use.
@@ -877,8 +892,8 @@ impl ChatWindow {
     }
 
     fn refresh_translation_model(&mut self) -> Vec<ModelId> {
-        // A build without an engine has no model that counts as there.
-        let installed = if cayenchat_translate::engine_available() {
+        // Without the daemon no model counts as there.
+        let installed = if translate_daemon::available() {
             models_on_disk()
         } else {
             HashSet::new()

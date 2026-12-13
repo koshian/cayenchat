@@ -22,6 +22,7 @@ use crate::input::TextInput;
 use crate::localization::{Key, Localizer};
 use crate::os_text::WindowOsText;
 use crate::theme::Theme;
+use crate::translate_daemon;
 use crate::translate_effect;
 use crate::translate_pair::{self, Host, Side, StatusKind, TranslatePair};
 use crate::translation::{self, Use};
@@ -180,7 +181,7 @@ impl TranslatePanel {
             None
         } else if server {
             Some(Key::TranslationServerNotSetUp)
-        } else if cayenchat_translate::engine_available() {
+        } else if translate_daemon::available() {
             Some(Key::TranslationErrorNoModel)
         } else {
             Some(Key::TranslationErrorUnavailable)

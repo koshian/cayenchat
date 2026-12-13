@@ -22,6 +22,86 @@ pub(crate) fn tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::tempdir()
 }
 
+/// A translation daemon served in this process with a fake translator, which
+/// the running test's translations reach.
+pub(crate) struct FakeDaemon {
+    directory: tempfile::TempDir,
+}
+
+impl FakeDaemon {
+    pub(crate) fn install(&self, model: cayenchat_translate::ModelId) {
+        put_model(self.directory.path(), model);
+    }
+}
+
+/// Puts a file of `model`'s size (sparse) in `directory`, which passes for
+/// the downloaded one until it is read.
+pub(crate) fn put_model(directory: &std::path::Path, model: cayenchat_translate::ModelId) {
+    let store = cayenchat_translate::model::ModelStore::for_model(directory, model);
+    std::fs::File::create(store.path())
+        .unwrap()
+        .set_len(model.spec().bytes)
+        .unwrap();
+    assert!(store.is_installed());
+}
+
+impl Drop for FakeDaemon {
+    fn drop(&mut self) {
+        crate::translate_daemon::set_daemon(None);
+    }
+}
+
+pub(crate) fn daemon(
+    translate: impl Fn(
+        &cayenchat_translate::Request,
+        &cayenchat_translate::CancelToken,
+    ) -> Result<String, cayenchat_translate::Error>
+    + Send
+    + Sync
+    + 'static,
+) -> FakeDaemon {
+    use cayenchat_translate::daemon::{Client, serve};
+
+    let directory = tempdir().unwrap();
+    #[cfg(unix)]
+    let endpoint = directory.path().join("d").join("daemon.sock");
+    #[cfg(windows)]
+    let endpoint = std::path::PathBuf::from(format!(
+        r"\\.\pipe\cayenslated-ui-test-{}",
+        directory.path().file_name().unwrap().to_string_lossy()
+    ));
+    let translator = cayenchat_translate::Translator::from_fn(translate);
+    let at = endpoint.clone();
+    std::thread::spawn(move || {
+        // Left to the end of the test run: it exits only when idle.
+        serve(&at, translator, std::time::Duration::from_secs(60)).unwrap();
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    // Until it listens: a client that finds nothing would start a program.
+    loop {
+        #[cfg(unix)]
+        let listening = std::os::unix::net::UnixStream::connect(&endpoint).is_ok();
+        #[cfg(windows)]
+        let listening = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&endpoint)
+            .is_ok();
+        if listening {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no daemon");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // Never started as a program: the thread above is the daemon.
+    let client = Client::new(endpoint, "/nonexistent/cayenslated", directory.path());
+    crate::translate_daemon::set_daemon(Some((
+        std::sync::Arc::new(client),
+        directory.path().to_owned(),
+    )));
+    FakeDaemon { directory }
+}
+
 /// Installs the globals every UI test needs: the in-memory secret store and
 /// the Light theme (in this order).
 pub(crate) fn install_test_globals(cx: &mut gpui::TestAppContext) {

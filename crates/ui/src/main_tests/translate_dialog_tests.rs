@@ -1693,12 +1693,7 @@ fn a_text_from_outside_is_checked_against_the_model_it_is_translated_with(cx: &m
         chat.translation
             .set_models(ModelId::Plamo0_8b, None, Some(ModelId::Plamo2b));
     });
-    // (A build without an engine says so instead.)
-    let missing = if cayenchat_translate::engine_available() {
-        Reason::NoModel
-    } else {
-        Reason::Unavailable
-    };
+    let missing = Reason::NoModel;
     ipc_answer(&chat, Command::Panel(ipc_request("一つ目")), cx).unwrap();
     let panel = chat.read_with(cx, |chat, _| chat.translate_panel).unwrap();
     settle_panel(panel, cx);
@@ -1796,13 +1791,7 @@ fn a_model_that_is_not_downloaded_is_refused_not_replaced(cx: &mut TestAppContex
         Command::Translate(asked.clone()),
         Command::Panel(asked.clone()),
     ] {
-        // (A build without an engine says so instead.)
-        let reason = if cayenchat_translate::engine_available() {
-            Reason::NoModel
-        } else {
-            Reason::Unavailable
-        };
-        assert_eq!(ipc_answer(&chat, command, cx), Err(reason));
+        assert_eq!(ipc_answer(&chat, command, cx), Err(Reason::NoModel));
     }
     assert!(recorded(&models).is_empty());
     assert_eq!(
@@ -2336,8 +2325,56 @@ fn switching_back_to_this_computer_uses_the_local_model_again(cx: &mut TestAppCo
     // The default model is not downloaded here: the local path says so
     // instead of asking the server.
     let answer = ipc_answer(&chat, Command::Translate(ipc_request("二")), cx);
-    assert!(matches!(answer, Err(Reason::NoModel | Reason::Unavailable)));
+    // Without a daemon here there is no translator at all.
+    assert_eq!(answer, Err(Reason::NoModel));
     assert_eq!(server.count(), 1);
+}
+
+/// A chat window with the translation on and the local model, which only a
+/// daemon can run.
+fn open_local_chat(cx: &mut TestAppContext) -> (Entity<ChatWindow>, &mut VisualTestContext) {
+    let mut settings = settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off);
+    settings.experimental.translation = true;
+    // The translator's thread tells the window when the device changes.
+    cx.executor().allow_parking();
+    let (chat, cx) = crate::support::window(&settings, cx);
+    chat.update(cx, |chat, _| chat.translation.force_ready());
+    (chat, cx)
+}
+
+#[gpui::test]
+fn the_local_model_is_asked_of_the_daemon_and_says_where_it_ran(cx: &mut TestAppContext) {
+    use crate::translation::DeviceStatus;
+    use cayenchat_translate::ipc::Command;
+    let daemon = crate::support::daemon(|_, _| Ok("&amp;amp; done".into()));
+    daemon.install(ModelId::default());
+    let (chat, cx) = open_local_chat(cx);
+    let answer = ipc_answer(&chat, Command::Translate(ipc_request("x")), cx);
+    // Character references become text once, in the daemon (#1175).
+    assert_eq!(answer.as_deref(), Ok("&amp; done"));
+    chat.read_with(cx, |chat, _| {
+        assert_eq!(chat.translation.device_status(), DeviceStatus::Cpu);
+    });
+}
+
+#[gpui::test]
+fn a_daemon_that_cannot_be_started_is_a_failed_translation(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::{Command, Reason};
+    let directory = crate::support::tempdir().unwrap();
+    #[cfg(unix)]
+    let endpoint = directory.path().join("d").join("daemon.sock");
+    #[cfg(windows)]
+    let endpoint = std::path::PathBuf::from(r"\\.\pipe\cayenslated-ui-test-nobody");
+    let program = directory.path().join("no-such-daemon");
+    let client = cayenchat_translate::daemon::Client::new(endpoint, program, directory.path());
+    crate::translate_daemon::set_daemon(Some((Arc::new(client), directory.path().to_owned())));
+    crate::support::put_model(directory.path(), ModelId::default());
+    let (chat, cx) = open_local_chat(cx);
+    for _ in 0..2 {
+        let answer = ipc_answer(&chat, Command::Translate(ipc_request("x")), cx);
+        assert_eq!(answer, Err(Reason::Engine));
+    }
+    crate::translate_daemon::set_daemon(None);
 }
 
 #[gpui::test]
