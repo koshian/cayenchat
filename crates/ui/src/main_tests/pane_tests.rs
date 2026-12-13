@@ -1598,12 +1598,16 @@ fn requested_history_is_inserted_quietly_before_newer_lines(cx: &mut TestAppCont
         // one was notified.
         let (live, older) = (b.messages[0].sequence, b.messages[1].sequence);
         let id = b.id;
-        chat.state
-            .dispatch(cayenchat_app::Command::NextNotifiedMessage);
-        assert_eq!(chat.state.take_reveal(), Some((id, live)));
-        chat.state
-            .dispatch(cayenchat_app::Command::NextNotifiedMessage);
-        assert_eq!(chat.state.take_reveal(), Some((id, older)));
+        for sequence in [live, older] {
+            assert_eq!(
+                chat.state
+                    .dispatch(cayenchat_app::Command::NextNotifiedMessage),
+                [cayenchat_app::commands::Effect::Reveal {
+                    conversation: id,
+                    sequence
+                }]
+            );
+        }
         let b = &chat.state.conversations()[1];
         // The combined log shows every line the conversation holds, history
         // included, in sequence order.

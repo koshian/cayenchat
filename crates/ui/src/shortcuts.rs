@@ -47,7 +47,7 @@ pub type Overrides = BTreeMap<String, String>;
 /// knowing (#546).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
-    Command(Command),
+    Command(Command<'static>),
     /// Scroll the channel log to its newest line.
     ScrollToLatest,
     /// Fold or open the heading of the selection (#943).
@@ -70,7 +70,7 @@ const fn action(
     id: &'static str,
     name: Key,
     hint: Key,
-    command: Command,
+    command: Command<'static>,
     defaults: &'static [&'static str],
 ) -> ShortcutAction {
     ShortcutAction {
@@ -429,7 +429,7 @@ mod tests {
 
     /// (key, command) of every navigation binding made; actions that are not
     /// commands have their own test.
-    fn navigation(overrides: &Overrides) -> Vec<(String, Command)> {
+    fn navigation(overrides: &Overrides) -> Vec<(String, Command<'static>)> {
         made(overrides)
             .iter()
             .filter_map(|binding| {

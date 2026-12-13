@@ -125,7 +125,7 @@ use cayenchat_app::{
     AppState, Command, ConnectionStatus, GroupId, HeadingMarks, Kind, LineKey, LineKind,
     MessageMeta, MoveTo, NetworkConfig, Parent, Selection,
     attachments::AttachmentFlow,
-    events::JoinSwitch,
+    commands::{Effect as CommandEffect, Refusal},
     notifications::{self, BurstLimiter, IncomingMessage, NotificationRules, Trigger},
     own_avatar::OwnAvatar,
     timeline::TimelineLine,
@@ -373,7 +373,7 @@ actions!(
 #[derive(Clone, PartialEq, gpui::Action)]
 #[action(namespace = cayenchat, no_json)]
 struct Navigate {
-    command: Command,
+    command: Command<'static>,
 }
 
 /// The passwords saved for the profile with Save in its settings or in the
@@ -2408,10 +2408,7 @@ impl ChatWindow {
     /// Moves a channel or private conversation within its server's tree
     /// group and remembers the order of channels.
     fn move_conversation(&mut self, id: ConversationId, to: MoveTo, cx: &mut Context<Self>) {
-        let Some(network) = self.state.move_conversation(id, to) else {
-            return;
-        };
-        self.save_channel_layout(Some(network), cx);
+        self.run_command(Command::MoveConversation { id, to }, cx);
     }
 
     /// Moves a server one place up or down the tree by reordering the saved
@@ -3958,17 +3955,23 @@ impl ChatWindow {
                         self.state.name_rule(menu.network),
                         &sender,
                     );
-                    if let Some(id) = self.state.private_conversation(
-                        menu.network,
-                        &key,
-                        &sender,
-                        cayenchat_app::Missing::Create,
-                    ) {
-                        self.ensure_inputs(cx);
-                        self.dispatch(Command::SelectChannel(id), window, cx);
-                    } else {
-                        let message = self.i18n.text(Key::PrivateConversationLimit);
-                        self.raise_error(Some(menu.network), message, notices::Origin::User, cx);
+                    for effect in self.state.dispatch(Command::OpenPrivate {
+                        network: menu.network,
+                        peer_key: &key,
+                        name: &sender,
+                    }) {
+                        if let CommandEffect::Select(id) = effect {
+                            self.ensure_inputs(cx);
+                            self.dispatch(Command::SelectChannel(id), window, cx);
+                        } else {
+                            let message = self.i18n.text(Key::PrivateConversationLimit);
+                            self.raise_error(
+                                Some(menu.network),
+                                message,
+                                notices::Origin::User,
+                                cx,
+                            );
+                        }
                     }
                 }
             }
@@ -4375,9 +4378,7 @@ impl ChatWindow {
         let Some(menu) = self.channel_menu.take() else {
             return;
         };
-        if self.state.close_private(menu.conversation) {
-            self.forget_conversations(&[menu.conversation]);
-        }
+        self.run_command(Command::ClosePrivate(menu.conversation), cx);
         cx.notify();
     }
 
@@ -4389,10 +4390,8 @@ impl ChatWindow {
         }
     }
 
-    /// A `/join` the user typed was sent: selects the channel once our JOIN
-    /// of it is confirmed (see [`JoinSwitch`]). A target already
-    /// joined gets no answer from the server, so it is selected now, unless
-    /// a later target of the command is still to be joined.
+    /// A `/join` the user typed was sent: its channel is selected once it is
+    /// joined.
     fn note_join_switch(
         &mut self,
         network: NetworkId,
@@ -4400,38 +4399,15 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if join_command_channels(command).is_empty() {
-            return;
-        }
-        let casemapping = self.state.name_rule(network);
-        let mut joined = None;
-        let mut waiting = std::collections::HashSet::new();
-        for channel in join_command_channels(command) {
-            match self
-                .state
-                .channel_id(network, channel)
-                .filter(|id| self.state.is_active_channel(*id))
-            {
-                Some(id) => {
-                    joined = Some(id);
-                    waiting.clear();
-                }
-                None => {
-                    waiting.insert(casemapping.fold(channel));
-                }
+        let channels = join_command_channels(command);
+        for effect in self.state.dispatch(Command::ExpectJoins {
+            network,
+            channels: &channels,
+        }) {
+            if let CommandEffect::Select(id) = effect {
+                self.dispatch(Command::SelectChannel(id), window, cx);
             }
         }
-        if let Some(id) = joined {
-            self.dispatch(Command::SelectChannel(id), window, cx);
-        }
-        let expected = self.state.selection();
-        self.state.set_join_switch(
-            network,
-            (!waiting.is_empty()).then_some(JoinSwitch {
-                channels: waiting,
-                expected,
-            }),
-        );
     }
 
     fn join_channel(
@@ -5577,37 +5553,52 @@ impl ChatWindow {
         self.member_menu = None;
         self.channel_menu = None;
         self.log_menu = None;
-        // Selecting clears the unread mark, so note it first (#545).
-        let unread_before: Vec<ConversationId> =
-            if self.unread_log_position == UnreadLogPosition::Latest {
-                self.state
-                    .conversations()
-                    .iter()
-                    .map(|conversation| conversation.id)
-                    .filter(|id| self.state.is_unread(*id))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        let selection_before = self.state.selection();
-        self.state.dispatch(command);
+        let effects = self.state.dispatch(command);
         self.log_selection = None;
         self.prompt_feedback = None;
-        if let Some((id, sequence)) = self.state.take_reveal() {
-            self.reveal_message(id, sequence, cx);
-        } else if let selection @ Selection::Channel(id) = self.state.selection()
-            && selection != selection_before
-            && unread_before.contains(&id)
-        {
-            self.sync_log_lists();
-            if let Some(list) = self.channel_log_lists.get(&selection) {
-                list.scroll_to_end();
-            }
+        for effect in effects {
+            self.carry_out(effect, cx);
         }
         self.update_title(window);
         cx.notify();
         // Redraw the pane contents together with the native title change.
         window.refresh();
+    }
+
+    /// Runs a command that leaves the window as it is (no focus or title to
+    /// follow). Whether it changed anything the host has to act on.
+    fn run_command(&mut self, command: Command<'_>, cx: &mut Context<Self>) -> bool {
+        let effects = self.state.dispatch(command);
+        let acted = !effects.is_empty();
+        for effect in effects {
+            self.carry_out(effect, cx);
+        }
+        acted
+    }
+
+    /// Carries out what `AppState::dispatch` leaves to the window.
+    fn carry_out(&mut self, effect: CommandEffect, cx: &mut Context<Self>) {
+        match effect {
+            CommandEffect::Reveal {
+                conversation,
+                sequence,
+            } => self.reveal_message(conversation, sequence, cx),
+            CommandEffect::OpenedUnread(id) => {
+                if self.unread_log_position == UnreadLogPosition::Latest {
+                    self.sync_log_lists();
+                    if let Some(list) = self.channel_log_lists.get(&Selection::Channel(id)) {
+                        list.scroll_to_end();
+                    }
+                }
+            }
+            CommandEffect::SaveLayout(network) => self.save_channel_layout(network, cx),
+            CommandEffect::Forget(id) => self.forget_conversations(&[id]),
+            // Only the commands whose callers hold the window or the draft
+            // answer with these, and they handle them there.
+            CommandEffect::Select(_)
+            | CommandEffect::SendMessage { .. }
+            | CommandEffect::Refused(_) => {}
+        }
     }
 
     /// Scrolls the selected conversation's log to the line `sequence` and
@@ -5928,16 +5919,30 @@ impl ChatWindow {
                 Err(self.i18n.text(Key::WaitRegistration))
             } else if text.starts_with('/') {
                 connection.send_command(text, selected.map(|channel| channel.name.as_str()))
-            } else if let Some(channel) = selected {
-                if !self.state.is_active_channel(channel.id) {
-                    Err(self.i18n.text(Key::WaitJoin))
-                } else if channel.is_private() {
-                    connection.send_private_message(&channel.name, text, notice)
-                } else {
-                    connection.send_message(&channel.name, text, notice)
-                }
             } else {
-                Err(self.i18n.text(Key::SelectChannel))
+                match self
+                    .state
+                    .dispatch(Command::SendText { text, notice })
+                    .pop()
+                {
+                    Some(CommandEffect::SendMessage {
+                        target,
+                        private: true,
+                        text,
+                        notice,
+                        ..
+                    }) => connection.send_private_message(&target, &text, notice),
+                    Some(CommandEffect::SendMessage {
+                        target,
+                        text,
+                        notice,
+                        ..
+                    }) => connection.send_message(&target, &text, notice),
+                    Some(CommandEffect::Refused(Refusal::NotJoined)) => {
+                        Err(self.i18n.text(Key::WaitJoin))
+                    }
+                    _ => Err(self.i18n.text(Key::SelectChannel)),
+                }
             }
         } else {
             Err(self.i18n.text(Key::NotConnected))
@@ -7172,9 +7177,13 @@ impl ChatWindow {
                             dragged.network == network && dragged.private == private
                         };
                         if accepts && after {
-                            if let Some(network) = this.state.move_after(dragged.id, id) {
-                                this.save_channel_layout(Some(network), cx);
-                            }
+                            this.run_command(
+                                Command::MoveAfter {
+                                    id: dragged.id,
+                                    other: id,
+                                },
+                                cx,
+                            );
                         } else if accepts {
                             this.move_conversation(dragged.id, MoveTo::Place(id), cx);
                         }
@@ -10162,7 +10171,7 @@ fn exclusive_row<E: InteractiveElement>(row: E) -> E {
     row.block_mouse_except_scroll()
 }
 
-fn navigation_binding(key: &str, command: Command, cx: &App) -> Option<KeyBinding> {
+fn navigation_binding(key: &str, command: Command<'static>, cx: &App) -> Option<KeyBinding> {
     shortcuts::chat_window_binding(key, Navigate { command }, cx)
 }
 
