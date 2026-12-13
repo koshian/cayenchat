@@ -363,10 +363,14 @@ fn the_first_button_follows_a_connection_or_a_pending_retry(cx: &mut TestAppCont
         let idle = chat.toolbar_state();
         assert!(!idle.connected && idle.can_connect && !idle.can_reconnect);
         let session = chat.sessions.get_mut(&NetworkId(1)).expect("a session");
-        session.retry_pending = true;
+        session.lifecycle.schedule_retry(true);
         let waiting = chat.toolbar_state();
         assert!(waiting.connected, "a scheduled retry can be cancelled");
-        chat.sessions.get_mut(&NetworkId(1)).unwrap().retry_pending = false;
+        chat.sessions
+            .get_mut(&NetworkId(1))
+            .unwrap()
+            .lifecycle
+            .new_attempt();
         assert!(!chat.toolbar_state().connected);
     });
 }
@@ -380,14 +384,22 @@ fn disconnecting_everything_targets_only_connected_or_retrying_servers(cx: &mut 
     });
     chat.update(cx, |chat, _| {
         assert!(chat.disconnectable_networks().is_empty());
-        chat.sessions.get_mut(&NetworkId(1)).unwrap().retry_pending = true;
+        chat.sessions
+            .get_mut(&NetworkId(1))
+            .unwrap()
+            .lifecycle
+            .schedule_retry(true);
         assert_eq!(chat.disconnectable_networks(), vec![NetworkId(1)]);
     });
     // With nothing to stop, the long press asks nothing and changes nothing.
     chat.update_in(cx, |chat, window, cx| {
-        chat.sessions.get_mut(&NetworkId(1)).unwrap().retry_pending = false;
+        chat.sessions
+            .get_mut(&NetworkId(1))
+            .unwrap()
+            .lifecycle
+            .new_attempt();
         chat.disconnect_all_action(window, cx);
-        assert!(!chat.sessions[&NetworkId(1)].manual_disconnect);
+        assert!(!chat.sessions[&NetworkId(1)].lifecycle.manual_disconnect());
     });
 }
 
@@ -424,12 +436,12 @@ fn double_clicking_a_server_leaves_one_waiting_to_retry_alone(cx: &mut TestAppCo
     });
     chat.update_in(cx, |chat, window, cx| {
         let session = chat.sessions.get_mut(&NetworkId(1)).unwrap();
-        session.retry_pending = true;
-        let token = session.retry_token;
+        session.lifecycle.schedule_retry(true);
+        let before = session.lifecycle.clone();
         chat.activate_server_row(NetworkId(1), window, cx);
         let session = &chat.sessions[&NetworkId(1)];
-        assert!(session.retry_pending && !session.manual_disconnect);
-        assert_eq!(session.retry_token, token);
+        assert!(session.lifecycle.retry_pending() && !session.lifecycle.manual_disconnect());
+        assert_eq!(session.lifecycle, before);
     });
 }
 

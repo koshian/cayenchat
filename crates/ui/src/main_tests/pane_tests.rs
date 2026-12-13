@@ -1306,7 +1306,7 @@ fn ircv3_choices_are_per_server_and_wait_for_the_next_connection(cx: &mut TestAp
         // Both servers were used in this run (as after a connection attempt).
         chat.sessions.get_mut(&first).unwrap().active_config = Some(config(&settings, 0));
         chat.sessions.get_mut(&second).unwrap().active_config = Some(config(&settings, 1));
-        let generation = chat.sessions[&first].generation;
+        let generation = chat.sessions[&first].lifecycle.generation();
         let mut next = settings.clone();
         next.servers[0].ircv3.message_tags = true;
         chat.apply_servers(next, cx);
@@ -1336,7 +1336,11 @@ fn ircv3_choices_are_per_server_and_wait_for_the_next_connection(cx: &mut TestAp
             config(&settings, 1).ircv3,
             "other server unchanged"
         );
-        assert_eq!(chat.sessions[&first].generation, generation, "no reconnect");
+        assert_eq!(
+            chat.sessions[&first].lifecycle.generation(),
+            generation,
+            "no reconnect"
+        );
         assert!(chat.sessions[&first].irc.is_none());
     });
 }
@@ -1352,11 +1356,15 @@ fn disconnect_is_offered_only_while_there_is_something_to_stop(cx: &mut TestAppC
         let network = NetworkId(1);
         assert!(!chat.can_disconnect(network), "never connected");
         // A failed connection waiting to retry can still be stopped.
-        chat.sessions.get_mut(&network).unwrap().retry_pending = true;
+        chat.sessions
+            .get_mut(&network)
+            .unwrap()
+            .lifecycle
+            .schedule_retry(true);
         assert!(chat.can_disconnect(network));
         chat.disconnect(network, cx);
         let session = &chat.sessions[&network];
-        assert!(session.manual_disconnect && !session.retry_pending);
+        assert!(session.lifecycle.manual_disconnect() && !session.lifecycle.retry_pending());
         assert!(!chat.can_disconnect(network));
     });
 }
@@ -1378,8 +1386,7 @@ fn a_connection_the_user_ended_is_not_reconnected(cx: &mut TestAppContext) {
                 "alice".into(),
                 vec!["#a".into()],
             ));
-            session.manual_disconnect = false;
-            session.retry_pending = false;
+            session.lifecycle.reconnect_requested();
         };
         connected(chat);
         chat.handle_events(
@@ -1388,7 +1395,10 @@ fn a_connection_the_user_ended_is_not_reconnected(cx: &mut TestAppContext) {
             Worker::Running,
             cx,
         );
-        assert!(chat.sessions[&network].retry_pending, "a lost link retries");
+        assert!(
+            chat.sessions[&network].lifecycle.retry_pending(),
+            "a lost link retries"
+        );
         // `/quit` reaches the worker as a command; it reports the end as Closed.
         connected(chat);
         chat.handle_events(
@@ -1398,7 +1408,7 @@ fn a_connection_the_user_ended_is_not_reconnected(cx: &mut TestAppContext) {
             cx,
         );
         let session = &chat.sessions[&network];
-        assert!(session.manual_disconnect && !session.retry_pending);
+        assert!(session.lifecycle.manual_disconnect() && !session.lifecycle.retry_pending());
     });
 }
 

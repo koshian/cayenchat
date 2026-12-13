@@ -51,7 +51,7 @@ impl ChatWindow {
         let Some(session) = self.sessions.get(&network) else {
             return;
         };
-        if session.retry_pending {
+        if session.lifecycle.retry_pending() {
             return;
         }
         if session.irc.is_none() {

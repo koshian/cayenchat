@@ -398,7 +398,29 @@ nothing itself:
   topic, nickname, CTCP, JOIN and PART), and local ones (`/help`,
   `/charset`). So do the connection checks before anything is sent.
 
-Connections, reconnect timing, the watchdog and dialogs stay in `ui`.
+When a connection is retried, watched and given up is decided by
+`app::lifecycle::Lifecycle` (#1506), one per server, which `ui` keeps in its
+`ServerSession` next to the `Connection`. It is not part of `AppState`, which
+holds nothing about the host's connections. It reads no clock and opens
+nothing:
+
+- The host reports what happened (a connection started, the transport
+  answered, registration, a lost or closed connection, Disconnect, sleep,
+  wake-up, a timer that came due) and carries out the answer: start a timer
+  for the given time, connect again, report a stalled opening, end the
+  connection, quit for sleep or check that the server is there.
+- The waits (retries after 3, 6, 12, 24, then 30 s; stall reports 5 and 15 s
+  after a connection starts) are its own. Timers are never cancelled.
+- Two numbers make late results stale. The **generation** numbers the current
+  connection: the event pump, the stall timers, channel-key reads and writes
+  and the FILEHOST confirmation compare it, so every path that changes the
+  destination (host, port or TLS) must go through `close` or `connecting`.
+  The **attempt** numbers what leads to the next connection: a scheduled
+  retry and a credential-store read for a reconnect are stale after a newer
+  attempt, Disconnect, Connect, Reconnect or a sleep that holds the retry.
+
+Making connections, their configuration and credentials, and dialogs stay in
+`ui`.
 
 ### ui
 
@@ -1211,7 +1233,8 @@ connected or not, in the order added. With no servers the selection is
 `Selection::None`: the tree is empty, the channel log explains how to add one
 and the first run shows the setup wizard (settings do not open at startup). `ui::session::ServerSession`
 holds everything per connection: the `Connection`, the configuration reused by
-reconnects, retry state, the current nickname and pending WHOIS nicknames.
+reconnects, its `app::lifecycle::Lifecycle` (retry state), the current
+nickname and pending WHOIS nicknames.
 The connection diagnostics are lines of the server log in
 `app::AppState` (D080). The chat window keys sessions by
 `NetworkId`; a profile keeps its network for the whole run. Events carry no
@@ -1385,9 +1408,10 @@ disconnect `asleep` and, for all at once, calls `Connection::sleep(reason)`
 (`SLEEP_FLUSH_LIMIT`) for the server to close, then reports `Event::Closed`) or
 the same signal for one still registering (closed at once, no QUIT). The UI waits at
 most 1 s in total (`SLEEP_WAIT`) for the workers; the rest is left to them. An
-`asleep` session's `Closed` does not set `manual_disconnect`, and
-`schedule_retry` does nothing for it. On the wake-up `check_connections_after_wake`
-reconnects the `asleep` sessions with `start_reconnect` (retry attempt reset, so a
+`asleep` session's `Closed` does not count as a manual disconnect, and no
+retry is scheduled for it (`Lifecycle::sleep`, `closed_by_us`,
+`schedule_retry`). On the wake-up `check_connections_after_wake`
+reconnects the `asleep` sessions with `start_reconnect` (retry waits reset, so a
 failure backs off 3→6→12→24→30 s, with auto-join and history resume as for any
 reconnect) and checks the other live ones as before. Disconnect, Connect,
 Reconnect and quitting clear `asleep`.

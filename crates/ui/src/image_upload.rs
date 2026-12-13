@@ -605,7 +605,7 @@ impl ChatWindow {
         let filehost = FileHostUpload {
             profile_id: profile.id.clone(),
             network,
-            generation: session.generation,
+            generation: session.lifecycle.generation(),
             connected: session.irc.is_some(),
             plan,
             strip_metadata: profile.filehost.strip_image_metadata,
@@ -1759,7 +1759,7 @@ mod tests {
                 .sessions
                 .get_mut(&cayenchat_model::NetworkId(2))
                 .unwrap();
-            other.generation += 1;
+            other.lifecycle.connecting();
             other.filehost = Some("https://other.example/upload".into());
         });
         assert!(chat.read_with(cx, |chat, _| chat.filehost_upload_is_current(&filehost)));
@@ -1767,7 +1767,8 @@ mod tests {
             chat.sessions
                 .get_mut(&cayenchat_model::NetworkId(1))
                 .unwrap()
-                .generation += 1;
+                .lifecycle
+                .connecting();
         });
         assert!(!chat.read_with(cx, |chat, _| chat.filehost_upload_is_current(&filehost)));
         dismiss(cx);

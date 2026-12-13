@@ -174,7 +174,8 @@ fn a_wake_checks_only_live_connections_and_reconnects_the_silent_one(cx: &mut Te
         chat.sessions
             .get_mut(&NetworkId(3))
             .unwrap()
-            .manual_disconnect = true;
+            .lifecycle
+            .closed_by_us();
         // A duplicate notice reaches the same checks, not more of them.
         chat.check_connections_after_wake(WakeSource::Os, cx);
         chat.check_connections_after_wake(WakeSource::Os, cx);
@@ -196,22 +197,25 @@ fn a_wake_checks_only_live_connections_and_reconnects_the_silent_one(cx: &mut Te
             chat.state.status(NetworkId(1)),
             Some(ConnectionStatus::Disconnected(_))
         ));
-        assert!(chat.sessions[&NetworkId(1)].retry_pending);
+        assert!(chat.sessions[&NetworkId(1)].lifecycle.retry_pending());
         assert_eq!(
             chat.state.status(NetworkId(2)),
             Some(&ConnectionStatus::Online)
         );
-        assert!(!chat.sessions[&NetworkId(2)].retry_pending);
-        assert!(!chat.sessions[&NetworkId(3)].retry_pending);
+        assert!(!chat.sessions[&NetworkId(2)].lifecycle.retry_pending());
+        assert!(!chat.sessions[&NetworkId(3)].lifecycle.retry_pending());
         // The retry timer fires: the lost network connects again.
-        let generation = chat.sessions[&NetworkId(1)].generation;
+        let generation = chat.sessions[&NetworkId(1)].lifecycle.generation();
         chat.start_reconnect(NetworkId(1), false, cx);
         generation
     });
     // The reconnect reads its passwords first.
     cx.run_until_parked();
     chat.update(cx, |chat, _| {
-        assert_eq!(chat.sessions[&NetworkId(1)].generation, generation + 1);
+        assert_eq!(
+            chat.sessions[&NetworkId(1)].lifecycle.generation(),
+            generation + 1
+        );
     });
     wait_reconnected
         .recv_timeout(Duration::from_secs(10))
@@ -334,7 +338,8 @@ fn sleep_quits_the_live_servers_and_the_wake_reconnects_only_those(cx: &mut Test
         chat.sessions
             .get_mut(&NetworkId(3))
             .unwrap()
-            .manual_disconnect = true;
+            .lifecycle
+            .closed_by_us();
     });
 
     // The sleep notice: both live servers are quit at once, within the limit.
@@ -366,13 +371,13 @@ fn sleep_quits_the_live_servers_and_the_wake_reconnects_only_those(cx: &mut Test
         // Asleep is neither the user's doing nor a reason to retry.
         for network in [NetworkId(1), NetworkId(2)] {
             let session = &chat.sessions[&network];
-            assert!(session.asleep, "{network:?}");
-            assert!(!session.manual_disconnect, "{network:?}");
-            assert!(!session.retry_pending, "{network:?}");
+            assert!(session.lifecycle.asleep(), "{network:?}");
+            assert!(!session.lifecycle.manual_disconnect(), "{network:?}");
+            assert!(!session.lifecycle.retry_pending(), "{network:?}");
         }
-        assert!(!chat.sessions[&NetworkId(3)].asleep);
-        assert!(chat.sessions[&NetworkId(3)].manual_disconnect);
-        assert!(!chat.sessions[&NetworkId(1)].retry_pending);
+        assert!(!chat.sessions[&NetworkId(3)].lifecycle.asleep());
+        assert!(chat.sessions[&NetworkId(3)].lifecycle.manual_disconnect());
+        assert!(!chat.sessions[&NetworkId(1)].lifecycle.retry_pending());
         // The overview records the notice and the result of the wait, with
         // the connection generation, for the next sleep that goes wrong.
         let notes = |network| -> Vec<String> {
@@ -393,7 +398,8 @@ fn sleep_quits_the_live_servers_and_the_wake_reconnects_only_those(cx: &mut Test
 
     // The wake: the networks ended for sleep connect again, the other not.
     let generations = chat.update(cx, |chat, cx| {
-        let generations = [NetworkId(1), NetworkId(2)].map(|n| chat.sessions[&n].generation);
+        let generations =
+            [NetworkId(1), NetworkId(2)].map(|n| chat.sessions[&n].lifecycle.generation());
         chat.check_connections_after_wake(WakeSource::Os, cx);
         // A duplicate notice reconnects nothing more.
         chat.check_connections_after_wake(WakeSource::Os, cx);
@@ -402,10 +408,16 @@ fn sleep_quits_the_live_servers_and_the_wake_reconnects_only_those(cx: &mut Test
     // The reconnects read their passwords first.
     cx.run_until_parked();
     chat.update(cx, |chat, _| {
-        assert_eq!(chat.sessions[&NetworkId(1)].generation, generations[0] + 1);
-        assert_eq!(chat.sessions[&NetworkId(2)].generation, generations[1] + 1);
-        assert_eq!(chat.sessions[&NetworkId(3)].generation, 0);
-        assert!(!chat.sessions[&NetworkId(1)].asleep);
+        assert_eq!(
+            chat.sessions[&NetworkId(1)].lifecycle.generation(),
+            generations[0] + 1
+        );
+        assert_eq!(
+            chat.sessions[&NetworkId(2)].lifecycle.generation(),
+            generations[1] + 1
+        );
+        assert_eq!(chat.sessions[&NetworkId(3)].lifecycle.generation(), 0);
+        assert!(!chat.sessions[&NetworkId(1)].lifecycle.asleep());
     });
     wait_reconnected
         .recv_timeout(Duration::from_secs(10))
@@ -441,24 +453,25 @@ fn sleep_holds_back_a_pending_retry_until_the_wake(cx: &mut TestAppContext) {
         match_profile(chat, network, 1);
         let session = chat.sessions.get_mut(&network).unwrap();
         session.active_config = Some(config(1));
-        session.retry_pending = true;
-        let token = session.retry_token;
+        session.lifecycle.schedule_retry(true);
         chat.prepare_for_sleep(cx);
         let session = &chat.sessions[&network];
         // The retry timer's condition no longer holds.
-        assert!(session.asleep);
-        assert!(!session.retry_pending);
-        assert_ne!(session.retry_token, token);
+        assert!(session.lifecycle.asleep());
+        assert!(!session.lifecycle.retry_pending());
         assert!(session.irc.is_none());
         // The wake reconnects it, as it does the connections quit for sleep.
-        let generation = session.generation;
+        let generation = session.lifecycle.generation();
         chat.check_connections_after_wake(WakeSource::Os, cx);
         generation
     });
     cx.run_until_parked();
     chat.update(cx, |chat, _| {
-        assert_eq!(chat.sessions[&network].generation, generation + 1);
-        assert!(!chat.sessions[&network].asleep);
+        assert_eq!(
+            chat.sessions[&network].lifecycle.generation(),
+            generation + 1
+        );
+        assert!(!chat.sessions[&network].lifecycle.asleep());
         if let Some(connection) = chat.sessions.get_mut(&network).and_then(|s| s.irc.take()) {
             let _ = connection.disconnect();
             connection.wait_closed(std::time::Duration::from_secs(5));
