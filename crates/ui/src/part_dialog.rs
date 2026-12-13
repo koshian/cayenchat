@@ -87,7 +87,7 @@ impl ChatWindow {
             } else if let Err(error) = self.send_part(network, &name, None) {
                 self.raise_error(Some(network), error, notices::Origin::User, cx);
             }
-        } else if !session.pending_joins.contains(&folded) {
+        } else if !self.state.join_expected(network, &name) {
             self.join_or_part(network, &name, true, cx);
         }
     }

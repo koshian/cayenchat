@@ -3,6 +3,7 @@
 pub mod amazon;
 pub mod attachments;
 pub mod avatars;
+pub mod events;
 pub mod groups;
 pub mod links;
 pub mod notifications;
@@ -218,6 +219,9 @@ pub struct AppState {
     /// Display-only channel groups (D075), shown above the servers.
     groups: Vec<ChannelGroup>,
     next_group_id: u32,
+    /// What applying a network's events depends on besides its
+    /// conversations (see [`events`]).
+    sessions: HashMap<NetworkId, events::NetworkSession>,
 }
 
 /// Where a channel or private conversation moves within its group.
@@ -377,6 +381,7 @@ impl AppState {
             channel_ranks: HashMap::new(),
             groups: Vec::new(),
             next_group_id: 0,
+            sessions: HashMap::new(),
         };
         for config in networks {
             state.networks.push(Network {
@@ -425,6 +430,7 @@ impl AppState {
             self.channel_orders.remove(&id);
             self.channel_ranks.remove(&id);
             self.name_rules.remove(&id);
+            self.sessions.remove(&id);
             for group in &mut self.groups {
                 group.members.retain(|member| member.network != id);
             }

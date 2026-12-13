@@ -1,0 +1,646 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The IRC boundary of the chat window: translates `irc-core` events into
+//! [`cayenchat_app::events`], and carries out the effects applying them
+//! returns. What concerns only this window or the connection (dialogs, the
+//! session's connection fields) is handled here.
+
+use cayenchat_app::events::{
+    self as app, ActivityLevel, ActivityLog, Effect, EventContext, Incoming, LogKind as NoteKind,
+    LogLine, OlderHistory, OwnMessage, Place, Received,
+};
+
+use super::*;
+
+/// What a conversation log records for channel activity: joins, parts, nick
+/// changes, kicks and operator or voice (`+o`, `-v`) changes. Other modes,
+/// replayed ones and refused joins are not logged.
+fn activity_log(actor: &str, kind: &ChannelActivityKind) -> Vec<ActivityLog> {
+    let detail = |reason: &Option<String>| reason.clone().unwrap_or_default();
+    let (kind, body) = match kind {
+        ChannelActivityKind::Joined { .. } => (NoteKind::Join, String::new()),
+        ChannelActivityKind::Left { reason } => (NoteKind::Part, detail(reason)),
+        ChannelActivityKind::Quit { reason } => (NoteKind::Quit, detail(reason)),
+        ChannelActivityKind::NickChanged { to } => (NoteKind::Nick, to.clone()),
+        ChannelActivityKind::Kicked { target, reason, .. } => {
+            let body = match reason.as_deref().filter(|reason| !reason.is_empty()) {
+                Some(reason) => format!("{target} {reason}"),
+                None => target.clone(),
+            };
+            (NoteKind::Kick, body)
+        }
+        ChannelActivityKind::ModeChanged {
+            privileges,
+            replayed,
+            ..
+        } => {
+            if *replayed {
+                return Vec::new();
+            }
+            return privileges
+                .iter()
+                .map(|change| {
+                    let sign = if change.granted { '+' } else { '-' };
+                    ActivityLog {
+                        kind: NoteKind::Mode,
+                        nick: actor.to_owned(),
+                        body: format!("{sign}{} {}", change.mode, change.target),
+                    }
+                })
+                .collect();
+        }
+        ChannelActivityKind::JoinFailed { .. } => return Vec::new(),
+    };
+    vec![ActivityLog {
+        kind,
+        nick: actor.to_owned(),
+        body,
+    }]
+}
+
+impl ChatWindow {
+    /// Applies an event to the application state and does what it asks for.
+    pub(crate) fn apply_event(&mut self, network: NetworkId, event: app::Event) {
+        let context = EventContext {
+            notifications: &self.notification_rules,
+            window_active: self.window_active,
+        };
+        let effects = self.state.apply(network, event, &context);
+        for effect in effects {
+            self.run_effect(network, effect);
+        }
+    }
+
+    fn run_effect(&mut self, network: NetworkId, effect: Effect) {
+        match effect {
+            Effect::Received(received) => self.announce(network, received),
+            Effect::Log(line) => self.write_log_line(network, line),
+            Effect::OwnMessage(message) => self.log_own_message(network, message),
+            Effect::ReleaseOwnMessage {
+                local_id,
+                text,
+                action,
+                server_time,
+            } => self.release_own_message(
+                network,
+                local_id,
+                text.as_deref(),
+                action.as_deref(),
+                server_time,
+            ),
+            Effect::DropOwnMessage { local_id } => self.drop_own_message(network, local_id),
+            Effect::DropOwnMessages => self.drop_own_messages(network),
+            Effect::MembersChanged(id) => self.retain_chosen_members(network, id),
+            Effect::Parted(id) => self.member_selection.forget_conversation(id),
+            Effect::JoinSelected(id) => self.join_selected = Some(id),
+        }
+    }
+
+    pub(crate) fn write_log_line(&self, network: NetworkId, line: LogLine) {
+        let scope = if line.private {
+            Scope::Private
+        } else {
+            Scope::Channel
+        };
+        let kind = match line.kind {
+            NoteKind::Text(kind) => {
+                self.log_message(
+                    network,
+                    scope,
+                    &line.conversation,
+                    &line.nick,
+                    &line.body,
+                    kind,
+                    line.time,
+                );
+                return;
+            }
+            NoteKind::Join => LogKind::Join,
+            NoteKind::Part => LogKind::Part,
+            NoteKind::Quit => LogKind::Quit,
+            NoteKind::Nick => LogKind::Nick,
+            NoteKind::Kick => LogKind::Kick,
+            NoteKind::Mode => LogKind::Mode,
+            NoteKind::Topic => LogKind::Topic,
+        };
+        self.log_event(
+            network,
+            scope,
+            &line.conversation,
+            kind,
+            &line.nick,
+            &line.body,
+            line.time,
+        );
+    }
+
+    /// Logs a received message and shows its desktop notification.
+    fn announce(&mut self, network: NetworkId, received: Received) {
+        if received.log {
+            let (scope, conversation) = match &received.channel {
+                Some(channel) => (Scope::Channel, channel),
+                None => (Scope::Private, &received.sender),
+            };
+            self.log_message(
+                network,
+                scope,
+                conversation,
+                &received.sender,
+                &received.text,
+                received.kind,
+                received.server_time,
+            );
+        }
+        if let Some(trigger) = received.notify {
+            self.notify_message(trigger, &received);
+        }
+    }
+
+    /// Our line is logged once the server's echo confirms it, or at once
+    /// when the server sends none.
+    fn log_own_message(&mut self, network: NetworkId, message: OwnMessage) {
+        let scope = if message.private {
+            Scope::Private
+        } else {
+            Scope::Channel
+        };
+        let record = self.own_message_record(
+            network,
+            scope,
+            &message.conversation,
+            &message.own_nickname,
+            &message.text,
+            message.notice,
+            message.action.as_deref(),
+        );
+        match (message.local_id, record) {
+            (Some(local_id), Some(record)) => self.hold_own_message(network, local_id, record),
+            (None, record) => self.write_own_message(record),
+            _ => {}
+        }
+    }
+
+    /// A message from someone else, with our mentions and keywords found.
+    #[allow(clippy::too_many_arguments)]
+    fn incoming(
+        &self,
+        network: NetworkId,
+        sender: String,
+        text: String,
+        notice: bool,
+        server_time: Option<std::time::SystemTime>,
+        msgid: Option<&str>,
+        account: Option<&str>,
+        replayed: bool,
+    ) -> Incoming {
+        let (kind, shown) = received_kind(&text, notice);
+        // NOTICE is displayed, but never runs normal chat attention rules.
+        let found = if kind.is_notice() {
+            Found::default()
+        } else {
+            self.find_mentions(network, &sender, shown)
+        };
+        // Only an action's own text is a part of what arrived.
+        let action = (shown.len() != text.len()).then(|| shown.to_owned());
+        Incoming {
+            sender,
+            text: action.unwrap_or(text),
+            kind,
+            meta: MessageMeta {
+                highlights: found.ranges,
+                ..irc_message_meta(server_time, msgid, account, event_provenance(replayed))
+            },
+            mentioned: found.mentioned,
+            keyword: found.keyword,
+        }
+    }
+
+    pub(crate) fn handle_event(
+        &mut self,
+        network: NetworkId,
+        event: Event,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(event) = self.translate_event(network, event, cx) {
+            self.apply_event(network, event);
+        }
+    }
+
+    /// The application event an IRC event stands for; `None` when this
+    /// window has dealt with it by itself.
+    fn translate_event(
+        &mut self,
+        network: NetworkId,
+        event: Event,
+        cx: &mut Context<Self>,
+    ) -> Option<app::Event> {
+        let refused = matches!(event, Event::Refused(_));
+        let replayed_join = matches!(event, Event::JoinedReplayed { .. });
+        Some(match event {
+            Event::Diagnostic {
+                elapsed, message, ..
+            } => app::Event::Diagnostic(session::stage_line(Some(elapsed), &message)),
+            Event::Wire {
+                direction, line, ..
+            } => {
+                let arrow = match direction {
+                    WireDirection::Sent => "→",
+                    WireDirection::Received => "←",
+                };
+                app::Event::Diagnostic(format!("{arrow} {line}"))
+            }
+            Event::NameRule(rule) => app::Event::NameRule(rule),
+            Event::FileHost(endpoint) => {
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    session.filehost = endpoint;
+                }
+                return None;
+            }
+            Event::TransportConnected => {
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    session.connection_started = None;
+                    session.filehost = None;
+                }
+                // A new connection compares names as RFC 1459 until the
+                // server advertises otherwise.
+                app::Event::SigningIn {
+                    name_rule: CaseMapping::default().rule(),
+                    line: self.i18n.text(Key::EventTransportConnected),
+                }
+            }
+            Event::Registered { nickname } => {
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    session.connection_started = None;
+                    session.disconnected_at = None;
+                    session.retry_attempt = 0;
+                }
+                app::Event::Online {
+                    line: self.i18n.event_registered(&nickname),
+                    nickname,
+                }
+            }
+            Event::Joined { channel } | Event::JoinedReplayed { channel } => app::Event::Joined {
+                line: self.i18n.event_joined(&channel),
+                channel,
+                replayed: replayed_join,
+            },
+            Event::ChannelModes { channel, label } => app::Event::ChannelModes { channel, label },
+            Event::OpRegain { channel, status } => {
+                let key = match status {
+                    OpRegainStatus::Rejoining => Key::EventOpRegainRejoining,
+                    OpRegainStatus::Regained { modes, topic } => match (modes, topic) {
+                        (true, true) => Key::EventOpRegainedModesTopic,
+                        (true, false) => Key::EventOpRegainedModes,
+                        (false, true) => Key::EventOpRegainedTopic,
+                        (false, false) => Key::EventOpRegained,
+                    },
+                    OpRegainStatus::RestoreFailed { modes, topic } => match (modes, topic) {
+                        (true, true) => Key::EventOpRestoreFailedModesTopic,
+                        (true, false) => Key::EventOpRestoreFailedModes,
+                        _ => Key::EventOpRestoreFailedTopic,
+                    },
+                    OpRegainStatus::TopicTooLong => Key::EventOpTopicTooLong,
+                    OpRegainStatus::NotRegained => Key::EventOpNotRegained,
+                    OpRegainStatus::RejoinFailed => Key::EventOpRejoinFailed,
+                };
+                app::Event::ServerNotice(self.i18n.format(key, &[("channel", &channel)]))
+            }
+            Event::Parted { channel } => {
+                let folded = self.state.name_rule(network).fold(&channel);
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    session.pending_parts.remove(&folded);
+                }
+                app::Event::Parted {
+                    line: self.i18n.event_parted(&channel),
+                    channel,
+                }
+            }
+            Event::NickChanged { nickname } => app::Event::NickChanged {
+                line: self.i18n.event_nick_changed(&nickname),
+                nickname,
+            },
+            Event::ChannelMessage {
+                channel,
+                sender,
+                text,
+                notice,
+                server_time,
+                msgid,
+                account,
+                replayed,
+            } => app::Event::ChannelMessage {
+                channel,
+                message: self.incoming(
+                    network,
+                    sender,
+                    text,
+                    notice,
+                    server_time,
+                    msgid.as_deref(),
+                    account.as_deref(),
+                    replayed,
+                ),
+            },
+            Event::ChannelActivity {
+                channel,
+                actor,
+                kind,
+                server_time,
+            } => {
+                let log = if self.conversation_logs.wants(Scope::Channel) {
+                    activity_log(&actor, &kind)
+                } else {
+                    Vec::new()
+                };
+                let level = if matches!(kind, ChannelActivityKind::JoinFailed { .. }) {
+                    ActivityLevel::JoinFailed
+                } else if kind.is_alert() {
+                    ActivityLevel::Alert
+                } else {
+                    ActivityLevel::Note
+                };
+                app::Event::ChannelActivity {
+                    channel,
+                    text: channel_activity_text(&actor, kind),
+                    level,
+                    meta: MessageMeta::at(server_time),
+                    log,
+                }
+            }
+            Event::PrivateMessage {
+                sender,
+                text,
+                notice,
+                server_time,
+                msgid,
+                account,
+                replayed,
+            } => app::Event::PrivateMessage(self.incoming(
+                network,
+                sender,
+                text,
+                notice,
+                server_time,
+                msgid.as_deref(),
+                account.as_deref(),
+                replayed,
+            )),
+            Event::OwnPrivateMessage {
+                target,
+                text,
+                notice,
+                server_time,
+                msgid,
+                replayed,
+            } => {
+                let (kind, text) = received_kind(&text, notice);
+                app::Event::OwnPrivateMessage {
+                    target,
+                    text: text.to_owned(),
+                    kind,
+                    meta: irc_message_meta(
+                        server_time,
+                        msgid.as_deref(),
+                        None,
+                        event_provenance(replayed),
+                    ),
+                }
+            }
+            Event::UserNickChanged { from, to } => app::Event::UserNickChanged {
+                line: format!("{from} is now known as {to}"),
+                from,
+                to,
+            },
+            Event::UserQuit { nickname, reason } => app::Event::UserQuit {
+                reason: reason.clone().unwrap_or_default(),
+                line: channel_activity_text(&nickname, ChannelActivityKind::Quit { reason }),
+                nickname,
+            },
+            Event::HistoryRequested { channel, resumed } => app::Event::HistoryRequested {
+                channel: self.is_channel(network, &channel),
+                name: channel,
+                resumed,
+            },
+            Event::HistoryLine {
+                channel,
+                request,
+                message,
+            } => {
+                let is_channel = self.is_channel(network, &channel);
+                let line = self
+                    .history_lines(network, is_channel, vec![message])
+                    .pop()?;
+                app::Event::HistoryLine {
+                    name: channel,
+                    channel: is_channel,
+                    request,
+                    line: Box::new(line),
+                }
+            }
+            Event::ChannelHistory {
+                channel,
+                incomplete,
+            } => app::Event::HistoryEnded {
+                channel: self.is_channel(network, &channel),
+                name: channel,
+                gap_note: incomplete.then(|| HISTORY_GAP_NOTE.to_owned()),
+            },
+            Event::HistoryAvailable(available) => app::Event::HistoryAvailable(available),
+            // Older pages go above everything the log holds; the channel log
+            // keeps its top row in place (`LogList::sync`).
+            Event::OlderChannelHistory {
+                channel,
+                request,
+                status,
+            } => app::Event::OlderHistoryEnded {
+                channel,
+                request,
+                outcome: match status {
+                    OlderHistoryStatus::Failed => OlderHistory::Failed,
+                    OlderHistoryStatus::Beginning => OlderHistory::Beginning,
+                    OlderHistoryStatus::More => OlderHistory::More,
+                },
+            },
+            Event::Names { channel, users } => app::Event::Members {
+                channel,
+                members: users,
+            },
+            Event::MemberJoined { channel, nickname } => {
+                app::Event::MemberJoined { channel, nickname }
+            }
+            Event::MemberLeft { channel, nickname } => app::Event::MemberLeft { channel, nickname },
+            Event::MemberRenamed { channel, from, to } => {
+                app::Event::MemberRenamed { channel, from, to }
+            }
+            Event::MemberRole { channel, member } => app::Event::MemberRole { channel, member },
+            Event::Topic {
+                channel,
+                topic,
+                changed_by,
+                server_time,
+            } => app::Event::Topic {
+                channel,
+                topic,
+                changed_by,
+                server_time,
+            },
+            Event::ServerLine(line) => app::Event::ServerNotice(line),
+            Event::SendFailed { command, reason } => {
+                let key = if command {
+                    Key::EventCommandFailed
+                } else {
+                    Key::EventSendFailed
+                };
+                let reason = failure_reason::localized(&self.i18n, reason);
+                app::Event::ServerNotice(self.i18n.format(key, &[("reason", &reason)]))
+            }
+            Event::CommandRejected {
+                code,
+                command,
+                reason,
+            } => {
+                self.server_rejected(network, code, command, reason, cx);
+                return None;
+            }
+            Event::CtcpLine(line) => app::Event::SystemNotice(line),
+            Event::UserAccount {
+                nickname,
+                account,
+                realname,
+            } => app::Event::UserAccount {
+                nickname,
+                account,
+                realname,
+            },
+            Event::UserAccountForgotten { nickname } => {
+                app::Event::UserAccountForgotten { nickname }
+            }
+            Event::RealNameChanged { realname } => {
+                app::Event::ServerNotice(self.i18n.event_realname_changed(&realname))
+            }
+            Event::RealNameFailed(failure) => app::Event::ServerNotice(match failure {
+                RealNameFailure::Unsupported => self.i18n.text(Key::EventRealnameUnsupported),
+                RealNameFailure::Busy => self.i18n.text(Key::EventRealnameBusy),
+                RealNameFailure::Rejected(reason) => {
+                    let reason = failure_reason::localized(&self.i18n, reason);
+                    self.i18n.event_realname_rejected(&reason)
+                }
+            }),
+            Event::Whois(info) => {
+                let mut info = *info;
+                // Live tracking fills what WHOIS did not report.
+                if let Some(session) = self.state.session(network) {
+                    complete_whois(
+                        self.state.name_rule(network),
+                        &mut info,
+                        &session.user_accounts,
+                    );
+                }
+                let key = (network, self.state.name_rule(network).fold(&info.nickname));
+                let requested = self
+                    .sessions
+                    .get_mut(&network)
+                    .is_some_and(|session| session.pending_whois.remove(&key.1));
+                if requested && !info.found() && !self.whois_windows.contains_key(&key) {
+                    let message = self
+                        .i18n
+                        .format_nickname(Key::WhoisNotFound, &info.nickname);
+                    self.raise_error(Some(network), message, notices::Origin::User, cx);
+                }
+                if requested || self.whois_windows.contains_key(&key) {
+                    self.whois_replies.push((network, info, requested));
+                }
+                return None;
+            }
+            Event::OutgoingAccepted {
+                local_id,
+                channel,
+                text,
+                notice,
+                action,
+            } => {
+                let place = if self.is_channel(network, &channel) {
+                    Place::Channel
+                } else if cayenchat_irc_core::valid_nickname(&channel) {
+                    Place::Private
+                } else {
+                    Place::Elsewhere {
+                        line: self.i18n.event_message_queued(&channel),
+                    }
+                };
+                app::Event::OutgoingAccepted {
+                    local_id,
+                    target: channel,
+                    place,
+                    text,
+                    notice,
+                    action,
+                }
+            }
+            Event::OutgoingConfirmed {
+                local_id,
+                text,
+                action,
+                msgid,
+                server_time,
+            } => app::Event::OutgoingConfirmed {
+                local_id,
+                text,
+                action,
+                meta: irc_message_meta(server_time, msgid.as_deref(), None, Provenance::Live),
+            },
+            Event::OutgoingFailed { local_id, reason } => {
+                let reason = failure_reason::localized(&self.i18n, reason);
+                app::Event::OutgoingFailed {
+                    local_id,
+                    line: self.i18n.event_message_failed(&reason),
+                }
+            }
+            Event::NicknameRejected { nickname } => {
+                app::Event::ServerNotice(self.i18n.event_nick_rejected(&nickname))
+            }
+            Event::Disconnected(reason) | Event::Closed(reason) | Event::Refused(reason) => {
+                // Only a refusal (no automatic reconnect) needs the user; a
+                // connection that ended by itself is reconnected and logged.
+                // A refused password is answered by its dialog instead.
+                let announce = refused && connect_auth::Refusal::of(&reason, false).is_none();
+                // A refused key has no dialog to ask again; the error says
+                // what to check.
+                let reason = if reason == cayenchat_irc_core::SASL_KEY_REFUSED {
+                    self.i18n.text(Key::SaslKeyRefused)
+                } else {
+                    reason
+                };
+                self.apply_event(network, app::Event::SessionEnded);
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    session.filehost = None;
+                }
+                self.update_own_avatar(network, OwnAvatar::connection_ended);
+                self.record_disconnect(network, reason, announce, cx);
+                return None;
+            }
+            // Showing avatars (and downloading images) is the Appearance
+            // setting.
+            Event::UserAvatar { nickname, url } => app::Event::Avatar { nickname, url },
+            Event::PeerAvatar { nickname, url } => app::Event::PeerAvatar { nickname, url },
+            Event::AvatarMoved { from, to } => app::Event::AvatarMoved { from, to },
+            Event::AvatarsReset => {
+                self.update_own_avatar(network, OwnAvatar::capability_lost);
+                app::Event::AvatarsReset
+            }
+            // Our own avatar: shown on the IRCv3 settings tab only.
+            Event::MetadataReady => {
+                self.update_own_avatar(network, OwnAvatar::set_ready);
+                return None;
+            }
+            Event::OwnAvatar { url, request } => {
+                self.update_own_avatar(network, |own| own.reported(url, request));
+                return None;
+            }
+            Event::OwnAvatarFailed { request, failure } => {
+                let failure = own_avatar_failure(failure);
+                self.update_own_avatar(network, |own| own.failed(request, failure));
+                return None;
+            }
+        })
+    }
+}

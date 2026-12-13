@@ -330,15 +330,10 @@ impl ChatWindow {
     /// yet can be shown, and a 475 for it asks for the key. `stale` says a
     /// saved key was sent.
     pub(crate) fn note_join(&mut self, network: NetworkId, channel: &str, stale: bool) {
-        let casemapping = self.state.name_rule(network);
-        let folded = casemapping.fold(channel);
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
-        if session.pending_joins.len() >= 32 {
-            session.pending_joins.clear();
-        }
-        session.pending_joins.insert(folded);
+        self.state.expect_join(network, channel);
         track(session, KeyJoin::untyped(channel, stale));
     }
 
@@ -944,12 +939,8 @@ impl ChatWindow {
         };
         match sent {
             Ok(()) => {
-                let casemapping = self.state.name_rule(network);
                 if let Some(session) = self.sessions.get_mut(&network) {
-                    if session.pending_joins.len() >= 32 {
-                        session.pending_joins.clear();
-                    }
-                    session.pending_joins.insert(casemapping.fold(&channel));
+                    self.state.expect_join(network, &channel);
                     track(
                         session,
                         KeyJoin {

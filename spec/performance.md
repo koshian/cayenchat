@@ -2020,3 +2020,26 @@ comparisons), so it was measured both ways.
 The parent's first run is an outlier (S4a and S4b unlike its other two). The
 rest are within the run-to-run spread; lines read per second in S4b were
 128k–135k on both.
+
+## Events applied through `AppState::apply` (2026-12-13, #1504)
+
+Each IRC event is now translated to an `app` event and applied by
+`AppState::apply`, which returns a `Vec<Effect>` (empty for most events, so
+no allocation; a logged or notified message allocates one and moves its
+strings into it). Headless `perf_baseline` and `perf_baseline_4_servers`,
+release, alternating the parent (`b2504cbb`) and the branch three times on a
+loaded machine (AMD Ryzen 7 PRO 8840U, rustc 1.99.1); medians of the three
+medians, µs, parent → branch:
+
+| Step | 1 server | 4 servers |
+|---|---|---|
+| `event_batch_256` | 1,791 → 1,793 | 2,273 → 2,234 |
+| `roster_2000` | 1,507 → 1,489 | 1,788 → 1,787 |
+| `roster_burst_32` | 2,611 → 2,621 | 3,343 → 3,336 |
+| `channel_switch` | 1,670 → 1,660 | 1,619 → 1,613 |
+| `typing_after` | 249 → 253 | 285 → 309 |
+
+The other steps moved by under 5 %. `typing_after` with four servers, a path
+this change does not touch, ran 289, 285, 285 on the parent and 309, 286, 322
+on the branch: run-to-run spread. The process scenarios (`run_baseline.py`)
+were not run.
