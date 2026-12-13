@@ -321,17 +321,23 @@ fn whois_collector_bounds_unfinished_replies() {
     let mut collector = WhoisCollector::default();
     for index in 0..MAX_PENDING_WHOIS + 10 {
         let line = format!(":srv 311 me nick{index} u h * :real");
-        assert_eq!(collector.observe(&line.parse().unwrap()), None);
+        assert_eq!(
+            collector.observe(&line.parse().unwrap(), &Isupport::default()),
+            None
+        );
     }
     assert_eq!(collector.pending.len(), MAX_PENDING_WHOIS);
     for _ in 0..MAX_WHOIS_ITEMS {
         let line = ":srv 319 me nick0 :#a #b";
-        collector.observe(&line.parse().unwrap());
+        collector.observe(&line.parse().unwrap(), &Isupport::default());
         let line = ":srv 671 me nick0 :is using a secure connection";
-        collector.observe(&line.parse().unwrap());
+        collector.observe(&line.parse().unwrap(), &Isupport::default());
     }
     let info = collector
-        .observe(&":srv 318 me nick0 :End".parse().unwrap())
+        .observe(
+            &":srv 318 me nick0 :End".parse().unwrap(),
+            &Isupport::default(),
+        )
         .unwrap();
     assert_eq!(info.channels.len(), MAX_WHOIS_ITEMS);
     assert_eq!(info.extra.len(), MAX_WHOIS_ITEMS);
@@ -340,11 +346,14 @@ fn whois_collector_bounds_unfinished_replies() {
 #[test]
 fn whois_channel_bytes_are_bounded_and_completion_is_still_emitted() {
     let mut collector = WhoisCollector::default();
-    collector.observe(&":srv 311 me Alice u h * :Alice".parse().unwrap());
+    collector.observe(
+        &":srv 311 me Alice u h * :Alice".parse().unwrap(),
+        &Isupport::default(),
+    );
     let channel = format!("#{}", "a".repeat(1023));
     let line = format!(":srv 319 me Alice :{channel}");
     for _ in 0..MAX_WHOIS_CHANNEL_BYTES / channel.len() + 1 {
-        collector.observe(&line.parse().unwrap());
+        collector.observe(&line.parse().unwrap(), &Isupport::default());
     }
     assert!(collector.channel_bytes <= MAX_WHOIS_CHANNEL_BYTES);
     assert_eq!(
@@ -353,10 +362,16 @@ fn whois_channel_bytes_are_bounded_and_completion_is_still_emitted() {
     );
 
     let info = collector
-        .observe(&":srv 318 me Alice :End of WHOIS list.".parse().unwrap())
+        .observe(
+            &":srv 318 me Alice :End of WHOIS list.".parse().unwrap(),
+            &Isupport::default(),
+        )
         .unwrap();
     assert_eq!(
-        info.channels.iter().map(String::len).sum::<usize>(),
+        info.channels
+            .iter()
+            .map(|channel| channel.entry().len())
+            .sum::<usize>(),
         MAX_WHOIS_CHANNEL_BYTES
     );
     assert_eq!(collector.channel_bytes, 0);
@@ -365,15 +380,30 @@ fn whois_channel_bytes_are_bounded_and_completion_is_still_emitted() {
 #[test]
 fn whois_skips_oversized_channel_and_keeps_later_fitting_channel() {
     let mut collector = WhoisCollector::default();
-    collector.observe(&":srv 311 me Alice u h * :Alice".parse().unwrap());
+    collector.observe(
+        &":srv 311 me Alice u h * :Alice".parse().unwrap(),
+        &Isupport::default(),
+    );
     collector.channel_bytes = MAX_WHOIS_CHANNEL_BYTES - 10;
 
-    collector.observe(&":srv 319 me Alice :#toolong123 #ok".parse().unwrap());
+    collector.observe(
+        &":srv 319 me Alice :#toolong123 #ok".parse().unwrap(),
+        &Isupport::default(),
+    );
     let info = collector
-        .observe(&":srv 318 me Alice :End of WHOIS list.".parse().unwrap())
+        .observe(
+            &":srv 318 me Alice :End of WHOIS list.".parse().unwrap(),
+            &Isupport::default(),
+        )
         .unwrap();
 
-    assert_eq!(info.channels, ["#ok"]);
+    assert_eq!(
+        info.channels
+            .iter()
+            .map(|channel| channel.entry())
+            .collect::<Vec<_>>(),
+        ["#ok"]
+    );
     assert_eq!(collector.channel_bytes, MAX_WHOIS_CHANNEL_BYTES - 10);
 }
 
@@ -387,7 +417,9 @@ fn whois_realname_hides_both_avatar_marks() {
         ("Alice", "Alice", false),
     ] {
         let mut collector = WhoisCollector::default();
-        let mut feed = |line: &str| collector.observe(&line.parse::<IrcMessage>().unwrap());
+        let mut feed = |line: &str| {
+            collector.observe(&line.parse::<IrcMessage>().unwrap(), &Isupport::default())
+        };
         feed(&format!(":srv 311 me Alice u h * :{wire}"));
         let info = feed(":srv 318 me Alice :End of WHOIS list.").unwrap();
         assert_eq!(info.realname.as_deref(), Some(shown), "{wire:?}");
@@ -398,14 +430,16 @@ fn whois_realname_hides_both_avatar_marks() {
 #[test]
 fn whois_collector_merges_replies_until_end_of_whois() {
     let mut collector = WhoisCollector::default();
-    let mut feed = |line: &str| collector.observe(&line.parse::<IrcMessage>().unwrap());
+    let mut isupport = Isupport::default();
+    isupport.apply(&":srv 005 me CHANTYPES=#+ :ok".parse().unwrap());
+    let mut feed = |line: &str| collector.observe(&line.parse::<IrcMessage>().unwrap(), &isupport);
     assert_eq!(feed(":srv 301 me Alice :before whois"), None);
     assert_eq!(
         feed(":srv 311 me Alice ~alice example.org * :Alice Liddell"),
         None
     );
     assert_eq!(feed(":srv 319 me Alice :@#one +#two"), None);
-    assert_eq!(feed(":srv 319 me Alice :#three"), None);
+    assert_eq!(feed(":srv 319 me Alice :+review"), None);
     assert_eq!(
         feed(":srv 312 me Alice irc.example.org :Example server"),
         None
@@ -426,7 +460,22 @@ fn whois_collector_merges_replies_until_end_of_whois() {
     assert_eq!(info.username.as_deref(), Some("~alice"));
     assert_eq!(info.host.as_deref(), Some("example.org"));
     assert_eq!(info.realname.as_deref(), Some("Alice Liddell"));
-    assert_eq!(info.channels, ["@#one", "+#two", "#three"]);
+    let channels: Vec<_> = info
+        .channels
+        .iter()
+        .map(|channel| (channel.entry(), channel.name()))
+        .collect();
+    assert_eq!(
+        channels,
+        [("@#one", "#one"), ("+#two", "#two"), ("+review", "+review")]
+    );
+    // The name is a slice of the entry, not a second copy of it.
+    for channel in &info.channels {
+        assert_eq!(
+            channel.name().as_bytes().as_ptr_range().end,
+            channel.entry().as_bytes().as_ptr_range().end
+        );
+    }
     assert_eq!(info.server.as_deref(), Some("irc.example.org"));
     assert_eq!(info.server_info.as_deref(), Some("Example server"));
     assert_eq!(info.away.as_deref(), Some("gone fishing"));
