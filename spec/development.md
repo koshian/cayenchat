@@ -755,6 +755,13 @@ converted for upload (D109; `libheif1` on Debian/Ubuntu, plus
 The test of a real conversion is ignored by default; with libheif and its HEVC
 decoder installed, run `cargo test -p cayenchat-ui heic -- --include-ignored`.
 
+The application menu text on Linux and FreeBSD is `GenericName` and `Comment`
+in `assets/linux/cayenchat.desktop`, translated there (`GenericName[ja]`,
+`Comment[ja]`) for every language `locales/` supports; the login autostart entry
+takes the same lines. The wording (#1514) names a chat client, not IRC, because
+2.0 plans more protocols; README, About and package descriptions are separate
+texts.
+
 The Debian package (`cargo deb`, configured in `crates/ui/Cargo.toml`) installs
 `assets/linux/cayenchat.desktop` to `/usr/share/applications/` and the canonical
 SVG `assets/icons/cayenchat.svg` to

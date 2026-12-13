@@ -1,7 +1,10 @@
 [Desktop Entry]
 Type=Application
 Name=CayenChat
-Comment=Modern IRC client with IRCv3 support
+GenericName=Chat Client
+GenericName[ja]=チャットクライアント
+Comment=A lightweight, feature-rich chat client.
+Comment[ja]=高機能で軽量なチャットクライアント。
 Exec=cayenchat
 Icon=cayenchat
 Terminal=false
