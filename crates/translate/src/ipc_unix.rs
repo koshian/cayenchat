@@ -75,13 +75,7 @@ pub(super) struct Listener {
     _lock: fs::File,
 }
 
-/// Takes a lock file beside the socket, so that of two processes that start listening at the
-/// same moment only one goes on to look at the socket: checking the socket
-/// and replacing a stale one is not atomic (#1411). The lock is an advisory
-/// `flock`, given back by the system when the process ends, crashed or not.
-/// The file itself is left in place: removing it would let a third process
-/// lock a new file while the second still holds the old one.
-fn lock_beside(path: &Path) -> io::Result<fs::File> {
+fn lock_path(path: &Path) -> io::Result<PathBuf> {
     // Keep the complete socket name as the key. Replacing its extension would
     // make e.g. `sample.sock` and `sample.other` share `sample.lock`.
     let mut lock_name = path
@@ -89,18 +83,52 @@ fn lock_beside(path: &Path) -> io::Result<fs::File> {
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
         .to_os_string();
     lock_name.push(".cayenchat-translate.lock");
-    let lock_path = path
+    Ok(path
         .parent()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
-        .join(lock_name);
-    let lock = fs::OpenOptions::new()
+        .join(lock_name))
+}
+
+fn lock_options() -> fs::OpenOptions {
+    let mut options = fs::OpenOptions::new();
+    options
         .read(true)
         .write(true)
-        .create(true)
         .mode(0o600)
         // Not through a link, and never blocked opening a FIFO put there.
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(lock_path)?;
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    options
+}
+
+/// Whether a server holds the lock of `path`: it is listening, or has stopped
+/// taking clients and is not done yet. A shared lock is tried and given back
+/// at once.
+pub(crate) fn is_held(path: &Path) -> io::Result<bool> {
+    let lock = match lock_options().open(lock_path(path)?) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    // SAFETY: flock on a descriptor the file owns.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        return Ok(false);
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::WouldBlock {
+        Ok(true)
+    } else {
+        Err(error)
+    }
+}
+
+/// Takes a lock file beside the socket, so that of two processes that start listening at the
+/// same moment only one goes on to look at the socket: checking the socket
+/// and replacing a stale one is not atomic (#1411). The lock is an advisory
+/// `flock`, given back by the system when the process ends, crashed or not.
+/// The file itself is left in place: removing it would let a third process
+/// lock a new file while the second still holds the old one.
+fn lock_beside(path: &Path) -> io::Result<fs::File> {
+    let lock = lock_options().create(true).open(lock_path(path)?)?;
     if !lock.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -208,14 +236,24 @@ impl Listener {
     pub(super) fn wake(&self) -> bool {
         UnixStream::connect(&self.path).is_ok()
     }
-}
 
-impl Drop for Listener {
-    fn drop(&mut self) {
+    /// Stops taking new clients: once the socket file is gone nobody else can
+    /// connect, and `accept` still hands out those already waiting.
+    pub(super) fn retire(&self) {
+        self.remove_socket();
+    }
+
+    fn remove_socket(&self) {
         // Not a newer socket that took the place after ours was removed.
         if fs::symlink_metadata(&self.path).is_ok_and(|metadata| metadata.ino() == self.inode) {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.remove_socket();
     }
 }
 
@@ -296,8 +334,67 @@ pub(super) fn connect_until(path: &Path, deadline: Instant) -> io::Result<UnixSt
     Ok(stream)
 }
 
-pub(super) fn connect(path: &Path, deadline: Instant) -> io::Result<Box<dyn Duplex>> {
+/// The user the server of `stream` runs as, as the system reports it for the
+/// connection: unlike a look at the path, nobody can swap it underneath.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_user(stream: &UnixStream) -> io::Result<libc::uid_t> {
+    // SAFETY: an all-zero ucred is valid.
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the buffer is a ucred of the length given.
+    let done = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut credentials).cast(),
+            &mut length,
+        )
+    };
+    if done != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(credentials.uid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn peer_user(stream: &UnixStream) -> io::Result<libc::uid_t> {
+    let (mut user, mut group) = (0, 0);
+    // SAFETY: two valid places for the ids.
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut user, &mut group) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(user)
+}
+
+/// [`connect`] to a server that runs as `user`; any other gets nothing.
+pub(crate) fn connect_to_user(
+    path: &Path,
+    deadline: Instant,
+    user: libc::uid_t,
+) -> io::Result<Box<dyn Duplex>> {
     let stream = connect_until(path, deadline)?;
+    if peer_user(&stream)? != user {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the socket is not served by this user",
+        ));
+    }
+    ready(stream)
+}
+
+/// [`connect`] to a server of this user only: in a shared place (`/tmp`, for a
+/// path too long for a socket address) somebody else could be listening.
+pub(crate) fn connect_own_user(path: &Path, deadline: Instant) -> io::Result<Box<dyn Duplex>> {
+    // SAFETY: geteuid has no preconditions.
+    connect_to_user(path, deadline, unsafe { libc::geteuid() })
+}
+
+pub(crate) fn connect(path: &Path, deadline: Instant) -> io::Result<Box<dyn Duplex>> {
+    ready(connect_until(path, deadline)?)
+}
+
+fn ready(stream: UnixStream) -> io::Result<Box<dyn Duplex>> {
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     // The answer waits for the translation: the caller's watchdog ends the
     // call at the deadline.

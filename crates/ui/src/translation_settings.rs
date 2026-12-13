@@ -57,6 +57,9 @@ pub(crate) enum Model {
     /// The last download failed; "download" tries again and continues from
     /// what is there.
     Failed(String),
+    /// The last removal failed. It is no failed download: the license may
+    /// never have been accepted, so a download asks as if idle.
+    RemovalFailed(String),
 }
 
 /// One model of the four: its file and what is being done to it. Each is
@@ -138,7 +141,17 @@ impl Drop for TranslationSettings {
     }
 }
 
+// Stands in for the model directory in a test that needs files in it.
+#[cfg(test)]
+thread_local! {
+    static TEST_DIRECTORY: std::cell::RefCell<Option<PathBuf>> = Default::default();
+}
+
 fn directory() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(directory) = TEST_DIRECTORY.with_borrow(Clone::clone) {
+        return Some(directory);
+    }
     cayenchat_storage::translation_model_directory().ok()
 }
 
@@ -489,8 +502,12 @@ impl SettingsWindow {
             && let Err(error) = store.remove()
         {
             log::warn!("translation model removal failed: {error}");
-            self.translation.entry_mut(model).state =
-                Model::Failed(self.i18n.text(Key::TranslationModelIo));
+            let key = if error.kind() == std::io::ErrorKind::WouldBlock {
+                Key::TranslationModelBusy
+            } else {
+                Key::TranslationModelIo
+            };
+            self.translation.entry_mut(model).state = Model::RemovalFailed(self.i18n.text(key));
             cx.notify();
             return;
         }
@@ -1180,7 +1197,7 @@ impl SettingsWindow {
                 };
                 (text, theme.text_secondary)
             }
-            Model::Failed(text) => (text.clone(), theme.warning),
+            Model::Failed(text) | Model::RemovalFailed(text) => (text.clone(), theme.warning),
             Model::Idle if entry.installed => {
                 (i18n.translation_model_ready(&size), theme.text_secondary)
             }
@@ -1776,6 +1793,60 @@ mod tests {
             assert!(entry.partial && !entry.installed);
             assert!(matches!(entry.state, Model::Idle));
         });
+    }
+
+    /// A removal turned away by another process's download is not a failed
+    /// download: getting the model still asks for the license first (#1534).
+    #[gpui::test]
+    fn a_refused_removal_does_not_skip_the_license(cx: &mut TestAppContext) {
+        use crate::settings_window::SettingsTab;
+        use gpui::Modifiers;
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        let model = ModelId::Plamo2b;
+        let directory = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("removal-test-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        super::TEST_DIRECTORY.set(Some(directory.clone()));
+        let file = model.spec().file_name;
+        let partial = directory.join(format!("{file}.part"));
+        std::fs::write(&partial, b"part").unwrap();
+        // A lock this process's downloads do not know of, as another's is.
+        let lock = std::fs::File::create(directory.join(format!("{file}.lock"))).unwrap();
+        lock.try_lock().unwrap();
+        form.update(cx, |form, cx| {
+            form.translation.entry_mut(model).partial = true;
+            form.show_tab(SettingsTab::Experimental, cx);
+            form.remove_translation_model(model, cx);
+        });
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            assert!(matches!(
+                form.translation.entry(model).state,
+                Model::RemovalFailed(_)
+            ));
+        });
+        assert!(partial.exists());
+        if super::engine_available() {
+            crate::support::scroll_settings_to(cx, "translation-model-download-2b");
+            let button = cx.debug_bounds("translation-model-download-2b").unwrap();
+            cx.simulate_click(button.center(), Modifiers::default());
+            cx.run_until_parked();
+            form.read_with(cx, |form, _| {
+                assert_eq!(form.translation.consent, Some(model));
+                assert!(!matches!(
+                    form.translation.entry(model).state,
+                    Model::Downloading { .. }
+                ));
+            });
+        }
+        // The removal can be tried again once the other one is done.
+        drop(lock);
+        form.update(cx, |form, cx| form.remove_translation_model(model, cx));
+        cx.run_until_parked();
+        assert!(!partial.exists());
+        super::TEST_DIRECTORY.set(None);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[gpui::test]

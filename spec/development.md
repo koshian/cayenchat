@@ -313,7 +313,8 @@ The desktop UI requires Rust 1.95 (`crates/ui/Cargo.toml`) for the pinned
 (`rust-version` in the workspace manifest): GPUI
 uses `let` chains, stabilized in 1.88, without declaring its own minimum, and
 several locked dependencies (zbus 1.87, image/icu/encoding_rs 1.88) declare it
-too. `crates/storage` declares 1.89 for `File::try_lock` (conversation logs). Debian's stock rustc 1.85 therefore cannot build; use backports or rustup.
+too. `crates/storage` (conversation logs) and `crates/translate` (model
+downloads, #1534) declare 1.89 for `File::try_lock`. Debian's stock rustc 1.85 therefore cannot build; use backports or rustup.
 Tested compilers are 1.95.0 (macOS) and 1.98.1 (Linux container). Rustfmt and Clippy
 must be available for the corresponding checks. Rustup itself is optional when a
 working toolchain is already provided by another installation.
@@ -1763,6 +1764,22 @@ The tests (`cargo test -p cayenchat-translate ipc`, and in `cayenchat-ui` one
 filter at a time: `cargo test -p cayenchat-ui cli`, `... translate`,
 `... copy_helper`) run the socket and the command against a
 fake translator; the real model is the one above.
+
+The translation daemon (D125) is `cayenslated`, not used by the app yet:
+
+```text
+cargo build -p cayenslated --features llama --release
+cargo test -p cayenchat-translate daemon
+cargo test -p cayenslated
+```
+
+The second runs the daemon's requests in the test process, the third starts the
+executable (without the engine). With a downloaded model, which is only read:
+
+```text
+CAYENCHAT_TRANSLATE_DIR=<model directory> CAYENCHAT_TRANSLATE_MODEL=2b \
+  cargo test -p cayenslated --features llama --release -- --ignored --nocapture
+```
 
 ### Store screenshots
 
