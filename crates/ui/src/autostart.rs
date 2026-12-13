@@ -222,10 +222,23 @@ mod platform {
         Ok(())
     }
 
+    /// The packaged application menu entry. The autostart entry takes its
+    /// descriptions, with their translations, from here.
+    const MENU_ENTRY: &str = include_str!("../../../assets/linux/cayenchat.desktop");
+
+    fn description_lines() -> impl Iterator<Item = &'static str> {
+        MENU_ENTRY
+            .lines()
+            .filter(|line| line.starts_with("GenericName") || line.starts_with("Comment"))
+    }
+
     fn contents(executable: &Path) -> String {
+        let descriptions: String = description_lines()
+            .map(|line| format!("{line}\n"))
+            .collect();
         format!(
             "[Desktop Entry]\nType=Application\nName=CayenChat\n\
-             Comment=Modern IRC client with IRCv3 support\n\
+             {descriptions}\
              Exec={} {AUTOSTART_ARG}\nIcon=cayenchat\nTerminal=false\n\
              X-GNOME-Autostart-enabled=true\n",
             quote(&executable.to_string_lossy())
@@ -368,7 +381,21 @@ mod platform {
                 ),
                 "{text}"
             );
-            assert_eq!(text.lines().count(), 8);
+            // The path's newline adds no line of its own.
+            assert_eq!(text.lines().count(), 7 + description_lines().count());
+        }
+
+        #[test]
+        fn descriptions_match_the_application_menu_entry() {
+            let text = contents(Path::new("/usr/bin/cayenchat"));
+            for line in [
+                "GenericName=Chat Client",
+                "GenericName[ja]=チャットクライアント",
+                "Comment=A lightweight, feature-rich chat client.",
+                "Comment[ja]=高機能で軽量なチャットクライアント。",
+            ] {
+                assert!(text.lines().any(|found| found == line), "{text}");
+            }
         }
 
         #[test]
