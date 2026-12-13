@@ -22,7 +22,7 @@ use cayenchat_model::attachment::{Attachment, AttachmentError, AttachmentSource}
 use cayenchat_storage::{Ircv3Preferences, ServerProfile, Settings, TextEncoding};
 use cayenchat_upload::ExternalUploader;
 use gpui::{prelude::*, *};
-use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
+use gpui_component::setting::{SettingField, SettingItem, SettingPage};
 
 use crate::os_text::WindowOsText;
 
@@ -35,7 +35,7 @@ use crate::{
     input,
     session::PeerAvatarConnection,
     settings_items::TEXT_FIELD_WIDTH,
-    settings_kit::{EnglishSearch as _, element_item, field_item, group, page},
+    settings_kit::{EnglishSearch as _, Group, element_item, field_item, group, page},
     settings_theme::{self, switch_field},
     tooltip::TextTooltip,
 };
@@ -155,7 +155,7 @@ impl SettingsWindow {
                 None,
                 self.own_avatar_items(profile, this, cx),
             ));
-            groups.push(SettingGroup::new().item(self.ircv3_footer(this)));
+            groups.push(Group::untitled(self.ircv3_footer(this)));
         }
         page(title, groups, cx)
     }

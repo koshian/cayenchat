@@ -428,6 +428,7 @@
   "group_keys_send": "送信",
   "group_keys_editing": "修飾キー",
   "group_keys_shortcuts": "ショートカット",
+  "shortcut_search_keywords": "キーバインド, キー割り当て, ホットキー",
   "shortcut_list_hint": "「変更」を押して新しいキーを入力します。ほかのショートカットと重なるキーには警告が付きます。",
   "shortcut_previous_channel_hint": "今のチャンネルの1つ上のチャンネルを選びます。",
   "shortcut_next_channel_hint": "今のチャンネルの1つ下のチャンネルを選びます。",

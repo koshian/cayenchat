@@ -7,13 +7,13 @@ use cayenchat_storage::{
     UPLOAD_JPEG_QUALITY_STEP, UPLOAD_LONG_EDGES, credentials,
 };
 use gpui::{prelude::*, *};
-use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
+use gpui_component::setting::{SettingField, SettingItem, SettingPage};
 
 use crate::{
     SettingsTab, SettingsWindow,
     os_text::WindowOsText,
     secrets, settings_file,
-    settings_kit::{EnglishSearch as _, element_item, field_item, footer_item, group, page},
+    settings_kit::{EnglishSearch as _, Group, element_item, field_item, footer_item, group, page},
     settings_theme,
 };
 
@@ -434,7 +434,12 @@ impl SettingsWindow {
 
     /// The Credentials tab: where secrets are kept, a dropdown whose choice
     /// moves the saved ones, with the state of each place under it.
-    pub(crate) fn credentials_page(&self, title: String, this: &WeakEntity<Self>) -> SettingPage {
+    pub(crate) fn credentials_page(
+        &self,
+        title: String,
+        this: &WeakEntity<Self>,
+        cx: &App,
+    ) -> SettingPage {
         let i18n = &self.i18n;
         let options = vec![
             (
@@ -518,11 +523,15 @@ impl SettingsWindow {
                 .children(this.render_leftovers(cx))
                 .into_any_element()
         });
-        SettingPage::new(title).group(group(
-            i18n.text(Key::GroupCredentialsStorage),
-            Some(i18n.text(Key::CredentialsIntro)),
-            vec![location, notes],
-        ))
+        page(
+            title,
+            [group(
+                i18n.text(Key::GroupCredentialsStorage),
+                Some(i18n.text(Key::CredentialsIntro)),
+                vec![location, notes],
+            )],
+            cx,
+        )
     }
 }
 
@@ -737,7 +746,7 @@ impl SettingsWindow {
                     None,
                     self.image_conversion_items(this),
                 ),
-                SettingGroup::new().item(footer_item(this, SettingsTab::ImageUpload)),
+                Group::untitled(footer_item(this, SettingsTab::ImageUpload)),
             ],
             cx,
         )

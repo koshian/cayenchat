@@ -12,14 +12,14 @@
 
 use crate::localization::Key;
 use gpui::{Axis, EntityInputHandler};
-use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
+use gpui_component::setting::{SettingField, SettingItem, SettingPage};
 use gpui_component::{
     Sizable,
     input::{Input, InputEvent, InputState},
 };
 
 use super::*;
-use crate::settings_kit::{EnglishSearch as _, element_item, field_item, group, page};
+use crate::settings_kit::{EnglishSearch as _, Group, element_item, field_item, group, page};
 use crate::settings_theme::switch_field;
 
 /// Value of the dropdown entry that adds a server.
@@ -104,7 +104,9 @@ impl SettingsWindow {
                 ),
             ]);
         }
-        groups.push(SettingGroup::new().item(self.connection_footer(adding, connected, this)));
+        groups.push(Group::untitled(
+            self.connection_footer(adding, connected, this),
+        ));
         page(title, groups, cx)
     }
 
