@@ -6320,14 +6320,19 @@ app loading the model) of `spec/translate-shared-state-research-2026-12-10.md`.
 - **One destination per user, started on demand.** For example
   `cayenslate/daemon-v1.sock` (Unix) and `cayenslated-v1-<SID>` (Windows),
   reachable by the owner only, never TCP. A client connects; if that fails it
-  starts the daemon, waits briefly and connects again. The daemon takes
-  `daemon.lock` with `try_lock`, holds it while it runs and exits at once when
-  it cannot take it, so clients that start together get one daemon.
+  starts the daemon, waits briefly and connects again. The daemon takes a
+  `try_lock` whose identity is derived from the complete IPC destination, holds
+  it while it runs and exits at once when it cannot take it, so clients that
+  start together for that destination get one daemon. Different destinations
+  must not contend: the protocol version and the normal/Test Build namespace
+  are part of both endpoint and lock identity. On Windows the Test Build
+  distinction is in the named-pipe name as well as any directory choice.
 - **Versions are separate destinations.** The protocol version is part of the
   name (`-v1`): an incompatible format gets a new name and its daemon runs
-  beside the old one. No negotiation, and a running daemon of another version
-  is never stopped or replaced. An isolated Test Build keeps using a directory
-  of its own.
+  beside the old one, with an independent lock. No negotiation, and a running
+  daemon of another version is never stopped or replaced. An isolated Test
+  Build keeps using its own namespace, including on platforms where endpoint
+  names are not derived from a directory.
 - **One request per connection.** The framing of the existing `ipc` module (one
   header line, size limits, an owner-only endpoint). Closing the connection
   cancels; no request IDs, no multiplexing. The operations are `translate` and
