@@ -162,12 +162,9 @@ pub struct Defaults {
 }
 
 impl Defaults {
-    pub fn from_settings() -> Self {
-        let experimental = cayenchat_storage::load()
-            .ok()
-            .flatten()
-            .map(|settings| settings.experimental)
-            .unwrap_or_default();
+    pub fn of(settings: Option<&Settings>) -> Self {
+        let fallback = Experimental::default();
+        let experimental = settings.map_or(&fallback, |settings| &settings.experimental);
         let language = |target| match target {
             TranslationTarget::Japanese => Language::Japanese,
             TranslationTarget::English => Language::English,
@@ -216,12 +213,11 @@ fn read_text(input: &mut impl Read) -> Result<String, String> {
     Ok(text)
 }
 
-/// [`translate_by`] with the saved settings.
-fn translate_with_settings(request: Request) -> Result<String, String> {
-    let settings = cayenchat_storage::load()
+/// The saved settings, or why they cannot be read.
+fn saved_settings() -> Result<Settings, String> {
+    Ok(cayenchat_storage::load()
         .map_err(|error| format!("could not read CayenChat's settings: {error}"))?
-        .unwrap_or_default();
-    translate_by(&settings, request)
+        .unwrap_or_default())
 }
 
 /// Translates `request` with the backend `settings` choose, the daemon or the
@@ -340,10 +336,13 @@ pub fn run(
 pub fn main(args: &[OsString]) -> i32 {
     #[cfg(windows)]
     attach_console();
+    // Read once, so the languages and the backend are of the same settings
+    // even when the app saves while the standard input is read.
+    let settings = std::cell::LazyCell::new(saved_settings);
     run(
         args,
-        Defaults::from_settings,
-        translate_with_settings,
+        || Defaults::of(settings.as_ref().ok()),
+        |request| translate_by(settings.as_ref()?, request),
         &cayenchat_storage::translation_ipc_path(),
         &mut std::io::stdin().lock(),
         &mut std::io::stdout().lock(),
