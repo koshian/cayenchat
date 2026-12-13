@@ -17,25 +17,6 @@ it loses focus. `update_ime_enabled` asks `query_ime_enabled()` (gpui-pre's
 Not built or run in CI on Linux; check with MS-IME and Google Japanese Input
 on Windows.
 
-## Candidate window follows the converted clause (CayenChat #1502)
-
-Upstream places the IME windows only on `WM_IME_STARTCOMPOSITION`. After a
-`WM_IME_COMPOSITION` with `GCS_COMPSTR` or `GCS_COMPATTR`, `events.rs`
-(`retrieve_clause_position`) now places both again at the first
-`ATTR_TARGET_CONVERTED` / `ATTR_TARGET_NOTCONVERTED` unit of the composition,
-or at the composition's start when there is none. It reads the attribute
-itself: the input handler's selection is the caret, which is at the end of the
-composition during conversion. Without marked text (a plain result) nothing
-moves.
-
-The bounds come from the input's last painted layout. Moving between clauses
-keeps the text, so they match; if one update both changes the text and rewraps
-the clause's start, the position is a frame old until the next update.
-
-Check on Windows 11 with MS-IME and ATOK: convert multiple clauses, move the
-target left and right while candidates are visible, and repeat with the target
-on a wrapped input line.
-
 ## Window teardown and activation (#1081)
 
 - `WindowsWindow`'s drop skips `RevokeDragDrop`/`DestroyWindow` when `IsWindow`
@@ -81,3 +62,22 @@ application.
 Channel masks are added after the header only for the 40-byte
 BITMAPINFOHEADER (`BI_BITFIELDS` 12 bytes, `BI_ALPHABITFIELDS` 16); the V4 and
 V5 headers contain them, so a well-formed V4/V5 DIB is accepted.
+
+## Candidate window follows the converted clause (CayenChat #1502)
+
+Upstream places the IME windows only on `WM_IME_STARTCOMPOSITION`. After a
+`WM_IME_COMPOSITION` with `GCS_COMPSTR` or `GCS_COMPATTR`, `events.rs`
+(`retrieve_clause_position`) now places both again at the first
+`ATTR_TARGET_CONVERTED` / `ATTR_TARGET_NOTCONVERTED` unit of the composition,
+or at the composition's start when there is none. It reads the attribute
+itself: the input handler's selection is the caret, which is at the end of the
+composition during conversion. Without marked text (a plain result) nothing
+moves.
+
+The bounds come from the input's last painted layout. Moving between clauses
+keeps the text, so they match; if one update both changes the text and rewraps
+the clause's start, the position is a frame old until the next update.
+
+Check on Windows 11 with MS-IME and ATOK: convert multiple clauses, move the
+target left and right while candidates are visible, and repeat with the target
+on a wrapped input line.
