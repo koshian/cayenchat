@@ -4979,9 +4979,17 @@ stays in the app (D098); the command and any helper only hand text over.
   makes checking and replacing a stale socket safe when two new processes start
   together. The lock file stays in place so another process cannot lock a
   different inode. The client does
-  not trust the name: it opens the pipe with anonymous impersonation and,
-  before sending anything, checks that the process serving it
-  (`GetNamedPipeServerProcessId`) runs as the same user, else it refuses. A
+  not trust the path either: on Unix, after connecting and before sending
+  anything, it checks that the listening process has its own effective user
+  (`SO_PEERCRED` on Linux, `getpeereid` elsewhere), else it refuses (#1538).
+  Linux reports a user with no mapping in the client's user namespace as
+  `overflowuid`, so a client that runs as that id in a namespace that does not
+  map every id cannot tell who listens and refuses every server, as it does
+  when `/proc` does not tell. That `overflowuid` is read after the query and
+  assumed unchanged in between (accepted limitation): only the host's root can
+  change it, and that root can read the text anyway. On Windows it does not trust the name: it opens the pipe with anonymous
+  impersonation and, before sending anything, checks that the process serving
+  it (`GetNamedPipeServerProcessId`) runs as the same user, else it refuses. A
   pipe that is momentarily busy (the server makes its next instance, already
   made before a client is handed on) is retried, not reported as "not
   running". The listener also holds a named mutex,
