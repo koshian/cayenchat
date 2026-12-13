@@ -338,6 +338,23 @@ Application state and orchestration: selected conversation, unread state, comman
 
 Must not contain rendering code.
 
+The state `AppState` publishes to the UI (connection status, conversations,
+logs, participants, selection) names no protocol stage or notation and no
+host facility (credentials, connection handles, paths, settings, wire or
+storage formats) (#1503). A backend's adapter translates on the way in:
+
+- `ConnectionStatus` is `Connecting`, `SigningIn`, `Online` or
+  `Disconnected` with a text to show (IRC: `SigningIn` is registration,
+  `Online` is after `001`).
+- `Conversation::mode_label` is shown as it is; the adapter writes its own
+  notation (IRC: `irc-core` sends `+nt`).
+- `Member` carries the display name, the rank mark to show before it and
+  whether it is listed with the operators; `ConversationKind::Private` has a
+  peer key the adapter folded.
+- `AppState::casemapping` is the network's name-matching rule. Its values
+  come from IRC's `CASEMAPPING`, but the UI only compares and keys names
+  through it and never branches on which rule it is.
+
 ### ui
 
 GPUI desktop interface.

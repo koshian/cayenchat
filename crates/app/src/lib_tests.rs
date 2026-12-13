@@ -12,6 +12,29 @@ fn live_state(host: String, channels: Vec<String>) -> AppState {
     state
 }
 
+#[test]
+fn connection_stages_and_the_mode_label_are_published_while_they_hold() {
+    let network = NetworkId(1);
+    let mut state = live_state("Libera".into(), vec!["#a".into()]);
+    state.set_status(network, ConnectionStatus::SigningIn);
+    assert_eq!(state.status(network), Some(&ConnectionStatus::SigningIn));
+    assert!(!state.is_online(network));
+
+    state.set_status(network, ConnectionStatus::Online);
+    assert!(state.is_online(network));
+    state.joined_channel(network, "#a");
+    let id = state.channel_id(network, "#a").unwrap();
+    let label = |state: &AppState| state.conversation(id).unwrap().mode_label.clone();
+    // Unknown until the source states it; the text is kept as given.
+    assert_eq!(label(&state), None);
+    state.set_channel_mode_label(network, "#a", "+nt");
+    assert_eq!(label(&state).as_deref(), Some("+nt"));
+
+    state.set_status(network, ConnectionStatus::Disconnected("gone".into()));
+    assert!(!state.is_online(network));
+    assert_eq!(label(&state), None);
+}
+
 /// Two networks with two channels each (conversation IDs 1 to 4), every
 /// channel and server active and #rust and #random unread. The first
 /// channel is selected.
@@ -247,7 +270,7 @@ fn live_events_update_channel_roster_unread_and_connection_state() {
         state.status(NetworkId(1)),
         Some(&ConnectionStatus::Connecting)
     );
-    state.set_status(NetworkId(1), ConnectionStatus::Registered);
+    state.set_status(NetworkId(1), ConnectionStatus::Online);
     state.joined_channel(NetworkId(1), "#two");
     state.set_members(NetworkId(1), "#two", roster(&["@alice"]));
     state.append_channel_message(
@@ -636,7 +659,7 @@ fn a_parted_channels_place_survives_another_move() {
 #[test]
 fn a_removed_channel_leaves_the_tree_the_order_and_its_group() {
     let mut state = two_networks();
-    state.set_status(NetworkId(1), ConnectionStatus::Registered);
+    state.set_status(NetworkId(1), ConnectionStatus::Online);
     state.joined_channel(NetworkId(1), "#C");
     state.set_channel_order(NetworkId(1), vec!["#c".into(), "#a".into(), "#b".into()]);
     let c = state.channel_id(NetworkId(1), "#c").unwrap();
@@ -1398,7 +1421,7 @@ fn private(
 #[test]
 fn private_conversations_are_created_once_per_peer_and_network() {
     let mut state = two_networks();
-    state.set_status(NetworkId(1), ConnectionStatus::Registered);
+    state.set_status(NetworkId(1), ConnectionStatus::Online);
     let first = private(&mut state, NetworkId(1), "Bob", "hi").unwrap();
     let again = private(&mut state, NetworkId(1), "bob", "again").unwrap();
     assert_eq!(first, again, "the adapter's folded key decides");
@@ -1562,7 +1585,7 @@ fn renames_follow_the_peer_but_never_merge_conversations() {
 fn private_conversations_end_with_their_session_and_can_be_closed() {
     let mut state = live_state("irc.example".into(), vec!["#a".into()]);
     let network = NetworkId(1);
-    state.set_status(network, ConnectionStatus::Registered);
+    state.set_status(network, ConnectionStatus::Online);
     let bob = private(&mut state, network, "bob", "hi").unwrap();
     state.dispatch(Command::SelectChannel(bob));
     state.set_status(network, ConnectionStatus::Disconnected("gone".into()));
@@ -1570,7 +1593,7 @@ fn private_conversations_end_with_their_session_and_can_be_closed() {
         !state.is_active_channel(bob),
         "cannot send while disconnected"
     );
-    state.set_status(network, ConnectionStatus::Registered);
+    state.set_status(network, ConnectionStatus::Online);
     assert!(state.is_active_channel(bob));
     // Channels cannot be closed this way.
     let channel = state.channel_id(network, "#a").unwrap();
@@ -2053,7 +2076,7 @@ fn older_pages_wait_for_recent_history_and_skip_private_or_unidentified_logs() {
         meta(Some(9), Some("p9"), Provenance::Live),
         Unread::Leave,
     );
-    state.set_status(network, ConnectionStatus::Registered);
+    state.set_status(network, ConnectionStatus::Online);
     assert!(state.request_older_history(peer).is_none());
 }
 
@@ -2193,7 +2216,7 @@ fn live(state: &mut AppState, text: &str, millis: u64, msgid: Option<&str>) {
 fn cut_off() -> (AppState, NetworkId, ConversationId) {
     let mut state = live_state("irc.example".into(), vec!["#a".into(), "#b".into()]);
     let network = NetworkId(1);
-    state.set_status(network, ConnectionStatus::Registered);
+    state.set_status(network, ConnectionStatus::Online);
     state.set_history_paging(network, true);
     state.joined_channel(network, "#a");
     state.joined_channel(network, "#b");
@@ -2223,7 +2246,7 @@ fn cut_off() -> (AppState, NetworkId, ConversationId) {
 /// The next session rejoins #a, whose JOIN shows up before the missed
 /// lines are asked for.
 fn rejoin(state: &mut AppState, network: NetworkId, paging: bool) {
-    state.set_status(network, ConnectionStatus::Registered);
+    state.set_status(network, ConnectionStatus::Online);
     state.set_history_paging(network, paging);
     state.joined_channel(network, "#a");
     state.append_channel_activity_at(
@@ -2363,7 +2386,7 @@ fn results_of_an_earlier_attempt_are_not_applied_to_a_later_one() {
         Some("m1000")
     );
     // Attempt 2 dies before rejoining: nothing changes.
-    state.set_status(network, ConnectionStatus::Registered);
+    state.set_status(network, ConnectionStatus::Online);
     state.set_history_paging(network, true);
     state.set_status(network, ConnectionStatus::Disconnected("third".into()));
     assert_eq!(state.history_resume(network), resume);

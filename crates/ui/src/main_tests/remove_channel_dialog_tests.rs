@@ -61,7 +61,7 @@ fn the_auto_join_choice_is_offered_only_for_listed_channels(cx: &mut TestAppCont
     let (chat, cx, _file) = new_chat(cx, "#a,-#B,#c");
     chat.update_in(cx, |chat, window, cx| {
         chat.state
-            .set_status(NetworkId(1), cayenchat_app::ConnectionStatus::Registered);
+            .set_status(NetworkId(1), cayenchat_app::ConnectionStatus::Online);
         // A switched-off entry is not in the tree until joined by hand.
         for name in ["#B", "#d"] {
             chat.state.joined_channel(NetworkId(1), name);

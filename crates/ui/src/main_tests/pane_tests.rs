@@ -3359,10 +3359,7 @@ fn events_stay_with_their_server_and_removed_servers_disappear(cx: &mut TestAppC
             chat.state.status(custom_net),
             Some(ConnectionStatus::Disconnected(_))
         ));
-        assert_eq!(
-            chat.state.status(ircnet),
-            Some(&ConnectionStatus::Registered)
-        );
+        assert_eq!(chat.state.status(ircnet), Some(&ConnectionStatus::Online));
 
         // Removing the server from the settings drops it and its state.
         let removed: Vec<_> = chat
@@ -4120,9 +4117,9 @@ fn the_title_leads_with_the_known_modes_of_the_selected_channel(cx: &mut TestApp
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     chat.update(cx, |chat, cx| {
-        let modes = |flags: &str| Event::ChannelModes {
+        let modes = |label: &str| Event::ChannelModes {
             channel: "#a".into(),
-            flags: flags.into(),
+            label: label.into(),
         };
         chat.handle_events(
             NetworkId(1),
@@ -4142,7 +4139,7 @@ fn the_title_leads_with_the_known_modes_of_the_selected_channel(cx: &mut TestApp
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
         // Unknown modes are left out rather than shown as `[+]`.
         assert!(chat.window_title().starts_with("#a @ "));
-        chat.handle_events(NetworkId(1), vec![modes("snt")], Worker::Running, cx);
+        chat.handle_events(NetworkId(1), vec![modes("+snt")], Worker::Running, cx);
         assert!(
             chat.window_title().starts_with("[+snt] #a @ "),
             "{}",
@@ -4152,7 +4149,7 @@ fn the_title_leads_with_the_known_modes_of_the_selected_channel(cx: &mut TestApp
         chat.handle_events(NetworkId(1), vec![modes("")], Worker::Running, cx);
         assert!(chat.window_title().starts_with("#a @ "));
         // Leaving forgets the modes.
-        chat.handle_events(NetworkId(1), vec![modes("m")], Worker::Running, cx);
+        chat.handle_events(NetworkId(1), vec![modes("+m")], Worker::Running, cx);
         chat.handle_events(
             NetworkId(1),
             vec![Event::Parted {
@@ -4167,7 +4164,7 @@ fn the_title_leads_with_the_known_modes_of_the_selected_channel(cx: &mut TestApp
             chat.window_title()
         );
         // A late reply for a channel that is no longer joined is ignored.
-        chat.handle_events(NetworkId(1), vec![modes("m")], Worker::Running, cx);
+        chat.handle_events(NetworkId(1), vec![modes("+m")], Worker::Running, cx);
         assert!(
             !chat.window_title().contains("[+"),
             "{}",

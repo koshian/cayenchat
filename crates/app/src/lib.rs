@@ -130,11 +130,18 @@ pub enum Command {
     SelectServerAt(usize),
 }
 
+/// Where a network's connection stands, in terms any backend has. Each
+/// backend's adapter maps its own stages onto these.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectionStatus {
     Connecting,
-    TransportConnected,
-    Registered,
+    /// The link is up and the session is being established (IRC:
+    /// registration).
+    SigningIn,
+    /// The session is established; messages can be sent and received.
+    Online,
+    /// Why there is no connection, as text to show. It may come from the
+    /// server.
     Disconnected(String),
 }
 
@@ -716,7 +723,7 @@ impl AppState {
 
     pub fn set_status(&mut self, id: NetworkId, status: ConnectionStatus) {
         if self.networks.iter().any(|network| network.id == id) {
-            if status == ConnectionStatus::Registered {
+            if status == ConnectionStatus::Online {
                 self.active_servers.insert(id);
                 // Private conversations need no join: usable once registered.
                 for conversation in &self.conversations {
@@ -740,15 +747,15 @@ impl AppState {
                     self.pending_history.remove(&channel.id);
                     self.older_history.remove(&channel.id);
                     channel.members.clear();
-                    channel.modes = None;
+                    channel.mode_label = None;
                 }
             }
             self.statuses.insert(id, status);
         }
     }
 
-    /// Whether `id` had a registered connection that has not ended yet.
-    pub fn is_registered(&self, id: NetworkId) -> bool {
+    /// Whether `id` had an established session that has not ended yet.
+    pub fn is_online(&self, id: NetworkId) -> bool {
         self.active_servers.contains(&id)
     }
 
@@ -925,7 +932,7 @@ impl AppState {
             },
             name,
         )?;
-        if self.status(network) == Some(&ConnectionStatus::Registered) {
+        if self.status(network) == Some(&ConnectionStatus::Online) {
             self.active_channels.insert(id);
         }
         Some(id)
@@ -1155,7 +1162,7 @@ impl AppState {
                 topic: String::new(),
                 messages: Vec::new(),
                 members: Vec::new(),
-                modes: None,
+                mode_label: None,
             },
         );
         Some(id)
@@ -1166,19 +1173,20 @@ impl AppState {
             self.active_channels.insert(id);
             // A new join starts without modes until the server states them.
             if let Some(channel) = self.conversation_mut(id) {
-                channel.modes = None;
+                channel.mode_label = None;
             }
         }
     }
 
-    /// Sets the mode letters of a joined channel. Ignored for channels that
-    /// are not joined, so a late reply cannot revive a left channel's modes.
-    pub fn set_channel_modes(&mut self, network: NetworkId, name: &str, modes: &str) {
+    /// Sets the mode label of a joined channel (see
+    /// [`Conversation::mode_label`]). Ignored for channels that are not
+    /// joined, so a late reply cannot revive a left channel's modes.
+    pub fn set_channel_mode_label(&mut self, network: NetworkId, name: &str, label: &str) {
         if let Some(id) = self.channel_id(network, name)
             && self.active_channels.contains(&id)
             && let Some(channel) = self.conversation_mut(id)
         {
-            channel.modes = Some(modes.to_owned());
+            channel.mode_label = Some(label.to_owned());
         }
     }
 
@@ -1191,7 +1199,7 @@ impl AppState {
             self.resume_points.remove(&id);
             if let Some(channel) = self.conversation_mut(id) {
                 channel.members.clear();
-                channel.modes = None;
+                channel.mode_label = None;
             }
         }
     }

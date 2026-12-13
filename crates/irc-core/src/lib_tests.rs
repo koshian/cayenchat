@@ -2201,9 +2201,9 @@ fn joining_queries_the_channel_modes_and_follows_changes_without_arguments() {
     let mut logged = Vec::new();
     while Instant::now() < deadline && flags.len() < 3 {
         match connection.try_recv() {
-            Some(Event::ChannelModes { channel, flags: f }) => {
+            Some(Event::ChannelModes { channel, label }) => {
                 assert_eq!(channel, "#a");
-                flags.push(f);
+                flags.push(label);
             }
             Some(Event::ChannelActivity {
                 kind: ChannelActivityKind::ModeChanged { modes, .. },
@@ -2213,7 +2213,7 @@ fn joining_queries_the_channel_modes_and_follows_changes_without_arguments() {
             None => thread::sleep(Duration::from_millis(5)),
         }
     }
-    assert_eq!(flags, ["sntkl", "ntklm", "ntklm"]);
+    assert_eq!(flags, ["+sntkl", "+ntklm", "+ntklm"]);
     // Only the MODE lines are activity; the 324 is not a mode change.
     assert_eq!(logged.len(), 2, "{logged:?}");
     assert!(logged.iter().all(|modes| !modes.contains("secret")));
@@ -2666,7 +2666,7 @@ fn own_kick_with_spelling(casemapping: &str, nick: &str, kicked: &str) {
         && kicked_at.is_none_or(|at| at.elapsed() < Duration::from_millis(300))
     {
         match connection.try_recv() {
-            Some(Event::ChannelModes { flags, .. }) => modes.push(flags),
+            Some(Event::ChannelModes { label, .. }) => modes.push(label),
             Some(Event::ChannelActivity {
                 kind: ChannelActivityKind::Kicked { own, .. },
                 ..
@@ -2682,7 +2682,7 @@ fn own_kick_with_spelling(casemapping: &str, nick: &str, kicked: &str) {
     assert_eq!(kicked_own, Some(true));
     assert!(parted);
     // The 324 after the kick finds no tracked channel.
-    assert_eq!(modes, ["n"]);
+    assert_eq!(modes, ["+n"]);
     drop(connection);
     server.join().unwrap();
 }

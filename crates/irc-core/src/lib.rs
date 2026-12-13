@@ -951,12 +951,13 @@ pub enum Event {
     JoinedReplayed {
         channel: String,
     },
-    /// The mode letters set on a joined channel, in the order learned: from
-    /// `RPL_CHANNELMODEIS` after our join, then kept current by `MODE`.
-    /// Arguments (key, limit) and member or list modes are not included.
+    /// The modes set on a joined channel: from `RPL_CHANNELMODEIS` after our
+    /// join, then kept current by `MODE`. `label` is what to show (`+nt`,
+    /// the letters in the order learned; empty when none is set). Arguments
+    /// (key, limit) and member or list modes are not included.
     ChannelModes {
         channel: String,
-        flags: String,
+        label: String,
     },
     Parted {
         channel: String,
@@ -4764,7 +4765,10 @@ impl Worker {
                 &self.isupport,
                 self.replay.in_history_batch(message),
             )
-            .map(|(channel, flags)| Event::ChannelModes { channel, flags })
+            .map(|(channel, flags)| Event::ChannelModes {
+                channel,
+                label: chanmodes::label(&flags),
+            })
             .into_iter()
             .collect()
     }

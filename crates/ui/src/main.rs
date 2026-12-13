@@ -1552,8 +1552,8 @@ impl ChatWindow {
     fn status_text(&self, status: Option<&ConnectionStatus>) -> String {
         match status {
             Some(ConnectionStatus::Connecting) => self.i18n.text(Key::StatusConnecting),
-            Some(ConnectionStatus::TransportConnected) => self.i18n.text(Key::StatusRegistering),
-            Some(ConnectionStatus::Registered) => self.i18n.text(Key::StatusConnected),
+            Some(ConnectionStatus::SigningIn) => self.i18n.text(Key::StatusRegistering),
+            Some(ConnectionStatus::Online) => self.i18n.text(Key::StatusConnected),
             Some(ConnectionStatus::Disconnected(reason)) => {
                 Self::disconnected_status_text(&self.i18n, reason)
             }
@@ -1617,8 +1617,8 @@ impl ChatWindow {
                 };
                 let name = display::neutralize_bidi_owned(name);
                 // Known, non-empty modes come first; unknown ones are left out.
-                let name = match channel.modes.as_deref() {
-                    Some(modes) if !modes.is_empty() => format!("[+{modes}] {name}"),
+                let name = match channel.mode_label.as_deref() {
+                    Some(label) if !label.is_empty() => format!("[{label}] {name}"),
                     _ => name,
                 };
                 let topic = cayenchat_irc_core::text::strip_formatting(&channel.topic);
@@ -1985,7 +1985,7 @@ impl ChatWindow {
                     .as_ref()
                     .map(ConnectionConfig::wire_quit_message)
             });
-            let registered = self.state.is_registered(network);
+            let registered = self.state.is_online(network);
             if let Some(connection) = self
                 .sessions
                 .get_mut(&network)
@@ -3436,7 +3436,7 @@ impl ChatWindow {
         let reason = failure_reason::localized(&self.i18n, reason);
         // Only a lost registered connection marks the conversations; failed
         // retries would repeat the line in every log.
-        let was_registered = self.state.is_registered(network);
+        let was_registered = self.state.is_online(network);
         if was_registered {
             self.log_own_quit(network, &reason);
         }
@@ -3677,9 +3677,7 @@ impl ChatWindow {
             .get(&network)
             .and_then(|session| session.irc.as_ref())
         {
-            Some(connection)
-                if self.state.status(network) == Some(&ConnectionStatus::Registered) =>
-            {
+            Some(connection) if self.state.status(network) == Some(&ConnectionStatus::Online) => {
                 Ok(connection)
             }
             _ => Err(self.i18n.text(Key::NotConnected)),
@@ -4058,7 +4056,7 @@ impl ChatWindow {
         let channel = self.state.selected_channel().filter(|c| !c.is_private());
         let registered = self
             .selected_network_id()
-            .is_some_and(|network| self.state.is_registered(network));
+            .is_some_and(|network| self.state.is_online(network));
         toolbar::State {
             connected: self.can_disconnect_selected(),
             can_connect: self.can_connect_selected() || self.can_reconnect_selected(),
@@ -5992,8 +5990,7 @@ impl ChatWindow {
                     session.connection_started = None;
                     session.filehost = None;
                 }
-                self.state
-                    .set_status(network, ConnectionStatus::TransportConnected);
+                self.state.set_status(network, ConnectionStatus::SigningIn);
                 self.state
                     .append_server_message(network, self.i18n.text(Key::EventTransportConnected));
             }
@@ -6006,7 +6003,7 @@ impl ChatWindow {
                     session.retry_attempt = 0;
                     session.own_nickname = Some(nickname.clone());
                 }
-                self.state.set_status(network, ConnectionStatus::Registered);
+                self.state.set_status(network, ConnectionStatus::Online);
                 self.state
                     .append_server_message(network, self.i18n.event_registered(&nickname));
             }
@@ -6023,8 +6020,8 @@ impl ChatWindow {
                 self.state
                     .append_server_message(network, self.i18n.event_joined(&channel));
             }
-            Event::ChannelModes { channel, flags } => {
-                self.state.set_channel_modes(network, &channel, &flags);
+            Event::ChannelModes { channel, label } => {
+                self.state.set_channel_mode_label(network, &channel, &label);
             }
             Event::OpRegain { channel, status } => {
                 let key = match status {
@@ -6829,7 +6826,7 @@ impl ChatWindow {
         } else if let Some((network, channels)) = network
             .filter(|network| {
                 connection.is_some()
-                    && self.state.status(*network) == Some(&ConnectionStatus::Registered)
+                    && self.state.status(*network) == Some(&ConnectionStatus::Online)
             })
             .zip(channel_keys::plain_join_channels(text))
         {
@@ -6837,7 +6834,7 @@ impl ChatWindow {
             self.join_channels(network, &channels, cx)
         } else if let Some(connection) = connection {
             if network.and_then(|network| self.state.status(network))
-                != Some(&ConnectionStatus::Registered)
+                != Some(&ConnectionStatus::Online)
             {
                 Err(self.i18n.text(Key::WaitRegistration))
             } else if text.starts_with('/') {
@@ -7799,8 +7796,8 @@ impl ChatWindow {
                 };
                 // Every server shows its state, also before any connection.
                 let (status_icon, status_color) = match self.state.status(server_id) {
-                    Some(ConnectionStatus::Registered) => ("link", theme.status_connected),
-                    Some(ConnectionStatus::Connecting | ConnectionStatus::TransportConnected) => {
+                    Some(ConnectionStatus::Online) => ("link", theme.status_connected),
+                    Some(ConnectionStatus::Connecting | ConnectionStatus::SigningIn) => {
                         ("ellipsis", theme.text_secondary)
                     }
                     _ => ("unlink", theme.text_muted),
@@ -9970,7 +9967,7 @@ impl ChatWindow {
         let registration_incomplete = self
             .selected_network_id()
             .and_then(|network| self.state.status(network))
-            != Some(&ConnectionStatus::Registered);
+            != Some(&ConnectionStatus::Online);
         ChannelLogLayout {
             // A server's log always shows the connection status; a channel's
             // only while its connection is not up.
