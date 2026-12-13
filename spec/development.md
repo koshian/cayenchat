@@ -1641,11 +1641,20 @@ startup without servers, fixed separately.
 
 ### Local translation (experimental, #1162, D098)
 
-`cargo build -p cayenchat-ui --features translation` builds the llama.cpp
-engine (CMake and a C++ compiler are needed; the first build compiles
-llama.cpp, about two minutes). Without the feature nothing of it is built and
-`cargo tree -p cayenchat-ui` has no llama crate (CI checks this on Linux;
-`clippy --all-features` builds the engine on every CI platform).
+The local model runs in the daemon `cayenslated` (D125), which the app and
+`cayenslate` start from the directory of their own executable:
+
+```text
+cargo build -p cayenslated --features llama --release
+cargo build -p cayenchat-ui --release
+```
+
+The first builds the llama.cpp engine (CMake and a C++ compiler are needed; the
+first build compiles llama.cpp, about two minutes). Without it the daemon
+answers that there is no engine, and without the executable the Experimental
+tab says so. `cargo tree -p cayenchat-ui --all-features` has no llama crate (CI
+checks this on Linux; `clippy --all-features` builds the engine on every CI
+platform).
 On FreeBSD the base system's Clang and libc++ are the C++ compiler and library;
 only `cmake` is needed from packages (`pkg install cmake`, already in the
 CI job's list). The bindings are pre-generated, so libclang is not needed, and
@@ -1664,8 +1673,8 @@ It downloads the model on the first run (573,126,848 bytes for the default
 before and after the model is loaded. `CAYENCHAT_TRANSLATE_MODEL=2b` (or `8b`,
 `31b`) runs the same tests with another size (#1189); the files are 1.8, 5.3 and
 19.5 GB, so check the disk and the memory first (D103). This is also how to tell whether a crates.io release of
-`llama-cpp-2` can replace the git commit (D098). For the GUI, build with the
-feature, download a model from its row in Settings → Experimental and accept
+`llama-cpp-2` can replace the git commit (D098). For the GUI, build both as
+above, download a model from its row in Settings → Experimental and accept
 the license (the first one turns the translation on, D106); the model goes to
 `<data directory>/CayenChat/models` (`models` in a test build's directory).
 To look at the settings with a model without downloading one, a sparse file of
@@ -1674,10 +1683,11 @@ check when loaded).
 
 ### Translating from other programs: `cayenslate` (experimental, #1179, D102)
 
-While the experimental translation is on and the model is downloaded, the
-running app translates text for other programs of the same user through a
-local socket (a named pipe on Windows). `cayenchat translate` is the client;
-started under the name `cayenslate` (a link or a copy of the executable) it is
+While the experimental translation is on, `cayenchat translate` translates
+text with the translation of the app's settings: the daemon (with a downloaded
+model) or the external server. The app need not be running, except for
+`--panel`, which asks it through a local socket (a named pipe on Windows).
+Started under the name `cayenslate` (a link or a copy of the executable) it is
 the same command.
 
 ```text
@@ -1691,13 +1701,13 @@ echo "Hello"      | cayenslate --model 8b       # with the 8B instead of the set
 It reads standard input to the end (at most 2000 bytes of UTF-8) and writes
 the translation and a line break to standard output. `--from` and `--to` take
 the codes of the model card (`ja`, `en`, `zh-hans`, ...; `--from auto` detects).
-`--model 0.8b|2b|8b|31b` names the model (#1189, D103); left out, the app
-uses the default model of its settings, and with `--panel` the model selected
-in the open translation window (a new window starts with the settings' model
-for it, #1235). A named model that is not downloaded is an error (never another
-model in its place). When CayenChat is not running, its translation is off or
-the model is missing, it says so on standard error and exits with 1 (2 for a
-wrong command line, an unknown model included).
+`--model 0.8b|2b|8b|31b` names the model (#1189, D103); left out, it is the
+default model of the settings, and with `--panel` the model selected in the
+open translation window (a new window starts with the settings' model for it,
+#1235). A named model that is not downloaded is an error (never another model
+in its place). When the translation is off, the model is missing or, for
+`--panel`, CayenChat is not running, it says so on standard error and exits
+with 1 (2 for a wrong command line, an unknown model included).
 
 - **Linux:** the Debian package makes `/usr/bin/cayenslate`. With another
   package, `ln -s cayenchat /usr/local/bin/cayenslate`. A shortcut for the
@@ -1706,9 +1716,9 @@ wrong command line, an unknown model included).
   applications' clipboards on Linux).
 - **macOS:** Settings > Experimental > Command line tool makes the link
   `~/.local/bin/cayenslate` to the app's executable (and removes it). Add that
-  folder to `PATH` if Terminal does not find it. A test build's socket is in its
-  own directory, so set `CAYENCHAT_TEST_DIR` to the same directory for the app
-  and for the command.
+  folder to `PATH` if Terminal does not find it. A test build's settings and
+  sockets are in its own directory, so set `CAYENCHAT_TEST_DIR` to the same
+  directory for the app and for the command.
 - **Windows:** nothing is put on `PATH`. A batch file such as
   `cayenslate.cmd` in a folder of the user's choice calls the app:
 
@@ -1765,7 +1775,7 @@ filter at a time: `cargo test -p cayenchat-ui cli`, `... translate`,
 `... copy_helper`) run the socket and the command against a
 fake translator; the real model is the one above.
 
-The translation daemon (D125) is `cayenslated`, not used by the app yet:
+The translation daemon (D125) is `cayenslated`:
 
 ```text
 cargo build -p cayenslated --features llama --release

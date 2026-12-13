@@ -4944,11 +4944,14 @@ that deliberately contains a reference such as `&amp;` (code, a URL) shows `&`.
 **Status:** Accepted (experimental). The first of two pull requests added the
 door and the command; the second (below, "Copy twice") added the
 clipboard-watching helper for macOS and Windows and the "copy and close"
-button of the translation window. D125 will move `translate` to a daemon of
-its own; `panel` stays on this door.
+button of the translation window. D125 (#1527) has since moved the model to a
+daemon of its own, which the command asks itself: it now reads the settings
+(and an external server's key) and needs no running app for `translate`.
+`panel` stays on this door, which also still answers `translate` for a command
+of an earlier version.
 
-The running app translates for other programs of the same user. The model
-stays in the app (D098); the command and any helper only hand text over.
+The app translated for other programs of the same user. The model stayed in
+the app (D098); the command and any helper only hand text over.
 
 - **Door.** `cayenchat_translate::ipc`: a Unix domain socket (macOS, Linux,
   FreeBSD) or a named pipe (Windows), one request and one answer per
@@ -6322,9 +6325,8 @@ the file's, older or newer, so a tester can also go back. Details in
 
 ## D125 — One on-demand translation daemon per user: `cayenslated` (#1522)
 
-**Status:** Accepted; the daemon and its client are implemented (#1526, below),
-but nothing uses them yet (#1527 clients, #1528 packaging). Until then D098,
-D102 and D103 describe what the app does.
+**Status:** Accepted; implemented: the daemon and its client (#1526), and the
+app and `cayenslate` as its clients (#1527), both below. Packaging is #1528.
 
 The local translation engine moves out of the app into a process that CayenChat,
 a standalone translation app and `cayenslate` share, so a model is not loaded
@@ -6389,16 +6391,30 @@ What follows from it, checked against the code:
 - The device choice (D122) is a setting too, so it can reach the daemon only
   with the request.
 
-Not decided here, to be settled by the parts that need them:
+Decided while moving the app and the command to the daemon (#1527):
 
-- **The switch (#1527).** D102 promises that with the translation off the model
-  is never loaded for a caller. The daemon cannot see the switch, so each
-  client has to honour it; whether `cayenslate translate` reads
-  `experimental.translation` and refuses when it is off needs a decision
-  (recommended: it does).
-- **The device in the settings (#1527).** How the settings show which device
-  runs and whether it fell back (D122 reads that from the in-process
-  `Translator`); a translation's answer now says it (below).
+- **One path.** `Translator::daemon` is a backend of the client's `Translator`,
+  beside `Translator::external`, so the queue, the cancellation and the
+  settings' backend and device are the same for every use. The app and
+  `cayenslate` build it the same way (`ui`: `translate_daemon.rs`,
+  `translation::backend_translator`). The daemon's answers are already cleaned
+  (#1175), so the client does not decode them again.
+- **The daemon's executable** is `cayenslated` beside the client's own, links
+  resolved. Without it the local model is shown as not available, as a build
+  without the engine was; an external server still works.
+- **The switch.** `cayenslate` reads the settings and refuses when the
+  translation is off (D102's promise). It translates with the settings'
+  model, device and backend, so for an external server it reads the saved API
+  key from the credential store (the one saved for that address, as the app
+  does). `--panel` still asks the app, which also still answers `translate`
+  on its socket, for a `cayenslate` of an earlier version.
+- **Release.** A model file that is deleted or found missing is released at the
+  daemon, off the UI thread, and a removal waits for that. Switching the
+  translation off or choosing an external server does not release it: other
+  clients may be using it, and the daemon frees it when it exits idle.
+- **The device in the settings** is what the last answer of the daemon to this
+  app said (with the fallback), and "not loaded" after the idle time or before
+  the first answer.
 
 Decided while building the daemon (#1526; `crates/cayenslated` is the
 executable, `cayenchat_translate::daemon` what it serves and its client):
