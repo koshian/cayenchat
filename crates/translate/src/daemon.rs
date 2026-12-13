@@ -88,27 +88,15 @@ fn ran_from_code(code: &str) -> Ran {
 /// What the daemon answers from.
 struct Daemon {
     translator: Arc<Translator>,
-    /// The device last chosen, so that it is chosen again only when a request
-    /// asks for another one (choosing retries a GPU that failed).
-    device: Mutex<Device>,
 }
 
 impl Daemon {
-    fn choose(&self, device: Device) {
-        let mut chosen = self.device.lock().unwrap_or_else(|e| e.into_inner());
-        if *chosen != device {
-            self.translator.set_device(device);
-            *chosen = device;
-        }
-    }
-
     fn translate(&self, request: Request, device: Device, peer: &Peer) -> Result<Answer, Reason> {
-        self.choose(device);
         let cancel = CancelToken::new();
         let (done, result) = mpsc::channel();
         let translator = Arc::downgrade(&self.translator);
         self.translator
-            .submit(request, cancel.clone(), move |translated| {
+            .submit_on(device, request, cancel.clone(), move |translated| {
                 // On the worker, before it can load another model.
                 let ran = translator.upgrade().and_then(|t| t.device_in_use());
                 let _ = done.send((translated, ran));
@@ -205,7 +193,6 @@ impl Service for Daemon {
 pub fn serve(endpoint: &Path, translator: Translator, idle: Duration) -> io::Result<()> {
     let daemon = Arc::new(Daemon {
         translator: Arc::new(translator),
-        device: Mutex::default(),
     });
     let server = Server::start_service(endpoint, daemon.clone(), MAX_CONNECTIONS)?;
     server.run_until_idle(idle, || {
