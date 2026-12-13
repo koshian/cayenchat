@@ -2059,26 +2059,17 @@ fn receive(
         let cayenchat_app::Selection::Channel(id) = chat.state.selection() else {
             panic!("a channel is selected");
         };
-        let conversation = chat.state.conversation_mut(id).unwrap();
-        let sequence = conversation.messages.last().map_or(1, |m| m.sequence + 1);
-        conversation.messages.push(cayenchat_model::Message {
-            time: cayenchat_model::TimeOfDay::new(0, 0),
-            sequence,
-            timestamp: None,
-            native_id: None,
-            account: None,
-            delivery_failed: false,
-            sender: "bob".into(),
-            text: text.into(),
-            highlights: Default::default(),
-            links: Default::default(),
-            activity: false,
-            alert: false,
-            notice: false,
-            action: false,
-            provenance: cayenchat_model::Provenance::Live,
-        });
-        (id, sequence)
+        let channel = chat.state.conversation(id).unwrap();
+        let (network, name) = (channel.network, channel.name.clone());
+        chat.state.append_channel_message(
+            network,
+            &name,
+            "bob",
+            text,
+            cayenchat_app::Kind::Message,
+            cayenchat_model::Provenance::Live,
+        );
+        (id, chat.state.latest_sequence())
     })
 }
 

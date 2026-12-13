@@ -35,9 +35,12 @@ struct ReiwaShapeKey {
 #[derive(PartialEq)]
 struct ChannelData {
     selection: Selection,
-    /// `log_revision` and `last_message_sequence`: every log's lines.
-    lines: (u64, u64),
+    /// The lines on show: the selected conversation's revision, or the newest
+    /// line of the selected server's log, which only grows at its end.
+    lines: u64,
+    /// Of the selected network alone.
     avatars: u64,
+    own_nickname: Option<String>,
     status: Option<ConnectionStatus>,
     name_rule: Option<names::NameRule>,
     auto_phrase: bool,
@@ -49,13 +52,19 @@ struct ChannelData {
 impl ChannelData {
     fn of(chat: &ChatWindow) -> Self {
         let network = chat.selected_network_id();
+        let lines = match chat.state.selected_channel() {
+            Some(channel) => channel.revision,
+            None => network
+                .and_then(|network| chat.state.server_messages(network).last())
+                .map_or(0, |message| message.sequence),
+        };
         Self {
             selection: chat.state.selection(),
-            lines: (
-                chat.state.log_revision(),
-                chat.state.last_message_sequence(),
-            ),
-            avatars: chat.state.avatars().revision(),
+            lines,
+            avatars: network.map_or(0, |network| chat.state.avatars().revision(network)),
+            own_nickname: network
+                .and_then(|network| chat.state.own_nickname(network))
+                .map(str::to_owned),
             status: network.and_then(|network| chat.state.status(network).cloned()),
             name_rule: network.map(|network| chat.state.name_rule(network)),
             auto_phrase: chat.auto_phrase,
@@ -65,22 +74,50 @@ impl ChannelData {
     }
 }
 
+/// What the combined log's rows are built from. A line added, inserted or
+/// edited in the selected conversation, which it does not show, leaves this
+/// as it was.
+#[derive(Clone, Copy, PartialEq)]
+struct CombinedSource {
+    selected: Option<ConversationId>,
+    /// The newest [`Conversation::revision`] of the other conversations.
+    lines: u64,
+    /// How many system lines there are and the newest one's sequence.
+    system: (usize, u64),
+}
+
+impl CombinedSource {
+    fn of(state: &AppState) -> Self {
+        let selected = state.selected_channel().map(|channel| channel.id);
+        let system = state.system_messages();
+        Self {
+            selected,
+            lines: state
+                .conversations()
+                .iter()
+                .filter(|conversation| Some(conversation.id) != selected)
+                .map(|conversation| conversation.revision)
+                .max()
+                .unwrap_or(0),
+            system: (
+                system.len(),
+                system.back().map_or(0, |(_, message)| message.sequence),
+            ),
+        }
+    }
+}
+
 /// [`ChannelData`] of the combined log.
 #[derive(PartialEq)]
 struct CombinedData {
-    selected: Option<ConversationId>,
-    lines: (u64, u64),
+    source: CombinedSource,
     wallpaper: Option<ImageId>,
 }
 
 impl CombinedData {
     fn of(chat: &ChatWindow) -> Self {
         Self {
-            selected: chat.state.selected_channel().map(|channel| channel.id),
-            lines: (
-                chat.state.log_revision(),
-                chat.state.last_message_sequence(),
-            ),
+            source: CombinedSource::of(&chat.state),
             wallpaper: chat.wallpapers.combined_log.image_id(),
         }
     }
@@ -161,7 +198,7 @@ impl ChannelLog {
                     let mapping = state.name_rule(channel.network);
                     let key = ReiwaShapeKey {
                         channel: channel.id,
-                        revision: state.log_revision(),
+                        revision: channel.revision,
                         mapping,
                     };
                     if self.reiwa_shapes.as_ref().map(|(k, _)| k) != Some(&key) {
@@ -1145,9 +1182,8 @@ pub(crate) struct CombinedLog {
     chat: WeakEntity<ChatWindow>,
     pub(crate) list: LogList,
     pub(crate) rows: Vec<CombinedRow>,
-    // Selection, newest message sequence and log revision the rows were
-    // built for.
-    source: Option<(Option<ConversationId>, u64, u64)>,
+    /// What the rows were built from.
+    source: Option<CombinedSource>,
     /// What the last draw showed.
     drawn: Option<CombinedData>,
     #[cfg(test)]
@@ -1180,22 +1216,16 @@ impl CombinedLog {
 
     /// The combined log shows the newest lines every other conversation
     /// holds, whatever their provenance or kind. Only the tail of each
-    /// channel can reach the combined tail. Rebuild it only when a message
-    /// arrives, history is inserted or edited (the log revision; inserted
-    /// history does not move the newest sequence) or the selection changes,
-    /// not on every redraw (each keystroke redraws the window).
+    /// channel can reach the combined tail. Rebuild it only when what it is
+    /// built from changes ([`CombinedSource`]), not on every redraw (each
+    /// keystroke redraws the window).
     pub(crate) fn sync(&mut self, state: &AppState) {
-        let selected = state.selected_channel().map(|channel| channel.id);
-        let source = (
-            selected,
-            state.last_message_sequence(),
-            state.log_revision(),
-        );
+        let source = CombinedSource::of(state);
         if self.source == Some(source) {
             return;
         }
         self.source = Some(source);
-        let lines = newest_lines(state.conversations(), selected, COMBINED_LOG_LIMIT);
+        let lines = newest_lines(state.conversations(), source.selected, COMBINED_LOG_LIMIT);
         let rows = combined_rows(lines, state.system_messages(), COMBINED_LOG_LIMIT);
         let sequences: Vec<u64> = rows.iter().map(|(sequence, _)| *sequence).collect();
         self.list.sync(0, &sequences);

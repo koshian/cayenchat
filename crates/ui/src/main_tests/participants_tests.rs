@@ -24,6 +24,7 @@ fn conversation(kind: ConversationKind, name: &str) -> Conversation {
         messages: Vec::new(),
         members: Vec::new(),
         mode_label: None,
+        revision: 0,
     }
 }
 

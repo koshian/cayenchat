@@ -573,9 +573,9 @@ direction. Activity, action and failed lines end a group. This is derived from
 the line above at draw time, never stored; `LogList::sync_shaped` gets the
 lead of each row, so a kept row whose lead changed (older history inserted
 above or in the middle, a trimmed head, an updated time) has its measured
-height forgotten. The leads are cached and derived again only when
-`State::log_revision` (bumped by every insertion, trim or mutable access to
-the lines), the channel or the case mapping changes, not on a plain redraw. Activity lines
+height forgotten. The leads are cached and derived again only when the channel,
+its `Conversation::revision` (grown by every change of its lines or name) or
+the case mapping changes, not on a plain redraw. Activity lines
 keep the compact single-line form in both layouts. The combined log always uses
 the default flow, `time | channel [network] nick: text` with the full channel and
 network names in the nickname color and no fixed channel column (the
@@ -603,9 +603,15 @@ settings and everything else a row shows stay in the chat window: rows are
 built in its context. A notification of the window alone redraws no log,
 because much of what notifies it (menus, the member selection, GPUI's hover
 over the window's own elements) shows in none. A log redraws when what it
-compares with its last draw differs (`ChannelData`, `CombinedData`: selection,
-log revision and newest sequence, avatar revision, connection status, name
-rule, automatic phrase breaks, the open log menu, the wallpaper picture), and
+compares with its last draw differs, and each value is of what that log shows
+alone. The channel log (`ChannelData`): the selection, the selected
+conversation's revision (or the newest line of the selected server's log), the
+avatar revision, own nickname, connection status and name rule of its network,
+automatic phrase breaks, the open log menu and the wallpaper picture. The
+combined log (`CombinedData`): the selected conversation, the newest revision
+of the other conversations, the system lines and the wallpaper picture. So a
+line in another channel or a member list update leaves the channel log as it
+is, and a line in the selected channel leaves the combined log. And
 everything else a row shows asks where it changes, with
 `ChatWindow::redraw_logs` (appearance, servers, removed conversations) or
 `redraw_channel_log` (search, translation, avatar pictures). **A new input of

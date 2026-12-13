@@ -160,8 +160,7 @@ pub struct AppState {
     /// and replies), oldest first; the same lines stay in `server_messages`.
     system_messages: VecDeque<(NetworkId, Message)>,
     next_message_sequence: u64,
-    /// Counts every access that may change a conversation's lines, so a view
-    /// derived from them can tell it must be rebuilt.
+    /// The newest [`Conversation::revision`] handed out.
     log_revision: u64,
     /// Conversation IDs are never reused, so UI state keyed by a removed
     /// conversation cannot attach to a new one.
@@ -892,10 +891,10 @@ impl AppState {
         missing: Missing,
     ) -> Option<ConversationId> {
         if let Some(id) = self.private_id(network, peer_key) {
-            if let Some(conversation) = self.conversation_mut(id)
-                && conversation.name != name
+            if let Some(position) = self.conversation_position(id)
+                && self.conversations[position].name != name
             {
-                conversation.name = name.to_owned();
+                self.changed_conversation(position).name = name.to_owned();
             }
             return Some(id);
         }
@@ -937,7 +936,8 @@ impl AppState {
         if from_key != to_key && self.private_id(network, to_key).is_some() {
             return None;
         }
-        let conversation = self.conversation_mut(id)?;
+        let position = self.conversation_position(id)?;
+        let conversation = self.changed_conversation(position);
         conversation.kind = ConversationKind::Private {
             peer_key: to_key.to_owned(),
         };
@@ -1147,6 +1147,7 @@ impl AppState {
                 messages: Vec::new(),
                 members: Vec::new(),
                 mode_label: None,
+                revision: 0,
             },
         );
         Some(id)
@@ -1386,16 +1387,10 @@ impl AppState {
         kind: Kind,
         meta: MessageMeta,
     ) -> bool {
-        let Some(conversation) = self.conversation_mut(id) else {
+        let Some((position, index)) = self.line_position(id, sequence) else {
             return false;
         };
-        let Ok(index) = conversation
-            .messages
-            .binary_search_by_key(&sequence, |message| message.sequence)
-        else {
-            return false;
-        };
-        let message = &mut conversation.messages[index];
+        let message = &mut self.changed_conversation(position).messages[index];
         if let Some(text) = text {
             let text = display::neutralize_bidi_owned(text);
             message.text = if kind.is_notice() {
@@ -1424,13 +1419,35 @@ impl AppState {
 
     /// Marks our message `sequence` of conversation `id` as not delivered.
     pub fn fail_message(&mut self, id: ConversationId, sequence: u64) {
-        if let Some(conversation) = self.conversation_mut(id)
-            && let Ok(index) = conversation
-                .messages
-                .binary_search_by_key(&sequence, |message| message.sequence)
-        {
-            conversation.messages[index].delivery_failed = true;
+        if let Some((position, index)) = self.line_position(id, sequence) {
+            self.changed_conversation(position).messages[index].delivery_failed = true;
         }
+    }
+
+    fn conversation_position(&self, id: ConversationId) -> Option<usize> {
+        self.conversations
+            .iter()
+            .position(|conversation| conversation.id == id)
+    }
+
+    /// Where the line `sequence` of conversation `id` is: the conversation's
+    /// and the message's index.
+    fn line_position(&self, id: ConversationId, sequence: u64) -> Option<(usize, usize)> {
+        let position = self.conversation_position(id)?;
+        let index = self.conversations[position]
+            .messages
+            .binary_search_by_key(&sequence, |message| message.sequence)
+            .ok()?;
+        Some((position, index))
+    }
+
+    /// The conversation at `position`, marked as changed in its name or lines
+    /// ([`Conversation::revision`]). Every such change goes through here.
+    fn changed_conversation(&mut self, position: usize) -> &mut Conversation {
+        self.log_revision += 1;
+        let conversation = &mut self.conversations[position];
+        conversation.revision = self.log_revision;
+        conversation
     }
 
     /// Appends to a conversation's bounded log unless its duplicate filter
@@ -1450,8 +1467,7 @@ impl AppState {
             return false;
         }
         message.sequence = self.next_sequence();
-        self.log_revision += 1;
-        if push_bounded(&mut self.conversations[position].messages, message) {
+        if push_bounded(&mut self.changed_conversation(position).messages, message) {
             self.prune_attention(id);
         }
         true
@@ -1757,8 +1773,7 @@ impl AppState {
         attention: bool,
     ) {
         let sequence = message.sequence;
-        self.log_revision += 1;
-        let messages = &mut self.conversations[position].messages;
+        let messages = &mut self.changed_conversation(position).messages;
         let at = messages.partition_point(|other| other.sequence < sequence);
         messages.insert(at, message);
         let trimmed = trim_retained(messages);
@@ -1825,7 +1840,7 @@ impl AppState {
                     None => true,
                 }
             });
-            self.log_revision += 1;
+            self.changed_conversation(position);
         }
         self.conversations[position]
             .messages
@@ -2057,12 +2072,6 @@ impl AppState {
         self.next_message_sequence
     }
 
-    /// Changes whenever any conversation's lines may have changed: added,
-    /// inserted in the middle or at the head, dropped, or edited in place.
-    pub fn log_revision(&self) -> u64 {
-        self.log_revision
-    }
-
     /// Records a user's avatar (`None` removes it or ends the user's
     /// occupancy of the name). `key` is the protocol-folded user name. See
     /// [`avatars`] for the identity policy.
@@ -2107,8 +2116,9 @@ impl AppState {
         self.conversations.iter().find(|c| c.id == id)
     }
 
-    pub fn conversation_mut(&mut self, id: ConversationId) -> Option<&mut Conversation> {
-        self.log_revision += 1;
+    /// For what no log shows (members, topic, modes); a change of the name or
+    /// lines goes through [`Self::changed_conversation`].
+    fn conversation_mut(&mut self, id: ConversationId) -> Option<&mut Conversation> {
         self.conversations.iter_mut().find(|c| c.id == id)
     }
 

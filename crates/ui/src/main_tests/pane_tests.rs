@@ -367,8 +367,23 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     cx.run_until_parked();
     assert_eq!(renders(cx), before);
 
-    // A line in the selected channel redraws its log, one elsewhere the
-    // combined log, and so does history put above the lines shown.
+    // Neither a member list update nor avatars on another network change
+    // anything a log shows.
+    chat.update(cx, |chat, cx| {
+        chat.state.set_members(
+            NetworkId(1),
+            "#a",
+            crate::support::members(&["@op", "alice", "bob", "carol"]),
+        );
+        chat.state
+            .set_avatar(NetworkId(2), "bob", Some("https://example.com/b.png"));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(renders(cx), before);
+
+    // A line in the selected channel redraws its log alone, one elsewhere
+    // the combined log alone.
     chat.update(cx, |chat, cx| {
         say(chat, "#a", "more");
         cx.notify();
@@ -376,6 +391,7 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     cx.run_until_parked();
     let after_line = renders(cx);
     assert!(after_line.0 > before.0);
+    assert_eq!(after_line.1, before.1);
     chat.update(cx, |chat, cx| {
         say(chat, "#b", "more");
         cx.notify();
@@ -383,6 +399,9 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     cx.run_until_parked();
     let after_other = renders(cx);
     assert!(after_other.1 > after_line.1);
+    assert_eq!(after_other.0, after_line.0);
+
+    // History put above the lines shown redraws their log.
     chat.update(cx, |chat, cx| {
         chat.state.history_requested(NetworkId(1), "#a");
         let older = cayenchat_app::timeline::TimelineLine {
@@ -400,7 +419,9 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
         cx.notify();
     });
     cx.run_until_parked();
-    assert!(renders(cx).0 > after_other.0);
+    let after_history = renders(cx);
+    assert!(after_history.0 > after_other.0);
+    assert_eq!(after_history.1, after_other.1);
 }
 
 use gpui::{Context, IntoElement, Window, div, prelude::*, px};
