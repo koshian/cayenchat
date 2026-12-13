@@ -70,6 +70,14 @@ manifest を検証してから module をロードする部分は、`cayenchat-t
   - module の RUNPATH に build ディレクトリが残っていないことを build 後に確かめる。manifest の `verification` は `build-only`（GPU のない hosted runner）で、実 GPU での確認後に別途更新する。
   - 動作確認（`scripts/backends/test.sh`）は key の生成、manifest の生成、key 一致・不一致・改ざん・module 欠落・CPU module なし・パス逸脱での選択を fake module で調べる。workflow 自体の実行（Release 作成と再利用）は、`workflow_dispatch` の実行が要るためこの変更では未実行である。
 
+## 実装状況（#1479）
+
+- Windows x86_64 の通常 package は同じ `llama-cpp-sys-2` build の動的構成にする。key には Windows MSVC target、runner image、MSVC toolset、profile、llama.cpp revisions と GGML flags を含める。Windows ARM64 は静的リンクを維持する。
+- `scripts/backends/collect-windows.ps1` は build の `bin` から `llama.dll`、`ggml.dll`、`ggml-base.dll`、`backends` から全 `ggml-*.dll` を集める。CPU バリアントが `scripts/backends/windows-cpu-variants.txt`（固定版の MSVC build が作る 9 種類。llama.cpp を更新するときに合わせる）と一致しない場合は失敗し、全 module の SHA-256、完全 key と MIT notice を持つ manifest を生成する。ZIP は共有 DLL を実行ファイルの隣、module と manifest と notice を `backends/` に置く。
+- package job は ZIP を日本語を含むフォルダーに展開し、配置、manifest/key、CPU バリアントの一覧、module と manifest の完全一致、全 checksum、`cayenchat.exe` の起動（`translate --help`）、アプリと同じ DLL 探索制限での core DLL と backend DLL の解決、`ggml-cpu-x64.dll` の ggml への登録を検証する。
+- **確認状況**: Windows runner の Test Build（`f0aa8dee`）で package job の上記の検証が通った。同じ ZIP を Windows x86_64 の実機で、ASCII だけと日本語を含むフォルダーに展開し、どちらも起動と CPU 翻訳ができた（2026-12-13）。確認は 1 台だけで、他の CPU で選ばれる variant の読み込みと、静的構成との速度・メモリ比較は行っていない。
+- 収集スクリプトがない ref の Test Build は、従来どおり静的リンクで package する。
+
 ## 実装状況（#1480）
 
 - **macOS ARM64 の通常 package は動的構成**（`package.yml`）。Linux と同じく `cfg(cayenchat_dynamic_backends)` と `package-key.sh` の key（C++ compiler の版は Apple clang の `-dumpversion`）で build し、`collect.sh` が同じ build の `libllama`・`libggml`・`libggml-base`（soname の実ファイル。固定版では `.1.dylib`。収集も展開後の検査も番号を決め打ちせず、各 1 個であることを求める）、CPU module の全 variant（`apple_m1`、`apple_m2_m3`、`apple_m4`）と Metal module（`libggml-metal.so`。macOS でも module の拡張子は `.so`）を集める。library、CPU variant のどれか(一覧は `scripts/backends/macos-cpu-variants.txt`)、Metal module が欠ければ package を作らない。llama.cpp の更新で variant が変われば一覧も直す。Metal の shader は module に埋め込まれる。

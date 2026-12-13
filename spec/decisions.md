@@ -6193,12 +6193,14 @@ by `ggml_backend_load`:
   library is opened before the CPU is known to work.
 - Paths go to `ggml_backend_load` as bytes, so a non-UTF-8 path does not panic
   as `load_backends_from_path` would. On Windows the loader converts the
-  `const char *` through the ANSI code page, so only pure ASCII paths are
-  loaded there; the process's DLL search is limited to the application
-  directory, System32 and the module directory (`SetDefaultDllDirectories`,
-  `AddDllDirectory`), which keeps the current directory out of the search for a
-  module's dependencies. These two Windows parts are not yet exercised on
-  Windows.
+  `const char *` through the ANSI code page, which cannot spell every folder.
+  So the engine opens the verified module by its full wide path first and hands
+  `ggml_backend_load` the bare file name, which Windows answers with the module
+  of that name already in the process (#1479). The process's DLL search is
+  limited to the application directory, System32 and the module directory
+  (`SetDefaultDllDirectories`, `AddDllDirectory`), which keeps the current
+  directory out of the search for a module's dependencies. Both Windows parts
+  ran on a real x86_64 machine, from ASCII and Japanese folders (#1479).
 
 The build is opt-in because the pinned binding's `build.rs` finds the cargo
 target directory from `OUT_DIR` by a fixed depth and fails with Cargo 1.100's
@@ -6206,8 +6208,8 @@ new layout when it builds shared libraries, and because the CPU is a module
 too: a build with it needs a verified CPU module, or no module is loaded and
 the local engine reports an `Error::Engine`. The default `llama` build stays
 statically linked, so the CPU always translates and nothing is searched or
-loaded. The Linux x86_64 (#1469) and macOS ARM64 (#1480) packages turn the cfg
-on together with the manifest,
+loaded. The Linux x86_64 (#1469), Windows x86_64 (#1479) and macOS ARM64 (#1480)
+packages turn the cfg on together with the manifest,
 the key and a build layout the binding accepts; settings are #1468. The check
 does not cover someone who can write to the trusted directory after it; the
 directory belongs to the installation. Windows ARM64 stays statically linked: the cfg adds no dependency there. The
