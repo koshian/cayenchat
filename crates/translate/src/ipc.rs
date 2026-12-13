@@ -33,16 +33,16 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::{Error, Language, MAX_INPUT_BYTES, ModelId, Request};
+use crate::{CancelToken, Error, Language, MAX_INPUT_BYTES, ModelId, Request};
 
 #[cfg(unix)]
 #[path = "ipc_unix.rs"]
-mod platform;
+pub(crate) mod platform;
 #[cfg(windows)]
 #[path = "ipc_windows.rs"]
-mod platform;
+pub(crate) mod platform;
 #[cfg(not(any(unix, windows)))]
-mod platform {
+pub(crate) mod platform {
     //! No transport on this system: starting fails, every call fails.
     use super::*;
 
@@ -60,9 +60,11 @@ mod platform {
         pub(super) fn wake(&self) -> bool {
             false
         }
+
+        pub(super) fn retire(&self) {}
     }
 
-    pub(super) fn connect(_: &Path, _: Instant) -> io::Result<Box<dyn Duplex>> {
+    pub(crate) fn connect(_: &Path, _: Instant) -> io::Result<Box<dyn Duplex>> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 }
@@ -143,20 +145,25 @@ struct Active {
 
 #[derive(Default)]
 struct Counts {
-    /// Connections being served (at most `MAX_CONNECTIONS`).
+    /// Connections being served (at most the server's limit).
     connections: usize,
     /// The accept thread, which holds the listening handle.
     listeners: usize,
+    /// Connections ever counted, so a short one is not missed by a waiter.
+    entered: u64,
 }
 
 impl Active {
-    /// Counts one more unless `MAX_CONNECTIONS` are being served.
-    fn enter(self: &Arc<Self>) -> Option<Count> {
+    /// Counts one more unless `limit` are being served.
+    fn enter(self: &Arc<Self>, limit: usize) -> Option<Count> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.connections >= MAX_CONNECTIONS {
+        if state.connections >= limit {
             return None;
         }
         state.connections += 1;
+        state.entered += 1;
+        drop(state);
+        self.ended.notify_all();
         Some(Count {
             active: self.clone(),
             listener: false,
@@ -186,6 +193,36 @@ impl Active {
             })
             .unwrap_or_else(|e| e.into_inner());
         state.connections == 0 && state.listeners == 0
+    }
+
+    /// Waits until no connection has been served for `idle`.
+    fn wait_quiet(&self, idle: Duration) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            state = self
+                .ended
+                .wait_while(state, |state| state.connections > 0)
+                .unwrap_or_else(|e| e.into_inner());
+            let seen = state.entered;
+            let (next, _) = self
+                .ended
+                .wait_timeout_while(state, idle, |state| state.entered == seen)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if state.entered == seen {
+                return;
+            }
+        }
+    }
+
+    /// Waits, without a limit of its own, until every connection has ended.
+    fn wait_served(&self) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        drop(
+            self.ended
+                .wait_while(state, |state| state.connections > 0)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
     }
 }
 
@@ -379,9 +416,47 @@ pub trait Handler: Send + Sync + 'static {
     fn handle(&self, command: Command, peer: &Peer) -> Result<String, Reason>;
 }
 
+/// What a server does with a connection: the app's commands ([`Commands`]) or
+/// the daemon's requests (`daemon`). The framing, deadlines and limits are the
+/// same.
+pub(crate) trait Service: Send + Sync + 'static {
+    /// Reads one request (the caller bounds the time this takes) and returns
+    /// what answers it, or why it is refused.
+    fn read<'a>(&'a self, stream: &mut dyn Read) -> io::Result<Result<Reply<'a>, Reason>>;
+}
+
+/// Answers a request that was read; it may wait as long as the work takes.
+pub(crate) type Reply<'a> = Box<dyn FnOnce(&Peer) -> Result<Answer, Reason> + 'a>;
+
+/// A successful answer: the text, and a word about it in the header when the
+/// protocol has one (the daemon's: where the translation ran).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Answer {
+    pub(crate) tag: Option<&'static str>,
+    pub(crate) text: String,
+}
+
+struct Commands(Arc<dyn Handler>);
+
+impl Service for Commands {
+    fn read<'a>(&'a self, mut stream: &mut dyn Read) -> io::Result<Result<Reply<'a>, Reason>> {
+        Ok(read_command(&mut stream)?.map(|command| {
+            Box::new(move |peer: &Peer| {
+                self.0
+                    .handle(command, peer)
+                    .map(|text| Answer { tag: None, text })
+            }) as Reply<'a>
+        }))
+    }
+}
+
 /// A running door. Dropping it closes it and removes its socket.
 pub struct Server {
     stop: Arc<AtomicBool>,
+    /// Set when the server is closing after being idle: no new client is
+    /// taken, and those already at the door are still served.
+    retiring: Arc<AtomicBool>,
+    active: Arc<Active>,
     listener: Arc<Bound>,
     connections: Arc<Mutex<Connections>>,
     thread: Option<JoinHandle<()>>,
@@ -399,10 +474,12 @@ struct Bound {
 /// What the accept thread works with.
 struct Shared {
     stop: Arc<AtomicBool>,
+    retiring: Arc<AtomicBool>,
     active: Arc<Active>,
     connections: Arc<Mutex<Connections>>,
-    handler: Arc<dyn Handler>,
+    service: Arc<dyn Service>,
     limits: Limits,
+    max_connections: usize,
 }
 
 impl Server {
@@ -424,6 +501,34 @@ impl Server {
         wait: Duration,
         cancelled: impl Fn() -> bool,
         limits: Limits,
+    ) -> io::Result<Self> {
+        let service = Arc::new(Commands(handler));
+        Self::start_with(path, service, wait, cancelled, limits, MAX_CONNECTIONS)
+    }
+
+    /// Starts a server of `service` that serves `max_connections` at once.
+    pub(crate) fn start_service(
+        path: &Path,
+        service: Arc<dyn Service>,
+        max_connections: usize,
+    ) -> io::Result<Self> {
+        Self::start_with(
+            path,
+            service,
+            RELEASE_WAIT,
+            || false,
+            Limits::DEFAULT,
+            max_connections,
+        )
+    }
+
+    fn start_with(
+        path: &Path,
+        service: Arc<dyn Service>,
+        wait: Duration,
+        cancelled: impl Fn() -> bool,
+        limits: Limits,
+        max_connections: usize,
     ) -> io::Result<Self> {
         let previous = PREVIOUS
             .lock()
@@ -452,12 +557,15 @@ impl Server {
             .insert(path.to_owned(), active.clone());
         let shared = Shared {
             stop: Arc::new(AtomicBool::new(false)),
-            active,
+            retiring: Arc::new(AtomicBool::new(false)),
+            active: active.clone(),
             connections: Arc::default(),
-            handler,
+            service,
             limits,
+            max_connections,
         };
         let (stop, connections) = (shared.stop.clone(), shared.connections.clone());
+        let retiring = shared.retiring.clone();
         let thread = {
             let listener = listener.clone();
             thread::Builder::new()
@@ -470,10 +578,46 @@ impl Server {
         };
         Ok(Self {
             stop,
+            retiring,
+            active,
             listener,
             connections,
             thread: Some(thread),
         })
+    }
+
+    /// Serves until no connection was made for `idle`, then closes: first the
+    /// endpoint stops taking new clients (the Unix socket is removed, the pipe
+    /// gets no further instance), then those that had already connected are
+    /// served, so none is cut off by the closing. `unload` runs while the
+    /// endpoint's lock is still held, so a successor does not start before it.
+    pub(crate) fn run_until_idle(mut self, idle: Duration, unload: impl FnOnce()) {
+        self.active.wait_quiet(idle);
+        self.retiring.store(true, Ordering::SeqCst);
+        self.listener.listener.retire();
+        self.join_accepting();
+        self.active.wait_served();
+        unload();
+    }
+
+    /// Wakes the accept thread until it has ended, for at most [`RELEASE_WAIT`].
+    fn join_accepting(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            // The connection that wakes `accept` can fail while the pipe has
+            // no free instance (a Windows client took the last one), so it
+            // is repeated until the thread has ended and released its handle.
+            // A thread that cannot be woken stays blocked in `accept` (the
+            // next `start` at this path then refuses to open) rather than
+            // blocking the caller for good.
+            let deadline = std::time::Instant::now() + RELEASE_WAIT;
+            while !thread.is_finished() && std::time::Instant::now() < deadline {
+                self.listener.listener.wake();
+                thread::sleep(Duration::from_millis(5));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
+        }
     }
 }
 
@@ -547,32 +691,19 @@ impl Drop for Server {
                 abort();
             }
         }
-        if let Some(thread) = self.thread.take() {
-            // The connection that wakes `accept` can fail while the pipe has
-            // no free instance (a Windows client took the last one), so it
-            // is repeated until the thread has ended and released its handle.
-            // A thread that cannot be woken stays blocked in `accept` (the
-            // next `start` at this path then refuses to open) rather than
-            // blocking the caller for good.
-            let deadline = std::time::Instant::now() + RELEASE_WAIT;
-            while !thread.is_finished() && std::time::Instant::now() < deadline {
-                self.listener.listener.wake();
-                thread::sleep(Duration::from_millis(5));
-            }
-            if thread.is_finished() {
-                let _ = thread.join();
-            }
-        }
+        self.join_accepting();
     }
 }
 
 fn accept_loop(listener: &platform::Listener, shared: &Shared) {
     let Shared {
         stop,
+        retiring,
         active,
         connections,
-        handler,
+        service,
         limits,
+        max_connections,
     } = shared;
     loop {
         let accepted = listener.accept();
@@ -584,6 +715,8 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
         let received_by = Instant::now() + limits.receive;
         let mut stream = match accepted {
             Ok(stream) => stream,
+            // Retiring, and nobody who had connected is left to take.
+            Err(_) if retiring.load(Ordering::SeqCst) => return,
             // A slice of waiting is over (Unix): look at the stop flag again.
             Err(error) if error.kind() == io::ErrorKind::TimedOut => continue,
             Err(error) => {
@@ -593,7 +726,7 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
                 continue;
             }
         };
-        let Some(count) = active.enter() else {
+        let Some(count) = active.enter(*max_connections) else {
             // A few bytes into an empty buffer, and under the socket's write
             // timeout on Unix: it does not wait for the peer (#1207).
             let _ = write_err(&mut stream, Reason::Busy);
@@ -617,7 +750,7 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
                 table.aborters.insert(slot.id, aborter);
             }
         }
-        let (handler, stop, limits) = (handler.clone(), stop.clone(), *limits);
+        let (service, stop, limits) = (service.clone(), stop.clone(), *limits);
         let served = Served {
             _slot: slot,
             stream,
@@ -632,7 +765,7 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
                 let _ = serve(
                     served.stream.as_mut(),
                     probe,
-                    handler.as_ref(),
+                    service.as_ref(),
                     &stop,
                     received_by,
                     limits.send,
@@ -645,7 +778,7 @@ fn accept_loop(listener: &platform::Listener, shared: &Shared) {
     }
 }
 
-fn language_field(field: &str) -> Result<Option<Language>, ()> {
+pub(crate) fn language_field(field: &str) -> Result<Option<Language>, ()> {
     if field == "-" {
         Ok(None)
     } else {
@@ -661,7 +794,7 @@ fn model_field(field: &str) -> Result<Option<ModelId>, ()> {
     }
 }
 
-fn read_header(stream: &mut impl Read) -> io::Result<String> {
+pub(crate) fn read_header(stream: &mut (impl Read + ?Sized)) -> io::Result<String> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -735,31 +868,37 @@ fn read_command(stream: &mut impl Read) -> io::Result<Result<Command, Reason>> {
 fn serve(
     stream: &mut dyn Duplex,
     probe: Option<Probe>,
-    handler: &dyn Handler,
+    service: &dyn Service,
     stop: &AtomicBool,
     received_by: Instant,
     send_within: Duration,
 ) -> io::Result<()> {
     let watchdog = Watchdog::start(stream, received_by)?;
-    let read = read_command(&mut &mut *stream);
+    let read = service.read(&mut &mut *stream);
     // Ended before the result is looked at: `expired` is then final. A
     // request that finished after the deadline counts as expired even when
     // the watch did not get to abort it.
     let expired = watchdog.end();
-    let command = read?;
+    let request = read?;
     if expired {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    let answer = match command {
+    let answer = match request {
         // The server was closed while the request came in: it is not served.
         Ok(_) if stop.load(Ordering::SeqCst) => Err(Reason::Disabled),
-        Ok(command) => handler.handle(command, &Peer { probe }),
+        Ok(reply) => reply(&Peer { probe }),
         Err(reason) => Err(reason),
     };
     // Fixed when the answer is ready, before the watch is started.
     let watchdog = Watchdog::start(stream, Instant::now() + send_within)?;
     let sent = match answer {
-        Ok(text) => write!(stream, "ok {}\n{text}", text.len()).and_then(|()| stream.flush()),
+        Ok(Answer { tag: None, text }) => {
+            write!(stream, "ok {}\n{text}", text.len()).and_then(|()| stream.flush())
+        }
+        Ok(Answer {
+            tag: Some(tag),
+            text,
+        }) => write!(stream, "ok {} {tag}\n{text}", text.len()).and_then(|()| stream.flush()),
         Err(reason) => write_err(&mut &mut *stream, reason),
     }
     // Written out, so the peer can read the answer before the close.
@@ -823,11 +962,14 @@ pub const CALL_DEADLINE: Duration = Duration::from_secs(10 * 60);
 /// How often a connection past its deadline is aborted again.
 const ABORT_REPEAT: Duration = Duration::from_millis(50);
 
-/// Aborts a connection when the deadline passes, and keeps aborting until
-/// it is dropped. Dropping it stops the watch and waits for its thread, so
-/// the abort can never reach a handle that is closed (declare it after the
-/// stream: it is dropped first).
-struct Watchdog {
+/// How often a watch with a cancel token looks at it.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+/// Aborts a connection when the deadline passes (or its request is cancelled),
+/// and keeps aborting until it is dropped. Dropping it stops the watch and
+/// waits for its thread, so the abort can never reach a handle that is closed
+/// (declare it after the stream: it is dropped first).
+pub(crate) struct Watchdog {
     stop: Option<std::sync::mpsc::Sender<()>>,
     fired: Arc<AtomicBool>,
     deadline: Instant,
@@ -838,6 +980,16 @@ impl Watchdog {
     /// Watches until `deadline`, an absolute time fixed by the caller, so the
     /// time this takes to start is part of it.
     fn start(stream: &dyn Duplex, deadline: Instant) -> io::Result<Self> {
+        Self::start_cancellable(stream, deadline, None)
+    }
+
+    /// Like `start`, and also aborts when `cancel` is set: closing the
+    /// connection is how a request is cancelled.
+    pub(crate) fn start_cancellable(
+        stream: &dyn Duplex,
+        deadline: Instant,
+        cancel: Option<CancelToken>,
+    ) -> io::Result<Self> {
         let abort = stream
             .aborter()
             .ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))?;
@@ -847,22 +999,35 @@ impl Watchdog {
         let thread = thread::Builder::new()
             .name("translate-ipc-deadline".into())
             .spawn(move || {
-                // A message or a closed channel means the call has ended.
-                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                    stopped.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                {
-                    flag.store(true, Ordering::SeqCst);
-                    // An abort reaches only the I/O that is pending (a
-                    // pipe's `CancelIoEx`), so a read that starts after it
-                    // would wait again: repeat until the call has ended.
-                    loop {
-                        abort();
-                        if !matches!(
-                            stopped.recv_timeout(ABORT_REPEAT),
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                        ) {
-                            break;
-                        }
+                loop {
+                    let mut wait = deadline.saturating_duration_since(Instant::now());
+                    if cancel.is_some() {
+                        wait = wait.min(CANCEL_POLL);
+                    }
+                    // A message or a closed channel means the call has ended.
+                    if !matches!(
+                        stopped.recv_timeout(wait),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        return;
+                    }
+                    if Instant::now() >= deadline
+                        || cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+                    {
+                        break;
+                    }
+                }
+                flag.store(true, Ordering::SeqCst);
+                // An abort reaches only the I/O that is pending (a pipe's
+                // `CancelIoEx`), so a read that starts after it would wait
+                // again: repeat until the call has ended.
+                loop {
+                    abort();
+                    if !matches!(
+                        stopped.recv_timeout(ABORT_REPEAT),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        break;
                     }
                 }
             })?;
@@ -874,7 +1039,7 @@ impl Watchdog {
         })
     }
 
-    fn fired(&self) -> bool {
+    pub(crate) fn fired(&self) -> bool {
         self.fired.load(Ordering::SeqCst)
     }
 
@@ -931,7 +1096,7 @@ fn call_within(
 
 /// Sends the request and reads the answer.
 fn exchange(
-    mut stream: &mut dyn Duplex,
+    stream: &mut dyn Duplex,
     operation: &str,
     request: &Request,
 ) -> Result<String, ClientError> {
@@ -945,20 +1110,34 @@ fn exchange(
     )
     .into_bytes();
     message.extend_from_slice(request.text.as_bytes());
+    send(stream, &message).map(|answer| answer.text)
+}
+
+/// What a server answered, with the word the header carried, if any.
+#[derive(Debug)]
+pub(crate) struct Received {
+    pub(crate) tag: Option<String>,
+    pub(crate) text: String,
+}
+
+/// Sends a request that is already framed and reads the answer.
+pub(crate) fn send(mut stream: &mut dyn Duplex, message: &[u8]) -> Result<Received, ClientError> {
     // A server that refuses at once (`busy`) may close before the request is
     // written: the answer it left is still read, and the write error is the
     // fallback when there is none.
-    let sent = stream.write_all(&message).and_then(|()| stream.flush());
+    let sent = stream.write_all(message).and_then(|()| stream.flush());
     let invalid = |what: &str| ClientError::Io(io::Error::new(io::ErrorKind::InvalidData, what));
     let header = match (read_header(&mut stream), sent) {
         (Ok(header), _) => header,
         (Err(_), Err(error)) | (Err(error), Ok(())) => return Err(ClientError::Io(error)),
     };
     let fields: Vec<&str> = header.split(' ').collect();
-    let (reason, length) = match fields[..] {
-        ["ok", length] => (None, length),
+    let (reason, tag, length) = match fields[..] {
+        ["ok", length] => (None, None, length),
+        ["ok", length, tag] => (None, Some(tag.to_owned()), length),
         ["err", reason, length] => (
             Some(Reason::from_code(reason).unwrap_or(Reason::Engine)),
+            None,
             length,
         ),
         _ => return Err(invalid("unexpected answer")),
@@ -972,7 +1151,8 @@ fn exchange(
     if let Some(reason) = reason {
         return Err(ClientError::Refused(reason));
     }
-    String::from_utf8(body).map_err(|_| invalid("answer is not UTF-8"))
+    let text = String::from_utf8(body).map_err(|_| invalid("answer is not UTF-8"))?;
+    Ok(Received { tag, text })
 }
 
 #[cfg(test)]

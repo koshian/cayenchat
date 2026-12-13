@@ -13,6 +13,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
@@ -88,6 +89,8 @@ pub(super) struct Listener {
     /// The next instance, made before the last client was handed on so that a
     /// client that comes at once finds one to open.
     pending: Mutex<Option<File>>,
+    /// Set when no further instance is to be made.
+    retiring: AtomicBool,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -214,6 +217,7 @@ pub(super) fn bind(prefix: &Path) -> io::Result<Listener> {
         sddl: owner_only_sddl(&sid),
         path,
         pending: Mutex::new(None),
+        retiring: AtomicBool::new(false),
     };
     // The first instance decides whether this process owns the name: a
     // second CayenChat, or a program that took it first, fails here.
@@ -226,6 +230,9 @@ impl Listener {
     pub(super) fn accept(&self) -> io::Result<Box<dyn Duplex>> {
         let pipe = match self.pending.lock().unwrap().take() {
             Some(pipe) => pipe,
+            None if self.retiring.load(Ordering::SeqCst) => {
+                return Err(io::ErrorKind::NotFound.into());
+            }
             None => create(self, false)?,
         };
         let connected =
@@ -235,8 +242,16 @@ impl Listener {
         }
         // Ready for the next client before this one is served. When it fails
         // `accept` makes the instance itself.
-        *self.pending.lock().unwrap() = create(self, false).ok();
+        if !self.retiring.load(Ordering::SeqCst) {
+            *self.pending.lock().unwrap() = create(self, false).ok();
+        }
         Ok(Box::new(pipe))
+    }
+
+    /// Stops taking new clients: the instance that is listening is the last
+    /// one. Whoever opens it (a client, or `wake`) is still served.
+    pub(super) fn retire(&self) {
+        self.retiring.store(true, Ordering::SeqCst);
     }
 
     /// Ends a blocking `accept` by connecting to it; false when that failed.
@@ -276,7 +291,7 @@ fn check_server(pipe: &File) -> io::Result<()> {
     if same? { Ok(()) } else { Err(denied()) }
 }
 
-pub(super) fn connect(prefix: &Path, deadline: Instant) -> io::Result<Box<dyn Duplex>> {
+pub(crate) fn connect(prefix: &Path, deadline: Instant) -> io::Result<Box<dyn Duplex>> {
     let (path, _) = pipe_name(prefix)?;
     let started = Instant::now();
     // Never past the caller's deadline.

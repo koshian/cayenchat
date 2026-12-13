@@ -208,14 +208,24 @@ impl Listener {
     pub(super) fn wake(&self) -> bool {
         UnixStream::connect(&self.path).is_ok()
     }
-}
 
-impl Drop for Listener {
-    fn drop(&mut self) {
+    /// Stops taking new clients: once the socket file is gone nobody else can
+    /// connect, and `accept` still hands out those already waiting.
+    pub(super) fn retire(&self) {
+        self.remove_socket();
+    }
+
+    fn remove_socket(&self) {
         // Not a newer socket that took the place after ours was removed.
         if fs::symlink_metadata(&self.path).is_ok_and(|metadata| metadata.ino() == self.inode) {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.remove_socket();
     }
 }
 
@@ -296,7 +306,29 @@ pub(super) fn connect_until(path: &Path, deadline: Instant) -> io::Result<UnixSt
     Ok(stream)
 }
 
-pub(super) fn connect(path: &Path, deadline: Instant) -> io::Result<Box<dyn Duplex>> {
+/// Fails unless the socket's directory is this user's and closed to others,
+/// which is what a server makes it: in a shared place (`/tmp`, for a path too
+/// long for a socket address) somebody else could have made it first, and
+/// must not get the text. A missing directory is left to `connect`.
+pub(crate) fn check_directory(path: &Path) -> io::Result<()> {
+    let Some(directory) = path.parent() else {
+        return Ok(());
+    };
+    let Ok(metadata) = fs::symlink_metadata(directory) else {
+        return Ok(());
+    };
+    // SAFETY: geteuid has no preconditions.
+    let owner = unsafe { libc::geteuid() };
+    if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the socket directory is not private to this user",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn connect(path: &Path, deadline: Instant) -> io::Result<Box<dyn Duplex>> {
     let stream = connect_until(path, deadline)?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     // The answer waits for the translation: the caller's watchdog ends the
