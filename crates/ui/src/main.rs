@@ -3505,11 +3505,17 @@ impl ChatWindow {
                 );
                 continue;
             }
+            // A reconnect still reading its passwords would connect when
+            // they are in; a new token drops what it reads.
+            let reading = session.reconnect_read.take() == Some(session.retry_token);
+            if reading {
+                session.retry_token += 1;
+            }
             let Some(connection) = &session.irc else {
-                if session.retry_pending {
-                    // Waiting to retry: hold the timer back too, or it could
-                    // connect right before the machine sleeps. The wake-up
-                    // reconnects it like the ones closed below.
+                if session.retry_pending || reading {
+                    // Waiting to retry: hold it back too, or it could connect
+                    // right before the machine sleeps. The wake-up reconnects
+                    // it like the ones closed below.
                     session.asleep = true;
                     session.retry_pending = false;
                     session.retry_token += 1;

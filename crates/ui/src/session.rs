@@ -56,6 +56,10 @@ pub struct ServerSession {
     pub retry_attempt: usize,
     /// Invalidates scheduled retries.
     pub retry_token: u64,
+    /// `retry_token` of the reconnect whose stored passwords are being read
+    /// and which may connect when they are in. That read is under way only
+    /// while the two are equal; the sleep notice holds it for the wake-up.
+    pub reconnect_read: Option<u64>,
     /// Lowercase nicknames this client asked WHOIS for; replies requested by
     /// other clients sharing a bouncer only reach the server log.
     pub pending_whois: HashSet<String>,
@@ -138,6 +142,7 @@ impl ServerSession {
             retry_pending: false,
             retry_attempt: 0,
             retry_token: 0,
+            reconnect_read: None,
             pending_whois: HashSet::new(),
             pending_parts: HashMap::new(),
             key_joins: Vec::new(),

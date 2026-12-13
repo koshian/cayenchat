@@ -341,6 +341,9 @@ impl ChatWindow {
         // A newer attempt, Disconnect or Connect makes this one stale.
         session.retry_token += 1;
         let token = session.retry_token;
+        // After a refusal the read never connects, it ends in the dialog or
+        // an error, so the sleep notice has nothing to hold.
+        session.reconnect_read = refused.is_none().then_some(token);
         let profile = self.saved.profile(&session.profile_id).cloned();
         // The settings changed after this connection was made: the stored
         // secrets are those of the new settings. Reconnecting with them
@@ -454,16 +457,25 @@ impl ChatWindow {
         token: u64,
         cx: &mut Context<Self>,
     ) {
-        let current = self
-            .sessions
-            .get(&network)
-            .is_some_and(|session| session.retry_token == token && !session.manual_disconnect);
-        if !current {
+        if !self.end_reconnect_read(network, token) {
             return;
         }
         let text = secrets::error_text(&self.i18n, &secrets::stopped());
         self.state.append_server_message(network, text.clone());
         self.raise_error(Some(network), text, crate::notices::Origin::Background, cx);
+    }
+
+    /// The stored-password read of the reconnect `token` is over. `false`:
+    /// that attempt is stale and changes nothing.
+    fn end_reconnect_read(&mut self, network: NetworkId, token: u64) -> bool {
+        let Some(session) = self.sessions.get_mut(&network) else {
+            return false;
+        };
+        if session.retry_token != token || session.manual_disconnect {
+            return false;
+        }
+        session.reconnect_read = None;
+        true
     }
 
     /// Like `follow_credential_note`, for the SASL key the settings window
@@ -488,11 +500,7 @@ impl ChatWindow {
         ),
         cx: &mut Context<Self>,
     ) {
-        let current = self
-            .sessions
-            .get(&network)
-            .is_some_and(|session| session.retry_token == token && !session.manual_disconnect);
-        if !current {
+        if !self.end_reconnect_read(network, token) {
             return;
         }
         // An unreadable store is the same as an empty one here: the dialog

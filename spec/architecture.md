@@ -1386,7 +1386,10 @@ disconnect `asleep` and, for all at once, calls `Connection::sleep(reason)`
 the same signal for one still registering (closed at once, no QUIT). The UI waits at
 most 1 s in total (`SLEEP_WAIT`) for the workers; the rest is left to them. An
 `asleep` session's `Closed` does not set `manual_disconnect`, and
-`schedule_retry` does nothing for it. On the wake-up `check_connections_after_wake`
+`schedule_retry` does nothing for it. A reconnect with no connection yet, waiting
+for its retry timer or for the stored passwords to be read, is held the same way
+and what the read returns is dropped (#1524; a read after a refused password is
+not held, since it only ever asks or reports). On the wake-up `check_connections_after_wake`
 reconnects the `asleep` sessions with `start_reconnect` (retry attempt reset, so a
 failure backs off 3→6→12→24→30 s, with auto-join and history resume as for any
 reconnect) and checks the other live ones as before. Disconnect, Connect,
