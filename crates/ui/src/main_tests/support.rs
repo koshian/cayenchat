@@ -78,16 +78,20 @@ pub(crate) fn daemon(
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     // Until it listens: a client that finds nothing would start a program.
+    // Asked through the transport's own connection, which knows the names
+    // (Windows adds the user's SID to the pipe's); the daemon refuses the
+    // request itself.
+    let probe = cayenchat_translate::Request {
+        text: "probe".into(),
+        source: None,
+        target: None,
+        model: None,
+    };
     loop {
-        #[cfg(unix)]
-        let listening = std::os::unix::net::UnixStream::connect(&endpoint).is_ok();
-        #[cfg(windows)]
-        let listening = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&endpoint)
-            .is_ok();
-        if listening {
+        if !matches!(
+            cayenchat_translate::ipc::translate(&endpoint, &probe),
+            Err(cayenchat_translate::ipc::ClientError::NotRunning(_))
+        ) {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "no daemon");
