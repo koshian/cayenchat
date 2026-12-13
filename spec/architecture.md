@@ -304,6 +304,12 @@ translate and send, the translation window with the copy helper, and
 local model, the device the settings choose (CPU, automatic or GPU; the
 settings also show the device the loaded model actually runs on, D122, #1468).
 
+Planned (D125, not implemented): the local engine moves into `cayenslated`, an
+on-demand daemon of one per user that depends on this crate. The app and
+`cayenslate translate` ask it over the `ipc` framing, at a destination of its
+own, `ui` stops linking llama.cpp, and `cayenslate panel` stays on the app's
+socket. The text here describes the code as it is now.
+
 Local translation of messages (#1162, D098), without GPUI or IRC types
 (MPL-2.0): the PFML3 prompt as segments (`prompt`), the model file and its
 store (`model`), a resumable SHA-256 checked download (`download`; one writer
