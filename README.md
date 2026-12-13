@@ -43,15 +43,15 @@ Add a server in the settings window that opens at startup (`Cmd+,` / `Ctrl+,`), 
 
 ## FreeBSD
 
-The beta and the releases include `cayenchat-<version>-freebsd-x86_64.tar.xz`, a build for FreeBSD 14 made on 14.4. The packaging workflow runs it through argument parsing on 14.4 and on a FreeBSD 15.1 VM, but it has not been confirmed to work on a real FreeBSD machine, so please report what you find in an issue. It includes the experimental local translation (on the CPU) and runs on X11 only.
+The releases include `cayenchat-<version>-freebsd14-x86_64.pkg` and `cayenchat-<version>-freebsd15-x86_64.pkg` (the beta: `cayenchat-freebsd14-x86_64.pkg` and `cayenchat-freebsd15-x86_64.pkg`), one binary built for FreeBSD 14 on 14.4 and packaged for each release series. The packaging workflow installs them on 14.4 and 15.1 VMs and runs the program through argument parsing, but they have not been confirmed to work on a real FreeBSD machine, so please report what you find in an issue. They include the experimental local translation (on the CPU) and run on X11 only.
 
-Install the packages it uses and a Vulkan driver for your GPU, then unpack it and start `cayenchat` from the unpacked directory:
+Download the file for your FreeBSD version and install it as root. `pkg` installs the libraries it needs; you also need a Vulkan driver for your GPU:
 
 ```sh
-pkg install libxcb libxkbcommon vulkan-loader
+pkg install ./cayenchat-<version>-freebsd14-x86_64.pkg
 ```
 
-`README.txt` in the archive repeats this and says how to add it to desktop menus. `libheif` (HEIC conversion for uploads) and the file chooser below are optional.
+A newer file installed the same way upgrades it, and `pkg delete cayenchat` removes it; your settings and logs stay. `libheif` (HEIC conversion for uploads) and the file chooser below are optional. A Test Build is the package `cayenchat-test`, which cannot be installed beside `cayenchat`.
 
 ## File choosers on Linux and FreeBSD
 

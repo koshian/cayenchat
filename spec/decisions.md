@@ -6254,3 +6254,20 @@ the GPU; only changing the choice retries. The row is offered where a model is
 installed; a build without the engine shows only the "no engine" note, and a
 build without a GPU module always runs on the CPU, which `auto` reports as the
 CPU running and `gpu` as a fallback.
+
+## D123 — FreeBSD is distributed as one `pkg` package per release series (#1435)
+
+**Status:** Accepted
+
+The `.tar.xz` of #1410 is replaced by `.pkg` files installed directly with
+`pkg install ./<file>.pkg`; no repository, signing or Ports entry. One binary,
+built on the oldest supported FreeBSD 14, is packaged twice, on 14 and on 15:
+`pkg` installs a package only on its own major release, and overriding the ABI
+would claim a compatibility nobody checked. The package name is `cayenchat`
+(`cayenchat-test` for a Test Build, with the same files, so they exclude each
+other like the `.deb`s). A release's version is the Cargo version
+(`1.0.0.rc1` for `1.0.0-rc.1`); a beta or Test Build appends
+`.beta<UTC time>`, so each newer file upgrades and the release of that version
+supersedes them. `pkg install ./<file>.pkg` replaces the installed version with
+the file's, older or newer, so a tester can also go back. Details in
+`spec/development.md`.

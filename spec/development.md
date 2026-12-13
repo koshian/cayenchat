@@ -408,7 +408,8 @@ tab or with
 `freebsd-x86_64`).
 It packages that ref like the beta does and keeps each package as a workflow
 artifact for 7 days, named `cayenchat-test-<short SHA>-<platform>` (`.zip`,
-`.deb` on Linux or `.tar.xz` on FreeBSD) and downloaded as that file; the macOS bundle is
+`.deb` on Linux, or `-freebsd14-…` and `-freebsd15-….pkg` on FreeBSD) and
+downloaded as that file; the macOS bundle is
 `CayenChat Test.app`. The `.deb` is the package `cayenchat-test`, with
 `Conflicts: cayenchat-ui` (the regular package's name, from the crate); the
 regular package declares
@@ -472,49 +473,69 @@ asset GitHub stores under a different name.
 assets that are not in `dist/` (for example a previous version's `.deb`), so the
 release only holds the latest build and is never empty if an upload fails.
 
-The FreeBSD package (`freebsd-x86_64`, #1410) is a build for FreeBSD 14, made
-in a FreeBSD 14.4 VM the way the CI check is (`vmactions/freebsd-vm`, rustup's
-toolchain). The 15.1 check below covers only loading and argument parsing, and
-no real FreeBSD machine has confirmed either release, so do not claim more.
-FreeBSD 14.4 is currently the oldest supported 14.x release. Keep using the oldest
-supported 14.x release as it changes, and move the build baseline to 15 only
-after FreeBSD 14 support ends (2028-11-30).
-The uploaded archive is then unpacked by a second job (`freebsd-15-check`)
-on a runner of its own, in a FreeBSD 15.1 VM with that release's packages,
-for shared-library resolution and argument parsing; the pinned VM action
-gives two VMs on one runner the same SSH alias, so the second would reach
-the first. That job checks the VM's version and that the binary's SHA-256 is
-the one the build job packaged. A failure there fails the workflow, so the
-beta and releases do not publish. The build uses
-`cargo build --profile "$BUILD_PROFILE" --locked` with the `FEATURES` of the
-other packages; the translation engine is linked statically (no backend
-modules), runs on the CPU and needs no library package of its own (libc++ is
-in the base system). Cargo's target directory is kept outside the synced sources, so
-`copyback` brings back the binary alone. In the VM the job checks that the
-binary is a FreeBSD x86-64 ELF, prints `ldd`, and fails unless the packages
-of the libraries it needs directly (`readelf` NEEDED, resolved by `ldd`, owner
-from `pkg which`; base system libraries left out) are exactly `LINKED_PKGS`
-in the job. It then checks that the packages named for what is loaded at run
-time exist (`vulkan-loader` with `libvulkan.so.1`, `libheif`,
-`xdg-desktop-portal`, `xdg-desktop-portal-gtk`) and runs
-`cayenchat translate --help` in both VMs, which loads the libraries and parses
-the arguments without a display. CI's `freebsd-check` uses the same 14.4 build
-baseline. The archive is made outside the VM:
-`cayenchat-<version>-freebsd-x86_64.tar.xz` (or the Test Build name) holds one
-directory of that name with `cayenchat`, `locales/`, the `.deb`'s desktop file
-and SVG icon, the license files below and `README.txt`, which the job writes
-with the package list and the unpack, start and menu steps (written there, not
-read from the ref). A ref without commit `9fd68616` (#1458, the llama.cpp pin
-for #1377) does not build for FreeBSD, since its llama.cpp rejects the target.
-The `freebsd-ref` job checks for that commit: a Test Build of all platforms
-skips FreeBSD for such a ref, with a notice, and keeps the other packages;
-asking for FreeBSD alone, or a beta or release build, fails. README.md repeats the
-package list; change it with `LINKED_PKGS`. `THIRD_PARTY_LICENSES.html` is
+The FreeBSD packages (platform `freebsd-x86_64`, #1410, #1435) are one build
+for FreeBSD 14, made in a FreeBSD 14.4 VM the way the CI check is
+(`vmactions/freebsd-vm`, rustup's toolchain), and made into a `pkg` package for
+each supported release series: `cayenchat-<version>-freebsd14-x86_64.pkg` and
+`…-freebsd15-x86_64.pkg` (or the Test Build names). `pkg` refuses a package of
+another major release, and its ABI is never overridden, so the FreeBSD 15
+package is made on FreeBSD 15.1 from the files of the 14 one, with 15.1's
+dependency versions; nothing is compiled there. There is no `.tar.xz` any more.
+The checks below cover installing, loading and argument parsing only, and no
+real FreeBSD machine has confirmed either release, so do not claim more.
+FreeBSD 14.4 is currently the oldest supported 14.x release. Keep using the
+oldest supported 14.x release as it changes, and move the build baseline to 15
+only after FreeBSD 14 support ends (2028-11-30).
+
+The build uses `cargo build --profile "$BUILD_PROFILE" --locked` with the
+`FEATURES` of the other packages; the translation engine is linked statically
+(no backend modules), runs on the CPU and needs no library package of its own
+(libc++ is in the base system). Cargo's target directory is kept outside the
+synced sources. In the VM the job checks that the binary is a FreeBSD x86-64
+ELF, prints `ldd`, and fails unless the packages of the libraries it needs
+directly (`readelf` NEEDED, resolved by `ldd`, owner from `pkg which`; base
+system libraries left out) are exactly `LINKED_PKGS` in the job. The package
+depends on those and on `vulkan-loader` (loaded at run time by wgpu). GPU
+drivers, `libheif` and the file chooser portal are optional: the package's
+install message names them, and the job checks that `libheif`,
+`xdg-desktop-portal` and `xdg-desktop-portal-gtk` exist under those names.
+
+`scripts/freebsd/make-pkg.sh` writes the manifest and runs `pkg create`;
+`scripts/freebsd/pkg-version.sh` gives the version. Both are checked out from
+the workflow's commit, not the ref, so that older refs can be packaged. The
+package installs below `/usr/local`: `bin/cayenchat`, the link
+`bin/cayenslate`, `share/cayenchat/locales/`, the `.deb`'s desktop file and SVG
+icon, and the license files in `share/doc/<package>/`. It has no scripts, so
+removing or upgrading it never touches the settings or logs in users' homes.
+
+Versions follow `pkg version` ordering. A release is the Cargo version, with
+`1.0.0-rc.1` written `1.0.0.rc1`. A beta or Test Build adds
+`.beta<YYYYMMDDHHMM>` (UTC): it sorts after the previous release and earlier
+builds, and before the release of its own version, so installing a newer file
+upgrades. Test Builds are the package `cayenchat-test`, which installs the
+same files as `cayenchat`, so the two cannot be installed together (the same
+rule as the `.deb`); `isolated` changes only the binary and the file name.
+
+The job `freebsd-package-check` then takes the uploaded FreeBSD 14 package to
+clean VMs, 14.4 and 15.1, on runners of their own (the pinned VM action gives
+two VMs on one runner the same SSH alias, so the second would reach the
+first). Each checks the VM's version, runs `pkg install` on the file for its
+series (making the 15 one first), and checks the package's ABI, its files and
+dependencies, that the binary's SHA-256 is the one the build job packaged,
+`ldd`, `cayenchat translate --help`, `cayenslate --help` and `pkg delete`. A
+failure there fails the workflow, so the beta and releases do not publish.
+CI's `freebsd-check` uses the same 14.4 build baseline.
+
+A ref without commit `9fd68616` (#1458, the llama.cpp pin for #1377) does not
+build for FreeBSD, since its llama.cpp rejects the target. The `freebsd-ref`
+job checks for that commit: a Test Build of all platforms skips FreeBSD for
+such a ref, with a notice, and keeps the other packages; asking for FreeBSD
+alone, or a beta or release build, fails. `THIRD_PARTY_LICENSES.html` is
 generated on the Linux runner (cargo-about reads only the metadata) with
-`--target x86_64-unknown-freebsd`, which replaces `about.toml`'s targets. The VM
-has 12 GB of memory for fat LTO, and the job a 90-minute timeout (the Linux
+`--target x86_64-unknown-freebsd`, which replaces `about.toml`'s targets. The
+VM has 12 GB of memory for fat LTO, and the job a 90-minute timeout (the Linux
 dist build takes about 18 minutes; adjust it from the FreeBSD job's own runs).
-The beta and releases publish the archive with the other packages.
+The beta and releases publish both packages with the other platforms' ones.
 
 The beta is not built on every merge. `beta-release.yml` runs at 05:00 and
 17:00 JST (cron `0 20,8 * * *`, which GitHub may delay) and on
@@ -553,9 +574,10 @@ profile on every platform. To release:
    `contents: write`, checks the artifact names (the Linux file is renamed from
    cargo-deb's `cayenchat-ui_1.0.0~rc.1-1_amd64.deb`, because GitHub rewrites
    `~` in asset names; the package keeps its Debian name and version), re-checks the tag right
-   before publishing and creates the release with `--verify-tag`, the five
+   before publishing and creates the release with `--verify-tag`, the six
    packages (`cayenchat-<version>-windows-x86_64.zip`, `-windows-arm64.zip`,
-   `-macos-arm64.zip`, `-linux-x86_64.deb` and `-freebsd-x86_64.tar.xz`) and
+   `-macos-arm64.zip`, `-linux-x86_64.deb`, `-freebsd14-x86_64.pkg` and
+   `-freebsd15-x86_64.pkg`) and
    `SHA256SUMS`. Tags containing
    `-` (such as `v1.0.0-rc.1`) are pre-releases and not "latest". Notes are
    generated by GitHub from the previous `v*` tag; the body can be edited
@@ -749,7 +771,8 @@ Every package carries the licenses and notices the binary must be distributed
 with: `LICENSE`, `THIRD_PARTY_NOTICES.md` and `licenses/`. They go to
 `/usr/share/doc/<package>/` in the `.deb` (`cayenchat-ui`, or `cayenchat-test`
 for the Test Build, Debian Policy 12.5), next to `cayenchat.exe` in the
-Windows zips and the FreeBSD archive and to `Contents/Resources/` in the macOS
+Windows zips, to `/usr/local/share/doc/<package>/` in the FreeBSD packages and to
+`Contents/Resources/` in the macOS
 bundle. Adding a file
 to `licenses/` needs no packaging change. The `.deb`'s `copyright` in that
 directory is `assets/linux/copyright` (`license-file` in `crates/ui/Cargo.toml`),

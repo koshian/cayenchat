@@ -43,15 +43,15 @@ open target/CayenChat.app
 
 ## FreeBSD
 
-ベータと正式リリースには `cayenchat-<version>-freebsd-x86_64.tar.xz` があります。FreeBSD 14 向けのビルドで、14.4 で作ります。パッケージ作成のワークフローで、14.4 と FreeBSD 15.1 の VM の両方で引数の解析まで動くことを確かめますが、実機で動くことは確認できていません。試した結果を Issue で知らせてください。実験的なローカル翻訳も入っています(CPU で動きます)。X11 でだけ動きます。
+正式リリースには `cayenchat-<version>-freebsd14-x86_64.pkg` と `cayenchat-<version>-freebsd15-x86_64.pkg` があります(ベータは `cayenchat-freebsd14-x86_64.pkg` と `cayenchat-freebsd15-x86_64.pkg`)。FreeBSD 14 向けに 14.4 でビルドした同じバイナリを、系列ごとにパッケージにしたものです。パッケージ作成のワークフローで、14.4 と 15.1 の VM へのインストールと引数の解析までは確かめますが、実機で動くことは確認できていません。試した結果を Issue で知らせてください。実験的なローカル翻訳も入っています(CPU で動きます)。X11 でだけ動きます。
 
-使うパッケージと GPU に合った Vulkan ドライバーを入れてから、展開したディレクトリの `cayenchat` を起動します。
+お使いの FreeBSD の版に合ったファイルをダウンロードし、root でインストールします。必要なライブラリは `pkg` が入れます。このほかに GPU に合った Vulkan ドライバーが必要です。
 
 ```sh
-pkg install libxcb libxkbcommon vulkan-loader
+pkg install ./cayenchat-<version>-freebsd14-x86_64.pkg
 ```
 
-アーカイブの中の `README.txt` にも同じ手順と、デスクトップのメニューに加える方法を書いています。`libheif`(アップロード時の HEIC の変換)と、下のファイル選択画面は任意です。
+新しいファイルを同じようにインストールすると更新され、`pkg delete cayenchat` で削除できます。設定とログは残ります。`libheif`(アップロード時の HEIC の変換)と、下のファイル選択画面は任意です。Test Build はパッケージ名が `cayenchat-test` で、`cayenchat` と同時には入れられません。
 
 ## Linux・FreeBSD のファイル選択画面
 
