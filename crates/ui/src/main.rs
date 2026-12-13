@@ -11318,6 +11318,10 @@ mod translate_dialog_tests;
 mod clipboard_data_regression_tests;
 
 #[cfg(test)]
+#[path = "../../../vendor/gpui-pre-windows/src/ime_composition.rs"]
+mod ime_composition_regression_tests;
+
+#[cfg(test)]
 #[path = "main_tests/font_split_tests.rs"]
 mod font_split_tests;
 

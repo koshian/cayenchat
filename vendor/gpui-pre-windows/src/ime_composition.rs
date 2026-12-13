@@ -1,0 +1,45 @@
+//! The clause being converted in an IME composition. Kept free of the `windows`
+//! crate so CayenChat's workspace tests can include this file and run its
+//! regressions on any OS.
+
+use std::ops::Range;
+
+// `GCS_COMPATTR` values (imm.h).
+const ATTR_TARGET_CONVERTED: u8 = 0x01;
+const ATTR_TARGET_NOTCONVERTED: u8 = 0x03;
+
+/// The UTF-16 range of the clause the IME is working on, from the
+/// `GCS_COMPATTR` attributes (one per UTF-16 unit of the composition string).
+/// `None` while no clause is being converted, as during plain typing.
+pub(crate) fn target_clause(attrs: &[u8]) -> Option<Range<usize>> {
+    let is_target = |attr: &u8| matches!(*attr, ATTR_TARGET_CONVERTED | ATTR_TARGET_NOTCONVERTED);
+    let start = attrs.iter().position(is_target)?;
+    let len = attrs[start..]
+        .iter()
+        .take_while(|attr| is_target(attr))
+        .count();
+    Some(start..start + len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target_clause;
+
+    // Attribute runs as recorded from MS-IME and ATOK for CayenChat #1430.
+    #[test]
+    fn finds_the_clause_being_converted() {
+        assert_eq!(target_clause(&[1, 1, 1, 1, 1, 2, 2, 2]), Some(0..5));
+        assert_eq!(target_clause(&[2, 2, 2, 2, 2, 1, 1, 1]), Some(5..8));
+        assert_eq!(target_clause(&[2, 2, 1, 1, 2, 2]), Some(2..4));
+        // A clause whose boundary is being moved.
+        assert_eq!(target_clause(&[3, 3, 3, 0]), Some(0..3));
+        assert_eq!(target_clause(&[1, 1, 1]), Some(0..3));
+    }
+
+    #[test]
+    fn no_clause_while_typing_or_without_attributes() {
+        assert_eq!(target_clause(&[]), None);
+        assert_eq!(target_clause(&[0, 0, 0]), None);
+        assert_eq!(target_clause(&[2, 2, 2]), None);
+    }
+}

@@ -17,6 +17,26 @@ it loses focus. `update_ime_enabled` asks `query_ime_enabled()` (gpui-pre's
 Not built or run in CI on Linux; check with MS-IME and Google Japanese Input
 on Windows.
 
+## Showing the clause being converted (CayenChat #1430)
+
+`handle_ime_composition_inner` (`events.rs`) passes the clause being converted
+(`GCS_COMPATTR` `ATTR_TARGET_CONVERTED` / `ATTR_TARGET_NOTCONVERTED`) as the
+selected range of `replace_and_mark_text_in_range`. Upstream passes only a
+caret, so ← / → between clauses and resizing one with Shift changed nothing on
+screen. Without such a clause the caret is placed as before. The attributes are
+read by `retrieve_composition_attributes`, which also returns nothing for an
+`IMM_ERROR_*` size (upstream allocated that many bytes). The range comes from
+`ime_composition.rs`, which has no `windows` dependency and whose tests run in
+CayenChat's workspace (`crates/ui/src/main.rs`).
+
+Check on Windows with MS-IME and ATOK: convert a sentence of several clauses,
+move with ← / → and resize with Shift+← / Shift+→; the clause in work is
+highlighted. Candidate-window positioning is tracked separately in #1502.
+
+The highlight follows only notifications with `GCS_COMPSTR`. One with
+`GCS_COMPATTR` alone is left as upstream handles it: MS-IME and ATOK sent none
+while recording #1430.
+
 ## Window teardown and activation (#1081)
 
 - `WindowsWindow`'s drop skips `RevokeDragDrop`/`DestroyWindow` when `IsWindow`
