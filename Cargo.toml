@@ -6,6 +6,7 @@ members = [
   "crates/upload",
   "crates/media",
   "crates/translate",
+  "crates/cayenslated",
   "crates/app",
   "crates/ui",
 ]
