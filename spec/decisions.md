@@ -6420,9 +6420,15 @@ Decided while moving the app and the command to the daemon (#1527):
   does). `--panel` still asks the app, which also still answers `translate`
   on its socket, for a `cayenslate` of an earlier version.
 - **Release.** A model file that is deleted or found missing is released at the
-  daemon, off the UI thread, and a removal waits for that. Switching the
+  daemon, off the UI thread, and a removal waits for that. When the daemon
+  refuses (too many connections) or cannot be asked, the file stays, the
+  settings say so and it can be removed again. Switching the
   translation off or choosing an external server does not release it: other
   clients may be using it, and the daemon frees it when it exits idle.
+- **Choosing the device again** retries a GPU that failed, as before (D122),
+  although "auto" and "GPU" are the same device to the daemon: the app's next
+  request for each model says `gpu-retry`, as does a new translator of the app.
+  `cayenslate` never does, so each run does not try a broken GPU again.
 - **The device in the settings** is what the last answer of the daemon to this
   app said (with the fallback), and "not loaded" after the idle time or before
   the first answer.
@@ -6431,14 +6437,16 @@ Decided while building the daemon (#1526; `crates/cayenslated` is the
 executable, `cayenchat_translate::daemon` what it serves and its client):
 
 - **Protocol.** `cayenslated/1 translate <source|-> <target|-> <model>
-  <cpu|gpu> <bytes>` and `cayenslated/1 release <model>`, answered by
+  <cpu|gpu|gpu-retry> <bytes>` and `cayenslated/1 release <model>`, answered by
   `ok <bytes> [<cpu|gpu|cpu-fallback>]` (where the translation ran) or
   `err <reason> <bytes>`. The model is always named. The device belongs to the
   request and is chosen when the worker takes it up, only if it differs from
   the one chosen, so a refused or waiting request does not change what the
-  running one reports, and choosing the same GPU again does not retry it until
-  the daemon has exited. Clients alternating between devices make the model
-  load again each time.
+  running one reports, and asking for the same GPU again does not retry it.
+  `gpu-retry` (#1527) is `gpu` that also forgets the failure of this request's
+  model, at the same moment, so other models and running requests are not
+  touched. Clients alternating between devices make the model load again each
+  time.
 - **The destination** is `storage::translation_daemon_path`: the runtime, else
   data, directory's `cayenslate/daemon-v1.sock` (a hashed name under
   `/tmp/cayenslate-<uid>/` when too long for a socket), and
