@@ -643,9 +643,18 @@ impl WindowsWindowInner {
     }
 
     fn retrieve_caret_position(&self) -> Option<POINT> {
+        self.retrieve_ime_position(|input_handler| {
+            Some(input_handler.selected_text_range(false)?.range)
+        })
+    }
+
+    fn retrieve_ime_position(
+        &self,
+        range: impl FnOnce(&mut PlatformInputHandler) -> Option<std::ops::Range<usize>>,
+    ) -> Option<POINT> {
         self.with_input_handler_and_scale_factor(|input_handler, scale_factor| {
-            let caret_range = input_handler.selected_text_range(false)?;
-            let caret_position = input_handler.bounds_for_range(caret_range.range)?;
+            let range = range(input_handler)?;
+            let caret_position = input_handler.bounds_for_range(range)?;
             Some(POINT {
                 // logical to physical
                 x: (caret_position.origin.x.as_f32() * scale_factor) as i32,
@@ -735,7 +744,26 @@ impl WindowsWindowInner {
             return Some(0);
         }
         let ctx = ImeContext::get(handle)?;
-        self.handle_ime_composition_inner(*ctx, lparam)
+        let handled = self.handle_ime_composition_inner(*ctx, lparam);
+        // CayenChat patch (#1502): keep the candidate window at the clause
+        // being converted, also when it is on another row of a wrapped input.
+        if lparam.0 as u32 & (GCS_COMPSTR.0 | GCS_COMPATTR.0) != 0
+            && let Some(position) = self.retrieve_clause_position(*ctx)
+        {
+            self.update_ime_position(handle, position);
+        }
+        handled
+    }
+
+    /// Where the clause being converted starts, or the composition while no
+    /// clause is; `None` without a composition. The selection does not tell:
+    /// during conversion the caret is at the composition's end.
+    fn retrieve_clause_position(&self, ctx: HIMC) -> Option<POINT> {
+        let clause = retrieve_target_clause_start(ctx).unwrap_or(0);
+        self.retrieve_ime_position(|input_handler| {
+            let start = input_handler.marked_text_range()?.start + clause;
+            Some(start..start)
+        })
     }
 
     fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
@@ -1784,6 +1812,31 @@ fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
         && attrs[cursor_pos - 1] == (ATTR_INPUT as u8);
 
     at_cursor_is_input || before_cursor_is_input
+}
+
+/// The UTF-16 offset in the composition of the clause the IME is working on
+/// (CayenChat #1502).
+fn retrieve_target_clause_start(ctx: HIMC) -> Option<usize> {
+    // Negative values are `IMM_ERROR_*`.
+    let size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) };
+    let mut attrs = vec![0u8; usize::try_from(size).ok()?];
+    let read = unsafe {
+        ImmGetCompositionStringW(
+            ctx,
+            GCS_COMPATTR,
+            Some(attrs.as_mut_ptr().cast()),
+            attrs.len() as u32,
+        )
+    };
+    attrs
+        .get(..usize::try_from(read).ok()?)?
+        .iter()
+        .position(|&attr| {
+            matches!(
+                u32::from(attr),
+                ATTR_TARGET_CONVERTED | ATTR_TARGET_NOTCONVERTED
+            )
+        })
 }
 
 #[inline]
