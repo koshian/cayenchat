@@ -371,6 +371,9 @@ fn peer_user(stream: &UnixStream) -> io::Result<libc::uid_t> {
 /// Linux reports a peer whose id has no mapping in our user namespace as the
 /// overflow id, so where we run as that id it names anybody, unless the
 /// namespace maps every id. What cannot be read counts as ambiguous.
+///
+/// `overflow` is read after the peer query and assumed unchanged in between:
+/// only the host's root can change it, and that root can read the text anyway.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn names_one_user(user: libc::uid_t, overflow: Option<&str>, uid_map: Option<&str>) -> bool {
     let Some(Ok(overflow)) = overflow.map(|id| id.trim().parse::<libc::uid_t>()) else {
