@@ -37,7 +37,7 @@ use std::{
     time::Duration,
 };
 
-use irc::proto::{Command as IrcCommand, Message as IrcMessage, Prefix};
+use irc_proto::{Command as IrcCommand, Message as IrcMessage, Prefix};
 use tokio::time::Instant;
 
 use crate::{

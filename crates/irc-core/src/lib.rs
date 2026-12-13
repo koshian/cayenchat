@@ -24,6 +24,7 @@ mod sasl;
 mod scram;
 mod tags;
 pub mod text;
+mod transport;
 
 pub use avatar_mask::{MAX_REMEMBERED_MASKS, PeerAvatarCache};
 pub use cap::Ircv3Options;
@@ -61,20 +62,15 @@ use charsets::ChannelCharsets;
 use futures_util::StreamExt;
 /// Anything sent to these is hidden and keeps its characters; the line codec
 /// goes by the same list.
-pub use irc::proto::charsets::{is_credential_service, is_credential_target};
-use irc::{
-    client::{
-        ClientStream,
-        prelude::{Client, Config},
-    },
-    proto::{
-        Command as IrcCommand, Message as IrcMessage, Prefix, Response,
-        charsets::{BodyCharsets, Charset, Fixed, as_received, encode_line},
-        mode::{ChannelMode, Mode},
-    },
+pub use irc_proto::charsets::{is_credential_service, is_credential_target};
+use irc_proto::{
+    Command as IrcCommand, Message as IrcMessage, Prefix, Response,
+    charsets::{BodyCharsets, Charset, Fixed, as_received, encode_line},
+    mode::{ChannelMode, Mode},
 };
 use isupport::{ChanTypes, Isupport, ModeChange, SharedChanTypes};
 use tokio::sync::{Notify, mpsc};
+use transport::{Link, Sender};
 use zeroize::Zeroize as _;
 
 const COMMAND_CAPACITY: usize = 128;
@@ -87,9 +83,9 @@ const USER_DISCONNECT: &str = "Disconnected by user.";
 /// How long the application waits for workers to finish after
 /// [`Connection::shutdown`], shared by all connections.
 pub const QUIT_WAIT: Duration = Duration::from_secs(2);
-/// The longest the worker writes QUIT and waits for the server to close
-/// after it. Kept below [`QUIT_WAIT`] so the worker ends on its own before
-/// the wait does.
+/// The longest the worker writes QUIT, closes its side and waits for the
+/// server to close after it. Kept below [`QUIT_WAIT`] so the worker ends on
+/// its own before the wait does.
 const QUIT_FLUSH_LIMIT: Duration = Duration::from_millis(1500);
 /// The same for a QUIT before sleep, where the system allows little time.
 pub const SLEEP_FLUSH_LIMIT: Duration = Duration::from_secs(1);
@@ -99,13 +95,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// finish. IRCnet waits about 30 seconds when the client's port 113 silently
 /// drops packets, so the limit must comfortably exceed that.
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(90);
-/// How long the `irc` crate waits for the PONG to its periodic PING (every
-/// 180 s). Its default is 20 s, which a full overload run exceeded (issue
-/// #272): the measuring server stalled about 30 s, and the worker stops
-/// reading while the event queue is full, so the PONG may also wait in the
-/// socket buffer; the crate checks the deadline before it looks at buffered
-/// data. This is a margin, not a bound; a dead connection still ends after it.
-const PING_TIMEOUT_SECS: u32 = 120;
 /// How long [`Connection::check_alive`] waits for the `PONG` to its `PING`.
 /// Longer than a round trip over a network that has just come back, and
 /// short enough that a lost connection is replaced soon after waking.
@@ -145,8 +134,8 @@ fn ensure_tls_crypto_provider() -> Result<(), String> {
     use rustls::crypto::CryptoProvider;
 
     if CryptoProvider::get_default().is_none() {
-        // GPUI's HTTP client enables ring while `irc` enables aws-lc-rs.
-        // rustls cannot choose a default when both features are present.
+        // rustls cannot choose a default itself if the dependency graph
+        // enables a second provider.
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     if CryptoProvider::get_default().is_none() {
@@ -1738,7 +1727,7 @@ impl Transcript {
             // Check the complete formatted line before transcript formatting
             // can trim its ending or shorten an oversized tag section.
             let raw_line = message.to_string();
-            if irc::proto::line::is_single_line(&raw_line) {
+            if irc_proto::line::is_single_line(&raw_line) {
                 // Tags are kept whole only while the transcript is asked
                 // for; the lines kept before registration stay short.
                 redacted_wire_line(message, requested)
@@ -1806,9 +1795,9 @@ fn user_reason(error: &(dyn std::error::Error + 'static)) -> &'static str {
                 _ => {}
             }
         }
-        match current.downcast_ref::<irc::error::Error>() {
-            Some(irc::error::Error::PingTimeout) => return TIMEOUT,
-            Some(irc::error::Error::OutgoingQueueFull) => return REASON_QUEUE_FULL,
+        match current.downcast_ref::<transport::Error>() {
+            Some(transport::Error::PingTimeout) => return TIMEOUT,
+            Some(transport::Error::OutgoingQueueFull) => return REASON_QUEUE_FULL,
             _ => {}
         }
         source = current.source();
@@ -1831,27 +1820,18 @@ fn error_chain(error: &dyn std::error::Error) -> String {
     result
 }
 
-fn stream_error_detail(error: &irc::error::Error) -> String {
+fn stream_error_detail(error: &transport::Error) -> String {
     match error {
-        irc::error::Error::CodecFailed { codec, .. } => {
-            format!("IRC line codec ({codec}) failed; undecodable line omitted.")
-        }
-        irc::error::Error::InvalidMessage { .. } => {
-            "Invalid IRC line; unparsed line omitted.".into()
-        }
+        transport::Error::InvalidMessage(_) => "Invalid IRC line; unparsed line omitted.".into(),
         _ => error_chain(error),
     }
 }
 
-/// The reason shown for a failed stream: an undecodable line and the limits
-/// of the vendored `irc` keep their own short text, which names no library;
-/// the rest is classified.
-fn stream_error_reason(error: &irc::error::Error) -> String {
+/// The reason shown for a failed stream: an unparsable line keeps its own
+/// short text; the rest is classified.
+fn stream_error_reason(error: &transport::Error) -> String {
     match error {
-        irc::error::Error::CodecFailed { .. } | irc::error::Error::InvalidMessage { .. } => {
-            stream_error_detail(error)
-        }
-        irc::error::Error::ChannelListLimit(_) => error.to_string(),
+        transport::Error::InvalidMessage(_) => stream_error_detail(error),
         _ => user_reason(error).into(),
     }
 }
@@ -1868,7 +1848,7 @@ pub const REASON_QUEUE_FULL: &str = "The outgoing queue is full.";
 impl Transcript {
     /// Puts the technical cause of a refused send in the diagnostics; the
     /// user sees [`stream_error_reason`] of it.
-    async fn send_refused(&self, context: &str, error: &irc::error::Error) {
+    async fn send_refused(&self, context: &str, error: &transport::Error) {
         self.failure(context, error).await;
     }
 }
@@ -2828,23 +2808,6 @@ impl Connection {
     }
 }
 
-fn library_config(config: &ConnectionConfig) -> Config {
-    Config {
-        server: Some(config.host.clone()),
-        port: Some(config.port),
-        nickname: Some(config.nickname.clone()),
-        username: Some(config.username.clone()),
-        realname: Some(config.wire_realname()),
-        password: config.server_password.clone(),
-        // No channels: `registration` joins them.
-        ping_timeout: Some(PING_TIMEOUT_SECS),
-        use_tls: Some(config.use_tls),
-        encoding: Some(config.encoding.clone()),
-        dangerously_accept_invalid_certs: Some(config.use_tls && !config.verify_tls_certificates),
-        ..Config::default()
-    }
-}
-
 #[cfg(test)]
 async fn run(
     config: ConnectionConfig,
@@ -2939,11 +2902,8 @@ async fn run_cancellable(
     let registration_nick = config.nickname.clone();
     let targets_since = config.history_targets_since;
     let registration_user = config.username.clone();
-    let mut irc_config = library_config(&config);
-    // The one copy of the password this worker keeps besides the library's
-    // (`irc_config`, which lives as long as its client).
+    // Moved into the opening lines, the only use.
     let server_password = config.server_password.take();
-    irc_config.body_charsets = Some(irc::proto::charsets::BodyCharsetsHandle(charsets.clone()));
     let realname_mark = config.realname_mark();
     let registration_realname = config.wire_realname();
     let quit_message = config.wire_quit_message();
@@ -3006,7 +2966,14 @@ async fn run_cancellable(
         },
     )
     .await;
-    let mut connecting = Box::pin(Client::from_config(irc_config));
+    let mut connecting = Box::pin(Link::connect(transport::Endpoint {
+        host: &host,
+        port,
+        use_tls,
+        verify_tls_certificates,
+        encoding: &config.encoding,
+        charsets: charsets.clone(),
+    }));
     let mut connect_timeout = Box::pin(tokio::time::sleep(CONNECT_TIMEOUT));
     let mut progress = tokio::time::interval(Duration::from_secs(5));
     progress.tick().await;
@@ -3023,8 +2990,8 @@ async fn run_cancellable(
                 "Still waiting for TCP connection or TLS handshake.").await,
         }
     };
-    let mut client = match result {
-        Some(Ok(client)) => client,
+    let (sender, mut link) = match result {
+        Some(Ok(connected)) => connected,
         Some(Err(error)) => {
             let reason = transcript.failure("Transport failed", &error).await;
             let _ = events.send(Event::Disconnected(reason)).await;
@@ -3053,16 +3020,6 @@ async fn run_cancellable(
     if events.send(Event::TransportConnected).await.is_err() {
         return;
     }
-    let mut stream = match client.stream() {
-        Ok(stream) => stream,
-        Err(error) => {
-            let reason = transcript
-                .failure("Could not open IRC stream", &error)
-                .await;
-            let _ = events.send(Event::Disconnected(reason)).await;
-            return;
-        }
-    };
     let opening = negotiation.start();
     diagnostic(
         &events,
@@ -3085,7 +3042,7 @@ async fn run_cancellable(
     ) {
         let message = IrcMessage::from(command);
         let line = transcript.line(&message);
-        if let Err(error) = client.send(message) {
+        if let Err(error) = sender.send(message) {
             let reason = transcript.failure("Registration send failed", &error).await;
             let _ = events.send(Event::Disconnected(reason)).await;
             return;
@@ -3096,7 +3053,7 @@ async fn run_cancellable(
     registration_progress.tick().await;
     let wire_utf8 = wire_encoding.eq_ignore_ascii_case("UTF-8");
     let mut worker = Worker {
-        client,
+        sender,
         events,
         started,
         transcript,
@@ -3159,11 +3116,11 @@ async fn run_cancellable(
     loop {
         tokio::select! {
             command = next_command(&mut commands, &worker.events.quit) => {
-                if worker.on_command(command, &mut stream).await.is_break() {
+                if worker.on_command(command, &mut link).await.is_break() {
                     break;
                 }
             }
-            incoming = stream.next() => {
+            incoming = link.next() => {
                 if worker.on_incoming(incoming).await.is_break() {
                     break;
                 }
@@ -3272,7 +3229,7 @@ async fn run_cancellable(
         // The server answered: write what was held back meanwhile.
         if worker.alive_check.is_none()
             && !worker.held.is_empty()
-            && worker.flush_held(&mut stream).await.is_break()
+            && worker.flush_held(&mut link).await.is_break()
         {
             break;
         }
@@ -3283,12 +3240,13 @@ async fn run_cancellable(
 type Flow = ControlFlow<()>;
 
 /// The connection loop's state. `run_cancellable` keeps the command
-/// receiver and the IRC stream, which the `select!` polls, and calls one
+/// receiver and the [`Link`], which the `select!` polls, and calls one
 /// method here per branch.
 struct Worker {
     channel_modes: chanmodes::ChannelModes,
     regain: regain::OpRegain,
-    client: Client,
+    /// Queues lines for the link.
+    sender: Sender,
     events: EventSender,
     started: Instant,
     transcript: Transcript,
@@ -3389,7 +3347,7 @@ impl Worker {
 
     /// Sends commands the worker made itself; a failed link ends the loop.
     async fn send_commands(&self, commands: Vec<IrcCommand>) -> Flow {
-        match send_all(&self.client, &self.transcript, commands).await {
+        match send_all(&self.sender, &self.transcript, commands).await {
             Ok(()) => ControlFlow::Continue(()),
             Err(detail) => self.disconnect(detail).await,
         }
@@ -3405,7 +3363,7 @@ impl Worker {
 
     async fn send_next_history(&mut self) -> Flow {
         let sent = request_history(
-            &self.client,
+            &self.sender,
             &self.events,
             &self.transcript,
             &mut self.history,
@@ -3508,7 +3466,7 @@ impl Worker {
         ControlFlow::Continue(())
     }
 
-    async fn on_command(&mut self, command: Option<Outgoing>, stream: &mut ClientStream) -> Flow {
+    async fn on_command(&mut self, command: Option<Outgoing>, link: &mut Link) -> Flow {
         let Some(command) = command else {
             return ControlFlow::Break(());
         };
@@ -3580,7 +3538,7 @@ impl Worker {
                 ControlFlow::Break(())
             }
             Outgoing::SleepQuit(reason) => {
-                self.quit(reason, SLEEP_FLUSH_LIMIT, SLEEP_DISCONNECT, stream)
+                self.quit(reason, SLEEP_FLUSH_LIMIT, SLEEP_DISCONNECT, link)
                     .await
             }
             outgoing @ (Outgoing::Quit | Outgoing::QuitWith(_)) => {
@@ -3595,7 +3553,7 @@ impl Worker {
                 } else {
                     reason.clone()
                 };
-                self.quit(reason, QUIT_FLUSH_LIMIT, &closed, stream).await
+                self.quit(reason, QUIT_FLUSH_LIMIT, &closed, link).await
             }
         }
     }
@@ -3676,7 +3634,7 @@ impl Worker {
         };
         // The codec writes this line later: it keeps the encoding that was
         // checked, whatever the channel's setting becomes by then.
-        let written = irc::proto::IrcCodec::sanitize(message.to_string());
+        let written = irc_proto::IrcCodec::sanitize(message.to_string());
         // The handle accepted the message before `UTF8ONLY` was known.
         let refused = (self.charsets.utf8_only()
             && encoder.is_some_and(|charset| charset.encoding != encoding_rs::UTF_8))
@@ -3690,7 +3648,7 @@ impl Worker {
             .and_then(|()| validate_tagged_wire(&message, wire))
             .and_then(|_| {
                 self.charsets.pin(&written, encoder);
-                self.client.send(message).map_err(|error| {
+                self.sender.send(message).map_err(|error| {
                     self.charsets.unpin(&written);
                     let reason = stream_error_reason(&error);
                     cause = Some(error);
@@ -3734,7 +3692,7 @@ impl Worker {
         };
         let mut cause = None;
         let result = validate_wire(&message.to_string(), self.wire()).and_then(|_| {
-            self.client.send(message).map_err(|error| {
+            self.sender.send(message).map_err(|error| {
                 let reason = stream_error_reason(&error);
                 cause = Some(error);
                 reason
@@ -3879,9 +3837,9 @@ impl Worker {
     }
 
     /// Handles the commands held during a check that the server answered.
-    async fn flush_held(&mut self, stream: &mut ClientStream) -> Flow {
+    async fn flush_held(&mut self, link: &mut Link) -> Flow {
         while let Some(command) = self.held.pop_front() {
-            self.on_command(Some(command), stream).await?;
+            self.on_command(Some(command), link).await?;
         }
         ControlFlow::Continue(())
     }
@@ -3897,7 +3855,7 @@ impl Worker {
             Ok(command) => {
                 let message = IrcMessage::from(command);
                 let line = self.transcript.line(&message);
-                if let Err(error) = self.client.send(message) {
+                if let Err(error) = self.sender.send(message) {
                     let reason = self.transcript.failure("Send failed", &error).await;
                     return self.disconnect(reason).await;
                 }
@@ -3924,7 +3882,7 @@ impl Worker {
             let line = self.transcript.line(&message);
             let mut cause = None;
             let sent = validate_wire(&message.to_string(), &self.wire_encoding).and_then(|_| {
-                self.client.send(message).map_err(|error| {
+                self.sender.send(message).map_err(|error| {
                     let reason = stream_error_reason(&error);
                     cause = Some(error);
                     reason
@@ -3977,73 +3935,76 @@ impl Worker {
         reason: String,
         flush_limit: Duration,
         closed: &str,
-        stream: &mut ClientStream,
+        link: &mut Link,
     ) -> Flow {
         let quit = IrcMessage::from(IrcCommand::QUIT(Some(reason)));
         let line = self.transcript.line(&quit);
-        if self.client.send(quit).is_ok() {
+        if self.sender.send(quit).is_ok() {
             self.transcript.record(WireDirection::Sent, line).await;
         }
-        // Polling the stream writes the queue, QUIT included. The server
-        // closes after QUIT, which ends the stream; reading (and discarding)
-        // up to that point leaves nothing unread, since dropping a socket
-        // with unread data sends RST and can discard a QUIT not yet sent.
-        // EOF is taken as send completion: the server is assumed to close
-        // only after receiving QUIT. A close before that is the server's own
-        // doing, and a write after it would be reset, so waiting is futile.
-        let _ = tokio::time::timeout(flush_limit, async {
-            while let Some(Ok(_)) = stream.next().await {}
-        })
-        .await;
+        let _ = tokio::time::timeout(flush_limit, link.close()).await;
         let _ = self.events.send(Event::Closed(closed.into())).await;
         ControlFlow::Break(())
     }
 
+    /// The server refused a nickname (432/433); the link stays usable.
+    async fn on_nickname_refused(&mut self) -> Flow {
+        if self.registration.registered {
+            return self
+                .emit(Event::ServerLine(
+                    "Nickname change rejected: the nickname is in use or invalid (432/433).".into(),
+                ))
+                .await;
+        }
+        // The configured policy tries another nickname on this connection
+        // first, when NICKLEN says it fits (#1072).
+        if let Some(candidate) = self.registration.next_nickname() {
+            let tries = self.registration.tries() + 1;
+            self.note(format!(
+                "Server rejected nickname {}; trying {candidate}.",
+                self.current_nick
+            ))
+            .await;
+            let flow = self
+                .send_raw(IrcMessage::from(IrcCommand::NICK(candidate.clone())))
+                .await;
+            // send_raw ends automatic tries as for a typed nickname.
+            self.registration.set_tries(tries);
+            if self.current_nick == candidate || flow.is_break() {
+                return flow;
+            }
+            self.registration.set_tries(u32::MAX);
+        }
+        self.note(format!(
+            "Server rejected nickname {} (432/433); waiting for another nickname.",
+            self.current_nick
+        ))
+        .await;
+        self.registration.reject_nickname(&self.current_nick);
+        let nickname = self.current_nick.clone();
+        self.emit(Event::NicknameRejected { nickname }).await
+    }
+
     async fn on_incoming(
         &mut self,
-        incoming: Option<Result<IrcMessage, irc::error::Error>>,
+        incoming: Option<Result<IrcMessage, transport::Error>>,
     ) -> Flow {
         match incoming {
+            Some(Ok(message))
+                if matches!(
+                    message.command,
+                    IrcCommand::Response(
+                        Response::ERR_NICKNAMEINUSE | Response::ERR_ERRONEOUSNICKNAME,
+                        _
+                    )
+                ) =>
+            {
+                self.record_received(&message).await;
+                self.on_nickname_refused().await
+            }
             Some(Ok(message)) => {
                 self.alive_check_answered(&message).await;
                 self.on_irc_message(message).await
-            }
-            // irc consumes 432/433 and reports NoUsableNick because no
-            // alternate nicknames are configured; the link stays usable.
-            Some(Err(irc::error::Error::NoUsableNick)) if !self.registration.registered => {
-                // The configured policy tries another nickname on this
-                // connection first, when NICKLEN says it fits (#1072).
-                if let Some(candidate) = self.registration.next_nickname() {
-                    let tries = self.registration.tries() + 1;
-                    self.note(format!(
-                        "Server rejected nickname {}; trying {candidate}.",
-                        self.current_nick
-                    ))
-                    .await;
-                    let flow = self
-                        .send_raw(IrcMessage::from(IrcCommand::NICK(candidate.clone())))
-                        .await;
-                    // send_raw ends automatic tries as for a typed nickname.
-                    self.registration.set_tries(tries);
-                    if self.current_nick == candidate || flow.is_break() {
-                        return flow;
-                    }
-                    self.registration.set_tries(u32::MAX);
-                }
-                self.note(format!(
-                    "Server rejected nickname {} (432/433); waiting for another nickname.",
-                    self.current_nick
-                ))
-                .await;
-                self.registration.reject_nickname(&self.current_nick);
-                let nickname = self.current_nick.clone();
-                self.emit(Event::NicknameRejected { nickname }).await
-            }
-            Some(Err(irc::error::Error::NoUsableNick)) => {
-                self.emit(Event::ServerLine(
-                    "Nickname change rejected: the nickname is in use or invalid (432/433).".into(),
-                ))
-                .await
             }
             Some(Err(error)) => {
                 self.report_held().await;
@@ -4117,13 +4078,13 @@ impl Worker {
         self.deliver(message, replayed, in_history_batch).await
     }
 
-    /// Records the line in the transcript, with the replies the library
-    /// queued for it, and explains registration progress.
+    /// Records the line in the transcript, with the reply the link queued for
+    /// it, and explains registration progress.
     async fn record_received(&self, message: &IrcMessage) {
         self.transcript
             .record(WireDirection::Received, self.transcript.line(message))
             .await;
-        // irc's transport enqueues PONG before exposing PING here.
+        // The link queued the PONG before handing over the PING.
         if let IrcCommand::PING(data, _) = &message.command {
             let pong = IrcMessage::from(IrcCommand::PONG(data.clone(), None));
             self.transcript
@@ -4843,7 +4804,7 @@ impl Worker {
         for command in handled.send {
             let message = IrcMessage::from(command);
             let line = self.transcript.line(&message);
-            if self.client.send(message).is_ok() {
+            if self.sender.send(message).is_ok() {
                 self.transcript.record(WireDirection::Sent, line).await;
             }
         }
@@ -4899,7 +4860,7 @@ impl Worker {
 /// Sends the next queued history request, if any may go out now, and
 /// reports it. `false` means the connection or the event channel failed.
 async fn request_history(
-    client: &Client,
+    sender: &Sender,
     events: &EventSender,
     transcript: &Transcript,
     history: &mut history::HistoryRequests,
@@ -4911,7 +4872,7 @@ async fn request_history(
     let Some((channel, page, command)) = history.next_request(tokio::time::Instant::now()) else {
         return true;
     };
-    if let Err(detail) = send_all(client, transcript, vec![command]).await {
+    if let Err(detail) = send_all(sender, transcript, vec![command]).await {
         let _ = events.send(Event::Disconnected(detail)).await;
         return false;
     }
@@ -4967,14 +4928,14 @@ fn merged(peers: &mut Option<peer_avatar::PeerAvatars>, events: Vec<Event>) -> V
 /// Sends commands the worker made itself and records them in the
 /// transcript; `Err` means the link failed.
 async fn send_all(
-    client: &Client,
+    sender: &Sender,
     transcript: &Transcript,
     commands: Vec<IrcCommand>,
 ) -> Result<(), String> {
     for command in commands {
         let message = IrcMessage::from(command);
         let line = transcript.line(&message);
-        if let Err(error) = client.send(message) {
+        if let Err(error) = sender.send(message) {
             return Err(transcript.failure("Send failed", &error).await);
         }
         transcript.record(WireDirection::Sent, line).await;

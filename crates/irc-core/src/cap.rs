@@ -6,8 +6,8 @@
 //! and the worker sends and records them.
 //!
 //! Negotiation starts (`CAP LS 302`) only when SASL or an opt-in extension
-//! is configured; otherwise registration keeps the plain `CAP END` the `irc`
-//! library's own `identify()` sends. Each capability is requested with its
+//! is configured; otherwise registration opens with a plain `CAP END`.
+//! Each capability is requested with its
 //! own `CAP REQ`, because a REQ is accepted or rejected as a whole: a server
 //! declining an optional extension must not take SASL down with it. `CAP END`
 //! is sent once every request is answered and SASL has finished. A server
@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use irc::proto::{CapSubCommand, Command as IrcCommand, Message as IrcMessage};
+use irc_proto::{CapSubCommand, Command as IrcCommand, Message as IrcMessage};
 
 use crate::sasl::{Out, SaslHandshake};
 use crate::scram;

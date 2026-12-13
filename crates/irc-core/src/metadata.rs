@@ -42,7 +42,7 @@
 //! answer to one of our requests: Ergo announces other users' changes that
 //! way instead of with `METADATA` messages.
 //!
-//! Values are UTF-8, but the `irc` codec decodes whole lines with the
+//! Values are UTF-8, but the line codec decodes whole lines with the
 //! connection's encoding. On legacy encodings only ASCII values are
 //! accepted, because any non-ASCII byte decodes to something else there; a
 //! URL outside ASCII is dropped, never guessed, and never published.
@@ -54,7 +54,7 @@
 use std::{collections::HashSet, time::Duration};
 
 use cayenchat_model::names::CaseMapping;
-use irc::proto::{Command as IrcCommand, Message as IrcMessage};
+use irc_proto::{Command as IrcCommand, Message as IrcMessage};
 use tokio::time::Instant;
 
 use crate::{

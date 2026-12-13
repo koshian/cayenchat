@@ -30,7 +30,7 @@ use std::{
     time::Duration,
 };
 
-use irc::proto::{Command as IrcCommand, Message as IrcMessage};
+use irc_proto::{Command as IrcCommand, Message as IrcMessage};
 use tokio::time::Instant;
 
 use cayenchat_model::{Member, names::CaseMapping};
