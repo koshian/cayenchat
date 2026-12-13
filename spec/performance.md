@@ -1049,7 +1049,11 @@ Limits: headless test platform, one container, no IRC worker.
 The channel log and the combined log became views that own their state. No
 per-message work changed. Parent (8fa1c195) / branch, release builds,
 alternating, one Linux machine (Ryzen 7 PRO 8840U, kernel 6.12, rustc 1.99.1)
-with other work on it (load average 1–8).
+with other work on it (load average 1–8). The first comparison's branch binary
+was built from 5fd9724c; the second, below, from 47e7ca9b. The JSON of
+`run_baseline.py` records the commit of the tree the script ran in, not the
+one `--binary` was built from, and on Linux the script does not observe
+whether the window was visible.
 
 Process (`run_baseline.py` under Xvfb, one run per invocation, runs 1–3):
 
@@ -1077,6 +1081,35 @@ No difference beyond the run-to-run spread. The steps drive none of the cases
 that got cheaper (a selection drag, a URL hover, the jump emphasis and a
 finished preview now redraw the channel log alone), so no gain is claimed
 from these numbers.
+
+### Redrawing the logs only when what they show changes
+
+A notification of the chat window now redraws a log only when what it shows
+changed (`architecture.md`). Same machine and parent binaries, load average
+1–3, parent / branch, runs 1–3.
+
+| Scenario | RSS MiB | CPU % |
+| --- | --- | --- |
+| S2 connected, idle | 180.6, 180.3, 181.0 / 181.4, 182.5, 180.9 | 0.59–0.62 / 0.52–0.69 |
+| S3 after 2,000 lines per channel | 192.3, 191.5, 190.7 / 193.1, 194.0, 192.8 | 0.48–0.62 / 0.59–0.72 |
+| S4a 200 lines/s | 192.4, 191.9, 190.9 / 193.2, 194.5, 192.9 | 108.9–111.3 / 107.4–109.2 |
+| S4b overload | 192.5, 192.2, 191.1 / 193.4, 194.5, 193.1 | 259.8–261.2 / 252.9–259.0 |
+| S6 idle after the second flood | 192.8, 192.4, 191.2 / 193.6, 194.8, 193.3 | 0.59–0.62 / 0.59–0.65 |
+
+| Step | `perf_baseline` | `perf_baseline_previews` |
+| --- | --- | --- |
+| typing | 221, 245, 256 / 263, 242, 241 | 253, 240, 232 / 237, 273, 241 |
+| channel_switch | 1,514, 1,655, 1,722 / 1,632, 1,671, 1,673 | 1,668, 1,659, 1,672 / 1,735, 1,663, 1,671 |
+| switch_unread | 1,656, 1,664, 1,649 / 1,695, 1,679, 1,669 | 1,659, 1,709, 1,683 / 1,659, 1,662, 1,658 |
+| scroll_20_rows | 1,297, 1,273, 1,295 / 1,278, 1,294, 1,277 | 1,307, 1,310, 1,311 / 1,279, 1,278, 1,286 |
+| event_batch_256 | 1,797, 1,768, 1,761 / 1,822, 1,773, 1,776 | 1,791, 1,803, 1,795 / 1,905, 1,825, 1,813 |
+| resize | 2,008, 2,035, 2,039 / 2,008, 2,176, 2,042 | 2,174, 2,137, 2,020 / 2,366, 2,092, 2,011 |
+
+Step times and CPU stay within the run-to-run spread (`event_batch_256` with
+previews is 1–6 % higher in these three runs). RSS is 0–2.6 MiB higher for
+the branch here, where the first comparison had it 0–4 MiB lower; the parent
+binary alone moved by 2–4 MiB between the two sessions, so this is not read
+as a change.
 
 ## Resource limit candidates (proposal)
 
