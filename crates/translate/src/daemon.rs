@@ -523,6 +523,11 @@ impl Client {
         {
             command.current_dir(directory);
         }
+        // Windows hands every inheritable handle to the daemon, also this
+        // process's own output: a pipe it is read through would stay open
+        // until the daemon exits (`cayenslate` in a pipeline).
+        #[cfg(windows)]
+        keep_standard_handles();
         // The daemon serves other clients too: what ends or interrupts this
         // one's process group or console must not reach it.
         #[cfg(unix)]
@@ -539,6 +544,28 @@ impl Client {
             command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
         }
         command.spawn()
+    }
+}
+
+/// Stops children from inheriting this process's standard handles. A child
+/// that is to use them is given duplicates by the standard library.
+#[cfg(windows)]
+fn keep_standard_handles() {
+    use windows_sys::Win32::Foundation::{
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: the flag of a handle this process owns is changed; a
+        // missing or closed one is refused by the call.
+        unsafe {
+            let handle = GetStdHandle(which);
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
     }
 }
 

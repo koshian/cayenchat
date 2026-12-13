@@ -23,11 +23,56 @@ use std::thread;
 use std::time::Duration;
 
 use crate::model::{ModelId, ModelStore};
-use crate::{CancelToken, Device, Error, IDLE_UNLOAD, MAX_QUEUED, Request, prompt};
+use crate::{CancelToken, Device, Error, IDLE_UNLOAD, MAX_QUEUED, Request, daemon, prompt};
 
 /// A loaded model that can translate. Dropped when it has been idle.
 pub(crate) trait Backend {
     fn translate(&mut self, request: &Request, cancel: &CancelToken) -> Result<String, Error>;
+
+    /// The answer as it is shown: character references the model wrote become
+    /// plain text, once (#1175). The daemon's answers already are.
+    fn clean(&self, text: String) -> String {
+        crate::entities::decode(&text)
+    }
+
+    /// Whether the model runs where [`Backend::translate`] does, so that
+    /// loading it says on which device. The daemon's is told by each answer
+    /// ([`Backend::ran`]).
+    fn runs_here(&self) -> bool {
+        true
+    }
+
+    /// Where the last answer ran, for a model that does not run here.
+    fn ran(&self) -> crate::daemon::Ran {
+        None
+    }
+}
+
+/// [`Translator::daemon`]'s end of the daemon.
+struct Remote {
+    client: Arc<daemon::Client>,
+    device: Device,
+    ran: daemon::Ran,
+}
+
+impl Backend for Remote {
+    fn translate(&mut self, request: &Request, cancel: &CancelToken) -> Result<String, Error> {
+        let translation = self.client.translate(request, self.device, cancel)?;
+        self.ran = translation.device;
+        Ok(translation.text)
+    }
+
+    fn clean(&self, text: String) -> String {
+        text
+    }
+
+    fn runs_here(&self) -> bool {
+        false
+    }
+
+    fn ran(&self) -> daemon::Ran {
+        self.ran
+    }
 }
 
 /// Loads a model on a device and says which one it ended up on.
@@ -183,10 +228,11 @@ pub struct Translator {
     // spawned leaves it here for the next request.
     loader: Arc<Mutex<Option<(Loader, Duration)>>>,
     /// The process's place for a model in memory; `None` for a backend that
-    /// holds no model (an external server, [`Translator::external`]): every
-    /// request goes to it whatever model it names, and releasing a model
-    /// touches none of them.
+    /// holds none in this process (the daemon, an external server).
     slot: Option<&'static Slot>,
+    /// An external server ([`Translator::external`]): every request goes to it
+    /// whatever model it names, and releasing a model touches none of them.
+    external: bool,
     /// Starts the thread; the system's, except in a test that makes it fail.
     spawn: fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
 }
@@ -263,7 +309,27 @@ impl Translator {
         let loader: Loader = Box::new(move |_, device, cancel| {
             connect(cancel).map(|backend| (Box::new(backend) as Box<dyn Backend>, device))
         });
-        Self::build(None, loader, IDLE_UNLOAD, None)
+        let mut translator = Self::build(None, loader, IDLE_UNLOAD, None);
+        translator.external = true;
+        translator
+    }
+
+    /// A translator that asks the shared daemon (D125) to translate with the
+    /// models in `directory`, so that no model is loaded in this process.
+    /// The same queue and cancellation as the others; the device chosen goes
+    /// with each request, and [`Translator::device_in_use`] is what the last
+    /// answer said. [`Translator::release`] stops this translator's requests
+    /// only; the daemon's model is let go by [`daemon::Client::release`].
+    pub fn daemon(client: Arc<daemon::Client>, directory: impl Into<PathBuf>) -> Self {
+        let loader: Loader = Box::new(move |_, device, _| {
+            let remote = Remote {
+                client: client.clone(),
+                device,
+                ran: None,
+            };
+            Ok((Box::new(remote) as Box<dyn Backend>, device))
+        });
+        Self::build(Some(directory.into()), loader, IDLE_UNLOAD, None)
     }
 
     #[cfg(test)]
@@ -287,6 +353,7 @@ impl Translator {
             directory,
             loader: Arc::new(Mutex::new(Some((loader, idle)))),
             slot,
+            external: false,
             spawn: spawn_thread,
         }
     }
@@ -345,7 +412,7 @@ impl Translator {
     /// An external translator holds no model file: nothing is cancelled and
     /// `done` is called at once.
     pub fn release_then(&self, model: ModelId, done: impl FnOnce() + Send + 'static) {
-        if self.slot.is_none() {
+        if self.external {
             done();
             return;
         }
@@ -408,13 +475,14 @@ impl Translator {
         cancel: CancelToken,
         done: Done,
     ) -> Result<(), Error> {
-        if self.slot.is_none() {
+        if self.external {
             // One server for every use: a model named by a use must not make
             // the worker drop and connect the backend again.
             request.model = None;
         }
         if let Some(directory) = &self.directory {
-            if !crate::engine_available() {
+            // A model that runs in this process needs the engine here.
+            if self.slot.is_some() && !crate::engine_available() {
                 return Err(Error::Unavailable);
             }
             let model = request.model.unwrap_or_default();
@@ -611,6 +679,23 @@ impl<'a> Active<'a> {
         shared.notify_changed();
         Self(shared)
     }
+
+    /// For a model that runs elsewhere: nothing is known until it says.
+    fn elsewhere(shared: &'a Shared) -> Self {
+        Self(shared)
+    }
+
+    /// Notes what an answer said about where `model` ran.
+    fn told(&self, model: ModelId, ran: daemon::Ran) {
+        let Some((device, fell_back)) = ran else {
+            return;
+        };
+        let now = Some((model, device, fell_back));
+        let before = std::mem::replace(&mut *self.0.active.lock().unwrap(), now);
+        if before != now {
+            self.0.notify_changed();
+        }
+    }
 }
 
 impl Drop for Active<'_> {
@@ -661,11 +746,16 @@ fn translate<'a>(
                 queue.gpu_failed.push(model);
             }
         }
+        let activity = if loaded.runs_here() {
+            Active::new(shared, model, active)
+        } else {
+            Active::elsewhere(shared)
+        };
         *backend = Some(Loaded {
             model,
             device: active,
             backend: loaded,
-            _active: Active::new(shared, model, active),
+            _active: activity,
             _slot: slot,
         });
     }
@@ -722,9 +812,12 @@ fn translate<'a>(
     }
     match result {
         // The one place every translation passes (received messages,
-        // translate and send, the window): character references the model
-        // wrote become plain text, once (#1175).
-        Ok(result) => result.map(|text| crate::entities::decode(&text)),
+        // translate and send, the window).
+        Ok(result) => {
+            let loaded = backend.as_ref().expect("loaded above");
+            loaded._active.told(model, loaded.backend.ran());
+            result.map(|text| loaded.backend.clean(text))
+        }
         Err(_) => {
             *backend = None;
             Err(Error::Engine("the engine stopped unexpectedly".into()))
