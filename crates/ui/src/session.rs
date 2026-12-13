@@ -11,7 +11,7 @@ use std::{
     time::Instant,
 };
 
-use cayenchat_app::{AppState, own_avatar::OwnAvatar};
+use cayenchat_app::{AppState, lifecycle::Lifecycle, own_avatar::OwnAvatar};
 use cayenchat_irc_core::{Connection, ConnectionConfig};
 use cayenchat_model::NetworkId;
 use cayenchat_storage::Secret;
@@ -41,21 +41,15 @@ pub struct ServerSession {
     /// sends the other again without asking for it (D068); every other end
     /// drops them.
     pub sent_secrets: (Option<Secret>, Option<Secret>),
-    pub manual_disconnect: bool,
+    /// When this connection is retried, watched and given up, and which
+    /// results of earlier ones are stale.
+    pub lifecycle: Lifecycle,
     /// A startup connection waits for the first frame (D068, Launch): the
     /// tree shows it as connecting before the credential store is read.
     pub starting: bool,
     /// What is saved for this server is being read from the credential
     /// store to connect it by hand; another Connect waits for that.
     pub reading_saved: bool,
-    /// The connection was ended just before the machine slept: no retry
-    /// is scheduled, and the wake-up reconnects it unless the user took
-    /// over meanwhile.
-    pub asleep: bool,
-    pub retry_pending: bool,
-    pub retry_attempt: usize,
-    /// Invalidates scheduled retries.
-    pub retry_token: u64,
     /// Lowercase nicknames this client asked WHOIS for; replies requested by
     /// other clients sharing a bouncer only reach the server log.
     pub pending_whois: HashSet<String>,
@@ -65,18 +59,12 @@ pub struct ServerSession {
     /// Channels whose JOIN the server has not answered, for the
     /// channel key dialog and for saving a key; bounded.
     pub key_joins: Vec<crate::channel_keys::KeyJoin>,
+    /// When the latest connection attempt began, for the elapsed time of
+    /// the notes while it is still opening.
     pub connection_started: Option<Instant>,
     /// When the connection was first lost since it last registered, so a
     /// reconnect can look for direct messages that arrived meanwhile.
     pub disconnected_at: Option<std::time::SystemTime>,
-    pub watchdog_stage: u8,
-    /// Invalidates the event pump and watchdog of a replaced connection.
-    ///
-    /// Every path that changes the destination (`active_config`'s host, port
-    /// or TLS) must also increase it: asynchronous channel-key reads, writes
-    /// and refreshes (`channel_keys`) compare only this number to tell
-    /// whether they still belong to the current connection.
-    pub generation: u64,
     /// Invalidates asynchronous channel-key reads after a key or auto-join
     /// configuration changes within this connection.
     pub channel_key_revision: u64,
@@ -131,20 +119,14 @@ impl ServerSession {
             active_config: None,
             server_password_used: false,
             sent_secrets: (None, None),
-            manual_disconnect: false,
+            lifecycle: Lifecycle::default(),
             starting: false,
             reading_saved: false,
-            asleep: false,
-            retry_pending: false,
-            retry_attempt: 0,
-            retry_token: 0,
             pending_whois: HashSet::new(),
             pending_parts: HashMap::new(),
             key_joins: Vec::new(),
             connection_started: None,
             disconnected_at: None,
-            watchdog_stage: 0,
-            generation: 0,
             channel_key_revision: 0,
             channel_key_write_revisions: HashMap::new(),
             channel_key_writes_pending: 0,
@@ -173,7 +155,10 @@ impl ServerSession {
     /// A note of the UI itself in `network`'s server log, with the time
     /// since the connection attempt began.
     pub fn push_diagnostic(&self, state: &mut AppState, network: NetworkId, text: String) {
-        let elapsed = self.connection_started.map(|started| started.elapsed());
+        let elapsed = self
+            .connection_started
+            .filter(|_| self.lifecycle.opening())
+            .map(|started| started.elapsed());
         state.append_diagnostic_message(network, stage_line(elapsed, &text));
     }
 
@@ -187,12 +172,8 @@ impl ServerSession {
     /// connection is returned so a caller that is about to exit can wait for
     /// the flush.
     pub fn close(&mut self) -> Option<Connection> {
-        self.manual_disconnect = true;
         self.sent_secrets = (None, None);
-        self.asleep = false;
-        self.retry_pending = false;
-        self.retry_token += 1;
-        self.generation += 1;
+        self.lifecycle.close();
         self.filehost = None;
         self.own_avatar.connection_ended();
         let connection = self.irc.take()?;

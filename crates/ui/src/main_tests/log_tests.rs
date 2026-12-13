@@ -253,3 +253,33 @@ fn stage_notes_of_a_lost_registered_connection_stay_with_diagnostics_off(
         );
     });
 }
+
+#[gpui::test]
+fn a_stall_report_stays_due_when_its_timer_task_starts_late(cx: &mut gpui::TestAppContext) {
+    use cayenchat_model::NetworkId;
+    use std::time::{Duration, Instant};
+
+    let settings = crate::settings_with_channels("#a");
+    let (chat, cx) = crate::support::window(&settings, cx);
+    let network = NetworkId(1);
+    let reported = |chat: &super::ChatWindow| {
+        chat.state
+            .server_messages(network)
+            .iter()
+            .any(|line| line.text.contains("still waiting for the transport worker"))
+    };
+    // The first report, 5 s after the start, is 1 s away.
+    chat.update(cx, |chat, cx| {
+        let session = chat.sessions.get_mut(&network).unwrap();
+        session.lifecycle.connect_anew();
+        session.connection_started = Some(Instant::now() - Duration::from_secs(4));
+        let watch = session.lifecycle.watch();
+        chat.run_lifecycle(network, [watch], cx);
+    });
+    // Half of it passes before the timer's task first runs.
+    std::thread::sleep(Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    chat.update(cx, |chat, _| assert!(reported(chat)));
+}

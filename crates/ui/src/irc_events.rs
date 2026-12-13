@@ -257,7 +257,7 @@ impl ChatWindow {
             }
             Event::TransportConnected => {
                 if let Some(session) = self.sessions.get_mut(&network) {
-                    session.connection_started = None;
+                    session.lifecycle.transport_up();
                     session.filehost = None;
                 }
                 // A new connection compares names as RFC 1459 until the
@@ -269,9 +269,8 @@ impl ChatWindow {
             }
             Event::Registered { nickname } => {
                 if let Some(session) = self.sessions.get_mut(&network) {
-                    session.connection_started = None;
+                    session.lifecycle.registered();
                     session.disconnected_at = None;
-                    session.retry_attempt = 0;
                 }
                 app::Event::Online {
                     line: self.i18n.event_registered(&nickname),

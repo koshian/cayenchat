@@ -79,7 +79,7 @@ fn type_password(
 /// drop whatever the worker still sends.
 fn stop(chat: &mut ChatWindow) {
     if let Some(session) = chat.sessions.get_mut(&NET) {
-        session.generation += 1;
+        session.lifecycle.connecting();
         if let Some(connection) = session.irc.take() {
             let _ = connection.disconnect();
             connection.wait_closed(std::time::Duration::from_secs(5));
@@ -92,8 +92,10 @@ fn first_prompt(chat: &ChatWindow) -> &crate::connect_auth::CredentialPrompt {
     chat.credential_prompts.first().unwrap_or_else(|| {
         panic!(
             "no credential dialog was opened (manual_disconnect: {:?}, retry_pending: {:?})",
-            chat.sessions.get(&NET).map(|s| s.manual_disconnect),
-            chat.sessions.get(&NET).map(|s| s.retry_pending),
+            chat.sessions
+                .get(&NET)
+                .map(|s| s.lifecycle.manual_disconnect()),
+            chat.sessions.get(&NET).map(|s| s.lifecycle.retry_pending()),
         )
     })
 }
@@ -115,10 +117,10 @@ fn a_reconnect_without_a_saved_sasl_password_asks_and_cancel_stops_it(cx: &mut T
     });
     chat.update(cx, |chat, cx| {
         assert!(chat.credential_prompts.is_empty());
-        assert!(chat.sessions[&NET].manual_disconnect);
+        assert!(chat.sessions[&NET].lifecycle.manual_disconnect());
         // Neither the retry timer nor the wake-up starts it again.
         chat.schedule_retry(NET, cx);
-        assert!(!chat.sessions[&NET].retry_pending);
+        assert!(!chat.sessions[&NET].lifecycle.retry_pending());
         assert!(chat.sessions[&NET].irc.is_none());
     });
     cx.run_until_parked();
@@ -142,7 +144,7 @@ fn a_reconnect_after_the_settings_changed_does_not_use_the_new_secrets(cx: &mut 
             session.irc.is_none(),
             "nothing connects with mixed settings"
         );
-        assert!(!session.retry_pending);
+        assert!(!session.lifecycle.retry_pending());
     });
 }
 
@@ -175,7 +177,7 @@ fn a_reconnect_of_an_ecdsa_session_after_a_change_to_plain_uses_no_stored_secret
             session.irc.is_none(),
             "nothing connects with mixed settings"
         );
-        assert!(!session.retry_pending);
+        assert!(!session.lifecycle.retry_pending());
     });
 }
 
@@ -449,7 +451,7 @@ fn a_464_asks_for_the_server_password_and_does_not_retry(cx: &mut TestAppContext
     });
     cx.run_until_parked();
     chat.update(cx, |chat, _| {
-        assert!(!chat.sessions[&NET].retry_pending);
+        assert!(!chat.sessions[&NET].lifecycle.retry_pending());
         let prompt = &chat.credential_prompts[0];
         assert!(prompt.server.is_some());
         assert!(!prompt.rejected, "none had been sent");
@@ -547,7 +549,10 @@ fn a_sasl_failure_asks_for_the_sasl_password_without_reading_the_store(cx: &mut 
     });
     cx.run_until_parked();
     chat.update(cx, |chat, _| {
-        assert!(!chat.sessions[&NET].retry_pending, "no automatic retry");
+        assert!(
+            !chat.sessions[&NET].lifecycle.retry_pending(),
+            "no automatic retry"
+        );
         let prompt = &chat.credential_prompts[0];
         assert!(prompt.sasl.is_some(), "the saved password is not reused");
         assert!(prompt.server.is_none());
@@ -588,7 +593,10 @@ fn a_refused_sasl_key_raises_an_error_and_no_password_dialog(cx: &mut TestAppCon
     cx.run_until_parked();
     chat.update(cx, |chat, _| {
         assert!(chat.credential_prompts.is_empty(), "no password to ask for");
-        assert!(!chat.sessions[&NET].retry_pending, "no automatic retry");
+        assert!(
+            !chat.sessions[&NET].lifecycle.retry_pending(),
+            "no automatic retry"
+        );
         let notices = chat.notices.all();
         assert!(!notices.is_empty());
         let text = format!("{notices:?}");
@@ -836,7 +844,7 @@ fn cancelling_the_dialog_drops_the_carried_password(cx: &mut TestAppContext) {
         chat.cancel_credential_prompt(NET, window, cx);
         assert!(chat.credential_prompts.is_empty());
         assert_eq!(sent(chat), (None, None));
-        assert!(chat.sessions[&NET].manual_disconnect);
+        assert!(chat.sessions[&NET].lifecycle.manual_disconnect());
     });
 }
 
@@ -852,7 +860,10 @@ fn a_connection_that_cannot_start_does_not_keep_the_sent_passwords(cx: &mut Test
         chat.start_reconnect_with(NET, bad, false, cx);
         let session = &chat.sessions[&NET];
         assert!(session.irc.is_none());
-        assert!(session.retry_pending, "the failure waits for a retry");
+        assert!(
+            session.lifecycle.retry_pending(),
+            "the failure waits for a retry"
+        );
         assert_eq!(sent(chat), (None, None));
     });
 }
@@ -863,7 +874,7 @@ fn stopping_a_pending_retry_drops_the_sent_passwords(cx: &mut TestAppContext) {
     chat.update(cx, |chat, cx| {
         let session = chat.sessions.get_mut(&NET).unwrap();
         session.sent_secrets = (Some(Secret::new("a")), Some(Secret::new("b")));
-        session.retry_pending = true;
+        session.lifecycle.schedule_retry(true);
         chat.disconnect(NET, cx);
         assert_eq!(sent(chat), (None, None));
     });
@@ -948,7 +959,7 @@ fn cancelling_a_leftover_dialog_does_not_stop_the_running_session(cx: &mut TestA
         chat.cancel_credential_prompt(NET, window, cx)
     });
     chat.update(cx, |chat, _| {
-        assert!(!chat.sessions[&NET].manual_disconnect, "#722");
+        assert!(!chat.sessions[&NET].lifecycle.manual_disconnect(), "#722");
         stop(chat);
     });
 }
@@ -1095,7 +1106,7 @@ fn a_dialog_left_open_does_not_outlive_a_reconnect_by_another_path(cx: &mut Test
         assert!(chat.sessions[&NET].irc.is_some());
         // What a stale dialog's buttons would have done is nothing.
         chat.cancel_credential_prompt(NET, window, cx);
-        assert!(!chat.sessions[&NET].manual_disconnect);
+        assert!(!chat.sessions[&NET].lifecycle.manual_disconnect());
         stop(chat);
     });
     assert_eq!(store.get(&key).unwrap().unwrap().expose(), "saved");
@@ -1273,7 +1284,7 @@ fn a_reconnect_whose_credential_read_fails_tells_only_its_own_current_attempt(
     let before = lines(&chat, NET, cx);
     start(&chat, cx);
     chat.update(cx, |chat, _| {
-        chat.sessions.get_mut(&NET).unwrap().retry_token += 1;
+        chat.sessions.get_mut(&NET).unwrap().lifecycle.new_attempt();
     });
     release.send(()).unwrap();
     finish(cx);
@@ -1286,7 +1297,11 @@ fn a_reconnect_whose_credential_read_fails_tells_only_its_own_current_attempt(
     // The user ended the connection meanwhile.
     start(&chat, cx);
     chat.update(cx, |chat, _| {
-        chat.sessions.get_mut(&NET).unwrap().manual_disconnect = true;
+        chat.sessions
+            .get_mut(&NET)
+            .unwrap()
+            .lifecycle
+            .closed_by_us();
     });
     release.send(()).unwrap();
     finish(cx);
@@ -1296,7 +1311,11 @@ fn a_reconnect_whose_credential_read_fails_tells_only_its_own_current_attempt(
         "a manual disconnect stays quiet"
     );
     chat.update(cx, |chat, _| {
-        chat.sessions.get_mut(&NET).unwrap().manual_disconnect = false;
+        chat.sessions
+            .get_mut(&NET)
+            .unwrap()
+            .lifecycle
+            .reconnect_requested();
     });
 
     // The current attempt gets the error, on its own network, once, and
@@ -1309,7 +1328,7 @@ fn a_reconnect_whose_credential_read_fails_tells_only_its_own_current_attempt(
         let messages = chat.state.server_messages(NET);
         assert_eq!(messages.len(), before + 1);
         assert!(!messages[before].text.is_empty());
-        assert!(!chat.sessions[&NET].retry_pending);
+        assert!(!chat.sessions[&NET].lifecycle.retry_pending());
         assert!(chat.sessions[&NET].irc.is_none());
     });
     assert_eq!(lines(&chat, other, cx), other_before);

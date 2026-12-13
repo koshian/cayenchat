@@ -519,7 +519,7 @@ mod disconnect_tests {
         chat.update(cx, |chat, _| {
             (
                 chat.notices.all().len(),
-                chat.sessions[&NetworkId(1)].retry_pending,
+                chat.sessions[&NetworkId(1)].lifecycle.retry_pending(),
             )
         })
     }

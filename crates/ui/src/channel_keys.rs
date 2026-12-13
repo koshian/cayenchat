@@ -241,7 +241,7 @@ impl ChatWindow {
             .get(&network)
             .ok_or_else(|| self.i18n.text(Key::NotConnected))?;
         let profile = session.profile_id.clone();
-        let generation = session.generation;
+        let generation = session.lifecycle.generation();
         let revision = session.channel_key_revision;
         self.registered_connection(network)?;
         // The store is read only for channels noted as keyed (#643); a JOIN
@@ -307,7 +307,7 @@ impl ChatWindow {
             session.profile_id != profile
                 || session.channel_key_revision != revision
                 || session.channel_key_writes_pending != 0
-                || session.generation != generation
+                || session.lifecycle.generation() != generation
         }) {
             return;
         }
@@ -471,7 +471,7 @@ impl ChatWindow {
                 .insert(channel.to_ascii_lowercase(), revision);
             session.channel_key_writes_pending =
                 session.channel_key_writes_pending.saturating_add(1);
-            (session.generation, revision)
+            (session.lifecycle.generation(), revision)
         }) else {
             return;
         };
@@ -530,7 +530,7 @@ impl ChatWindow {
                     .channel_key_write_revisions
                     .get(&write.channel.to_ascii_lowercase())
                     == Some(&write.revision)
-                && session.generation == write.generation
+                && session.lifecycle.generation() == write.generation
         });
         if let Some(session) = self
             .sessions
@@ -639,7 +639,7 @@ impl ChatWindow {
             if session.profile_id != profile.id {
                 return None;
             }
-            Some((session.generation, session.channel_key_revision))
+            Some((session.lifecycle.generation(), session.channel_key_revision))
         }) else {
             return;
         };
@@ -672,7 +672,7 @@ impl ChatWindow {
         if session.profile_id != profile.id
             || session.channel_key_revision != revision
             || session.channel_key_writes_pending != 0
-            || session.generation != generation
+            || session.lifecycle.generation() != generation
         {
             return;
         }
@@ -728,7 +728,7 @@ impl ChatWindow {
             self.apply_key_notes(&profile_id, read, found, &skipped);
             return;
         }
-        let (generation, revision) = (session.generation, session.channel_key_revision);
+        let (generation, revision) = (session.lifecycle.generation(), session.channel_key_revision);
         let (found, read) = (found.clone(), read.to_vec());
         let checking = secrets::run(cx, {
             let (profile_id, unsure) = (profile_id.clone(), unsure.clone());
@@ -758,7 +758,7 @@ impl ChatWindow {
                     return;
                 };
                 if session.profile_id != profile_id
-                    || session.generation != generation
+                    || session.lifecycle.generation() != generation
                     || session.channel_key_revision != revision
                     || session.channel_key_writes_pending != 0
                 {
