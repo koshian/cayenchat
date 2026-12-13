@@ -6,13 +6,15 @@
 use crate::localization::Key;
 use cayenchat_translate::engine_available;
 use gpui::App;
-use gpui_component::setting::{SettingGroup, SettingItem, SettingPage};
+use gpui_component::setting::{SettingItem, SettingPage};
 
 use crate::{
     SettingsTab, SettingsWindow,
     key_recorder::{self, Recorded, Rejection},
     settings_items,
-    settings_kit::{element_item, field_item, footer_item, group, page},
+    settings_kit::{
+        Group, add_keywords, element_item, field_item, footer_item, group, page, search_terms,
+    },
     settings_theme,
     shortcuts::{self, Caution, Owner, ShortcutAction},
     tooltip::TextTooltip,
@@ -190,12 +192,17 @@ impl SettingsWindow {
         } else {
             Key::CopyKeyHint
         };
-        field_item(
+        let mut item = field_item(
             this,
             self.i18n.text(Key::CopyKey),
             self.i18n.text(hint),
             |this, _, cx| this.copy_key_control(cx).into_any_element(),
-        )
+        );
+        add_keywords(
+            &mut item,
+            &search_terms(&[&self.i18n.text(Key::ShortcutSearchKeywords)]),
+        );
+        item
     }
 
     fn copy_key_control(&self, cx: &mut Context<Self>) -> Div {
@@ -419,12 +426,15 @@ impl SettingsWindow {
         if !editing.is_empty() {
             groups.push(group(i18n.text(Key::GroupKeysEditing), None, editing));
         }
-        groups.push(group(
-            i18n.text(Key::GroupKeysShortcuts),
-            Some(i18n.text(Key::ShortcutListHint)),
-            self.shortcut_items(this),
-        ));
-        groups.push(SettingGroup::new().item(footer_item(this, SettingsTab::Keyboard)));
+        groups.push(
+            group(
+                i18n.text(Key::GroupKeysShortcuts),
+                Some(i18n.text(Key::ShortcutListHint)),
+                self.shortcut_items(this),
+            )
+            .search_also(&[&i18n.text(Key::ShortcutSearchKeywords)]),
+        );
+        groups.push(Group::untitled(footer_item(this, SettingsTab::Keyboard)));
         page(title, groups, cx)
     }
 }

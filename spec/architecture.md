@@ -3130,11 +3130,21 @@ macOS, a real login and the native file dialogs (backends unchanged).
 
 ### Settings search (#623)
 
-The search is the Kit's: the field above the sidebar filters pages, groups and
-rows by their shown name, description and `SettingItem::keywords`, shows the
-Kit's "no matching settings" state, and clears with its clear button. Nothing
-of ours is drawn over it, and a filter never changes a value (a row stays the
-same row, its setter is not called).
+The search is the Kit's: the field above the sidebar filters rows by their
+shown name, description and `SettingItem::keywords` (a group or a page is shown
+when one of its rows is), shows the Kit's "no matching settings" state, and
+clears with its clear button. Nothing of ours is drawn over it, and a filter
+never changes a value (a row stays the same row, its setter is not called).
+
+The Kit does not look at page or group names, so `settings_kit::page` adds
+them to the keywords of every row under them (#1513): a page's name shows the
+whole page, a group's name the whole group, and both also match by their
+English wording in Japanese mode. This is why `settings_kit::group` returns our
+own `Group`: the Kit's `SettingGroup` gives no access to its rows. Every page
+is built by `page`. The shortcut list and the translation window's shortcut row
+are also found by the words of `shortcut_search_keywords` (key bindings,
+hotkeys). Rows a build or an OS does not have are not built, so no search shows
+them.
 
 In Japanese a row is also found by its English wording ("アバター" and
 "avatar" give the same rows). `settings_kit::EnglishSearch::english` puts the
@@ -3144,7 +3154,8 @@ English counterparts of the shown name and description into the row's keywords;
 second list of names exists. English mode adds nothing. Texts that are not a
 bundled Japanese catalog text have no counterpart: a formatted text (the font
 size row, which holds a font name) and a catalog edited on disk. Rows drawn by
-`element_item` (no name of their own) are not searchable, as in the Kit.
+`element_item` (no name of their own) are not searchable by what they show,
+as in the Kit; they are found by their page's and group's names.
 
 Accepted limits of using the Kit as it is: the placeholder ("Search..."), the
 empty-result text and the keyboard handling are the Kit's English texts and
