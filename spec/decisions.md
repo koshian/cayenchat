@@ -6326,7 +6326,10 @@ the file's, older or newer, so a tester can also go back. Details in
 ## D125 — One on-demand translation daemon per user: `cayenslated` (#1522)
 
 **Status:** Accepted; implemented: the daemon and its client (#1526), and the
-app and `cayenslate` as its clients (#1527), both below. Packaging is #1528.
+app and `cayenslate` as its clients (#1527), both below, with the daemon in
+every package (#1527, a maintainer's change of the split: `master` stays
+releasable). Checks on real machines (signing, versions side by side, isolated
+Test Builds) and the measurements are #1528.
 
 The local translation engine moves out of the app into a process that CayenChat,
 a standalone translation app and `cayenslate` share, so a model is not loaded

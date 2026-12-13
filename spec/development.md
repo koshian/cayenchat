@@ -431,10 +431,19 @@ with HEIF Image Extensions and HEVC Video Extensions, unzip it and run
 `test result: ok` means they passed. Without the extensions the ignored test
 fails with `WIC reads HEIC here`.
 Every package (Test Build, Beta Release and Release) is built
-with the `translation` feature (#1169, #1177, D098), so the experimental local
+with the translation engine (#1169, #1177, D098), so the experimental local
 translation can be turned on in those platforms, with or without
 `isolated`. It stays off until the user turns it on, and the model is not in
-the package. llama.cpp is built with the CMake and C++ compiler already on the
+the package. The engine is in the daemon `cayenslated` (D125), packaged beside
+the app: `/usr/bin/` in the `.deb`, `/usr/local/bin/` on FreeBSD, next to
+`cayenchat.exe` in the Windows zips and `Contents/MacOS/` in the macOS bundle,
+where it is signed before the bundle. Each job builds both crates with
+`cayenslated/llama` in one `cargo build`, takes the backend modules from that
+build, and fails if `THIRD_PARTY_LICENSES.html` does not list llama.cpp. A ref
+from before the daemon has no `crates/cayenslated`; the job then builds the app
+alone with `cayenchat-ui/translation`, as it used to. A change to `package.yml`
+is tried with `gh workflow run test-build.yml --ref <branch> -f ref=<SHA>`:
+without `--ref` the workflow of `master` runs. llama.cpp is built with the CMake and C++ compiler already on the
 runners (for FreeBSD, the base system's compiler and `cmake` in its VM). On
 Windows ARM64 the pinned llama.cpp needs `GGML_NATIVE` with MSVC,
 and its build script turns that on only for `target-cpu=native`, which would
@@ -491,11 +500,11 @@ only after FreeBSD 14 support ends (2028-11-30).
 
 The build uses `cargo build --profile "$BUILD_PROFILE" --locked` with the
 `FEATURES` of the other packages; the translation engine is linked statically
-(no backend modules), runs on the CPU and needs no library package of its own
-(libc++ is in the base system). Cargo's target directory is kept outside the
-synced sources. In the VM the job checks that the binary is a FreeBSD x86-64
-ELF, prints `ldd`, and fails unless the packages of the libraries it needs
-directly (`readelf` NEEDED, resolved by `ldd`, owner from `pkg which`; base
+into `cayenslated` (no backend modules), runs on the CPU and needs no library
+package of its own (libc++ is in the base system). Cargo's target directory is
+kept outside the synced sources. In the VM the job checks that both binaries
+are FreeBSD x86-64 ELF, prints `ldd`, and fails unless the packages of the
+libraries they need directly (`readelf` NEEDED, resolved by `ldd`, owner from `pkg which`; base
 system libraries left out) are exactly `LINKED_PKGS` in the job. The package
 depends on those and on `vulkan-loader` (loaded at run time by wgpu). GPU
 drivers, `libheif` and the file chooser portal are optional: the package's
@@ -505,8 +514,8 @@ install message names them, and the job checks that `libheif`,
 `scripts/freebsd/make-pkg.sh` writes the manifest and runs `pkg create`;
 `scripts/freebsd/pkg-version.sh` gives the version. Both are checked out from
 the workflow's commit, not the ref, so that older refs can be packaged. The
-package installs below `/usr/local`: `bin/cayenchat`, the link
-`bin/cayenslate`, `share/cayenchat/locales/`, the `.deb`'s desktop file and SVG
+package installs below `/usr/local`: `bin/cayenchat`, `bin/cayenslated`, the
+link `bin/cayenslate`, `share/cayenchat/locales/`, the `.deb`'s desktop file and SVG
 icon, and the license files in `share/doc/<package>/`. It has no scripts, so
 removing or upgrading it never touches the settings or logs in users' homes.
 
@@ -794,8 +803,9 @@ Build inherits it.
 
 The notices of the dependency crates are one more file, `THIRD_PARTY_LICENSES.html`,
 installed beside the others. `package.yml` generates it in each job with
-`cargo about generate --locked --manifest-path crates/ui/Cargo.toml about.hbs`
-with the same `--features` as the build (`FEATURES`, so every package
+`cargo about generate --locked --workspace about.hbs`
+with the same `--features` as the build (`FEATURES`; `--workspace` because the
+daemon's dependencies are not the app's, so that every package
 lists `llama-cpp-2` and `llama-cpp-sys-2`; llama.cpp's own MIT notice is
 `licenses/LLAMA-CPP-MIT.txt`, whose text `about.hbs` also prints at the end
 of the file, since llama.cpp is not a Rust crate)
