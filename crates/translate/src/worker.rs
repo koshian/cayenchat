@@ -62,6 +62,9 @@ struct Job {
     request: Request,
     cancel: CancelToken,
     done: Done,
+    /// The device this request asks for, chosen when the thread takes it up;
+    /// `None` keeps the one chosen.
+    device: Option<Device>,
 }
 
 #[derive(Default)]
@@ -147,6 +150,16 @@ struct Shared {
 }
 
 impl Shared {
+    fn choose_device(&self, queue: &mut Queue, device: Device) {
+        queue.device = device;
+        queue.device_revision = queue.device_revision.wrapping_add(1);
+        queue.gpu_failed.clear();
+        // The failure belonged to the choice before this one.
+        if let Some((_, _, fell_back)) = self.active.lock().unwrap().as_mut() {
+            *fell_back = false;
+        }
+    }
+
     fn notify_changed(&self) {
         let hook = self
             .changed
@@ -283,13 +296,7 @@ impl Translator {
     /// whose GPU load failed tries the GPU again. Returns at once.
     pub fn set_device(&self, device: Device) {
         let mut queue = self.shared.queue.lock().unwrap();
-        queue.device = device;
-        queue.device_revision = queue.device_revision.wrapping_add(1);
-        queue.gpu_failed.clear();
-        // The failure belonged to the choice before this one.
-        if let Some((_, _, fell_back)) = self.shared.active.lock().unwrap().as_mut() {
-            *fell_back = false;
-        }
+        self.shared.choose_device(&mut queue, device);
     }
 
     /// The device chosen with [`Translator::set_device`].
@@ -373,9 +380,33 @@ impl Translator {
     /// [`MAX_QUEUED`] requests already waiting.
     pub fn submit(
         &self,
-        mut request: Request,
+        request: Request,
         cancel: CancelToken,
         done: impl FnOnce(Result<String, Error>) + Send + 'static,
+    ) -> Result<(), Error> {
+        self.enqueue(request, None, cancel, Box::new(done))
+    }
+
+    /// Like [`Translator::submit`] for a request with a device of its own (the
+    /// daemon's): it is chosen as by [`Translator::set_device`], if it is
+    /// another one, when the thread takes the request up, so a refused or
+    /// waiting request changes nothing for the running one.
+    pub(crate) fn submit_on(
+        &self,
+        device: Device,
+        request: Request,
+        cancel: CancelToken,
+        done: impl FnOnce(Result<String, Error>) + Send + 'static,
+    ) -> Result<(), Error> {
+        self.enqueue(request, Some(device), cancel, Box::new(done))
+    }
+
+    fn enqueue(
+        &self,
+        mut request: Request,
+        device: Option<Device>,
+        cancel: CancelToken,
+        done: Done,
     ) -> Result<(), Error> {
         if self.slot.is_none() {
             // One server for every use: a model named by a use must not make
@@ -402,7 +433,8 @@ impl Translator {
         queue.jobs.push_back(Job {
             request,
             cancel,
-            done: Box::new(done),
+            done,
+            device,
         });
         if !queue.started {
             queue.started = true;
@@ -498,6 +530,12 @@ fn run(shared: &Shared, loader: Loader, idle: Duration, slot: Option<&'static Sl
                     );
                 }
                 if let Some(job) = queue.jobs.pop_front() {
+                    if let Some(chosen) = job.device
+                        && chosen != queue.device
+                        && !job.cancel.is_cancelled()
+                    {
+                        shared.choose_device(&mut queue, chosen);
+                    }
                     let model = job.request.model.unwrap_or_default();
                     let device = queue.device_for(model);
                     let device_revision = queue.device_revision;

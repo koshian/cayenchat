@@ -2792,6 +2792,68 @@ pub fn translation_model_directory() -> Result<PathBuf, String> {
     }
 }
 
+/// Where the user's translation daemon `cayenslated` listens (D125): a socket
+/// (`<runtime directory>`, else `<data directory>`,
+/// `/cayenslate/daemon-v1.sock`; a test build's directory instead) or, on
+/// Windows, the named pipe prefix `\\.\pipe\cayenslated-v1`, to which the
+/// pipe transport appends the user's SID. `v1` is the protocol version. A
+/// test build never shares a destination with the app: on Windows its name
+/// also tells its test directory. Nothing is created here.
+pub fn translation_daemon_path() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        #[cfg(feature = "test-build")]
+        let suffix = {
+            let directory = test_build_directory()?;
+            format!(
+                "-test-{}",
+                short_hash(directory.as_os_str().as_encoded_bytes())
+            )
+        };
+        #[cfg(not(feature = "test-build"))]
+        let suffix = "";
+        Ok(PathBuf::from(format!(r"\\.\pipe\cayenslated-v1{suffix}")))
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(feature = "test-build")]
+        let base = test_build_directory()?;
+        #[cfg(not(feature = "test-build"))]
+        let base = dirs::runtime_dir()
+            .or_else(dirs::data_dir)
+            .ok_or("Could not find the user runtime or data directory.")?;
+        Ok(short_daemon_path(
+            base.join("cayenslate").join("daemon-v1.sock"),
+        ))
+    }
+}
+
+/// `path` when it fits a socket address, else a socket named after it in a
+/// directory of the user's own under `/tmp`, so that different destinations
+/// stay different.
+#[cfg(not(windows))]
+fn short_daemon_path(path: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    if path.as_os_str().as_bytes().len() <= MAX_SOCKET_PATH {
+        return path;
+    }
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/tmp/cayenslate-{uid}")).join(format!(
+        "daemon-v1-{}.sock",
+        short_hash(path.as_os_str().as_bytes())
+    ))
+}
+
+#[cfg(any(not(windows), feature = "test-build"))]
+fn short_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// Where the running app listens for translation requests from other
 /// programs of the same user (#1179): a socket (`<runtime directory>`, else
 /// `<data directory>`, `/CayenChat/ipc/translate.sock`; a test build's
@@ -2862,6 +2924,19 @@ mod short_socket_path_tests {
     fn a_path_that_fits_is_kept() {
         let path = PathBuf::from("/run/user/1000/CayenChat/ipc/translate.sock");
         assert_eq!(short_socket_path(path.clone()), path);
+    }
+
+    #[test]
+    fn daemon_paths_that_do_not_fit_stay_apart() {
+        let socket = |directory: &str| {
+            let directory = directory.repeat(MAX_SOCKET_PATH);
+            short_daemon_path(PathBuf::from(format!("/{directory}/daemon-v1.sock")))
+        };
+        assert_ne!(socket("a"), socket("t"));
+        assert_eq!(socket("a"), socket("a"));
+        assert!(socket("a").as_os_str().len() <= MAX_SOCKET_PATH);
+        let fits = PathBuf::from("/run/user/1000/cayenslate/daemon-v1.sock");
+        assert_eq!(short_daemon_path(fits.clone()), fits);
     }
 
     #[test]
