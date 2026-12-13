@@ -6277,3 +6277,20 @@ Closing the write side right after `QUIT` assumes the server handles the lines
 it has received before it acts on the end of file, as the order of the stream
 suggests. A server that throttles a backlog and drops it at end of file would
 show its own reason instead of the `QUIT` message.
+
+## D124 — FreeBSD is distributed as one `pkg` package per release series (#1435)
+
+**Status:** Accepted
+
+The `.tar.xz` of #1410 is replaced by `.pkg` files installed directly with
+`pkg install ./<file>.pkg`; no repository, signing or Ports entry. One binary,
+built on the oldest supported FreeBSD 14, is packaged twice, on 14 and on 15:
+`pkg` installs a package only on its own major release, and overriding the ABI
+would claim a compatibility nobody checked. The package name is `cayenchat`
+(`cayenchat-test` for a Test Build, with the same files, so they exclude each
+other like the `.deb`s). A release's version is the Cargo version
+(`1.0.0.rc1` for `1.0.0-rc.1`); a beta or Test Build appends
+`.beta<UTC time>`, so each newer file upgrades and the release of that version
+supersedes them. `pkg install ./<file>.pkg` replaces the installed version with
+the file's, older or newer, so a tester can also go back. Details in
+`spec/development.md`.
