@@ -339,6 +339,7 @@ impl Lifecycle {
             // Retries restart from the shortest wait if this fails.
             self.retries = 0;
             self.cancel_retry();
+            self.asleep = false;
             Wake::Reconnect
         } else {
             Wake::Check
