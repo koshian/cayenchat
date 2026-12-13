@@ -2062,8 +2062,15 @@ impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The platform ends a composition when focus moves to another field
         // and does not deliver the commit here; keep the text, drop the mark.
-        if self.marked_range.is_some() && !self.focus_handle.is_focused(window) {
-            self.marked_range = None;
+        if !self.focus_handle.is_focused(window)
+            && let Some(marked) = self.marked_range.take()
+        {
+            // The IME's selected clause (#1430) must not stay selected, or
+            // the next typing here would replace it.
+            if !self.selected_range.is_empty() {
+                self.selected_range = marked.end..marked.end;
+                self.selection_reversed = false;
+            }
             self.flush_pending_links(cx);
             cx.notify();
         }
@@ -2620,14 +2627,18 @@ mod tests {
         });
         let (input, cx) = cx.add_window_view(|_, cx| TextInput::new(cx));
         input.update_in(cx, |input, window, cx| {
-            input.replace_and_mark_text_in_range(None, "かな", None, window, cx);
+            // The second clause is being converted; positions are UTF-16.
+            input.replace_and_mark_text_in_range(None, "𠮷かな", Some(2..4), window, cx);
             assert!(input.is_composing());
+            assert_eq!(&input.content[input.selected_range.clone()], "かな");
         });
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
         input.read_with(cx, |input, _| {
             assert!(!input.is_composing());
-            assert_eq!(input.content.as_ref(), "かな");
+            assert_eq!(input.content.as_ref(), "𠮷かな");
+            let end = input.content.len();
+            assert_eq!(input.selected_range, end..end);
         });
     }
 
