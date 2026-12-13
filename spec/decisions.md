@@ -4982,7 +4982,9 @@ stays in the app (D098); the command and any helper only hand text over.
   (`GetNamedPipeServerProcessId`) runs as the same user, else it refuses. A
   pipe that is momentarily busy (the server makes its next instance, already
   made before a client is handed on) is retried, not reported as "not
-  running".
+  running". The listener also holds a named mutex,
+  `Global\cayenchat-lock-<pipe name>` (owner only), which outlasts the last
+  pipe instance while a server is closing (#1526).
 - **Only while the translation is on.** The door is opened when the
   experimental translation is switched on and closed (the socket removed) when
   it goes off, so with it off nothing listens and the model is never loaded for
@@ -6386,10 +6388,12 @@ executable, `cayenchat_translate::daemon` what it serves and its client):
 - **Protocol.** `cayenslated/1 translate <source|-> <target|-> <model>
   <cpu|gpu> <bytes>` and `cayenslated/1 release <model>`, answered by
   `ok <bytes> [<cpu|gpu|cpu-fallback>]` (where the translation ran) or
-  `err <reason> <bytes>`. The model is always named. The daemon chooses the
-  device again only when a request asks for another one, so choosing the same
-  GPU again does not retry it until the daemon has exited. Clients that ask
-  for different devices at once may get either for a waiting request.
+  `err <reason> <bytes>`. The model is always named. The device belongs to the
+  request and is chosen when the worker takes it up, only if it differs from
+  the one chosen, so a refused or waiting request does not change what the
+  running one reports, and choosing the same GPU again does not retry it until
+  the daemon has exited. Clients alternating between devices make the model
+  load again each time.
 - **The destination** is `storage::translation_daemon_path`: the runtime, else
   data, directory's `cayenslate/daemon-v1.sock` (a hashed name under
   `/tmp/cayenslate-<uid>/` when too long for a socket), and
@@ -6398,17 +6402,22 @@ executable, `cayenchat_translate::daemon` what it serves and its client):
   on the daemon's command line, so the daemon needs no knowledge of a build's
   directories.
 - **The lock** is the one the `ipc` transport already holds while it listens: a
-  `flock` beside the socket named after its whole name, or the pipe's first
-  instance.
+  `flock` beside the socket named after its whole name, or the pipe's named
+  mutex. It, not whether the endpoint takes clients, says that a daemon is
+  there: `release` returns success without an answer only when the lock is
+  free, and otherwise waits for a daemon that is leaving.
 - **Idle exit** after 5 minutes (`IDLE_UNLOAD`) without a connection. The
   daemon first stops taking clients (removes the socket, or makes no further
   pipe instance), serves those already connected, lets go of the model and
   only then gives up the lock, so no request is cut off by the exit.
-- **Failures.** A request is never sent twice. The first failed start or lost
-  connection costs nothing; further ones in a row double a pause before the
-  client starts the daemon again, up to 60 seconds. `release` starts no
+- **Failures.** A request is never sent twice. A daemon that did not start, or
+  stopped before answering, is one failure however many of the client's
+  requests it takes along. The first costs nothing; further ones in a row
+  double a pause before the client starts the daemon again, up to 60 seconds. `release` starts no
   daemon. The daemon serves 16 connections, more than the queue, so a
   `release` gets through when translations are refused as busy.
-- **Owner check by the client.** On Unix the client connects only when the
-  socket's directory is this user's with no access for others (the Windows
-  transport already checks the server's user).
+- **Owner check by the client.** On Unix the client asks the system who runs
+  the server it has connected to (`SO_PEERCRED`, `getpeereid`) and sends
+  nothing to another user's; the path is not trusted, since a directory above
+  it may be somebody else's. The Windows transport already checks the server's
+  user.

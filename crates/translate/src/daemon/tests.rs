@@ -3,7 +3,7 @@
 //! a process of its own is tested in `crates/cayenslated`.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 
 use super::*;
@@ -243,19 +243,118 @@ fn a_running_request_keeps_the_daemon() {
         .unwrap();
 }
 
-/// In a shared place somebody else could have made the directory first.
+/// Somebody else's server at the path (in a shared place) gets nothing.
 #[cfg(unix)]
 #[test]
-fn a_socket_in_a_directory_open_to_others_gets_no_text() {
-    use std::os::unix::fs::PermissionsExt;
+fn a_server_of_another_user_gets_no_text() {
     let directory = tempdir();
-    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
     let path = directory.path().join("s.sock");
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let client = Client::new(&path, "/nonexistent/cayenslated", "/nonexistent");
-    assert!(matches!(ask(&client, "secret"), Err(Error::Engine(_))));
-    assert!(listener.accept().is_err(), "the client connected");
+    // SAFETY: geteuid has no preconditions.
+    let other = unsafe { libc::geteuid() } + 1;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let refused = platform::connect_to_user(&path, deadline, other).err();
+    assert_eq!(
+        refused.map(|error| error.kind()),
+        Some(io::ErrorKind::PermissionDenied)
+    );
+    let mut sent = Vec::new();
+    listener.accept().unwrap().0.read_to_end(&mut sent).unwrap();
+    assert!(sent.is_empty());
+    // The same server is taken when the user is the expected one.
+    assert!(platform::connect_own_user(&path, deadline).is_ok());
+}
+
+/// Translates to upper case; `wait` neither ends nor heeds a cancellation
+/// until `open` is set, like an engine that is loading a model.
+fn gated(open: Arc<AtomicBool>) -> Translator {
+    Translator::from_fn(move |request, _| {
+        while request.text == "wait" && !open.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(request.text.to_uppercase())
+    })
+}
+
+#[test]
+fn a_daemon_that_is_leaving_keeps_its_lock_and_release_waits_for_the_model() {
+    let open = Arc::new(AtomicBool::new(false));
+    let daemon = run(gated(open.clone()), Duration::from_millis(100));
+    let cancel = CancelToken::new();
+    let stop = cancel.clone();
+    let canceller = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        stop.cancel();
+    });
+    assert_eq!(
+        daemon
+            .client()
+            .translate(&request("wait"), Device::Cpu, &cancel),
+        Err(Error::Cancelled)
+    );
+    canceller.join().unwrap();
+    // No connection now: the daemon stops taking clients, and then waits for
+    // the model it cannot let go of yet.
+    thread::sleep(Duration::from_secs(1));
+    assert!(platform::is_held(&daemon.endpoint).unwrap());
+    let client = daemon.client();
+    let released = thread::spawn(move || client.release(ModelId::default()));
+    thread::sleep(Duration::from_millis(300));
+    assert!(!released.is_finished(), "released while the model is held");
+    assert!(daemon.ended.try_recv().is_err());
+    open.store(true, Ordering::SeqCst);
+    released.join().unwrap().unwrap();
+    daemon
+        .ended
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap()
+        .unwrap();
+    assert!(!platform::is_held(&daemon.endpoint).unwrap());
+}
+
+#[test]
+fn a_refused_request_leaves_the_device_of_the_running_one() {
+    let open = Arc::new(AtomicBool::new(false));
+    let daemon = run(gated(open.clone()), KEPT);
+    let client = daemon.client();
+    let first =
+        thread::spawn(move || client.translate(&request("wait"), Device::Gpu, &CancelToken::new()));
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(ask(&daemon.client(), " "), Err(Error::BadInput));
+    open.store(true, Ordering::SeqCst);
+    assert_eq!(
+        first.join().unwrap().unwrap().device,
+        Some((Device::Gpu, false))
+    );
+}
+
+/// Two requests lose one daemon: one failure, so the next one starts it.
+#[cfg(unix)]
+#[test]
+fn requests_that_lose_the_same_daemon_count_one_failure() {
+    let directory = tempdir();
+    let path = directory.path().join("s.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let client = Arc::new(Client::new(
+        &path,
+        directory.path().join("missing"),
+        directory.path(),
+    ));
+    let lost: Vec<_> = (0..2)
+        .map(|_| {
+            let client = client.clone();
+            thread::spawn(move || ask(&client, "a"))
+        })
+        .collect();
+    // Both connected before either is cut off.
+    let connections: Vec<_> = (0..2).map(|_| listener.accept().unwrap()).collect();
+    drop(connections);
+    drop(listener);
+    for sent in lost {
+        assert!(matches!(sent.join().unwrap(), Err(Error::Engine(_))));
+    }
+    let error = ask(&client, "a").unwrap_err();
+    assert!(error.to_string().contains("could not start"), "{error}");
 }
 
 #[test]
@@ -278,13 +377,16 @@ fn a_daemon_that_cannot_be_started_is_an_error() {
 fn repeated_failures_are_spaced_out() {
     let mut starts = Starts::default();
     let now = Instant::now();
-    starts.failed(now);
+    starts.failed(starts.epoch, now);
     assert!(starts.allowed(now));
-    starts.failed(now);
+    // Another request of the same daemon: the same failure.
+    starts.failed(starts.epoch - 1, now);
+    assert!(starts.allowed(now));
+    starts.failed(starts.epoch, now);
     assert!(!starts.allowed(now + Duration::from_secs(1)));
     assert!(starts.allowed(now + Duration::from_secs(2)));
     for _ in 0..100 {
-        starts.failed(now);
+        starts.failed(starts.epoch, now);
     }
     assert!(!starts.allowed(now + Duration::from_secs(59)));
     assert!(starts.allowed(now + MAX_BACKOFF));

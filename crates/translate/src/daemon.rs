@@ -22,7 +22,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -244,13 +244,17 @@ impl Arguments {
     }
 }
 
-/// The starts of a daemon that failed one after another. The first failure
-/// costs nothing (the next request starts it again); each further one doubles
-/// the pause, up to [`MAX_BACKOFF`].
+/// The daemons that failed one after another: one that did not start, or one
+/// that stopped before answering. The first costs nothing (the next request
+/// starts it again); each further one doubles the pause, up to
+/// [`MAX_BACKOFF`].
 #[derive(Default)]
 struct Starts {
     failures: u32,
     not_before: Option<Instant>,
+    /// Advances with each failure counted. A request notes it before it
+    /// connects, so that requests that lose the same daemon count it once.
+    epoch: u64,
 }
 
 impl Starts {
@@ -258,7 +262,11 @@ impl Starts {
         self.not_before.is_none_or(|not_before| now >= not_before)
     }
 
-    fn failed(&mut self, now: Instant) {
+    fn failed(&mut self, epoch: u64, now: Instant) {
+        if epoch != self.epoch {
+            return;
+        }
+        self.epoch += 1;
         self.failures = self.failures.saturating_add(1);
         if self.failures > 1 {
             let pause = Duration::from_secs(1 << (self.failures - 1).min(6));
@@ -267,7 +275,8 @@ impl Starts {
     }
 
     fn succeeded(&mut self) {
-        *self = Self::default();
+        self.failures = 0;
+        self.not_before = None;
     }
 }
 
@@ -336,12 +345,13 @@ impl Client {
         )
         .into_bytes();
         message.extend_from_slice(request.text.as_bytes());
+        let epoch = self.starts().epoch;
         let stream = match self.connect() {
             Ok(stream) => stream,
-            Err(error) if not_running(&error) => self.start(cancel)?,
+            Err(error) if not_running(&error) => self.start(epoch, cancel)?,
             Err(error) => return Err(unreachable_daemon(&error)),
         };
-        let received = self.call(stream, &message, cancel)?;
+        let received = self.call(stream, &message, epoch, cancel)?;
         Ok(Translation {
             device: received.tag.as_deref().and_then(ran_from_code),
             text: received.text,
@@ -350,29 +360,47 @@ impl Client {
 
     /// Makes the daemon let go of `model` before its file is deleted, and
     /// returns once it has. No daemon is started: one that is not there holds
-    /// nothing. A daemon of another version is not reached (D125).
+    /// nothing. One that takes no clients but holds the endpoint's lock is
+    /// still letting go of its model, and is waited for. A daemon of another
+    /// version is not reached (D125).
     pub fn release(&self, model: ModelId) -> Result<(), Error> {
-        let stream = match self.connect() {
-            Ok(stream) => stream,
-            Err(error) if not_running(&error) => return Ok(()),
-            Err(error) => return Err(unreachable_daemon(&error)),
+        let epoch = self.starts().epoch;
+        let give_up = Instant::now() + CALL_DEADLINE;
+        let stream = loop {
+            match self.connect() {
+                Ok(stream) => break stream,
+                Err(error) if not_running(&error) => {
+                    if !platform::is_held(&self.endpoint).map_err(|e| unreachable_daemon(&e))? {
+                        return Ok(());
+                    }
+                }
+                Err(error) => return Err(unreachable_daemon(&error)),
+            }
+            if Instant::now() >= give_up {
+                return Err(Error::Engine(
+                    "the translation daemon did not let go of the model in time".into(),
+                ));
+            }
+            thread::sleep(PEER_POLL);
         };
         let message = format!("{PROTOCOL} release {}\n", model.code());
-        self.call(stream, message.as_bytes(), &CancelToken::new())
+        self.call(stream, message.as_bytes(), epoch, &CancelToken::new())
             .map(drop)
     }
 
     fn connect(&self) -> io::Result<Box<dyn Duplex>> {
-        // On Windows the pipe transport checks the server's user itself.
-        #[cfg(unix)]
-        platform::check_directory(&self.endpoint)?;
-        platform::connect(&self.endpoint, Instant::now() + START_WAIT)
+        platform::connect_own_user(&self.endpoint, Instant::now() + START_WAIT)
+    }
+
+    fn starts(&self) -> MutexGuard<'_, Starts> {
+        self.starts.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn call(
         &self,
         mut stream: Box<dyn Duplex>,
         message: &[u8],
+        epoch: u64,
         cancel: &CancelToken,
     ) -> Result<ipc::Received, Error> {
         if cancel.is_cancelled() {
@@ -383,7 +411,7 @@ impl Client {
         let watchdog = Watchdog::start_cancellable(stream.as_ref(), deadline, Some(cancel.clone()))
             .map_err(|error| unreachable_daemon(&error))?;
         let result = ipc::send(stream.as_mut(), message);
-        let mut starts = self.starts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut starts = self.starts();
         match result {
             Ok(received) => {
                 starts.succeeded();
@@ -398,7 +426,7 @@ impl Client {
                 "the translation daemon did not answer in time".into(),
             )),
             Err(error) => {
-                starts.failed(Instant::now());
+                starts.failed(epoch, Instant::now());
                 Err(Error::Engine(format!(
                     "the translation daemon stopped before answering: {error}"
                 )))
@@ -407,21 +435,13 @@ impl Client {
     }
 
     /// Starts the daemon and connects to it.
-    fn start(&self, cancel: &CancelToken) -> Result<Box<dyn Duplex>, Error> {
+    fn start(&self, epoch: u64, cancel: &CancelToken) -> Result<Box<dyn Duplex>, Error> {
         let now = Instant::now();
         let failed = |error: Error| {
-            self.starts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .failed(Instant::now());
+            self.starts().failed(epoch, Instant::now());
             Err(error)
         };
-        if !self
-            .starts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .allowed(now)
-        {
+        if !self.starts().allowed(now) {
             return Err(Error::Engine(
                 "the translation daemon keeps failing; it is not started again yet".into(),
             ));

@@ -67,6 +67,12 @@ pub(crate) mod platform {
     pub(crate) fn connect(_: &Path, _: Instant) -> io::Result<Box<dyn Duplex>> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
+
+    pub(crate) use connect as connect_own_user;
+
+    pub(crate) fn is_held(_: &Path) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 /// A connected peer, whatever the transport.
