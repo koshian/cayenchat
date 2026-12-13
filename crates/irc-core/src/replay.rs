@@ -12,7 +12,7 @@
 //! Negotiating `batch` (opt-in per server) is what makes servers and bouncers
 //! actually send them; losing the capability clears what was being followed.
 
-use irc::proto::{Command as IrcCommand, Message as IrcMessage, Prefix};
+use irc_proto::{Command as IrcCommand, Message as IrcMessage, Prefix};
 
 use crate::tags::{followed_batch, tag_value};
 

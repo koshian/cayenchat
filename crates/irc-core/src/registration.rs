@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use irc::proto::{Command as IrcCommand, Message as IrcMessage, Response};
+use irc_proto::{Command as IrcCommand, Message as IrcMessage, Response};
 use tokio::time::Instant;
 
 use crate::{NickCollision, NickLenCache, PASSWORD_REFUSED};

@@ -10,8 +10,8 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use cayenchat_model::{Member, names::CaseMapping};
-use irc::proto::Message;
-use irc::proto::mode::{ChannelMode, Mode};
+use irc_proto::Message;
+use irc_proto::mode::{ChannelMode, Mode};
 
 /// Most ranks kept of one `PREFIX`; a server cannot grow the table.
 const MAX_RANKS: usize = 16;
@@ -399,7 +399,7 @@ impl Isupport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use irc::proto::Command;
+    use irc_proto::Command;
 
     /// The state after `005` lines with `tokens`.
     fn after(tokens: &[&str]) -> Isupport {

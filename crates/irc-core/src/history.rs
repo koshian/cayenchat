@@ -46,7 +46,7 @@
 
 use std::{collections::VecDeque, time::Duration, time::SystemTime};
 
-use irc::proto::{Command as IrcCommand, Message as IrcMessage, Prefix, Response};
+use irc_proto::{Command as IrcCommand, Message as IrcMessage, Prefix, Response};
 use tokio::time::Instant;
 
 use cayenchat_model::names::CaseMapping;
@@ -308,7 +308,7 @@ impl HistoryRequests {
     /// Reads the connection's encoding (a WHATWG label); UTF-8 and unknown
     /// labels need no wire-side comparison.
     pub(crate) fn with_wire_encoding(mut self, label: &str) -> Self {
-        self.wire = irc::proto::charsets::Charset::for_label(label)
+        self.wire = irc_proto::charsets::Charset::for_label(label)
             .map(|charset| charset.encoding)
             .filter(|e| *e != encoding_rs::UTF_8);
         self
@@ -2272,7 +2272,7 @@ mod tests {
         let mut line = b"@draft/chathistory-end :srv BATCH +r1 chathistory ".to_vec();
         line.extend(bytes.iter().map(u8::to_ascii_lowercase));
         line.extend(b"\r\n");
-        irc::proto::charsets::decode_line(&line, encoding, None)
+        irc_proto::charsets::decode_line(&line, encoding, None)
     }
 
     #[test]

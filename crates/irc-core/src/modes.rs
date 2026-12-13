@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cayenchat_model::names::CaseMapping;
-use irc::proto::Message;
+use irc_proto::Message;
 
 /// Modes per `MODE` line when the server announces no `MODES` limit: the
 /// number RFC 2812 and IRCnet allow.
