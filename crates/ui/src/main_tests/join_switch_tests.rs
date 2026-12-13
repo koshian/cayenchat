@@ -116,7 +116,9 @@ fn a_join_of_a_channel_already_joined_selects_it_at_once(cx: &mut TestAppContext
     typed(&chat, cx, NetworkId(1), "/join #B");
     assert_eq!(selected_name(&chat, cx).as_deref(), Some("#b"));
     assert!(chat.update(cx, |chat, _| {
-        chat.sessions[&NetworkId(1)].join_switch.is_none()
+        crate::session::app_session(&chat.state, NetworkId(1))
+            .join_switch
+            .is_none()
     }));
 }
 
@@ -144,7 +146,9 @@ fn several_channels_end_on_the_last_one_joined(cx: &mut TestAppContext) {
     );
     assert_eq!(selected_name(&chat, cx).as_deref(), Some("#y"));
     assert!(chat.update(cx, |chat, _| {
-        chat.sessions[&NetworkId(1)].join_switch.is_none()
+        crate::session::app_session(&chat.state, NetworkId(1))
+            .join_switch
+            .is_none()
     }));
 }
 

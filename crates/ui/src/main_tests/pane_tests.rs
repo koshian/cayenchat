@@ -2021,7 +2021,12 @@ fn sent_messages_are_confirmed_in_place_and_unconfirmed_ones_are_marked(cx: &mut
                 .map(|m| (m.text.clone(), m.delivery_failed))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(chat.sessions[&NetworkId(1)].pending_sends.len(), 3);
+        let pending = |chat: &ChatWindow| {
+            crate::session::app_session(&chat.state, NetworkId(1))
+                .pending_sends
+                .len()
+        };
+        assert_eq!(pending(chat), 3);
         chat.handle_events(
             NetworkId(1),
             vec![
@@ -2049,7 +2054,7 @@ fn sent_messages_are_confirmed_in_place_and_unconfirmed_ones_are_marked(cx: &mut
             [&("hello world".to_owned(), false)]
         );
         assert!(lines(chat).contains(&("rejected".to_owned(), true)));
-        assert_eq!(chat.sessions[&NetworkId(1)].pending_sends.len(), 1);
+        assert_eq!(pending(chat), 1);
         // The rejection is also said in the server log.
         assert!(
             chat.state
@@ -2066,7 +2071,7 @@ fn sent_messages_are_confirmed_in_place_and_unconfirmed_ones_are_marked(cx: &mut
         );
         assert!(lines(chat).contains(&("never answered".to_owned(), true)));
         assert!(lines(chat).contains(&("no echo-message here".to_owned(), false)));
-        assert!(chat.sessions[&NetworkId(1)].pending_sends.is_empty());
+        assert_eq!(pending(chat), 0);
         // The channel log shows where the connection was lost, once.
         let lost = |chat: &ChatWindow| {
             lines(chat)
@@ -2118,7 +2123,9 @@ fn tracked_accounts_fill_whois_and_are_forgotten_with_the_connection(cx: &mut Te
             Worker::Running,
             cx,
         );
-        let accounts = |chat: &ChatWindow| chat.sessions[&NetworkId(1)].user_accounts.clone();
+        let accounts = |chat: &ChatWindow| {
+            crate::session::app_session(&chat.state, NetworkId(1)).user_accounts
+        };
         assert_eq!(accounts(chat).len(), 1, "casemapped removal");
         let tracked = accounts(chat);
         let mut info = WhoisInfo {

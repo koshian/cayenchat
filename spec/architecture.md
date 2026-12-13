@@ -360,6 +360,27 @@ storage formats) (#1503). A backend's adapter translates on the way in:
   `model::names::NameRule` the backend supplies (IRC: `irc-core` converts
   `CASEMAPPING`). `app` chooses no protocol's default.
 
+What a backend reports changes that state through one entry,
+`AppState::apply(network, events::Event, &EventContext) -> Vec<events::Effect>`
+(#1504). It runs nothing itself:
+
+- The adapter (`ui`'s `irc_events.rs` for IRC) translates each protocol
+  event: it reads protocol syntax (CTCP ACTION, formatting codes, what
+  mentions us) and writes the lines the user reads, in the user's language.
+  Events that change no conversation stay in the adapter (WHOIS replies, our
+  own avatar, `FILEHOST`, a rejected command).
+- `apply` updates conversations, server logs, members, unread and highlight
+  marks, and what one network's events depend on (`events::NetworkSession`:
+  our nickname, user accounts, joins and sent messages waiting for an answer).
+- What only the host can do comes back as effects, carried out in order:
+  write conversation-log lines, show a desktop notification, hold or release
+  our own message's log line, drop UI state of a member or channel that is
+  gone, catch the window up with a channel a typed join selected.
+- The host passes what decides effects with each call (`EventContext`: the
+  notification rules and whether the window is in front of the user).
+
+Connections, reconnect timing, the watchdog and dialogs stay in `ui`.
+
 ### ui
 
 GPUI desktop interface.
@@ -3326,20 +3347,18 @@ Each item is its own task; the order is the suggested one.
 
 1. **Move IRC event handling and session lifecycle from `ui` into `app`.**
    "Responsibilities" gives `app` event routing and network lifecycle.
-   Today, though, `app` does not depend on `irc-core`, and the chat window
-   does both jobs:
-   - `ChatWindow::handle_event` (about 480 lines) turns `irc-core` events into
-     state changes;
+   `app` does not depend on `irc-core`: events are applied by
+   `AppState::apply` (#1504, see "Responsibilities"), but the chat window
+   still has the rest:
    - reconnect timing, the watchdog, connection generations and
      `ServerSession` live in `ui`;
    - `ChatWindow` has about 66 fields that mix drawing state with session
      state.
 
-   As a result, IRC behaviour can only be tested through GPUI, and most
-   changes meet in `crates/ui/src/main.rs`. Steps:
-   1. `AppState::apply(network, Event)` updates state and returns the effects
-      the UI must carry out: notify, open a WHOIS window, schedule a retry.
-   2. Move reconnect and watchdog decisions into `app`.
+   As a result, commands and the connection lifecycle can only be tested
+   through GPUI, and many changes meet in `crates/ui/src/main.rs`. Steps:
+   1. Handle user commands in `app`, returning effects (#1505).
+   2. Move reconnect and watchdog decisions into `app` (#1506).
    3. Leave `ChatWindow` with drawing and window management.
 
    Every step reduces redraws as well: each one leaves fewer `cx.notify()`
