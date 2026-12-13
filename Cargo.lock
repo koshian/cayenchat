@@ -1092,6 +1092,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cayenslated"
+version = "1.3.0"
+dependencies = [
+ "cayenchat-translate",
+ "tempfile",
+]
+
+[[package]]
 name = "cbc"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

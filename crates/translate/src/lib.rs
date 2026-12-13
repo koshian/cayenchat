@@ -24,6 +24,7 @@
 //! The llama.cpp engine is behind the `llama` cargo feature. Without it every
 //! request fails with [`Error::Unavailable`] and the rest still builds.
 
+pub mod daemon;
 pub mod download;
 pub mod ipc;
 pub mod model;

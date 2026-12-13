@@ -1,0 +1,567 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The shared translation daemon `cayenslated` (D125): what it serves and how
+//! a client reaches it, starting it when it is not there.
+//!
+//! The daemon listens at one place per user with the transport, the deadlines
+//! and the one-request-per-connection framing of [`crate::ipc`]:
+//!
+//! ```text
+//! cayenslated/1 translate <source|-> <target|-> <model> <cpu|gpu> <bytes>\n<text>
+//! cayenslated/1 release <model>\n
+//! ok <bytes>[ <cpu|gpu|cpu-fallback>]\n<text>
+//! err <reason> <bytes>\n<message>
+//! ```
+//!
+//! It reads no settings: each request names its model, languages and device.
+//! Closing the connection cancels that request only. `release` lets go of a
+//! model before its file is deleted, cancelling the requests for it from every
+//! client. Nothing here writes a text anywhere.
+
+use std::ffi::OsString;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::ipc::{
+    self, Answer, CALL_DEADLINE, ClientError, Duplex, Peer, Reason, Reply, Server, Service,
+    Watchdog, platform,
+};
+use crate::{CancelToken, Device, Error, IDLE_UNLOAD, MAX_INPUT_BYTES, MAX_QUEUED};
+use crate::{Language, ModelId, Request, Translator};
+
+/// The version is also part of the endpoint's name: another format gets
+/// another name, and its daemon runs beside this one.
+const PROTOCOL: &str = "cayenslated/1";
+
+/// How long the daemon stays with no connection before it exits.
+pub const IDLE_EXIT: Duration = IDLE_UNLOAD;
+
+/// Connections served at once. More than the translator queues, so that a
+/// `release` still gets through when translations are refused as busy.
+const MAX_CONNECTIONS: usize = 2 * MAX_QUEUED;
+
+/// How often a waiting request looks whether its client has gone.
+const PEER_POLL: Duration = Duration::from_millis(20);
+
+/// How long a client waits for a daemon it starts to listen.
+const START_WAIT: Duration = Duration::from_secs(10);
+
+/// How long after a started daemon found the endpoint taken (another one is
+/// starting or leaving) before a client tries to start one again.
+const RESTART_AFTER: Duration = Duration::from_millis(200);
+
+/// Longest pause between starts of a daemon that keeps failing.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+fn device_code(device: Device) -> &'static str {
+    match device {
+        Device::Cpu => "cpu",
+        Device::Gpu => "gpu",
+    }
+}
+
+/// The device a translation ran on, as [`Translator::device_in_use`] says it:
+/// the device and whether it is the CPU because the GPU failed.
+pub type Ran = Option<(Device, bool)>;
+
+fn ran_code(ran: Ran) -> Option<&'static str> {
+    ran.map(|(device, fell_back)| match (device, fell_back) {
+        (Device::Gpu, _) => "gpu",
+        (Device::Cpu, false) => "cpu",
+        (Device::Cpu, true) => "cpu-fallback",
+    })
+}
+
+fn ran_from_code(code: &str) -> Ran {
+    match code {
+        "gpu" => Some((Device::Gpu, false)),
+        "cpu" => Some((Device::Cpu, false)),
+        "cpu-fallback" => Some((Device::Cpu, true)),
+        _ => None,
+    }
+}
+
+/// What the daemon answers from.
+struct Daemon {
+    translator: Arc<Translator>,
+    /// The device last chosen, so that it is chosen again only when a request
+    /// asks for another one (choosing retries a GPU that failed).
+    device: Mutex<Device>,
+}
+
+impl Daemon {
+    fn choose(&self, device: Device) {
+        let mut chosen = self.device.lock().unwrap_or_else(|e| e.into_inner());
+        if *chosen != device {
+            self.translator.set_device(device);
+            *chosen = device;
+        }
+    }
+
+    fn translate(&self, request: Request, device: Device, peer: &Peer) -> Result<Answer, Reason> {
+        self.choose(device);
+        let cancel = CancelToken::new();
+        let (done, result) = mpsc::channel();
+        let translator = Arc::downgrade(&self.translator);
+        self.translator
+            .submit(request, cancel.clone(), move |translated| {
+                // On the worker, before it can load another model.
+                let ran = translator.upgrade().and_then(|t| t.device_in_use());
+                let _ = done.send((translated, ran));
+            })
+            .map_err(|error| Reason::from(&error))?;
+        loop {
+            match result.recv_timeout(PEER_POLL) {
+                Ok((translated, ran)) => {
+                    return translated
+                        .map(|text| Answer {
+                            tag: ran_code(ran),
+                            text,
+                        })
+                        .map_err(|error| Reason::from(&error));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(Reason::Engine),
+            }
+            if peer.is_gone() {
+                // Nobody awaits it: only this request stops.
+                cancel.cancel();
+                return Err(Reason::Cancelled);
+            }
+        }
+    }
+
+    /// Returns once the worker no longer holds `model`.
+    fn release(&self, model: ModelId) {
+        let (done, released) = mpsc::channel();
+        self.translator.release_then(model, move || {
+            let _ = done.send(());
+        });
+        // An error means the worker ended, which also dropped the model.
+        let _ = released.recv();
+    }
+}
+
+impl Service for Daemon {
+    fn read<'a>(&'a self, stream: &mut dyn Read) -> io::Result<Result<Reply<'a>, Reason>> {
+        let header = ipc::read_header(stream)?;
+        let fields: Vec<&str> = header.split(' ').collect();
+        match fields[..] {
+            [PROTOCOL, "release", model] => Ok(match ModelId::from_code(model) {
+                Some(model) => Ok(Box::new(move |_: &Peer| {
+                    self.release(model);
+                    Ok(Answer {
+                        tag: None,
+                        text: String::new(),
+                    })
+                })),
+                None => Err(Reason::BadInput),
+            }),
+            [PROTOCOL, "translate", source, target, model, device, length] => {
+                let device = match device {
+                    "cpu" => Device::Cpu,
+                    "gpu" => Device::Gpu,
+                    _ => return Ok(Err(Reason::BadInput)),
+                };
+                let (Ok(source), Ok(target), Some(model), Ok(length)) = (
+                    ipc::language_field(source),
+                    ipc::language_field(target),
+                    ModelId::from_code(model),
+                    length.parse::<usize>(),
+                ) else {
+                    return Ok(Err(Reason::BadInput));
+                };
+                if length == 0 || length > MAX_INPUT_BYTES {
+                    return Ok(Err(Reason::BadInput));
+                }
+                let mut body = vec![0u8; length];
+                stream.read_exact(&mut body)?;
+                let Ok(text) = String::from_utf8(body) else {
+                    return Ok(Err(Reason::BadInput));
+                };
+                let request = Request {
+                    text,
+                    source,
+                    target,
+                    model: Some(model),
+                };
+                Ok(Ok(Box::new(move |peer: &Peer| {
+                    self.translate(request, device, peer)
+                })))
+            }
+            _ => Ok(Err(Reason::BadInput)),
+        }
+    }
+}
+
+/// Serves `translator` at `endpoint` until no client has connected for
+/// `idle`, then lets go of its model and returns. The endpoint's lock is held
+/// all along, so this fails at once when another daemon has it (see
+/// [`is_taken`]).
+pub fn serve(endpoint: &Path, translator: Translator, idle: Duration) -> io::Result<()> {
+    let daemon = Arc::new(Daemon {
+        translator: Arc::new(translator),
+        device: Mutex::default(),
+    });
+    let server = Server::start_service(endpoint, daemon.clone(), MAX_CONNECTIONS)?;
+    server.run_until_idle(idle, || {
+        // A request whose client left may still be loading or running.
+        for model in ModelId::ALL {
+            daemon.release(model);
+        }
+    });
+    Ok(())
+}
+
+/// Whether [`serve`] failed because another process serves the endpoint.
+pub fn is_taken(error: &io::Error) -> bool {
+    // A pipe that already has its first instance refuses another "first" one.
+    error.kind() == io::ErrorKind::AddrInUse
+        || (cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied)
+}
+
+/// The command line of the daemon: `--endpoint <path> --models <directory>`
+/// and optionally `--idle-ms <milliseconds>`. Its client writes it; both
+/// paths are absolute.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Arguments {
+    pub endpoint: PathBuf,
+    pub models: PathBuf,
+    pub idle: Duration,
+}
+
+impl Arguments {
+    /// Reads the arguments after the program's name; `None` when they are not
+    /// that command line.
+    pub fn parse(arguments: impl IntoIterator<Item = OsString>) -> Option<Self> {
+        let mut arguments = arguments.into_iter();
+        let (mut endpoint, mut models, mut idle) = (None, None, IDLE_EXIT);
+        while let Some(name) = arguments.next() {
+            let value = arguments.next()?;
+            match name.to_str()? {
+                "--endpoint" => endpoint = Some(PathBuf::from(value)),
+                "--models" => models = Some(PathBuf::from(value)),
+                "--idle-ms" => idle = Duration::from_millis(value.to_str()?.parse().ok()?),
+                _ => return None,
+            }
+        }
+        Some(Self {
+            endpoint: endpoint?,
+            models: models.filter(|models| models.is_absolute())?,
+            idle,
+        })
+    }
+}
+
+/// The starts of a daemon that failed one after another. The first failure
+/// costs nothing (the next request starts it again); each further one doubles
+/// the pause, up to [`MAX_BACKOFF`].
+#[derive(Default)]
+struct Starts {
+    failures: u32,
+    not_before: Option<Instant>,
+}
+
+impl Starts {
+    fn allowed(&self, now: Instant) -> bool {
+        self.not_before.is_none_or(|not_before| now >= not_before)
+    }
+
+    fn failed(&mut self, now: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures > 1 {
+            let pause = Duration::from_secs(1 << (self.failures - 1).min(6));
+            self.not_before = Some(now + pause.min(MAX_BACKOFF));
+        }
+    }
+
+    fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// A translation from the daemon.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Translation {
+    pub text: String,
+    pub device: Ran,
+}
+
+/// A client of the daemon. One is meant to be kept and shared: it remembers
+/// failed starts. Its calls block; make them off the UI thread.
+pub struct Client {
+    endpoint: PathBuf,
+    program: PathBuf,
+    models: PathBuf,
+    idle: Duration,
+    starts: Mutex<Starts>,
+}
+
+impl Client {
+    /// A client of the daemon at `endpoint`, started when needed as `program`
+    /// reading the models in `models`. All three are absolute paths.
+    pub fn new(
+        endpoint: impl Into<PathBuf>,
+        program: impl Into<PathBuf>,
+        models: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            program: program.into(),
+            models: models.into(),
+            idle: IDLE_EXIT,
+            starts: Mutex::default(),
+        }
+    }
+
+    /// The idle time of a daemon this client starts, for tests.
+    pub fn with_idle(mut self, idle: Duration) -> Self {
+        self.idle = idle;
+        self
+    }
+
+    /// Translates `request` (its `model` of `None` is the default model) on
+    /// `device`, starting the daemon when there is none. `cancel` closes the
+    /// connection, which stops this request only. A request that fails is not
+    /// sent again; the next one starts a daemon that has gone.
+    pub fn translate(
+        &self,
+        request: &Request,
+        device: Device,
+        cancel: &CancelToken,
+    ) -> Result<Translation, Error> {
+        // Refused here rather than by a daemon started for it.
+        if request.text.is_empty() || request.text.len() > MAX_INPUT_BYTES {
+            return Err(Error::BadInput);
+        }
+        let code = |language: Option<Language>| language.map_or("-", Language::code);
+        let mut message = format!(
+            "{PROTOCOL} translate {} {} {} {} {}\n",
+            code(request.source),
+            code(request.target),
+            request.model.unwrap_or_default().code(),
+            device_code(device),
+            request.text.len()
+        )
+        .into_bytes();
+        message.extend_from_slice(request.text.as_bytes());
+        let stream = match self.connect() {
+            Ok(stream) => stream,
+            Err(error) if not_running(&error) => self.start(cancel)?,
+            Err(error) => return Err(unreachable_daemon(&error)),
+        };
+        let received = self.call(stream, &message, cancel)?;
+        Ok(Translation {
+            device: received.tag.as_deref().and_then(ran_from_code),
+            text: received.text,
+        })
+    }
+
+    /// Makes the daemon let go of `model` before its file is deleted, and
+    /// returns once it has. No daemon is started: one that is not there holds
+    /// nothing. A daemon of another version is not reached (D125).
+    pub fn release(&self, model: ModelId) -> Result<(), Error> {
+        let stream = match self.connect() {
+            Ok(stream) => stream,
+            Err(error) if not_running(&error) => return Ok(()),
+            Err(error) => return Err(unreachable_daemon(&error)),
+        };
+        let message = format!("{PROTOCOL} release {}\n", model.code());
+        self.call(stream, message.as_bytes(), &CancelToken::new())
+            .map(drop)
+    }
+
+    fn connect(&self) -> io::Result<Box<dyn Duplex>> {
+        // On Windows the pipe transport checks the server's user itself.
+        #[cfg(unix)]
+        platform::check_directory(&self.endpoint)?;
+        platform::connect(&self.endpoint, Instant::now() + START_WAIT)
+    }
+
+    fn call(
+        &self,
+        mut stream: Box<dyn Duplex>,
+        message: &[u8],
+        cancel: &CancelToken,
+    ) -> Result<ipc::Received, Error> {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let deadline = Instant::now() + CALL_DEADLINE;
+        // Declared after the stream: dropped (and ended) before it closes.
+        let watchdog = Watchdog::start_cancellable(stream.as_ref(), deadline, Some(cancel.clone()))
+            .map_err(|error| unreachable_daemon(&error))?;
+        let result = ipc::send(stream.as_mut(), message);
+        let mut starts = self.starts.lock().unwrap_or_else(|e| e.into_inner());
+        match result {
+            Ok(received) => {
+                starts.succeeded();
+                Ok(received)
+            }
+            Err(ClientError::Refused(reason)) => {
+                starts.succeeded();
+                Err(refusal(reason))
+            }
+            Err(_) if cancel.is_cancelled() => Err(Error::Cancelled),
+            Err(_) if watchdog.fired() => Err(Error::Engine(
+                "the translation daemon did not answer in time".into(),
+            )),
+            Err(error) => {
+                starts.failed(Instant::now());
+                Err(Error::Engine(format!(
+                    "the translation daemon stopped before answering: {error}"
+                )))
+            }
+        }
+    }
+
+    /// Starts the daemon and connects to it.
+    fn start(&self, cancel: &CancelToken) -> Result<Box<dyn Duplex>, Error> {
+        let now = Instant::now();
+        let failed = |error: Error| {
+            self.starts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .failed(Instant::now());
+            Err(error)
+        };
+        if !self
+            .starts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allowed(now)
+        {
+            return Err(Error::Engine(
+                "the translation daemon keeps failing; it is not started again yet".into(),
+            ));
+        }
+        let give_up = now + START_WAIT;
+        let mut child: Option<Child> = None;
+        let mut start_at = now;
+        let result = loop {
+            match self.connect() {
+                Ok(stream) => break Ok(stream),
+                Err(error) if not_running(&error) => {}
+                Err(error) => break Err(unreachable_daemon(&error)),
+            }
+            if cancel.is_cancelled() {
+                break Err(Error::Cancelled);
+            }
+            if child.is_none() && Instant::now() >= start_at {
+                match self.spawn() {
+                    Ok(started) => child = Some(started),
+                    Err(error) => {
+                        return failed(Error::Engine(format!(
+                            "could not start the translation daemon: {error}"
+                        )));
+                    }
+                }
+            }
+            if let Some(running) = &mut child
+                && let Ok(Some(status)) = running.try_wait()
+            {
+                child = None;
+                if !status.success() {
+                    return failed(Error::Engine(format!(
+                        "the translation daemon did not start: {status}"
+                    )));
+                }
+                // It left the endpoint to another one.
+                start_at = Instant::now() + RESTART_AFTER;
+            }
+            if Instant::now() >= give_up {
+                reap(child);
+                return failed(Error::Engine(
+                    "the translation daemon did not start listening".into(),
+                ));
+            }
+            thread::sleep(PEER_POLL);
+        };
+        reap(child);
+        result
+    }
+
+    fn spawn(&self) -> io::Result<Child> {
+        let mut command = Command::new(&self.program);
+        command
+            .arg("--endpoint")
+            .arg(&self.endpoint)
+            .arg("--models")
+            .arg(&self.models)
+            .arg("--idle-ms")
+            .arg(self.idle.as_millis().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // Not this process's directory, which it would keep busy.
+        if let Some(directory) = self.program.parent()
+            && directory.is_absolute()
+        {
+            command.current_dir(directory);
+        }
+        // The daemon serves other clients too: what ends or interrupts this
+        // one's process group or console must not reach it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::{
+                CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+            };
+            command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        }
+        command.spawn()
+    }
+}
+
+/// Waits for a started daemon on a thread of its own, so that its exit leaves
+/// no zombie in a long running client.
+fn reap(child: Option<Child>) {
+    if let Some(mut child) = child {
+        let _ = thread::Builder::new()
+            .name("translate-daemon-wait".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+}
+
+/// Whether a failed connection means that no daemon takes clients.
+fn not_running(error: &io::Error) -> bool {
+    // ERROR_PIPE_BUSY: the pipe of a daemon that is leaving has no free
+    // instance, and it makes none.
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    ) || (cfg!(windows) && error.raw_os_error() == Some(231))
+}
+
+fn unreachable_daemon(error: &io::Error) -> Error {
+    Error::Engine(format!("could not reach the translation daemon: {error}"))
+}
+
+fn refusal(reason: Reason) -> Error {
+    match reason {
+        Reason::NoModel => Error::NoModel,
+        Reason::Unavailable => Error::Unavailable,
+        Reason::Busy | Reason::RateLimited => Error::Busy,
+        Reason::BadInput => Error::BadInput,
+        Reason::Cancelled => Error::Cancelled,
+        Reason::ModelDamaged => Error::ModelDamaged,
+        Reason::Server => Error::Server,
+        Reason::Engine | Reason::Disabled => {
+            Error::Engine("the translation daemon could not translate".into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
