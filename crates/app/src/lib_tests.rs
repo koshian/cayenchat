@@ -1888,11 +1888,11 @@ fn older_pages_refer_to_the_oldest_line_and_go_before_everything() {
         Provenance::Live,
     );
     let last = state.last_message_sequence();
-    let revision = state.log_revision();
+    let revision = state.conversation(id).unwrap().revision;
     let added = state.insert_older_history(id, request.request, page(400..403), false);
     assert_eq!(added, 3);
     assert_ne!(
-        state.log_revision(),
+        state.conversation(id).unwrap().revision,
         revision,
         "a head insertion is a change"
     );

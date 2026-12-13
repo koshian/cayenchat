@@ -235,6 +235,16 @@ impl ChatWindow {
     ) -> Option<app::Event> {
         let refused = matches!(event, Event::Refused(_));
         let replayed_join = matches!(event, Event::JoinedReplayed { .. });
+        // Rows show avatars, which the logs do not compare (see `log_view`).
+        if matches!(
+            event,
+            Event::UserAvatar { .. }
+                | Event::PeerAvatar { .. }
+                | Event::AvatarMoved { .. }
+                | Event::AvatarsReset
+        ) {
+            self.redraw_logs(cx);
+        }
         Some(match event {
             Event::Diagnostic {
                 elapsed, message, ..

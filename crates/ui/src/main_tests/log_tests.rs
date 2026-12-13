@@ -188,12 +188,14 @@ fn copy_selection_takes_diagnostic_lines_with_the_server_log_in_time_order(
             .collect();
 
         let source = Selection::Server(network);
-        chat.start_log_selection(source, rows[0], 0, window, cx);
-        let selection = chat.log_selection.as_mut().unwrap();
-        selection.cursor = LogPosition {
-            row: rows[2],
-            byte: 100,
-        };
+        chat.channel_log.update(cx, |log, cx| {
+            log.start_selection(source, rows[0], 0, window, cx);
+            let selection = log.selection.as_mut().unwrap();
+            selection.cursor = LogPosition {
+                row: rows[2],
+                byte: 100,
+            };
+        });
 
         chat.copy_selected_log(cx);
         let copied = cx.read_from_clipboard().and_then(|item| item.text());

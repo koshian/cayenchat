@@ -631,6 +631,11 @@ impl Wallpaper {
         }
     }
 
+    /// Which picture is on show, to tell when a load ended.
+    pub(crate) fn image_id(&self) -> Option<ImageId> {
+        self.image().map(|image| image.id)
+    }
+
     /// The loaded picture on show.
     fn image(&self) -> Option<Arc<RenderImage>> {
         let key = self.slot.as_ref()?;

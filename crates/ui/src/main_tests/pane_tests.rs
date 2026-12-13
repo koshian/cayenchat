@@ -263,6 +263,177 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
     });
 }
 
+#[gpui::test]
+fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppContext) {
+    use cayenchat_app::Kind;
+    use cayenchat_irc_core::Event;
+    use cayenchat_model::Provenance;
+    use gpui::{Modifiers, point, px};
+
+    crate::support::install_test_globals(cx);
+    let mut settings = crate::settings_with_channels("#a,#b");
+    settings.menu_bar_auto_hide = true;
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    let say = |chat: &mut ChatWindow, channel: &str, text: &str| {
+        chat.state.append_channel_message(
+            NetworkId(1),
+            channel,
+            "bob",
+            text,
+            Kind::Message,
+            Provenance::Live,
+        );
+    };
+    chat.update(cx, |chat, cx| {
+        let joined = |channel: &str| Event::Joined {
+            channel: channel.into(),
+        };
+        chat.handle_events(
+            NetworkId(1),
+            vec![
+                Event::Registered {
+                    nickname: "me".into(),
+                },
+                joined("#a"),
+                joined("#b"),
+            ],
+            Worker::Running,
+            cx,
+        );
+        let members = crate::support::members(&["@op", "alice", "bob"]);
+        chat.state.set_members(NetworkId(1), "#a", members);
+        let channel = chat.state.conversations()[0].id;
+        chat.state
+            .dispatch(cayenchat_app::Command::SelectChannel(channel));
+        say(chat, "#a", "here");
+        say(chat, "#b", "there");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let renders = |cx: &mut gpui::VisualTestContext| {
+        chat.read_with(cx, |chat, cx| {
+            (
+                chat.channel_log.read(cx).renders,
+                chat.combined_log.read(cx).renders,
+            )
+        })
+    };
+    let before = renders(cx);
+    assert!(before.0 > 0 && before.1 > 0);
+
+    // Selecting a member, opening the menu, moving over the rows, the menu
+    // and its submenu, and closing it: none of this is shown in a log. The
+    // state is changed directly, as the click handlers do, because GPUI
+    // itself redraws the whole window for a click on a clickable element.
+    let viewport = cx.update(|window, _| window.viewport_size());
+    let x = f32::from(viewport.width) - 240. + 30.;
+    let toolbar = f32::from(crate::toolbar::HEIGHT);
+    let row = |index: usize| point(px(x), px(toolbar + 22. * index as f32 + 11.));
+    let hover = |cx: &mut gpui::VisualTestContext, at| {
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.run_until_parked();
+    };
+    hover(cx, row(0));
+    hover(cx, row(1));
+    chat.update(cx, |chat, cx| {
+        chat.click_member(1, crate::member_selection::Click::Only);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    chat.update(cx, |chat, cx| {
+        chat.member_menu = Some(crate::MemberMenu {
+            position: row(1),
+            network: NetworkId(1),
+            nickname: "alice".into(),
+            channel: "#a".into(),
+            private: false,
+            group: Vec::new(),
+            ctcp_open: false,
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    for step in 1..30 {
+        hover(cx, row(1) + point(px(-20.), px(8. * step as f32)));
+    }
+    chat.update(cx, |chat, cx| chat.set_member_ctcp_open(true, cx));
+    cx.run_until_parked();
+    chat.update(cx, |chat, cx| {
+        assert!(chat.dismiss_menus());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(renders(cx), before);
+
+    // A member list update changes nothing a log shows.
+    chat.update(cx, |chat, cx| {
+        chat.state.set_members(
+            NetworkId(1),
+            "#a",
+            crate::support::members(&["@op", "alice", "bob", "carol"]),
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(renders(cx), before);
+
+    // An avatar notification redraws the logs.
+    chat.update(cx, |chat, cx| {
+        let event = cayenchat_irc_core::Event::UserAvatar {
+            nickname: "bob".into(),
+            url: Some("https://example.com/b.png".into()),
+        };
+        chat.handle_event(NetworkId(1), event, cx);
+    });
+    cx.run_until_parked();
+    let after_avatar = renders(cx);
+    assert!(after_avatar.0 > before.0 && after_avatar.1 > before.1);
+    let before = after_avatar;
+
+    // A line in the selected channel redraws its log alone, one elsewhere
+    // the combined log alone.
+    chat.update(cx, |chat, cx| {
+        say(chat, "#a", "more");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let after_line = renders(cx);
+    assert!(after_line.0 > before.0);
+    assert_eq!(after_line.1, before.1);
+    chat.update(cx, |chat, cx| {
+        say(chat, "#b", "more");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let after_other = renders(cx);
+    assert!(after_other.1 > after_line.1);
+    assert_eq!(after_other.0, after_line.0);
+
+    // History put above the lines shown redraws their log.
+    chat.update(cx, |chat, cx| {
+        chat.state.history_requested(NetworkId(1), "#a");
+        let older = cayenchat_app::timeline::TimelineLine {
+            sender: "bob".into(),
+            text: "older".into(),
+            notice: false,
+            action: false,
+            attention: false,
+            meta: Default::default(),
+        };
+        let added = chat
+            .state
+            .insert_channel_history(NetworkId(1), "#a", vec![older]);
+        assert_eq!(added, 1);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let after_history = renders(cx);
+    assert!(after_history.0 > after_other.0);
+    assert_eq!(after_history.1, after_other.1);
+}
+
 use gpui::{Context, IntoElement, Window, div, prelude::*, px};
 
 /// Two rows one above the other, each noting whether it is hovered.
@@ -1660,8 +1831,8 @@ fn history_inserted_later_reaches_the_combined_log(cx: &mut TestAppContext) {
         let a = chat.state.channel_id(NetworkId(1), "#a").unwrap();
         chat.state
             .dispatch(cayenchat_app::Command::SelectChannel(a));
-        chat.sync_log_lists();
-        let before = chat.combined_rows.len();
+        chat.sync_log_lists(cx);
+        let before = chat.combined_log.read(cx).rows.len();
         // The history is appended with an ordinary sequence; the combined
         // log must be rebuilt.
         let sequence = chat.state.last_message_sequence();
@@ -1685,8 +1856,8 @@ fn history_inserted_later_reaches_the_combined_log(cx: &mut TestAppContext) {
             cx,
         );
         assert_eq!(chat.state.last_message_sequence(), sequence + 1);
-        chat.sync_log_lists();
-        assert_eq!(chat.combined_rows.len(), before + 1);
+        chat.sync_log_lists(cx);
+        assert_eq!(chat.combined_log.read(cx).rows.len(), before + 1);
     });
 }
 
@@ -1863,27 +2034,27 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
         let b = chat.state.channel_id(NetworkId(1), "#b").unwrap();
         chat.state
             .dispatch(cayenchat_app::Command::SelectChannel(b));
-        chat.sync_log_lists();
+        chat.sync_log_lists(cx);
         (
             b,
-            chat.channel_log_lists[&Selection::Channel(b)]
+            chat.channel_log.read(cx).lists[&Selection::Channel(b)]
                 .state
                 .item_count(),
         )
     });
     cx.run_until_parked();
 
-    let request = chat.update(cx, |chat, _| {
+    let request = chat.update(cx, |chat, cx| {
         // Far from the top, or another conversation: nothing is asked.
-        chat.scrolled_channel_log(b, 40);
+        chat.scrolled_channel_log(b, 40, cx);
         let a = chat.state.channel_id(NetworkId(1), "#a").unwrap();
-        chat.scrolled_channel_log(a, 0);
+        chat.scrolled_channel_log(a, 0, cx);
         assert!(chat.state.older_history_in_flight(b).is_none());
         assert!(chat.state.older_history_in_flight(a).is_none());
         // Scrolled to the top: one page is asked for, and only one.
-        chat.scrolled_channel_log(b, 0);
+        chat.scrolled_channel_log(b, 0, cx);
         let request = chat.state.older_history_in_flight(b).expect("asked");
-        chat.scrolled_channel_log(b, 1);
+        chat.scrolled_channel_log(b, 1, cx);
         assert_eq!(chat.state.older_history_in_flight(b), Some(request));
         request
     });
@@ -1893,16 +2064,18 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
             cayenchat_app::LineKind::Message,
             chat.state.conversation(b).unwrap().messages[0].sequence,
         );
-        chat.log_selection = Some(LogSelection {
-            source: Selection::Channel(b),
-            anchor: LogPosition {
-                row: on_screen,
-                byte: 0,
-            },
-            cursor: LogPosition {
-                row: on_screen,
-                byte: 3,
-            },
+        chat.channel_log.update(cx, |log, _| {
+            log.selection = Some(LogSelection {
+                source: Selection::Channel(b),
+                anchor: LogPosition {
+                    row: on_screen,
+                    byte: 0,
+                },
+                cursor: LogPosition {
+                    row: on_screen,
+                    byte: 3,
+                },
+            });
         });
         let before = chat.notifier.shown.len();
         chat.handle_events(
@@ -1951,7 +2124,7 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
             .collect();
         assert_eq!(marked, ["alice"]);
         assert!(!chat.state.is_highlighted(b));
-        let selection = chat.log_selection.unwrap();
+        let selection = chat.channel_log.read(cx).selection.unwrap();
         let recent = &chat.state.conversations()[1].messages[1];
         assert_eq!(recent.text, "recent");
         assert_eq!(
@@ -1962,15 +2135,15 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
             ),
             "still on \"recent\""
         );
-        chat.sync_log_lists();
+        chat.sync_log_lists(cx);
         assert_eq!(
-            chat.channel_log_lists[&Selection::Channel(b)]
+            chat.channel_log.read(cx).lists[&Selection::Channel(b)]
                 .state
                 .item_count(),
             channel_log_rows + 2
         );
         // The beginning was reached: scrolling asks nothing more.
-        chat.scrolled_channel_log(b, 0);
+        chat.scrolled_channel_log(b, 0, cx);
         assert!(chat.state.older_history_in_flight(b).is_none());
         // A page answering an old request is ignored.
         chat.handle_events(
@@ -3574,12 +3747,27 @@ fn typing_reuses_panes_and_new_messages_redraw_them(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(chat.read_with(cx, |chat, _| chat.pane_renders) > rendered);
-    let rows = chat.read_with(cx, |chat, _| {
-        chat.channel_log_lists[&Selection::Channel(channel)]
+    let rows = chat.read_with(cx, |chat, cx| {
+        chat.channel_log.read(cx).lists[&Selection::Channel(channel)]
             .state
             .item_count()
     });
     assert!(rows >= 1);
+
+    // What only the channel log shows redraws it alone: the other three
+    // panes stay cached.
+    let rendered = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let log = chat.read_with(cx, |chat, _| chat.channel_log.clone());
+    log.update(cx, |log, cx| {
+        log.url_hover = Some((channel, 0));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        chat.read_with(cx, |chat, _| chat.pane_renders),
+        rendered + 1,
+        "only the channel log redraws"
+    );
 }
 
 #[gpui::test]

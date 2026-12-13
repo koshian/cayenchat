@@ -78,8 +78,8 @@ fn first_line(
 }
 
 fn show_first_row(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) {
-    chat.update(cx, |chat, _| {
-        chat.combined_list.state.scroll_to(ListOffset {
+    chat.update(cx, |chat, cx| {
+        chat.combined_log.read(cx).list.state.scroll_to(ListOffset {
             item_ix: 0,
             offset_in_item: px(0.),
         });
@@ -115,10 +115,11 @@ fn a_double_click_scrolls_to_the_line_and_flashes_it_without_following(cx: &mut 
     show_first_row(&chat, cx);
     double_click_first_row(cx);
     draw(cx);
-    chat.read_with(cx, |chat, _| {
+    chat.read_with(cx, |chat, cx| {
+        let log = chat.channel_log.read(cx);
         assert_eq!(chat.state.selected_channel().map(|c| c.id), Some(b));
-        assert!(matches!(chat.reveal_flash, Some((id, s, _)) if id == b && s == sequence));
-        let list = &chat.channel_log_lists[&chat.state.selection()];
+        assert!(matches!(log.reveal_flash, Some((id, s, _)) if id == b && s == sequence));
+        let list = &log.lists[&chat.state.selection()];
         assert_eq!(
             list.message_rows_above(list.state.logical_scroll_top().item_ix),
             index
@@ -138,8 +139,8 @@ fn a_double_click_scrolls_to_the_line_and_flashes_it_without_following(cx: &mut 
         cx.notify();
     });
     draw(cx);
-    chat.read_with(cx, |chat, _| {
-        let list = &chat.channel_log_lists[&chat.state.selection()];
+    chat.read_with(cx, |chat, cx| {
+        let list = &chat.channel_log.read(cx).lists[&chat.state.selection()];
         assert_eq!(
             list.message_rows_above(list.state.logical_scroll_top().item_ix),
             index
