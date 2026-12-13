@@ -122,6 +122,8 @@ const ALIVE_CHECK_FAILED: &str = "No response from the server after waking from 
 /// hostile server cannot grow memory by never finishing them.
 const MAX_PENDING_WHOIS: usize = 32;
 const MAX_WHOIS_ITEMS: usize = 512;
+/// Total channel-name bytes retained in unfinished WHOIS replies per connection.
+const MAX_WHOIS_CHANNEL_BYTES: usize = 256 * 1024;
 /// The realname sent in `USER` when none is configured; with a shared peer
 /// avatar it starts with KVIrc's avatar mark.
 const REALNAME: &str = "CayenChat";
@@ -5108,6 +5110,7 @@ impl RosterTracker {
 #[derive(Default)]
 struct WhoisCollector {
     pending: HashMap<String, WhoisInfo>,
+    channel_bytes: usize,
 }
 
 impl WhoisCollector {
@@ -5121,10 +5124,16 @@ impl WhoisCollector {
         let key = nickname.to_lowercase();
         let arg = |index: usize| args.get(index).filter(|value| !value.is_empty()).cloned();
         if code == 318 {
-            return Some(self.pending.remove(&key).unwrap_or_else(|| WhoisInfo {
+            if let Some(info) = self.pending.remove(&key) {
+                self.channel_bytes = self
+                    .channel_bytes
+                    .saturating_sub(info.channels.iter().map(String::len).sum());
+                return Some(info);
+            }
+            return Some(WhoisInfo {
                 nickname: nickname.clone(),
                 ..Default::default()
-            }));
+            });
         }
         // RPL_AWAY also answers PRIVMSG, so it only joins a WHOIS in progress.
         if code == 301 {
@@ -5167,8 +5176,14 @@ impl WhoisCollector {
             319 => {
                 if let Some(list) = args.last() {
                     let room = MAX_WHOIS_ITEMS.saturating_sub(info.channels.len());
-                    info.channels
-                        .extend(list.split_whitespace().take(room).map(str::to_owned));
+                    for channel in list.split_whitespace().take(room) {
+                        let bytes = channel.len();
+                        if bytes > MAX_WHOIS_CHANNEL_BYTES.saturating_sub(self.channel_bytes) {
+                            break;
+                        }
+                        info.channels.push(channel.to_owned());
+                        self.channel_bytes += bytes;
+                    }
                 }
             }
             330 => info.account = arg(2),

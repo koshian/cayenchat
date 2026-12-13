@@ -985,6 +985,9 @@ outside closes it, and it is closed by any other menu, a prompt or a change of
 selection.
 The core merges WHOIS numerics (311–319, 330, 301 while pending, and other
 WHOIS-only lines) per nickname and emits one `Whois` event at end-of-WHOIS (318);
+unfinished replies retain at most 256 KiB of channel-name bytes across the
+connection; channel entries that exceed the remaining budget are skipped, while
+318 still completes and emits the collected reply.
 the raw lines still reach the server log. The UI opens a separate WHOIS window
 only for nicknames this client requested, because a bouncer such as Tiarra relays
 replies to every attached client; an open window for the same nick is updated and
