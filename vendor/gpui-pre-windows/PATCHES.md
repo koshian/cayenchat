@@ -67,17 +67,21 @@ V5 headers contain them, so a well-formed V4/V5 DIB is accepted.
 
 Upstream places the IME windows only on `WM_IME_STARTCOMPOSITION`. After a
 `WM_IME_COMPOSITION` with `GCS_COMPSTR` or `GCS_COMPATTR`, `events.rs`
-(`retrieve_clause_position`) now places both again at the first
+(`place_ime_at_clause`) now places both again at the first
 `ATTR_TARGET_CONVERTED` / `ATTR_TARGET_NOTCONVERTED` unit of the composition,
 or at the composition's start when there is none. It reads the attribute
 itself: the input handler's selection is the caret, which is at the end of the
-composition during conversion. Without marked text (a plain result) nothing
-moves.
+composition during conversion. Without marked text (a plain result), or when
+the attribute cannot be read, nothing moves.
 
-The bounds come from the input's last painted layout. Moving between clauses
-keeps the text, so they match; if one update both changes the text and rewraps
-the clause's start, the position is a frame old until the next update.
+The bounds come from the input's last painted layout, so the message only
+places them right while the text stays. `draw_window` therefore places them
+once more after the next presented frame (`window.rs` marks it in
+`PlatformWindow::draw`): a conversion that rewraps the clause moves the
+candidate window without another IME message. A throttled or deferred frame
+request presents nothing and leaves it for a later one.
 
 Check on Windows 11 with MS-IME and ATOK: convert multiple clauses, move the
-target left and right while candidates are visible, and repeat with the target
-on a wrapped input line.
+target left and right while candidates are visible, and repeat in the
+multi-line paste dialog, also stopping right after a conversion moves the
+target to the next row.
