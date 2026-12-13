@@ -304,6 +304,12 @@ translate and send, the translation window with the copy helper, and
 local model, the device the settings choose (CPU, automatic or GPU; the
 settings also show the device the loaded model actually runs on, D122, #1468).
 
+Planned (D125, not implemented): the local engine moves into `cayenslated`, an
+on-demand daemon of one per user that depends on this crate. The app and
+`cayenslate translate` ask it over the `ipc` framing, at a destination of its
+own, `ui` stops linking llama.cpp, and `cayenslate panel` stays on the app's
+socket. The text here describes the code as it is now.
+
 Local translation of messages (#1162, D098), without GPUI or IRC types
 (MPL-2.0): the PFML3 prompt as segments (`prompt`), the model file and its
 store (`model`), a resumable SHA-256 checked download (`download`; one writer
@@ -1447,7 +1453,10 @@ asks or reports). On the wake-up `check_connections_after_wake`
 reconnects the `asleep` sessions with `start_reconnect` (retry waits reset, so a
 failure backs off 3→6→12→24→30 s, with auto-join and history resume as for any
 reconnect) and checks the other live ones as before. Disconnect, Connect,
-Reconnect and quitting clear `asleep`.
+Reconnect and quitting clear `asleep`. Choosing `Wake::Reconnect` also consumes
+`asleep` immediately: if the reconnect is refused before a connection starts
+(for example, because the server settings changed), another sleep/wake cycle
+does not report the same reconnect again.
 
 `/quit [reason]` takes the same path as Disconnect (a typed reason wins). The worker
 reports a connection the user ended as `Event::Closed`, which the UI never

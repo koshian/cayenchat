@@ -4944,7 +4944,8 @@ that deliberately contains a reference such as `&amp;` (code, a URL) shows `&`.
 **Status:** Accepted (experimental). The first of two pull requests added the
 door and the command; the second (below, "Copy twice") added the
 clipboard-watching helper for macOS and Windows and the "copy and close"
-button of the translation window.
+button of the translation window. D125 will move `translate` to a daemon of
+its own; `panel` stays on this door.
 
 The running app translates for other programs of the same user. The model
 stays in the app (D098); the command and any helper only hand text over.
@@ -6298,3 +6299,82 @@ other like the `.deb`s). A release's version is the Cargo version
 supersedes them. `pkg install ./<file>.pkg` replaces the installed version with
 the file's, older or newer, so a tester can also go back. Details in
 `spec/development.md`.
+
+## D125 — One on-demand translation daemon per user: `cayenslated` (#1522)
+
+**Status:** Accepted; not implemented yet (#1526 daemon, #1527 clients, #1528
+packaging). Until then D098, D102 and D103 describe what the app does.
+
+The local translation engine moves out of the app into a process that CayenChat,
+a standalone translation app and `cayenslate` share, so a model is not loaded
+once per program, memory returns to the OS when nothing translates, and a crash
+of the engine or a GPU module does not take down IRC or the GUI. It replaces
+the recommendations of 6.1 (one IPC destination per app) and 6.3 (accept each
+app loading the model) of `spec/translate-shared-state-research-2026-12-10.md`.
+
+- **A separate executable.** `cayenslated` depends on `cayenchat-translate`
+  (MPL-2.0) alone of the translation code, and holds llama.cpp, model loading,
+  GPU module loading (D121) and the CPU fallback (D120). `ui` no longer links
+  llama.cpp. It is not a subcommand of `cayenchat`, so that other programs can
+  start it.
+- **One destination per user, started on demand.** For example
+  `cayenslate/daemon-v1.sock` (Unix) and `cayenslated-v1-<SID>` (Windows),
+  reachable by the owner only, never TCP. A client connects; if that fails it
+  starts the daemon, waits briefly and connects again. The daemon takes a
+  `try_lock` whose identity is derived from the complete IPC destination, holds
+  it while it runs and exits at once when it cannot take it, so clients that
+  start together for that destination get one daemon. Different destinations
+  must not contend: the protocol version and the normal/Test Build namespace
+  are part of both endpoint and lock identity. On Windows the Test Build
+  distinction is in the named-pipe name as well as any directory choice.
+- **Versions are separate destinations.** The protocol version is part of the
+  name (`-v1`): an incompatible format gets a new name and its daemon runs
+  beside the old one, with an independent lock. No negotiation, and a running
+  daemon of another version is never stopped or replaced. An isolated Test
+  Build keeps using its own namespace, including on platforms where endpoint
+  names are not derived from a directory.
+- **One request per connection.** The framing of the existing `ipc` module (one
+  header line, size limits, an owner-only endpoint). Closing the connection
+  cancels; no request IDs, no multiplexing. The operations are `translate` and
+  `release` (let go of a model before it is deleted). The queue and "one model
+  at a time" are those of the existing `Translator` inside the daemon.
+  Translated text is never written to a log or a file.
+- **No settings.** The daemon reads none: each request carries the model and the
+  languages. Downloading, license consent and deletion stay with the GUI; the
+  daemon reads the shared model directory and keeps the SHA-256 check before
+  every load (D098).
+- **Idle exit.** With nothing running or waiting for a set time the process
+  exits. After a crash the client shows the failed translation and the next
+  request starts it again; repeated crashes are spaced out.
+- **The other entries.** `cayenslate panel` (`--panel`) stays on CayenChat's
+  own socket (D102). `translate` goes to the daemon from the app and the
+  command alike, so the command does not load a model itself (the in-process
+  load of `spec/translate-cli-research-2026-12-10.md` 6.4 is not needed). An
+  external server (D116, D117) is another backend the client's `Translator`
+  picks; the daemon sees neither its address nor its key.
+- **Not done.** No system service or anything needing administrator rights, no
+  TCP, no version negotiation, no multiplexing, no settings or model management
+  in the daemon, no separate repository.
+
+What follows from it, checked against the code:
+
+- The queue (8 waiting), the connection limit and "one model in memory" (D102,
+  D103) become shared by all clients: one client's requests can get another
+  `busy`, and alternating models reload.
+- `release` cancels the requests for that model from every client. It reaches
+  only the daemon of the client's own version; another version's daemon may
+  hold the model until it exits, so two copies can be in memory and a deletion
+  on Windows can fail meanwhile (#1201).
+- The device choice (D122) is a setting too, so it can reach the daemon only
+  with the request.
+
+Not decided here, to be settled by the parts that need them:
+
+- **The switch (#1527).** D102 promises that with the translation off the model
+  is never loaded for a caller. The daemon cannot see the switch, so each
+  client has to honour it; whether `cayenslate translate` reads
+  `experimental.translation` and refuses when it is off needs a decision
+  (recommended: it does).
+- **The device (#1526, #1527).** How a request names it, and how the settings
+  learn which device runs and whether it fell back (D122 reads that from the
+  in-process `Translator`; neither operation reports it).

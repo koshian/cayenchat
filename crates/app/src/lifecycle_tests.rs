@@ -273,9 +273,22 @@ fn sleep_quits_the_live_connection_and_the_wake_reconnects_it() {
     host.lose();
     assert!(!host.lifecycle.retry_pending(), "the wake-up's to do");
     assert_eq!(host.lifecycle.wake(), Wake::Reconnect);
-    host.connect();
     assert!(!host.lifecycle.asleep());
+    host.connect();
     assert_eq!(host.lifecycle.wake(), Wake::Check);
+}
+
+#[test]
+fn a_failed_wake_reconnect_is_not_held_for_another_sleep() {
+    let mut lifecycle = Lifecycle::default();
+    lifecycle.connect_anew();
+    assert_eq!(lifecycle.sleep(true), Sleep::Quit);
+
+    assert_eq!(lifecycle.wake(), Wake::Reconnect);
+    // The host may refuse the reconnect before starting a connection (for
+    // example, if its settings changed). That does not make it asleep again.
+    assert_eq!(lifecycle.sleep(false), Sleep::NoConnection);
+    assert_eq!(lifecycle.wake(), Wake::Check);
 }
 
 #[test]
