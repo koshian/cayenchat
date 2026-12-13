@@ -33,6 +33,14 @@ Check on Windows with MS-IME and ATOK: convert a sentence of several clauses,
 move with ← / → and resize with Shift+← / Shift+→; the clause in work is
 highlighted. Candidate-window positioning is tracked separately in #1502.
 
+An attribute-only `WM_IME_COMPOSITION` is applied only when the registered
+input handler still has marked text and the attributes match the composition's
+UTF-16 length. It replaces only that marked range with the current composition
+and consumes the notification. A target clause becomes the selection; with no
+target clause, the current selection's caret position is retained. After the
+handler has unmarked the text, it does not restore stale IME text. A result
+notification does not enter this path.
+
 ## Window teardown and activation (#1081)
 
 - `WindowsWindow`'s drop skips `RevokeDragDrop`/`DestroyWindow` when `IsWindow`

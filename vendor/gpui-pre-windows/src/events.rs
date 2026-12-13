@@ -17,7 +17,10 @@ use windows::{
     core::PCWSTR,
 };
 
-use crate::ime_composition::{should_update_composition, target_clause};
+use crate::ime_composition::{
+    attribute_only_selection, should_refresh_attribute_only, should_update_composition,
+    target_clause,
+};
 use crate::*;
 use gpui::*;
 
@@ -756,11 +759,11 @@ impl WindowsWindowInner {
                         .replace_text_in_range(None, &String::from_utf16_lossy(&comp_result));
                 })?;
             }
-            if should_update_composition(
-                lparam & GCS_COMPSTR.0 > 0,
-                lparam & GCS_COMPATTR.0 > 0,
-                lparam & GCS_RESULTSTR.0 > 0,
-            ) {
+            let has_compstr = lparam & GCS_COMPSTR.0 > 0;
+            let has_compattr = lparam & GCS_COMPATTR.0 > 0;
+            let has_resultstr = lparam & GCS_RESULTSTR.0 > 0;
+            let mut composition_updated = false;
+            if should_update_composition(has_compstr, has_compattr, has_resultstr) {
                 let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
                 let attrs = retrieve_composition_attributes(ctx, comp_string.len());
                 let attrs = (attrs.len() == comp_string.len()).then_some(attrs);
@@ -787,8 +790,46 @@ impl WindowsWindowInner {
                         selection,
                     );
                 })?;
+                composition_updated = true;
+            } else if has_compattr
+                && should_refresh_attribute_only(has_compstr, has_resultstr)
+            {
+                // Attribute-only notifications must not resurrect a composition
+                // the input handler has already unmarked, or replace its caret.
+                let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
+                let attrs = retrieve_composition_attributes(ctx, comp_string.len());
+                let updated = self.with_input_handler(|input_handler| {
+                    let Some(marked_range) = input_handler.marked_text_range() else {
+                        return false;
+                    };
+                    if attrs.len() != comp_string.len() {
+                        return false;
+                    }
+                    let current_caret = input_handler.selected_text_range(false).map(|selected| {
+                        if selected.reversed {
+                            selected.range.start
+                        } else {
+                            selected.range.end
+                        }
+                    });
+                    let Some(selection) = attribute_only_selection(
+                        &attrs,
+                        comp_string.len(),
+                        true,
+                        current_caret,
+                    ) else {
+                        return false;
+                    };
+                    input_handler.replace_and_mark_text_in_range(
+                        Some(marked_range),
+                        &String::from_utf16_lossy(&comp_string),
+                        Some(selection),
+                    );
+                    true
+                });
+                composition_updated = updated.unwrap_or(false);
             }
-            if lparam & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) > 0 {
+            if lparam & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) > 0 || composition_updated {
                 return Some(0);
             }
 
