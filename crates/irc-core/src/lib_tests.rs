@@ -344,6 +344,25 @@ fn whois_collector_bounds_unfinished_replies() {
 }
 
 #[test]
+fn whois_extra_bytes_are_bounded_per_connection_and_replies_still_complete() {
+    let mut collector = WhoisCollector::default();
+    let mut feed =
+        |line: &str| collector.observe(&line.parse::<IrcMessage>().unwrap(), &Isupport::default());
+    // 64 lines of 4 KiB fill the budget, shared by both nicknames.
+    let text = "a".repeat(4096);
+    for _ in 0..40 {
+        for nick in ["alice", "bob"] {
+            assert_eq!(feed(&format!(":srv 320 me {nick} :{text}")), None);
+        }
+    }
+    for nick in ["alice", "bob"] {
+        let info = feed(&format!(":srv 318 me {nick} :End of WHOIS list.")).unwrap();
+        assert_eq!(info.extra.len(), MAX_WHOIS_EXTRA_BYTES / text.len() / 2);
+    }
+    assert_eq!(collector.extra_bytes, 0);
+}
+
+#[test]
 fn whois_realname_hides_both_avatar_marks() {
     for (wire, shown, marked) in [
         ("\\x034\\x03Alice", "Alice", true),

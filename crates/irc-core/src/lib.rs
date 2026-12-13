@@ -122,6 +122,8 @@ const ALIVE_CHECK_FAILED: &str = "No response from the server after waking from 
 /// hostile server cannot grow memory by never finishing them.
 const MAX_PENDING_WHOIS: usize = 32;
 const MAX_WHOIS_ITEMS: usize = 512;
+/// Total bytes of `WhoisInfo::extra` kept in unfinished replies per connection.
+const MAX_WHOIS_EXTRA_BYTES: usize = 256 * 1024;
 /// The realname sent in `USER` when none is configured; with a shared peer
 /// avatar it starts with KVIrc's avatar mark.
 const REALNAME: &str = "CayenChat";
@@ -5135,6 +5137,8 @@ impl RosterTracker {
 #[derive(Default)]
 struct WhoisCollector {
     pending: HashMap<String, WhoisInfo>,
+    /// Bytes of `extra` held by `pending`.
+    extra_bytes: usize,
 }
 
 impl WhoisCollector {
@@ -5148,10 +5152,12 @@ impl WhoisCollector {
         let key = nickname.to_lowercase();
         let arg = |index: usize| args.get(index).filter(|value| !value.is_empty()).cloned();
         if code == 318 {
-            return Some(self.pending.remove(&key).unwrap_or_else(|| WhoisInfo {
+            let info = self.pending.remove(&key).unwrap_or_else(|| WhoisInfo {
                 nickname: nickname.clone(),
                 ..Default::default()
-            }));
+            });
+            self.extra_bytes -= info.extra.iter().map(String::len).sum::<usize>();
+            return Some(info);
         }
         // RPL_AWAY also answers PRIVMSG, so it only joins a WHOIS in progress.
         if code == 301 {
@@ -5202,7 +5208,13 @@ impl WhoisCollector {
                 }
             }
             330 => info.account = arg(2),
-            _ if info.extra.len() < MAX_WHOIS_ITEMS => info.extra.push(args[2..].join(" ")),
+            _ if info.extra.len() < MAX_WHOIS_ITEMS => {
+                let line = args[2..].join(" ");
+                if line.len() <= MAX_WHOIS_EXTRA_BYTES.saturating_sub(self.extra_bytes) {
+                    self.extra_bytes += line.len();
+                    info.extra.push(line);
+                }
+            }
             _ => {}
         }
         None
