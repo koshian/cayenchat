@@ -1765,6 +1765,22 @@ filter at a time: `cargo test -p cayenchat-ui cli`, `... translate`,
 `... copy_helper`) run the socket and the command against a
 fake translator; the real model is the one above.
 
+The translation daemon (D125) is `cayenslated`, not used by the app yet:
+
+```text
+cargo build -p cayenslated --features llama --release
+cargo test -p cayenchat-translate daemon
+cargo test -p cayenslated
+```
+
+The second runs the daemon's requests in the test process, the third starts the
+executable (without the engine). With a downloaded model, which is only read:
+
+```text
+CAYENCHAT_TRANSLATE_DIR=<model directory> CAYENCHAT_TRANSLATE_MODEL=2b \
+  cargo test -p cayenslated --features llama --release -- --ignored --nocapture
+```
+
 ### Store screenshots
 
 For short, copy-and-run Linux, macOS and Windows instructions, see the
