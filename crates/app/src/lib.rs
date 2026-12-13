@@ -3,6 +3,8 @@
 pub mod amazon;
 pub mod attachments;
 pub mod avatars;
+pub mod commands;
+pub mod events;
 pub mod groups;
 pub mod links;
 pub mod notifications;
@@ -18,8 +20,9 @@ use std::{
 use cayenchat_model::{
     Conversation, ConversationId, ConversationKind, Highlights, Links, Member, Message,
     NativeMessageId, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display,
-    names::CaseMapping,
+    names::NameRule,
 };
+pub use commands::Command;
 pub use groups::{
     ChannelGroup, DisplayTree, GroupId, GroupMember, GroupSpec, HeadingMarks, Parent,
 };
@@ -109,32 +112,18 @@ pub enum Selection {
     None,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Command {
-    SelectChannel(ConversationId),
-    SelectServer(NetworkId),
-    NextUnreadChannel,
-    PreviousUnreadChannel,
-    /// Jumps to the oldest notified line not yet visited.
-    NextNotifiedMessage,
-    PreviousSelectedChannel,
-    NextActiveChannel,
-    PreviousActiveChannel,
-    NextChannel,
-    PreviousChannel,
-    NextActiveServer,
-    PreviousActiveServer,
-    NextServer,
-    PreviousServer,
-    SelectChannelAt(usize),
-    SelectServerAt(usize),
-}
-
+/// Where a network's connection stands, in terms any backend has. Each
+/// backend's adapter maps its own stages onto these.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectionStatus {
     Connecting,
-    TransportConnected,
-    Registered,
+    /// The link is up and the session is being established (IRC:
+    /// registration).
+    SigningIn,
+    /// The session is established; messages can be sent and received.
+    Online,
+    /// Why there is no connection, as text to show. It may come from the
+    /// server.
     Disconnected(String),
 }
 
@@ -148,12 +137,11 @@ enum ChannelFilter {
 pub struct AppState {
     networks: Vec<Network>,
     conversations: Vec<Conversation>,
-    /// Channel conversations by network and folded name (`CaseMapping::fold`), so
-    /// an incoming line finds its channel under IRC case mapping without
+    /// Channel conversations by network and folded name (`NameRule::fold`), so
+    /// an incoming line finds its channel under the network's name rule without
     /// comparing it with every conversation.
     channel_ids: HashMap<(NetworkId, String), ConversationId>,
-    /// Networks whose server advertised other than the default mapping.
-    casemappings: HashMap<NetworkId, CaseMapping>,
+    name_rules: HashMap<NetworkId, NameRule>,
     selected: Selection,
     previous_channel: Option<ConversationId>,
     unread: HashSet<ConversationId>,
@@ -163,9 +151,6 @@ pub struct AppState {
     /// and the message's sequence. Bounded by `MAX_ATTENTION`; a line the
     /// log trimmed leaves it too.
     attention: VecDeque<(ConversationId, u64)>,
-    /// The line the last jump to a notified line chose, until the UI
-    /// scrolls to it.
-    reveal: Option<(ConversationId, u64)>,
     active_channels: HashSet<ConversationId>,
     active_servers: HashSet<NetworkId>,
     statuses: HashMap<NetworkId, ConnectionStatus>,
@@ -212,6 +197,9 @@ pub struct AppState {
     /// Display-only channel groups (D075), shown above the servers.
     groups: Vec<ChannelGroup>,
     next_group_id: u32,
+    /// What applying a network's events depends on besides its
+    /// conversations (see [`events`]).
+    sessions: HashMap<NetworkId, events::NetworkSession>,
 }
 
 /// Where a channel or private conversation moves within its group.
@@ -327,6 +315,9 @@ pub struct NetworkConfig {
     pub id: NetworkId,
     pub name: String,
     pub channels: Vec<String>,
+    /// How names compare until the backend says otherwise
+    /// ([`AppState::set_name_rule`]).
+    pub name_rule: NameRule,
 }
 
 impl AppState {
@@ -338,7 +329,7 @@ impl AppState {
             networks: Vec::new(),
             conversations: Vec::new(),
             channel_ids: HashMap::new(),
-            casemappings: HashMap::new(),
+            name_rules: HashMap::new(),
             selected: networks
                 .first()
                 .map_or(Selection::None, |network| Selection::Server(network.id)),
@@ -346,7 +337,6 @@ impl AppState {
             unread: HashSet::new(),
             highlighted: HashSet::new(),
             attention: VecDeque::new(),
-            reveal: None,
             active_channels: HashSet::new(),
             active_servers: HashSet::new(),
             statuses: HashMap::new(),
@@ -368,6 +358,7 @@ impl AppState {
             channel_ranks: HashMap::new(),
             groups: Vec::new(),
             next_group_id: 0,
+            sessions: HashMap::new(),
         };
         for config in networks {
             state.networks.push(Network {
@@ -378,6 +369,7 @@ impl AppState {
                 config.id,
                 ConnectionStatus::Disconnected("Not connected.".into()),
             );
+            state.name_rules.insert(config.id, config.name_rule);
             for channel in config.channels {
                 state.ensure_configured_channel(config.id, &channel);
             }
@@ -414,6 +406,8 @@ impl AppState {
             self.avatars.remove_network(id);
             self.channel_orders.remove(&id);
             self.channel_ranks.remove(&id);
+            self.name_rules.remove(&id);
+            self.sessions.remove(&id);
             for group in &mut self.groups {
                 group.members.retain(|member| member.network != id);
             }
@@ -432,6 +426,7 @@ impl AppState {
         }
         self.sort_conversations();
         for config in added {
+            self.name_rules.insert(config.id, config.name_rule);
             for channel in &config.channels {
                 self.ensure_configured_channel(config.id, channel);
             }
@@ -484,7 +479,6 @@ impl AppState {
         self.conversations
             .retain(|channel| channel.network != network);
         self.channel_ids.retain(|(owner, _), _| *owner != network);
-        self.casemappings.remove(&network);
         self.attention.retain(|(id, _)| !removed.contains(id));
         for id in &removed {
             self.duplicates.remove(id);
@@ -716,7 +710,7 @@ impl AppState {
 
     pub fn set_status(&mut self, id: NetworkId, status: ConnectionStatus) {
         if self.networks.iter().any(|network| network.id == id) {
-            if status == ConnectionStatus::Registered {
+            if status == ConnectionStatus::Online {
                 self.active_servers.insert(id);
                 // Private conversations need no join: usable once registered.
                 for conversation in &self.conversations {
@@ -740,15 +734,15 @@ impl AppState {
                     self.pending_history.remove(&channel.id);
                     self.older_history.remove(&channel.id);
                     channel.members.clear();
-                    channel.modes = None;
+                    channel.mode_label = None;
                 }
             }
             self.statuses.insert(id, status);
         }
     }
 
-    /// Whether `id` had a registered connection that has not ended yet.
-    pub fn is_registered(&self, id: NetworkId) -> bool {
+    /// Whether `id` had an established session that has not ended yet.
+    pub fn is_online(&self, id: NetworkId) -> bool {
         self.active_servers.contains(&id)
     }
 
@@ -829,52 +823,48 @@ impl AppState {
         self.next_message_sequence
     }
 
-    /// How `network`'s server compares names: RFC 1459 until it
-    /// advertises otherwise.
-    pub fn casemapping(&self, network: NetworkId) -> CaseMapping {
-        self.casemappings.get(&network).copied().unwrap_or_default()
+    /// How `network` compares names: as its backend last said
+    /// ([`NetworkConfig::name_rule`], [`Self::set_name_rule`]).
+    pub fn name_rule(&self, network: NetworkId) -> NameRule {
+        self.name_rules.get(&network).copied().unwrap_or_default()
     }
 
-    /// Records the server's name comparison and re-keys the network's
-    /// channels under it, also when it is the default: configured channels
-    /// were added without merging. Channels that differ under the new mapping
-    /// stay separate conversations; where they fold alike, the first one is
-    /// reached. Only names and IDs are read, never the logs.
+    /// Records how the network compares names and re-keys its channels under
+    /// that rule, also when it is unchanged: configured channels were added
+    /// without merging. Channels that differ under the new rule stay separate
+    /// conversations; where they fold alike, the first one is reached. Only
+    /// names and IDs are read, never the logs.
     ///
-    /// Nicknames follow the same mapping: a change re-keys the network's
-    /// private conversations by their peer's name and drops its avatar keys
-    /// (the worker announces the mapping before anyone is seen, so little is
-    /// lost; two peers the new mapping folds alike keep separate rows).
-    pub fn set_casemapping(&mut self, network: NetworkId, mapping: CaseMapping) {
-        if self.casemapping(network) != mapping {
+    /// Nicknames follow the same rule: a change re-keys the network's private
+    /// conversations by their peer's name and drops its avatar keys (a backend
+    /// states its rule before anyone is seen, so little is lost; two peers the
+    /// new rule folds alike keep separate rows).
+    pub fn set_name_rule(&mut self, network: NetworkId, rule: NameRule) {
+        if self.name_rule(network) != rule {
             for conversation in &mut self.conversations {
                 if conversation.network == network
                     && let ConversationKind::Private { peer_key } = &mut conversation.kind
                 {
-                    *peer_key = mapping.fold(&conversation.name);
+                    *peer_key = rule.fold(&conversation.name);
                 }
             }
             self.avatars.remove_network(network);
         }
-        if mapping == CaseMapping::default() {
-            self.casemappings.remove(&network);
-        } else {
-            self.casemappings.insert(network, mapping);
-        }
+        self.name_rules.insert(network, rule);
         self.channel_ids.retain(|(owner, _), _| *owner != network);
         for conversation in &self.conversations {
             if conversation.network == network && conversation.kind == ConversationKind::Channel {
                 self.channel_ids
-                    .entry((network, mapping.fold(&conversation.name)))
+                    .entry((network, rule.fold(&conversation.name)))
                     .or_insert(conversation.id);
             }
         }
     }
 
     /// The channel conversation `name` of `network`.
-    /// Names compare as the server compares them ([`Self::casemapping`]).
+    /// Names compare under the network's rule ([`Self::name_rule`]).
     pub fn channel_id(&self, network: NetworkId, name: &str) -> Option<ConversationId> {
-        let key = (network, self.casemapping(network).fold(name));
+        let key = (network, self.name_rule(network).fold(name));
         self.channel_ids.get(&key).copied()
     }
 
@@ -925,7 +915,7 @@ impl AppState {
             },
             name,
         )?;
-        if self.status(network) == Some(&ConnectionStatus::Registered) {
+        if self.status(network) == Some(&ConnectionStatus::Online) {
             self.active_channels.insert(id);
         }
         Some(id)
@@ -979,7 +969,7 @@ impl AppState {
         // Another channel of the same folded name (configured before the
         // server's case mapping was known) takes the index over.
         self.channel_ids.retain(|_, channel| *channel != id);
-        let mapping = self.casemapping(network);
+        let mapping = self.name_rule(network);
         for channel in &self.conversations {
             if channel.network == network && channel.kind == ConversationKind::Channel {
                 self.channel_ids
@@ -1059,7 +1049,7 @@ impl AppState {
 
     /// A configured channel, added before the server has said how it
     /// compares names. Only an identical name is the same conversation, so
-    /// names the server may keep apart are not merged; [`Self::set_casemapping`]
+    /// names the server may keep apart are not merged; [`Self::set_name_rule`]
     /// then decides which of them the index reaches.
     fn ensure_configured_channel(
         &mut self,
@@ -1108,7 +1098,7 @@ impl AppState {
         self.next_conversation_id += 1;
         let private = kind != ConversationKind::Channel;
         if !private {
-            let key = (network, self.casemapping(network).fold(name));
+            let key = (network, self.name_rule(network).fold(name));
             self.channel_ids.entry(key).or_insert(id);
         }
         let index = self
@@ -1155,7 +1145,7 @@ impl AppState {
                 topic: String::new(),
                 messages: Vec::new(),
                 members: Vec::new(),
-                modes: None,
+                mode_label: None,
             },
         );
         Some(id)
@@ -1166,19 +1156,20 @@ impl AppState {
             self.active_channels.insert(id);
             // A new join starts without modes until the server states them.
             if let Some(channel) = self.conversation_mut(id) {
-                channel.modes = None;
+                channel.mode_label = None;
             }
         }
     }
 
-    /// Sets the mode letters of a joined channel. Ignored for channels that
-    /// are not joined, so a late reply cannot revive a left channel's modes.
-    pub fn set_channel_modes(&mut self, network: NetworkId, name: &str, modes: &str) {
+    /// Sets the mode label of a joined channel (see
+    /// [`Conversation::mode_label`]). Ignored for channels that are not
+    /// joined, so a late reply cannot revive a left channel's modes.
+    pub fn set_channel_mode_label(&mut self, network: NetworkId, name: &str, label: &str) {
         if let Some(id) = self.channel_id(network, name)
             && self.active_channels.contains(&id)
             && let Some(channel) = self.conversation_mut(id)
         {
-            channel.modes = Some(modes.to_owned());
+            channel.mode_label = Some(label.to_owned());
         }
     }
 
@@ -1191,7 +1182,7 @@ impl AppState {
             self.resume_points.remove(&id);
             if let Some(channel) = self.conversation_mut(id) {
                 channel.members.clear();
-                channel.modes = None;
+                channel.mode_label = None;
             }
         }
     }
@@ -1531,11 +1522,6 @@ impl AppState {
         !self.attention.is_empty()
     }
 
-    /// The line the last [`Command::NextNotifiedMessage`] moved to, once.
-    pub fn take_reveal(&mut self) -> Option<(ConversationId, u64)> {
-        self.reveal.take()
-    }
-
     /// Forgets the notified lines of `id` that its log no longer holds.
     fn prune_attention(&mut self, id: ConversationId) {
         let first = self
@@ -1546,9 +1532,9 @@ impl AppState {
             .retain(|(conversation, sequence)| *conversation != id || Some(*sequence) >= first);
     }
 
-    /// Selects the conversation of the oldest notified line not yet visited
-    /// and counts that line as visited.
-    fn visit_attention(&mut self) {
+    /// Selects the conversation of the oldest notified line not yet visited,
+    /// counts that line as visited and returns it.
+    fn visit_attention(&mut self) -> Option<(ConversationId, u64)> {
         while let Some((id, sequence)) = self.attention.pop_front() {
             let held = self.conversation(id).is_some_and(|conversation| {
                 conversation
@@ -1558,10 +1544,10 @@ impl AppState {
             });
             if held {
                 self.select_channel(id);
-                self.reveal = Some((id, sequence));
-                return;
+                return Some((id, sequence));
             }
         }
+        None
     }
 
     /// The joined channels of `network` a disconnect just cut off. With
@@ -2318,41 +2304,6 @@ impl AppState {
             }
         }
     }
-
-    pub fn dispatch(&mut self, command: Command) {
-        match command {
-            Command::SelectChannel(id) => self.select_channel(id),
-            Command::SelectServer(id) => self.select_server(id),
-            Command::NextUnreadChannel => self.cycle_channel(true, ChannelFilter::Unread),
-            Command::PreviousUnreadChannel => self.cycle_channel(false, ChannelFilter::Unread),
-            Command::NextNotifiedMessage => self.visit_attention(),
-            Command::PreviousSelectedChannel => {
-                if let Some(id) = self.previous_channel {
-                    self.select_channel(id);
-                }
-            }
-            Command::NextActiveChannel => self.cycle_channel(true, ChannelFilter::Active),
-            Command::PreviousActiveChannel => self.cycle_channel(false, ChannelFilter::Active),
-            Command::NextChannel => self.cycle_channel(true, ChannelFilter::All),
-            Command::PreviousChannel => self.cycle_channel(false, ChannelFilter::All),
-            Command::NextActiveServer => self.cycle_server(true, true),
-            Command::PreviousActiveServer => self.cycle_server(false, true),
-            Command::NextServer => self.cycle_server(true, false),
-            Command::PreviousServer => self.cycle_server(false, false),
-            Command::SelectChannelAt(index) => {
-                // Numbers count within what the selection is shown under:
-                // its group or its server (D009, D075).
-                if let Some(id) = self.numbered_targets().get(index).copied() {
-                    self.select_channel(id);
-                }
-            }
-            Command::SelectServerAt(index) => {
-                if let Some(id) = self.networks.get(index).map(|server| server.id) {
-                    self.select_server(id);
-                }
-            }
-        }
-    }
 }
 
 /// The order of the member list: operators first, then case-insensitively by
@@ -2466,6 +2417,20 @@ fn trim_retained(messages: &mut Vec<Message>) -> bool {
         messages.drain(..1_000);
     }
     trimmed
+}
+
+/// Name rules for tests, shaped like the ones the IRC adapter passes.
+#[cfg(test)]
+pub(crate) mod test_rules {
+    use cayenchat_model::names::NameRule;
+
+    /// ASCII letters only.
+    pub const ASCII: NameRule = NameRule::ascii_caseless(&[]);
+    /// And `[]\` as `{}|`.
+    pub const BRACKETS: NameRule = NameRule::ascii_caseless(&[('[', '{'), (']', '}'), ('\\', '|')]);
+    /// And `~` as `^`.
+    pub const TILDE: NameRule =
+        NameRule::ascii_caseless(&[('[', '{'), (']', '}'), ('\\', '|'), ('~', '^')]);
 }
 
 #[cfg(test)]

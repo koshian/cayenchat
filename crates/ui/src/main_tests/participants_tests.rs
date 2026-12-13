@@ -23,7 +23,7 @@ fn conversation(kind: ConversationKind, name: &str) -> Conversation {
         topic: String::new(),
         messages: Vec::new(),
         members: Vec::new(),
-        modes: None,
+        mode_label: None,
     }
 }
 
@@ -37,7 +37,7 @@ fn channel_lists_its_members() {
     let mut channel = conversation(ConversationKind::Channel, "#c");
     channel.members = members(&["@op", "bob"]);
     let rows = conversation_participants(
-        cayenchat_model::names::CaseMapping::Rfc1459,
+        cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
         &channel,
         Some("me"),
     );
@@ -59,7 +59,7 @@ fn channel_with(entries: &[&str]) -> Conversation {
 fn channel_puts_our_row_first_and_keeps_the_rest_in_order() {
     let channel = channel_with(&["@Alice", "@Bob", "+Dave", "Eve", "Frank", "George"]);
     let rows = conversation_participants(
-        cayenchat_model::names::CaseMapping::Rfc1459,
+        cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
         &channel,
         Some("Frank"),
     );
@@ -84,7 +84,7 @@ fn channel_puts_our_row_first_and_keeps_the_rest_in_order() {
 fn channel_keeps_our_role_prefix_and_matches_with_rfc1459_case() {
     let channel = channel_with(&["a", "b", "@Nick[x]"]);
     let rows = conversation_participants(
-        cayenchat_model::names::CaseMapping::Rfc1459,
+        cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
         &channel,
         Some("nick{X}"),
     );
@@ -96,7 +96,7 @@ fn channel_without_us_or_with_us_first_is_unchanged() {
     let channel = channel_with(&["a", "b"]);
     assert_eq!(
         conversation_participants(
-            cayenchat_model::names::CaseMapping::Rfc1459,
+            cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
             &channel,
             Some("me")
         )
@@ -104,13 +104,17 @@ fn channel_without_us_or_with_us_first_is_unchanged() {
         ["a", "b"]
     );
     assert_eq!(
-        conversation_participants(cayenchat_model::names::CaseMapping::Rfc1459, &channel, None)
-            .rows(),
+        conversation_participants(
+            cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
+            &channel,
+            None
+        )
+        .rows(),
         ["a", "b"]
     );
     assert_eq!(
         conversation_participants(
-            cayenchat_model::names::CaseMapping::Rfc1459,
+            cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
             &channel,
             Some("a")
         )
@@ -124,51 +128,51 @@ fn selection_follows_the_displayed_rows() {
     use crate::member_selection::{Click, MemberSelection};
     let channel = channel_with(&["@Alice", "Bob", "Me", "Carol"]);
     let rows = conversation_participants(
-        cayenchat_model::names::CaseMapping::Rfc1459,
+        cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
         &channel,
         Some("Me"),
     );
     let id = channel.id;
     let mut selection = MemberSelection::default();
     selection.click(
-        cayenchat_model::names::CaseMapping::Rfc1459,
+        cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
         id,
         &rows,
         0,
         Click::Only,
     );
     assert_eq!(
-        selection.nicknames(cayenchat_model::names::CaseMapping::Rfc1459, id, &rows),
+        selection.nicknames(cayenchat_irc_core::CaseMapping::Rfc1459.rule(), id, &rows),
         ["Me"]
     );
     assert_eq!(
-        selection.anchor_index(cayenchat_model::names::CaseMapping::Rfc1459, id, &rows),
+        selection.anchor_index(cayenchat_irc_core::CaseMapping::Rfc1459.rule(), id, &rows),
         Some(0)
     );
     selection.click(
-        cayenchat_model::names::CaseMapping::Rfc1459,
+        cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
         id,
         &rows,
         2,
         Click::Range,
     );
     assert_eq!(
-        selection.nicknames(cayenchat_model::names::CaseMapping::Rfc1459, id, &rows),
+        selection.nicknames(cayenchat_irc_core::CaseMapping::Rfc1459.rule(), id, &rows),
         ["Me", "Alice", "Bob"]
     );
     selection.click(
-        cayenchat_model::names::CaseMapping::Rfc1459,
+        cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
         id,
         &rows,
         3,
         Click::Only,
     );
     assert_eq!(
-        selection.nicknames(cayenchat_model::names::CaseMapping::Rfc1459, id, &rows),
+        selection.nicknames(cayenchat_irc_core::CaseMapping::Rfc1459.rule(), id, &rows),
         ["Carol"]
     );
     assert_eq!(
-        selection.anchor_index(cayenchat_model::names::CaseMapping::Rfc1459, id, &rows),
+        selection.anchor_index(cayenchat_irc_core::CaseMapping::Rfc1459.rule(), id, &rows),
         Some(3)
     );
 }
@@ -178,7 +182,7 @@ fn private_lists_us_then_the_peer() {
     let conversation = private("Alice");
     assert_eq!(
         conversation_participants(
-            cayenchat_model::names::CaseMapping::Rfc1459,
+            cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
             &conversation,
             Some("me")
         )
@@ -192,7 +196,7 @@ fn private_follows_nick_changes() {
     let mut conversation = private("Alice");
     assert_eq!(
         conversation_participants(
-            cayenchat_model::names::CaseMapping::Rfc1459,
+            cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
             &conversation,
             Some("me2")
         )
@@ -202,7 +206,7 @@ fn private_follows_nick_changes() {
     conversation.name = "Alice_".to_owned();
     assert_eq!(
         conversation_participants(
-            cayenchat_model::names::CaseMapping::Rfc1459,
+            cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
             &conversation,
             Some("me2")
         )
@@ -216,7 +220,7 @@ fn private_without_own_nickname_lists_the_peer() {
     let conversation = private("Alice");
     assert_eq!(
         conversation_participants(
-            cayenchat_model::names::CaseMapping::Rfc1459,
+            cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
             &conversation,
             None
         )
@@ -230,7 +234,7 @@ fn private_with_same_nickname_ignoring_case_is_one_row() {
     let conversation = private("Me");
     assert_eq!(
         conversation_participants(
-            cayenchat_model::names::CaseMapping::Rfc1459,
+            cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
             &conversation,
             Some("mE")
         )

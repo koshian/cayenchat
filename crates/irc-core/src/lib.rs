@@ -4,6 +4,7 @@
 mod accounts;
 mod avatar_mask;
 mod cap;
+mod casemap;
 mod chanmodes;
 mod charsets;
 mod ctcp;
@@ -28,6 +29,7 @@ mod transport;
 
 pub use avatar_mask::{MAX_REMEMBERED_MASKS, PeerAvatarCache};
 pub use cap::Ircv3Options;
+pub use casemap::CaseMapping;
 pub use charsets::{ChannelEncoding, CharRefMode};
 pub use ecdsa::{
     KeyError, SecretText, generate as generate_sasl_key, import_pem as import_sasl_key_pem,
@@ -57,7 +59,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use cayenchat_model::{Member, names::CaseMapping};
+use cayenchat_model::{Member, names::NameRule};
 use charsets::ChannelCharsets;
 use futures_util::StreamExt;
 /// Anything sent to these is hidden and keeps its characters; the line codec
@@ -124,6 +126,8 @@ const MAX_PENDING_WHOIS: usize = 32;
 const MAX_WHOIS_ITEMS: usize = 512;
 /// Total WHOIS channel-entry bytes retained in unfinished replies per connection.
 const MAX_WHOIS_CHANNEL_BYTES: usize = 256 * 1024;
+/// Total bytes of `WhoisInfo::extra` kept in unfinished replies per connection.
+const MAX_WHOIS_EXTRA_BYTES: usize = 256 * 1024;
 /// The realname sent in `USER` when none is configured; with a shared peer
 /// avatar it starts with KVIrc's avatar mark.
 const REALNAME: &str = "CayenChat";
@@ -939,9 +943,10 @@ pub enum Event {
     Registered {
         nickname: String,
     },
-    /// The server advertised how it compares channel names. Until then (and
-    /// on each new connection) RFC 1459 applies.
-    CaseMapping(CaseMapping),
+    /// The server advertised how it compares channel names and nicknames.
+    /// Until then (and on each new connection) [`CaseMapping::default`]'s
+    /// rule applies.
+    NameRule(NameRule),
     /// Current connection's advertised file upload endpoint, or `None` when withdrawn.
     FileHost(Option<String>),
     Joined {
@@ -953,12 +958,13 @@ pub enum Event {
     JoinedReplayed {
         channel: String,
     },
-    /// The mode letters set on a joined channel, in the order learned: from
-    /// `RPL_CHANNELMODEIS` after our join, then kept current by `MODE`.
-    /// Arguments (key, limit) and member or list modes are not included.
+    /// The modes set on a joined channel: from `RPL_CHANNELMODEIS` after our
+    /// join, then kept current by `MODE`. `label` is what to show (`+nt`,
+    /// the letters in the order learned; empty when none is set). Arguments
+    /// (key, limit) and member or list modes are not included.
     ChannelModes {
         channel: String,
-        flags: String,
+        label: String,
     },
     Parted {
         channel: String,
@@ -4211,7 +4217,7 @@ impl Worker {
             if let Some(peers) = self.peers.as_mut() {
                 peers.rekey(announced);
             }
-            self.emit(Event::CaseMapping(announced)).await?;
+            self.emit(Event::NameRule(announced.rule())).await?;
         }
         if prefix_changed {
             // One channel at a time: its list, then what the regain logic
@@ -4766,7 +4772,10 @@ impl Worker {
                 &self.isupport,
                 self.replay.in_history_batch(message),
             )
-            .map(|(channel, flags)| Event::ChannelModes { channel, flags })
+            .map(|(channel, flags)| Event::ChannelModes {
+                channel,
+                label: chanmodes::label(&flags),
+            })
             .into_iter()
             .collect()
     }
@@ -5137,7 +5146,10 @@ impl RosterTracker {
 #[derive(Default)]
 struct WhoisCollector {
     pending: HashMap<String, WhoisInfo>,
+    /// Bytes of channel entries held by `pending`.
     channel_bytes: usize,
+    /// Bytes of `extra` held by `pending`.
+    extra_bytes: usize,
 }
 
 impl WhoisCollector {
@@ -5151,19 +5163,18 @@ impl WhoisCollector {
         let key = nickname.to_lowercase();
         let arg = |index: usize| args.get(index).filter(|value| !value.is_empty()).cloned();
         if code == 318 {
-            if let Some(info) = self.pending.remove(&key) {
-                self.channel_bytes = self.channel_bytes.saturating_sub(
-                    info.channels
-                        .iter()
-                        .map(|channel| channel.entry.len())
-                        .sum(),
-                );
-                return Some(info);
-            }
-            return Some(WhoisInfo {
+            let info = self.pending.remove(&key).unwrap_or_else(|| WhoisInfo {
                 nickname: nickname.clone(),
                 ..Default::default()
             });
+            self.channel_bytes = self.channel_bytes.saturating_sub(
+                info.channels
+                    .iter()
+                    .map(|channel| channel.entry.len())
+                    .sum(),
+            );
+            self.extra_bytes -= info.extra.iter().map(String::len).sum::<usize>();
+            return Some(info);
         }
         // RPL_AWAY also answers PRIVMSG, so it only joins a WHOIS in progress.
         if code == 301 {
@@ -5219,7 +5230,13 @@ impl WhoisCollector {
                 }
             }
             330 => info.account = arg(2),
-            _ if info.extra.len() < MAX_WHOIS_ITEMS => info.extra.push(args[2..].join(" ")),
+            _ if info.extra.len() < MAX_WHOIS_ITEMS => {
+                let line = args[2..].join(" ");
+                if line.len() <= MAX_WHOIS_EXTRA_BYTES.saturating_sub(self.extra_bytes) {
+                    self.extra_bytes += line.len();
+                    info.extra.push(line);
+                }
+            }
             _ => {}
         }
         None

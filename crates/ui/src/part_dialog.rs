@@ -73,7 +73,7 @@ impl ChatWindow {
         if self.registered_connection(network).is_err() {
             return;
         }
-        let folded = self.state.casemapping(network).fold(&name);
+        let folded = self.state.name_rule(network).fold(&name);
         let Some(session) = self.sessions.get_mut(&network) else {
             return;
         };
@@ -87,7 +87,7 @@ impl ChatWindow {
             } else if let Err(error) = self.send_part(network, &name, None) {
                 self.raise_error(Some(network), error, notices::Origin::User, cx);
             }
-        } else if !session.pending_joins.contains(&folded) {
+        } else if !self.state.join_expected(network, &name) {
             self.join_or_part(network, &name, true, cx);
         }
     }
@@ -212,7 +212,7 @@ impl ChatWindow {
     ) -> Result<(), String> {
         self.registered_connection(network)
             .and_then(|connection| connection.part_channel(channel, reason))?;
-        let folded = self.state.casemapping(network).fold(channel);
+        let folded = self.state.name_rule(network).fold(channel);
         if let Some(session) = self.sessions.get_mut(&network) {
             expire_pending(&mut session.pending_parts);
             if session.pending_parts.len() >= PENDING_PARTS_LIMIT {

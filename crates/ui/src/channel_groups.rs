@@ -8,7 +8,7 @@
 //! stay with its real server.
 
 use crate::localization::Key;
-use cayenchat_app::{GroupId, GroupMember, GroupSpec, HeadingMarks, Parent};
+use cayenchat_app::{Command, GroupId, GroupMember, GroupSpec, HeadingMarks, Parent};
 use cayenchat_model::{ConversationId, NetworkId, display};
 use cayenchat_storage::order::{StoredGroup, StoredMember};
 use gpui::{prelude::*, *};
@@ -118,9 +118,13 @@ impl ChatWindow {
 
     pub(crate) fn toggle_group(&mut self, id: GroupId, cx: &mut Context<Self>) {
         let collapsed = self.state.group(id).is_some_and(|group| group.collapsed);
-        if self.state.set_group_collapsed(id, !collapsed) {
-            self.save_channel_layout(None, cx);
-        }
+        self.run_command(
+            Command::SetGroupCollapsed {
+                id,
+                collapsed: !collapsed,
+            },
+            cx,
+        );
     }
 
     /// Whether the user folded the channels of `network` away (#866).
@@ -167,7 +171,11 @@ impl ChatWindow {
         let mut changed = false;
         let groups: Vec<GroupId> = self.state.groups().iter().map(|g| g.id).collect();
         for id in groups {
-            changed |= self.state.set_group_collapsed(id, collapsed);
+            // The layout is saved once below, not for each effect.
+            changed |= !self
+                .state
+                .dispatch(Command::SetGroupCollapsed { id, collapsed })
+                .is_empty();
         }
         let profiles: Vec<String> = self
             .sessions
@@ -191,9 +199,13 @@ impl ChatWindow {
         let Some(menu) = self.channel_menu.take() else {
             return;
         };
-        if self.state.move_to_group(menu.conversation, group, None) {
-            self.save_channel_layout(Some(menu.network), cx);
-        }
+        self.run_command(
+            Command::MoveToGroup {
+                id: menu.conversation,
+                group,
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -201,9 +213,7 @@ impl ChatWindow {
         let Some(menu) = self.channel_menu.take() else {
             return;
         };
-        if self.state.return_to_server(menu.conversation) {
-            self.save_channel_layout(Some(menu.network), cx);
-        }
+        self.run_command(Command::ReturnToServer(menu.conversation), cx);
         cx.notify();
     }
 
@@ -215,9 +225,13 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.drop_heading = None;
-        if self.state.move_to_group(dragged.id, group, None) {
-            self.save_channel_layout(Some(dragged.network), cx);
-        }
+        self.run_command(
+            Command::MoveToGroup {
+                id: dragged.id,
+                group,
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -229,8 +243,8 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.drop_heading = None;
-        if dragged.network == server && self.state.return_to_server(dragged.id) {
-            self.save_channel_layout(Some(server), cx);
+        if dragged.network == server {
+            self.run_command(Command::ReturnToServer(dragged.id), cx);
         }
         cx.notify();
     }
@@ -313,24 +327,17 @@ impl ChatWindow {
             return;
         }
         let text = edit.input.read(cx).text().to_owned();
-        let done = match edit.target {
-            GroupEditTarget::New(conversation) => match self.state.create_group(&text) {
-                Some(group) => {
-                    let network = self.state.conversation(conversation).map(|c| c.network);
-                    self.state.move_to_group(conversation, group, None);
-                    self.save_channel_layout(network, cx);
-                    true
-                }
-                None => false,
+        let command = match edit.target {
+            GroupEditTarget::New(conversation) => Command::CreateGroup {
+                name: &text,
+                first: conversation,
             },
-            GroupEditTarget::Rename(group) => {
-                let renamed = self.state.rename_group(group, &text);
-                if renamed {
-                    self.save_channel_layout(None, cx);
-                }
-                renamed
-            }
+            GroupEditTarget::Rename(group) => Command::RenameGroup {
+                id: group,
+                name: &text,
+            },
         };
+        let done = self.run_command(command, cx);
         if done {
             self.group_edit = None;
             self.focus_draft(window, cx);
@@ -389,9 +396,7 @@ impl ChatWindow {
             menu.confirming = true;
         } else {
             self.group_menu = None;
-            if self.state.delete_group(group) {
-                self.save_channel_layout(None, cx);
-            }
+            self.run_command(Command::DeleteGroup(group), cx);
         }
         cx.notify();
     }

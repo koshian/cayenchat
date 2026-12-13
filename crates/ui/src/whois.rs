@@ -5,7 +5,7 @@ use crate::{
     os_text::WindowOsText,
 };
 use cayenchat_irc_core::WhoisInfo;
-use cayenchat_model::{NetworkId, display, names::CaseMapping};
+use cayenchat_model::{NetworkId, display, names::NameRule};
 use gpui::{prelude::*, *};
 use std::{collections::HashSet, sync::Arc};
 
@@ -22,7 +22,7 @@ pub fn avatar_pixels(scale_factor: f32) -> u32 {
 /// mapping so a WHOIS entry matches however the server cases it.
 #[derive(Clone, Default, PartialEq)]
 pub struct JoinedChannels {
-    pub mapping: CaseMapping,
+    pub mapping: NameRule,
     pub names: HashSet<String>,
 }
 

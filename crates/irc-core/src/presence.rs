@@ -15,7 +15,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cayenchat_model::{Member, names::CaseMapping};
+use crate::CaseMapping;
+use cayenchat_model::Member;
 use irc_proto::{Command as IrcCommand, Message as IrcMessage};
 
 use crate::text::nickname_key;

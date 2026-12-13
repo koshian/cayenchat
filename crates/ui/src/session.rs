@@ -11,9 +11,9 @@ use std::{
     time::Instant,
 };
 
-use cayenchat_app::{AppState, Kind, Selection, own_avatar::OwnAvatar};
+use cayenchat_app::{AppState, own_avatar::OwnAvatar};
 use cayenchat_irc_core::{Connection, ConnectionConfig};
-use cayenchat_model::{ConversationId, NetworkId};
+use cayenchat_model::NetworkId;
 use cayenchat_storage::Secret;
 
 /// A connection stage note as written to the server log: the time since the
@@ -24,17 +24,6 @@ pub(crate) fn stage_line(elapsed: Option<std::time::Duration>, text: &str) -> St
         Some(elapsed) => format!("[{:.1}s] {text}", elapsed.as_secs_f32()),
         None => text.to_owned(),
     }
-}
-
-/// What a typed `/join` waits for before it selects a channel. Only the
-/// user's own `/join` creates one; auto-joins, rejoins and replayed history
-/// never do.
-pub struct JoinSwitch {
-    /// Case-folded channels still waiting for our JOIN.
-    pub channels: HashSet<String>,
-    /// The selection this request left or set. Anything else means the user
-    /// chose a view meanwhile, which a join must not override.
-    pub expected: Selection,
 }
 
 pub struct ServerSession {
@@ -67,15 +56,9 @@ pub struct ServerSession {
     pub retry_attempt: usize,
     /// Invalidates scheduled retries.
     pub retry_token: u64,
-    pub own_nickname: Option<String>,
     /// Lowercase nicknames this client asked WHOIS for; replies requested by
     /// other clients sharing a bouncer only reach the server log.
     pub pending_whois: HashSet<String>,
-    /// Case-folded channels this client asked to join and has no answer for
-    /// yet, bounded, so a refusal of a new channel can be shown.
-    pub pending_joins: HashSet<String>,
-    /// A typed `/join` whose successful channels get selected (#611).
-    pub join_switch: Option<JoinSwitch>,
     /// Case-folded channels this client sent PART for and has no answer to
     /// yet, with when; bounded and expiring (see `part_dialog`).
     pub pending_parts: HashMap<String, Instant>,
@@ -119,14 +102,15 @@ pub struct ServerSession {
     pub filehost: Option<String>,
     /// CTCP AVATAR on the current connection.
     pub peer_avatars: PeerAvatarConnection,
-    /// Our messages waiting for the server's echo (`echo-message`), by the
-    /// connection's id: the conversation, the line's sequence and
-    /// its kind. The connection bounds what it tracks.
-    pub pending_sends: HashMap<u64, (ConversationId, u64, Kind)>,
-    /// Services account and real name of the users we share a channel with,
-    /// as the connection reports them (`Event::UserAccount`), by
-    /// casemapped nickname. The connection bounds it and reports removals.
-    pub user_accounts: HashMap<String, (Option<String>, Option<String>)>,
+}
+
+/// The application's record of what `network`'s events depend on.
+#[cfg(test)]
+pub(crate) fn app_session(
+    state: &AppState,
+    network: NetworkId,
+) -> cayenchat_app::events::NetworkSession {
+    state.session(network).cloned().unwrap_or_default()
 }
 
 /// How the current connection exchanges avatars with other clients: what
@@ -154,10 +138,7 @@ impl ServerSession {
             retry_pending: false,
             retry_attempt: 0,
             retry_token: 0,
-            own_nickname: None,
             pending_whois: HashSet::new(),
-            pending_joins: HashSet::new(),
-            join_switch: None,
             pending_parts: HashMap::new(),
             key_joins: Vec::new(),
             connection_started: None,
@@ -172,15 +153,11 @@ impl ServerSession {
             metadata_requested: false,
             filehost: None,
             peer_avatars: PeerAvatarConnection::default(),
-            pending_sends: HashMap::new(),
-            user_accounts: HashMap::new(),
         }
     }
 
     /// Records what a connection starting with `config` asked for.
     pub fn connection_starting(&mut self, config: &ConnectionConfig) {
-        self.pending_sends.clear();
-        self.user_accounts.clear();
         self.filehost = None;
         self.metadata_requested = config.ircv3.metadata;
         self.peer_avatars = PeerAvatarConnection {

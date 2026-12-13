@@ -7,7 +7,7 @@
 use crate::localization::Key;
 use cayenchat_storage::Language;
 use gpui::{prelude::*, *};
-use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
+use gpui_component::setting::{SettingField, SettingItem, SettingPage};
 
 use crate::{
     ExportSettings, ImportSettings, SettingsTab, SettingsWindow, autostart, settings_items,
@@ -81,7 +81,7 @@ impl SettingsWindow {
                         |this, _, cx| this.settings_transfer_buttons(cx).into_any_element(),
                     )],
                 ),
-                SettingGroup::new().item(crate::settings_kit::footer_item(
+                crate::settings_kit::Group::untitled(crate::settings_kit::footer_item(
                     this,
                     SettingsTab::Application,
                 )),

@@ -14,7 +14,7 @@ use std::{
 };
 
 use cayenchat_app::Kind as MessageKind;
-use cayenchat_irc_core::{ChannelActivityKind, text::strip_formatting};
+use cayenchat_irc_core::text::strip_formatting;
 use cayenchat_model::NetworkId;
 use cayenchat_storage::{
     ConversationLog,
@@ -118,7 +118,7 @@ impl ConversationLogs {
         }
     }
 
-    fn wants(&self, scope: Scope) -> bool {
+    pub(crate) fn wants(&self, scope: Scope) -> bool {
         self.logger.is_some()
             && match scope {
                 Scope::Channel => self.options.channels,
@@ -192,11 +192,10 @@ impl ChatWindow {
             return None;
         }
         let conversation = match scope {
-            Scope::Channel => self.state.casemapping(network).fold(conversation),
-            Scope::Private => cayenchat_irc_core::text::nickname_key(
-                self.state.casemapping(network),
-                conversation,
-            ),
+            Scope::Channel => self.state.name_rule(network).fold(conversation),
+            Scope::Private => {
+                cayenchat_irc_core::text::nickname_key(self.state.name_rule(network), conversation)
+            }
         };
         Some(Record {
             time: received_time(time, SystemTime::now()),
@@ -242,82 +241,9 @@ impl ChatWindow {
         if !self.conversation_logs.wants(Scope::Channel) {
             return;
         }
-        let Some(own) = self.own_nickname(network) else {
-            return;
-        };
-        for conversation in self.state.conversations() {
-            if conversation.network == network
-                && !conversation.is_private()
-                && self.state.is_active_channel(conversation.id)
-            {
-                self.log_event(
-                    network,
-                    Scope::Channel,
-                    &conversation.name,
-                    Kind::Quit,
-                    own,
-                    reason,
-                    None,
-                );
-            }
+        for line in self.state.own_quit_lines(network, reason) {
+            self.write_log_line(network, line);
         }
-    }
-
-    /// Someone joined, left, was kicked… in a channel we have, or had a
-    /// operator or voice (`+o`, `-v`) changed. Other modes, replayed ones and
-    /// refused joins are not logged.
-    pub(crate) fn log_channel_activity(
-        &self,
-        network: NetworkId,
-        channel: &str,
-        actor: &str,
-        kind: &ChannelActivityKind,
-        time: Option<SystemTime>,
-    ) {
-        if !self.conversation_logs.wants(Scope::Channel)
-            || self.state.channel_id(network, channel).is_none()
-        {
-            return;
-        }
-        let detail = |reason: &Option<String>| reason.clone().unwrap_or_default();
-        let (kind, nick, body) = match kind {
-            ChannelActivityKind::Joined { .. } => (Kind::Join, actor, String::new()),
-            ChannelActivityKind::Left { reason } => (Kind::Part, actor, detail(reason)),
-            ChannelActivityKind::Quit { reason } => (Kind::Quit, actor, detail(reason)),
-            ChannelActivityKind::NickChanged { to } => (Kind::Nick, actor, to.clone()),
-            ChannelActivityKind::Kicked { target, reason, .. } => {
-                let body = match reason.as_deref().filter(|reason| !reason.is_empty()) {
-                    Some(reason) => format!("{target} {reason}"),
-                    None => target.clone(),
-                };
-                (Kind::Kick, actor, body)
-            }
-            ChannelActivityKind::ModeChanged {
-                privileges,
-                replayed,
-                ..
-            } => {
-                if *replayed {
-                    return;
-                }
-                for change in privileges {
-                    let sign = if change.granted { '+' } else { '-' };
-                    let body = format!("{sign}{} {}", change.mode, change.target);
-                    self.log_event(
-                        network,
-                        Scope::Channel,
-                        channel,
-                        Kind::Mode,
-                        actor,
-                        &body,
-                        time,
-                    );
-                }
-                return;
-            }
-            ChannelActivityKind::JoinFailed { .. } => return,
-        };
-        self.log_event(network, Scope::Channel, channel, kind, nick, &body, time);
     }
 
     /// The record for a message, an ACTION or a NOTICE; `text` is what the

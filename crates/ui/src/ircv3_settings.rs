@@ -22,7 +22,7 @@ use cayenchat_model::attachment::{Attachment, AttachmentError, AttachmentSource}
 use cayenchat_storage::{Ircv3Preferences, ServerProfile, Settings, TextEncoding};
 use cayenchat_upload::ExternalUploader;
 use gpui::{prelude::*, *};
-use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage};
+use gpui_component::setting::{SettingField, SettingItem, SettingPage};
 
 use crate::os_text::WindowOsText;
 
@@ -35,7 +35,7 @@ use crate::{
     input,
     session::PeerAvatarConnection,
     settings_items::TEXT_FIELD_WIDTH,
-    settings_kit::{EnglishSearch as _, element_item, field_item, group, page},
+    settings_kit::{EnglishSearch as _, Group, element_item, field_item, group, page},
     settings_theme::{self, switch_field},
     tooltip::TextTooltip,
 };
@@ -155,7 +155,7 @@ impl SettingsWindow {
                 None,
                 self.own_avatar_items(profile, this, cx),
             ));
-            groups.push(SettingGroup::new().item(self.ircv3_footer(this)));
+            groups.push(Group::untitled(self.ircv3_footer(this)));
         }
         page(title, groups, cx)
     }
@@ -1105,8 +1105,8 @@ impl ChatWindow {
             return OwnAvatarStatus::default();
         };
         let session = &self.sessions[&network];
-        let connected = session.irc.is_some()
-            && self.state.status(network) == Some(&ConnectionStatus::Registered);
+        let connected =
+            session.irc.is_some() && self.state.status(network) == Some(&ConnectionStatus::Online);
         let own = &session.own_avatar;
         OwnAvatarStatus {
             connected,
@@ -1129,7 +1129,7 @@ impl ChatWindow {
         let network = self
             .network_of_profile(profile_id)
             .ok_or(Key::Ircv3AvatarUnavailable)?;
-        let registered = self.state.status(network) == Some(&ConnectionStatus::Registered);
+        let registered = self.state.status(network) == Some(&ConnectionStatus::Online);
         let session = self
             .sessions
             .get_mut(&network)

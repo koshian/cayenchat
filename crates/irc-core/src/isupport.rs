@@ -9,7 +9,8 @@
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use cayenchat_model::{Member, names::CaseMapping};
+use crate::CaseMapping;
+use cayenchat_model::Member;
 use irc_proto::Message;
 use irc_proto::mode::{ChannelMode, Mode};
 

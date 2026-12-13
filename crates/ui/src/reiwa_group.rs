@@ -6,7 +6,7 @@
 //! just above, so older history inserted anywhere, a trimmed head or a
 //! confirmed echo changes it without any bookkeeping.
 
-use cayenchat_model::{Message, Timestamp, names::CaseMapping};
+use cayenchat_model::{Message, Timestamp, names::NameRule};
 use jiff::civil::Date;
 
 /// The calendar day of `at` in the zone the shown times use, so messages on
@@ -40,8 +40,8 @@ fn groupable(message: &Message) -> bool {
 
 /// The lead of `message`, which is shown right below `above` (`None` for the
 /// first line). Both are lines of one conversation of one network, whose
-/// case mapping compares the nicknames.
-pub fn lead(above: Option<&Message>, message: &Message, mapping: CaseMapping) -> Lead {
+/// name rule compares the nicknames.
+pub fn lead(above: Option<&Message>, message: &Message, mapping: NameRule) -> Lead {
     let Some(above) = above else {
         return Lead::Header;
     };
@@ -67,6 +67,7 @@ pub fn lead(above: Option<&Message>, message: &Message, mapping: CaseMapping) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cayenchat_irc_core::CaseMapping;
     use cayenchat_model::TimeOfDay;
 
     /// 2026-10-`day` `hour`:`minute` in the local zone, as epoch milliseconds.
@@ -99,7 +100,7 @@ mod tests {
         }
     }
 
-    const MAP: CaseMapping = CaseMapping::Rfc1459;
+    const MAP: NameRule = CaseMapping::Rfc1459.rule();
 
     #[test]
     fn a_speaker_continues_in_the_same_or_another_minute() {
@@ -115,7 +116,7 @@ mod tests {
         let first = said("a[b", 1, 10);
         assert_eq!(lead(Some(&first), &said("A{B", 1, 10), MAP), Lead::Text);
         assert_eq!(
-            lead(Some(&first), &said("A{B", 1, 10), CaseMapping::Ascii),
+            lead(Some(&first), &said("A{B", 1, 10), CaseMapping::Ascii.rule()),
             Lead::Header
         );
     }

@@ -1,5 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
+use super::test_rules::{ASCII, BRACKETS, TILDE};
 use super::*;
+
+/// Jumps to the next notified line and returns the line to show.
+fn jump(state: &mut AppState) -> Option<(ConversationId, u64)> {
+    state
+        .dispatch(Command::NextNotifiedMessage)
+        .into_iter()
+        .find_map(|effect| match effect {
+            commands::Effect::Reveal {
+                conversation,
+                sequence,
+            } => Some((conversation, sequence)),
+            _ => None,
+        })
+}
 
 /// One network (ID 1) with the given channels, connecting.
 fn live_state(host: String, channels: Vec<String>) -> AppState {
@@ -7,9 +22,33 @@ fn live_state(host: String, channels: Vec<String>) -> AppState {
         id: NetworkId(1),
         name: host,
         channels,
+        name_rule: TILDE,
     }]);
     state.set_status(NetworkId(1), ConnectionStatus::Connecting);
     state
+}
+
+#[test]
+fn connection_stages_and_the_mode_label_are_published_while_they_hold() {
+    let network = NetworkId(1);
+    let mut state = live_state("Libera".into(), vec!["#a".into()]);
+    state.set_status(network, ConnectionStatus::SigningIn);
+    assert_eq!(state.status(network), Some(&ConnectionStatus::SigningIn));
+    assert!(!state.is_online(network));
+
+    state.set_status(network, ConnectionStatus::Online);
+    assert!(state.is_online(network));
+    state.joined_channel(network, "#a");
+    let id = state.channel_id(network, "#a").unwrap();
+    let label = |state: &AppState| state.conversation(id).unwrap().mode_label.clone();
+    // Unknown until the source states it; the text is kept as given.
+    assert_eq!(label(&state), None);
+    state.set_channel_mode_label(network, "#a", "+nt");
+    assert_eq!(label(&state).as_deref(), Some("+nt"));
+
+    state.set_status(network, ConnectionStatus::Disconnected("gone".into()));
+    assert!(!state.is_online(network));
+    assert_eq!(label(&state), None);
 }
 
 /// Two networks with two channels each (conversation IDs 1 to 4), every
@@ -21,11 +60,13 @@ fn mock() -> AppState {
             id: NetworkId(1),
             name: "Libera".into(),
             channels: vec!["#general".into(), "#rust".into()],
+            name_rule: TILDE,
         },
         NetworkConfig {
             id: NetworkId(2),
             name: "Local friends".into(),
             channels: vec!["#general".into(), "#random".into()],
+            name_rule: TILDE,
         },
     ]);
     for (network, name, text) in [
@@ -247,7 +288,7 @@ fn live_events_update_channel_roster_unread_and_connection_state() {
         state.status(NetworkId(1)),
         Some(&ConnectionStatus::Connecting)
     );
-    state.set_status(NetworkId(1), ConnectionStatus::Registered);
+    state.set_status(NetworkId(1), ConnectionStatus::Online);
     state.joined_channel(NetworkId(1), "#two");
     state.set_members(NetworkId(1), "#two", roster(&["@alice"]));
     state.append_channel_message(
@@ -433,8 +474,7 @@ fn channels_are_found_under_irc_case_mapping() {
         state
             .conversations()
             .iter()
-            .filter(|c| c.network == NetworkId(1)
-                && cayenchat_model::names::CaseMapping::Rfc1459.same(&c.name, "#foo[1]"))
+            .filter(|c| c.network == NetworkId(1) && TILDE.same(&c.name, "#foo[1]"))
             .count(),
         1
     );
@@ -442,13 +482,12 @@ fn channels_are_found_under_irc_case_mapping() {
     assert_eq!(state.channel_id(NetworkId(1), "#foo[1]"), None);
 }
 
-/// A server that advertises another `CASEMAPPING` keeps the channels
-/// RFC 1459 would merge apart, per network, and the mapping is forgotten
-/// when the network is reset.
+/// A network that states another name rule keeps the channels the first
+/// rule would merge apart, per network.
 #[test]
-fn advertised_casemapping_keeps_distinct_channels_apart() {
+fn a_changed_name_rule_keeps_distinct_channels_apart() {
     let mut state = two_networks();
-    state.set_casemapping(NetworkId(1), CaseMapping::Ascii);
+    state.set_name_rule(NetworkId(1), ASCII);
     state.joined_channel(NetworkId(1), "#foo[1]");
     state.joined_channel(NetworkId(1), "#foo{1}");
     state.joined_channel(NetworkId(2), "#foo[1]");
@@ -456,7 +495,7 @@ fn advertised_casemapping_keeps_distinct_channels_apart() {
     let square = state.channel_id(NetworkId(1), "#FOO[1]").unwrap();
     let curly = state.channel_id(NetworkId(1), "#Foo{1}").unwrap();
     assert_ne!(square, curly);
-    // Another network still uses the default mapping.
+    // Another network keeps the rule it was configured with.
     assert_eq!(
         state.channel_id(NetworkId(2), "#foo[1]"),
         state.channel_id(NetworkId(2), "#foo{1}")
@@ -480,8 +519,8 @@ fn advertised_casemapping_keeps_distinct_channels_apart() {
     };
     assert_eq!((messages(square), messages(curly)), (0, 1));
 
-    // Strict RFC 1459 merges brackets but not `~` and `^`.
-    state.set_casemapping(NetworkId(1), CaseMapping::Rfc1459Strict);
+    // A rule that pairs brackets merges those, but not `~` and `^`.
+    state.set_name_rule(NetworkId(1), BRACKETS);
     assert_eq!(
         state.channel_id(NetworkId(1), "#foo[1]"),
         state.channel_id(NetworkId(1), "#foo{1}")
@@ -493,8 +532,35 @@ fn advertised_casemapping_keeps_distinct_channels_apart() {
         state.channel_id(NetworkId(1), "#t^")
     );
 
+    // The rule is the backend's: a fresh session leaves it until it says.
     state.reset_network(NetworkId(1), vec!["#x".into()]);
-    assert_eq!(state.casemapping(NetworkId(1)), CaseMapping::default());
+    assert_eq!(state.name_rule(NetworkId(1)), BRACKETS);
+}
+
+/// Under an exact rule names differing only in case are two channels and two
+/// peers, each selectable on its own.
+#[test]
+fn an_exact_name_rule_selects_names_differing_in_case_separately() {
+    let network = NetworkId(1);
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: network,
+        name: "one.example".into(),
+        channels: vec!["#Room".into(), "#room".into()],
+        name_rule: NameRule::EXACT,
+    }]);
+    let upper = state.channel_id(network, "#Room").unwrap();
+    let lower = state.channel_id(network, "#room").unwrap();
+    assert_ne!(upper, lower);
+    assert_eq!(state.channel_id(network, "#ROOM"), None);
+    for id in [lower, upper] {
+        state.dispatch(Command::SelectChannel(id));
+        assert_eq!(state.selection(), Selection::Channel(id));
+    }
+
+    // Stating the same rule again keeps them apart.
+    state.set_name_rule(network, NameRule::EXACT);
+    assert_eq!(state.channel_id(network, "#Room"), Some(upper));
+    assert_eq!(state.channel_id(network, "#room"), Some(lower));
 }
 
 /// Configured channels exist before the server advertises its mapping;
@@ -506,18 +572,19 @@ fn configured_channels_are_not_merged_before_the_mapping_is_known() {
         id: NetworkId(1),
         name: "one.example".into(),
         channels: channels.iter().map(|name| (*name).into()).collect(),
+        name_rule: TILDE,
     };
     let count = |state: &AppState| state.conversations().len();
     let mut state = AppState::with_networks(vec![configured(&["#foo[1]", "#foo{1}"])]);
     assert_eq!(count(&state), 2);
-    state.set_casemapping(NetworkId(1), CaseMapping::Ascii);
+    state.set_name_rule(NetworkId(1), ASCII);
     let square = state.channel_id(NetworkId(1), "#foo[1]").unwrap();
     let curly = state.channel_id(NetworkId(1), "#foo{1}").unwrap();
     assert_ne!(square, curly);
 
     // An advertised default mapping also re-keys, and both stay listed.
     let mut state = AppState::with_networks(vec![configured(&["#foo[1]", "#foo{1}"])]);
-    state.set_casemapping(NetworkId(1), CaseMapping::Rfc1459);
+    state.set_name_rule(NetworkId(1), TILDE);
     assert_eq!(count(&state), 2);
     assert_eq!(
         state.channel_id(NetworkId(1), "#foo{1}"),
@@ -527,7 +594,7 @@ fn configured_channels_are_not_merged_before_the_mapping_is_known() {
     // A reset keeps them apart as well, and a refused join leaves both.
     state.reset_network(NetworkId(1), vec!["#foo[1]".into(), "#foo{1}".into()]);
     assert_eq!(count(&state), 2);
-    state.set_casemapping(NetworkId(1), CaseMapping::Ascii);
+    state.set_name_rule(NetworkId(1), ASCII);
     assert_ne!(
         state.channel_id(NetworkId(1), "#foo[1]"),
         state.channel_id(NetworkId(1), "#foo{1}")
@@ -540,11 +607,13 @@ fn two_networks() -> AppState {
             id: NetworkId(1),
             name: "one.example".into(),
             channels: vec!["#a".into(), "#b".into()],
+            name_rule: TILDE,
         },
         NetworkConfig {
             id: NetworkId(2),
             name: "two.example".into(),
             channels: vec!["#a".into()],
+            name_rule: TILDE,
         },
     ])
 }
@@ -636,7 +705,7 @@ fn a_parted_channels_place_survives_another_move() {
 #[test]
 fn a_removed_channel_leaves_the_tree_the_order_and_its_group() {
     let mut state = two_networks();
-    state.set_status(NetworkId(1), ConnectionStatus::Registered);
+    state.set_status(NetworkId(1), ConnectionStatus::Online);
     state.joined_channel(NetworkId(1), "#C");
     state.set_channel_order(NetworkId(1), vec!["#c".into(), "#a".into(), "#b".into()]);
     let c = state.channel_id(NetworkId(1), "#c").unwrap();
@@ -795,11 +864,13 @@ fn syncing_networks_adds_renames_reorders_and_removes() {
             id: NetworkId(3),
             name: "three.example".into(),
             channels: vec!["#new".into()],
+            name_rule: TILDE,
         },
         NetworkConfig {
             id: NetworkId(1),
             name: "renamed.example".into(),
             channels: vec!["#ignored-for-existing".into()],
+            name_rule: TILDE,
         },
     ]);
     assert_eq!(removed.len(), 1, "the second network's #a");
@@ -856,6 +927,7 @@ fn no_servers_select_nothing_until_one_is_added() {
         id: NetworkId(1),
         name: "one.example".into(),
         channels: Vec::new(),
+        name_rule: TILDE,
     }]);
     assert_eq!(state.selection(), Selection::Server(NetworkId(1)));
     state.sync_networks(&[]);
@@ -1398,7 +1470,7 @@ fn private(
 #[test]
 fn private_conversations_are_created_once_per_peer_and_network() {
     let mut state = two_networks();
-    state.set_status(NetworkId(1), ConnectionStatus::Registered);
+    state.set_status(NetworkId(1), ConnectionStatus::Online);
     let first = private(&mut state, NetworkId(1), "Bob", "hi").unwrap();
     let again = private(&mut state, NetworkId(1), "bob", "again").unwrap();
     assert_eq!(first, again, "the adapter's folded key decides");
@@ -1562,7 +1634,7 @@ fn renames_follow_the_peer_but_never_merge_conversations() {
 fn private_conversations_end_with_their_session_and_can_be_closed() {
     let mut state = live_state("irc.example".into(), vec!["#a".into()]);
     let network = NetworkId(1);
-    state.set_status(network, ConnectionStatus::Registered);
+    state.set_status(network, ConnectionStatus::Online);
     let bob = private(&mut state, network, "bob", "hi").unwrap();
     state.dispatch(Command::SelectChannel(bob));
     state.set_status(network, ConnectionStatus::Disconnected("gone".into()));
@@ -1570,7 +1642,7 @@ fn private_conversations_end_with_their_session_and_can_be_closed() {
         !state.is_active_channel(bob),
         "cannot send while disconnected"
     );
-    state.set_status(network, ConnectionStatus::Registered);
+    state.set_status(network, ConnectionStatus::Online);
     assert!(state.is_active_channel(bob));
     // Channels cannot be closed this way.
     let channel = state.channel_id(network, "#a").unwrap();
@@ -1782,11 +1854,9 @@ fn history_lines_flagged_for_attention_are_visited_at_their_own_place() {
     let (first, second) = (seq("p401"), seq("p403"));
 
     for expected in [first, second, live] {
-        state.dispatch(Command::NextNotifiedMessage);
-        assert_eq!(state.take_reveal(), Some((id, expected)));
+        assert_eq!(jump(&mut state), Some((id, expected)));
     }
-    state.dispatch(Command::NextNotifiedMessage);
-    assert_eq!(state.take_reveal(), None);
+    assert_eq!(jump(&mut state), None);
 }
 
 #[test]
@@ -2053,7 +2123,7 @@ fn older_pages_wait_for_recent_history_and_skip_private_or_unidentified_logs() {
         meta(Some(9), Some("p9"), Provenance::Live),
         Unread::Leave,
     );
-    state.set_status(network, ConnectionStatus::Registered);
+    state.set_status(network, ConnectionStatus::Online);
     assert!(state.request_older_history(peer).is_none());
 }
 
@@ -2193,7 +2263,7 @@ fn live(state: &mut AppState, text: &str, millis: u64, msgid: Option<&str>) {
 fn cut_off() -> (AppState, NetworkId, ConversationId) {
     let mut state = live_state("irc.example".into(), vec!["#a".into(), "#b".into()]);
     let network = NetworkId(1);
-    state.set_status(network, ConnectionStatus::Registered);
+    state.set_status(network, ConnectionStatus::Online);
     state.set_history_paging(network, true);
     state.joined_channel(network, "#a");
     state.joined_channel(network, "#b");
@@ -2223,7 +2293,7 @@ fn cut_off() -> (AppState, NetworkId, ConversationId) {
 /// The next session rejoins #a, whose JOIN shows up before the missed
 /// lines are asked for.
 fn rejoin(state: &mut AppState, network: NetworkId, paging: bool) {
-    state.set_status(network, ConnectionStatus::Registered);
+    state.set_status(network, ConnectionStatus::Online);
     state.set_history_paging(network, paging);
     state.joined_channel(network, "#a");
     state.append_channel_activity_at(
@@ -2363,7 +2433,7 @@ fn results_of_an_earlier_attempt_are_not_applied_to_a_later_one() {
         Some("m1000")
     );
     // Attempt 2 dies before rejoining: nothing changes.
-    state.set_status(network, ConnectionStatus::Registered);
+    state.set_status(network, ConnectionStatus::Online);
     state.set_history_paging(network, true);
     state.set_status(network, ConnectionStatus::Disconnected("third".into()));
     assert_eq!(state.history_resume(network), resume);
@@ -2520,8 +2590,7 @@ fn notified_lines_are_visited_oldest_first_across_conversations_then_stop() {
 
     let mut visited = Vec::new();
     while state.has_attention() {
-        state.dispatch(Command::NextNotifiedMessage);
-        let (id, sequence) = state.take_reveal().expect("a line to reveal");
+        let (id, sequence) = jump(&mut state).expect("a line to reveal");
         assert_eq!(state.selection(), Selection::Channel(id));
         let text = &state
             .conversation(id)
@@ -2544,9 +2613,8 @@ fn notified_lines_are_visited_oldest_first_across_conversations_then_stop() {
     );
     // Everything was visited: nothing moves, nothing is revealed.
     state.dispatch(Command::SelectChannel(b));
-    state.dispatch(Command::NextNotifiedMessage);
+    assert_eq!(jump(&mut state), None);
     assert_eq!(state.selection(), Selection::Channel(b));
-    assert_eq!(state.take_reveal(), None);
 }
 
 #[test]
@@ -2561,8 +2629,7 @@ fn a_line_is_noted_once_and_the_list_is_bounded() {
         notified(&mut state, "#a", &n.to_string());
     }
     assert_eq!(state.attention.len(), MAX_ATTENTION);
-    state.dispatch(Command::NextNotifiedMessage);
-    let (id, sequence) = state.take_reveal().unwrap();
+    let (id, sequence) = jump(&mut state).unwrap();
     let text = &state
         .conversation(id)
         .unwrap()
@@ -2612,8 +2679,7 @@ fn history_cannot_push_an_unvisited_live_line_out_of_the_full_list() {
     // conversation (history sits before it).
     let mut visited = Vec::new();
     while state.has_attention() {
-        state.dispatch(Command::NextNotifiedMessage);
-        visited.push(state.take_reveal().unwrap());
+        visited.push(jump(&mut state).unwrap());
     }
     assert_eq!(visited.last(), Some(&(id, live)));
     assert!(visited.windows(2).all(|pair| pair[0].1 < pair[1].1));
@@ -2636,8 +2702,7 @@ fn history_cannot_push_an_unvisited_live_line_out_of_the_full_list() {
     lines[0].attention = true;
     state.insert_older_history(id, request.request, lines, false);
     assert_eq!(state.attention.len(), MAX_ATTENTION);
-    state.dispatch(Command::NextNotifiedMessage);
-    let (_, sequence) = state.take_reveal().unwrap();
+    let (_, sequence) = jump(&mut state).unwrap();
     let first = state
         .conversation(id)
         .unwrap()
@@ -2706,9 +2771,8 @@ fn resetting_or_removing_a_network_drops_its_notified_lines() {
 
     state.reset_network(NetworkId(1), vec!["#a".into()]);
     assert_eq!(state.attention.len(), 1);
-    state.dispatch(Command::NextNotifiedMessage);
+    assert!(jump(&mut state).is_some());
     assert_eq!(state.selection(), Selection::Channel(two));
-    assert!(state.take_reveal().is_some());
     assert!(!state.has_attention());
     assert_ne!(one, state.channel_id(NetworkId(1), "#a").unwrap());
 
@@ -2724,8 +2788,7 @@ fn resetting_or_removing_a_network_drops_its_notified_lines() {
     state.note_attention(two_id);
     state.sync_networks(&[]);
     assert!(!state.has_attention());
-    state.dispatch(Command::NextNotifiedMessage);
-    assert_eq!(state.take_reveal(), None);
+    assert_eq!(jump(&mut state), None);
 }
 
 #[test]
@@ -3098,8 +3161,7 @@ fn notified_history_lines_follow_their_line_when_the_block_is_ordered() {
     state.push_history_line(id, newer);
     state.push_history_line(id, timed_line("older", Some(10)));
     state.finish_history_for(id, None);
-    state.dispatch(Command::NextNotifiedMessage);
-    let (revealed, sequence) = state.take_reveal().expect("a notified line");
+    let (revealed, sequence) = jump(&mut state).expect("a notified line");
     assert_eq!(revealed, id);
     let line = state.conversations()[0]
         .messages

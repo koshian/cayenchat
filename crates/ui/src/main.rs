@@ -56,6 +56,7 @@ mod help_command;
 mod image_upload;
 mod input;
 mod input_history;
+mod irc_events;
 mod ircv3_settings;
 mod key_recorder;
 mod list_keys;
@@ -122,15 +123,16 @@ mod window_layout;
 
 use cayenchat_app::{
     AppState, Command, ConnectionStatus, GroupId, HeadingMarks, Kind, LineKey, LineKind,
-    MessageMeta, Missing, MoveTo, NetworkConfig, Parent, Selection, Unread,
+    MessageMeta, MoveTo, NetworkConfig, Parent, Selection,
     attachments::AttachmentFlow,
+    commands::{Effect as CommandEffect, Refusal},
     notifications::{self, BurstLimiter, IncomingMessage, NotificationRules, Trigger},
     own_avatar::OwnAvatar,
     timeline::TimelineLine,
 };
 use cayenchat_irc_core::{
-    ChannelActivityKind, ChannelEncoding, CharRefMode, Connection, ConnectionConfig, Event,
-    HistoryMessage, HistoryResume, Ircv3Options, MemberCommand, MessageReference,
+    CaseMapping, ChannelActivityKind, ChannelEncoding, CharRefMode, Connection, ConnectionConfig,
+    Event, HistoryMessage, HistoryResume, Ircv3Options, MemberCommand, MessageReference,
     OlderHistoryStatus, OpRegainStatus, RealNameFailure, SaslCredentials, WhoisInfo, WireDirection,
     valid_channel,
 };
@@ -322,7 +324,7 @@ fn superseded_rosters(batch: &[Event]) -> std::collections::HashSet<usize> {
                     superseded.insert(index);
                 }
             }
-            Event::CaseMapping(_) | Event::TransportConnected => later.clear(),
+            Event::NameRule(_) | Event::TransportConnected => later.clear(),
             _ => {}
         }
     }
@@ -371,7 +373,7 @@ actions!(
 #[derive(Clone, PartialEq, gpui::Action)]
 #[action(namespace = cayenchat, no_json)]
 struct Navigate {
-    command: Command,
+    command: Command<'static>,
 }
 
 /// The passwords saved for the profile with Save in its settings or in the
@@ -771,7 +773,7 @@ fn forget_removed_profiles(
 /// Fills the account and real name a WHOIS reply lacks from what the
 /// connection tracks; what the server said wins.
 fn complete_whois(
-    mapping: cayenchat_model::names::CaseMapping,
+    mapping: names::NameRule,
     info: &mut WhoisInfo,
     tracked: &std::collections::HashMap<String, (Option<String>, Option<String>)>,
 ) {
@@ -1266,20 +1268,6 @@ struct ChatWindow {
     latest_button_drawn: bool,
 }
 
-/// An incoming channel or private message, as `notify_message` needs it.
-struct ReceivedMessage<'a> {
-    /// `None` for a private message.
-    channel: Option<&'a str>,
-    /// Where it was added; `None` for the server log.
-    conversation: Option<ConversationId>,
-    sender: &'a str,
-    /// The text the conversation shows: an action's own text for a `/me`.
-    text: &'a str,
-    kind: Kind,
-    found: &'a Found,
-    replayed: bool,
-}
-
 /// What an incoming message's text mentions: found once when it arrives, and
 /// shared by the log, the channel tree and notifications.
 #[derive(Default)]
@@ -1552,8 +1540,8 @@ impl ChatWindow {
     fn status_text(&self, status: Option<&ConnectionStatus>) -> String {
         match status {
             Some(ConnectionStatus::Connecting) => self.i18n.text(Key::StatusConnecting),
-            Some(ConnectionStatus::TransportConnected) => self.i18n.text(Key::StatusRegistering),
-            Some(ConnectionStatus::Registered) => self.i18n.text(Key::StatusConnected),
+            Some(ConnectionStatus::SigningIn) => self.i18n.text(Key::StatusRegistering),
+            Some(ConnectionStatus::Online) => self.i18n.text(Key::StatusConnected),
             Some(ConnectionStatus::Disconnected(reason)) => {
                 Self::disconnected_status_text(&self.i18n, reason)
             }
@@ -1617,8 +1605,8 @@ impl ChatWindow {
                 };
                 let name = display::neutralize_bidi_owned(name);
                 // Known, non-empty modes come first; unknown ones are left out.
-                let name = match channel.modes.as_deref() {
-                    Some(modes) if !modes.is_empty() => format!("[+{modes}] {name}"),
+                let name = match channel.mode_label.as_deref() {
+                    Some(label) if !label.is_empty() => format!("[{label}] {name}"),
                     _ => name,
                 };
                 let topic = cayenchat_irc_core::text::strip_formatting(&channel.topic);
@@ -1648,7 +1636,7 @@ impl ChatWindow {
     fn selected_channel_look(&self) -> Option<&ChannelLook> {
         let channel = self.state.selected_channel()?;
         let profile = &self.sessions.get(&channel.network)?.profile_id;
-        let mapping = self.state.casemapping(channel.network);
+        let mapping = self.state.name_rule(channel.network);
         self.appearance
             .channel_look(profile, &channel.name, |a, b| mapping.same(a, b))
     }
@@ -1682,6 +1670,7 @@ impl ChatWindow {
                 id,
                 name: profile.host.clone(),
                 channels: profile.channels(),
+                name_rule: CaseMapping::default().rule(),
             });
         }
         let next_network_id = networks.len() as u32 + 1;
@@ -1985,7 +1974,7 @@ impl ChatWindow {
                     .as_ref()
                     .map(ConnectionConfig::wire_quit_message)
             });
-            let registered = self.state.is_registered(network);
+            let registered = self.state.is_online(network);
             if let Some(connection) = self
                 .sessions
                 .get_mut(&network)
@@ -2107,15 +2096,12 @@ impl ChatWindow {
         }))
     }
 
-    /// Our current nickname on `network`.
     /// Whoever left (or renamed) is no longer chosen, so a later user of that
     /// nickname is not.
-    fn retain_chosen_members(&mut self, network: NetworkId, channel: &str) {
-        if let Some(id) = self.state.channel_id(network, channel)
-            && let Some(conversation) = self.state.conversation(id)
-        {
+    fn retain_chosen_members(&mut self, network: NetworkId, id: ConversationId) {
+        if let Some(conversation) = self.state.conversation(id) {
             self.member_selection.retain_present(
-                self.state.casemapping(network),
+                self.state.name_rule(network),
                 id,
                 &conversation.members,
             );
@@ -2134,16 +2120,13 @@ impl ChatWindow {
             )
     }
 
+    /// Our current nickname on `network`.
     fn own_nickname(&self, network: NetworkId) -> Option<&str> {
-        self.sessions
-            .get(&network)
-            .and_then(|session| session.own_nickname.as_deref())
+        self.state.own_nickname(network)
     }
 
     fn is_own_nickname(&self, network: NetworkId, nickname: &str) -> bool {
-        self.own_nickname(network).is_some_and(|own| {
-            cayenchat_irc_core::text::same_nickname(self.state.casemapping(network), own, nickname)
-        })
+        self.state.is_own_nickname(network, nickname)
     }
 
     /// A right click on `nickname` in a private conversation: nothing is
@@ -2190,7 +2173,7 @@ impl ChatWindow {
     /// (us, then the peer). The peer stays listed after they quit, as long as
     /// the conversation exists.
     fn participants(&self) -> member_selection::Participants<'_> {
-        selected_participants(&self.state, &self.sessions)
+        selected_participants(&self.state)
     }
 
     /// Mentions of our nickname and keywords in an incoming message, looked
@@ -2199,7 +2182,7 @@ impl ChatWindow {
     fn find_mentions(&self, network: NetworkId, sender: &str, body: &str) -> Found {
         use cayenchat_irc_core::text::{mention_ranges, plain_ranges};
 
-        let mapping = self.state.casemapping(network);
+        let mapping = self.state.name_rule(network);
         if self.is_own_nickname(network, sender) {
             return Found::default();
         }
@@ -2243,53 +2226,21 @@ impl ChatWindow {
         }
     }
 
-    /// Shows a desktop notification for an incoming IRC message when the
-    /// rules ask for one and the message is not already in front of the user.
-    fn notify_message(&mut self, network: NetworkId, message: ReceivedMessage) {
+    /// Shows a desktop notification of an incoming message the application
+    /// found worth one, unless too many came at once.
+    fn notify_message(&mut self, trigger: Trigger, received: &cayenchat_app::events::Received) {
         use cayenchat_irc_core::text::strip_formatting;
 
-        let ReceivedMessage {
-            channel,
-            conversation,
-            sender,
-            text,
-            kind,
-            found,
-            replayed,
-        } = message;
-
-        let incoming = IncomingMessage {
-            channel: channel.is_some(),
-            notice: kind.is_notice(),
-            from_self: self.is_own_nickname(network, sender),
-            mentioned: found.mentioned,
-            keyword: found.keyword,
-            replayed,
-        };
-        let Some(trigger) = self.notification_rules.attention(incoming) else {
-            return;
-        };
-        let visible = self.window_active
-            && self.state.selection()
-                == conversation.map_or(Selection::Server(network), Selection::Channel);
-        // Visitable with desktop notifications off; a line in front of the
-        // user needs no visit.
-        if let (Some(conversation), false) = (conversation, visible) {
-            self.state.note_attention(conversation);
-        }
-        // Replayed history is visitable but never shown to the desktop.
-        if !self.notification_rules.enabled || replayed {
+        if !self.notification_burst.allow(Instant::now()) {
             return;
         }
-        let plain = display::neutralize_bidi_owned(if kind.is_action() {
-            format!("* {sender} {}", strip_formatting(text))
+        let sender = &received.sender;
+        let plain = display::neutralize_bidi_owned(if received.kind.is_action() {
+            format!("* {sender} {}", strip_formatting(&received.text))
         } else {
-            strip_formatting(text)
+            strip_formatting(&received.text)
         });
-        if visible || !self.notification_burst.allow(Instant::now()) {
-            return;
-        }
-        let summary = match (trigger, channel) {
+        let summary = match (trigger, &received.channel) {
             (Trigger::Mention | Trigger::Keyword, Some(channel)) => {
                 self.i18n.notification_channel_title(sender, channel)
             }
@@ -2428,18 +2379,18 @@ impl ChatWindow {
     /// The live channel-name rules and UTF8ONLY state for a settings profile.
     /// With no live connection, use ASCII: it does not merge names whose
     /// equivalence cannot be known until the server advertises CASEMAPPING.
-    pub(crate) fn channel_settings_context(&self, profile_id: &str) -> (names::CaseMapping, bool) {
+    pub(crate) fn channel_settings_context(&self, profile_id: &str) -> (names::NameRule, bool) {
         let Some((network, session)) = self
             .sessions
             .iter()
             .find(|(_, session)| session.profile_id == profile_id)
         else {
-            return (names::CaseMapping::Ascii, false);
+            return (CaseMapping::Ascii.rule(), false);
         };
         let Some(connection) = session.irc.as_ref() else {
-            return (names::CaseMapping::Ascii, false);
+            return (CaseMapping::Ascii.rule(), false);
         };
-        (self.state.casemapping(*network), connection.utf8_only())
+        (self.state.name_rule(*network), connection.utf8_only())
     }
 
     /// Gives every network its saved channel order (D041).
@@ -2457,10 +2408,7 @@ impl ChatWindow {
     /// Moves a channel or private conversation within its server's tree
     /// group and remembers the order of channels.
     fn move_conversation(&mut self, id: ConversationId, to: MoveTo, cx: &mut Context<Self>) {
-        let Some(network) = self.state.move_conversation(id, to) else {
-            return;
-        };
-        self.save_channel_layout(Some(network), cx);
+        self.run_command(Command::MoveConversation { id, to }, cx);
     }
 
     /// Moves a server one place up or down the tree by reordering the saved
@@ -2663,6 +2611,7 @@ impl ChatWindow {
                 id,
                 name: profile.host.clone(),
                 channels: profile.channels(),
+                name_rule: CaseMapping::default().rule(),
             });
         }
         for (id, profile) in key_refreshes {
@@ -2835,7 +2784,9 @@ impl ChatWindow {
         session.pending_whois.clear();
         session.connection_started = Some(Instant::now());
         session.watchdog_stage = 0;
-        session.own_nickname = Some(config.nickname.clone());
+        self.state.connection_starting(network);
+        self.state
+            .set_own_nickname(network, config.nickname.clone());
         if self.menus_for(network) {
             self.member_menu = None;
             self.channel_menu = None;
@@ -3328,6 +3279,7 @@ impl ChatWindow {
         session.connection_starting(&config);
         session.connection_started = Some(Instant::now());
         session.watchdog_stage = 0;
+        self.state.connection_starting(network);
         // A dialog from an earlier attempt would act on this connection.
         self.credential_prompts
             .retain(|prompt| prompt.network != network);
@@ -3430,23 +3382,19 @@ impl ChatWindow {
             session
                 .disconnected_at
                 .get_or_insert_with(std::time::SystemTime::now);
-            session.push_diagnostic(&mut self.state, network, format!("Disconnected: {reason}"));
             session.pending_whois.clear();
         }
+        let diagnostic = format!("Disconnected: {reason}");
         let reason = failure_reason::localized(&self.i18n, reason);
-        // Only a lost registered connection marks the conversations; failed
-        // retries would repeat the line in every log.
-        let was_registered = self.state.is_registered(network);
-        if was_registered {
-            self.log_own_quit(network, &reason);
-        }
-        self.state
-            .set_status(network, ConnectionStatus::Disconnected(reason.clone()));
         let message = self.i18n.status_disconnected(&reason);
-        if was_registered {
-            self.state.append_network_activity(network, &message);
-        }
-        self.state.append_server_message(network, message.clone());
+        self.apply_event(
+            network,
+            cayenchat_app::events::Event::Disconnected {
+                diagnostic,
+                reason,
+                line: message.clone(),
+            },
+        );
         // Another server's disconnect is shown in its tree row and log only.
         if announce && self.selected_network_id() == Some(network) {
             self.raise_error(Some(network), message, notices::Origin::Background, cx);
@@ -3492,7 +3440,7 @@ impl ChatWindow {
         let Some(conversation) = self.state.conversation(id) else {
             return Vec::new();
         };
-        let mapping = self.state.casemapping(menu.network);
+        let mapping = self.state.name_rule(menu.network);
         let chosen = self
             .member_selection
             .nicknames(mapping, id, &conversation.members)
@@ -3677,9 +3625,7 @@ impl ChatWindow {
             .get(&network)
             .and_then(|session| session.irc.as_ref())
         {
-            Some(connection)
-                if self.state.status(network) == Some(&ConnectionStatus::Registered) =>
-            {
+            Some(connection) if self.state.status(network) == Some(&ConnectionStatus::Online) => {
                 Ok(connection)
             }
             _ => Err(self.i18n.text(Key::NotConnected)),
@@ -3694,7 +3640,7 @@ impl ChatWindow {
     ) -> Result<(), String> {
         self.registered_connection(network)?
             .send_member_command(nickname, MemberCommand::Whois)?;
-        let key = self.state.casemapping(network).fold(nickname);
+        let key = self.state.name_rule(network).fold(nickname);
         if let Some(session) = self.sessions.get_mut(&network) {
             session.pending_whois.insert(key);
         }
@@ -3752,7 +3698,7 @@ impl ChatWindow {
                         .for_message(
                             *network,
                             &cayenchat_irc_core::text::nickname_key(
-                                self.state.casemapping(*network),
+                                self.state.name_rule(*network),
                                 key,
                             ),
                             u64::MAX,
@@ -3783,7 +3729,7 @@ impl ChatWindow {
     }
 
     fn joined_channels(&self, network: NetworkId) -> JoinedChannels {
-        let mapping = self.state.casemapping(network);
+        let mapping = self.state.name_rule(network);
         JoinedChannels {
             mapping,
             names: self
@@ -4006,20 +3952,26 @@ impl ChatWindow {
                 // Opens the conversation without sending anything.
                 if let Some(sender) = menu.sender {
                     let key = cayenchat_irc_core::text::nickname_key(
-                        self.state.casemapping(menu.network),
+                        self.state.name_rule(menu.network),
                         &sender,
                     );
-                    if let Some(id) = self.state.private_conversation(
-                        menu.network,
-                        &key,
-                        &sender,
-                        Missing::Create,
-                    ) {
-                        self.ensure_inputs(cx);
-                        self.dispatch(Command::SelectChannel(id), window, cx);
-                    } else {
-                        let message = self.i18n.text(Key::PrivateConversationLimit);
-                        self.raise_error(Some(menu.network), message, notices::Origin::User, cx);
+                    for effect in self.state.dispatch(Command::OpenPrivate {
+                        network: menu.network,
+                        peer_key: &key,
+                        name: &sender,
+                    }) {
+                        if let CommandEffect::Select(id) = effect {
+                            self.ensure_inputs(cx);
+                            self.dispatch(Command::SelectChannel(id), window, cx);
+                        } else {
+                            let message = self.i18n.text(Key::PrivateConversationLimit);
+                            self.raise_error(
+                                Some(menu.network),
+                                message,
+                                notices::Origin::User,
+                                cx,
+                            );
+                        }
                     }
                 }
             }
@@ -4058,7 +4010,7 @@ impl ChatWindow {
         let channel = self.state.selected_channel().filter(|c| !c.is_private());
         let registered = self
             .selected_network_id()
-            .is_some_and(|network| self.state.is_registered(network));
+            .is_some_and(|network| self.state.is_online(network));
         toolbar::State {
             connected: self.can_disconnect_selected(),
             can_connect: self.can_connect_selected() || self.can_reconnect_selected(),
@@ -4096,7 +4048,7 @@ impl ChatWindow {
             return Some(conversation.name.clone());
         }
         let mut chosen = self.member_selection.nicknames(
-            self.state.casemapping(conversation.network),
+            self.state.name_rule(conversation.network),
             conversation.id,
             &conversation.members,
         );
@@ -4217,7 +4169,7 @@ impl ChatWindow {
         else {
             return;
         };
-        let mapping = self.state.casemapping(menu.network);
+        let mapping = self.state.name_rule(menu.network);
         self.open_channel_settings_window(&profile_id, &menu.channel, mapping, window, cx);
         cx.notify();
     }
@@ -4271,7 +4223,7 @@ impl ChatWindow {
             .get(&network)
             .map(|session| session.profile_id.clone())
             .ok_or_else(not_channel)?;
-        let mapping = self.state.casemapping(network);
+        let mapping = self.state.name_rule(network);
         let same = |left: &str, right: &str| mapping.same(left, right);
         let profile = self.saved.profile(&profile_id).ok_or_else(not_channel)?;
         let server = profile.encoding;
@@ -4426,9 +4378,7 @@ impl ChatWindow {
         let Some(menu) = self.channel_menu.take() else {
             return;
         };
-        if self.state.close_private(menu.conversation) {
-            self.forget_conversations(&[menu.conversation]);
-        }
+        self.run_command(Command::ClosePrivate(menu.conversation), cx);
         cx.notify();
     }
 
@@ -4440,10 +4390,8 @@ impl ChatWindow {
         }
     }
 
-    /// A `/join` the user typed was sent: selects the channel once our JOIN
-    /// of it is confirmed (see [`session::JoinSwitch`]). A target already
-    /// joined gets no answer from the server, so it is selected now, unless
-    /// a later target of the command is still to be joined.
+    /// A `/join` the user typed was sent: its channel is selected once it is
+    /// joined.
     fn note_join_switch(
         &mut self,
         network: NetworkId,
@@ -4451,76 +4399,13 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if join_command_channels(command).is_empty() {
-            return;
-        }
-        let casemapping = self.state.casemapping(network);
-        let mut joined = None;
-        let mut waiting = std::collections::HashSet::new();
-        for channel in join_command_channels(command) {
-            match self
-                .state
-                .channel_id(network, channel)
-                .filter(|id| self.state.is_active_channel(*id))
-            {
-                Some(id) => {
-                    joined = Some(id);
-                    waiting.clear();
-                }
-                None => {
-                    waiting.insert(casemapping.fold(channel));
-                }
-            }
-        }
-        if let Some(id) = joined {
-            self.dispatch(Command::SelectChannel(id), window, cx);
-        }
-        let expected = self.state.selection();
-        if let Some(session) = self.sessions.get_mut(&network) {
-            session.join_switch = (!waiting.is_empty()).then_some(session::JoinSwitch {
-                channels: waiting,
-                expected,
-            });
-        }
-    }
-
-    /// Our JOIN of `channel` was confirmed: selects it if a typed `/join`
-    /// asked for it and the user has not chosen another view since.
-    fn join_confirmed_switch(&mut self, network: NetworkId, channel: &str) {
-        let folded = self.state.casemapping(network).fold(channel);
-        let selection = self.state.selection();
-        let target = self.state.channel_id(network, channel);
-        let Some(session) = self.sessions.get_mut(&network) else {
-            return;
-        };
-        let Some(switch) = session.join_switch.as_mut() else {
-            return;
-        };
-        if !switch.channels.remove(&folded) {
-            return;
-        }
-        match target {
-            Some(id) if switch.expected == selection => {
-                switch.expected = Selection::Channel(id);
-                self.state.dispatch(Command::SelectChannel(id));
-                self.join_selected = Some(id);
-            }
-            _ => switch.channels.clear(),
-        }
-        if switch.channels.is_empty() {
-            session.join_switch = None;
-        }
-    }
-
-    /// A JOIN of `channel` was refused: it will not be selected.
-    fn join_refused_switch(&mut self, network: NetworkId, channel: &str) {
-        let folded = self.state.casemapping(network).fold(channel);
-        if let Some(session) = self.sessions.get_mut(&network)
-            && let Some(switch) = session.join_switch.as_mut()
-        {
-            switch.channels.remove(&folded);
-            if switch.channels.is_empty() {
-                session.join_switch = None;
+        let channels = join_command_channels(command);
+        for effect in self.state.dispatch(Command::ExpectJoins {
+            network,
+            channels: &channels,
+        }) {
+            if let CommandEffect::Select(id) = effect {
+                self.dispatch(Command::SelectChannel(id), window, cx);
             }
         }
     }
@@ -4543,10 +4428,7 @@ impl ChatWindow {
         requested: bool,
         cx: &mut Context<Self>,
     ) {
-        let key = (
-            network,
-            self.state.casemapping(network).fold(&info.nickname),
-        );
+        let key = (network, self.state.name_rule(network).fold(&info.nickname));
         if let Some(handle) = self.whois_windows.get(&key).copied() {
             let shown = handle.update(cx, |view, window, cx| {
                 view.set_info(info.clone(), window, cx);
@@ -4740,7 +4622,7 @@ impl ChatWindow {
         if let Some(connection) = &session.irc {
             connection.change_nickname(&nickname)?;
         }
-        session.own_nickname = Some(nickname.clone());
+        self.state.set_own_nickname(network, nickname.clone());
         let closed = session.irc.is_none();
         if closed {
             // The server closed the link while the prompt was open.
@@ -5344,7 +5226,7 @@ impl ChatWindow {
         };
         let decode = self.appearance.decode_char_refs;
         let reiwa = self.appearance.reiwa_mode;
-        let mapping = self.state.casemapping(channel.network);
+        let mapping = self.state.name_rule(channel.network);
         let several = start.row != end.row;
         pieces.extend(
             channel
@@ -5515,8 +5397,8 @@ impl ChatWindow {
             return;
         };
         let conversation = channel.id;
-        let mapping = self.state.casemapping(channel.network);
-        let members = selected_participants(&self.state, &self.sessions);
+        let mapping = self.state.name_rule(channel.network);
+        let members = selected_participants(&self.state);
         self.member_selection
             .click(mapping, conversation, &members, index, click);
     }
@@ -5598,8 +5480,8 @@ impl ChatWindow {
         };
         cx.stop_propagation();
         let conversation = channel.id;
-        let mapping = self.state.casemapping(channel.network);
-        let members = selected_participants(&self.state, &self.sessions);
+        let mapping = self.state.name_rule(channel.network);
+        let members = selected_participants(&self.state);
         let current = self
             .member_selection
             .anchor_index(mapping, conversation, &members);
@@ -5671,37 +5553,52 @@ impl ChatWindow {
         self.member_menu = None;
         self.channel_menu = None;
         self.log_menu = None;
-        // Selecting clears the unread mark, so note it first (#545).
-        let unread_before: Vec<ConversationId> =
-            if self.unread_log_position == UnreadLogPosition::Latest {
-                self.state
-                    .conversations()
-                    .iter()
-                    .map(|conversation| conversation.id)
-                    .filter(|id| self.state.is_unread(*id))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        let selection_before = self.state.selection();
-        self.state.dispatch(command);
+        let effects = self.state.dispatch(command);
         self.log_selection = None;
         self.prompt_feedback = None;
-        if let Some((id, sequence)) = self.state.take_reveal() {
-            self.reveal_message(id, sequence, cx);
-        } else if let selection @ Selection::Channel(id) = self.state.selection()
-            && selection != selection_before
-            && unread_before.contains(&id)
-        {
-            self.sync_log_lists();
-            if let Some(list) = self.channel_log_lists.get(&selection) {
-                list.scroll_to_end();
-            }
+        for effect in effects {
+            self.carry_out(effect, cx);
         }
         self.update_title(window);
         cx.notify();
         // Redraw the pane contents together with the native title change.
         window.refresh();
+    }
+
+    /// Runs a command that leaves the window as it is (no focus or title to
+    /// follow). Whether it changed anything the host has to act on.
+    fn run_command(&mut self, command: Command<'_>, cx: &mut Context<Self>) -> bool {
+        let effects = self.state.dispatch(command);
+        let acted = !effects.is_empty();
+        for effect in effects {
+            self.carry_out(effect, cx);
+        }
+        acted
+    }
+
+    /// Carries out what `AppState::dispatch` leaves to the window.
+    fn carry_out(&mut self, effect: CommandEffect, cx: &mut Context<Self>) {
+        match effect {
+            CommandEffect::Reveal {
+                conversation,
+                sequence,
+            } => self.reveal_message(conversation, sequence, cx),
+            CommandEffect::OpenedUnread(id) => {
+                if self.unread_log_position == UnreadLogPosition::Latest {
+                    self.sync_log_lists();
+                    if let Some(list) = self.channel_log_lists.get(&Selection::Channel(id)) {
+                        list.scroll_to_end();
+                    }
+                }
+            }
+            CommandEffect::SaveLayout(network) => self.save_channel_layout(network, cx),
+            CommandEffect::Forget(id) => self.forget_conversations(&[id]),
+            // Only the commands whose callers hold the window or the draft
+            // answer with these, and they handle them there.
+            CommandEffect::Select(_)
+            | CommandEffect::SendMessage { .. }
+            | CommandEffect::Refused(_) => {}
+        }
     }
 
     /// Scrolls the selected conversation's log to the line `sequence` and
@@ -5822,11 +5719,8 @@ impl ChatWindow {
                 // one (large channels republish on every JOIN and PART);
                 // only who left in between still matters.
                 if let Some(id) = self.state.channel_id(network, channel) {
-                    self.member_selection.retain_present(
-                        self.state.casemapping(network),
-                        id,
-                        users,
-                    );
+                    self.member_selection
+                        .retain_present(self.state.name_rule(network), id, users);
                 }
                 continue;
             }
@@ -5855,9 +5749,7 @@ impl ChatWindow {
                     self.show_nick_prompt(network, nickname.clone(), cx)
                 }
                 Event::Registered { .. } => {
-                    // Joins answered on a new connection are not typed ones.
                     if let Some(session) = self.sessions.get_mut(&network) {
-                        session.join_switch = None;
                         // Registered: no refusal can follow, so the sent
                         // passwords are not needed again.
                         session.sent_secrets = (None, None);
@@ -5878,11 +5770,12 @@ impl ChatWindow {
                 } if self.key_join_refused(network, channel, *bad_key, cx) => {
                     // The key dialog is the notice; the refusal is not
                     // logged, as the JOIN usually works with the key.
-                    self.join_refused_switch(network, channel);
-                    let folded = self.state.casemapping(network).fold(channel);
-                    if let Some(session) = self.sessions.get_mut(&network) {
-                        session.pending_joins.remove(&folded);
-                    }
+                    self.apply_event(
+                        network,
+                        cayenchat_app::events::Event::JoinRefusedQuietly {
+                            channel: channel.clone(),
+                        },
+                    );
                     continue;
                 }
                 _ => {}
@@ -5933,9 +5826,9 @@ impl ChatWindow {
             cx.notify();
         }
         if disconnected || worker_closed {
+            self.state.set_join_switch(network, None);
             if let Some(session) = self.sessions.get_mut(&network) {
                 session.irc = None;
-                session.join_switch = None;
                 session.filehost = None;
                 // Only a refused password uses them again (taken there).
                 if password_refusal.is_none() {
@@ -5956,822 +5849,6 @@ impl ChatWindow {
             return false;
         }
         true
-    }
-
-    fn handle_event(&mut self, network: NetworkId, event: Event, cx: &mut Context<Self>) {
-        let refused = matches!(event, Event::Refused(_));
-        let replayed = matches!(event, Event::JoinedReplayed { .. });
-        match event {
-            Event::Diagnostic {
-                elapsed, message, ..
-            } => self
-                .state
-                .append_diagnostic_message(network, session::stage_line(Some(elapsed), &message)),
-            Event::Wire {
-                direction, line, ..
-            } => {
-                let arrow = match direction {
-                    WireDirection::Sent => "→",
-                    WireDirection::Received => "←",
-                };
-                self.state
-                    .append_diagnostic_message(network, format!("{arrow} {line}"));
-            }
-            Event::CaseMapping(mapping) => self.state.set_casemapping(network, mapping),
-            Event::FileHost(endpoint) => {
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    session.filehost = endpoint;
-                }
-            }
-            Event::TransportConnected => {
-                // A new connection compares names as RFC 1459 until the
-                // server advertises otherwise.
-                self.state
-                    .set_casemapping(network, names::CaseMapping::default());
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    session.connection_started = None;
-                    session.filehost = None;
-                }
-                self.state
-                    .set_status(network, ConnectionStatus::TransportConnected);
-                self.state
-                    .append_server_message(network, self.i18n.text(Key::EventTransportConnected));
-            }
-            Event::Registered { nickname } => {
-                // A new connection: nobody's avatar is known yet.
-                self.state.end_avatars(network);
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    session.connection_started = None;
-                    session.disconnected_at = None;
-                    session.retry_attempt = 0;
-                    session.own_nickname = Some(nickname.clone());
-                }
-                self.state.set_status(network, ConnectionStatus::Registered);
-                self.state
-                    .append_server_message(network, self.i18n.event_registered(&nickname));
-            }
-            Event::Joined { channel } | Event::JoinedReplayed { channel } => {
-                let folded = self.state.casemapping(network).fold(&channel);
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    session.pending_joins.remove(&folded);
-                }
-                self.state.joined_channel(network, &channel);
-                // A join from a history batch never confirms a typed `/join`.
-                if !replayed {
-                    self.join_confirmed_switch(network, &channel);
-                }
-                self.state
-                    .append_server_message(network, self.i18n.event_joined(&channel));
-            }
-            Event::ChannelModes { channel, flags } => {
-                self.state.set_channel_modes(network, &channel, &flags);
-            }
-            Event::OpRegain { channel, status } => {
-                let key = match status {
-                    OpRegainStatus::Rejoining => Key::EventOpRegainRejoining,
-                    OpRegainStatus::Regained { modes, topic } => match (modes, topic) {
-                        (true, true) => Key::EventOpRegainedModesTopic,
-                        (true, false) => Key::EventOpRegainedModes,
-                        (false, true) => Key::EventOpRegainedTopic,
-                        (false, false) => Key::EventOpRegained,
-                    },
-                    OpRegainStatus::RestoreFailed { modes, topic } => match (modes, topic) {
-                        (true, true) => Key::EventOpRestoreFailedModesTopic,
-                        (true, false) => Key::EventOpRestoreFailedModes,
-                        _ => Key::EventOpRestoreFailedTopic,
-                    },
-                    OpRegainStatus::TopicTooLong => Key::EventOpTopicTooLong,
-                    OpRegainStatus::NotRegained => Key::EventOpNotRegained,
-                    OpRegainStatus::RejoinFailed => Key::EventOpRejoinFailed,
-                };
-                self.state.append_server_message(
-                    network,
-                    self.i18n.format(key, &[("channel", &channel)]),
-                );
-            }
-            Event::Parted { channel } => {
-                let folded = self.state.casemapping(network).fold(&channel);
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    session.pending_parts.remove(&folded);
-                }
-                if let Some(id) = self.state.channel_id(network, &channel) {
-                    self.member_selection.forget_conversation(id);
-                }
-                self.state.parted_channel(network, &channel);
-                self.state
-                    .append_server_message(network, self.i18n.event_parted(&channel));
-            }
-            Event::NickChanged { nickname } => {
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    session.own_nickname = Some(nickname.clone());
-                }
-                self.state
-                    .append_server_message(network, self.i18n.event_nick_changed(&nickname));
-            }
-            Event::ChannelMessage {
-                channel,
-                sender,
-                text,
-                notice,
-                server_time,
-                msgid,
-                account,
-                replayed,
-            } => {
-                let (kind, text) = received_kind(&text, notice);
-                // NOTICE is displayed, but never runs normal chat attention rules.
-                let found = if kind.is_notice() {
-                    Found::default()
-                } else {
-                    self.find_mentions(network, &sender, text)
-                };
-                let meta = MessageMeta {
-                    highlights: found.ranges.clone(),
-                    ..irc_message_meta(
-                        server_time,
-                        msgid.as_deref(),
-                        account.as_deref(),
-                        event_provenance(replayed),
-                    )
-                };
-                // A copy of a message the conversation already has (overlapping
-                // history) neither notifies nor highlights again.
-                if !self
-                    .state
-                    .append_channel_message_at(network, &channel, &sender, text, kind, meta)
-                {
-                    return;
-                }
-                let conversation = self.state.channel_id(network, &channel);
-                if !replayed && conversation.is_some() {
-                    self.log_message(
-                        network,
-                        Scope::Channel,
-                        &channel,
-                        &sender,
-                        text,
-                        kind,
-                        server_time,
-                    );
-                }
-                self.notify_message(
-                    network,
-                    ReceivedMessage {
-                        channel: Some(&channel),
-                        conversation,
-                        sender: &sender,
-                        text,
-                        kind,
-                        found: &found,
-                        replayed,
-                    },
-                );
-                // Replayed lines are marked unread like any, but a channel
-                // is not flagged as mentioning us for old news.
-                if !replayed && (found.mentioned || found.keyword) {
-                    self.state.mark_highlighted(network, &channel);
-                }
-            }
-            Event::ChannelActivity {
-                channel,
-                actor,
-                kind,
-                server_time,
-            } => {
-                self.log_channel_activity(network, &channel, &actor, &kind, server_time);
-                let alert = kind.is_alert();
-                let join_failed = matches!(kind, ChannelActivityKind::JoinFailed { .. });
-                let text = channel_activity_text(&actor, kind);
-                let meta = MessageMeta::at(server_time);
-                let folded = self.state.casemapping(network).fold(&channel);
-                if join_failed {
-                    self.join_refused_switch(network, &channel);
-                }
-                let requested = join_failed
-                    && self
-                        .sessions
-                        .get_mut(&network)
-                        .is_some_and(|session| session.pending_joins.remove(&folded));
-                if requested {
-                    self.state
-                        .append_requested_join_alert_at(network, &channel, text, meta);
-                } else if alert {
-                    self.state
-                        .append_channel_alert_at(network, &channel, text, meta);
-                } else {
-                    self.state
-                        .append_channel_activity_at(network, &channel, text, meta);
-                }
-            }
-            Event::PrivateMessage {
-                sender,
-                text,
-                notice,
-                server_time,
-                msgid,
-                account,
-                replayed,
-            } => {
-                let (kind, text) = received_kind(&text, notice);
-                // NOTICE is displayed, but never runs normal chat attention rules.
-                let found = if kind.is_notice() {
-                    Found::default()
-                } else {
-                    self.find_mentions(network, &sender, text)
-                };
-                let meta = MessageMeta {
-                    highlights: found.ranges.clone(),
-                    ..irc_message_meta(
-                        server_time,
-                        msgid.as_deref(),
-                        account.as_deref(),
-                        event_provenance(replayed),
-                    )
-                };
-                // A PRIVMSG opens a private conversation; a NOTICE (usually
-                // services and bots) joins one only if it already exists,
-                // and otherwise stays in the server log as before.
-                let key = cayenchat_irc_core::text::nickname_key(
-                    self.state.casemapping(network),
-                    &sender,
-                );
-                let missing = if notice {
-                    Missing::Ignore
-                } else {
-                    Missing::Create
-                };
-                let conversation = self
-                    .state
-                    .private_conversation(network, &key, &sender, missing);
-                match conversation {
-                    Some(id) => {
-                        if !self.state.append_conversation_message(
-                            id,
-                            &sender,
-                            text,
-                            kind,
-                            meta,
-                            if notice { Unread::Leave } else { Unread::Mark },
-                        ) {
-                            return;
-                        }
-                        if !replayed {
-                            self.log_message(
-                                network,
-                                Scope::Private,
-                                &sender,
-                                &sender,
-                                text,
-                                kind,
-                                server_time,
-                            );
-                        }
-                        if !notice && !replayed {
-                            self.state.highlight(id);
-                        }
-                    }
-                    None => {
-                        let prefix = if notice {
-                            format!("-{sender}- ")
-                        } else if kind.is_action() {
-                            format!("* {sender} ")
-                        } else {
-                            format!("<{sender}> ")
-                        };
-                        let meta = meta.after_prefix(prefix.len());
-                        self.state
-                            .append_server_message_at(network, prefix + text, meta);
-                    }
-                }
-                self.notify_message(
-                    network,
-                    ReceivedMessage {
-                        channel: None,
-                        conversation,
-                        sender: &sender,
-                        text,
-                        kind,
-                        found: &found,
-                        replayed,
-                    },
-                );
-            }
-            Event::OwnPrivateMessage {
-                target,
-                text,
-                notice,
-                server_time,
-                msgid,
-                replayed,
-            } => {
-                let (kind, text) = received_kind(&text, notice);
-                let meta = irc_message_meta(
-                    server_time,
-                    msgid.as_deref(),
-                    None,
-                    event_provenance(replayed),
-                );
-                if !replayed {
-                    let own = self.own_nickname(network).unwrap_or("me");
-                    self.log_message(
-                        network,
-                        Scope::Private,
-                        &target,
-                        own,
-                        text,
-                        kind,
-                        server_time,
-                    );
-                }
-                self.append_own_private(network, &target, text, kind, meta);
-            }
-            Event::UserNickChanged { from, to } => {
-                let from_key =
-                    cayenchat_irc_core::text::nickname_key(self.state.casemapping(network), &from);
-                if let Some(id) = self.state.private_id(network, &from_key) {
-                    self.log_event(
-                        network,
-                        Scope::Private,
-                        &from,
-                        LogKind::Nick,
-                        &from,
-                        &to,
-                        None,
-                    );
-                    let to_key = cayenchat_irc_core::text::nickname_key(
-                        self.state.casemapping(network),
-                        &to,
-                    );
-                    self.state.rename_private(network, &from_key, &to_key, &to);
-                    self.state
-                        .append_conversation_activity(id, format!("{from} is now known as {to}"));
-                }
-            }
-            Event::UserQuit { nickname, reason } => {
-                let key = cayenchat_irc_core::text::nickname_key(
-                    self.state.casemapping(network),
-                    &nickname,
-                );
-                if let Some(id) = self.state.private_id(network, &key) {
-                    let detail = reason.clone().unwrap_or_default();
-                    self.log_event(
-                        network,
-                        Scope::Private,
-                        &nickname,
-                        LogKind::Quit,
-                        &nickname,
-                        &detail,
-                        None,
-                    );
-                    let text =
-                        channel_activity_text(&nickname, ChannelActivityKind::Quit { reason });
-                    self.state.append_conversation_activity(id, text);
-                }
-            }
-            // A peer's nickname is a direct-message conversation found by
-            // target discovery: it is shown from now on, its history follows.
-            Event::HistoryRequested {
-                channel,
-                resumed: false,
-            } if !self.is_channel(network, &channel) => {
-                let key = cayenchat_irc_core::text::nickname_key(
-                    self.state.casemapping(network),
-                    &channel,
-                );
-                if let Some(id) =
-                    self.state
-                        .private_conversation(network, &key, &channel, Missing::Create)
-                {
-                    self.state.history_requested_for(id);
-                }
-            }
-            Event::HistoryRequested {
-                channel,
-                resumed: false,
-            } => self.state.history_requested(network, &channel),
-            // Lines missed while disconnected follow the log in processing
-            // order.
-            Event::HistoryRequested {
-                channel,
-                resumed: true,
-            } => self.state.history_resumed(network, &channel),
-            // Requested history is context, not news: no notification,
-            // highlight or unread mark.
-            // Lines are held until the reply ends, then appended in
-            // server-time order.
-            Event::HistoryLine {
-                channel,
-                request,
-                message,
-            } => {
-                let is_channel = self.is_channel(network, &channel);
-                let mut lines = self.history_lines(network, is_channel, vec![message]);
-                let Some(line) = lines.pop() else {
-                    return;
-                };
-                let id = if is_channel {
-                    self.state.channel_id(network, &channel)
-                } else {
-                    let key = cayenchat_irc_core::text::nickname_key(
-                        self.state.casemapping(network),
-                        &channel,
-                    );
-                    self.state.private_id(network, &key)
-                };
-                if let Some(id) = id {
-                    match request {
-                        Some(request) => {
-                            self.state.push_older_history_line(id, request, line);
-                        }
-                        None => {
-                            self.state.push_history_line(id, line);
-                        }
-                    }
-                }
-            }
-            Event::ChannelHistory {
-                channel,
-                incomplete,
-            } => {
-                let gap = incomplete.then(|| HISTORY_GAP_NOTE.to_owned());
-                let id = if self.is_channel(network, &channel) {
-                    self.state.channel_id(network, &channel)
-                } else {
-                    let key = cayenchat_irc_core::text::nickname_key(
-                        self.state.casemapping(network),
-                        &channel,
-                    );
-                    self.state.private_id(network, &key)
-                };
-                if let Some(id) = id {
-                    self.state.finish_history_for(id, gap);
-                }
-            }
-            Event::HistoryAvailable(available) => self.state.set_history_paging(network, available),
-            // Older pages go above everything the log holds; the channel log
-            // keeps its top row in place (`LogList::sync`).
-            Event::OlderChannelHistory {
-                channel,
-                request,
-                status,
-            } => {
-                if let Some(id) = self.state.channel_id(network, &channel) {
-                    if status == OlderHistoryStatus::Failed {
-                        self.state.older_history_failed(id, request);
-                    } else {
-                        self.state.finish_older_history(
-                            id,
-                            request,
-                            status == OlderHistoryStatus::Beginning,
-                        );
-                    }
-                }
-            }
-            Event::Names { channel, users } => {
-                self.state.set_members(network, &channel, users);
-                self.retain_chosen_members(network, &channel);
-            }
-            Event::MemberJoined { channel, nickname } => {
-                self.state.member_joined(network, &channel, &nickname);
-            }
-            Event::MemberLeft { channel, nickname } => {
-                self.state.member_left(network, &channel, &nickname);
-                self.retain_chosen_members(network, &channel);
-            }
-            Event::MemberRenamed { channel, from, to } => {
-                self.state.member_renamed(network, &channel, &from, &to);
-                self.retain_chosen_members(network, &channel);
-            }
-            Event::MemberRole { channel, member } => {
-                self.state.member_role(network, &channel, member);
-            }
-            Event::Topic {
-                channel,
-                topic,
-                changed_by,
-                server_time,
-            } => {
-                self.state.set_topic(network, &channel, &topic);
-                if let Some(by) = changed_by
-                    && self.state.channel_id(network, &channel).is_some()
-                {
-                    self.log_event(
-                        network,
-                        Scope::Channel,
-                        &channel,
-                        LogKind::Topic,
-                        &by,
-                        &topic,
-                        server_time,
-                    );
-                }
-            }
-            Event::ServerLine(line) => self.state.append_server_message(network, line),
-            Event::SendFailed { command, reason } => {
-                let key = if command {
-                    Key::EventCommandFailed
-                } else {
-                    Key::EventSendFailed
-                };
-                let reason = failure_reason::localized(&self.i18n, reason);
-                let line = self.i18n.format(key, &[("reason", &reason)]);
-                self.state.append_server_message(network, line);
-            }
-            Event::CommandRejected {
-                code,
-                command,
-                reason,
-            } => self.server_rejected(network, code, command, reason, cx),
-            Event::CtcpLine(line) => self.state.append_system_message(network, line),
-            Event::UserAccount {
-                nickname,
-                account,
-                realname,
-            } => {
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    let key = cayenchat_irc_core::text::nickname_key(
-                        self.state.casemapping(network),
-                        &nickname,
-                    );
-                    session.user_accounts.insert(key, (account, realname));
-                }
-            }
-            Event::UserAccountForgotten { nickname } => {
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    let key = cayenchat_irc_core::text::nickname_key(
-                        self.state.casemapping(network),
-                        &nickname,
-                    );
-                    session.user_accounts.remove(&key);
-                }
-            }
-            Event::RealNameChanged { realname } => {
-                let line = self.i18n.event_realname_changed(&realname);
-                self.state.append_server_message(network, line);
-            }
-            Event::RealNameFailed(failure) => {
-                let line = match failure {
-                    RealNameFailure::Unsupported => self.i18n.text(Key::EventRealnameUnsupported),
-                    RealNameFailure::Busy => self.i18n.text(Key::EventRealnameBusy),
-                    RealNameFailure::Rejected(reason) => {
-                        let reason = failure_reason::localized(&self.i18n, reason);
-                        self.i18n.event_realname_rejected(&reason)
-                    }
-                };
-                self.state.append_server_message(network, line);
-            }
-            Event::Whois(info) => {
-                let mut info = *info;
-                // Live tracking fills what WHOIS did not report.
-                if let Some(session) = self.sessions.get(&network) {
-                    complete_whois(
-                        self.state.casemapping(network),
-                        &mut info,
-                        &session.user_accounts,
-                    );
-                }
-                let key = (
-                    network,
-                    self.state.casemapping(network).fold(&info.nickname),
-                );
-                let requested = self
-                    .sessions
-                    .get_mut(&network)
-                    .is_some_and(|session| session.pending_whois.remove(&key.1));
-                if requested && !info.found() && !self.whois_windows.contains_key(&key) {
-                    let message = self
-                        .i18n
-                        .format_nickname(Key::WhoisNotFound, &info.nickname);
-                    self.raise_error(Some(network), message, notices::Origin::User, cx);
-                }
-                if requested || self.whois_windows.contains_key(&key) {
-                    self.whois_replies.push((network, info, requested));
-                }
-            }
-            Event::OutgoingAccepted {
-                local_id,
-                channel,
-                text,
-                notice,
-                action,
-            } => {
-                let before = self.state.latest_sequence();
-                // A `/me` is shown by its own text like a received one.
-                let (kind, shown) = match action.as_deref() {
-                    Some(action) => (Kind::Action, action),
-                    None => (Kind::from_notice(notice), text.as_str()),
-                };
-                if self.is_channel(network, &channel) {
-                    let nickname = self
-                        .sessions
-                        .get(&network)
-                        .and_then(|session| session.own_nickname.as_deref())
-                        .unwrap_or("me");
-                    self.state.append_channel_message(
-                        network,
-                        &channel,
-                        nickname,
-                        shown,
-                        kind,
-                        Provenance::Live,
-                    );
-                } else if cayenchat_irc_core::valid_nickname(&channel) {
-                    self.append_own_private(network, &channel, shown, kind, MessageMeta::live());
-                } else {
-                    self.state
-                        .append_server_message(network, self.i18n.event_message_queued(&channel));
-                }
-                // Our line is logged once the server's echo confirms it, or
-                // at once when the server sends none.
-                if self.state.latest_sequence() > before {
-                    let scope = if self.is_channel(network, &channel) {
-                        Scope::Channel
-                    } else {
-                        Scope::Private
-                    };
-                    let own = self.own_nickname(network).unwrap_or("me");
-                    let record = self.own_message_record(
-                        network,
-                        scope,
-                        &channel,
-                        own,
-                        &text,
-                        notice,
-                        action.as_deref(),
-                    );
-                    match (local_id, record) {
-                        (Some(local_id), Some(record)) => {
-                            self.hold_own_message(network, local_id, record)
-                        }
-                        (None, record) => self.write_own_message(record),
-                        _ => {}
-                    }
-                }
-                // Confirmed sending: find the line just added again when the
-                // server's echo arrives.
-                if let Some(local_id) = local_id
-                    && self.state.latest_sequence() > before
-                {
-                    let id = if self.is_channel(network, &channel) {
-                        self.state.channel_id(network, &channel)
-                    } else {
-                        let key = cayenchat_irc_core::text::nickname_key(
-                            self.state.casemapping(network),
-                            &channel,
-                        );
-                        self.state.private_id(network, &key)
-                    };
-                    if let (Some(id), Some(session)) = (id, self.sessions.get_mut(&network))
-                        && session.pending_sends.len() < 64
-                    {
-                        session
-                            .pending_sends
-                            .insert(local_id, (id, self.state.latest_sequence(), kind));
-                    }
-                }
-            }
-            Event::OutgoingConfirmed {
-                local_id,
-                text,
-                action,
-                msgid,
-                server_time,
-            } => {
-                self.release_own_message(
-                    network,
-                    local_id,
-                    text.as_deref(),
-                    action.as_deref(),
-                    server_time,
-                );
-                let pending = self
-                    .sessions
-                    .get_mut(&network)
-                    .and_then(|session| session.pending_sends.remove(&local_id));
-                if let Some((id, sequence, kind)) = pending {
-                    let meta =
-                        irc_message_meta(server_time, msgid.as_deref(), None, Provenance::Live);
-                    // The final text of an ACTION is its own text.
-                    let text = if kind.is_action() { action } else { text };
-                    self.state.confirm_message(id, sequence, text, kind, meta);
-                }
-            }
-            Event::OutgoingFailed { local_id, reason } => {
-                self.drop_own_message(network, local_id);
-                let pending = self
-                    .sessions
-                    .get_mut(&network)
-                    .and_then(|session| session.pending_sends.remove(&local_id));
-                if let Some((id, sequence, _)) = pending {
-                    self.state.fail_message(id, sequence);
-                }
-                let reason = failure_reason::localized(&self.i18n, reason);
-                let line = self.i18n.event_message_failed(&reason);
-                self.state.append_server_message(network, line);
-            }
-            Event::NicknameRejected { nickname } => {
-                self.state
-                    .append_server_message(network, self.i18n.event_nick_rejected(&nickname));
-            }
-            Event::Disconnected(reason) | Event::Closed(reason) | Event::Refused(reason) => {
-                // Only a refusal (no automatic reconnect) needs the user; a
-                // connection that ended by itself is reconnected and logged.
-                // A refused password is answered by its dialog instead.
-                let announce = refused && connect_auth::Refusal::of(&reason, false).is_none();
-                // A refused key has no dialog to ask again; the error says
-                // what to check.
-                let reason = if reason == cayenchat_irc_core::SASL_KEY_REFUSED {
-                    self.i18n.text(Key::SaslKeyRefused)
-                } else {
-                    reason
-                };
-                self.drop_own_messages(network);
-                // What the server never confirmed is shown as not delivered.
-                let unconfirmed: Vec<_> = self
-                    .sessions
-                    .get_mut(&network)
-                    .map(|session| session.pending_sends.drain().collect())
-                    .unwrap_or_default();
-                for (_, (id, sequence, _)) in unconfirmed {
-                    self.state.fail_message(id, sequence);
-                }
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    session.user_accounts.clear();
-                    session.filehost = None;
-                }
-                self.state.end_avatars(network);
-                self.update_own_avatar(network, OwnAvatar::connection_ended);
-                self.record_disconnect(network, reason, announce, cx);
-            }
-            // Avatar references are recorded whether or not they are shown;
-            // showing them (and downloading images) is the Appearance setting.
-            Event::UserAvatar { nickname, url } => {
-                let key = cayenchat_irc_core::text::nickname_key(
-                    self.state.casemapping(network),
-                    &nickname,
-                );
-                self.state.set_avatar(network, &key, url.as_deref());
-            }
-            Event::PeerAvatar { nickname, url } => {
-                let key = cayenchat_irc_core::text::nickname_key(
-                    self.state.casemapping(network),
-                    &nickname,
-                );
-                self.state.set_peer_avatar(network, &key, url.as_deref());
-            }
-            Event::AvatarMoved { from, to } => {
-                let from =
-                    cayenchat_irc_core::text::nickname_key(self.state.casemapping(network), &from);
-                let to =
-                    cayenchat_irc_core::text::nickname_key(self.state.casemapping(network), &to);
-                self.state.rename_avatar(network, &from, &to);
-            }
-            Event::AvatarsReset => {
-                self.state.end_avatars(network);
-                self.update_own_avatar(network, OwnAvatar::capability_lost);
-            }
-            // Our own avatar: shown on the IRCv3 settings tab only.
-            Event::MetadataReady => self.update_own_avatar(network, OwnAvatar::set_ready),
-            Event::OwnAvatar { url, request } => {
-                self.update_own_avatar(network, |own| own.reported(url, request));
-            }
-            Event::OwnAvatarFailed { request, failure } => {
-                let failure = own_avatar_failure(failure);
-                self.update_own_avatar(network, |own| own.failed(request, failure));
-            }
-        }
-    }
-
-    /// Our own message to `target`, in its private conversation (created if
-    /// needed); the server log keeps it when there is no room for one.
-    fn append_own_private(
-        &mut self,
-        network: NetworkId,
-        target: &str,
-        text: &str,
-        kind: Kind,
-        meta: MessageMeta,
-    ) {
-        let own = self.own_nickname(network).unwrap_or("me").to_owned();
-        let key = cayenchat_irc_core::text::nickname_key(self.state.casemapping(network), target);
-        match self
-            .state
-            .private_conversation(network, &key, target, Missing::Create)
-        {
-            Some(id) => {
-                self.state
-                    .append_conversation_message(id, &own, text, kind, meta, Unread::Leave);
-            }
-            None => self.state.append_server_message_at(
-                network,
-                if kind.is_action() {
-                    format!("→ {target} * {own} {text}")
-                } else {
-                    format!("→ {target} <{own}> {text}")
-                },
-                meta,
-            ),
-        }
     }
 
     fn send_draft(&mut self, notice: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -6829,7 +5906,7 @@ impl ChatWindow {
         } else if let Some((network, channels)) = network
             .filter(|network| {
                 connection.is_some()
-                    && self.state.status(*network) == Some(&ConnectionStatus::Registered)
+                    && self.state.status(*network) == Some(&ConnectionStatus::Online)
             })
             .zip(channel_keys::plain_join_channels(text))
         {
@@ -6837,21 +5914,35 @@ impl ChatWindow {
             self.join_channels(network, &channels, cx)
         } else if let Some(connection) = connection {
             if network.and_then(|network| self.state.status(network))
-                != Some(&ConnectionStatus::Registered)
+                != Some(&ConnectionStatus::Online)
             {
                 Err(self.i18n.text(Key::WaitRegistration))
             } else if text.starts_with('/') {
                 connection.send_command(text, selected.map(|channel| channel.name.as_str()))
-            } else if let Some(channel) = selected {
-                if !self.state.is_active_channel(channel.id) {
-                    Err(self.i18n.text(Key::WaitJoin))
-                } else if channel.is_private() {
-                    connection.send_private_message(&channel.name, text, notice)
-                } else {
-                    connection.send_message(&channel.name, text, notice)
-                }
             } else {
-                Err(self.i18n.text(Key::SelectChannel))
+                match self
+                    .state
+                    .dispatch(Command::SendText { text, notice })
+                    .pop()
+                {
+                    Some(CommandEffect::SendMessage {
+                        target,
+                        private: true,
+                        text,
+                        notice,
+                        ..
+                    }) => connection.send_private_message(&target, &text, notice),
+                    Some(CommandEffect::SendMessage {
+                        target,
+                        text,
+                        notice,
+                        ..
+                    }) => connection.send_message(&target, &text, notice),
+                    Some(CommandEffect::Refused(Refusal::NotJoined)) => {
+                        Err(self.i18n.text(Key::WaitJoin))
+                    }
+                    _ => Err(self.i18n.text(Key::SelectChannel)),
+                }
             }
         } else {
             Err(self.i18n.text(Key::NotConnected))
@@ -7799,8 +6890,8 @@ impl ChatWindow {
                 };
                 // Every server shows its state, also before any connection.
                 let (status_icon, status_color) = match self.state.status(server_id) {
-                    Some(ConnectionStatus::Registered) => ("link", theme.status_connected),
-                    Some(ConnectionStatus::Connecting | ConnectionStatus::TransportConnected) => {
+                    Some(ConnectionStatus::Online) => ("link", theme.status_connected),
+                    Some(ConnectionStatus::Connecting | ConnectionStatus::SigningIn) => {
                         ("ellipsis", theme.text_secondary)
                     }
                     _ => ("unlink", theme.text_muted),
@@ -8086,9 +7177,13 @@ impl ChatWindow {
                             dragged.network == network && dragged.private == private
                         };
                         if accepts && after {
-                            if let Some(network) = this.state.move_after(dragged.id, id) {
-                                this.save_channel_layout(Some(network), cx);
-                            }
+                            this.run_command(
+                                Command::MoveAfter {
+                                    id: dragged.id,
+                                    other: id,
+                                },
+                                cx,
+                            );
                         } else if accepts {
                             this.move_conversation(dragged.id, MoveTo::Place(id), cx);
                         }
@@ -9935,7 +9030,7 @@ const TIME_WIDTH: f32 = 42.;
 struct ReiwaShapeKey {
     channel: ConversationId,
     revision: u64,
-    mapping: cayenchat_model::names::CaseMapping,
+    mapping: names::NameRule,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9970,7 +9065,7 @@ impl ChatWindow {
         let registration_incomplete = self
             .selected_network_id()
             .and_then(|network| self.state.status(network))
-            != Some(&ConnectionStatus::Registered);
+            != Some(&ConnectionStatus::Online);
         ChannelLogLayout {
             // A server's log always shows the connection status; a channel's
             // only while its connection is not up.
@@ -9989,7 +9084,7 @@ impl ChatWindow {
                 // leads are derived again only when the lines, the case
                 // mapping or the mode changed.
                 if self.appearance.reiwa_mode {
-                    let mapping = self.state.casemapping(channel.network);
+                    let mapping = self.state.name_rule(channel.network);
                     let key = ReiwaShapeKey {
                         channel: channel.id,
                         revision: self.state.log_revision(),
@@ -10267,7 +9362,7 @@ impl ChatWindow {
             let above = index
                 .checked_sub(1)
                 .and_then(|above| channel.messages.get(above));
-            reiwa_group::lead(above, message, self.state.casemapping(network))
+            reiwa_group::lead(above, message, self.state.name_rule(network))
         } else {
             reiwa_group::Lead::Header
         };
@@ -10401,7 +9496,7 @@ impl ChatWindow {
                                 .for_message(
                                     network,
                                     &cayenchat_irc_core::text::nickname_key(
-                                        self.state.casemapping(network),
+                                        self.state.name_rule(network),
                                         &message.sender,
                                     ),
                                     message.sequence,
@@ -10926,7 +10021,7 @@ impl ChatWindow {
             .map(|index| {
                 let member = participants.get(index).cloned().unwrap_or_default();
                 let selected = self.member_selection.contains(
-                    self.state.casemapping(network),
+                    self.state.name_rule(network),
                     conversation,
                     &member,
                 );
@@ -10942,7 +10037,7 @@ impl ChatWindow {
                             .current(
                                 network,
                                 &cayenchat_irc_core::text::nickname_key(
-                                    self.state.casemapping(network),
+                                    self.state.name_rule(network),
                                     &nickname,
                                 ),
                             )
@@ -11026,7 +10121,7 @@ impl ChatWindow {
                                     .selected_channel()
                                     .map(|channel| {
                                         this.member_selection.nicknames(
-                                            this.state.casemapping(channel.network),
+                                            this.state.name_rule(channel.network),
                                             channel.id,
                                             &participants,
                                         )
@@ -11076,7 +10171,7 @@ fn exclusive_row<E: InteractiveElement>(row: E) -> E {
     row.block_mouse_except_scroll()
 }
 
-fn navigation_binding(key: &str, command: Command, cx: &App) -> Option<KeyBinding> {
+fn navigation_binding(key: &str, command: Command<'static>, cx: &App) -> Option<KeyBinding> {
     shortcuts::chat_window_binding(key, Navigate { command }, cx)
 }
 
@@ -12045,17 +11140,12 @@ mod notice_tests;
 /// [`conversation_participants`] of the selected conversation. Takes the
 /// fields rather than the window so the rows can be held while the member
 /// selection is changed.
-fn selected_participants<'a>(
-    state: &'a AppState,
-    sessions: &HashMap<NetworkId, ServerSession>,
-) -> member_selection::Participants<'a> {
+fn selected_participants(state: &AppState) -> member_selection::Participants<'_> {
     let Some(conversation) = state.selected_channel() else {
         return member_selection::Participants::plain(Cow::Borrowed(&[]));
     };
-    let own = sessions
-        .get(&conversation.network)
-        .and_then(|session| session.own_nickname.as_deref());
-    conversation_participants(state.casemapping(conversation.network), conversation, own)
+    let own = state.own_nickname(conversation.network);
+    conversation_participants(state.name_rule(conversation.network), conversation, own)
 }
 
 /// The rows of the right-hand list for `conversation`: a channel's members
@@ -12063,7 +11153,7 @@ fn selected_participants<'a>(
 /// private conversation us followed by the peer, once when both are the same
 /// nickname.
 fn conversation_participants<'a>(
-    mapping: cayenchat_model::names::CaseMapping,
+    mapping: names::NameRule,
     conversation: &'a cayenchat_model::Conversation,
     own_nickname: Option<&str>,
 ) -> member_selection::Participants<'a> {
@@ -12226,6 +11316,10 @@ mod translate_dialog_tests;
 #[cfg(test)]
 #[path = "../../../vendor/gpui-pre-windows/src/clipboard_data.rs"]
 mod clipboard_data_regression_tests;
+
+#[cfg(test)]
+#[path = "../../../vendor/gpui-pre-windows/src/ime_composition.rs"]
+mod ime_composition_regression_tests;
 
 #[cfg(test)]
 #[path = "main_tests/font_split_tests.rs"]

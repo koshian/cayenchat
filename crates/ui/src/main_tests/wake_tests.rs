@@ -199,7 +199,7 @@ fn a_wake_checks_only_live_connections_and_reconnects_the_silent_one(cx: &mut Te
         assert!(chat.sessions[&NetworkId(1)].retry_pending);
         assert_eq!(
             chat.state.status(NetworkId(2)),
-            Some(&ConnectionStatus::Registered)
+            Some(&ConnectionStatus::Online)
         );
         assert!(!chat.sessions[&NetworkId(2)].retry_pending);
         assert!(!chat.sessions[&NetworkId(3)].retry_pending);

@@ -176,6 +176,16 @@ impl ChannelModes {
     }
 }
 
+/// The flags as the application shows them: `+nt`, or nothing when none is
+/// set.
+pub(crate) fn label(flags: &str) -> String {
+    if flags.is_empty() {
+        String::new()
+    } else {
+        format!("+{flags}")
+    }
+}
+
 fn apply(
     isupport: &Isupport,
     flags: &mut Vec<char>,
@@ -230,6 +240,12 @@ mod tests {
         let mut modes = ChannelModes::default();
         modes.joined("#x", CaseMapping::default());
         modes
+    }
+
+    #[test]
+    fn the_label_signs_the_flags_and_is_empty_without_any() {
+        assert_eq!(label("snt"), "+snt");
+        assert_eq!(label(""), "");
     }
 
     #[test]

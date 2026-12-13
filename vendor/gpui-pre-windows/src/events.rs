@@ -17,6 +17,7 @@ use windows::{
     core::PCWSTR,
 };
 
+use crate::ime_composition::target_clause;
 use crate::*;
 use gpui::*;
 
@@ -794,21 +795,25 @@ impl WindowsWindowInner {
             }
             if lparam & GCS_COMPSTR.0 > 0 {
                 let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
+                let attrs = retrieve_composition_attributes(ctx, comp_string.len());
                 let caret_pos =
                     (!comp_string.is_empty() && lparam & GCS_CURSORPOS.0 > 0).then(|| {
                         let cursor_pos = retrieve_composition_cursor_position(ctx);
-                        let pos = if should_use_ime_cursor_position(ctx, cursor_pos) {
+                        let pos = if should_use_ime_cursor_position(&attrs, cursor_pos) {
                             cursor_pos
                         } else {
                             comp_string.len()
                         };
                         pos..pos
                     });
+                // CayenChat patch (#1430): select the clause being converted,
+                // so that moving between clauses and resizing one shows.
+                let selection = target_clause(&attrs).or(caret_pos);
                 self.with_input_handler(|input_handler| {
                     input_handler.replace_and_mark_text_in_range(
                         None,
                         &String::from_utf16_lossy(&comp_string),
-                        caret_pos,
+                        selection,
                     );
                 })?;
             }
@@ -1804,12 +1809,16 @@ fn retrieve_composition_cursor_position(ctx: HIMC) -> usize {
     unsafe { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) as usize }
 }
 
-fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
-    let attrs_size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) } as usize;
-    if attrs_size == 0 {
-        return false;
+/// One `GCS_COMPATTR` byte per UTF-16 unit; empty when there is none.
+fn retrieve_composition_attributes(ctx: HIMC, expected_len: usize) -> Vec<u8> {
+    let attrs_size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) };
+    // Negative values are `IMM_ERROR_*`.
+    let Ok(attrs_size) = usize::try_from(attrs_size) else {
+        return Vec::new();
+    };
+    if attrs_size != expected_len {
+        return Vec::new();
     }
-
     let mut attrs = vec![0u8; attrs_size];
     let result = unsafe {
         ImmGetCompositionStringW(
@@ -1819,10 +1828,13 @@ fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
             attrs_size as u32,
         )
     };
-    if result <= 0 {
-        return false;
+    if usize::try_from(result).ok() != Some(attrs_size) {
+        attrs.clear();
     }
+    attrs
+}
 
+fn should_use_ime_cursor_position(attrs: &[u8], cursor_pos: usize) -> bool {
     // Keep the cursor adjacent to the inserted text by only using the suggested position
     // if it's adjacent to unconverted text.
     let at_cursor_is_input = cursor_pos < attrs.len() && attrs[cursor_pos] == (ATTR_INPUT as u8);

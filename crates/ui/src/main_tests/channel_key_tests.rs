@@ -197,7 +197,11 @@ fn delayed_join_key_read_uses_the_registered_connection_and_drops_replaced_conne
         "a JOIN with the old connection's key must not reach the replacement"
     );
     chat.update(cx, |chat, _| {
-        assert!(chat.sessions[&NET].pending_joins.is_empty());
+        assert!(
+            crate::session::app_session(&chat.state, NET)
+                .pending_joins
+                .is_empty()
+        );
         assert!(chat.sessions[&NET].key_joins.is_empty());
     });
 }
@@ -667,7 +671,7 @@ fn names_are_matched_under_the_casemapping_announced_later(cx: &mut TestAppConte
         event(chat, registered(), cx);
         event(
             chat,
-            Event::CaseMapping(cayenchat_model::names::CaseMapping::Ascii),
+            Event::NameRule(cayenchat_irc_core::CaseMapping::Ascii.rule()),
             cx,
         );
         // `[` and `{` are different channels now; each has its own JOIN.
@@ -710,7 +714,11 @@ fn a_475_that_opens_the_dialog_is_not_logged_in_the_channel(cx: &mut TestAppCont
         event(chat, refused("#Other", true), cx);
         assert_eq!(chat.key_prompts.len(), 1);
         assert!(chat.state.channel_id(NET, "#Other").is_none());
-        assert!(chat.sessions[&NET].pending_joins.is_empty());
+        assert!(
+            crate::session::app_session(&chat.state, NET)
+                .pending_joins
+                .is_empty()
+        );
     });
 }
 

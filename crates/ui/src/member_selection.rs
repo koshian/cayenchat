@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 
 use cayenchat_irc_core::text::{nickname_key, same_nickname};
-use cayenchat_model::names::CaseMapping;
+use cayenchat_model::names::NameRule;
 use cayenchat_model::{ConversationId, Member};
 
 /// What a click on a row asks for.
@@ -68,7 +68,7 @@ impl<'a> Participants<'a> {
     /// `members` with our own entry (`own`, compared as IRC nicknames)
     /// first and the others in their order. Unchanged when we
     /// are not listed.
-    pub fn own_first(mapping: CaseMapping, members: &'a [Member], own: Option<&str>) -> Self {
+    pub fn own_first(mapping: NameRule, members: &'a [Member], own: Option<&str>) -> Self {
         let first = own.and_then(|own| {
             members
                 .iter()
@@ -111,7 +111,7 @@ impl Roster for Participants<'_> {
 impl MemberSelection {
     pub fn click(
         &mut self,
-        mapping: CaseMapping,
+        mapping: NameRule,
         conversation: ConversationId,
         members: &(impl Roster + ?Sized),
         index: usize,
@@ -163,7 +163,7 @@ impl MemberSelection {
     /// The row of the member chosen last, where keyboard movement starts.
     pub fn anchor_index(
         &self,
-        mapping: CaseMapping,
+        mapping: NameRule,
         conversation: ConversationId,
         members: &(impl Roster + ?Sized),
     ) -> Option<usize> {
@@ -193,7 +193,7 @@ impl MemberSelection {
     /// Whether the roster entry `entry` of `conversation` is chosen.
     pub fn contains(
         &self,
-        mapping: CaseMapping,
+        mapping: NameRule,
         conversation: ConversationId,
         entry: &Member,
     ) -> bool {
@@ -209,7 +209,7 @@ impl MemberSelection {
     /// next, who would then receive whatever is done to the choice.
     pub fn retain_present(
         &mut self,
-        mapping: CaseMapping,
+        mapping: NameRule,
         conversation: ConversationId,
         members: &[Member],
     ) {
@@ -247,7 +247,7 @@ impl MemberSelection {
     /// plain nicknames in list order.
     pub fn nicknames(
         &self,
-        mapping: CaseMapping,
+        mapping: NameRule,
         conversation: ConversationId,
         members: &(impl Roster + ?Sized),
     ) -> Vec<String> {
@@ -268,7 +268,7 @@ mod tests {
     use super::*;
     use crate::support::members as entries;
 
-    const M: CaseMapping = CaseMapping::Rfc1459;
+    const M: NameRule = cayenchat_irc_core::CaseMapping::Rfc1459.rule();
     const A: ConversationId = ConversationId(1);
     const B: ConversationId = ConversationId(2);
 

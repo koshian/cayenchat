@@ -16,7 +16,8 @@
 
 use std::collections::HashMap;
 
-use cayenchat_model::{Member as Listed, names::CaseMapping};
+use crate::CaseMapping;
+use cayenchat_model::Member as Listed;
 
 use crate::isupport::{ModeChange, Prefixes, Ranks};
 use crate::text::nickname_key;

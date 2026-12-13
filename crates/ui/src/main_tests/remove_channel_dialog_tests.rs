@@ -61,7 +61,7 @@ fn the_auto_join_choice_is_offered_only_for_listed_channels(cx: &mut TestAppCont
     let (chat, cx, _file) = new_chat(cx, "#a,-#B,#c");
     chat.update_in(cx, |chat, window, cx| {
         chat.state
-            .set_status(NetworkId(1), cayenchat_app::ConnectionStatus::Registered);
+            .set_status(NetworkId(1), cayenchat_app::ConnectionStatus::Online);
         // A switched-off entry is not in the tree until joined by hand.
         for name in ["#B", "#d"] {
             chat.state.joined_channel(NetworkId(1), name);
@@ -210,14 +210,18 @@ fn removing_a_joined_channel_parts_it_and_forgets_its_place(cx: &mut TestAppCont
 #[test]
 fn auto_join_entries_are_matched_under_the_case_mapping_and_taken_out() {
     use crate::channel_settings_dialog::{auto_join_listed, remove_auto_join};
-    use cayenchat_model::names::CaseMapping;
+    use cayenchat_irc_core::CaseMapping;
     let mut profile = crate::settings_with_channels("#a,-#Foo[1],#b")
         .selected_profile()
         .unwrap()
         .clone();
-    let rfc = CaseMapping::Rfc1459;
+    let rfc = CaseMapping::Rfc1459.rule();
     assert!(auto_join_listed(&profile, "#foo{1}", rfc));
-    assert!(!auto_join_listed(&profile, "#foo{1}", CaseMapping::Ascii));
+    assert!(!auto_join_listed(
+        &profile,
+        "#foo{1}",
+        CaseMapping::Ascii.rule()
+    ));
     assert!(!remove_auto_join(&mut profile, "#c", rfc));
     assert_eq!(profile.channels, "#a,-#Foo[1],#b");
     assert!(remove_auto_join(&mut profile, "#FOO{1}", rfc));
