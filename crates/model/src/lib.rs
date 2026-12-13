@@ -82,6 +82,10 @@ pub struct Conversation {
     /// Presentation shows it as it is. `None` while not known, empty when
     /// nothing is set.
     pub mode_label: Option<String>,
+    /// Grows whenever `name` or `messages` change, to a value no conversation
+    /// had before, so a view of them can tell it must be rebuilt. 0 until the
+    /// first change.
+    pub revision: u64,
 }
 
 impl Conversation {

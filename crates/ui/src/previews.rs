@@ -478,13 +478,15 @@ impl ChatWindow {
         if rows.is_empty() {
             return;
         }
-        for row in rows {
-            if let Some(list) = self.channel_log_lists.get_mut(&row.selection) {
-                list.invalidate(row.sequence);
+        self.channel_log.update(cx, |log, cx| {
+            for row in rows {
+                if let Some(list) = log.lists.get_mut(&row.selection) {
+                    list.invalidate(row.sequence);
+                }
             }
-        }
-        // The channel log is a cached pane.
-        cx.notify();
+            // Only the channel log shows previews.
+            cx.notify();
+        });
     }
 
     /// Starts queued loads while slots are free.
@@ -577,8 +579,8 @@ impl ChatWindow {
             if finished.measured_as_text || height != Some(BOX_HEIGHT as f32) {
                 self.remeasure_preview_rows(finished.waiters, cx);
             }
-            // The channel log is a cached pane.
-            cx.notify();
+            // The channel log is a cached view.
+            self.channel_log.update(cx, |_, cx| cx.notify());
         }
         self.pump_previews(cx);
         self.pump_avatars(cx);
@@ -1104,7 +1106,7 @@ mod tests {
             assert_eq!(cache.in_flight(), 0);
         });
         // The row is visible again after the next draw and loads anew.
-        chat.update(cx, |_, cx| cx.notify());
+        chat.update(cx, |chat, cx| chat.redraw_channel_log(cx));
         cx.run_until_parked();
         chat.read_with(cx, |chat, _| {
             assert_eq!(chat.previews.cache().stats().ready, 1);
@@ -1143,20 +1145,20 @@ mod tests {
 
         // A wide image is shorter than the placeholder: its row was
         // remeasured without resetting the list.
-        chat.read_with(cx, |chat, _| {
-            let list = &chat.channel_log_lists[&Selection::Channel(a)];
+        chat.read_with(cx, |chat, cx| {
+            let list = &chat.channel_log.read(cx).lists[&Selection::Channel(a)];
             assert_eq!(list.state.item_count(), 1);
         });
 
         // Rows of removed conversations are forgotten, even while queued.
-        chat.update(cx, |chat, _| {
+        chat.update(cx, |chat, cx| {
             let row = super::RowRef {
                 selection: Selection::Channel(b),
                 sequence: 99,
             };
             chat.previews.lookup(&cayenchat_app::links::find(B), row);
             assert_eq!(chat.previews.cache().queued(), 1);
-            chat.forget_conversations(&[b]);
+            chat.forget_conversations(&[b], cx);
             assert_eq!(chat.previews.cache().queued(), 0);
         });
         cx.run_until_parked();
@@ -1220,7 +1222,7 @@ mod tests {
             next.selected_server = next.servers[1].id.clone();
             next.remove_selected_server();
             chat.apply_servers(next, cx);
-            assert!(!chat.channel_log_lists.keys().any(|s| matches!(s, Selection::Channel(id) if chat.state.conversations().iter().all(|c| c.id != *id))));
+            assert!(!chat.channel_log.read(cx).lists.keys().any(|s| matches!(s, Selection::Channel(id) if chat.state.conversations().iter().all(|c| c.id != *id))));
             if let Selection::Channel(id) = first {
                 chat.state.dispatch(cayenchat_app::Command::SelectChannel(id));
             }

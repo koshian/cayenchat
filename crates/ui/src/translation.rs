@@ -877,6 +877,8 @@ impl ChatWindow {
         }
         self.close_unusable_translation_views(&lost, cx);
         self.redraw_translations(&changed, cx);
+        // Whether rows offer translation may have changed too.
+        self.redraw_channel_log(cx);
     }
 
     /// What is on screen for a translation that cannot run any more: the
@@ -915,7 +917,7 @@ impl ChatWindow {
         let lost = self.refresh_translation_model();
         self.close_unusable_translation_views(&lost, cx);
         // The buttons appear or go.
-        cx.notify();
+        self.redraw_channel_log(cx);
     }
 
     fn refresh_translation_model(&mut self) -> Vec<ModelId> {
@@ -949,13 +951,15 @@ impl ChatWindow {
     /// Redraws the rows of `keys`: the row's height changed, so the one the
     /// list measured is forgotten.
     fn redraw_translations(&mut self, keys: &[Key], cx: &mut Context<Self>) {
-        for &(id, sequence) in keys {
-            if let Some(list) = self.channel_log_lists.get_mut(&Selection::Channel(id)) {
-                list.invalidate(sequence);
+        self.channel_log.update(cx, |log, _| {
+            for &(id, sequence) in keys {
+                if let Some(list) = log.lists.get_mut(&Selection::Channel(id)) {
+                    list.invalidate(sequence);
+                }
             }
-        }
+        });
         if !keys.is_empty() {
-            cx.notify();
+            self.redraw_channel_log(cx);
         }
     }
 

@@ -50,7 +50,7 @@ fn the_pointer_is_a_hand_over_a_url_in_the_channel_log(cx: &mut TestAppContext) 
         let at = point(bounds.origin.x + px(60.), bounds.center().y);
         cx.simulate_mouse_move(at, None, Modifiers::none());
         cx.run_until_parked();
-        chat.read_with(cx, |chat, _| chat.url_hover.is_some())
+        chat.read_with(cx, |chat, cx| chat.channel_log.read(cx).url_hover.is_some())
     };
     assert!(over(0, cx), "on the link");
     assert!(!over(1, cx), "on plain text");
@@ -105,7 +105,9 @@ fn the_combined_log_flows_channel_network_and_nickname_into_the_text(cx: &mut Te
         "text starts at {:?}",
         bounds.origin.x
     );
-    chat.read_with(cx, |chat, _| assert_eq!(chat.combined_rows.len(), 1));
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(chat.combined_log.read(cx).rows.len(), 1)
+    });
 }
 
 #[gpui::test]
@@ -210,10 +212,12 @@ fn selecting_decoded_text_copies_the_characters_shown(cx: &mut TestAppContext) {
             (cayenchat_app::LineKind::Message, first.sequence),
             first.text.len(),
         );
-        chat.log_selection = Some(crate::LogSelection {
-            source: cayenchat_app::Selection::Channel(id),
-            anchor: crate::LogPosition { row, byte: 0 },
-            cursor: crate::LogPosition { row, byte: end },
+        chat.channel_log.update(cx, |log, _| {
+            log.selection = Some(crate::LogSelection {
+                source: cayenchat_app::Selection::Channel(id),
+                anchor: crate::LogPosition { row, byte: 0 },
+                cursor: crate::LogPosition { row, byte: end },
+            });
         });
         chat.copy_selected_log(cx);
     });
@@ -271,10 +275,12 @@ fn copying_an_action_adds_the_prefix_only_when_it_is_selected_whole(cx: &mut Tes
                 cayenchat_app::LineKind::Message,
                 chat.state.selected_channel().unwrap().messages[0].sequence,
             );
-            chat.log_selection = Some(crate::LogSelection {
-                source: cayenchat_app::Selection::Channel(id),
-                anchor: crate::LogPosition { row, byte: from },
-                cursor: crate::LogPosition { row, byte: to },
+            chat.channel_log.update(cx, |log, _| {
+                log.selection = Some(crate::LogSelection {
+                    source: cayenchat_app::Selection::Channel(id),
+                    anchor: crate::LogPosition { row, byte: from },
+                    cursor: crate::LogPosition { row, byte: to },
+                });
             });
             chat.copy_selected_log(cx);
         });
@@ -354,16 +360,18 @@ fn copying_several_lines_carries_the_time_and_sender_drawn_on_each(cx: &mut Test
                 .iter()
                 .map(|m| (cayenchat_app::LineKind::Message, m.sequence))
                 .collect();
-            chat.log_selection = Some(crate::LogSelection {
-                source: cayenchat_app::Selection::Channel(id),
-                anchor: crate::LogPosition {
-                    row: sequences[from.0],
-                    byte: from.1,
-                },
-                cursor: crate::LogPosition {
-                    row: sequences[to.0],
-                    byte: to.1,
-                },
+            chat.channel_log.update(cx, |log, _| {
+                log.selection = Some(crate::LogSelection {
+                    source: cayenchat_app::Selection::Channel(id),
+                    anchor: crate::LogPosition {
+                        row: sequences[from.0],
+                        byte: from.1,
+                    },
+                    cursor: crate::LogPosition {
+                        row: sequences[to.0],
+                        byte: to.1,
+                    },
+                });
             });
             chat.copy_selected_log(cx);
         });

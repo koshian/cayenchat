@@ -107,13 +107,14 @@ fn opening_the_menu_keeps_the_selection_and_copy_uses_it(cx: &mut TestAppContext
             anchor: LogPosition { row, byte: 6 },
             cursor: LogPosition { row, byte: 11 },
         };
-        chat.log_selection = Some(selection);
+        chat.channel_log
+            .update(cx, |log, _| log.selection = Some(selection));
         cx.write_to_clipboard(ClipboardItem::new_string("old".into()));
         chat.open_log_menu(point(px(5.), px(5.)), Some("bob"), window, cx);
-        assert!(chat.has_log_selection(cayenchat_app::Selection::Channel(channel)));
-        assert!(chat.log_selection.is_some());
+        assert!(chat.has_log_selection(cayenchat_app::Selection::Channel(channel), cx));
+        assert!(chat.channel_log.read(cx).selection.is_some());
         chat.log_menu_choice(LogMenuChoice::Copy, window, cx);
-        assert!(chat.log_selection.is_some());
+        assert!(chat.channel_log.read(cx).selection.is_some());
         assert_eq!(
             cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
             Some("world")
@@ -284,18 +285,20 @@ fn server_log_selection_is_copied_and_not_taken_for_a_channel(cx: &mut TestAppCo
             ),
         );
         let source = cayenchat_app::Selection::Server(NetworkId(1));
-        chat.log_selection = Some(LogSelection {
-            source,
-            anchor: LogPosition {
-                row: first,
-                byte: 6,
-            },
-            cursor: LogPosition {
-                row: second,
-                byte: 6,
-            },
+        chat.channel_log.update(cx, |log, _| {
+            log.selection = Some(LogSelection {
+                source,
+                anchor: LogPosition {
+                    row: first,
+                    byte: 6,
+                },
+                cursor: LogPosition {
+                    row: second,
+                    byte: 6,
+                },
+            });
         });
-        assert!(chat.has_log_selection(source));
+        assert!(chat.has_log_selection(source, cx));
         cx.write_to_clipboard(ClipboardItem::new_string("old".into()));
         chat.open_log_menu(point(px(5.), px(5.)), None, window, cx);
         assert!(chat.log_menu.is_some());

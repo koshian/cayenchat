@@ -587,9 +587,9 @@ direction. Activity, action and failed lines end a group. This is derived from
 the line above at draw time, never stored; `LogList::sync_shaped` gets the
 lead of each row, so a kept row whose lead changed (older history inserted
 above or in the middle, a trimmed head, an updated time) has its measured
-height forgotten. The leads are cached and derived again only when
-`State::log_revision` (bumped by every insertion, trim or mutable access to
-the lines), the channel or the case mapping changes, not on a plain redraw. Activity lines
+height forgotten. The leads are cached and derived again only when the channel,
+its `Conversation::revision` (grown by every change of its lines or name) or
+the case mapping changes, not on a plain redraw. Activity lines
 keep the compact single-line form in both layouts. The combined log always uses
 the default flow, `time | channel [network] nick: text` with the full channel and
 network names in the nickname color and no fixed channel column (the
@@ -608,6 +608,35 @@ with `AnyView::cached`: a keystroke redraws only the window shell and the input,
 while each pane reuses its previous layout and paint until the chat window is
 notified of a state change (or the pane itself scrolls or changes hover state).
 State changes that affect panes must call `cx.notify()` on the chat window.
+The two logs are views with their own state (#1507, `ui` `log_view.rs`):
+`ChannelLog` keeps the scroll positions, the text selection, the URL hover, the
+jump emphasis and the row caches, `CombinedLog` its list and rows. A change of
+that state (a selection drag, a hover, the emphasis fading, a finished preview,
+a scroll) notifies only that view, so the other panes stay cached. Messages,
+settings and everything else a row shows stay in the chat window: rows are
+built in its context. A notification of the window alone redraws no log,
+because much of what notifies it (menus, the member selection, GPUI's hover
+over the window's own elements) shows in none. A log redraws when what it
+compares with its last draw differs, and each value is of what that log shows
+alone. The channel log (`ChannelData`): the selection, the selected
+conversation's revision (or the newest line of the selected server's log), the
+own nickname, connection status and name rule of its network,
+automatic phrase breaks, the open log menu and the wallpaper picture. The
+combined log (`CombinedData`): the selected conversation, the newest revision
+of the other conversations, the system lines and the wallpaper picture. So a
+line in another channel or a member list update leaves the channel log as it
+is, and a line in the selected channel leaves the combined log. And
+everything else a row shows asks where it changes, with
+`ChatWindow::redraw_logs` (appearance, servers, removed conversations,
+avatar notifications from a server, even with avatars hidden or an unchanged
+URL) or `redraw_channel_log` (search, translation, avatar pictures). **A new input of
+a log row needs one of the two**, or the row stays stale. A log is leased while
+it builds rows, so nothing reached from there may read or update it through the
+chat window.
+GPUI redraws every view, cached or not, after `window.refresh()`, which it
+calls itself when the focus moves and when a mouse button goes down or up on a
+clickable element. So a click still redraws the logs; this is not something a
+view's subscription can change.
 GPUI still reshapes rows it did not draw in the previous frame; on Linux the
 vendored GPUI caches cosmic-text shaping per word (bounded) so a switch does not
 pay full shaping cost for every newly visible line (issue #5). The
@@ -2937,8 +2966,7 @@ height differs (a wide image, or a failure's one line, D110),
 the rows that showed the placeholder have their measured height replaced in
 their `LogList` (`LogList::invalidate`), except the row at the scroll top,
 which is on screen and remeasured anyway; the list is not reset. A finished
-load notifies the chat window, which redraws the cached panes; typing still
-reuses them.
+load notifies the channel log, the only pane that shows previews.
 
 Turning the setting off takes effect immediately: the cache stops answering,
 cancels running loads (checked between reads and before decoding), forgets
