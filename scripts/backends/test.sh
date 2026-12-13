@@ -224,9 +224,12 @@ rm "$FAKE/module.so.L"
 expect fail "otool -L failing" check_macho
 
 # --- the regular workflows build no GPU module and set up no GPU SDK
+# The FreeBSD package names the Vulkan loader and driver the app's drawing
+# (wgpu) needs at run time; those words alone are not a GPU backend.
+runtime='vulkan-loader|libvulkan\\\.so|Vulkan (loader|driver)'
 for workflow in package beta-release test-build release; do
   file="../../.github/workflows/$workflow.yml"
-  if grep -Eiq 'vulkan|cuda|rocm|hipcc|glslc|gpu-modules' "$file"; then
+  if sed -E "s/$runtime//g" "$file" | grep -Eiq 'vulkan|cuda|rocm|hipcc|glslc|gpu-modules'; then
     echo "FAIL: $workflow.yml mentions a GPU backend, SDK or module"
     FAILED=1
   fi

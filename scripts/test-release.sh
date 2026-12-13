@@ -22,7 +22,8 @@ artifacts() { # artifacts VERSION [LINUX_FILE] -> directory
   local dir="$WORK/artifacts-$1-${2:-default}"
   mkdir -p "$dir"
   touch "$dir/cayenchat-$1-macos-arm64.zip" "$dir/cayenchat-$1-windows-arm64.zip" \
-    "$dir/cayenchat-$1-windows-x86_64.zip" "$dir/${2:-cayenchat-$1-linux-x86_64.deb}"
+    "$dir/cayenchat-$1-windows-x86_64.zip" "$dir/${2:-cayenchat-$1-linux-x86_64.deb}" \
+    "$dir/cayenchat-$1-freebsd-x86_64.tar.xz"
   echo "$dir"
 }
 
@@ -39,6 +40,8 @@ done
 expect fail "wrong version" "$ROOT/check-artifacts.sh" "$(artifacts 0.9.0)" 0.9.1
 mkdir "$WORK/missing" && cp "$(artifacts 0.9.0)"/* "$WORK/missing" && rm "$WORK/missing"/*macos*
 expect fail "missing platform" "$ROOT/check-artifacts.sh" "$WORK/missing" 0.9.0
+mkdir "$WORK/missing-freebsd" && cp "$(artifacts 0.9.0)"/* "$WORK/missing-freebsd" && rm "$WORK/missing-freebsd"/*freebsd*
+expect fail "missing FreeBSD" "$ROOT/check-artifacts.sh" "$WORK/missing-freebsd" 0.9.0
 mkdir "$WORK/extra" && cp "$(artifacts 0.9.0)"/* "$WORK/extra" && touch "$WORK/extra/stray"
 expect fail "extra file" "$ROOT/check-artifacts.sh" "$WORK/extra" 0.9.0
 

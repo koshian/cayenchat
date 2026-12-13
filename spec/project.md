@@ -50,8 +50,9 @@ Primary targets:
 - Windows
 
 Linux is supported as well. FreeBSD builds on the same X11/Wayland code
-(`cfg(unix_desktop)`, see `spec/architecture.md`, "Platform boundary"); CI only
-checks that it builds, and the app has not been started on a real FreeBSD.
+(`cfg(unix_desktop)`, see `spec/architecture.md`, "Platform boundary"). An
+x86_64 package is published (#1410, `spec/development.md`), but only testers
+check it on a real FreeBSD; CI does not start its GUI.
 OpenBSD and NetBSD are out of scope, since GPUI has no port for them. Portable
 core logic is preferred.
 
