@@ -64,7 +64,8 @@ pub enum Stop {
 pub enum Sleep {
     /// The user ended it, or it is already held for a wake-up.
     LeftAlone { by_user: bool },
-    /// The scheduled retry is held until the wake-up.
+    /// The scheduled retry, or the one reading its passwords, is held until
+    /// the wake-up.
     RetryHeld,
     /// No connection and none scheduled.
     NoConnection,
@@ -91,6 +92,8 @@ pub struct Lifecycle {
     /// Automatic retries since the last registration.
     retries: usize,
     retry_pending: bool,
+    /// The latest attempt is reading what it connects with.
+    reading: bool,
     manual_disconnect: bool,
     asleep: bool,
     /// The transport of the current connection has not answered yet.
@@ -243,8 +246,22 @@ impl Lifecycle {
         self.is_latest_attempt(attempt) && !self.manual_disconnect
     }
 
+    /// The latest attempt connects once what it is reading (stored passwords)
+    /// is in, so until [`Lifecycle::read_done`] a sleep holds it like a
+    /// scheduled retry. An attempt that can only end in asking or in an error
+    /// is not reported.
+    pub fn connect_after_read(&mut self) {
+        self.reading = true;
+    }
+
+    /// The read of the latest attempt is over.
+    pub fn read_done(&mut self) {
+        self.reading = false;
+    }
+
     fn cancel_retry(&mut self) {
         self.retry_pending = false;
+        self.reading = false;
         self.attempt += 1;
     }
 
@@ -290,18 +307,23 @@ impl Lifecycle {
 
     /// The machine is about to sleep.
     pub fn sleep(&mut self, connected: bool) -> Sleep {
-        if self.manual_disconnect || self.asleep {
+        // A read can be under way while still asleep: the one the wake-up
+        // started.
+        if self.manual_disconnect || (self.asleep && !self.reading) {
             return Sleep::LeftAlone {
                 by_user: self.manual_disconnect,
             };
         }
+        // A retry or a read could connect right before the machine sleeps.
+        let waiting = self.retry_pending || self.reading;
+        if waiting {
+            self.cancel_retry();
+        }
         if connected {
             self.asleep = true;
             Sleep::Quit
-        } else if self.retry_pending {
-            // The retry could connect right before the machine sleeps.
+        } else if waiting {
             self.asleep = true;
-            self.cancel_retry();
             Sleep::RetryHeld
         } else {
             Sleep::NoConnection

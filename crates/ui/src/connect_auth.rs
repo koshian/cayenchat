@@ -352,6 +352,13 @@ impl ChatWindow {
             self.raise_error(Some(network), text, crate::notices::Origin::Background, cx);
             return;
         }
+        // After a refusal the read never connects, it ends in the dialog or
+        // an error, so the sleep notice has nothing to hold.
+        if refused.is_none()
+            && let Some(session) = self.sessions.get_mut(&network)
+        {
+            session.lifecycle.connect_after_read();
+        }
         // The store is read only for what the profile notes as saved, on the
         // store thread; the connection goes on when the passwords are in.
         let server_refused = matches!(refused, Some(Refusal::Server { .. }));
@@ -452,16 +459,25 @@ impl ChatWindow {
         attempt: u64,
         cx: &mut Context<Self>,
     ) {
-        let current = self
-            .sessions
-            .get(&network)
-            .is_some_and(|session| session.lifecycle.attempt_wanted(attempt));
-        if !current {
+        if !self.end_reconnect_read(network, attempt) {
             return;
         }
         let text = secrets::error_text(&self.i18n, &secrets::stopped());
         self.state.append_server_message(network, text.clone());
         self.raise_error(Some(network), text, crate::notices::Origin::Background, cx);
+    }
+
+    /// The stored-password read of the reconnect `attempt` is over. `false`:
+    /// that attempt is stale and changes nothing.
+    fn end_reconnect_read(&mut self, network: NetworkId, attempt: u64) -> bool {
+        let Some(session) = self.sessions.get_mut(&network) else {
+            return false;
+        };
+        if !session.lifecycle.attempt_wanted(attempt) {
+            return false;
+        }
+        session.lifecycle.read_done();
+        true
     }
 
     /// Like `follow_credential_note`, for the SASL key the settings window
@@ -486,11 +502,7 @@ impl ChatWindow {
         ),
         cx: &mut Context<Self>,
     ) {
-        let current = self
-            .sessions
-            .get(&network)
-            .is_some_and(|session| session.lifecycle.attempt_wanted(attempt));
-        if !current {
+        if !self.end_reconnect_read(network, attempt) {
             return;
         }
         // An unreadable store is the same as an empty one here: the dialog

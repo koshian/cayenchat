@@ -417,7 +417,8 @@ nothing:
   destination (host, port or TLS) must go through `close` or `connecting`.
   The **attempt** numbers what leads to the next connection: a scheduled
   retry and a credential-store read for a reconnect are stale after a newer
-  attempt, Disconnect, Connect, Reconnect or a sleep that holds the retry.
+  attempt, Disconnect, Connect, Reconnect or a sleep that holds the retry or
+  the read.
 
 Making connections, their configuration and credentials, and dialogs stay in
 `ui`.
@@ -1410,7 +1411,11 @@ the same signal for one still registering (closed at once, no QUIT). The UI wait
 most 1 s in total (`SLEEP_WAIT`) for the workers; the rest is left to them. An
 `asleep` session's `Closed` does not count as a manual disconnect, and no
 retry is scheduled for it (`Lifecycle::sleep`, `closed_by_us`,
-`schedule_retry`). On the wake-up `check_connections_after_wake`
+`schedule_retry`). A reconnect waiting for its retry timer or for the stored
+passwords to be read (`Lifecycle::connect_after_read`) is held the same way,
+also when the read is the one a wake-up started, and what the read returns is
+dropped (#1524; a read after a refused password is not held, since it only ever
+asks or reports). On the wake-up `check_connections_after_wake`
 reconnects the `asleep` sessions with `start_reconnect` (retry waits reset, so a
 failure backs off 3→6→12→24→30 s, with auto-join and history resume as for any
 reconnect) and checks the other live ones as before. Disconnect, Connect,
