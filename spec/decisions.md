@@ -4957,8 +4957,10 @@ stays in the app (D098); the command and any helper only hand text over.
   `$XDG_RUNTIME_DIR` or the data directory, `/CayenChat/ipc/translate.sock`
   (the test build's directory in a test build; when that path would be longer
   than 100 bytes, which does not fit a socket address (`SUN_LEN`),
-  `/tmp/CayenChat-<uid>/translate.sock`, a directory held to the same owner
-  checks, #1196), and
+  `/tmp/CayenChat-<uid>/translate.sock`, or `translate-test.sock` in a test
+  build so that the two stay apart, #1533, a directory held to the same owner
+  checks, #1196; the short name does not depend on the longer path, so test
+  builds with different long directories still share one, as on Windows), and
   `\\.\pipe\CayenChat-translate` on Windows, to which the transport appends
   `-<the user's SID>`. Never TCP, never the network.
 - **Owner only.** The socket's directory is made mode 0700 and must belong to
@@ -5531,12 +5533,26 @@ looked dead. Extends D098 and D103.
   setup only). An earlier version renamed in the background and passed a
   result that outlived its window on to another window; counting the models
   afterwards went wrong with two such results or a quit (review of #1233).
-- **Naming never removes a model file.** Processes that share the model
-  directory do not lock each other, so another one may name the same model
-  between the check here and this step. A model file that is there is then
-  kept and counts as the result; otherwise the partial file is renamed over
-  whatever has the name, with nothing removed first, so a failed rename loses
-  nothing (review of #1233).
+- **Naming never removes a model file.** A process that shares the model
+  directory without taking the lock below (an older CayenChat) may name the
+  same model between the check here and this step. A model file that is there
+  is then kept and counts as the result; otherwise the partial file is renamed
+  over whatever has the name, with nothing removed first, so a failed rename
+  loses nothing (review of #1233).
+- **One downloader of a model among all processes (#1534).** A download holds
+  an OS file lock on `<file>.lock` in the model directory (`File::try_lock`;
+  `flock` or `LockFileEx`) from before it looks at the partial file until the
+  file has its name (`Verified::install`) or is given up. Another process's
+  download waits for it, can be cancelled, shows the partial file's progress,
+  and then finds the model or resumes. Removing a model does not wait (it runs
+  on the UI thread): while another process holds the lock it removes nothing
+  and the row says so. A removal that failed is not a failed download: the
+  row offers no retry of a download, so getting the model asks for the license
+  first as usual. A lock held by the removing process itself (its own
+  cancelled download still waiting for the server) does not stop it. The system
+  releases the lock of a process that died; the empty lock file stays. Where
+  the file system cannot lock, the download and the removal fail with an I/O
+  error. Not covered: CayenChat versions from before this.
 - **Older settings** lack the field. A start with a model installed records the
   setup and changes nothing else. On with no model stays on. Off with no model cannot be told apart from never used
   (every file saved since D098 holds `translation: false` by default), so it

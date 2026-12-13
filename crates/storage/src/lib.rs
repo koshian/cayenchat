@@ -2894,9 +2894,12 @@ pub fn translation_ipc_path() -> Result<PathBuf, String> {
 const MAX_SOCKET_PATH: usize = 100;
 
 /// `path` when it fits a socket address, else a socket in a directory of the
-/// user's own under `/tmp` (`/tmp/CayenChat-<uid>/translate.sock`). The
-/// transport makes that directory mode 0700 and refuses one that belongs to
-/// another user, so a name taken by someone else is an error, not a door.
+/// user's own under `/tmp` (`/tmp/CayenChat-<uid>/translate.sock`,
+/// `translate-test.sock` in a test build, so that the two stay apart, #1533).
+/// The name does not depend on `path`: the app and its command line may spell
+/// one directory differently. The transport makes that directory mode 0700 and
+/// refuses one that belongs to another user, so a name taken by someone else is
+/// an error, not a door.
 #[cfg(not(windows))]
 fn short_socket_path(path: PathBuf) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
@@ -2905,7 +2908,12 @@ fn short_socket_path(path: PathBuf) -> PathBuf {
     }
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/CayenChat-{uid}")).join("translate.sock")
+    let name = if cfg!(feature = "test-build") {
+        "translate-test.sock"
+    } else {
+        "translate.sock"
+    };
+    PathBuf::from(format!("/tmp/CayenChat-{uid}")).join(name)
 }
 
 #[cfg(all(test, not(windows)))]
@@ -2937,6 +2945,18 @@ mod short_socket_path_tests {
         let short = short_socket_path(long);
         assert!(short.to_str().unwrap().starts_with("/tmp/CayenChat-"));
         assert!(short.as_os_str().len() <= MAX_SOCKET_PATH);
+    }
+
+    /// Run with and without `test-build`, this keeps the two apart.
+    #[test]
+    fn a_test_build_has_its_own_short_name() {
+        let long = PathBuf::from(format!("/{}/translate.sock", "d".repeat(MAX_SOCKET_PATH)));
+        let expected = if cfg!(feature = "test-build") {
+            "translate-test.sock"
+        } else {
+            "translate.sock"
+        };
+        assert_eq!(short_socket_path(long).file_name().unwrap(), expected);
     }
 }
 

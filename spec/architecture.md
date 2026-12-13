@@ -315,10 +315,12 @@ describes what the app does now.
 Local translation of messages (#1162, D098), without GPUI or IRC types
 (MPL-2.0): the PFML3 prompt as segments (`prompt`), the model file and its
 store (`model`), a resumable SHA-256 checked download (`download`; one writer
-per partial file in the process: a download started while a cancelled one is
-still waiting for the server waits for it, #1195; a verified file gets its
-name only from `download::Verified::install`, which the caller runs where it
-applies the result, #1232), and
+per partial file among all processes, through a file lock beside it: a download
+started while a cancelled one is still waiting for the server, or another
+process's is running, waits for it, and a removal does not touch another
+process's download, #1195, #1534; a verified file gets its name only from
+`download::Verified::install`, which the caller runs where it applies the
+result, #1232), and
 `Translator`, one background thread with a bounded queue that loads the model
 for the first request and drops it when idle. The llama.cpp engine is behind
 the `llama` feature (the `ui` crate's `translation` feature); without it
