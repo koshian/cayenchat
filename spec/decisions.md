@@ -2527,6 +2527,10 @@ OS-wide settings stay untouched.
   new field, and a password composition must never land there. The old field
   already shows the preedit text as marked text; `TextInput` drops the mark
   when it renders unfocused, so the text stays in the field it was typed in.
+  It also collapses a selection left there (the clause being converted,
+  #1430), so the next typing does not replace it. While a composition is
+  marked, that clause highlight is visual only: context-menu Cut and Delete
+  are disabled, and their actions leave the marked text intact.
 
 ## D048 — Confirm/Cancel button order per OS (#378)
 

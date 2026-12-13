@@ -12,6 +12,7 @@ mod directx_renderer;
 mod dispatcher;
 mod display;
 mod events;
+mod ime_composition;
 mod keyboard;
 mod platform;
 mod system_notifications;
