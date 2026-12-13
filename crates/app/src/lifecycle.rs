@@ -19,9 +19,9 @@ const RETRY_DELAYS: [Duration; 5] = [
     Duration::from_secs(24),
     Duration::from_secs(30),
 ];
-/// The waits of the stall reports of a connection that is still opening, each
-/// after the one before: 5 and 15 seconds after it started.
-const STALL_DELAYS: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(10)];
+/// When a connection that is still opening is reported as stalled, from its
+/// start.
+const STALL_DEADLINES: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(15)];
 
 /// Something to report back to [`Lifecycle::timer_due`] when its time comes.
 /// Timers are never cancelled: one that is stale is ignored.
@@ -39,6 +39,10 @@ pub enum Timer {
 pub enum Effect {
     /// Call [`Lifecycle::timer_due`] with `timer` once `after` has passed.
     StartTimer { timer: Timer, after: Duration },
+    /// Call [`Lifecycle::timer_due`] with `timer` once `since_start` has
+    /// passed since the current connection was started, or at once when it
+    /// already has: a late report does not put off the next one.
+    StartStallTimer { timer: Timer, since_start: Duration },
     /// Connect again with the last configuration.
     Reconnect,
     /// Say that the transport has not answered yet.
@@ -173,12 +177,12 @@ impl Lifecycle {
     }
 
     fn stall_timer(&self, report: usize) -> Effect {
-        Effect::StartTimer {
+        Effect::StartStallTimer {
             timer: Timer::Stall {
                 generation: self.generation,
                 report,
             },
-            after: STALL_DELAYS[report],
+            since_start: STALL_DEADLINES[report],
         }
     }
 
@@ -261,7 +265,7 @@ impl Lifecycle {
                 }
                 self.stall_reports += 1;
                 let mut effects = vec![Effect::ReportStall];
-                if self.stall_reports < STALL_DELAYS.len() {
+                if self.stall_reports < STALL_DEADLINES.len() {
                     effects.push(self.stall_timer(self.stall_reports));
                 }
                 effects

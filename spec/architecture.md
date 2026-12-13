@@ -3395,15 +3395,14 @@ Each item is its own task; the order is the suggested one.
    `app` does not depend on `irc-core`: events are applied by
    `AppState::apply` (#1504) and user commands by `AppState::dispatch`
    (#1505, see "Responsibilities"), but the chat window still has the rest:
-   - reconnect timing, the watchdog, connection generations and
-     `ServerSession` live in `ui`;
+   - `ServerSession` and its `Connection` live in `ui`;
    - `ChatWindow` has about 66 fields that mix drawing state with session
      state.
 
-   As a result, the connection lifecycle can only be tested through GPUI,
-   and many changes meet in `crates/ui/src/main.rs`. Steps:
-   1. Move reconnect and watchdog decisions into `app` (#1506).
-   2. Leave `ChatWindow` with drawing and window management.
+   As a result, many changes meet in `crates/ui/src/main.rs`. Reconnect,
+   watchdog and connection generation decisions are already in
+   `app::lifecycle` (#1506). The remaining step is to leave `ChatWindow` with
+   drawing and window management.
 
    Every step reduces redraws as well: each one leaves fewer `cx.notify()`
    calls on unrelated state.

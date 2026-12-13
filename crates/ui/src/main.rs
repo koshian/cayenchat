@@ -2337,18 +2337,18 @@ impl ChatWindow {
                         );
                         cx.notify();
                     }
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(after).await;
-                        let _ = this.update(cx, |this, cx| {
-                            let Some(session) = this.sessions.get_mut(&network) else {
-                                return;
-                            };
-                            let connected = session.irc.is_some();
-                            let effects = session.lifecycle.timer_due(timer, connected);
-                            this.run_lifecycle(network, effects, cx);
-                        });
-                    })
-                    .detach();
+                    self.start_lifecycle_timer(network, timer, after, cx);
+                }
+                lifecycle::Effect::StartStallTimer { timer, since_start } => {
+                    let Some(started) = self
+                        .sessions
+                        .get(&network)
+                        .and_then(|session| session.connection_started)
+                    else {
+                        continue;
+                    };
+                    let after = since_start.saturating_sub(started.elapsed());
+                    self.start_lifecycle_timer(network, timer, after, cx);
                 }
                 lifecycle::Effect::Reconnect => self.start_reconnect(network, false, cx),
                 lifecycle::Effect::ReportStall => {
@@ -2362,6 +2362,27 @@ impl ChatWindow {
                 }
             }
         }
+    }
+
+    fn start_lifecycle_timer(
+        &self,
+        network: NetworkId,
+        timer: lifecycle::Timer,
+        after: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(session) = this.sessions.get_mut(&network) else {
+                    return;
+                };
+                let connected = session.irc.is_some();
+                let effects = session.lifecycle.timer_due(timer, connected);
+                this.run_lifecycle(network, effects, cx);
+            });
+        })
+        .detach();
     }
 
     fn network_of_profile(&self, profile_id: &str) -> Option<NetworkId> {

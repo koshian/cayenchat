@@ -13,6 +13,8 @@ struct Host {
     now: Duration,
     timers: Vec<(Duration, Timer)>,
     connected: bool,
+    /// When the current connection was started.
+    started: Duration,
     /// When each reconnect was asked for.
     reconnects: Vec<Duration>,
     stalls: Vec<Duration>,
@@ -24,6 +26,10 @@ impl Host {
             match effect {
                 Effect::StartTimer { timer, after } => {
                     self.timers.push((self.now + after, timer));
+                }
+                Effect::StartStallTimer { timer, since_start } => {
+                    let at = (self.started + since_start).max(self.now);
+                    self.timers.push((at, timer));
                 }
                 Effect::Reconnect => {
                     self.reconnects.push(self.now);
@@ -38,6 +44,7 @@ impl Host {
     fn connect(&mut self) {
         self.lifecycle.connecting();
         self.connected = true;
+        self.started = self.now;
         let watch = self.lifecycle.watch();
         self.run([watch]);
     }
@@ -46,6 +53,7 @@ impl Host {
         self.lifecycle.close();
         self.lifecycle.connect_anew();
         self.connected = true;
+        self.started = self.now;
         let watch = self.lifecycle.watch();
         self.run([watch]);
     }
@@ -118,6 +126,19 @@ fn a_stalled_opening_is_reported_at_five_and_fifteen_seconds() {
 }
 
 #[test]
+fn a_late_first_stall_report_does_not_put_off_the_second() {
+    let mut host = Host::default();
+    host.connect_anew();
+    // The host gets to the first timer only after 8 seconds.
+    let (_, timer) = host.timers.remove(0);
+    host.now = secs(8);
+    let effects = host.lifecycle.timer_due(timer, true);
+    host.run(effects);
+    host.advance(secs(60));
+    assert_eq!(host.stalls, [secs(8), secs(15)]);
+}
+
+#[test]
 fn an_answered_or_replaced_connection_reports_no_stall() {
     let mut host = Host::default();
     host.connect_anew();
@@ -141,7 +162,7 @@ fn an_answered_or_replaced_connection_reports_no_stall() {
 fn a_stall_timer_counts_once() {
     let mut lifecycle = Lifecycle::default();
     lifecycle.connect_anew();
-    let Effect::StartTimer { timer, .. } = lifecycle.watch() else {
+    let Effect::StartStallTimer { timer, .. } = lifecycle.watch() else {
         panic!("no timer");
     };
     assert_eq!(lifecycle.timer_due(timer, true).len(), 2);
