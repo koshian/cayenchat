@@ -173,10 +173,7 @@ impl ChatWindow {
             return;
         }
         self.close_remove_channel_prompt(window, cx);
-        if self.state.remove_channel(id).is_some() {
-            self.forget_conversations(&[id]);
-            self.save_channel_layout(Some(network), cx);
-        }
+        self.run_command(cayenchat_app::Command::RemoveChannel(id), cx);
     }
 
     pub(crate) fn toggle_remove_channel_auto_join(&mut self, cx: &mut Context<Self>) {

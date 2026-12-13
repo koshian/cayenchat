@@ -2,6 +2,20 @@
 use super::test_rules::{ASCII, BRACKETS, TILDE};
 use super::*;
 
+/// Jumps to the next notified line and returns the line to show.
+fn jump(state: &mut AppState) -> Option<(ConversationId, u64)> {
+    state
+        .dispatch(Command::NextNotifiedMessage)
+        .into_iter()
+        .find_map(|effect| match effect {
+            commands::Effect::Reveal {
+                conversation,
+                sequence,
+            } => Some((conversation, sequence)),
+            _ => None,
+        })
+}
+
 /// One network (ID 1) with the given channels, connecting.
 fn live_state(host: String, channels: Vec<String>) -> AppState {
     let mut state = AppState::with_networks(vec![NetworkConfig {
@@ -1840,11 +1854,9 @@ fn history_lines_flagged_for_attention_are_visited_at_their_own_place() {
     let (first, second) = (seq("p401"), seq("p403"));
 
     for expected in [first, second, live] {
-        state.dispatch(Command::NextNotifiedMessage);
-        assert_eq!(state.take_reveal(), Some((id, expected)));
+        assert_eq!(jump(&mut state), Some((id, expected)));
     }
-    state.dispatch(Command::NextNotifiedMessage);
-    assert_eq!(state.take_reveal(), None);
+    assert_eq!(jump(&mut state), None);
 }
 
 #[test]
@@ -2578,8 +2590,7 @@ fn notified_lines_are_visited_oldest_first_across_conversations_then_stop() {
 
     let mut visited = Vec::new();
     while state.has_attention() {
-        state.dispatch(Command::NextNotifiedMessage);
-        let (id, sequence) = state.take_reveal().expect("a line to reveal");
+        let (id, sequence) = jump(&mut state).expect("a line to reveal");
         assert_eq!(state.selection(), Selection::Channel(id));
         let text = &state
             .conversation(id)
@@ -2602,9 +2613,8 @@ fn notified_lines_are_visited_oldest_first_across_conversations_then_stop() {
     );
     // Everything was visited: nothing moves, nothing is revealed.
     state.dispatch(Command::SelectChannel(b));
-    state.dispatch(Command::NextNotifiedMessage);
+    assert_eq!(jump(&mut state), None);
     assert_eq!(state.selection(), Selection::Channel(b));
-    assert_eq!(state.take_reveal(), None);
 }
 
 #[test]
@@ -2619,8 +2629,7 @@ fn a_line_is_noted_once_and_the_list_is_bounded() {
         notified(&mut state, "#a", &n.to_string());
     }
     assert_eq!(state.attention.len(), MAX_ATTENTION);
-    state.dispatch(Command::NextNotifiedMessage);
-    let (id, sequence) = state.take_reveal().unwrap();
+    let (id, sequence) = jump(&mut state).unwrap();
     let text = &state
         .conversation(id)
         .unwrap()
@@ -2670,8 +2679,7 @@ fn history_cannot_push_an_unvisited_live_line_out_of_the_full_list() {
     // conversation (history sits before it).
     let mut visited = Vec::new();
     while state.has_attention() {
-        state.dispatch(Command::NextNotifiedMessage);
-        visited.push(state.take_reveal().unwrap());
+        visited.push(jump(&mut state).unwrap());
     }
     assert_eq!(visited.last(), Some(&(id, live)));
     assert!(visited.windows(2).all(|pair| pair[0].1 < pair[1].1));
@@ -2694,8 +2702,7 @@ fn history_cannot_push_an_unvisited_live_line_out_of_the_full_list() {
     lines[0].attention = true;
     state.insert_older_history(id, request.request, lines, false);
     assert_eq!(state.attention.len(), MAX_ATTENTION);
-    state.dispatch(Command::NextNotifiedMessage);
-    let (_, sequence) = state.take_reveal().unwrap();
+    let (_, sequence) = jump(&mut state).unwrap();
     let first = state
         .conversation(id)
         .unwrap()
@@ -2764,9 +2771,8 @@ fn resetting_or_removing_a_network_drops_its_notified_lines() {
 
     state.reset_network(NetworkId(1), vec!["#a".into()]);
     assert_eq!(state.attention.len(), 1);
-    state.dispatch(Command::NextNotifiedMessage);
+    assert!(jump(&mut state).is_some());
     assert_eq!(state.selection(), Selection::Channel(two));
-    assert!(state.take_reveal().is_some());
     assert!(!state.has_attention());
     assert_ne!(one, state.channel_id(NetworkId(1), "#a").unwrap());
 
@@ -2782,8 +2788,7 @@ fn resetting_or_removing_a_network_drops_its_notified_lines() {
     state.note_attention(two_id);
     state.sync_networks(&[]);
     assert!(!state.has_attention());
-    state.dispatch(Command::NextNotifiedMessage);
-    assert_eq!(state.take_reveal(), None);
+    assert_eq!(jump(&mut state), None);
 }
 
 #[test]
@@ -3156,8 +3161,7 @@ fn notified_history_lines_follow_their_line_when_the_block_is_ordered() {
     state.push_history_line(id, newer);
     state.push_history_line(id, timed_line("older", Some(10)));
     state.finish_history_for(id, None);
-    state.dispatch(Command::NextNotifiedMessage);
-    let (revealed, sequence) = state.take_reveal().expect("a notified line");
+    let (revealed, sequence) = jump(&mut state).expect("a notified line");
     assert_eq!(revealed, id);
     let line = state.conversations()[0]
         .messages

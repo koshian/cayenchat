@@ -379,6 +379,25 @@ What a backend reports changes that state through one entry,
 - The host passes what decides effects with each call (`EventContext`: the
   notification rules and whether the window is in front of the user).
 
+What the user asks for goes through the other entry,
+`AppState::dispatch(Command) -> Vec<commands::Effect>` (#1505), which also runs
+nothing itself:
+
+- A command is an operation that reads or changes `AppState`: selecting and
+  navigating, moving conversations, channel groups, opening and closing a
+  private conversation, removing a channel, sending text to the selected
+  conversation, and what a typed `/join` selects.
+- What only the host can do comes back as effects: show a line, follow an
+  unread channel just opened, save the tree's layout, drop UI state of a
+  conversation that is gone, send a message, say why nothing was done. The
+  window is the adapter that carries them out (`ChatWindow::carry_out`, and
+  the callers that hold the draft or the window); focus, the title and menus
+  are its own.
+- Requests that depend on no application state stay in the adapter: the
+  backend's own commands (IRC: what starts with `/`, WHOIS, modes, kick,
+  topic, nickname, CTCP, JOIN and PART), and local ones (`/help`,
+  `/charset`). So do the connection checks before anything is sent.
+
 Connections, reconnect timing, the watchdog and dialogs stay in `ui`.
 
 ### ui
@@ -3350,18 +3369,17 @@ Each item is its own task; the order is the suggested one.
 1. **Move IRC event handling and session lifecycle from `ui` into `app`.**
    "Responsibilities" gives `app` event routing and network lifecycle.
    `app` does not depend on `irc-core`: events are applied by
-   `AppState::apply` (#1504, see "Responsibilities"), but the chat window
-   still has the rest:
+   `AppState::apply` (#1504) and user commands by `AppState::dispatch`
+   (#1505, see "Responsibilities"), but the chat window still has the rest:
    - reconnect timing, the watchdog, connection generations and
      `ServerSession` live in `ui`;
    - `ChatWindow` has about 66 fields that mix drawing state with session
      state.
 
-   As a result, commands and the connection lifecycle can only be tested
-   through GPUI, and many changes meet in `crates/ui/src/main.rs`. Steps:
-   1. Handle user commands in `app`, returning effects (#1505).
-   2. Move reconnect and watchdog decisions into `app` (#1506).
-   3. Leave `ChatWindow` with drawing and window management.
+   As a result, the connection lifecycle can only be tested through GPUI,
+   and many changes meet in `crates/ui/src/main.rs`. Steps:
+   1. Move reconnect and watchdog decisions into `app` (#1506).
+   2. Leave `ChatWindow` with drawing and window management.
 
    Every step reduces redraws as well: each one leaves fewer `cx.notify()`
    calls on unrelated state.

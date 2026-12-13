@@ -3,6 +3,7 @@
 pub mod amazon;
 pub mod attachments;
 pub mod avatars;
+pub mod commands;
 pub mod events;
 pub mod groups;
 pub mod links;
@@ -21,6 +22,7 @@ use cayenchat_model::{
     NativeMessageId, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display,
     names::NameRule,
 };
+pub use commands::Command;
 pub use groups::{
     ChannelGroup, DisplayTree, GroupId, GroupMember, GroupSpec, HeadingMarks, Parent,
 };
@@ -110,27 +112,6 @@ pub enum Selection {
     None,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Command {
-    SelectChannel(ConversationId),
-    SelectServer(NetworkId),
-    NextUnreadChannel,
-    PreviousUnreadChannel,
-    /// Jumps to the oldest notified line not yet visited.
-    NextNotifiedMessage,
-    PreviousSelectedChannel,
-    NextActiveChannel,
-    PreviousActiveChannel,
-    NextChannel,
-    PreviousChannel,
-    NextActiveServer,
-    PreviousActiveServer,
-    NextServer,
-    PreviousServer,
-    SelectChannelAt(usize),
-    SelectServerAt(usize),
-}
-
 /// Where a network's connection stands, in terms any backend has. Each
 /// backend's adapter maps its own stages onto these.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,9 +151,6 @@ pub struct AppState {
     /// and the message's sequence. Bounded by `MAX_ATTENTION`; a line the
     /// log trimmed leaves it too.
     attention: VecDeque<(ConversationId, u64)>,
-    /// The line the last jump to a notified line chose, until the UI
-    /// scrolls to it.
-    reveal: Option<(ConversationId, u64)>,
     active_channels: HashSet<ConversationId>,
     active_servers: HashSet<NetworkId>,
     statuses: HashMap<NetworkId, ConnectionStatus>,
@@ -359,7 +337,6 @@ impl AppState {
             unread: HashSet::new(),
             highlighted: HashSet::new(),
             attention: VecDeque::new(),
-            reveal: None,
             active_channels: HashSet::new(),
             active_servers: HashSet::new(),
             statuses: HashMap::new(),
@@ -1545,11 +1522,6 @@ impl AppState {
         !self.attention.is_empty()
     }
 
-    /// The line the last [`Command::NextNotifiedMessage`] moved to, once.
-    pub fn take_reveal(&mut self) -> Option<(ConversationId, u64)> {
-        self.reveal.take()
-    }
-
     /// Forgets the notified lines of `id` that its log no longer holds.
     fn prune_attention(&mut self, id: ConversationId) {
         let first = self
@@ -1560,9 +1532,9 @@ impl AppState {
             .retain(|(conversation, sequence)| *conversation != id || Some(*sequence) >= first);
     }
 
-    /// Selects the conversation of the oldest notified line not yet visited
-    /// and counts that line as visited.
-    fn visit_attention(&mut self) {
+    /// Selects the conversation of the oldest notified line not yet visited,
+    /// counts that line as visited and returns it.
+    fn visit_attention(&mut self) -> Option<(ConversationId, u64)> {
         while let Some((id, sequence)) = self.attention.pop_front() {
             let held = self.conversation(id).is_some_and(|conversation| {
                 conversation
@@ -1572,10 +1544,10 @@ impl AppState {
             });
             if held {
                 self.select_channel(id);
-                self.reveal = Some((id, sequence));
-                return;
+                return Some((id, sequence));
             }
         }
+        None
     }
 
     /// The joined channels of `network` a disconnect just cut off. With
@@ -2328,41 +2300,6 @@ impl AppState {
                         self.select_channel(target);
                         return;
                     }
-                }
-            }
-        }
-    }
-
-    pub fn dispatch(&mut self, command: Command) {
-        match command {
-            Command::SelectChannel(id) => self.select_channel(id),
-            Command::SelectServer(id) => self.select_server(id),
-            Command::NextUnreadChannel => self.cycle_channel(true, ChannelFilter::Unread),
-            Command::PreviousUnreadChannel => self.cycle_channel(false, ChannelFilter::Unread),
-            Command::NextNotifiedMessage => self.visit_attention(),
-            Command::PreviousSelectedChannel => {
-                if let Some(id) = self.previous_channel {
-                    self.select_channel(id);
-                }
-            }
-            Command::NextActiveChannel => self.cycle_channel(true, ChannelFilter::Active),
-            Command::PreviousActiveChannel => self.cycle_channel(false, ChannelFilter::Active),
-            Command::NextChannel => self.cycle_channel(true, ChannelFilter::All),
-            Command::PreviousChannel => self.cycle_channel(false, ChannelFilter::All),
-            Command::NextActiveServer => self.cycle_server(true, true),
-            Command::PreviousActiveServer => self.cycle_server(false, true),
-            Command::NextServer => self.cycle_server(true, false),
-            Command::PreviousServer => self.cycle_server(false, false),
-            Command::SelectChannelAt(index) => {
-                // Numbers count within what the selection is shown under:
-                // its group or its server (D009, D075).
-                if let Some(id) = self.numbered_targets().get(index).copied() {
-                    self.select_channel(id);
-                }
-            }
-            Command::SelectServerAt(index) => {
-                if let Some(id) = self.networks.get(index).map(|server| server.id) {
-                    self.select_server(id);
                 }
             }
         }
