@@ -476,6 +476,7 @@ impl ChatWindow {
         let network = channel.network;
         let conversation = channel.id;
         let avatars_shown = self.avatars_shown(network);
+        let member_menu_open = self.member_list.read(cx).menu.is_some();
         let chat = cx.weak_entity();
         (start..end)
             .map(|index| {
@@ -531,11 +532,13 @@ impl ChatWindow {
                             .child(label.clone()),
                     )
                     // A shortened name is read in full on hover.
-                    .tooltip({
-                        move |_, cx| {
-                            let full = label.clone();
-                            cx.new(|_| tooltip::TextTooltip(full)).into()
-                        }
+                    .when(!member_menu_open, |row| {
+                        row.tooltip({
+                            move |_, cx| {
+                                let full = label.clone();
+                                cx.new(|_| tooltip::TextTooltip(full)).into()
+                            }
+                        })
                     })
                     .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                         let click = if event.modifiers.secondary(cx) {
