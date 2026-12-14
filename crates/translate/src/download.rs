@@ -929,7 +929,7 @@ mod tests {
                 .env(CHILD_DIRECTORY, directory)
                 .env(CHILD_URL, url)
                 .stdin(Stdio::piped())
-                .stdout(Stdio::null())
+                .stdout(Stdio::inherit())
                 .spawn()
                 .unwrap();
             let mut other = OtherProcess(child);
@@ -945,7 +945,8 @@ mod tests {
         /// Lets it finish its download.
         fn finish(mut self) {
             self.0.stdin.take().unwrap().write_all(b"\n").unwrap();
-            assert!(self.0.wait().unwrap().success());
+            let status = self.0.wait().unwrap();
+            assert!(status.success(), "child test process exited with {status}");
         }
     }
 
