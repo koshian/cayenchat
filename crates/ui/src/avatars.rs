@@ -25,7 +25,7 @@ use cayenchat_media::{
     cache::{CacheLimits, Job, Lookup, PreviewCache},
     policy,
 };
-use gpui::{Context, RenderImage, Window};
+use gpui::{App, Context, RenderImage, Window};
 
 use crate::{ChatWindow, default_avatar};
 
@@ -475,6 +475,10 @@ impl ChatWindow {
         result: Result<(Arc<RenderImage>, usize), LoadError>,
         cx: &mut Context<Self>,
     ) {
+        let ready_member_avatar = result.is_ok()
+            && self.member_list.read_with(cx, |list, _| {
+                list.shows_avatar_source(self, &job.source.source)
+            });
         self.avatars.originals.get_mut().settle(&job.source.source);
         let finished = self
             .avatars
@@ -482,10 +486,14 @@ impl ChatWindow {
             .get_mut()
             .finish(job, result, Instant::now());
         if finished.applied {
-            // Both avatar panes are cached; the slot size does not change.
+            // A cached avatar is shown in the channel log and, when one of
+            // the selected roster's entries uses it, in that member pane.
             self.refresh_whois_avatars(cx);
             // The settings icon draws from this cache too.
             self.refresh_settings(cx);
+            if ready_member_avatar {
+                App::notify(cx, self.member_list.entity_id());
+            }
             self.redraw_channel_log(cx);
         }
         self.schedule_avatar_retry(cx);

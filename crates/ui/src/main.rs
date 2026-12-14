@@ -1018,6 +1018,8 @@ struct ChatWindow {
     wallpapers: channel_look::Wallpapers,
     // Created on first render, when this window's entity exists.
     panes: Option<ChatPanes>,
+    /// Routes window state changes only to panes whose rendered inputs changed.
+    _pane_router: Subscription,
     // A channel a typed `/join` just selected; the window catches up (focus,
     // title) after the event batch.
     join_selected: Option<ConversationId>,
@@ -1643,6 +1645,7 @@ impl ChatWindow {
             member_list: cx.new(|cx| member_list::MemberList::new(&chat, cx)),
             wallpapers: channel_look::Wallpapers::default(),
             panes: None,
+            _pane_router: cx.observe_self(|this, cx| this.notify_changed_panes(cx)),
             join_selected: None,
             draft_input: draft_input.clone(),
             startup_notice: feedback.clone(),
@@ -2041,7 +2044,8 @@ impl ChatWindow {
                     self.state.name_rule(network),
                     id,
                     &conversation.members,
-                )
+                );
+                list.selection_revision = list.selection_revision.wrapping_add(1);
             });
         }
     }
@@ -5289,8 +5293,10 @@ impl ChatWindow {
                 // only who left in between still matters.
                 if let Some(id) = self.state.channel_id(network, channel) {
                     let rule = self.state.name_rule(network);
-                    self.member_list
-                        .update(cx, |list, _| list.selection.retain_present(rule, id, users));
+                    self.member_list.update(cx, |list, _| {
+                        list.selection.retain_present(rule, id, users);
+                        list.selection_revision = list.selection_revision.wrapping_add(1);
+                    });
                 }
                 continue;
             }
@@ -7636,6 +7642,33 @@ impl ChatWindow {
     pub(crate) fn redraw_logs(&mut self, cx: &mut Context<Self>) {
         App::notify(cx, self.combined_log.entity_id());
         self.redraw_channel_log(cx);
+    }
+
+    /// A window notification can come from input, a menu, or state changes.
+    /// Route it only to cached panes whose rendered inputs changed.
+    fn notify_changed_panes(&mut self, cx: &mut Context<Self>) {
+        let Some(panes) = self.panes.clone() else {
+            return;
+        };
+        let channel = log_view::ChannelData::of(self);
+        let combined = log_view::CombinedData::of(self);
+        self.channel_log
+            .update(cx, |log, cx| log.notify_if_changed(&channel, cx));
+        self.combined_log
+            .update(cx, |log, cx| log.notify_if_changed(&combined, cx));
+
+        let tree_changed = panes
+            .channel_tree
+            .read_with(cx, |tree, cx| tree.needs_redraw(self, cx));
+        if tree_changed {
+            panes.channel_tree.update(cx, |_, cx| cx.notify());
+        }
+        let members_changed = self
+            .member_list
+            .read_with(cx, |list, _| list.needs_redraw(self));
+        if members_changed {
+            self.member_list.update(cx, |_, cx| cx.notify());
+        }
     }
 
     /// The fixed avatar slot of a message or member row: the image when it

@@ -52,7 +52,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | WHOIS collection capped (32 pending nicknames, 512 items each, 256 KiB total channel-entry bytes and 256 KiB total extra-line bytes); rosters cached only for joined channels | `irc-core` `MAX_PENDING_WHOIS`, `MAX_WHOIS_ITEMS`, `MAX_WHOIS_CHANNEL_BYTES`, `MAX_WHOIS_EXTRA_BYTES` | Same. |
 | Virtualized panes: both logs, member list and channel tree use GPUI `list`/`uniform_list` with 400 px overdraw | `ui::log_list` | Only rows near the viewport are laid out. |
 | `LogList::sync` splices only rows whose sequences appeared or disappeared | `ui::log_list` | Measured row heights and scroll position survive appends, trims and channel switches. |
-| The four panes are separate views drawn with `AnyView::cached` | `ui` `ChatPanes`, `log_view`, `member_list`, `tree_view` | A keystroke redraws only the window shell and the draft; a GPUI test (`typing_reuses_panes_and_new_messages_redraw_them`) asserts it. State changes that affect panes must `cx.notify()` the chat window. The logs own their selection, hover, emphasis and scroll state, and a change of it redraws that log alone (the same test). A notification of the window redraws a log only when what it draws changed (`architecture.md`, `the_logs_redraw_for_their_lines_and_not_for_the_member_menu`). |
+| The four panes are separate views drawn with `AnyView::cached`; one window router sends redraws to panes whose displayed inputs changed | `ui` `ChatWindow::notify_changed_panes`, `log_view`, `member_list`, `tree_view` | A keystroke redraws only the window shell and the draft; a GPUI test (`typing_reuses_panes_and_new_messages_redraw_them`) asserts it. The logs own their selection, hover, emphasis and scroll state, and a change of it redraws that log alone. The member list compares the selected roster and avatar revisions, so line-only changes leave it cached. |
 | Message times stored as minutes (`TimeOfDay`); a retained `Message` is 64 bytes plus its sender and text | `model` | Smaller logs, one fewer allocation per line. |
 | Member changes are sent as deltas (the whole list only at the end of NAMES); a QUIT or NICK touches only the channels that listed the user; a delta is placed by binary search in the sorted list; roster sort keys computed once per member | `irc-core` `MemberTable`, `app` `member_joined` and the like, `sorted_members` | Large channels. |
 | Linux: bounded per-word shaping cache (swept every 128 lines, entries unused for four sweeps dropped). **Not applied since GPUI 0.3.12 (D094):** the cache key lacks the text direction | `vendor/gpui` (0.2.2 reference), see `PATCHES.md` | A channel switch does not reshape every newly visible line from scratch (issue #5). |
@@ -2155,3 +2155,48 @@ The other steps moved by under 5 %. `typing_after` with four servers, a path
 this change does not touch, ran 289, 285, 285 on the parent and 309, 286, 322
 on the branch: run-to-run spread. The process scenarios (`run_baseline.py`)
 were not run.
+
+## Pane-specific redraw routing (#1564)
+
+Three release runs of `perf_baseline::perf_baseline` before and after routing
+window notifications to panes whose displayed inputs changed. Linux x86_64,
+`rustc 1.99.1`, same shared-container machine; medians of the three run
+medians, in µs:
+
+| Step | Before | After |
+|---|---:|---:|
+| `typing` | 242.7 | 245.3 |
+| `channel_switch` | 1,690.4 | 1,681.7 |
+| `select_same` | 1,301.4 | 1,314.0 |
+| `switch_unread` | 1,690.6 | 1,681.1 |
+| `scroll_20_rows` | 1,298.5 | 1,294.6 |
+| `event_batch_256` | 1,669.5 | 1,499.5 |
+| `typing_after` | 250.4 | 255.3 |
+| `roster_2000` | 680.8 | 695.8 |
+| `roster_burst_32` | 1,684.5 | 1,701.9 |
+| `resize` | 2,103.1 | 2,118.4 |
+
+The three `event_batch_256` run medians after the change were 2,400.6,
+1,496.5 and 1,499.5 µs; the first run was an outlier. The other steps stayed
+within their run-to-run spread.
+
+S4a (`run_baseline.py --runs 3 --load-only`) used the same Linux x86_64
+machine and Xvfb display for both builds, with 200 messages/s across 10
+channels. CPU is percent of one core, medians across three runs:
+
+| Build | S4a CPU % | Range |
+|---|---:|---:|
+| Before | 110.73 | 107.38–112.40 |
+| After | 108.17 | 107.34–112.39 |
+
+The after S4a drain lag was 0.0–0.001 s and PING round-trip median 0.4–0.6
+ms. Linux's sampler has no desktop visibility probe (`window visible: None`),
+so this is a rendered Xvfb comparison, not a measurement on a physical
+desktop. Both builds rendered in the isolated Xvfb display; an initial after
+attempt that shared another test's display was discarded and not used above.
+
+The member-list update is now based on its selected conversation's roster and
+avatar revisions; cache completion redraws it only when the selected roster
+uses that avatar. The pane render counter test checks that selected-channel
+lines redraw only their log, roster changes redraw only the member list, and
+an avatar used by the selected roster redraws that list along with both logs.

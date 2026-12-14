@@ -90,9 +90,10 @@ impl ChatWindow {
             Effect::DropOwnMessage { local_id } => self.drop_own_message(network, local_id),
             Effect::DropOwnMessages => self.drop_own_messages(network),
             Effect::MembersChanged(id) => self.retain_chosen_members(network, id, cx),
-            Effect::Parted(id) => self
-                .member_list
-                .update(cx, |list, _| list.selection.forget_conversation(id)),
+            Effect::Parted(id) => self.member_list.update(cx, |list, _| {
+                list.selection.forget_conversation(id);
+                list.selection_revision = list.selection_revision.wrapping_add(1);
+            }),
             Effect::JoinSelected(id) => self.join_selected = Some(id),
         }
     }

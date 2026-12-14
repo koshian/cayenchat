@@ -33,7 +33,7 @@ struct ReiwaShapeKey {
 /// The window state the channel log draws that tells by its value whether it
 /// changed (see the module documentation).
 #[derive(PartialEq)]
-struct ChannelData {
+pub(crate) struct ChannelData {
     selection: Selection,
     /// The lines on show: the selected conversation's revision, or the newest
     /// line of the selected server's log, which only grows at its end.
@@ -48,7 +48,7 @@ struct ChannelData {
 }
 
 impl ChannelData {
-    fn of(chat: &ChatWindow) -> Self {
+    pub(crate) fn of(chat: &ChatWindow) -> Self {
         let network = chat.selected_network_id();
         let lines = match chat.state.selected_channel() {
             Some(channel) => channel.revision,
@@ -106,13 +106,13 @@ impl CombinedSource {
 
 /// [`ChannelData`] of the combined log.
 #[derive(PartialEq)]
-struct CombinedData {
+pub(crate) struct CombinedData {
     source: CombinedSource,
     wallpaper: Option<ImageId>,
 }
 
 impl CombinedData {
-    fn of(chat: &ChatWindow) -> Self {
+    pub(crate) fn of(chat: &ChatWindow) -> Self {
         Self {
             source: CombinedSource::of(&chat.state),
             wallpaper: chat.wallpapers.combined_log.image_id(),
@@ -148,7 +148,6 @@ pub(crate) struct ChannelLog {
     drawn: Option<ChannelData>,
     #[cfg(test)]
     pub(crate) renders: usize,
-    _chat_changed: Subscription,
 }
 
 impl ChannelLog {
@@ -156,7 +155,7 @@ impl ChannelLog {
     pub(crate) fn new(
         chat: &Entity<ChatWindow>,
         focus: FocusHandle,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> Self {
         Self {
             chat: chat.downgrade(),
@@ -174,11 +173,12 @@ impl ChannelLog {
             drawn: None,
             #[cfg(test)]
             renders: 0,
-            _chat_changed: cx.observe(chat, |log, chat, cx| {
-                if log.drawn.as_ref() != Some(&ChannelData::of(chat.read(cx))) {
-                    cx.notify();
-                }
-            }),
+        }
+    }
+
+    pub(crate) fn notify_if_changed(&self, data: &ChannelData, cx: &mut Context<Self>) {
+        if self.drawn.as_ref() != Some(data) {
+            cx.notify();
         }
     }
 
@@ -1185,11 +1185,10 @@ pub(crate) struct CombinedLog {
     drawn: Option<CombinedData>,
     #[cfg(test)]
     pub(crate) renders: usize,
-    _chat_changed: Subscription,
 }
 
 impl CombinedLog {
-    pub(crate) fn new(chat: &Entity<ChatWindow>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(chat: &Entity<ChatWindow>, _cx: &mut Context<Self>) -> Self {
         Self {
             chat: chat.downgrade(),
             list: LogList::new(),
@@ -1198,11 +1197,12 @@ impl CombinedLog {
             drawn: None,
             #[cfg(test)]
             renders: 0,
-            _chat_changed: cx.observe(chat, |log, chat, cx| {
-                if log.drawn.as_ref() != Some(&CombinedData::of(chat.read(cx))) {
-                    cx.notify();
-                }
-            }),
+        }
+    }
+
+    pub(crate) fn notify_if_changed(&self, data: &CombinedData, cx: &mut Context<Self>) {
+        if self.drawn.as_ref() != Some(data) {
+            cx.notify();
         }
     }
 

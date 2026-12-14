@@ -368,6 +368,7 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     assert_eq!(renders(cx), before);
 
     // A member list update changes nothing a log shows.
+    let pane_renders = chat.read_with(cx, |chat, _| chat.pane_renders);
     chat.update(cx, |chat, cx| {
         chat.state.set_members(
             NetworkId(1),
@@ -378,8 +379,14 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     });
     cx.run_until_parked();
     assert_eq!(renders(cx), before);
+    assert_eq!(
+        chat.read_with(cx, |chat, _| chat.pane_renders),
+        pane_renders + 1,
+        "a roster change redraws only the member list"
+    );
 
     // An avatar notification redraws the logs.
+    let pane_renders = chat.read_with(cx, |chat, _| chat.pane_renders);
     chat.update(cx, |chat, cx| {
         let event = cayenchat_irc_core::Event::UserAvatar {
             nickname: "bob".into(),
@@ -390,6 +397,11 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     cx.run_until_parked();
     let after_avatar = renders(cx);
     assert!(after_avatar.0 > before.0 && after_avatar.1 > before.1);
+    assert_eq!(
+        chat.read_with(cx, |chat, _| chat.pane_renders),
+        pane_renders + 3,
+        "a visible avatar redraws both logs and the member list"
+    );
     let before = after_avatar;
 
     // A line in the selected channel redraws its log alone, one elsewhere
@@ -3893,7 +3905,11 @@ fn typing_reuses_panes_and_new_messages_redraw_them(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.run_until_parked();
-    assert!(chat.read_with(cx, |chat, _| chat.pane_renders) > rendered);
+    assert_eq!(
+        chat.read_with(cx, |chat, _| chat.pane_renders),
+        rendered + 1,
+        "a selected conversation line redraws only its log"
+    );
     let rows = chat.read_with(cx, |chat, cx| {
         chat.channel_log.read(cx).lists[&Selection::Channel(channel)]
             .state

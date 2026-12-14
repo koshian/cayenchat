@@ -605,9 +605,10 @@ window whenever the draft input changes, so rebuilding every retained line made
 typing, IME composition and channel switching slow, most visibly on Linux. The
 two logs, the member list and the channel tree are therefore separate views drawn
 with `AnyView::cached`: a keystroke redraws only the window shell and the input,
-while each pane reuses its previous layout and paint until the chat window is
-notified of a state change (or the pane itself scrolls or changes hover state).
-State changes that affect panes must call `cx.notify()` on the chat window.
+while each pane reuses its previous layout and paint. A single router observes
+the chat window and notifies only the panes whose rendered inputs changed; a
+pane's own scroll or hover state notifies that pane directly. State changes
+that affect panes still call `cx.notify()` on the chat window.
 The draft row is a separate GPUI entity (`DraftInput`, `ui` `draft_input.rs`):
 it owns the per-selection `TextInput`s, their editing and focus state, the
 bounded sent-message history, and paste events. `ChatWindow` supplies the
@@ -631,8 +632,8 @@ over the window's own elements) shows in none. A log redraws when what it
 compares with its last draw differs, and each value is of what that log shows
 alone. The channel tree is its own `ChannelTree` entity (#1508): it owns the
 virtual list, row projection, reveal position, drag feedback and group-name
-input. It observes the chat window, compares only the values the tree draws,
-and notifies itself when those values change. Selection, folding, moving and
+input. The router compares only the values the tree draws and notifies it when
+those values change. Selection, folding, moving and
 group changes go through the chat window's existing command or saved-layout
 paths. The channel log (`ChannelData`): the selection, the selected
 conversation's revision (or the newest line of the selected server's log), the
@@ -653,10 +654,15 @@ The member list is its own `MemberList` entity (#1509, `ui` `member_list.rs`):
 it owns the virtual list's scroll position, the chosen members and the member
 context menu (the popup itself is drawn by the chat window, above the panes).
 The roster, names, rank marks and avatars stay app and window state: rows are
-built in the chat window's context, and the list redraws on every
-notification of the window, without keeping a copy to compare. Row listeners
-call the chat window, which then updates the list, because the list cannot be
-updated while it handles its own event and the window reaches into it.
+built in the chat window's context. Its `MemberData` compares the selected
+conversation and its member revision, the selected network's avatar revision,
+own nickname, name rule, avatar setting and appearance. `AppState` advances a
+conversation's member revision only when its roster changes. The router
+notifies the member list only when those inputs change. When an avatar image
+finishes loading, its source is matched against the selected roster and only
+that member list is notified when it uses the image. Row listeners call the
+chat window, which then updates the list, because the list cannot be updated
+while it handles its own event and the window reaches into it.
 GPUI redraws every view, cached or not, after `window.refresh()`, which it
 calls itself when the focus moves and when a mouse button goes down or up on a
 clickable element. So a click still redraws the logs; this is not something a

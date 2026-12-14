@@ -40,6 +40,7 @@ fn merged_tails_match_collecting_and_sorting() {
             members: Vec::new(),
             mode_label: None,
             revision: 0,
+            members_revision: 0,
         })
         .collect();
     for sequence in 1..=500u64 {

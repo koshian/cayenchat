@@ -86,6 +86,8 @@ pub struct Conversation {
     /// had before, so a view of them can tell it must be rebuilt. 0 until the
     /// first change.
     pub revision: u64,
+    /// Grows when the participant list changes, independently of log lines.
+    pub members_revision: u64,
 }
 
 impl Conversation {
