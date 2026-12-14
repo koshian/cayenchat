@@ -195,6 +195,7 @@ class FixtureSession:
         self.scratch = tempfile.TemporaryDirectory(prefix="pixel-check-")
         self.directory = directory or os.path.join(self.scratch.name, "gui")
         self.listener = None
+        self.last_shot = None
 
     def __enter__(self):
         self.listener = socket.socket()
@@ -224,7 +225,9 @@ class FixtureSession:
             self.run("stop")
         finally:
             self.listener.close()
-            self.scratch.cleanup()
+            exc_type = exc[0]
+            if exc_type is None or not issubclass(exc_type, PixelMismatch):
+                self.scratch.cleanup()
 
     def run(self, *args):
         env = dict(os.environ, CAYENCHAT_GUI_SESSION=self.directory)
@@ -235,15 +238,20 @@ class FixtureSession:
         return result.stdout.strip()
 
     def screen(self, what="screen"):
-        """The settled screen; the PNG is also saved under the session's shots/."""
+        """The settled, drawn screen; the PNG is also saved under shots/."""
         import gui_session
         state = gui_session.load(self.directory)
         display = gui_session.display_for(state)
-        shot, still = gui_session.settle(display)
-        if not still:
-            raise PixelMismatch("the screen kept changing")
-        display.save(shot, what)
-        return Pixels(*shot)
+        deadline = time.monotonic() + 20
+        while True:
+            shot, still = gui_session.settle(display, timeout=3)
+            pixels = Pixels(*shot)
+            self.last_shot = display.save(shot, what)
+            if still and pixels.colors() != {(0, 0, 0): pixels.width * pixels.height}:
+                return pixels
+            if time.monotonic() >= deadline:
+                reason = "the screen kept changing" if not still else "the screen stayed black"
+                raise PixelMismatch(f"{reason}; screenshot: {self.last_shot}")
 
     def pane(self, rect, what="screen"):
         """Only `rect` of the settled screen (the PNG saved is the whole screen,

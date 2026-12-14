@@ -1463,7 +1463,10 @@ full manual GUI runs, repeated for every review):
   loaded after the window is first drawn), so a check of such content passes
   its assertions to `FixtureSession.expect_screen`, which repeats them on new
   screens until they hold or a time limit passes (#1304); a fixed sleep is not
-  used. Its pure parts are unit tested in `test_pixel_check.py` (including
+  used. The first frame also waits past an all-black framebuffer, and the
+  fixture retries a settled all-black screen; if it times out, it leaves its
+  last full-screen PNG in the session directory and names that path in the
+  failure. Its pure parts are unit tested in `test_pixel_check.py` (including
   that a wrong expectation fails). `scripts/e2e/log_colors_gui.py` is the
   first user: the log's configured background and alternate-row colors, and
   the alternate-row modes drawing differently; `--expect-background` shows it
