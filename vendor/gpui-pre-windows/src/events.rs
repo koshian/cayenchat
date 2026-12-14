@@ -644,9 +644,18 @@ impl WindowsWindowInner {
     }
 
     fn retrieve_caret_position(&self) -> Option<POINT> {
+        self.retrieve_ime_position(|input_handler| {
+            Some(input_handler.selected_text_range(false)?.range)
+        })
+    }
+
+    fn retrieve_ime_position(
+        &self,
+        range: impl FnOnce(&mut PlatformInputHandler) -> Option<std::ops::Range<usize>>,
+    ) -> Option<POINT> {
         self.with_input_handler_and_scale_factor(|input_handler, scale_factor| {
-            let caret_range = input_handler.selected_text_range(false)?;
-            let caret_position = input_handler.bounds_for_range(caret_range.range)?;
+            let range = range(input_handler)?;
+            let caret_position = input_handler.bounds_for_range(range)?;
             Some(POINT {
                 // logical to physical
                 x: (caret_position.origin.x.as_f32() * scale_factor) as i32,
@@ -736,7 +745,35 @@ impl WindowsWindowInner {
             return Some(0);
         }
         let ctx = ImeContext::get(handle)?;
-        self.handle_ime_composition_inner(*ctx, lparam)
+        let handled = self.handle_ime_composition_inner(*ctx, lparam);
+        // CayenChat patch (#1502): keep the candidate window at the clause
+        // being converted, also when it is on another row of a wrapped input.
+        // The layout asked here is the last painted one, which is all there is
+        // to wait for while the text stays; `draw_window` asks again after the
+        // next frame, in case the new text wraps elsewhere.
+        if lparam.0 as u32 & (GCS_COMPSTR.0 | GCS_COMPATTR.0) != 0 {
+            self.place_ime_at_clause(handle, *ctx);
+            self.state.ime_position_stale.set(true);
+        }
+        handled
+    }
+
+    /// Places the IME windows where the clause being converted starts, or the
+    /// composition while no clause is; does nothing without a composition. The
+    /// selection does not tell: during conversion the caret is at the
+    /// composition's end.
+    fn place_ime_at_clause(&self, handle: HWND, ctx: HIMC) {
+        let Some(clause) = retrieve_target_clause_start(ctx) else {
+            return;
+        };
+        let position = self.retrieve_ime_position(|input_handler| {
+            let marked = input_handler.marked_text_range()?;
+            let start = marked.end.min(marked.start + clause);
+            Some(start..start)
+        });
+        if let Some(position) = position {
+            self.update_ime_position(handle, position);
+        }
     }
 
     fn handle_ime_composition_inner(&self, ctx: HIMC, lparam: LPARAM) -> Option<isize> {
@@ -1406,6 +1443,7 @@ impl WindowsWindowInner {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        self.state.frame_presented.set(false);
         request_frame(RequestFrameOptions {
             require_presentation: false,
             force_render,
@@ -1415,6 +1453,15 @@ impl WindowsWindowInner {
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
+        // CayenChat patch (#1502): the frame just presented holds the layout
+        // of the composition's new text. A throttled or deferred request
+        // presents nothing and leaves this for a later one.
+        if self.state.frame_presented.get()
+            && self.state.ime_position_stale.take()
+            && let Some(ctx) = ImeContext::get(handle)
+        {
+            self.place_ime_at_clause(handle, *ctx);
+        }
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 
         Some(0)
@@ -1796,6 +1843,33 @@ fn should_use_ime_cursor_position(attrs: &[u8], cursor_pos: usize) -> bool {
         && attrs[cursor_pos - 1] == (ATTR_INPUT as u8);
 
     at_cursor_is_input || before_cursor_is_input
+}
+
+/// The UTF-16 offset in the composition of the clause the IME is working on,
+/// 0 when no clause is, `None` when the attributes cannot be read, so that the
+/// IME windows stay where they are (CayenChat #1502).
+fn retrieve_target_clause_start(ctx: HIMC) -> Option<usize> {
+    // Negative values are `IMM_ERROR_*`.
+    let size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) };
+    let mut attrs = vec![0u8; usize::try_from(size).ok()?];
+    let read = unsafe {
+        ImmGetCompositionStringW(
+            ctx,
+            GCS_COMPATTR,
+            Some(attrs.as_mut_ptr().cast()),
+            attrs.len() as u32,
+        )
+    };
+    let target = attrs
+        .get(..usize::try_from(read).ok()?)?
+        .iter()
+        .position(|&attr| {
+            matches!(
+                u32::from(attr),
+                ATTR_TARGET_CONVERTED | ATTR_TARGET_NOTCONVERTED
+            )
+        });
+    Some(target.unwrap_or(0))
 }
 
 #[inline]

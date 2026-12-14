@@ -8,12 +8,12 @@
 //! stay with its real server.
 
 use crate::localization::Key;
-use cayenchat_app::{Command, GroupId, GroupMember, GroupSpec, HeadingMarks, Parent};
+use cayenchat_app::{Command, GroupId, GroupMember, GroupSpec, Parent};
 use cayenchat_model::{ConversationId, NetworkId, display};
 use cayenchat_storage::order::{StoredGroup, StoredMember};
 use gpui::{prelude::*, *};
 
-use crate::{ChatWindow, DraggedChannel, button_order, input::TextInput, theme};
+use crate::{ChatWindow, DraggedChannel, button_order, theme};
 
 /// The menu of a right click on a group heading.
 pub(crate) struct GroupMenu {
@@ -23,25 +23,11 @@ pub(crate) struct GroupMenu {
     pub(crate) confirming: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum GroupEditTarget {
     /// A group being created for a channel; nothing exists until Enter.
     New(ConversationId),
     Rename(GroupId),
-}
-
-/// The name field in the tree: a new group's row, or a renamed heading.
-pub(crate) struct GroupEdit {
-    pub(crate) target: GroupEditTarget,
-    pub(crate) input: Entity<TextInput>,
-    /// Leaving the field cancels the edit.
-    _blur: Subscription,
-}
-
-/// A heading a dragged channel would be dropped on.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HeadingTarget {
-    Group(GroupId),
-    Server(NetworkId),
 }
 
 impl ChatWindow {
@@ -224,7 +210,6 @@ impl ChatWindow {
         group: GroupId,
         cx: &mut Context<Self>,
     ) {
-        self.drop_heading = None;
         self.run_command(
             Command::MoveToGroup {
                 id: dragged.id,
@@ -242,27 +227,10 @@ impl ChatWindow {
         server: NetworkId,
         cx: &mut Context<Self>,
     ) {
-        self.drop_heading = None;
         if dragged.network == server {
             self.run_command(Command::ReturnToServer(dragged.id), cx);
         }
         cx.notify();
-    }
-
-    /// Follows the pointer over a heading during a channel drag.
-    pub(crate) fn set_heading_target(
-        &mut self,
-        target: HeadingTarget,
-        inside: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if inside && self.drop_heading != Some(target) {
-            self.drop_heading = Some(target);
-            cx.notify();
-        } else if !inside && self.drop_heading == Some(target) {
-            self.drop_heading = None;
-            cx.notify();
-        }
     }
 
     /// Opens the name field for a group that will be created for the channel.
@@ -293,41 +261,34 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let placeholder = self.i18n.text(Key::GroupNamePlaceholder);
-        let input = cx.new(|cx| TextInput::new_field(&placeholder, initial, false, cx));
-        input.update(cx, |input, cx| input.select_everything(cx));
-        let handle = input.focus_handle(cx);
-        let blur = cx.on_blur(&handle, window, |this, _, cx| {
-            if this.group_edit.take().is_some() {
-                cx.notify();
-            }
-        });
-        self.group_edit = Some(GroupEdit {
-            target,
-            input,
-            _blur: blur,
-        });
-        window.focus(&handle, cx);
-        self.group_edit_reveal = true;
-        cx.notify();
+        if let Some(tree) = self.panes.as_ref().map(|panes| panes.channel_tree.clone()) {
+            tree.update(cx, |tree, cx| {
+                tree.begin_group_edit(target, initial, &placeholder, window, cx)
+            });
+        }
     }
 
     /// Whether the group name field has the keyboard focus.
     pub(crate) fn group_edit_focused(&self, window: &Window, cx: &App) -> bool {
-        self.group_edit
+        self.panes
             .as_ref()
-            .is_some_and(|edit| edit.input.read(cx).focus_handle(cx).is_focused(window))
+            .is_some_and(|panes| panes.channel_tree.read(cx).group_edit_focused(window, cx))
     }
 
     /// Enter in the name field. An unusable or taken name keeps the field.
     pub(crate) fn commit_group_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(edit) = self.group_edit.as_ref() else {
+        let Some(edit) = self
+            .panes
+            .as_ref()
+            .and_then(|panes| panes.channel_tree.read(cx).group_edit_snapshot(cx))
+        else {
             return;
         };
-        if edit.input.read(cx).is_composing() {
+        let (target, text, composing) = edit;
+        if composing {
             return;
         }
-        let text = edit.input.read(cx).text().to_owned();
-        let command = match edit.target {
+        let command = match target {
             GroupEditTarget::New(conversation) => Command::CreateGroup {
                 name: &text,
                 first: conversation,
@@ -339,7 +300,11 @@ impl ChatWindow {
         };
         let done = self.run_command(command, cx);
         if done {
-            self.group_edit = None;
+            if let Some(tree) = self.panes.as_ref().map(|panes| panes.channel_tree.clone()) {
+                tree.update(cx, |tree, cx| {
+                    tree.end_group_edit(cx);
+                });
+            }
             self.focus_draft(window, cx);
         }
         cx.notify();
@@ -347,7 +312,12 @@ impl ChatWindow {
 
     /// Escape in the name field: no group is created, nothing moves.
     pub(crate) fn cancel_group_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.group_edit.take().is_some() {
+        let closed = self.panes.as_ref().is_some_and(|panes| {
+            panes
+                .channel_tree
+                .update(cx, |tree, cx| tree.end_group_edit(cx))
+        });
+        if closed {
             self.focus_draft(window, cx);
             cx.notify();
         }
@@ -528,117 +498,6 @@ impl ChatWindow {
                     .child(self.i18n.text(Key::GroupNew))
                     .on_click(cx.listener(|this, _, window, cx| this.begin_new_group(window, cx))),
             )
-            .into_any_element()
-    }
-
-    /// A group heading, or the heading of the group being renamed.
-    pub(crate) fn render_group_row(
-        &mut self,
-        id: GroupId,
-        HeadingMarks {
-            unread,
-            highlighted,
-        }: HeadingMarks,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = theme::current(cx);
-        let Some(group) = self.state.group(id) else {
-            return div().into_any_element();
-        };
-        let collapsed = group.collapsed;
-        let name = display::neutralize_bidi(&group.name).into_owned();
-        let renaming = self
-            .group_edit
-            .as_ref()
-            .filter(|edit| matches!(edit.target, GroupEditTarget::Rename(group) if group == id));
-        let target = self.drop_heading == Some(HeadingTarget::Group(id));
-        let row = div()
-            .id(("group", id.0))
-            .px_2()
-            .pt_2()
-            .pb_1()
-            .when(unread, |d| d.font_weight(FontWeight::BOLD))
-            .cursor_pointer()
-            .hover(|d| d.bg(theme.hover_strong))
-            .when(target, |d| d.bg(theme.selected))
-            .when(highlighted, |d| d.text_color(theme.panes.highlight));
-        if let Some(edit) = renaming {
-            return self.group_edit_row(row, edit.input.clone(), cx);
-        }
-        let color = if highlighted {
-            theme.panes.highlight
-        } else {
-            theme.text
-        };
-        row.flex()
-            .items_center()
-            .child(
-                tree_icon(
-                    if collapsed {
-                        "chevron-right"
-                    } else {
-                        "chevron-down"
-                    },
-                    color,
-                )
-                .mr_1(),
-            )
-            .when(highlighted, |d| d.child(highlight_icon(color)))
-            .child(div().min_w_0().truncate().child(name))
-            .on_drag_move(
-                cx.listener(move |this, event: &DragMoveEvent<DraggedChannel>, _, cx| {
-                    let inside =
-                        event.bounds.contains(&event.event.position) && !event.drag(cx).private;
-                    this.set_heading_target(HeadingTarget::Group(id), inside, cx);
-                }),
-            )
-            .on_drop(cx.listener(move |this, dragged: &DraggedChannel, _, cx| {
-                this.dragging_channel = None;
-                this.drop_target = None;
-                if !dragged.private {
-                    this.drop_on_group(dragged, id, cx);
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.open_group_menu(id, event.position, window);
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(id, cx)))
-            .into_any_element()
-    }
-
-    /// The row of a group being created, with its name field.
-    pub(crate) fn render_new_group_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(input) = self
-            .group_edit
-            .as_ref()
-            .filter(|edit| matches!(edit.target, GroupEditTarget::New(_)))
-            .map(|edit| edit.input.clone())
-        else {
-            return div().into_any_element();
-        };
-        let row = div().id("group-new").px_2().pt_2().pb_1();
-        self.group_edit_row(row, input, cx)
-    }
-
-    /// Enter commits and Escape cancels, wherever the field's key goes.
-    fn group_edit_row(
-        &self,
-        row: Stateful<Div>,
-        input: Entity<TextInput>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        row.child(input)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
-                    this.cancel_group_edit(window, cx);
-                    cx.stop_propagation();
-                }
-            }))
             .into_any_element()
     }
 }

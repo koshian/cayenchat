@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use cayenchat_app::{Command, MoveTo, Parent, Selection};
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{App, Entity, TestAppContext, VisualTestContext};
 
-use super::{ChatWindow, TreeRow};
+use super::ChatWindow;
+use crate::tree_view::TreeRow;
 
 fn open_chat(cx: &mut TestAppContext) -> (Entity<ChatWindow>, &mut VisualTestContext) {
     crate::support::install_test_globals(cx);
@@ -31,8 +32,14 @@ fn open_menu(chat: &mut ChatWindow, name: &str, network: u32) -> cayenchat_model
     id
 }
 
-fn channel_rows(chat: &ChatWindow) -> Vec<String> {
-    chat.tree_rows
+fn channel_rows(chat: &ChatWindow, cx: &App) -> Vec<String> {
+    chat.panes
+        .as_ref()
+        .unwrap()
+        .channel_tree
+        .read(cx)
+        .data
+        .rows
         .iter()
         .map(|row| match *row {
             TreeRow::Server(..) => "server".into(),
@@ -53,9 +60,25 @@ fn a_new_group_is_named_in_the_tree_and_cancel_changes_nothing(cx: &mut TestAppC
         chat.begin_new_group(window, cx);
         // Nothing exists before Enter.
         assert!(chat.state.groups().is_empty());
-        assert!(chat.group_edit.is_some());
+        assert!(
+            chat.panes
+                .as_ref()
+                .unwrap()
+                .channel_tree
+                .read(cx)
+                .group_edit
+                .is_some()
+        );
         chat.cancel_group_edit(window, cx);
-        assert!(chat.group_edit.is_none());
+        assert!(
+            chat.panes
+                .as_ref()
+                .unwrap()
+                .channel_tree
+                .read(cx)
+                .group_edit
+                .is_none()
+        );
         assert!(chat.state.groups().is_empty());
         assert_eq!(
             chat.state.display_parent(a),
@@ -66,14 +89,37 @@ fn a_new_group_is_named_in_the_tree_and_cancel_changes_nothing(cx: &mut TestAppC
         chat.begin_new_group(window, cx);
         // An empty name keeps the field open.
         chat.commit_group_edit(window, cx);
-        assert!(chat.group_edit.is_some());
-        chat.group_edit
+        assert!(
+            chat.panes
+                .as_ref()
+                .unwrap()
+                .channel_tree
+                .read(cx)
+                .group_edit
+                .is_some()
+        );
+        let input = chat
+            .panes
+            .as_ref()
+            .unwrap()
+            .channel_tree
+            .read(cx)
+            .group_edit
             .as_ref()
             .unwrap()
             .input
-            .update(cx, |input, cx| input.set_text("daily", cx));
+            .clone();
+        input.update(cx, |input, cx| input.set_text("daily", cx));
         chat.commit_group_edit(window, cx);
-        assert!(chat.group_edit.is_none());
+        assert!(
+            chat.panes
+                .as_ref()
+                .unwrap()
+                .channel_tree
+                .read(cx)
+                .group_edit
+                .is_none()
+        );
         assert_eq!(chat.state.groups()[0].name, "daily");
         assert!(matches!(
             chat.state.display_parent(a),
@@ -110,9 +156,9 @@ fn groups_mix_servers_and_the_numbers_follow_the_rows(cx: &mut TestAppContext) {
         assert_eq!(chat.state.selection(), Selection::Channel(a));
     });
     cx.update(|window, _| window.refresh());
-    chat.read_with(cx, |chat, _| {
+    chat.read_with(cx, |chat, cx| {
         assert_eq!(
-            channel_rows(chat),
+            channel_rows(chat, cx),
             ["group", "#a@0", "#c@1", "server", "#b@0", "server", "#a@0"]
         );
     });
@@ -194,10 +240,10 @@ fn a_server_folds_its_channels_and_the_state_survives_a_restart(cx: &mut TestApp
         group
     });
     cx.update(|window, _| window.refresh());
-    chat.read_with(cx, |chat, _| {
+    chat.read_with(cx, |chat, cx| {
         // Only the server's rows go; the group and the other server stay.
         assert_eq!(
-            channel_rows(chat),
+            channel_rows(chat, cx),
             ["group", "#c@0", "server", "server", "#a@0"]
         );
         assert!(chat.server_collapsed(one) && !chat.server_collapsed(two));
@@ -210,10 +256,10 @@ fn a_server_folds_its_channels_and_the_state_survives_a_restart(cx: &mut TestApp
         assert_eq!(chat.state.selection(), Selection::Channel(b));
     });
     cx.update(|window, _| window.refresh());
-    chat.read_with(cx, |chat, _| {
+    chat.read_with(cx, |chat, cx| {
         // The selected channel stays visible in the folded server.
         assert_eq!(
-            channel_rows(chat),
+            channel_rows(chat, cx),
             ["group", "#c@0", "server", "#b@1", "server", "#a@0"]
         );
     });
@@ -232,8 +278,14 @@ fn a_server_folds_its_channels_and_the_state_survives_a_restart(cx: &mut TestApp
     assert!(saved.collapsed_servers.is_empty());
 }
 
-fn server_marks(chat: &ChatWindow) -> Vec<(bool, bool)> {
-    chat.tree_rows
+fn server_marks(chat: &ChatWindow, cx: &App) -> Vec<(bool, bool)> {
+    chat.panes
+        .as_ref()
+        .unwrap()
+        .channel_tree
+        .read(cx)
+        .data
+        .rows
         .iter()
         .filter_map(|row| match *row {
             TreeRow::Server(_, marks) => Some((marks.unread, marks.highlighted)),
@@ -242,8 +294,8 @@ fn server_marks(chat: &ChatWindow) -> Vec<(bool, bool)> {
         .collect()
 }
 
-fn server_unread_flags(chat: &ChatWindow) -> Vec<bool> {
-    server_marks(chat).into_iter().map(|(u, _)| u).collect()
+fn server_unread_flags(chat: &ChatWindow, cx: &App) -> Vec<bool> {
+    server_marks(chat, cx).into_iter().map(|(u, _)| u).collect()
 }
 
 #[gpui::test]
@@ -258,8 +310,8 @@ fn only_unread_headings_are_bold(cx: &mut TestAppContext) {
     });
     let refresh = |cx: &mut VisualTestContext| cx.update(|window, _| window.refresh());
     refresh(cx);
-    chat.read_with(cx, |chat, _| {
-        assert_eq!(server_unread_flags(chat), [false, false])
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(server_unread_flags(chat, cx), [false, false])
     });
     // Unread under a server makes only that heading bold, even folded.
     chat.update_in(cx, |chat, _, cx| {
@@ -267,16 +319,16 @@ fn only_unread_headings_are_bold(cx: &mut TestAppContext) {
         chat.toggle_server(one, cx);
     });
     refresh(cx);
-    chat.read_with(cx, |chat, _| {
-        assert_eq!(server_unread_flags(chat), [true, false])
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(server_unread_flags(chat, cx), [true, false])
     });
     // Reading it puts the weight back.
     chat.update_in(cx, |chat, _, _| {
         chat.state.dispatch(Command::SelectChannelAt(0))
     });
     refresh(cx);
-    chat.read_with(cx, |chat, _| {
-        assert_eq!(server_unread_flags(chat), [false, false])
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(server_unread_flags(chat, cx), [false, false])
     });
     // Unread in a group leaves the origin server alone; the group shows it.
     chat.update_in(cx, |chat, _, _| {
@@ -284,8 +336,8 @@ fn only_unread_headings_are_bold(cx: &mut TestAppContext) {
         chat.state.mark_unread(c);
     });
     refresh(cx);
-    chat.read_with(cx, |chat, _| {
-        assert_eq!(server_unread_flags(chat), [false, false]);
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(server_unread_flags(chat, cx), [false, false]);
         assert!(chat.state.heading_marks(&[c]).unread);
     });
 }
@@ -306,26 +358,35 @@ fn a_folded_server_heading_shows_a_mention_under_it(cx: &mut TestAppContext) {
         chat.toggle_server(two, cx);
     });
     refresh(cx);
-    chat.read_with(cx, |chat, _| {
-        assert_eq!(server_marks(chat), [(false, false), (true, false)])
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(server_marks(chat, cx), [(false, false), (true, false)])
     });
     // A mention highlights the folded heading.
     chat.update_in(cx, |chat, _, _| chat.state.mark_highlighted(two, "#c"));
     refresh(cx);
-    chat.read_with(cx, |chat, _| {
-        assert_eq!(server_marks(chat), [(false, false), (true, true)])
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(server_marks(chat, cx), [(false, false), (true, true)])
     });
     // Moved into a group, the mention is counted on the group heading only.
     chat.update_in(cx, |chat, _, _| {
         chat.state.move_to_group(c, group, None);
     });
     refresh(cx);
-    chat.read_with(cx, |chat, _| {
-        assert_eq!(server_marks(chat), [(false, false), (false, false)]);
-        let group_marks = chat.tree_rows.iter().find_map(|row| match *row {
-            TreeRow::Group(_, marks) => Some(marks),
-            _ => None,
-        });
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(server_marks(chat, cx), [(false, false), (false, false)]);
+        let group_marks = chat
+            .panes
+            .as_ref()
+            .unwrap()
+            .channel_tree
+            .read(cx)
+            .data
+            .rows
+            .iter()
+            .find_map(|row| match *row {
+                TreeRow::Group(_, marks) => Some(marks),
+                _ => None,
+            });
         let marks = group_marks.unwrap();
         assert!(marks.unread && marks.highlighted);
     });
