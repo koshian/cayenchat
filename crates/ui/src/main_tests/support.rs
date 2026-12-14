@@ -26,6 +26,7 @@ pub(crate) fn tempdir() -> std::io::Result<tempfile::TempDir> {
 /// the running test's translations reach.
 pub(crate) struct FakeDaemon {
     directory: tempfile::TempDir,
+    #[cfg(unix)]
     endpoint: std::path::PathBuf,
 }
 
@@ -78,6 +79,9 @@ pub(crate) fn daemon(
         directory.path().file_name().unwrap().to_string_lossy()
     ));
     let translator = cayenchat_translate::Translator::from_fn(translate);
+    #[cfg(unix)]
+    let at = endpoint.clone();
+    #[cfg(windows)]
     let at = endpoint.clone();
     std::thread::spawn(move || {
         // Left to the end of the test run: it exits only when idle.
@@ -112,6 +116,7 @@ pub(crate) fn daemon(
     )));
     FakeDaemon {
         directory,
+        #[cfg(unix)]
         endpoint,
     }
 }
