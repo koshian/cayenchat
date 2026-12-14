@@ -109,6 +109,7 @@ mod theme;
 mod theme_settings;
 mod toolbar;
 mod tooltip;
+mod translate_daemon;
 mod translate_dialog;
 mod translate_effect;
 mod translate_ipc;

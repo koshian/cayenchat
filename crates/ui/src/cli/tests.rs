@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
-use cayenchat_translate::ipc::{Command, Handler, Peer, Reason, Server};
+use cayenchat_storage::{TranslationBackend, TranslationModel};
+use cayenchat_translate::ipc::{ClientError, Command, Handler, Peer, Reason, Server};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -61,6 +62,14 @@ fn invoke(list: &[&str], socket: &Socket, stdin: &[u8]) -> (i32, String, String)
     let status = run(
         &args(list),
         || DEFAULTS,
+        // What is asked of the daemon is noted like a command of the socket.
+        |request| {
+            let fake = &socket.fake;
+            fake.seen.lock().unwrap().push(Command::Translate(request));
+            fake.answer
+                .clone()
+                .map_err(|reason| ClientError::Refused(reason).to_string())
+        },
         &Ok(socket.path.clone()),
         &mut &stdin[..],
         &mut out,
@@ -212,14 +221,60 @@ fn invoke_with(list: &[OsString], socket: &Socket, stdin: &[u8]) -> (i32, String
 }
 
 #[test]
-fn not_running_says_why_and_fails() {
+fn a_panel_without_the_app_says_why_and_fails() {
     let socket = socket(Ok("x".into()), false);
-    let (status, out, err) = invoke(&[], &socket, b"text");
+    let (status, out, err) = invoke(&["--panel"], &socket, b"text");
     assert_eq!((status, out.as_str()), (EXIT_FAILURE, ""));
     assert!(err.contains("not running"), "{err}");
-    let (status, _, err) = invoke(&["--panel"], &socket, b"text");
-    assert_eq!(status, EXIT_FAILURE);
-    assert!(err.contains("not running"), "{err}");
+    // A translation does not go to the app.
+    let (status, out, _) = invoke(&[], &socket, b"text");
+    assert_eq!((status, out.as_str()), (0, "x\n"));
+}
+
+/// Settings with the translation on and the local model.
+fn switched_on() -> Settings {
+    let mut settings = Settings::default();
+    settings.experimental.translation = true;
+    settings
+}
+
+fn request(text: &str) -> Request {
+    Request {
+        text: text.into(),
+        source: Some(Language::Japanese),
+        target: Some(Language::English),
+        model: None,
+    }
+}
+
+#[test]
+fn a_translation_is_refused_as_the_settings_say() {
+    let refused = |settings: &Settings, words: &str| {
+        let error = translate_by(settings, request("x")).unwrap_err();
+        assert!(error.contains(words), "{error}");
+    };
+    // The switch is off by default, and nothing is asked then.
+    refused(&Settings::default(), "switched off");
+    let mut server = switched_on();
+    server.experimental.translation_backend = TranslationBackend::External;
+    refused(&server, "not set up");
+    translate_daemon::set_available(false);
+    refused(&switched_on(), "no translation engine");
+}
+
+#[test]
+fn a_translation_is_asked_of_the_daemon() {
+    let daemon = crate::support::daemon(|request, _| {
+        assert_eq!(request.model, Some(ModelId::Plamo8b));
+        Ok(format!("<{}>", request.text))
+    });
+    let mut settings = switched_on();
+    settings.experimental.translation_model = TranslationModel::Plamo8b;
+    // Not downloaded: nothing is asked.
+    let error = translate_by(&settings, request("x")).unwrap_err();
+    assert!(error.contains("not downloaded"), "{error}");
+    daemon.install(ModelId::Plamo8b);
+    assert_eq!(translate_by(&settings, request("x")), Ok("<x>".into()));
 }
 
 #[test]

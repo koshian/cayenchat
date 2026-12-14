@@ -4,7 +4,7 @@
 //! can be undone for one action or for all of them.
 
 use crate::localization::Key;
-use cayenchat_translate::engine_available;
+use crate::translate_daemon;
 use gpui::App;
 use gpui_component::setting::{SettingItem, SettingPage};
 
@@ -394,7 +394,7 @@ impl SettingsWindow {
         let values = &self.settings.values;
         let mut sending = self.kit_table(settings_items::KEYBOARD_SEND, this);
         let translate_send = values.experimental.translation
-            && (engine_available()
+            && (translate_daemon::available()
                 || values.experimental.translation_backend
                     == cayenchat_storage::TranslationBackend::External);
         if translate_send {

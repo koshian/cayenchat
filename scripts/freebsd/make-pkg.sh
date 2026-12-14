@@ -19,6 +19,10 @@ ln -sf cayenchat "$root/usr/local/bin/cayenslate"
 find "$root/usr/local" -type d -exec chmod 755 {} +
 find "$root/usr/local" -type f -exec chmod 644 {} +
 chmod 755 "$root/usr/local/bin/cayenchat"
+# The translation daemon (D125); a ref from before it has none.
+if [ -f "$root/usr/local/bin/cayenslated" ]; then
+  chmod 755 "$root/usr/local/bin/cayenslated"
+fi
 (cd "$root/usr/local" && find . -type f -o -type l) | sed 's|^\./||' | sort > "$work/plist"
 
 cat > "$work/manifest" <<EOF_MANIFEST

@@ -5,9 +5,10 @@
 # libraries in Contents/Frameworks, every CPU variant and the Metal module with
 # their manifest in Contents/Resources/backends (key, checksums, notice), the
 # signatures, that every dependency and rpath stays inside the bundle or the
-# system (check-macho.sh), that the executable starts (its command line help:
-# no window), and
-# that ggml registers the CPU and Metal modules from the bundle.
+# system (check-macho.sh), that the app starts (its command line help: no
+# window) and so does the translation daemon `cayenslated` beside it (D125, the
+# program that uses these libraries; its usage without arguments), and that
+# ggml registers the CPU and Metal modules from the bundle.
 set -euo pipefail
 [ "$#" -eq 2 ] || { echo "usage: verify-macos-bundle.sh APP KEY" >&2; exit 2; }
 app=$(cd "$1" && pwd) key=$2
@@ -15,9 +16,11 @@ here=$(cd "$(dirname "$0")" && pwd)
 frameworks="$app/Contents/Frameworks"
 backends="$app/Contents/Resources/backends"
 exe="$app/Contents/MacOS/CayenChat"
+daemon="$app/Contents/MacOS/cayenslated"
 fail() { echo "verify-macos-bundle.sh: $*" >&2; exit 1; }
 
 [ -x "$exe" ] || fail "no executable"
+[ -x "$daemon" ] || fail "no translation daemon"
 libraries=()
 shopt -s nullglob
 for name in llama ggml ggml-base; do
@@ -36,17 +39,20 @@ present=$(cd "$backends" && ls -- *.so | sort)
 "$here/check-cpu-variants.sh" macos "$backends"
 
 codesign --verify --deep --strict --verbose=2 "$app"
-for file in "${libraries[@]}" "$backends"/*.so; do
+for file in "$daemon" "${libraries[@]}" "$backends"/*.so; do
   codesign --verify --strict "$file"
 done
 
-"$here/check-macho.sh" "$frameworks" "$exe" "${libraries[@]}" "$backends"/*.so
+"$here/check-macho.sh" "$frameworks" "$exe" "$daemon" "${libraries[@]}" "$backends"/*.so
 # grep reads to the end: with pipefail, `grep -q` could fail the pipe.
-otool -L "$exe" | grep -F "@rpath/${libraries[0]##*/} " >/dev/null || fail "the executable does not use the bundled libllama"
-otool -l "$exe" | grep '@executable_path/\.\./Frameworks ' >/dev/null || fail "the executable has no rpath to Contents/Frameworks"
+otool -L "$daemon" | grep -F "@rpath/${libraries[0]##*/} " >/dev/null || fail "the daemon does not use the bundled libllama"
+otool -l "$daemon" | grep '@executable_path/\.\./Frameworks ' >/dev/null || fail "the daemon has no rpath to Contents/Frameworks"
 
-# dyld resolves every library of the executable before this runs.
+# dyld resolves every library of an executable before these run.
 "$exe" translate --help >/dev/null || fail "the executable does not start"
+status=0
+"$daemon" 2>/dev/null || status=$?
+[ "$status" = 2 ] || fail "the daemon does not start (status $status)"
 
 # Registration as the app does it: the best CPU variant, then Metal.
 python3 -I - "${libraries[2]}" "${libraries[1]}" "$backends" <<'EOF_PY'

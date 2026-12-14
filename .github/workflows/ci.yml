@@ -126,13 +126,13 @@ jobs:
       - name: Build
         run: cargo build --workspace --locked --verbose
 
-      # The translation engine and its git dependency (D098) come only with the
-      # `translation` feature of the UI crate; a default build must not have it.
-      - name: Check the default build has no llama.cpp
+      # The translation engine and its git dependency (D098) are linked by the
+      # daemon `cayenslated` alone (D125), never by the UI crate.
+      - name: Check the app has no llama.cpp
         if: runner.os == 'Linux'
         run: |
-          if cargo tree -p cayenchat-ui --locked -e normal | grep -q llama; then
-            echo "llama-cpp is in the default dependency tree"
+          if cargo tree -p cayenchat-ui --all-features --locked -e normal | grep -q llama; then
+            echo "llama-cpp is in the app's dependency tree"
             exit 1
           fi
 
