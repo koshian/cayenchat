@@ -194,16 +194,6 @@ impl MemberList {
         })
     }
 
-    pub(crate) fn has_avatars(&self, chat: &ChatWindow) -> bool {
-        chat.state.selected_channel().is_some_and(|channel| {
-            chat.avatars_shown(channel.network)
-                && selected_participants(&chat.state)
-                    .entries()
-                    .next()
-                    .is_some()
-        })
-    }
-
     pub(crate) fn avatar_event_affects(
         &self,
         chat: &ChatWindow,
@@ -688,8 +678,10 @@ impl ChatWindow {
                         row.flex().items_center().gap_1().child(self.avatar_slot(
                             avatar,
                             &nickname,
+                            avatars::Pane::MemberList,
                             avatars::SLOT,
                             window.scale_factor(),
+                            window,
                             cx,
                         ))
                     })

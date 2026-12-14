@@ -418,7 +418,16 @@ impl ChannelLog {
             ChannelLogRow::Message(index) => match chat.state.selected_channel() {
                 Some(channel) => {
                     let id = channel.id;
-                    self.message_row(chat, log, id, index, &style, window.scale_factor(), cx)
+                    self.message_row(
+                        chat,
+                        log,
+                        id,
+                        index,
+                        &style,
+                        window.scale_factor(),
+                        window,
+                        cx,
+                    )
                 }
                 None => self.server_row(chat, log, index, &style, cx),
             },
@@ -545,6 +554,7 @@ impl ChannelLog {
         index: usize,
         style: &LogStyle,
         scale_factor: f32,
+        window: &mut Window,
         cx: &mut Context<ChatWindow>,
     ) -> AnyElement {
         // The channel's own colors are in the style's theme.
@@ -759,12 +769,14 @@ impl ChannelLog {
                                 .cloned()
                         }),
                     &message.sender,
+                    avatars::Pane::ChannelLog,
                     if reiwa {
                         avatars::SLOT * 2.
                     } else {
                         avatars::SLOT
                     },
                     scale_factor,
+                    window,
                     cx,
                 )
             });
@@ -1100,7 +1112,9 @@ impl Render for ChannelLog {
             // Avatars appear in two cached views; an image is freed only
             // after both redrew. Redraw both once more if one lags.
             if chat.avatars.release(avatars::Pane::ChannelLog, window) {
-                cx.on_next_frame(window, |chat, _, cx| chat.redraw_channel_log(cx));
+                cx.on_next_frame(window, |chat, _, cx| {
+                    App::notify(cx, chat.member_list.entity_id());
+                });
             }
             let look = chat.channel_log_look(theme);
             (

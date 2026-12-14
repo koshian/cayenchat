@@ -231,19 +231,59 @@ impl ChatWindow {
         let member_avatar_changed = self.member_list.read_with(cx, |list, _| {
             list.avatar_event_affects(self, network, &event)
         });
+        let log_avatar_changed = self.log_avatar_event_affects(network, &event);
+        let avatar_event = matches!(
+            event,
+            Event::UserAvatar { .. }
+                | Event::PeerAvatar { .. }
+                | Event::AvatarMoved { .. }
+                | Event::AvatarsReset
+        );
         if let Some(event) = self.translate_event(network, event, cx) {
             self.apply_event(network, event, cx);
+            if avatar_event && self.avatars_shown(network) && log_avatar_changed {
+                self.redraw_channel_log(cx);
+            }
             if member_avatar_changed {
                 self.member_list.update(cx, |list, _| {
                     list.avatar_revision = list.avatar_revision.wrapping_add(1);
                 });
             }
-            let member_list_changed = self
-                .member_list
-                .read_with(cx, |list, _| list.needs_redraw(self));
+            let member_list_changed = if avatar_event {
+                member_avatar_changed
+            } else {
+                self.member_list
+                    .read_with(cx, |list, _| list.needs_redraw(self))
+            };
             if member_list_changed {
                 App::notify(cx, self.member_list.entity_id());
             }
+        }
+    }
+
+    fn log_avatar_event_affects(&self, network: NetworkId, event: &Event) -> bool {
+        let Some(channel) = self.state.selected_channel() else {
+            return false;
+        };
+        if channel.network != network || !self.avatars_shown(network) {
+            return false;
+        }
+        let mapping = self.state.name_rule(network);
+        let matches_sender = |nickname: &str| {
+            let key = cayenchat_irc_core::text::nickname_key(mapping, nickname);
+            channel.messages.iter().any(|message| {
+                cayenchat_irc_core::text::nickname_key(mapping, &message.sender) == key
+            })
+        };
+        match event {
+            Event::UserAvatar { nickname, .. } | Event::PeerAvatar { nickname, .. } => {
+                matches_sender(nickname)
+            }
+            Event::AvatarMoved { from, to } => matches_sender(from) || matches_sender(to),
+            Event::AvatarsReset | Event::Disconnected(_) | Event::Closed(_) | Event::Refused(_) => {
+                false
+            }
+            _ => false,
         }
     }
 
@@ -257,16 +297,6 @@ impl ChatWindow {
     ) -> Option<app::Event> {
         let refused = matches!(event, Event::Refused(_));
         let replayed_join = matches!(event, Event::JoinedReplayed { .. });
-        // Rows show avatars, which the logs do not compare (see `log_view`).
-        if matches!(
-            event,
-            Event::UserAvatar { .. }
-                | Event::PeerAvatar { .. }
-                | Event::AvatarMoved { .. }
-                | Event::AvatarsReset
-        ) {
-            self.redraw_logs(cx);
-        }
         Some(match event {
             Event::Diagnostic {
                 elapsed, message, ..
@@ -642,6 +672,17 @@ impl ChatWindow {
                     reason
                 };
                 self.apply_event(network, app::Event::SessionEnded, cx);
+                let selected_dm = self.state.selected_channel().is_some_and(|channel| {
+                    channel.network == network
+                        && channel.is_private()
+                        && self.avatars_shown(network)
+                });
+                if selected_dm {
+                    self.member_list.update(cx, |list, _| {
+                        list.avatar_revision = list.avatar_revision.wrapping_add(1);
+                    });
+                    App::notify(cx, self.member_list.entity_id());
+                }
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.filehost = None;
                 }

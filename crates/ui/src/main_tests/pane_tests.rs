@@ -421,11 +421,11 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     });
     cx.run_until_parked();
     let after_avatar = renders(cx);
-    assert!(after_avatar.0 > before.0 && after_avatar.1 > before.1);
+    assert_eq!(after_avatar, before, "hidden avatars change no log input");
     assert_eq!(
         chat.read_with(cx, |chat, _| chat.pane_renders),
-        pane_renders + 2,
-        "an avatar hidden by settings redraws only the logs"
+        pane_renders,
+        "an avatar hidden by settings redraws no pane"
     );
     let before = after_avatar;
 
@@ -518,6 +518,12 @@ fn avatar_metadata_only_redraws_a_member_list_that_shows_that_member(cx: &mut Te
     });
     cx.run_until_parked();
     let before = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let logs_before = chat.read_with(cx, |chat, cx| {
+        (
+            chat.channel_log.read(cx).renders,
+            chat.combined_log.read(cx).renders,
+        )
+    });
     let avatar_revision = chat.read_with(cx, |chat, cx| chat.member_list.read(cx).avatar_revision);
     chat.update(cx, |chat, cx| {
         chat.handle_event(
@@ -531,9 +537,17 @@ fn avatar_metadata_only_redraws_a_member_list_that_shows_that_member(cx: &mut Te
     });
     cx.run_until_parked();
     assert_eq!(
+        chat.read_with(cx, |chat, cx| (
+            chat.channel_log.read(cx).renders,
+            chat.combined_log.read(cx).renders,
+        )),
+        logs_before,
+        "an avatar unused by the selected log redraws neither log"
+    );
+    assert_eq!(
         chat.read_with(cx, |chat, _| chat.pane_renders),
-        before + 2,
-        "an avatar for another channel's member redraws the logs only"
+        before,
+        "the unrelated member list is not notified"
     );
     assert_eq!(
         chat.read_with(cx, |chat, cx| chat.member_list.read(cx).avatar_revision),
@@ -541,6 +555,12 @@ fn avatar_metadata_only_redraws_a_member_list_that_shows_that_member(cx: &mut Te
     );
 
     let before = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let logs_before = chat.read_with(cx, |chat, cx| {
+        (
+            chat.channel_log.read(cx).renders,
+            chat.combined_log.read(cx).renders,
+        )
+    });
     let avatar_revision = chat.read_with(cx, |chat, cx| chat.member_list.read(cx).avatar_revision);
     chat.update(cx, |chat, cx| {
         chat.handle_event(
@@ -554,8 +574,16 @@ fn avatar_metadata_only_redraws_a_member_list_that_shows_that_member(cx: &mut Te
     });
     cx.run_until_parked();
     assert!(
-        chat.read_with(cx, |chat, _| chat.pane_renders) > before + 2,
-        "an avatar used by the selected roster redraws its member list as well as the logs"
+        chat.read_with(cx, |chat, _| chat.pane_renders) > before,
+        "an avatar for a selected roster member redraws the member list"
+    );
+    assert_eq!(
+        chat.read_with(cx, |chat, cx| (
+            chat.channel_log.read(cx).renders,
+            chat.combined_log.read(cx).renders,
+        )),
+        logs_before,
+        "the unused logs stay cached"
     );
     assert_eq!(
         chat.read_with(cx, |chat, cx| chat.member_list.read(cx).avatar_revision),
@@ -626,6 +654,75 @@ fn a_private_peer_rename_redraws_the_selected_member_list(cx: &mut TestAppContex
             chat.state.selected_channel().unwrap().name.clone()
         }),
         "ChArLiE"
+    );
+}
+
+#[gpui::test]
+fn disconnecting_a_private_peer_refreshes_only_its_member_avatar(cx: &mut TestAppContext) {
+    use cayenchat_irc_core::Event;
+
+    crate::support::install_test_globals(cx);
+    let mut settings = crate::settings_with_channels("#a");
+    settings.servers[0].user_avatars = true;
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    cx.run_until_parked();
+    chat.update(cx, |chat, cx| {
+        chat.handle_events(
+            NetworkId(1),
+            vec![
+                Event::Registered {
+                    nickname: "me".into(),
+                },
+                Event::PrivateMessage {
+                    sender: "charlie".into(),
+                    text: "hello".into(),
+                    notice: false,
+                    server_time: None,
+                    msgid: None,
+                    account: None,
+                    replayed: false,
+                },
+                Event::UserAvatar {
+                    nickname: "charlie".into(),
+                    url: Some("https://example.com/charlie.png".into()),
+                },
+            ],
+            Worker::Running,
+            cx,
+        );
+        let id = chat
+            .state
+            .conversations()
+            .iter()
+            .find(|c| c.is_private())
+            .unwrap()
+            .id;
+        chat.state
+            .dispatch(cayenchat_app::Command::SelectChannel(id));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let before = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let logs_before = chat.read_with(cx, |chat, cx| {
+        (
+            chat.channel_log.read(cx).renders,
+            chat.combined_log.read(cx).renders,
+        )
+    });
+    chat.update(cx, |chat, cx| {
+        chat.handle_event(NetworkId(1), Event::Disconnected("closed".into()), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(chat.read_with(cx, |chat, _| chat.pane_renders), before + 1);
+    assert_eq!(
+        chat.read_with(cx, |chat, cx| (
+            chat.channel_log.read(cx).renders,
+            chat.combined_log.read(cx).renders,
+        )),
+        logs_before,
+        "disconnect preserves both log images"
     );
 }
 

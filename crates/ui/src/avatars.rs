@@ -175,9 +175,7 @@ pub enum Shown {
     None,
 }
 
-/// An image that left the cache. It may still be in the last paint of
-/// either pane, which a cached pane replays, so its GPU texture is freed
-/// only after both panes have been drawn again.
+/// An image that left the cache, awaiting redraws of both cached avatar panes.
 struct Released {
     image: Arc<RenderImage>,
     channel_log: bool,
@@ -357,10 +355,12 @@ impl Avatars {
         self.cache.borrow().in_flight()
     }
 
-    /// Frees the GPU textures of images that left the cache once both
-    /// avatar panes have been drawn since. Call it while `pane` redraws,
-    /// never while it may be reused from its cache. Returns whether images
-    /// still wait for the other pane.
+    pub fn has_released(&self) -> bool {
+        self.cache.borrow().has_released()
+    }
+
+    /// Frees GPU textures after both cached avatar panes have redrawn.
+    /// Call while `pane` redraws, never while it may be reused from its cache.
     pub fn release(&self, pane: Pane, window: &mut Window) -> bool {
         let mut released = self.released.borrow_mut();
         released.extend(
@@ -389,7 +389,6 @@ impl Avatars {
         });
         !released.is_empty()
     }
-
     #[cfg(test)]
     pub fn use_fetcher(&mut self, fetcher: Arc<dyn Fetcher>) {
         if self.fetcher.is_some() {
@@ -428,6 +427,32 @@ impl Avatars {
 }
 
 impl ChatWindow {
+    fn log_uses_avatar_sources(&self, sources: &[MediaRef]) -> bool {
+        let Some(conversation) = self.state.selected_channel() else {
+            return false;
+        };
+        self.avatars_shown(conversation.network)
+            && conversation.messages.iter().any(|message| {
+                self.own_avatar_for(conversation.network, &message.sender)
+                    .unwrap_or_else(|| {
+                        self.state
+                            .avatars()
+                            .for_message(
+                                conversation.network,
+                                &cayenchat_irc_core::text::nickname_key(
+                                    self.state.name_rule(conversation.network),
+                                    &message.sender,
+                                ),
+                                message.sequence,
+                            )
+                            .cloned()
+                    })
+                    .as_deref()
+                    .and_then(|url| policy::avatar_url(url, ORIGINAL_PIXELS))
+                    .is_some_and(|source| sources.contains(&source))
+            })
+    }
+
     /// Media loads in flight (avatars and previews).
     pub(crate) fn media_loads(&self) -> usize {
         self.avatars.in_flight() + self.previews.in_flight()
@@ -475,6 +500,7 @@ impl ChatWindow {
         result: Result<(Arc<RenderImage>, usize), LoadError>,
         cx: &mut Context<Self>,
     ) {
+        let source = job.source.source.clone();
         let member_avatar = self.member_list.read_with(cx, |list, _| {
             list.shows_avatar_source(self, &job.source.source)
         });
@@ -493,7 +519,16 @@ impl ChatWindow {
             if member_avatar {
                 App::notify(cx, self.member_list.entity_id());
             }
-            self.redraw_channel_log(cx);
+            if self.log_uses_avatar_sources(std::slice::from_ref(&source)) {
+                self.redraw_channel_log(cx);
+            }
+            let log_avatar_evicted = finished
+                .evicted
+                .iter()
+                .any(|key| self.log_uses_avatar_sources(std::slice::from_ref(&key.source)));
+            if log_avatar_evicted {
+                self.redraw_channel_log(cx);
+            }
             let member_avatar_evicted = finished.evicted.iter().any(|key| {
                 self.member_list
                     .read_with(cx, |list, _| list.shows_avatar_source(self, &key.source))
@@ -524,11 +559,20 @@ impl ChatWindow {
             cx.background_executor().timer(delay).await;
             this.update(cx, |chat, cx| {
                 chat.avatars.retry_wake = None;
-                chat.redraw_channel_log(cx);
+                let due_sources = chat
+                    .avatars
+                    .cache
+                    .borrow()
+                    .retryable_sources(Instant::now());
+                let sources: Vec<_> = due_sources.iter().map(|key| key.source.clone()).collect();
+                let log_uses = chat.log_uses_avatar_sources(&sources);
+                if log_uses {
+                    chat.redraw_channel_log(cx);
+                }
                 let should_retry_members = chat.member_list.read_with(cx, |list, _| {
-                    chat.state.selected_channel().is_some_and(|channel| {
-                        chat.avatars_shown(channel.network) && list.has_avatars(chat)
-                    })
+                    sources
+                        .iter()
+                        .any(|source| list.shows_avatar_source(chat, source))
                 });
                 if should_retry_members {
                     App::notify(cx, chat.member_list.entity_id());
@@ -1364,6 +1408,12 @@ mod tests {
         });
 
         let rendered = chat.read_with(cx, |chat, _| chat.pane_renders);
+        let log_renders = chat.read_with(cx, |chat, cx| {
+            (
+                chat.channel_log.read(cx).renders,
+                chat.combined_log.read(cx).renders,
+            )
+        });
         let attempts = count();
         std::thread::sleep(Duration::from_millis(60));
         cx.executor().advance_clock(Duration::from_secs(1));
@@ -1375,6 +1425,14 @@ mod tests {
         assert!(
             chat.read_with(cx, |chat, _| chat.pane_renders) > rendered,
             "the member list is redrawn even though the avatar is absent from the logs"
+        );
+        assert_eq!(
+            chat.read_with(cx, |chat, cx| (
+                chat.channel_log.read(cx).renders,
+                chat.combined_log.read(cx).renders,
+            )),
+            log_renders,
+            "a member-only avatar retry leaves both logs cached"
         );
     }
 
