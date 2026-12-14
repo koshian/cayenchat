@@ -88,6 +88,34 @@ class ExpectScreenTest(unittest.TestCase):
         with self.assertRaises(PixelMismatch):
             self.session(A).expect_screen(lambda screen: screen.expect_uniform(B), timeout=0.01)
 
+    def test_screen_waits_past_a_settled_black_frame(self):
+        import gui_session
+        session = FixtureSession.__new__(FixtureSession)
+        session.directory = "unused"
+        session.last_shot = None
+        class Display:
+            def save(self, shot, what):
+                return what
+
+        original_load = gui_session.load
+        original_display_for = gui_session.display_for
+        original_settle = gui_session.settle
+        captures = iter([Pixels.from_rgb([[(0, 0, 0)]]), Pixels.from_rgb([[A]])])
+        gui_session.load = lambda _: {}
+        gui_session.display_for = lambda _: Display()
+
+        def settle(*_args, **_kwargs):
+            picture = next(captures)
+            return (picture.width, picture.height, picture.rows), True
+
+        gui_session.settle = settle
+        try:
+            self.assertEqual(session.screen().rgb(0, 0), A)
+        finally:
+            gui_session.load = original_load
+            gui_session.display_for = original_display_for
+            gui_session.settle = original_settle
+
 
 if __name__ == "__main__":
     unittest.main()
