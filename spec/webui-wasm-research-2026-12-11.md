@@ -100,7 +100,30 @@ WebAssembly showcase はこれらの CayenChat での動作保証ではない。
   #260 では状態更新 API と表示用 snapshot の境界を定め、必要な値だけ明示的に写す。
   snapshot の wire format / transport 自体は #1385 以降の範囲。
 
-## 4. 読み取り専用 Web 配信の制約
+## 4. 共有表示 snapshot (#1569)
+
+`app::web_snapshot::Snapshot` は `AppState::web_snapshot()` が都度生成する、
+読み取り専用の protocol-independent なコピーである。`Snapshot` は `networks` と
+`conversations` を持ち、network は数値 ID、表示名、接続状態、server log を含む。
+conversation は数値 ID、network ID、`channel` / `private` の種別、表示名、topic、
+mode label、members、log を含む。member は nickname / prefix symbol / operator flag、
+message は時刻文字列 (`HH:MM`)、sequence、sender、text、activity / alert / notice /
+action / delivery_failed flag のみである。status は `connecting`、`signing_in`、
+`online`、`disconnected` の tagged value (`state`、必要なら `reason`)。
+
+この型だけが wire boundary であり、`Snapshot` をSerde JSONに直列化すると上記の
+フィールド名と snake_case enum 値になる。IDはapp実行中の識別子で、永続IDではない。
+JSON schemaの互換性は追加フィールドを許す方式とし、未知の値を読む実装は無視する。
+接続未開始時の状態は `disconnected` / `Not connected` とする。
+
+snapshotは各呼出し時に明示変換し、AppStateやmodel型を直接serializeしない。private
+peer key、timestamp/msgid/account/provenance/highlight/link metadata、選択状態、未読・
+通知、avatar URL、設定・接続先・credential・path・account metadataは含めない。
+topic、nick、本文、切断理由等の表示文字列は含むため、HTTP配信側は認可境界として
+扱う必要がある。logs と members はAppStateの既存上限に従う。snapshotはHTTP transport、
+Host/Origin検証、更新通知や認証方式を定めない。
+
+## 5. 読み取り専用 Web 配信の制約
 
 - default は loopback bind にする。LAN / public bind は明示的な opt-in とし、TLS
   終端と認証された reverse proxy 等を前提にする。loopback だけでも、ブラウザは
@@ -120,7 +143,7 @@ WebAssembly showcase はこれらの CayenChat での動作保証ではない。
 参考: [OWASP CSRF Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)、
 [OWASP DNS rebinding test guide](https://owasp.org/www-project-web-security-testing-guide/latest/15-Client-side/19-DNS_Rebinding/)。
 
-## 5. 未検証事項
+## 6. 未検証事項
 
 - 現行 0.3.12 での wasm GPUI renderer、4-pane の描画 / scrolling / resize。
 - 日本語フォントの選定と module サイズ、ブラウザ IME composition とアクセシビリティ。

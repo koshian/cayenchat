@@ -12,6 +12,7 @@ pub mod notifications;
 pub mod own_avatar;
 pub mod search;
 pub mod timeline;
+pub mod web_snapshot;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
