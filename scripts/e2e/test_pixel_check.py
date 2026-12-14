@@ -7,6 +7,7 @@ Mostly that a wrong expectation fails, so the GUI checks built on it cannot
 pass for nothing.
 """
 import os, sys, unittest
+from unittest.mock import Mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pixel_check import (  # noqa: E402
@@ -115,6 +116,30 @@ class ExpectScreenTest(unittest.TestCase):
             gui_session.load = original_load
             gui_session.display_for = original_display_for
             gui_session.settle = original_settle
+
+
+class FixtureSessionCleanupTest(unittest.TestCase):
+    def session(self):
+        session = FixtureSession.__new__(FixtureSession)
+        session.listener = Mock()
+        session.scratch = Mock()
+        session.run = lambda *_: None
+        return session
+
+    def test_cleans_temporary_directory_after_success(self):
+        session = self.session()
+        session.__exit__(None, None, None)
+        session.scratch.cleanup.assert_called_once_with()
+
+    def test_keeps_temporary_directory_for_pixel_mismatch(self):
+        session = self.session()
+        session.__exit__(PixelMismatch, PixelMismatch("expected color"), None)
+        session.scratch.cleanup.assert_not_called()
+
+    def test_cleans_temporary_directory_for_other_failures(self):
+        session = self.session()
+        session.__exit__(RuntimeError, RuntimeError("other failure"), None)
+        session.scratch.cleanup.assert_called_once_with()
 
 
 if __name__ == "__main__":

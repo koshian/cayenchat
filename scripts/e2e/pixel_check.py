@@ -225,7 +225,8 @@ class FixtureSession:
             self.run("stop")
         finally:
             self.listener.close()
-            if self.last_shot is None:
+            exc_type = exc[0]
+            if exc_type is None or not issubclass(exc_type, PixelMismatch):
                 self.scratch.cleanup()
 
     def run(self, *args):
