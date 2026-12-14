@@ -186,8 +186,8 @@ jobs:
       - name: Test vendored zed-xim
         if: runner.os == 'Linux'
         run: |
-          for attempt in {1..20}; do
-            echo "zed-xim Xvfb run $attempt of 20"
+          for attempt in {1..100}; do
+            echo "zed-xim Xvfb run $attempt of 100"
             scripts/test-zed-xim.sh
           done
 
