@@ -2681,13 +2681,15 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
 
 #[test]
 fn shortcut_digits_follow_the_numbered_shortcuts() {
-    let digits: String = (0..12).filter_map(crate::shortcut_digit).collect();
+    let digits: String = (0..12)
+        .filter_map(crate::tree_view::shortcut_digit)
+        .collect();
     assert_eq!(digits, "1234567890");
 }
 
 #[test]
 fn the_insertion_line_compares_positions_within_the_server() {
-    use crate::{TreeRow, drop_line_on_top};
+    use crate::tree_view::{TreeRow, drop_line_on_top};
     use cayenchat_model::{ConversationId, NetworkId};
 
     // Two servers of three channels each; ids ascend across the tree, the
@@ -3462,7 +3464,16 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
     cx.run_until_parked();
     // The server and the joined channel.
     assert_eq!(
-        chat.read_with(cx, |chat, _| chat.tree_list.state.item_count()),
+        chat.read_with(cx, |chat, cx| {
+            chat.panes
+                .as_ref()
+                .unwrap()
+                .channel_tree
+                .read(cx)
+                .list
+                .state
+                .item_count()
+        }),
         2
     );
 }
@@ -3665,10 +3676,20 @@ fn starts_without_servers_and_shows_one_once_added(cx: &mut TestAppContext) {
         ChatWindow::with_settings(Settings::default(), None, window, cx)
     });
     cx.run_until_parked();
-    chat.read_with(cx, |chat, _| {
+    chat.read_with(cx, |chat, cx| {
         assert!(chat.state.networks().is_empty());
         assert_eq!(chat.state.selection(), Selection::None);
-        assert_eq!(chat.tree_list.state.item_count(), 0);
+        assert_eq!(
+            chat.panes
+                .as_ref()
+                .unwrap()
+                .channel_tree
+                .read(cx)
+                .list
+                .state
+                .item_count(),
+            0
+        );
         assert!(chat.startup_connections.is_empty());
     });
     // The draft still accepts text and Enter reports that nothing is connected.
@@ -3679,10 +3700,20 @@ fn starts_without_servers_and_shows_one_once_added(cx: &mut TestAppContext) {
     let settings = crate::settings_with_channels("#a");
     chat.update(cx, |chat, cx| chat.apply_servers(settings, cx));
     cx.run_until_parked();
-    chat.read_with(cx, |chat, _| {
+    chat.read_with(cx, |chat, cx| {
         assert_eq!(chat.state.networks().len(), 1);
         assert_eq!(chat.state.networks()[0].name, "irc.ircnet.com");
-        assert_eq!(chat.tree_list.state.item_count(), 2);
+        assert_eq!(
+            chat.panes
+                .as_ref()
+                .unwrap()
+                .channel_tree
+                .read(cx)
+                .list
+                .state
+                .item_count(),
+            2
+        );
     });
 }
 
@@ -3716,7 +3747,16 @@ fn typing_reuses_panes_and_new_messages_redraw_them(cx: &mut TestAppContext) {
     assert!(rendered >= 4, "panes rendered {rendered} times");
     // The server row and the two configured channels.
     assert_eq!(
-        chat.read_with(cx, |chat, _| chat.tree_list.state.item_count()),
+        chat.read_with(cx, |chat, cx| {
+            chat.panes
+                .as_ref()
+                .unwrap()
+                .channel_tree
+                .read(cx)
+                .list
+                .state
+                .item_count()
+        }),
         3
     );
 

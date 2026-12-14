@@ -40,19 +40,21 @@ fn settle(cx: &mut VisualTestContext) {
 
 /// Whether the selected row lies fully inside the tree's viewport.
 fn selection_visible(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> bool {
-    chat.read_with(cx, |chat, _| {
+    chat.read_with(cx, |chat, cx| {
         let selection = chat.state.selection();
-        let at = chat
-            .tree_rows
+        let tree = chat.panes.as_ref().unwrap().channel_tree.read(cx);
+        let at = tree
+            .data
+            .rows
             .iter()
             .position(|row| match *row {
-                crate::TreeRow::Server(id, _) => selection == Selection::Server(id),
-                crate::TreeRow::Channel(id, _) => selection == Selection::Channel(id),
-                crate::TreeRow::Group(..) | crate::TreeRow::NewGroup => false,
+                crate::tree_view::TreeRow::Server(id, _) => selection == Selection::Server(id),
+                crate::tree_view::TreeRow::Channel(id, _) => selection == Selection::Channel(id),
+                crate::tree_view::TreeRow::Group(..) | crate::tree_view::TreeRow::NewGroup => false,
             })
             .expect("selected row");
-        let view = chat.tree_list.state.viewport_bounds();
-        chat.tree_list.state.bounds_for_item(at).is_some_and(|b| {
+        let view = tree.list.state.viewport_bounds();
+        tree.list.state.bounds_for_item(at).is_some_and(|b| {
             b.top() >= view.top() - px(0.5) && b.bottom() <= view.bottom() + px(0.5)
         })
     })
@@ -67,8 +69,16 @@ fn select(chat: &Entity<ChatWindow>, command: Command, cx: &mut VisualTestContex
 }
 
 fn top(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> usize {
-    chat.read_with(cx, |chat, _| {
-        chat.tree_list.state.logical_scroll_top().item_ix
+    chat.read_with(cx, |chat, cx| {
+        chat.panes
+            .as_ref()
+            .unwrap()
+            .channel_tree
+            .read(cx)
+            .list
+            .state
+            .logical_scroll_top()
+            .item_ix
     })
 }
 
@@ -94,7 +104,16 @@ fn visible_selection_and_manual_scroll_are_left_alone(cx: &mut TestAppContext) {
     assert_eq!(top(&chat, cx), start);
     select(&chat, Command::SelectChannelAt(CHANNELS - 1), cx);
     let before = top(&chat, cx);
-    chat.read_with(cx, |chat, _| chat.tree_list.state.scroll_by(px(-100.)));
+    chat.read_with(cx, |chat, cx| {
+        chat.panes
+            .as_ref()
+            .unwrap()
+            .channel_tree
+            .read(cx)
+            .list
+            .state
+            .scroll_by(px(-100.))
+    });
     settle(cx);
     let scrolled = top(&chat, cx);
     assert!(scrolled < before);
@@ -124,7 +143,15 @@ fn reveal_stops_behind_a_row_taller_than_the_viewport(cx: &mut TestAppContext) {
     settle(cx);
     select(&chat, Command::SelectChannelAt(1), cx);
     assert!(selection_visible(&chat, cx), "row after the tall one");
-    assert!(chat.read_with(cx, |chat, _| !chat.tree_reveal_pending));
+    assert!(chat.read_with(cx, |chat, cx| {
+        !chat
+            .panes
+            .as_ref()
+            .unwrap()
+            .channel_tree
+            .read(cx)
+            .reveal_pending
+    }));
 }
 
 /// Naming a new group while the tree is scrolled down brings the name field
@@ -152,15 +179,17 @@ fn new_group_field_is_revealed_in_a_scrolled_tree(cx: &mut TestAppContext) {
     });
     settle(cx);
     cx.run_until_parked();
-    chat.read_with(cx, |chat, _| {
-        let at = chat
-            .tree_rows
+    chat.read_with(cx, |chat, cx| {
+        let tree = chat.panes.as_ref().unwrap().channel_tree.read(cx);
+        let at = tree
+            .data
+            .rows
             .iter()
-            .position(|row| matches!(row, crate::TreeRow::NewGroup))
+            .position(|row| matches!(row, crate::tree_view::TreeRow::NewGroup))
             .expect("name row");
-        let view = chat.tree_list.state.viewport_bounds();
-        let bounds = chat.tree_list.state.bounds_for_item(at).expect("laid out");
+        let view = tree.list.state.viewport_bounds();
+        let bounds = tree.list.state.bounds_for_item(at).expect("laid out");
         assert!(bounds.top() >= view.top() - px(0.5) && bounds.bottom() <= view.bottom() + px(0.5));
-        assert!(!chat.group_edit_reveal);
+        assert!(!tree.group_edit_reveal);
     });
 }
