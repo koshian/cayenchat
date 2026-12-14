@@ -1332,6 +1332,53 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_member_only_avatar_retries_when_the_timer_redraws_its_list(cx: &mut TestAppContext) {
+        use std::{sync::atomic::Ordering, time::Duration};
+
+        const FLAKY: &str = "https://avatars.example.com/flaky-member";
+        let fetcher = Arc::new(FakeFetcher::default());
+        fetcher.down.store(true, Ordering::SeqCst);
+        let (chat, cx) = open(cx, true, false, &fetcher);
+        chat.update(cx, |chat, _| {
+            chat.avatars.use_retry_after(Duration::from_millis(40));
+        });
+        events(
+            &chat,
+            cx,
+            vec![
+                Event::Names {
+                    channel: "#a".into(),
+                    users: crate::support::members(&["me", "bob"]),
+                },
+                avatar("bob", Some(FLAKY)),
+            ],
+        );
+
+        let count = || fetcher.calls().iter().filter(|call| *call == FLAKY).count();
+        assert!(count() >= 1, "the member list starts the first fetch");
+        chat.read_with(cx, |chat, _| {
+            assert!(
+                chat.avatars.defaults_made() > 0,
+                "failure draws the default avatar"
+            );
+        });
+
+        let rendered = chat.read_with(cx, |chat, _| chat.pane_renders);
+        let attempts = count();
+        std::thread::sleep(Duration::from_millis(60));
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(
+            count() > attempts,
+            "the timer redraws the member row and retries"
+        );
+        assert!(
+            chat.read_with(cx, |chat, _| chat.pane_renders) > rendered,
+            "the member list is redrawn even though the avatar is absent from the logs"
+        );
+    }
+
+    #[gpui::test]
     fn registering_the_same_icon_url_again_fetches_it_once_and_only_ours(cx: &mut TestAppContext) {
         const ICON: &str = "https://avatars.example.com/bob.png";
         let fetcher = Arc::new(FakeFetcher::default());
