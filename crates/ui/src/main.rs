@@ -47,6 +47,7 @@ mod diagnostics;
 mod dialog;
 mod disconnect_dialog;
 mod double_enter;
+mod draft_input;
 mod experimental_settings;
 mod failure_reason;
 mod file_dialog;
@@ -1020,8 +1021,8 @@ struct ChatWindow {
     // A channel a typed `/join` just selected; the window catches up (focus,
     // title) after the event batch.
     join_selected: Option<ConversationId>,
-    // Editing and IME state belong to each server or channel.
-    inputs: HashMap<Selection, Entity<TextInput>>,
+    /// Editing, focus and sent history for each conversation.
+    draft_input: Entity<draft_input::DraftInput>,
     /// The error of the open member prompt, drawn inside it. Errors anywhere
     /// else go to `notices`, never into the draft row (#528).
     prompt_feedback: Option<String>,
@@ -1059,8 +1060,6 @@ struct ChatWindow {
     /// The menu of a right click in the channel log.
     log_menu: Option<LogMenu>,
     member_prompt: Option<MemberPrompt>,
-    /// Sent drafts recalled with Up/Down in the draft input.
-    input_history: input_history::InputHistory,
     /// One row per server whose nickname was rejected during registration,
     /// in the order the rejections arrived.
     nick_prompts: Vec<NickPrompt>,
@@ -1430,18 +1429,16 @@ impl ChatWindow {
         self.send_key = send_key;
         self.double_enter.reset();
         let placeholder = draft_placeholder(&self.i18n, send_key);
-        for input in self.inputs.values() {
-            input.update(cx, |input, cx| input.set_placeholder(&placeholder, cx));
-        }
+        self.draft_input
+            .update(cx, |draft, cx| draft.set_placeholder(&placeholder, cx));
     }
 
     fn apply_language(&mut self, language: Language, window: &mut Window, cx: &mut Context<Self>) {
         self.i18n = Localizer::new(language);
         cx.set_global(input::MenuLabels::new(&self.i18n));
         let placeholder = draft_placeholder(&self.i18n, self.send_key);
-        for input in self.inputs.values() {
-            input.update(cx, |input, cx| input.set_placeholder(&placeholder, cx));
-        }
+        self.draft_input
+            .update(cx, |draft, cx| draft.set_placeholder(&placeholder, cx));
         self.refresh_menus(cx);
         for handle in self.whois_windows.values() {
             let i18n = self.i18n.clone();
@@ -1618,9 +1615,18 @@ impl ChatWindow {
                     .map(|channel| Selection::Channel(channel.id)),
             )
         {
-            inputs.insert(key, Self::new_draft_input(&placeholder, cx));
+            inputs.insert(key, cx.new(|cx| TextInput::new_live(&placeholder, cx)));
         }
-        window.focus(&inputs[&state.selection()].focus_handle(cx), cx);
+        let selection = state.selection();
+        let draft_input = cx.new(|cx| draft_input::DraftInput::new(selection, inputs, cx));
+        window.focus(
+            &draft_input
+                .read(cx)
+                .input(selection)
+                .unwrap()
+                .focus_handle(cx),
+            cx,
+        );
         // The conversation log thread wakes the window when it fails or finds
         // its directory locked, so the user hears of it without waiting for
         // an IRC event.
@@ -1638,7 +1644,7 @@ impl ChatWindow {
             wallpapers: channel_look::Wallpapers::default(),
             panes: None,
             join_selected: None,
-            inputs,
+            draft_input: draft_input.clone(),
             startup_notice: feedback.clone(),
             prompt_feedback: None,
             notices: {
@@ -1663,7 +1669,6 @@ impl ChatWindow {
             channel_menu: None,
             log_menu: None,
             member_prompt: None,
-            input_history: Default::default(),
             nick_prompts: Vec::new(),
             key_prompts: Vec::new(),
             credential_prompts: Vec::new(),
@@ -1757,6 +1762,18 @@ impl ChatWindow {
             #[cfg(test)]
             pane_renders: 0,
         };
+        cx.subscribe(&draft_input, |this, _, event, cx| {
+            match event {
+                draft_input::DraftInputEvent::MultilinePaste(input, text) => {
+                    this.pending_paste = Some((input.clone(), text.clone()));
+                }
+                draft_input::DraftInputEvent::ClipboardImagePaste(input, item) => {
+                    this.pending_image_paste = Some((input.clone(), item.clone()));
+                }
+            }
+            cx.notify();
+        })
+        .detach();
         this.update_title(window);
         this.note_earlier_translation_setup(cx);
         this.apply_translation_settings(&this.saved.experimental.clone(), cx);
@@ -2373,25 +2390,6 @@ impl ChatWindow {
         }
     }
 
-    /// A message draft that hands multi-line pastes to the paste dialog.
-    fn new_draft_input(placeholder: &str, cx: &mut Context<Self>) -> Entity<TextInput> {
-        let input = cx.new(|cx| TextInput::new_live(placeholder, cx));
-        cx.subscribe(&input, |this, input, paste: &input::MultilinePaste, cx| {
-            this.pending_paste = Some((input, paste.0.clone()));
-            cx.notify();
-        })
-        .detach();
-        cx.subscribe(
-            &input,
-            |this, input, paste: &input::ClipboardImagePaste, cx| {
-                this.pending_image_paste = Some((input, paste.0.clone()));
-                cx.notify();
-            },
-        )
-        .detach();
-        input
-    }
-
     /// Creates draft inputs for servers and conversations that lack one.
     fn ensure_inputs(&mut self, cx: &mut Context<Self>) {
         let placeholder = draft_placeholder(&self.i18n, self.send_key);
@@ -2410,17 +2408,17 @@ impl ChatWindow {
                     .map(|channel| Selection::Channel(channel.id)),
             )
             .collect();
-        for key in keys {
-            if let std::collections::hash_map::Entry::Vacant(slot) = self.inputs.entry(key) {
-                slot.insert(Self::new_draft_input(&placeholder, cx));
-            }
-        }
+        self.draft_input.update(cx, |draft, cx| {
+            draft.ensure_inputs(keys, &placeholder, cx);
+        });
     }
 
     /// Drops UI state kept for conversations that no longer exist.
     fn forget_conversations(&mut self, removed: &[ConversationId], cx: &mut Context<Self>) {
         for id in removed {
-            self.inputs.remove(&Selection::Channel(*id));
+            self.draft_input.update(cx, |draft, _| {
+                draft.forget(Selection::Channel(*id));
+            });
             self.channel_log
                 .update(cx, |log, _| log.forget(Selection::Channel(*id)));
         }
@@ -2545,7 +2543,9 @@ impl ChatWindow {
             if let Some(mut session) = self.sessions.remove(&id) {
                 session.close();
             }
-            self.inputs.remove(&Selection::Server(id));
+            self.draft_input.update(cx, |draft, _| {
+                draft.forget(Selection::Server(id));
+            });
             self.channel_log
                 .update(cx, |log, _| log.forget(Selection::Server(id)));
             self.whois_windows.retain(|(network, _), _| *network != id);
@@ -2763,7 +2763,10 @@ impl ChatWindow {
                 }
                 self.prompt_feedback = None;
                 self.spawn_event_pump(network, cx);
-                window.focus(&self.inputs[&self.state.selection()].focus_handle(cx), cx);
+                window.focus(
+                    &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+                    cx,
+                );
                 Ok(())
             }
             Err(error) => {
@@ -3611,25 +3614,27 @@ impl ChatWindow {
 
     /// Whether any input of the chat window holds uncommitted IME text.
     fn is_composing(&self, cx: &App) -> bool {
-        self.inputs
-            .values()
-            .chain(self.member_prompt.iter().map(|prompt| &prompt.input))
-            .chain(self.part_prompt.iter().map(|prompt| &prompt.input))
-            .chain(self.paste_prompt.iter().flat_map(|prompt| prompt.inputs()))
-            .chain(
-                self.translate_dialog
-                    .iter()
-                    .flat_map(|dialog| dialog.inputs()),
-            )
-            .chain(self.nick_prompts.iter().map(|prompt| &prompt.input))
-            .chain(self.key_prompts.iter().map(|prompt| prompt.input()))
-            .chain(
-                self.credential_prompts
-                    .iter()
-                    .flat_map(|prompt| prompt.inputs()),
-            )
-            .chain(std::iter::once(self.setup_wizard.nickname()))
-            .any(|input| input.read(cx).is_composing())
+        self.draft_input.read(cx).is_composing(cx)
+            || self
+                .member_prompt
+                .iter()
+                .map(|prompt| &prompt.input)
+                .chain(self.part_prompt.iter().map(|prompt| &prompt.input))
+                .chain(self.paste_prompt.iter().flat_map(|prompt| prompt.inputs()))
+                .chain(
+                    self.translate_dialog
+                        .iter()
+                        .flat_map(|dialog| dialog.inputs()),
+                )
+                .chain(self.nick_prompts.iter().map(|prompt| &prompt.input))
+                .chain(self.key_prompts.iter().map(|prompt| prompt.input()))
+                .chain(
+                    self.credential_prompts
+                        .iter()
+                        .flat_map(|prompt| prompt.inputs()),
+                )
+                .chain(std::iter::once(self.setup_wizard.nickname()))
+                .any(|input| input.read(cx).is_composing())
             || self
                 .panes
                 .as_ref()
@@ -3640,8 +3645,10 @@ impl ChatWindow {
     /// would replace the composition). The clipboard is read only by the
     /// paste itself.
     fn can_paste_into_input(&self, cx: &App) -> bool {
-        self.inputs
-            .get(&self.state.selection())
+        self.draft_input
+            .read(cx)
+            .input(self.state.selection())
+            .as_ref()
             .is_some_and(|input| !input.read(cx).is_composing())
     }
 
@@ -3673,7 +3680,7 @@ impl ChatWindow {
             LogMenuChoice::Copy => self.copy_selected_log(cx),
             LogMenuChoice::Paste if !self.can_paste_into_input(cx) => cx.notify(),
             LogMenuChoice::Paste => {
-                if let Some(input) = self.inputs.get(&self.state.selection()).cloned() {
+                if let Some(input) = self.draft_input.read(cx).input(self.state.selection()) {
                     window.focus(&input.focus_handle(cx), cx);
                     // The shortcut's path, so an image-only clipboard reaches
                     // the attachment flow too.
@@ -3803,7 +3810,11 @@ impl ChatWindow {
                 .iter()
                 .any(|conversation| self.state.is_unread(conversation.id)),
             can_whois: registered && self.can_whois_selected(cx),
-            can_upload: self.inputs.contains_key(&self.state.selection()),
+            can_upload: self
+                .draft_input
+                .read(cx)
+                .input(self.state.selection())
+                .is_some(),
         }
     }
 
@@ -4455,7 +4466,10 @@ impl ChatWindow {
         self.nick_prompts.retain(|prompt| prompt.network != network);
         match self.nick_prompts.first() {
             Some(next) => window.focus(&next.input.focus_handle(cx), cx),
-            None => window.focus(&self.inputs[&self.state.selection()].focus_handle(cx), cx),
+            None => window.focus(
+                &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+                cx,
+            ),
         }
     }
 
@@ -4470,7 +4484,10 @@ impl ChatWindow {
     fn cancel_member_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.member_prompt = None;
         self.prompt_feedback = None;
-        window.focus(&self.inputs[&self.state.selection()].focus_handle(cx), cx);
+        window.focus(
+            &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+            cx,
+        );
         cx.notify();
     }
 
@@ -4543,7 +4560,10 @@ impl ChatWindow {
                     self.note_join_request(prompt.network, &format!("/join {}", value.trim()));
                 }
                 self.prompt_feedback = None;
-                window.focus(&self.inputs[&self.state.selection()].focus_handle(cx), cx);
+                window.focus(
+                    &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+                    cx,
+                );
             }
             // The prompt stays open and shows the error itself.
             Err(error) => self.prompt_feedback = Some(error),
@@ -5088,7 +5108,10 @@ impl ChatWindow {
             return;
         }
         self.dispatch_keeping_focus(command, window, cx);
-        window.focus(&self.inputs[&self.state.selection()].focus_handle(cx), cx);
+        window.focus(
+            &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+            cx,
+        );
     }
 
     /// [`Self::dispatch`] without moving focus to the draft, for the lists
@@ -5193,7 +5216,7 @@ impl ChatWindow {
             return;
         };
         let members = channel.members.clone();
-        let input = self.inputs[&self.state.selection()].clone();
+        let input = self.draft_for(self.state.selection(), cx);
         if input.read(cx).is_composing() {
             return;
         }
@@ -5375,7 +5398,7 @@ impl ChatWindow {
 
     fn send_draft(&mut self, notice: bool, window: &mut Window, cx: &mut Context<Self>) {
         let selection = self.state.selection();
-        let input = self.inputs[&selection].clone();
+        let input = self.draft_for(selection, cx);
         if input.read(cx).is_composing() {
             return;
         }
@@ -5482,33 +5505,16 @@ impl ChatWindow {
                     self.note_spoken(network);
                 }
             }
-            self.input_history.record(text, private_peer.as_deref());
+            self.draft_input
+                .update(cx, |draft, _| draft.record(text, private_peer.as_deref()));
         }
         result
     }
 
     /// Replaces the draft with an older (`older`) or newer sent draft.
     fn recall_history(&mut self, older: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let selection = self.state.selection();
-        let input = self.inputs[&selection].clone();
-        if input.read(cx).is_composing() || !input.read(cx).focus_handle(cx).is_focused(window) {
-            return;
-        }
-        // Each conversation has its own input; browsing never crosses them.
-        let scope = match selection {
-            Selection::Channel(id) => u64::from(id.0),
-            Selection::Server(id) => (1 << 32) + u64::from(id.0),
-            Selection::None => u64::MAX,
-        };
-        let current = input.read(cx).text().to_owned();
-        let recalled = if older {
-            self.input_history.previous(scope, &current)
-        } else {
-            self.input_history.next(scope, &current)
-        };
-        if let Some(text) = recalled {
-            input.update(cx, |input, cx| input.set_text(&text, cx));
-        }
+        self.draft_input
+            .update(cx, |draft, cx| draft.recall_history(older, window, cx));
     }
 
     fn history_previous(
@@ -5591,7 +5597,7 @@ impl ChatWindow {
             }
             (SendKey::DoubleEnter, false) => {
                 let selection = self.state.selection();
-                let input = self.inputs[&selection].clone();
+                let input = self.draft_for(selection, cx);
                 let input = input.read(cx);
                 if input.is_composing() || input.text().trim().is_empty() {
                     self.double_enter.reset();
@@ -5628,8 +5634,9 @@ impl ChatWindow {
     fn check_double_enter(&mut self, window: &Window, cx: &App) {
         let selection = self.state.selection();
         let focused = self
-            .inputs
-            .get(&selection)
+            .draft_input
+            .read(cx)
+            .input(selection)
             .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
         self.double_enter.keep_only_for(selection, focused);
     }
@@ -6121,7 +6128,7 @@ impl EntityInputHandler for ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let input = self.draft_for_log_input()?;
+        let input = self.draft_for_log_input(cx)?;
         input.update(cx, |input, cx| {
             input.text_for_range(range, actual, window, cx)
         })
@@ -6133,7 +6140,7 @@ impl EntityInputHandler for ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let input = self.draft_for_log_input()?;
+        let input = self.draft_for_log_input(cx)?;
         input.update(cx, |input, cx| {
             input.selected_text_range(ignore_disabled_input, window, cx)
         })
@@ -6144,12 +6151,12 @@ impl EntityInputHandler for ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        let input = self.draft_for_log_input()?;
+        let input = self.draft_for_log_input(cx)?;
         input.update(cx, |input, cx| input.marked_text_range(window, cx))
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(input) = self.draft_for_log_input() {
+        if let Some(input) = self.draft_for_log_input(cx) {
             input.update(cx, |input, cx| input.unmark_text(window, cx));
         }
     }
@@ -6161,7 +6168,7 @@ impl EntityInputHandler for ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(input) = self.draft_for_log_input() {
+        if let Some(input) = self.draft_for_log_input(cx) {
             window.focus(&input.focus_handle(cx), cx);
             input.update(cx, |input, cx| {
                 input.replace_text_in_range(range, text, window, cx)
@@ -6177,7 +6184,7 @@ impl EntityInputHandler for ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(input) = self.draft_for_log_input() {
+        if let Some(input) = self.draft_for_log_input(cx) {
             window.focus(&input.focus_handle(cx), cx);
             input.update(cx, |input, cx| {
                 input.replace_and_mark_text_in_range(range, text, selected, window, cx)
@@ -6192,7 +6199,7 @@ impl EntityInputHandler for ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let input = self.draft_for_log_input()?;
+        let input = self.draft_for_log_input(cx)?;
         input.update(cx, |input, cx| {
             input.bounds_for_range(range, bounds, window, cx)
         })
@@ -6204,7 +6211,7 @@ impl EntityInputHandler for ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let input = self.draft_for_log_input()?;
+        let input = self.draft_for_log_input(cx)?;
         input.update(cx, |input, cx| {
             input.character_index_for_point(point, window, cx)
         })
@@ -6233,8 +6240,15 @@ impl ChatWindow {
     }
 
     /// The draft that input arriving at the log is meant for.
-    fn draft_for_log_input(&self) -> Option<Entity<TextInput>> {
-        self.inputs.get(&self.state.selection()).cloned()
+    fn draft_for_log_input(&self, cx: &App) -> Option<Entity<TextInput>> {
+        self.draft_input.read(cx).input(self.state.selection())
+    }
+
+    fn draft_for(&self, selection: Selection, cx: &App) -> Entity<TextInput> {
+        self.draft_input
+            .read(cx)
+            .input(selection)
+            .expect("each selection has a draft input")
     }
 }
 
@@ -6246,6 +6260,8 @@ impl ChatWindow {
         self.search_reveal_step(window, cx);
         let search_bar = self.render_search_bar(cx);
         let selection = self.state.selection();
+        self.draft_input
+            .update(cx, |draft, cx| draft.select(selection, cx));
         let mut origin = decorations::content_origin(window);
         origin.y += self.menu_bar.height();
         if self.toolbar_shown {
@@ -6345,7 +6361,7 @@ impl ChatWindow {
         let draft_row_height = self.draft_row_height(theme.dark);
         let input_size = pane_text_size(fonts.input_font_size, None);
         // The input draws its own text size, so the pane's size goes to it.
-        self.inputs[&selection].update(cx, |input, _| {
+        self.draft_for(selection, cx).update(cx, |input, _| {
             input.set_font_size(input_size.map(f32::from));
         });
         let channel_log_bg = look.theme.panes.channel_log;
@@ -6533,12 +6549,7 @@ impl ChatWindow {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_paths(paths.paths(), paths.keep_alive(), window, cx)
             }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.inputs[&selection].clone()),
-            )
+            .child(div().flex_1().min_w_0().child(self.draft_input.clone()))
             .when_some(self.upload_status(), |d, status| {
                 d.child(
                     div()
@@ -7112,9 +7123,10 @@ impl ChatWindow {
         }
         if let Some((input, item)) = self.pending_image_paste.take()
             && self
-                .inputs
-                .get(&self.state.selection())
-                .is_some_and(|selected| selected == &input)
+                .draft_input
+                .read(cx)
+                .input(self.state.selection())
+                .is_some_and(|selected| selected == input)
         {
             self.paste_image(&item, window, cx);
         }

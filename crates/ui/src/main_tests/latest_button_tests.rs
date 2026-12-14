@@ -110,14 +110,14 @@ fn the_shortcut_returns_to_the_latest_line_and_leaves_the_draft_alone(cx: &mut T
     assert!(!button_shown(&chat, cx));
     // The draft, its caret and the focus stayed.
     chat.update_in(cx, |chat, window, cx| {
-        let input = chat.inputs[&chat.state.selection()].clone();
+        let input = chat.draft_for(chat.state.selection(), cx);
         assert!(input.focus_handle(cx).is_focused(window));
         assert_eq!(input.read(cx).text(), "draft");
     });
     cx.simulate_input("!");
     chat.update(cx, |chat, cx| {
         assert_eq!(
-            chat.inputs[&chat.state.selection()].read(cx).text(),
+            chat.draft_for(chat.state.selection(), cx).read(cx).text(),
             "draft!"
         );
     });

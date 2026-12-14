@@ -1075,9 +1075,9 @@ mod tests {
             cx,
             vec![avatar("bob", Some(BOB)), say("bob", "hello")],
         );
-        let input = chat.read_with(cx, |chat, _| {
+        let input = chat.read_with(cx, |chat, cx| {
             assert_eq!(chat.avatars.cache().stats().ready, 1);
-            chat.inputs[&chat.state.selection()].clone()
+            chat.draft_for(chat.state.selection(), cx)
         });
         cx.update(|window, cx| window.focus(&input.focus_handle(cx), cx));
         cx.run_until_parked();

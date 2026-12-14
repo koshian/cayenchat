@@ -178,9 +178,10 @@ fn removing_a_joined_channel_parts_it_and_forgets_its_place(cx: &mut TestAppCont
             cayenchat_app::Selection::Server(NetworkId(1))
         );
         assert!(
-            !chat
-                .inputs
-                .contains_key(&cayenchat_app::Selection::Channel(c))
+            chat.draft_input
+                .read(cx)
+                .input(cayenchat_app::Selection::Channel(c))
+                .is_none()
         );
 
         // A channel not joined is removed without a PART.
