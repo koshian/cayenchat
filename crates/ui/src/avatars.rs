@@ -185,6 +185,7 @@ struct Released {
     key: Key,
     image: Arc<RenderImage>,
     routed: bool,
+    used_by_chat: bool,
     channel_log_pending: bool,
     member_list_pending: bool,
     channel_log_notified: bool,
@@ -408,6 +409,7 @@ impl Avatars {
                     key,
                     image,
                     routed: false,
+                    used_by_chat: false,
                     channel_log_pending: false,
                     member_list_pending: false,
                     channel_log_notified: false,
@@ -419,6 +421,7 @@ impl Avatars {
                 let source = &entry.key.source;
                 entry.channel_log_pending = self.channel_log_sources.borrow().contains(source);
                 entry.member_list_pending = self.member_list_sources.borrow().contains(source);
+                entry.used_by_chat = entry.channel_log_pending || entry.member_list_pending;
                 entry.routed = true;
             }
             match pane {
@@ -428,7 +431,9 @@ impl Avatars {
         }
         released.retain(|entry| {
             let done = entry.routed && !entry.channel_log_pending && !entry.member_list_pending;
-            if done {
+            // A settings window can hold an image from this cache without
+            // placing it in the chat window's sprite atlas.
+            if done && entry.used_by_chat {
                 let _ = window.drop_image(entry.image.clone());
             }
             !done
