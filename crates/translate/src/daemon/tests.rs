@@ -87,14 +87,26 @@ fn ask(client: &Client, text: &str) -> Result<Translation, Error> {
     client.translate(&request(text), Device::Cpu, &CancelToken::new())
 }
 
+/// What the worker of [`upper`] or [`gated`] has done. A test waits for
+/// `waiting` rather than a fixed time: until the worker runs `wait`, a
+/// release or a cancellation can get there first.
+#[derive(Default)]
+struct Seen {
+    waiting: AtomicUsize,
+    cancelled: AtomicUsize,
+}
+
 /// Translates to upper case; `wait` holds until it is cancelled.
-fn upper(cancelled: Arc<AtomicUsize>) -> Translator {
+fn upper(seen: Arc<Seen>) -> Translator {
     Translator::from_fn(move |request, cancel| {
-        while request.text == "wait" && !cancel.is_cancelled() {
-            thread::sleep(Duration::from_millis(5));
+        if request.text == "wait" {
+            seen.waiting.fetch_add(1, Ordering::SeqCst);
+            while !cancel.is_cancelled() {
+                thread::sleep(Duration::from_millis(5));
+            }
         }
         if cancel.is_cancelled() {
-            cancelled.fetch_add(1, Ordering::SeqCst);
+            seen.cancelled.fetch_add(1, Ordering::SeqCst);
             return Err(Error::Cancelled);
         }
         Ok(request.text.to_uppercase())
@@ -124,33 +136,35 @@ fn a_translation_says_where_it_ran() {
 
 #[test]
 fn cancelling_one_request_leaves_the_others() {
-    let cancelled = Arc::new(AtomicUsize::new(0));
-    let daemon = run(upper(cancelled.clone()), KEPT);
+    let seen = Arc::new(Seen::default());
+    let daemon = run(upper(seen.clone()), KEPT);
     let waiting = Arc::new(daemon.client());
     let cancel = CancelToken::new();
     let first = {
         let (client, cancel) = (waiting.clone(), cancel.clone());
         thread::spawn(move || client.translate(&request("wait"), Device::Cpu, &cancel))
     };
+    until(|| seen.waiting.load(Ordering::SeqCst) == 1);
     let other = daemon.client();
     let second = thread::spawn(move || ask(&other, "next"));
+    // Likely queued behind the first by now; it succeeds either way.
     thread::sleep(Duration::from_millis(100));
     cancel.cancel();
     assert_eq!(first.join().unwrap(), Err(Error::Cancelled));
     assert_eq!(second.join().unwrap().unwrap().text, "NEXT");
-    until(|| cancelled.load(Ordering::SeqCst) == 1);
+    until(|| seen.cancelled.load(Ordering::SeqCst) == 1);
 }
 
 #[test]
 fn release_cancels_what_uses_the_model_and_answers_when_it_is_gone() {
-    let cancelled = Arc::new(AtomicUsize::new(0));
-    let daemon = run(upper(cancelled.clone()), KEPT);
+    let seen = Arc::new(Seen::default());
+    let daemon = run(upper(seen.clone()), KEPT);
     let waiting = daemon.client();
     let first = thread::spawn(move || ask(&waiting, "wait"));
-    thread::sleep(Duration::from_millis(100));
+    until(|| seen.waiting.load(Ordering::SeqCst) == 1);
     daemon.client().release(ModelId::default()).unwrap();
     assert_eq!(first.join().unwrap(), Err(Error::Cancelled));
-    assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.cancelled.load(Ordering::SeqCst), 1);
     assert_eq!(ask(&daemon.client(), "after").unwrap().text, "AFTER");
 }
 
@@ -198,23 +212,31 @@ fn what_is_not_a_request_is_refused() {
 
 #[test]
 fn a_full_queue_is_busy_and_release_still_gets_through() {
-    let daemon = run(upper(Arc::default()), KEPT);
+    let seen = Arc::new(Seen::default());
+    let daemon = run(upper(seen.clone()), KEPT);
     let client = Arc::new(daemon.client());
-    // One running and the queue full behind it.
-    let waiting: Vec<_> = (0..=MAX_QUEUED)
-        .map(|_| {
-            let client = client.clone();
-            let sent = thread::spawn(move || ask(&client, "wait"));
-            thread::sleep(Duration::from_millis(30));
-            sent
-        })
-        .collect();
-    thread::sleep(Duration::from_millis(200));
+    let send = || {
+        let client = client.clone();
+        thread::spawn(move || ask(&client, "wait"))
+    };
+    let running = send();
+    until(|| seen.waiting.load(Ordering::SeqCst) == 1);
+    // One more than the queue holds: once one is refused, the queue is full.
+    let waiting: Vec<_> = (0..=MAX_QUEUED).map(|_| send()).collect();
+    until(|| waiting.iter().any(|sent| sent.is_finished()));
     assert_eq!(ask(&client, "one more"), Err(Error::Busy));
     client.release(ModelId::default()).unwrap();
-    for sent in waiting {
-        assert_eq!(sent.join().unwrap(), Err(Error::Cancelled));
-    }
+    assert_eq!(running.join().unwrap(), Err(Error::Cancelled));
+    let (busy, cancelled): (Vec<_>, Vec<_>) = waiting
+        .into_iter()
+        .map(|sent| sent.join().unwrap())
+        .partition(|result| *result == Err(Error::Busy));
+    assert_eq!(busy.len(), 1);
+    assert!(
+        cancelled
+            .iter()
+            .all(|result| *result == Err(Error::Cancelled))
+    );
 }
 
 #[test]
@@ -231,11 +253,13 @@ fn an_idle_daemon_exits_and_frees_the_endpoint() {
 
 #[test]
 fn a_running_request_keeps_the_daemon() {
-    let daemon = run(upper(Arc::default()), Duration::from_millis(100));
+    let seen = Arc::new(Seen::default());
+    let daemon = run(upper(seen.clone()), Duration::from_millis(100));
     let client = daemon.client();
     let cancel = CancelToken::new();
     let stop = cancel.clone();
     let canceller = thread::spawn(move || {
+        until(|| seen.waiting.load(Ordering::SeqCst) == 1);
         thread::sleep(Duration::from_millis(600));
         stop.cancel();
     });
@@ -277,10 +301,13 @@ fn a_server_of_another_user_gets_no_text() {
 
 /// Translates to upper case; `wait` neither ends nor heeds a cancellation
 /// until `open` is set, like an engine that is loading a model.
-fn gated(open: Arc<AtomicBool>) -> Translator {
+fn gated(open: Arc<AtomicBool>, seen: Arc<Seen>) -> Translator {
     Translator::from_fn(move |request, _| {
-        while request.text == "wait" && !open.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(5));
+        if request.text == "wait" {
+            seen.waiting.fetch_add(1, Ordering::SeqCst);
+            while !open.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
         }
         Ok(request.text.to_uppercase())
     })
@@ -289,11 +316,15 @@ fn gated(open: Arc<AtomicBool>) -> Translator {
 #[test]
 fn a_daemon_that_is_leaving_keeps_its_lock_and_release_waits_for_the_model() {
     let open = Arc::new(AtomicBool::new(false));
-    let daemon = run(gated(open.clone()), Duration::from_millis(100));
+    let seen = Arc::new(Seen::default());
+    let daemon = run(
+        gated(open.clone(), seen.clone()),
+        Duration::from_millis(100),
+    );
     let cancel = CancelToken::new();
     let stop = cancel.clone();
     let canceller = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(100));
+        until(|| seen.waiting.load(Ordering::SeqCst) == 1);
         stop.cancel();
     });
     assert_eq!(
@@ -344,11 +375,12 @@ fn a_daemon_that_is_leaving_keeps_its_lock_and_release_waits_for_the_model() {
 #[test]
 fn a_refused_request_leaves_the_device_of_the_running_one() {
     let open = Arc::new(AtomicBool::new(false));
-    let daemon = run(gated(open.clone()), KEPT);
+    let seen = Arc::new(Seen::default());
+    let daemon = run(gated(open.clone(), seen.clone()), KEPT);
     let client = daemon.client();
     let first =
         thread::spawn(move || client.translate(&request("wait"), Device::Gpu, &CancelToken::new()));
-    thread::sleep(Duration::from_millis(100));
+    until(|| seen.waiting.load(Ordering::SeqCst) == 1);
     assert_eq!(ask(&daemon.client(), " "), Err(Error::BadInput));
     open.store(true, Ordering::SeqCst);
     assert_eq!(
