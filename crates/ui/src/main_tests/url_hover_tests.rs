@@ -505,7 +505,7 @@ fn no_url_bubble_shows_while_the_log_menu_is_open(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("url-tooltip").is_none(), "closed by menu");
     // Closed, the hover works again.
     chat.update(cx, |chat, cx| {
-        chat.dismiss_menus();
+        chat.dismiss_menus(cx);
         cx.notify();
     });
     cx.run_until_parked();

@@ -535,7 +535,7 @@ The initial UI should be structurally close to a traditional desktop IRC client:
 +--------------------------------------+--------------------+
 ```
 
-The panes have fixed names, following LimeChat's terms (issue #899). Code (`PaneKind`, `ChatPanes`,
+The panes have fixed names, following LimeChat's terms (issue #899). Code (`ChatPanes`,
 `PaneColors`), element ids and key contexts, saved settings keys, the settings
 window and these specifications all use them:
 
@@ -638,6 +638,14 @@ URL) or `redraw_channel_log` (search, translation, avatar pictures). **A new inp
 a log row needs one of the two**, or the row stays stale. A log is leased while
 it builds rows, so nothing reached from there may read or update it through the
 chat window.
+The member list is its own `MemberList` entity (#1509, `ui` `member_list.rs`):
+it owns the virtual list's scroll position, the chosen members and the member
+context menu (the popup itself is drawn by the chat window, above the panes).
+The roster, names, rank marks and avatars stay app and window state: rows are
+built in the chat window's context, and the list redraws on every
+notification of the window, without keeping a copy to compare. Row listeners
+call the chat window, which then updates the list, because the list cannot be
+updated while it handles its own event and the window reaches into it.
 GPUI redraws every view, cached or not, after `window.refresh()`, which it
 calls itself when the focus moves and when a mouse button goes down or up on a
 clickable element. So a click still redraws the logs; this is not something a

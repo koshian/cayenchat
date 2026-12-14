@@ -140,7 +140,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.server_menu = None;
-        self.member_menu = None;
+        self.close_member_menu(cx);
         self.channel_menu = None;
         self.log_menu = None;
         if self.search.is_none() {

@@ -1,8 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{ChatWindow, MemberMenu, Worker};
+use super::{ChatWindow, Worker};
+use crate::member_list::{MEMBER_CTCP_ITEMS, MemberMenu};
 use cayenchat_irc_core::Event;
 use cayenchat_model::NetworkId;
-use gpui::{TestAppContext, point, px};
+use gpui::{App, TestAppContext, point, px};
+
+fn open(chat: &ChatWindow, menu: MemberMenu, cx: &mut App) {
+    chat.member_list
+        .update(cx, |list, _| list.menu = Some(menu));
+}
+
+fn menu(chat: &ChatWindow, cx: &App) -> Option<MemberMenu> {
+    chat.member_list.read(cx).menu.clone()
+}
 
 #[gpui::test]
 fn right_click_on_self_closes_the_peer_menu(cx: &mut TestAppContext) {
@@ -21,7 +31,7 @@ fn right_click_on_self_closes_the_peer_menu(cx: &mut TestAppContext) {
             Worker::Running,
             cx,
         );
-        chat.member_menu = Some(MemberMenu {
+        let peer = MemberMenu {
             position: point(px(0.), px(0.)),
             network,
             nickname: "bob".into(),
@@ -29,14 +39,15 @@ fn right_click_on_self_closes_the_peer_menu(cx: &mut TestAppContext) {
             private: true,
             group: Vec::new(),
             ctcp_open: false,
-        });
+        };
+        open(chat, peer, cx);
         // The peer keeps their menu; a channel is never ours to refuse.
-        assert!(!chat.right_click_on_self(true, network, "bob"));
-        assert!(!chat.right_click_on_self(false, network, "alice"));
-        assert!(chat.member_menu.is_some());
+        assert!(!chat.right_click_on_self(true, network, "bob", cx));
+        assert!(!chat.right_click_on_self(false, network, "alice", cx));
+        assert!(menu(chat, cx).is_some());
         // Our own row closes it.
-        assert!(chat.right_click_on_self(true, network, "Alice"));
-        assert!(chat.member_menu.is_none());
+        assert!(chat.right_click_on_self(true, network, "Alice", cx));
+        assert!(menu(chat, cx).is_none());
     });
 }
 
@@ -48,7 +59,7 @@ fn ctcp_submenu_opens_and_closes_without_closing_the_menu(cx: &mut TestAppContex
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     chat.update(cx, |chat, cx| {
-        chat.member_menu = Some(MemberMenu {
+        let channel = MemberMenu {
             position: point(px(0.), px(0.)),
             network: NetworkId(1),
             nickname: "bob".into(),
@@ -56,14 +67,15 @@ fn ctcp_submenu_opens_and_closes_without_closing_the_menu(cx: &mut TestAppContex
             private: false,
             group: Vec::new(),
             ctcp_open: false,
-        });
+        };
+        open(chat, channel, cx);
         chat.set_member_ctcp_open(true, cx);
-        assert!(chat.member_menu.as_ref().unwrap().ctcp_open);
+        assert!(menu(chat, cx).unwrap().ctcp_open);
         chat.set_member_ctcp_open(false, cx);
-        assert!(!chat.member_menu.as_ref().unwrap().ctcp_open);
+        assert!(!menu(chat, cx).unwrap().ctcp_open);
     });
     assert_eq!(
-        super::MEMBER_CTCP_ITEMS.map(|(_, tag)| tag),
+        MEMBER_CTCP_ITEMS.map(|(_, tag)| tag),
         ["PING", "TIME", "VERSION", "USERINFO", "CLIENTINFO"]
     );
 }

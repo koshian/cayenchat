@@ -90,7 +90,7 @@ impl ChatWindow {
             .profile(&profile_id)
             .is_some_and(|profile| auto_join_listed(profile, &channel, mapping));
         self.server_menu = None;
-        self.member_menu = None;
+        self.close_member_menu(cx);
         self.log_menu = None;
         self.remove_channel_prompt = Some(RemoveChannelPrompt {
             network,

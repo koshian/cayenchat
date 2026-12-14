@@ -59,18 +59,18 @@ fn activity_log(actor: &str, kind: &ChannelActivityKind) -> Vec<ActivityLog> {
 
 impl ChatWindow {
     /// Applies an event to the application state and does what it asks for.
-    pub(crate) fn apply_event(&mut self, network: NetworkId, event: app::Event) {
+    pub(crate) fn apply_event(&mut self, network: NetworkId, event: app::Event, cx: &mut App) {
         let context = EventContext {
             notifications: &self.notification_rules,
             window_active: self.window_active,
         };
         let effects = self.state.apply(network, event, &context);
         for effect in effects {
-            self.run_effect(network, effect);
+            self.run_effect(network, effect, cx);
         }
     }
 
-    fn run_effect(&mut self, network: NetworkId, effect: Effect) {
+    fn run_effect(&mut self, network: NetworkId, effect: Effect, cx: &mut App) {
         match effect {
             Effect::Received(received) => self.announce(network, received),
             Effect::Log(line) => self.write_log_line(network, line),
@@ -89,8 +89,10 @@ impl ChatWindow {
             ),
             Effect::DropOwnMessage { local_id } => self.drop_own_message(network, local_id),
             Effect::DropOwnMessages => self.drop_own_messages(network),
-            Effect::MembersChanged(id) => self.retain_chosen_members(network, id),
-            Effect::Parted(id) => self.member_selection.forget_conversation(id),
+            Effect::MembersChanged(id) => self.retain_chosen_members(network, id, cx),
+            Effect::Parted(id) => self
+                .member_list
+                .update(cx, |list, _| list.selection.forget_conversation(id)),
             Effect::JoinSelected(id) => self.join_selected = Some(id),
         }
     }
@@ -221,7 +223,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         if let Some(event) = self.translate_event(network, event, cx) {
-            self.apply_event(network, event);
+            self.apply_event(network, event, cx);
         }
     }
 
@@ -619,7 +621,7 @@ impl ChatWindow {
                 } else {
                     reason
                 };
-                self.apply_event(network, app::Event::SessionEnded);
+                self.apply_event(network, app::Event::SessionEnded, cx);
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.filehost = None;
                 }

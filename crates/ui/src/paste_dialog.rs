@@ -192,7 +192,7 @@ impl ChatWindow {
             body.set_line_quote(Some(DEFAULT_QUOTE.to_owned()));
         });
         self.server_menu = None;
-        self.member_menu = None;
+        self.close_member_menu(cx);
         self.channel_menu = None;
         self.log_menu = None;
         self.paste_prompt = Some(PastePrompt {
