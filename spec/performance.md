@@ -2138,3 +2138,72 @@ The other steps moved by under 5 %. `typing_after` with four servers, a path
 this change does not touch, ran 289, 285, 285 on the parent and 309, 286, 322
 on the branch: run-to-run spread. The process scenarios (`run_baseline.py`)
 were not run.
+
+## Translation daemon against loading in each client (2026-12-14, #1528)
+
+Before D125 every program that translated loaded the model itself; now one
+`cayenslated` holds it. `crates/cayenslated/tests/measure.rs` compares the two
+with the same build of the engine: each client is a process of its own with a
+`Translator`, loading the model itself or asking the daemon. So it measures
+the engine and its clients, not the GUI, which is the same either way. It
+needs a downloaded model and is run by hand (Linux):
+
+```sh
+CAYENCHAT_MEASURE=1 CAYENCHAT_TRANSLATE_DIR=<model directory> \
+  cargo test -p cayenslated --features llama --release --test measure \
+  -- --ignored --nocapture
+# CAYENCHAT_TRANSLATE_MODEL=2b for another size; CAYENCHAT_MEASURE_IDLE=1
+# also measures after the idle time (over five minutes for each case).
+```
+
+Conditions: AMD Ryzen 7 PRO 8840U (12 cores), 15 GiB, Debian 13 x86_64,
+rustc 1.99.1, `release` profile with llama.cpp linked statically, CPU only,
+English into Japanese, the model file already in the page cache. Memory is the
+sum over the clients and the daemon, from `/proc/<pid>/smaps_rollup`, once
+each client has translated six short lines. PSS divides a page shared by
+several processes among them. Times are from the request to the answer in a
+running client, three runs; "first" is that client's first request (for the
+daemon's first client it includes starting the daemon), "warm" the median of
+its next five.
+
+Memory with the model loaded, MiB:
+
+| Model | Clients | In each client: PSS / private / RSS | With the daemon: PSS / private / RSS |
+|---|---|---|---|
+| 0.8B | 1 | 920 / 918 / 924 | 923 / 921 / 930 |
+| 0.8B | 2 | 1,292 / 743 / 1,847 | 924 / 922 / 936 |
+| 2B | 1 | 2,863 / 2,861 / 2,866 | 2,866 / 2,864 / 2,872 |
+| 2B | 2 | 4,000 / 2,275 / 5,733 | 2,867 / 2,865 / 2,879 |
+
+A second client that loads the model itself adds about 370 MiB (0.8B) or
+1.1 GiB (2B) of PSS, not a whole copy: the processes share the mapped model
+file, but each has its own buffers. With the daemon it adds about 1 MiB. The
+daemon costs one client about 3 MiB.
+
+Times, seconds (range over the three runs):
+
+| Model | Client | In each client: first / warm | With the daemon: first / warm |
+|---|---|---|---|
+| 0.8B | first | 1.27–1.34 / 0.17–0.18 | 1.27–1.52 / 0.17–0.19 |
+| 0.8B | second | 1.26–1.33 / 0.17–0.18 | 0.16–0.17 / 0.17 |
+| 2B | first | 3.22–3.40 / 0.68–0.75 | 3.30–3.39 / 0.68–0.77 |
+| 2B | second | 3.24–3.32 / 0.68–0.77 | 0.69–0.77 / 0.69–0.80 |
+
+Starting the daemon and the socket are within the run-to-run spread; the
+second client finds the model loaded.
+
+After the idle time (five minutes: each client releases its model, and the
+daemon exits), MiB, one run:
+
+| Model | Clients | In each client: PSS / private / RSS | With the daemon (now gone): PSS / private / RSS |
+|---|---|---|---|
+| 0.8B | 1 | 101 / 100 / 105 | 3 / 1 / 7 |
+| 0.8B | 2 | 199 / 195 / 211 | 5 / 2 / 13 |
+| 2B | 1 | 99 / 98 / 103 | 3 / 1 / 7 |
+| 2B | 2 | 196 / 191 / 207 | 4 / 2 / 13 |
+
+A process that loaded the model keeps about 100 MiB after releasing it; with
+the daemon that memory goes back to the system when it exits.
+
+Not measured: macOS, Windows and FreeBSD, any GPU, the `dist` build with the
+dynamic backends, a cold page cache, and the 8B and 31B models.
