@@ -124,7 +124,7 @@ impl ChatWindow {
             }),
         ];
         self.server_menu = None;
-        self.member_menu = None;
+        self.close_member_menu(cx);
         self.channel_menu = None;
         self.log_menu = None;
         // A file goes as it is, so it is ready at once.

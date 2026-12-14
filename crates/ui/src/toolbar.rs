@@ -339,7 +339,7 @@ pub fn view(state: State, cx: &mut Context<ChatWindow>) -> AnyView {
             // The state is worked out when the chat window changes, and the
             // bar redraws only if a button's availability or name did.
             cx.observe(&chat, |this, chat, cx| {
-                let state = chat.read(cx).toolbar_state();
+                let state = chat.read(cx).toolbar_state(cx);
                 if state != this.state {
                     this.state = state;
                     cx.notify();

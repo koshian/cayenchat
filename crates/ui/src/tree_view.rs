@@ -698,7 +698,7 @@ impl ChannelTree {
                         cx.stop_propagation();
                         let _ = menu_chat.update(cx, |chat, cx| {
                             chat.server_menu = None;
-                            chat.member_menu = None;
+                            chat.close_member_menu(cx);
                             chat.channel_menu = Some(menu);
                             chat.group_menu = None;
                             chat.log_menu = None;
@@ -845,7 +845,7 @@ impl ChannelTree {
                         position,
                         network: server_id,
                     });
-                    chat.member_menu = None;
+                    chat.close_member_menu(cx);
                     chat.channel_menu = None;
                     chat.group_menu = None;
                     chat.log_menu = None;
@@ -941,7 +941,7 @@ impl ChannelTree {
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 cx.stop_propagation();
                 let _ = menu_chat.update(cx, |chat, cx| {
-                    chat.open_group_menu(id, event.position, window);
+                    chat.open_group_menu(id, event.position, window, cx);
                     cx.notify();
                 });
             })

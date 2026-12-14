@@ -334,10 +334,11 @@ impl ChatWindow {
         group: GroupId,
         position: Point<Pixels>,
         window: &Window,
+        cx: &mut Context<Self>,
     ) {
         let viewport = window.viewport_size();
         self.server_menu = None;
-        self.member_menu = None;
+        self.close_member_menu(cx);
         self.channel_menu = None;
         self.log_menu = None;
         self.member_prompt = None;

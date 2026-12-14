@@ -50,7 +50,7 @@ fn the_menu_names_only_a_valid_other_speaker(cx: &mut TestAppContext) {
         }
         chat.open_log_menu(at, None, window, cx);
         assert!(chat.log_menu.as_ref().unwrap().sender.is_none());
-        assert!(chat.dismiss_menus());
+        assert!(chat.dismiss_menus(cx));
         assert!(chat.log_menu.is_none());
     });
 }
