@@ -545,6 +545,7 @@ impl ChannelLog {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)] // The row, its log, pane and window.
     fn message_row(
         &mut self,
         chat: &ChatWindow,
