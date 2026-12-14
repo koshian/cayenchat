@@ -152,16 +152,14 @@ jobs:
         id: test
         run: cargo test --workspace --locked --verbose
 
-      # #1578: Keep the child's test harness output and exit code when the
-      # cross-process download test fails on Windows.
-      - name: Diagnose cross-process translation download test (Windows)
-        if: failure() && steps.test.outcome == 'failure' && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm')
+      # #1578: The cross-process test's child also serves the HTTP request. Run
+      # it alone after the suite to avoid concurrent tests competing for the
+      # child's server connection on Windows.
+      - name: Repeat cross-process translation download test (Windows)
+        if: matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm'
         shell: pwsh
         run: |
-          cargo test -p cayenchat-translate --locked download::tests::a_download_waits_for_the_one_of_another_process -- --exact --nocapture
-          $testExitCode = $LASTEXITCODE
-          Write-Host "cross-process translation download test exit code: $testExitCode"
-          exit $testExitCode
+          cargo test -p cayenchat-translate --locked download::tests::a_download_waits_for_the_one_of_another_process -- --exact --nocapture --test-threads=1
 
       # The 464 credential-dialog test failed once on macOS (#1054). Repeat it
       # there with GPUI's seeded iterations to catch a late-event race again.
