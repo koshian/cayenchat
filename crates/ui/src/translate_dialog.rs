@@ -123,7 +123,7 @@ impl ChatWindow {
         let Selection::Channel(id) = selection else {
             return;
         };
-        let Some(input) = self.inputs.get(&selection).cloned() else {
+        let Some(input) = self.draft_input.read(cx).input(selection) else {
             return;
         };
         if !input.focus_handle(cx).is_focused(window) || input.read(cx).is_composing() {
@@ -181,7 +181,7 @@ impl ChatWindow {
             return;
         };
         let text = dialog.pair.source.read(cx).text().to_owned();
-        if let Some(input) = self.inputs.get(&dialog.selection) {
+        if let Some(input) = self.draft_input.read(cx).input(dialog.selection) {
             input.update(cx, |input, cx| input.set_text(&text, cx));
         }
         self.close_translate_dialog(window, cx);
@@ -254,7 +254,7 @@ impl ChatWindow {
         }
         match self.send_text(&text, false, window, cx) {
             Ok(()) => {
-                if let Some(input) = self.inputs.get(&selection) {
+                if let Some(input) = self.draft_input.read(cx).input(selection) {
                     input.update(cx, |input, cx| input.clear_after_send(cx));
                 }
                 self.close_translate_dialog(window, cx);

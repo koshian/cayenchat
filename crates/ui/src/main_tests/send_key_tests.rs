@@ -39,7 +39,7 @@ fn open_chat_with_notice(
 }
 
 fn type_draft(chat: &gpui::Entity<ChatWindow>, cx: &mut VisualTestContext, text: &str) {
-    let input = chat.read_with(cx, |chat, _| chat.inputs[&chat.state.selection()].clone());
+    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
     input.update(cx, |input, cx| input.set_text(text, cx));
     let handle = input.read_with(cx, |input, cx| input.focus_handle(cx));
     cx.update(|window, cx| window.focus(&handle, cx));
@@ -66,7 +66,7 @@ fn attempted(cx: &mut VisualTestContext) -> bool {
 }
 
 fn draft(chat: &gpui::Entity<ChatWindow>, cx: &mut VisualTestContext) -> String {
-    let input = chat.read_with(cx, |chat, _| chat.inputs[&chat.state.selection()].clone());
+    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
     input.read_with(cx, |input, _| input.text().to_owned())
 }
 
@@ -210,7 +210,7 @@ fn another_window_coming_to_the_front_starts_double_enter_over(cx: &mut TestAppC
 fn composing_enter_neither_sends_nor_counts(cx: &mut TestAppContext) {
     use gpui::EntityInputHandler as _;
     let (chat, cx) = open_chat(cx, SendKey::DoubleEnter);
-    let input = chat.read_with(cx, |chat, _| chat.inputs[&chat.state.selection()].clone());
+    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
 
     // An Enter before the composition does not pair with one after it.
     press(cx, "enter");

@@ -393,10 +393,10 @@ fn run_with(
     }
     cx.run_until_parked();
 
-    let (ids, input) = chat.update(cx, |chat, _| {
+    let (ids, input) = chat.update(cx, |chat, cx| {
         let ids: Vec<_> = chat.state.conversations().iter().map(|c| c.id).collect();
         chat.state.dispatch(Command::SelectChannel(ids[0]));
-        let input = chat.inputs[&Selection::Channel(ids[0])].clone();
+        let input = chat.draft_for(Selection::Channel(ids[0]), cx);
         (ids, input)
     });
     cx.update(|window, cx| {

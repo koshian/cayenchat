@@ -640,7 +640,7 @@ impl ChatWindow {
                 cx,
             );
         } else if let Some(text) = item.text()
-            && let Some(input) = self.inputs.get(&target).cloned()
+            && let Some(input) = self.draft_input.read(cx).input(target)
         {
             input.update(cx, |input, cx| input.paste_text(text, window, cx));
         }
@@ -955,7 +955,7 @@ impl ChatWindow {
         match completion {
             Completion::InsertLink { target, url } => {
                 // The draft may have been edited meanwhile; insert at its cursor.
-                if let Some(input) = self.inputs.get(&target) {
+                if let Some(input) = self.draft_input.read(cx).input(target) {
                     input.update(cx, |input, cx| input.insert_link(&url, cx));
                 }
             }
@@ -1314,14 +1314,14 @@ mod tests {
         edit(&mut settings);
         let (chat, cx) =
             cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
-        let input = chat.update(cx, |chat, _| {
+        let input = chat.update(cx, |chat, cx| {
             if let Some(uploader) = uploader {
                 chat.uploader_override = Some(uploader);
             }
             let channel = chat.state.conversations()[0].id;
             chat.state
                 .dispatch(cayenchat_app::Command::SelectChannel(channel));
-            chat.inputs[&Selection::Channel(channel)].clone()
+            chat.draft_for(Selection::Channel(channel), cx)
         });
         cx.update(|window, cx| {
             window.focus(&input.focus_handle(cx), cx);
@@ -1870,7 +1870,8 @@ mod tests {
             "the draft of #a, not sent"
         );
         let (other, messages) = chat.read_with(cx, |chat, cx| {
-            let other = chat.inputs[&Selection::Channel(b)]
+            let other = chat
+                .draft_for(Selection::Channel(b), cx)
                 .read(cx)
                 .text()
                 .to_owned();
@@ -2066,11 +2067,13 @@ mod tests {
         assert!(detail.contains("#a"), "the chooser's channel: {detail}");
         accept(cx);
         assert_eq!(draft(&input, cx), "https://files.example/f/1");
-        let server_inputs = chat.read_with(cx, |chat, _| {
-            chat.inputs
-                .iter()
+        let server_inputs = chat.read_with(cx, |chat, cx| {
+            chat.draft_input
+                .read(cx)
+                .inputs()
+                .into_iter()
                 .filter(|(key, _)| matches!(key, Selection::Server(_)))
-                .map(|(_, input)| input.clone())
+                .map(|(_, input)| input)
                 .collect::<Vec<_>>()
         });
         for server_input in server_inputs {
@@ -2688,11 +2691,13 @@ mod tests {
         cx.run_until_parked();
         accept(cx);
         assert_eq!(draft(&input, cx), URL.to_owned());
-        let server_inputs = chat.read_with(cx, |chat, _| {
-            chat.inputs
-                .iter()
+        let server_inputs = chat.read_with(cx, |chat, cx| {
+            chat.draft_input
+                .read(cx)
+                .inputs()
+                .into_iter()
                 .filter(|(key, _)| matches!(key, Selection::Server(_)))
-                .map(|(_, input)| input.clone())
+                .map(|(_, input)| input)
                 .collect::<Vec<_>>()
         });
         for server_input in server_inputs {

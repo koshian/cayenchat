@@ -270,7 +270,7 @@ impl ChatWindow {
         // Whatever the user was working in keeps the focus; only a window
         // left with none returns to the draft of the selected conversation.
         if window.focused(cx).is_none()
-            && let Some(input) = self.inputs.get(&self.state.selection())
+            && let Some(input) = self.draft_input.read(cx).input(self.state.selection())
         {
             window.focus(&input.focus_handle(cx), cx);
         }

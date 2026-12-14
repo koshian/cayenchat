@@ -158,6 +158,23 @@ session in which someone keeps the window visible. Record the machine, OS,
 compiler, commit and whether the build was clean (`run_baseline.py` stores
 these; `git_dirty` also counts uncommitted script changes).
 
+## Draft input entity extraction (#1510, 2026-12-14)
+
+Three headless release runs of the exact `perf_baseline` UI test on the parent
+(`a45d603a`, before the extraction) and the working tree, Linux x86_64,
+`rustc 1.99.1`, shared vCPUs. Each cell is the median of three run medians in
+µs (300 typing samples per run):
+
+| Build | Typing | Typing after |
+| --- | ---: | ---: |
+| Parent | 241 | 266 |
+| Draft input entity | 249 | 256 |
+
+Typing is 3.5% higher and typing after is 3.8% lower; p95 medians are 288 / 296
+and 354 / 307 µs respectively. These differences are within the observed
+run-to-run spread. The edit path adds no pane redraw: the existing
+`typing_reuses_panes_and_new_messages_redraw_them` test still passes.
+
 ### Scenarios and load
 
 Defaults: 10 channels (`#perf00`–`#perf09`), 50 NAMES entries each, 10 s

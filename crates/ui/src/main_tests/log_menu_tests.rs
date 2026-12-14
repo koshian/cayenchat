@@ -159,7 +159,7 @@ fn mode_and_topic_open_prompts_without_sending(cx: &mut TestAppContext) {
 fn escape_closes_the_menu_while_the_message_input_has_focus(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.update_in(cx, |chat, window, cx| {
-        let input = chat.inputs[&chat.state.selection()].clone();
+        let input = chat.draft_for(chat.state.selection(), cx);
         window.focus(&input.focus_handle(cx), cx);
         input.update(cx, |input, cx| input.set_text("draft", cx));
         chat.open_log_menu(point(px(10.), px(10.)), Some("bob"), window, cx);
@@ -169,7 +169,7 @@ fn escape_closes_the_menu_while_the_message_input_has_focus(cx: &mut TestAppCont
     chat.read_with(cx, |chat, cx| {
         assert!(chat.log_menu.is_none());
         assert_eq!(
-            chat.inputs[&chat.state.selection()].read(cx).text(),
+            chat.draft_for(chat.state.selection(), cx).read(cx).text(),
             "draft"
         );
     });
@@ -179,7 +179,7 @@ fn escape_closes_the_menu_while_the_message_input_has_focus(cx: &mut TestAppCont
 fn pasting_waits_for_a_finished_composition(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.update_in(cx, |chat, window, cx| {
-        let input = chat.inputs[&chat.state.selection()].clone();
+        let input = chat.draft_for(chat.state.selection(), cx);
         window.focus(&input.focus_handle(cx), cx);
         cx.write_to_clipboard(ClipboardItem::new_string("pasted".into()));
         input.update(cx, |input, cx| {
@@ -206,7 +206,7 @@ fn pasting_waits_for_a_finished_composition(cx: &mut TestAppContext) {
 #[gpui::test]
 fn pasting_replaces_the_selection_and_ignores_a_bare_image(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
-    let input = chat.read_with(cx, |chat, _| chat.inputs[&chat.state.selection()].clone());
+    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
     input.update(cx, |input, cx| {
         input.set_text("keep SEL end", cx);
         input.select_everything(cx);
@@ -255,7 +255,7 @@ fn clicking_the_edit_prompt_does_not_reach_the_message_input(cx: &mut TestAppCon
             let prompt = chat.member_prompt.as_ref().expect("prompt stays open");
             assert!(prompt.input.focus_handle(cx).is_focused(window));
             assert_eq!(prompt.input.read(cx).text(), "old topic");
-            let draft = &chat.inputs[&chat.state.selection()];
+            let draft = chat.draft_for(chat.state.selection(), cx);
             assert!(!draft.focus_handle(cx).is_focused(window));
             assert!(draft.read(cx).text().is_empty());
         });
