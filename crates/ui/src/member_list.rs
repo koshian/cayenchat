@@ -132,9 +132,10 @@ impl MemberList {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let selection = &self.selection;
+        let member_menu_open = self.menu.is_some();
         self.chat
             .update(cx, |chat, cx| {
-                chat.render_member_rows(selection, range, window, cx)
+                chat.render_member_rows(selection, member_menu_open, range, window, cx)
             })
             .unwrap_or_default()
     }
@@ -462,6 +463,7 @@ impl ChatWindow {
     fn render_member_rows(
         &mut self,
         selection: &MemberSelection,
+        member_menu_open: bool,
         range: std::ops::Range<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -476,7 +478,6 @@ impl ChatWindow {
         let network = channel.network;
         let conversation = channel.id;
         let avatars_shown = self.avatars_shown(network);
-        let member_menu_open = self.member_list.read(cx).menu.is_some();
         let chat = cx.weak_entity();
         (start..end)
             .map(|index| {
