@@ -6336,8 +6336,25 @@ the file's, older or newer, so a tester can also go back. Details in
 **Status:** Accepted; implemented: the daemon and its client (#1526), and the
 app and `cayenslate` as its clients (#1527), both below, with the daemon in
 every package (#1527, a maintainer's change of the split: `master` stays
-releasable). Checks on real machines (signing, versions side by side, isolated
-Test Builds) and the measurements are #1528.
+releasable). Checks and measurements (#1528), on Linux x86_64 only:
+
+- The Test Build `.deb`'s daemon, unpacked, loads its libraries and CPU module
+  from beside itself after the manifest check and translates.
+- A build with `test-build` (an isolated Test Build) and a normal one started
+  from the same environment get a daemon each, with its own endpoint, lock and
+  model directory; neither sees the other's models.
+- A Test Build that is not isolated shares the settings and so the daemon with
+  the installed app: whichever daemon runs first serves both until it exits
+  idle, and is not replaced.
+- A daemon at another version's endpoint is left running
+  (`a_daemon_of_another_version_is_left_running`).
+- The measurements against loading the model in each client are in
+  `spec/performance.md`.
+
+On macOS the package job signs the bundle ad hoc and verifies it on the CI
+runner; starting it from a download on a user's Mac, and everything above on
+macOS, Windows and FreeBSD, is not checked. The Windows packages are not
+signed.
 
 The local translation engine moves out of the app into a process that CayenChat,
 a standalone translation app and `cayenslate` share, so a model is not loaded
