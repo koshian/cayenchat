@@ -132,9 +132,10 @@ impl MemberList {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let selection = &self.selection;
+        let member_menu_open = self.menu.is_some();
         self.chat
             .update(cx, |chat, cx| {
-                chat.render_member_rows(selection, range, window, cx)
+                chat.render_member_rows(selection, member_menu_open, range, window, cx)
             })
             .unwrap_or_default()
     }
@@ -462,6 +463,7 @@ impl ChatWindow {
     fn render_member_rows(
         &mut self,
         selection: &MemberSelection,
+        member_menu_open: bool,
         range: std::ops::Range<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -531,11 +533,13 @@ impl ChatWindow {
                             .child(label.clone()),
                     )
                     // A shortened name is read in full on hover.
-                    .tooltip({
-                        move |_, cx| {
-                            let full = label.clone();
-                            cx.new(|_| tooltip::TextTooltip(full)).into()
-                        }
+                    .when(!member_menu_open, |row| {
+                        row.tooltip({
+                            move |_, cx| {
+                                let full = label.clone();
+                                cx.new(|_| tooltip::TextTooltip(full)).into()
+                            }
+                        })
                     })
                     .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                         let click = if event.modifiers.secondary(cx) {
