@@ -122,6 +122,47 @@ fn a_killed_daemon_is_started_again_by_the_next_request() {
     assert!(answered(&error), "{error}");
 }
 
+/// A daemon of another protocol version is another destination beside this
+/// one's (D125): asking, releasing and starting this one leave it running.
+#[cfg(unix)]
+#[test]
+fn a_daemon_of_another_version_is_left_running() {
+    use std::os::unix::fs::MetadataExt;
+
+    use cayenchat_translate::ModelId;
+
+    let directory = tempdir();
+    let other = endpoint(directory.path()).with_file_name("daemon-v2.sock");
+    let mut running = Command::new(PROGRAM)
+        .arg("--endpoint")
+        .arg(&other)
+        .arg("--models")
+        .arg(directory.path())
+        .arg("--idle-ms")
+        .arg("120000")
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !other.exists() {
+        assert!(Instant::now() < deadline, "the daemon did not listen");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let socket = std::fs::metadata(&other).unwrap().ino();
+
+    let client = Client::new(endpoint(directory.path()), PROGRAM, directory.path())
+        .with_idle(Duration::from_millis(500));
+    client.release(ModelId::default()).unwrap();
+    let error = ask(&client);
+    assert!(answered(&error), "{error}");
+    client.release(ModelId::default()).unwrap();
+
+    assert!(running.try_wait().unwrap().is_none(), "it was stopped");
+    assert_eq!(std::fs::metadata(&other).unwrap().ino(), socket);
+    running.kill().unwrap();
+    running.wait().unwrap();
+}
+
 /// With the real engine and a downloaded model, which this only reads:
 ///
 /// ```text
