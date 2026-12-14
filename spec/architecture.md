@@ -1068,6 +1068,8 @@ was opened with (someone may have left meanwhile and a namesake taken the
 nickname). The
 member context menu routes Whois, invite and +o/-o through validated
 IRC commands; private-message composition sends directly to the selected nick.
+While that menu is open, member-row tooltips are hidden so a long nickname
+cannot cover its first item.
 `Connection::send_member_modes` gives or takes op/voice for several members,
 as `MODE <channel> +ooo a b c` lines of at most the server's announced
 `MODES` (ISUPPORT, read by the worker; 3 when absent or withdrawn by
