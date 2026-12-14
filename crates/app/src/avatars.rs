@@ -133,15 +133,12 @@ impl NetworkAvatars {
 #[derive(Debug, Default)]
 pub struct AvatarDirectory {
     networks: HashMap<NetworkId, NetworkAvatars>,
-    revisions: HashMap<NetworkId, u64>,
-    clock: u64,
 }
 
 impl AvatarDirectory {
     /// Sets or removes a user's avatar. `next` is the sequence the next
     /// message will get.
     pub fn set(&mut self, network: NetworkId, key: &str, avatar: Option<&str>, next: u64) {
-        let before = self.current(network, key).cloned();
         {
             let avatars = self.networks.entry(network).or_default();
             match avatar {
@@ -166,15 +163,11 @@ impl AvatarDirectory {
                 self.networks.remove(&network);
             }
         }
-        if before.as_deref() != self.current(network, key).map(|avatar| avatar.as_ref()) {
-            self.bump(network);
-        }
     }
 
     /// Sets or removes the CTCP AVATAR picture of a name (see the module
     /// documentation). It is independent of occupancies.
     pub fn set_peer(&mut self, network: NetworkId, key: &str, avatar: Option<&str>) {
-        let before = self.current(network, key).cloned();
         {
             let avatars = self.networks.entry(network).or_default();
             avatars.set_peer(key, avatar);
@@ -182,15 +175,10 @@ impl AvatarDirectory {
                 self.networks.remove(&network);
             }
         }
-        if before.as_deref() != self.current(network, key).map(|avatar| avatar.as_ref()) {
-            self.bump(network);
-        }
     }
 
     /// A user changed name: the avatar follows them to `to`.
     pub fn rename(&mut self, network: NetworkId, from: &str, to: &str, next: u64) {
-        let before_from = self.current(network, from).cloned();
-        let before_to = self.current(network, to).cloned();
         let Some(avatars) = self.networks.get_mut(&network) else {
             return;
         };
@@ -209,11 +197,6 @@ impl AvatarDirectory {
                 },
             );
         }
-        if before_from.as_deref() != self.current(network, from).map(|avatar| avatar.as_ref())
-            || before_to.as_deref() != self.current(network, to).map(|avatar| avatar.as_ref())
-        {
-            self.bump(network);
-        }
     }
 
     /// Ends every occupancy of a network (disconnect, capability lost).
@@ -223,40 +206,16 @@ impl AvatarDirectory {
             return;
         };
         let keys: Vec<String> = avatars.current.keys().cloned().collect();
-        let before: Vec<_> = keys
-            .iter()
-            .filter_map(|key| {
-                self.current(network, key)
-                    .cloned()
-                    .map(|value| (key.clone(), value))
-            })
-            .collect();
         if let Some(avatars) = self.networks.get_mut(&network) {
             for key in keys {
                 avatars.retire(&key, next);
             }
-        }
-        if before.iter().any(|(key, value)| {
-            self.current(network, key).map(|avatar| avatar.as_ref()) != Some(&**value)
-        }) {
-            self.bump(network);
         }
     }
 
     /// Forgets a network entirely (removed, or its logs were cleared).
     pub fn remove_network(&mut self, network: NetworkId) {
         self.networks.remove(&network);
-        self.revisions.remove(&network);
-    }
-
-    /// Changes when any avatar visible on this network may have changed.
-    pub fn revision(&self, network: NetworkId) -> u64 {
-        self.revisions.get(&network).copied().unwrap_or(0)
-    }
-
-    fn bump(&mut self, network: NetworkId) {
-        self.clock = self.clock.wrapping_add(1);
-        self.revisions.insert(network, self.clock);
     }
 
     /// The avatar for a message by `key` with `sequence`. A metadata avatar
