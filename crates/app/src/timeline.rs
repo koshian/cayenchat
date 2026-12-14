@@ -224,7 +224,6 @@ mod tests {
             account: None,
             sender: "alice".into(),
             text: text.into(),
-            shareable: true,
             highlights: Default::default(),
             links: Default::default(),
             activity: false,

@@ -767,14 +767,11 @@ impl AppState {
 
     /// Adds a server-log line that is useful only to the local desktop.
     pub fn append_local_server_message(&mut self, id: NetworkId, text: String) {
-        self.append_server_message_at(id, text, MessageMeta::live());
-        if let Some(message) = self
-            .server_messages
-            .get_mut(&id)
-            .and_then(|lines| lines.last_mut())
-        {
-            message.shareable = false;
-        }
+        self.append_server_message_at(
+            id,
+            text,
+            MessageMeta::with_provenance(Provenance::LocalOnly),
+        );
     }
 
     /// Like [`AppState::append_server_message`], keeping the source's time,
@@ -1055,15 +1052,15 @@ impl AppState {
 
     /// Adds a conversation activity line for the local desktop only.
     pub fn append_local_conversation_activity(&mut self, id: ConversationId, text: String) {
-        self.append_conversation_activity(id, text);
-        if let Some(message) = self
-            .conversations
-            .iter_mut()
-            .find(|conversation| conversation.id == id)
-            .and_then(|conversation| conversation.messages.last_mut())
-        {
-            message.shareable = false;
-        }
+        self.append_to_conversation(
+            id,
+            new_message(
+                String::new(),
+                text,
+                Line::Activity,
+                MessageMeta::with_provenance(Provenance::LocalOnly),
+            ),
+        );
     }
 
     /// Marks conversation `id` highlighted until it is selected.
@@ -2431,7 +2428,6 @@ fn new_message(sender: String, text: String, line: Line, meta: MessageMeta) -> M
         sender,
         links: Links::new(links::find(&text)),
         text,
-        shareable: true,
         highlights: Highlights::new(meta.highlights),
         activity: line != Line::Text,
         alert: line == Line::Alert,

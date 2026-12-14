@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Protocol-independent, read-only state exposed to external presentations.
 
-use cayenchat_model::{Member, Message};
+use cayenchat_model::{Member, Message, Provenance};
 
 use crate::{AppState, ConnectionStatus, DIAGNOSTIC_SENDER};
 
@@ -97,7 +97,8 @@ impl AppState {
                             .server_messages(network.id)
                             .iter()
                             .filter(|message| {
-                                message.shareable && message.sender != DIAGNOSTIC_SENDER
+                                message.provenance != Provenance::LocalOnly
+                                    && message.sender != DIAGNOSTIC_SENDER
                             })
                             .map(message)
                             .collect(),
@@ -122,7 +123,7 @@ impl AppState {
                     messages: conversation
                         .messages
                         .iter()
-                        .filter(|message| message.shareable)
+                        .filter(|message| message.provenance != Provenance::LocalOnly)
                         .map(message)
                         .collect(),
                 })

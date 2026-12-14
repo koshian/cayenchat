@@ -256,12 +256,14 @@ pub enum Provenance {
     Replayed,
     /// History this client explicitly requested.
     Requested,
+    /// Added only for the local desktop; not part of the shared transcript.
+    LocalOnly,
 }
 
 impl Provenance {
     /// Replayed or requested history rather than a live message.
     pub fn is_history(self) -> bool {
-        self != Self::Live
+        matches!(self, Self::Replayed | Self::Requested)
     }
 }
 
@@ -288,8 +290,6 @@ pub struct Message {
     pub account: Option<ServicesAccount>,
     pub sender: String,
     pub text: String,
-    /// Whether this rendered line may leave the local presentation.
-    pub shareable: bool,
     /// Byte ranges of `text` that mention us or contain a keyword, drawn in
     /// the highlight color. Decided once when the message arrives; empty
     /// for history, activity and our own messages.
@@ -387,6 +387,7 @@ mod tests {
         assert!(!Provenance::Live.is_history());
         assert!(Provenance::Replayed.is_history());
         assert!(Provenance::Requested.is_history());
+        assert!(!Provenance::LocalOnly.is_history());
         assert_eq!(Provenance::default(), Provenance::Live);
     }
 
