@@ -631,8 +631,14 @@ mod tests {
                 chat
             }
         });
-        let (form, vcx) = cx
-            .add_window_view(|window, cx| SettingsWindow::new(owner, settings.clone(), window, cx));
+        let (form, vcx) = cx.add_window_view(|window, cx| {
+            let form = SettingsWindow::new(owner, settings.clone(), window, cx);
+            let handle = window.window_handle().downcast::<SettingsWindow>().unwrap();
+            owner
+                .update(cx, |chat, _, _| chat.settings_window = Some(handle))
+                .unwrap();
+            form
+        });
         vcx.run_until_parked();
         (form, vcx)
     }
@@ -774,16 +780,21 @@ mod tests {
             cx.notify();
         });
         crate::support::scroll_settings_to(cx, "avatar-quick-toggle");
-        let wait = |cx: &mut VisualTestContext| {
-            for _ in 0..40 {
+        let wait_for_icon = |cx: &mut VisualTestContext| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
                 cx.run_until_parked();
                 if form.read_with(cx, |form, _| form.icon_image.is_some()) {
-                    break;
+                    return;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "registered avatar fetch did not render in the settings window"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
         };
-        wait(cx);
+        wait_for_icon(cx);
         let owner = form.read_with(cx, |form, _| form.owner);
         let (chat_on, icon_on) = owner
             .read_with(cx, |chat, _| {
@@ -803,17 +814,19 @@ mod tests {
                 })
                 .unwrap();
             form.update(cx, |_, cx| cx.notify());
-            for _ in 0..40 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
                 cx.run_until_parked();
                 let now = form.read_with(cx, |form, _| form.icon_image.clone());
                 if now.is_some_and(|now| !Arc::ptr_eq(&now, &previous)) {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "refreshed avatar fetch did not render in the settings window"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            // This test constructs the settings view directly, so the chat
-            // window has no settings handle to notify when the fetch ends.
-            form.update(cx, |_, cx| cx.notify());
             cx.run_until_parked();
             form.read_with(cx, |form, _| {
                 let now = form.icon_image.clone().unwrap();
