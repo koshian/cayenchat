@@ -1804,6 +1804,10 @@ CAYENCHAT_TRANSLATE_DIR=<model directory> CAYENCHAT_TRANSLATE_MODEL=2b \
   cargo test -p cayenslated --features llama --release -- --ignored --nocapture
 ```
 
+Memory and response times against loading the model in each client are
+measured by `crates/cayenslated/tests/measure.rs` (Linux, run by hand; see
+`spec/performance.md`).
+
 ### Store screenshots
 
 For short, copy-and-run Linux, macOS and Windows instructions, see the
