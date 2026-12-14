@@ -70,7 +70,7 @@ fn buttons_follow_the_connection_and_the_selection(cx: &mut TestAppContext) {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     chat.update(cx, |chat, cx| {
-        let state = chat.toolbar_state();
+        let state = chat.toolbar_state(cx);
         assert!(
             !state.connected
                 && !state.can_join_or_part
@@ -98,7 +98,7 @@ fn buttons_follow_the_connection_and_the_selection(cx: &mut TestAppContext) {
         let channel = chat.state.conversations()[0].id;
         chat.state
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
-        let state = chat.toolbar_state();
+        let state = chat.toolbar_state(cx);
         assert!(
             state.can_join_or_part
                 && state.joined
@@ -110,7 +110,7 @@ fn buttons_follow_the_connection_and_the_selection(cx: &mut TestAppContext) {
         assert!(!state.can_whois);
 
         // The same button follows every way of leaving and of coming back.
-        let joined = |chat: &ChatWindow| chat.toolbar_state().joined;
+        let joined = |chat: &ChatWindow, cx: &gpui::App| chat.toolbar_state(cx).joined;
         events(
             chat,
             vec![Event::Parted {
@@ -118,7 +118,7 @@ fn buttons_follow_the_connection_and_the_selection(cx: &mut TestAppContext) {
             }],
             cx,
         );
-        assert!(!joined(chat), "after PART");
+        assert!(!joined(chat, cx), "after PART");
         events(
             chat,
             vec![Event::Joined {
@@ -126,7 +126,7 @@ fn buttons_follow_the_connection_and_the_selection(cx: &mut TestAppContext) {
             }],
             cx,
         );
-        assert!(joined(chat), "after JOIN completes");
+        assert!(joined(chat, cx), "after JOIN completes");
         // A KICK of ours arrives as a part.
         events(
             chat,
@@ -135,7 +135,7 @@ fn buttons_follow_the_connection_and_the_selection(cx: &mut TestAppContext) {
             }],
             cx,
         );
-        assert!(!joined(chat), "after KICK");
+        assert!(!joined(chat, cx), "after KICK");
         events(
             chat,
             vec![Event::Joined {
@@ -144,7 +144,7 @@ fn buttons_follow_the_connection_and_the_selection(cx: &mut TestAppContext) {
             cx,
         );
         events(chat, vec![Event::Disconnected("gone".into())], cx);
-        let state = chat.toolbar_state();
+        let state = chat.toolbar_state(cx);
         assert!(!state.joined, "after the connection ended");
         assert!(!state.can_join_or_part, "nothing to join through");
         assert!(
@@ -164,7 +164,7 @@ fn buttons_follow_the_connection_and_the_selection(cx: &mut TestAppContext) {
             ],
             cx,
         );
-        let state = chat.toolbar_state();
+        let state = chat.toolbar_state(cx);
         assert!(
             state.can_join_or_part
                 && state.joined
@@ -179,12 +179,12 @@ fn buttons_follow_the_connection_and_the_selection(cx: &mut TestAppContext) {
         let server = chat.state.networks()[0].id;
         chat.state
             .dispatch(cayenchat_app::Command::SelectServer(server));
-        let state = chat.toolbar_state();
+        let state = chat.toolbar_state(cx);
         assert!(!state.can_join_or_part && !state.can_topic && !state.can_mode && state.can_nick);
         // Selecting the channel again shows its state.
         chat.state
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
-        assert!(chat.toolbar_state().joined);
+        assert!(chat.toolbar_state(cx).joined);
     });
 }
 
@@ -359,19 +359,19 @@ fn the_first_button_follows_a_connection_or_a_pending_retry(cx: &mut TestAppCont
     let (chat, cx) = cx.add_window_view(|window, cx| {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
-    chat.update(cx, |chat, _| {
-        let idle = chat.toolbar_state();
+    chat.update(cx, |chat, cx| {
+        let idle = chat.toolbar_state(cx);
         assert!(!idle.connected && idle.can_connect && !idle.can_reconnect);
         let session = chat.sessions.get_mut(&NetworkId(1)).expect("a session");
         session.lifecycle.schedule_retry(true);
-        let waiting = chat.toolbar_state();
+        let waiting = chat.toolbar_state(cx);
         assert!(waiting.connected, "a scheduled retry can be cancelled");
         chat.sessions
             .get_mut(&NetworkId(1))
             .unwrap()
             .lifecycle
             .new_attempt();
-        assert!(!chat.toolbar_state().connected);
+        assert!(!chat.toolbar_state(cx).connected);
     });
 }
 

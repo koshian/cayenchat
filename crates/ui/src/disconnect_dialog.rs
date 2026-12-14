@@ -83,7 +83,7 @@ impl ChatWindow {
             .map(|network| self.network_label(network))
             .unwrap_or_default();
         self.server_menu = None;
-        self.member_menu = None;
+        self.close_member_menu(cx);
         self.channel_menu = None;
         self.log_menu = None;
         self.disconnect_prompt = Some(DisconnectPrompt {

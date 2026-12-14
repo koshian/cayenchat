@@ -140,7 +140,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         self.server_menu = None;
-        self.member_menu = None;
+        self.close_member_menu(cx);
         self.channel_menu = None;
         self.log_menu = None;
         if self.search.is_none() {
@@ -217,9 +217,10 @@ impl ChatWindow {
         search.running = false;
         search.jump_pending = false;
         search.reveal = None;
-        if let Some(input) = self.inputs.get(&self.state.selection()) {
-            window.focus(&input.focus_handle(cx), cx);
-        }
+        window.focus(
+            &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+            cx,
+        );
         self.redraw_channel_log(cx);
     }
 

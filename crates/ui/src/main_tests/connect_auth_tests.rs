@@ -511,7 +511,7 @@ fn clicking_remembering_keeps_the_password_field_focused(cx: &mut TestAppContext
                 .is_empty()
         );
         assert!(
-            chat.inputs[&chat.state.selection()]
+            chat.draft_for(chat.state.selection(), cx)
                 .read(cx)
                 .text()
                 .is_empty(),

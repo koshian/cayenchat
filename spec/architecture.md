@@ -535,7 +535,7 @@ The initial UI should be structurally close to a traditional desktop IRC client:
 +--------------------------------------+--------------------+
 ```
 
-The panes have fixed names, following LimeChat's terms (issue #899). Code (`PaneKind`, `ChatPanes`,
+The panes have fixed names, following LimeChat's terms (issue #899). Code (`ChatPanes`,
 `PaneColors`), element ids and key contexts, saved settings keys, the settings
 window and these specifications all use them:
 
@@ -608,6 +608,17 @@ with `AnyView::cached`: a keystroke redraws only the window shell and the input,
 while each pane reuses its previous layout and paint until the chat window is
 notified of a state change (or the pane itself scrolls or changes hover state).
 State changes that affect panes must call `cx.notify()` on the chat window.
+The draft row is a separate GPUI entity (`DraftInput`, `ui` `draft_input.rs`):
+it owns the per-selection `TextInput`s, their editing and focus state, the
+bounded sent-message history, and paste events. `ChatWindow` supplies the
+current `app::Selection` and draws the entity in the draft row; it owns send
+settings, action routing and the IRC boundary. Ordinary messages still pass
+through `app::Command::SendText` before the host carries out its effect. The
+input entity emits a send request with its selection, text and notice flag; the
+window drops it if that selection is no longer current, then routes it through
+`app::Command::SendText`. Local and slash commands keep their existing handling
+in the window. Target selection remains an `app::Command` handled by the parent
+state. The input entity has no IRC or network dependency.
 The two logs are views with their own state (#1507, `ui` `log_view.rs`):
 `ChannelLog` keeps the scroll positions, the text selection, the URL hover, the
 jump emphasis and the row caches, `CombinedLog` its list and rows. A change of
@@ -638,6 +649,14 @@ URL) or `redraw_channel_log` (search, translation, avatar pictures). **A new inp
 a log row needs one of the two**, or the row stays stale. A log is leased while
 it builds rows, so nothing reached from there may read or update it through the
 chat window.
+The member list is its own `MemberList` entity (#1509, `ui` `member_list.rs`):
+it owns the virtual list's scroll position, the chosen members and the member
+context menu (the popup itself is drawn by the chat window, above the panes).
+The roster, names, rank marks and avatars stay app and window state: rows are
+built in the chat window's context, and the list redraws on every
+notification of the window, without keeping a copy to compare. Row listeners
+call the chat window, which then updates the list, because the list cannot be
+updated while it handles its own event and the window reaches into it.
 GPUI redraws every view, cached or not, after `window.refresh()`, which it
 calls itself when the focus moves and when a mouse button goes down or up on a
 clickable element. So a click still redraws the logs; this is not something a
@@ -1051,6 +1070,8 @@ was opened with (someone may have left meanwhile and a namesake taken the
 nickname). The
 member context menu routes Whois, invite and +o/-o through validated
 IRC commands; private-message composition sends directly to the selected nick.
+While that menu is open, member-row tooltips are hidden so a long nickname
+cannot cover its first item.
 `Connection::send_member_modes` gives or takes op/voice for several members,
 as `MODE <channel> +ooo a b c` lines of at most the server's announced
 `MODES` (ISUPPORT, read by the worker; 3 when absent or withdrawn by

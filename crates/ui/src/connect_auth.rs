@@ -623,7 +623,7 @@ impl ChatWindow {
         self.state
             .append_server_message(network, self.i18n.text(Key::EventPasswordWanted));
         self.server_menu = None;
-        self.member_menu = None;
+        self.close_member_menu(cx);
         self.channel_menu = None;
         self.log_menu = None;
         cx.notify();
@@ -982,7 +982,10 @@ impl ChatWindow {
             .and_then(|p| p.inputs().next())
         {
             Some(next) => window.focus(&next.focus_handle(cx), cx),
-            None => window.focus(&self.inputs[&self.state.selection()].focus_handle(cx), cx),
+            None => window.focus(
+                &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+                cx,
+            ),
         }
     }
 

@@ -187,13 +187,13 @@ fn deleting_a_group_asks_when_it_holds_channels_and_returns_them(cx: &mut TestAp
             .channel_id(cayenchat_model::NetworkId(1), "#a")
             .unwrap();
         // An empty group goes at once.
-        chat.open_group_menu(group, gpui::point(gpui::px(0.), gpui::px(0.)), window);
+        chat.open_group_menu(group, gpui::point(gpui::px(0.), gpui::px(0.)), window, cx);
         chat.delete_group_from_menu(cx);
         assert!(chat.state.groups().is_empty());
 
         let group = chat.state.create_group("g").unwrap();
         chat.state.move_to_group(a, group, None);
-        chat.open_group_menu(group, gpui::point(gpui::px(0.), gpui::px(0.)), window);
+        chat.open_group_menu(group, gpui::point(gpui::px(0.), gpui::px(0.)), window, cx);
         chat.delete_group_from_menu(cx);
         assert!(chat.group_menu.as_ref().unwrap().confirming);
         assert_eq!(chat.state.groups().len(), 1);

@@ -52,7 +52,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | WHOIS collection capped (32 pending nicknames, 512 items each, 256 KiB total channel-entry bytes and 256 KiB total extra-line bytes); rosters cached only for joined channels | `irc-core` `MAX_PENDING_WHOIS`, `MAX_WHOIS_ITEMS`, `MAX_WHOIS_CHANNEL_BYTES`, `MAX_WHOIS_EXTRA_BYTES` | Same. |
 | Virtualized panes: both logs, member list and channel tree use GPUI `list`/`uniform_list` with 400 px overdraw | `ui::log_list` | Only rows near the viewport are laid out. |
 | `LogList::sync` splices only rows whose sequences appeared or disappeared | `ui::log_list` | Measured row heights and scroll position survive appends, trims and channel switches. |
-| The four panes are separate views drawn with `AnyView::cached` | `ui` `ChatPane`, `ChatPanes`, `log_view` | A keystroke redraws only the window shell and the draft; a GPUI test (`typing_reuses_panes_and_new_messages_redraw_them`) asserts it. State changes that affect panes must `cx.notify()` the chat window. The logs own their selection, hover, emphasis and scroll state, and a change of it redraws that log alone (the same test). A notification of the window redraws a log only when what it draws changed (`architecture.md`, `the_logs_redraw_for_their_lines_and_not_for_the_member_menu`). |
+| The four panes are separate views drawn with `AnyView::cached` | `ui` `ChatPanes`, `log_view`, `member_list`, `tree_view` | A keystroke redraws only the window shell and the draft; a GPUI test (`typing_reuses_panes_and_new_messages_redraw_them`) asserts it. State changes that affect panes must `cx.notify()` the chat window. The logs own their selection, hover, emphasis and scroll state, and a change of it redraws that log alone (the same test). A notification of the window redraws a log only when what it draws changed (`architecture.md`, `the_logs_redraw_for_their_lines_and_not_for_the_member_menu`). |
 | Message times stored as minutes (`TimeOfDay`); a retained `Message` is 64 bytes plus its sender and text | `model` | Smaller logs, one fewer allocation per line. |
 | Member changes are sent as deltas (the whole list only at the end of NAMES); a QUIT or NICK touches only the channels that listed the user; a delta is placed by binary search in the sorted list; roster sort keys computed once per member | `irc-core` `MemberTable`, `app` `member_joined` and the like, `sorted_members` | Large channels. |
 | Linux: bounded per-word shaping cache (swept every 128 lines, entries unused for four sweeps dropped). **Not applied since GPUI 0.3.12 (D094):** the cache key lacks the text direction | `vendor/gpui` (0.2.2 reference), see `PATCHES.md` | A channel switch does not reshape every newly visible line from scratch (issue #5). |
@@ -157,6 +157,23 @@ scenarios. `--load-only` runs just S2–S4b (about three minutes per run) for a
 session in which someone keeps the window visible. Record the machine, OS,
 compiler, commit and whether the build was clean (`run_baseline.py` stores
 these; `git_dirty` also counts uncommitted script changes).
+
+## Draft input entity extraction (#1510, 2026-12-14)
+
+Three headless release runs of the exact `perf_baseline` UI test on the parent
+(`a45d603a`, before the extraction) and the working tree, Linux x86_64,
+`rustc 1.99.1`, shared vCPUs. Each cell is the median of three run medians in
+µs (300 typing samples per run):
+
+| Build | Typing | Typing after |
+| --- | ---: | ---: |
+| Parent | 241 | 266 |
+| Draft input entity | 249 | 256 |
+
+Typing is 3.5% higher and typing after is 3.8% lower; p95 medians are 288 / 296
+and 354 / 307 µs respectively. These differences are within the observed
+run-to-run spread. The edit path adds no pane redraw: the existing
+`typing_reuses_panes_and_new_messages_redraw_them` test still passes.
 
 ### Scenarios and load
 

@@ -153,11 +153,11 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let conversation = self
-            .inputs
-            .iter()
-            .find(|(_, candidate)| *candidate == input)
-            .and_then(|(selection, _)| match selection {
-                crate::Selection::Channel(id) => self.state.conversation(*id),
+            .draft_input
+            .read(cx)
+            .selection_of(input)
+            .and_then(|selection| match selection {
+                crate::Selection::Channel(id) => self.state.conversation(id),
                 _ => None,
             })
             .map(|conversation| {
@@ -192,7 +192,7 @@ impl ChatWindow {
             body.set_line_quote(Some(DEFAULT_QUOTE.to_owned()));
         });
         self.server_menu = None;
-        self.member_menu = None;
+        self.close_member_menu(cx);
         self.channel_menu = None;
         self.log_menu = None;
         self.paste_prompt = Some(PastePrompt {

@@ -74,7 +74,7 @@ fn open_chat_recording(
 }
 
 fn type_draft(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext, text: &str) {
-    let input = chat.read_with(cx, |chat, _| chat.inputs[&chat.state.selection()].clone());
+    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
     input.update(cx, |input, cx| input.set_text(text, cx));
     let handle = input.read_with(cx, |input, cx| input.focus_handle(cx));
     cx.update(|window, cx| window.focus(&handle, cx));
@@ -123,7 +123,7 @@ fn dialog_inputs(
 }
 
 fn draft(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext) -> String {
-    let input = chat.read_with(cx, |chat, _| chat.inputs[&chat.state.selection()].clone());
+    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
     text_of(&input, cx)
 }
 

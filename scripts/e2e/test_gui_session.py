@@ -57,6 +57,33 @@ class SessionDirectory(unittest.TestCase):
         self.assertTrue(os.path.exists(settings))
 
 
+class FirstFrame(unittest.TestCase):
+    def test_black_frame_is_not_a_drawn_frame(self):
+        class Display:
+            def __init__(self):
+                self.frames = [(1, 1, [b"\0\0\0\xff"]), (1, 1, [b"\x01\0\0\xff"])]
+
+            def xdo(self, *args):
+                pass
+
+            def grab(self):
+                return self.frames.pop(0)
+
+        state = {"pids": {"app": os.getpid()}}
+        args = argparse.Namespace(window_size=None)
+        display = Display()
+        original_wait = gui_session.wait_for_window
+        original_save = gui_session.save
+        try:
+            gui_session.wait_for_window = lambda *args: "1"
+            gui_session.save = lambda *args, **kwargs: None
+            gui_session.first_frame(display, state, args)
+        finally:
+            gui_session.wait_for_window = original_wait
+            gui_session.save = original_save
+        self.assertEqual(display.frames, [])
+
+
 class ConcurrentStart(unittest.TestCase):
     """Stand-ins take the place of Xvfb and the app and record their PIDs."""
 

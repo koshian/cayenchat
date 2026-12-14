@@ -129,7 +129,7 @@ impl ChatWindow {
         );
         let input = cx.new(|cx| TextInput::new_field(&placeholder, "", false, cx));
         self.server_menu = None;
-        self.member_menu = None;
+        self.close_member_menu(cx);
         self.channel_menu = None;
         self.log_menu = None;
         self.part_prompt = Some(PartPrompt {

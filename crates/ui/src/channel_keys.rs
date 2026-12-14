@@ -430,7 +430,7 @@ impl ChatWindow {
             focus_pending: true,
         });
         self.server_menu = None;
-        self.member_menu = None;
+        self.close_member_menu(cx);
         self.channel_menu = None;
         self.log_menu = None;
         cx.notify();
@@ -976,7 +976,10 @@ impl ChatWindow {
         self.key_prompts.remove(index);
         match self.key_prompts.first() {
             Some(next) => window.focus(&next.input.focus_handle(cx), cx),
-            None => window.focus(&self.inputs[&self.state.selection()].focus_handle(cx), cx),
+            None => window.focus(
+                &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+                cx,
+            ),
         }
     }
 

@@ -232,7 +232,7 @@ fn escape_closes_the_bar_and_returns_focus_to_the_draft(cx: &mut TestAppContext)
     cx.update(|window, cx| {
         chat.read_with(cx, |chat, cx| {
             assert!(!chat.search.as_ref().is_some_and(|s| s.is_open()));
-            let draft = &chat.inputs[&chat.state.selection()];
+            let draft = chat.draft_for(chat.state.selection(), cx);
             assert!(draft.focus_handle(cx).is_focused(window));
             assert_eq!(
                 draft.read(cx).text(),
@@ -376,7 +376,10 @@ fn the_emacs_key_theme_keeps_ctrl_f_for_the_cursor_and_opens_search_with_f3(
     cx.simulate_input("X");
     cx.update(|_, cx| {
         chat.read_with(cx, |chat, cx| {
-            assert_eq!(chat.inputs[&chat.state.selection()].read(cx).text(), "aXb");
+            assert_eq!(
+                chat.draft_for(chat.state.selection(), cx).read(cx).text(),
+                "aXb"
+            );
         });
     });
     cx.simulate_keystrokes("f3");

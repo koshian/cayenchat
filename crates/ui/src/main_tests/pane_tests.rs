@@ -175,9 +175,9 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
     let row = |index: usize| point(px(x), px(toolbar + 22. * index as f32 + 11.));
     let none = Modifiers::none();
     let chosen = |chat: &gpui::Entity<ChatWindow>, cx: &mut gpui::VisualTestContext| {
-        chat.read_with(cx, |chat, _| {
+        chat.read_with(cx, |chat, cx| {
             let channel = chat.state.selected_channel().unwrap();
-            chat.member_selection.nicknames(
+            chat.member_list.read(cx).selection.nicknames(
                 cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 channel.id,
                 &channel.members,
@@ -214,12 +214,13 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
     };
     right_click(cx, row(3));
     assert_eq!(chosen(&chat, cx), ["alice", "carol"]);
-    assert!(chat.read_with(cx, |chat, _| chat.member_menu.is_some()));
+    let open_menu = |chat: &gpui::Entity<ChatWindow>, cx: &mut gpui::VisualTestContext| {
+        chat.read_with(cx, |chat, cx| chat.member_list.read(cx).menu.clone())
+    };
+    assert!(open_menu(&chat, cx).is_some());
     // On one of several chosen members the menu acts on all of them.
     let group = |chat: &gpui::Entity<ChatWindow>, cx: &mut gpui::VisualTestContext| {
-        chat.read_with(cx, |chat, _| {
-            chat.member_menu.as_ref().map(|menu| menu.group.clone())
-        })
+        open_menu(chat, cx).map(|menu| menu.group)
     };
     assert_eq!(
         group(&chat, cx),
@@ -228,10 +229,7 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
     right_click(cx, row(2));
     assert_eq!(chosen(&chat, cx), ["bob"]);
     assert_eq!(
-        chat.read_with(cx, |chat, _| chat
-            .member_menu
-            .as_ref()
-            .map(|menu| menu.nickname.clone())),
+        open_menu(&chat, cx).map(|menu| menu.nickname),
         Some("bob".to_owned())
     );
     // On a member who was not chosen it is the menu for that one member.
@@ -244,8 +242,8 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
     // Choosing a mode closes the menu; without a connection it says so
     // and sends nothing. An open menu blocks the rows under it, so close
     // it first.
-    chat.update(cx, |chat, _| {
-        chat.dismiss_menus();
+    chat.update(cx, |chat, cx| {
+        chat.dismiss_menus(cx);
     });
     click(cx, row(1), none);
     click(cx, row(3), crate::shortcuts::secondary_modifiers());
@@ -253,7 +251,7 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
     assert_eq!(group(&chat, cx).map(|group| group.len()), Some(2));
     chat.update(cx, |chat, cx| {
         chat.member_modes(cayenchat_irc_core::MemberMode::Op, cx);
-        assert!(chat.member_menu.is_none());
+        assert!(chat.member_list.read(cx).menu.is_none());
         assert!(
             chat.notices
                 .all()
@@ -338,12 +336,12 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     hover(cx, row(0));
     hover(cx, row(1));
     chat.update(cx, |chat, cx| {
-        chat.click_member(1, crate::member_selection::Click::Only);
+        chat.click_member(1, crate::member_selection::Click::Only, cx);
         cx.notify();
     });
     cx.run_until_parked();
     chat.update(cx, |chat, cx| {
-        chat.member_menu = Some(crate::MemberMenu {
+        let menu = crate::member_list::MemberMenu {
             position: row(1),
             network: NetworkId(1),
             nickname: "alice".into(),
@@ -351,7 +349,9 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
             private: false,
             group: Vec::new(),
             ctcp_open: false,
-        });
+        };
+        chat.member_list
+            .update(cx, |list, _| list.menu = Some(menu));
         cx.notify();
     });
     cx.run_until_parked();
@@ -361,7 +361,7 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     chat.update(cx, |chat, cx| chat.set_member_ctcp_open(true, cx));
     cx.run_until_parked();
     chat.update(cx, |chat, cx| {
-        assert!(chat.dismiss_menus());
+        assert!(chat.dismiss_menus(cx));
         cx.notify();
     });
     cx.run_until_parked();
@@ -619,7 +619,8 @@ fn focused_lists_take_the_standard_movement_keys(cx: &mut TestAppContext) {
     );
     cx.simulate_keystrokes("down enter");
     assert!(
-        chat.update_in(cx, |chat, window, cx| chat.inputs[&chat.state.selection()]
+        chat.update_in(cx, |chat, window, cx| chat
+            .draft_for(chat.state.selection(), cx)
             .focus_handle(cx)
             .is_focused(window)),
         "Enter activates the channel and returns to the draft"
@@ -628,9 +629,9 @@ fn focused_lists_take_the_standard_movement_keys(cx: &mut TestAppContext) {
     chat.update_in(cx, |chat, window, cx| window.focus(&chat.members_focus, cx));
     cx.simulate_keystrokes("down down");
     let chosen = |cx: &mut gpui::VisualTestContext| {
-        chat.read_with(cx, |chat, _| {
+        chat.read_with(cx, |chat, cx| {
             let channel = chat.state.selected_channel().unwrap();
-            chat.member_selection.nicknames(
+            chat.member_list.read(cx).selection.nicknames(
                 cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 channel.id,
                 &channel.members,
@@ -664,7 +665,7 @@ fn typing_in_the_log_goes_to_the_draft(cx: &mut TestAppContext) {
     chat.update_in(cx, |chat, window, cx| window.focus(&chat.log_focus, cx));
     cx.simulate_keystrokes("h i");
     let (text, focused) = chat.update_in(cx, |chat, window, cx| {
-        let input = chat.inputs[&chat.state.selection()].clone();
+        let input = chat.draft_for(chat.state.selection(), cx);
         (
             input.read(cx).text().to_owned(),
             input.focus_handle(cx).is_focused(window),
@@ -687,7 +688,7 @@ fn composing_in_the_log_goes_to_the_draft(cx: &mut TestAppContext) {
         chat.replace_text_in_range(None, "日本", window, cx);
     });
     let (text, focused) = chat.update_in(cx, |chat, window, cx| {
-        let input = chat.inputs[&chat.state.selection()].clone();
+        let input = chat.draft_for(chat.state.selection(), cx);
         (
             input.read(cx).text().to_owned(),
             input.focus_handle(cx).is_focused(window),
@@ -705,7 +706,7 @@ fn the_log_input_handler_mirrors_a_non_empty_draft(cx: &mut TestAppContext) {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     chat.update_in(cx, |chat, window, cx| {
-        let input = chat.inputs[&chat.state.selection()].clone();
+        let input = chat.draft_for(chat.state.selection(), cx);
         input.update(cx, |input, cx| input.set_text("abc", cx));
         window.focus(&chat.log_focus, cx);
         // The cursor and composition are the draft's, not an empty log's.
@@ -738,7 +739,7 @@ fn the_list_panes_forward_typing_and_candidate_position(cx: &mut TestAppContext)
     });
     for pane in ["members", "tree"] {
         chat.update_in(cx, |chat, window, cx| {
-            let input = chat.inputs[&chat.state.selection()].clone();
+            let input = chat.draft_for(chat.state.selection(), cx);
             input.update(cx, |input, cx| input.set_text("", cx));
             match pane {
                 "members" => window.focus(&chat.members_focus, cx),
@@ -747,7 +748,7 @@ fn the_list_panes_forward_typing_and_candidate_position(cx: &mut TestAppContext)
         });
         cx.simulate_keystrokes("h i");
         let (text, focused) = chat.update_in(cx, |chat, window, cx| {
-            let input = chat.inputs[&chat.state.selection()].clone();
+            let input = chat.draft_for(chat.state.selection(), cx);
             (
                 input.read(cx).text().to_owned(),
                 input.focus_handle(cx).is_focused(window),
@@ -758,7 +759,7 @@ fn the_list_panes_forward_typing_and_candidate_position(cx: &mut TestAppContext)
     }
     // The candidate window follows the draft, not the pane that forwards.
     chat.update_in(cx, |chat, window, cx| {
-        let input = chat.inputs[&chat.state.selection()].clone();
+        let input = chat.draft_for(chat.state.selection(), cx);
         let own = input.read(cx).last_bounds().expect("the draft was painted");
         let stray = gpui::Bounds::new(gpui::point(px(900.), px(5.)), gpui::size(px(10.), px(10.)));
         let forwarded = chat.bounds_for_range(0..0, stray, window, cx).unwrap();
@@ -812,15 +813,15 @@ fn member_keys_scroll_only_when_the_row_leaves_the_view(cx: &mut TestAppContext)
     cx.run_until_parked();
     chat.update_in(cx, |chat, window, cx| window.focus(&chat.members_focus, cx));
     let top = |cx: &mut gpui::VisualTestContext| {
-        chat.read_with(cx, |chat, _| {
-            let handle = chat.members_scroll.0.borrow();
+        chat.read_with(cx, |chat, cx| {
+            let handle = chat.member_list.read(cx).scroll.0.borrow();
             (-f32::from(handle.base_handle.offset().y) / 22.).round() as usize
         })
     };
     let chosen = |cx: &mut gpui::VisualTestContext| {
-        chat.read_with(cx, |chat, _| {
+        chat.read_with(cx, |chat, cx| {
             let channel = chat.state.selected_channel().unwrap();
-            chat.member_selection.anchor_index(
+            chat.member_list.read(cx).selection.anchor_index(
                 cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 channel.id,
                 &channel.members,
@@ -839,16 +840,9 @@ fn member_keys_scroll_only_when_the_row_leaves_the_view(cx: &mut TestAppContext)
     cx.run_until_parked();
     let (row, first) = (chosen(cx).unwrap(), top(cx));
     assert!(row > 3 && first > 0 && first <= row, "{first} {row}");
-    let visible = chat.read_with(cx, |chat, _| {
-        (f32::from(
-            chat.members_scroll
-                .0
-                .borrow()
-                .base_handle
-                .bounds()
-                .size
-                .height,
-        ) / 22.) as usize
+    let visible = chat.read_with(cx, |chat, cx| {
+        let handle = chat.member_list.read(cx).scroll.0.borrow();
+        (f32::from(handle.base_handle.bounds().size.height) / 22.) as usize
     });
     assert!(row < first + visible + 1, "{first} {row} {visible}");
 
@@ -860,8 +854,8 @@ fn member_keys_scroll_only_when_the_row_leaves_the_view(cx: &mut TestAppContext)
     // After the wheel moves the view away from the chosen row, a key
     // brings the new row in at the nearest edge, not the far one.
     let wheel_to = |cx: &mut gpui::VisualTestContext, row: usize| {
-        chat.update(cx, |chat, _| {
-            let handle = chat.members_scroll.0.borrow();
+        chat.update(cx, |chat, cx| {
+            let handle = chat.member_list.read(cx).scroll.0.borrow();
             let mut offset = handle.base_handle.offset();
             offset.y = px(-(row as f32) * 22.);
             handle.base_handle.set_offset(offset);
@@ -924,9 +918,9 @@ fn a_member_who_leaves_stays_unchosen_when_the_nickname_is_taken_again(cx: &mut 
     });
     cx.run_until_parked();
     let chosen = |chat: &gpui::Entity<ChatWindow>, cx: &mut gpui::VisualTestContext| {
-        chat.read_with(cx, |chat, _| {
+        chat.read_with(cx, |chat, cx| {
             let channel = chat.state.selected_channel().unwrap();
-            chat.member_selection.nicknames(
+            chat.member_list.read(cx).selection.nicknames(
                 cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 channel.id,
                 &channel.members,
@@ -1001,9 +995,10 @@ fn a_member_who_leaves_stays_unchosen_when_the_nickname_is_taken_again(cx: &mut 
     cx.simulate_mouse_move(bob, None, none);
     cx.simulate_mouse_down(bob, MouseButton::Right, none);
     cx.run_until_parked();
-    let (menu_group, now) = chat.read_with(cx, |chat, _| {
-        let menu = chat.member_menu.as_ref().expect("group menu open");
-        (menu.group.clone(), chat.menu_group_now(menu))
+    let (menu_group, now) = chat.read_with(cx, |chat, cx| {
+        let menu = chat.member_list.read(cx).menu.as_ref();
+        let menu = menu.expect("group menu open");
+        (menu.group.clone(), chat.menu_group_now(menu, cx))
     });
     assert_eq!(menu_group, ["alice", "bob"]);
     assert_eq!(now, ["alice", "bob"]);
@@ -1013,12 +1008,116 @@ fn a_member_who_leaves_stays_unchosen_when_the_nickname_is_taken_again(cx: &mut 
         });
         cx.run_until_parked();
     }
-    let (menu_group, now) = chat.read_with(cx, |chat, _| {
-        let menu = chat.member_menu.as_ref().expect("the menu stays open");
-        (menu.group.clone(), chat.menu_group_now(menu))
+    let (menu_group, now) = chat.read_with(cx, |chat, cx| {
+        let menu = chat.member_list.read(cx).menu.as_ref();
+        let menu = menu.expect("the menu stays open");
+        (menu.group.clone(), chat.menu_group_now(menu, cx))
     });
     assert_eq!(menu_group, ["alice", "bob"], "opened with both");
     assert_eq!(now, ["bob"], "the newcomer named alice is not acted on");
+}
+
+/// A click lands on the rows as drawn: after the conversation or the roster
+/// changed and before the next draw, it must not pair a row's old name with
+/// what is there now.
+#[gpui::test]
+fn a_click_on_a_stale_member_row_does_nothing(cx: &mut TestAppContext) {
+    use cayenchat_irc_core::Event;
+    use gpui::{Modifiers, MouseButton, point, px};
+
+    crate::support::install_test_globals(cx);
+    let mut settings = crate::settings_with_channels("#a,#b");
+    settings.menu_bar_auto_hide = true;
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    chat.update(cx, |chat, cx| {
+        let joined = |channel: &str| Event::Joined {
+            channel: channel.into(),
+        };
+        chat.handle_events(
+            NetworkId(1),
+            vec![
+                Event::Registered {
+                    nickname: "me".into(),
+                },
+                joined("#a"),
+                joined("#b"),
+            ],
+            Worker::Running,
+            cx,
+        );
+        let members = crate::support::members(&["me", "alice"]);
+        chat.state.set_members(NetworkId(1), "#a", members);
+        let members = crate::support::members(&["me", "bob"]);
+        chat.state.set_members(NetworkId(1), "#b", members);
+        let channel = chat.state.conversations()[0].id;
+        chat.state
+            .dispatch(cayenchat_app::Command::SelectChannel(channel));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let width = f32::from(cx.update(|window, _| window.viewport_size()).width);
+    // Our own row comes first, so the second row is the other member.
+    let toolbar = f32::from(crate::toolbar::HEIGHT);
+    let second = point(px(width - 240. + 30.), px(toolbar + 22. + 11.));
+    let none = Modifiers::none();
+    let unchanged = |cx: &mut gpui::VisualTestContext| {
+        chat.read_with(cx, |chat, cx| {
+            let list = chat.member_list.read(cx);
+            let channel = chat.state.selected_channel().unwrap().id;
+            assert!(list.menu.is_none());
+            assert_eq!(list.selection.count(channel), 0);
+        })
+    };
+    let changes: [fn(&mut ChatWindow); 2] = [
+        // Another conversation is selected.
+        |chat| {
+            let channel = chat.state.conversations()[1].id;
+            chat.state
+                .dispatch(cayenchat_app::Command::SelectChannel(channel));
+        },
+        // The same conversation, with another member on the clicked row.
+        |chat| {
+            let name = chat.state.selected_channel().unwrap().name.clone();
+            let members = crate::support::members(&["me", "aaron", "alice"]);
+            chat.state.set_members(NetworkId(1), &name, members);
+        },
+    ];
+    // The position does hit a member's row while the frame is current.
+    cx.simulate_mouse_move(second, None, none);
+    cx.simulate_mouse_down(second, MouseButton::Left, none);
+    cx.simulate_mouse_up(second, MouseButton::Left, none);
+    cx.run_until_parked();
+    assert_eq!(
+        chat.read_with(cx, |chat, cx| chat.whois_target(cx))
+            .as_deref(),
+        Some("alice")
+    );
+    chat.update(cx, |chat, cx| chat.clear_member_selection(cx));
+    for change in changes {
+        for button in [MouseButton::Right, MouseButton::Left] {
+            // Draw the rows of the state before the change.
+            let before = chat.update(cx, |chat, cx| {
+                cx.notify();
+                let conversation = chat.state.selected_channel().unwrap();
+                (conversation.id, conversation.members.clone())
+            });
+            cx.simulate_mouse_move(second, None, none);
+            cx.run_until_parked();
+            chat.update(cx, |chat, _| change(chat));
+            cx.simulate_mouse_down(second, button, none);
+            cx.simulate_mouse_up(second, button, none);
+            cx.run_until_parked();
+            unchanged(cx);
+            chat.update(cx, |chat, _| {
+                let name = chat.state.conversation(before.0).unwrap().name.clone();
+                chat.state.set_members(NetworkId(1), &name, before.1);
+                chat.state
+                    .dispatch(cayenchat_app::Command::SelectChannel(before.0));
+            });
+        }
+    }
 }
 
 #[gpui::test]
@@ -2675,7 +2774,12 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
         });
         chat.close_private_conversation(cx);
         assert!(chat.state.private_id(one, "bob").is_none());
-        assert!(!chat.inputs.contains_key(&Selection::Channel(new_bob)));
+        assert!(
+            chat.draft_input
+                .read(cx)
+                .input(Selection::Channel(new_bob))
+                .is_none()
+        );
     });
 }
 
@@ -3444,8 +3548,10 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
         assert_eq!(conversation.messages[1].sender, "alice");
         assert_eq!(conversation.messages[2].text, "[NOTICE] notice");
         assert!(
-            chat.inputs
-                .contains_key(&Selection::Channel(conversation.id))
+            chat.draft_input
+                .read(cx)
+                .input(Selection::Channel(conversation.id))
+                .is_some()
         );
         let id = conversation.id;
         chat.state
@@ -3578,11 +3684,12 @@ fn events_stay_with_their_server_and_removed_servers_disappear(cx: &mut TestAppC
         chat.apply_servers(next, cx);
         assert_eq!(chat.state.networks().len(), 1);
         assert!(!chat.sessions.contains_key(&custom_net));
-        assert!(
-            removed
-                .iter()
-                .all(|id| !chat.inputs.contains_key(&Selection::Channel(*id)))
-        );
+        assert!(removed.iter().all(|id| {
+            chat.draft_input
+                .read(cx)
+                .input(Selection::Channel(*id))
+                .is_none()
+        }));
         assert_eq!(texts(chat, ircnet), ["ircnet"]);
     });
     cx.run_until_parked();
@@ -3732,11 +3839,11 @@ fn typing_reuses_panes_and_new_messages_redraw_them(cx: &mut TestAppContext) {
     let (chat, cx) =
         cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
     cx.run_until_parked();
-    let (channel, input) = chat.update(cx, |chat, _| {
+    let (channel, input) = chat.update(cx, |chat, cx| {
         let channel = chat.state.conversations()[0].id;
         chat.state
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
-        (channel, chat.inputs[&Selection::Channel(channel)].clone())
+        (channel, chat.draft_for(Selection::Channel(channel), cx))
     });
     cx.update(|window, cx| {
         window.focus(&input.focus_handle(cx), cx);
@@ -3867,7 +3974,7 @@ fn quitting_asks_first_only_when_switched_on(cx: &mut TestAppContext) {
     chat.read_with(cx, |chat, _| assert!(!chat.quit_prompt_open));
 
     chat.update(cx, |chat, _| chat.confirm_quit = true);
-    let input = chat.read_with(cx, |chat, _| chat.inputs[&chat.state.selection()].clone());
+    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
     cx.update(|window, cx| window.focus(&input.focus_handle(cx), cx));
     cx.simulate_input("unsent");
 
@@ -4055,7 +4162,7 @@ fn quit_dialog_window(
 #[gpui::test]
 fn quit_question_keeps_enter_and_space_on_cancel(cx: &mut TestAppContext) {
     let (chat, cx) = quit_dialog_window(cx);
-    let input = chat.read_with(cx, |chat, _| chat.inputs[&chat.state.selection()].clone());
+    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
     // The question is already open; cancel it, then focus the input, which
     // is where the focus must come back to.
     cx.simulate_keystrokes("escape");
@@ -4078,7 +4185,7 @@ fn quit_question_keeps_enter_and_space_on_cancel(cx: &mut TestAppContext) {
 #[gpui::test]
 fn quit_question_quits_only_through_the_confirm_button(cx: &mut TestAppContext) {
     let (chat, cx) = quit_dialog_window(cx);
-    let input = chat.read_with(cx, |chat, _| chat.inputs[&chat.state.selection()].clone());
+    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
     // Tab goes to the confirm button and a second Tab back to Cancel, where
     // Enter cancels.
     cx.simulate_keystrokes("tab tab enter");
