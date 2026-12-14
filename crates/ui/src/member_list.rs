@@ -265,6 +265,21 @@ impl ChatWindow {
         }
     }
 
+    /// Whether row `index` still shows `nickname` of `conversation`. A row's
+    /// listener belongs to the drawn frame, while the selected conversation
+    /// or its roster may have changed since; acting then would mix the two.
+    fn member_row_is_current(
+        &self,
+        conversation: ConversationId,
+        index: usize,
+        nickname: &str,
+    ) -> bool {
+        self.state.selected_channel().map(|channel| channel.id) == Some(conversation)
+            && selected_participants(&self.state)
+                .get(index)
+                .is_some_and(|member| member.nickname == nickname)
+    }
+
     /// A right click on row `index`, showing `nickname`.
     fn open_member_menu(
         &mut self,
@@ -467,7 +482,7 @@ impl ChatWindow {
                 let member = participants.get(index).cloned().unwrap_or_default();
                 let selected =
                     selection.contains(self.state.name_rule(network), conversation, &member);
-                let nickname = member.nickname.clone();
+                let nickname: SharedString = member.nickname.clone().into();
                 let label: SharedString = display::neutralize_bidi(&member.label())
                     .into_owned()
                     .into();
@@ -487,6 +502,7 @@ impl ChatWindow {
                 });
                 let has_avatar = avatar.is_some();
                 let (click_chat, menu_chat) = (chat.clone(), chat.clone());
+                let clicked = nickname.clone();
                 exclusive_row(div().id(("member", index)))
                     .debug_selector(move || format!("member-row-{index}"))
                     .px_2()
@@ -532,16 +548,21 @@ impl ChatWindow {
                         let _ = click_chat.update(cx, |chat, cx| {
                             // The row blocks the pane's own handler below it.
                             window.focus(&chat.members_focus, cx);
-                            chat.click_member(index, click, cx);
+                            if chat.member_row_is_current(conversation, index, &clicked) {
+                                chat.click_member(index, click, cx);
+                            }
                             cx.notify();
                         });
                     })
                     .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                         cx.stop_propagation();
                         let _ = menu_chat.update(cx, |chat, cx| {
+                            if !chat.member_row_is_current(conversation, index, &nickname) {
+                                return;
+                            }
                             chat.open_member_menu(
                                 index,
-                                nickname.clone(),
+                                nickname.to_string(),
                                 event.position,
                                 window,
                                 cx,
@@ -559,7 +580,7 @@ impl ChatWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<(Point<Pixels>, AnyElement)> {
-        let menu = self.member_list.read(cx).menu.clone()?;
+        let menu = self.member_list.read(cx).menu.as_ref()?;
         let theme = theme::current(cx);
         let border = theme.border;
         let mut popup = div()

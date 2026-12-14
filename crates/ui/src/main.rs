@@ -3522,12 +3522,9 @@ impl ChatWindow {
         }
     }
 
-    fn dismiss_menus(&mut self, cx: &mut App) -> bool {
+    fn dismiss_menus(&mut self, cx: &mut Context<Self>) -> bool {
         let server = self.server_menu.take().is_some();
-        let member = self
-            .member_list
-            .update(cx, |list, _| list.menu.take())
-            .is_some();
+        let member = self.close_member_menu(cx);
         let channel = self.channel_menu.take().is_some();
         let log = self.log_menu.take().is_some();
         let group = self.group_menu.take().is_some();

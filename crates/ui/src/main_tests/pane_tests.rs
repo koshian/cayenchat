@@ -1016,6 +1016,109 @@ fn a_member_who_leaves_stays_unchosen_when_the_nickname_is_taken_again(cx: &mut 
     assert_eq!(now, ["bob"], "the newcomer named alice is not acted on");
 }
 
+/// A click lands on the rows as drawn: after the conversation or the roster
+/// changed and before the next draw, it must not pair a row's old name with
+/// what is there now.
+#[gpui::test]
+fn a_click_on_a_stale_member_row_does_nothing(cx: &mut TestAppContext) {
+    use cayenchat_irc_core::Event;
+    use gpui::{Modifiers, MouseButton, point, px};
+
+    crate::support::install_test_globals(cx);
+    let mut settings = crate::settings_with_channels("#a,#b");
+    settings.menu_bar_auto_hide = true;
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    chat.update(cx, |chat, cx| {
+        let joined = |channel: &str| Event::Joined {
+            channel: channel.into(),
+        };
+        chat.handle_events(
+            NetworkId(1),
+            vec![
+                Event::Registered {
+                    nickname: "me".into(),
+                },
+                joined("#a"),
+                joined("#b"),
+            ],
+            Worker::Running,
+            cx,
+        );
+        let members = crate::support::members(&["me", "alice"]);
+        chat.state.set_members(NetworkId(1), "#a", members);
+        let members = crate::support::members(&["me", "bob"]);
+        chat.state.set_members(NetworkId(1), "#b", members);
+        let channel = chat.state.conversations()[0].id;
+        chat.state
+            .dispatch(cayenchat_app::Command::SelectChannel(channel));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let width = f32::from(cx.update(|window, _| window.viewport_size()).width);
+    // Our own row comes first, so the second row is the other member.
+    let toolbar = f32::from(crate::toolbar::HEIGHT);
+    let second = point(px(width - 240. + 30.), px(toolbar + 22. + 11.));
+    let none = Modifiers::none();
+    let unchanged = |cx: &mut gpui::VisualTestContext| {
+        chat.read_with(cx, |chat, cx| {
+            let list = chat.member_list.read(cx);
+            let channel = chat.state.selected_channel().unwrap().id;
+            assert!(list.menu.is_none());
+            assert_eq!(list.selection.count(channel), 0);
+        })
+    };
+    let changes: [fn(&mut ChatWindow); 2] = [
+        // Another conversation is selected.
+        |chat| {
+            let channel = chat.state.conversations()[1].id;
+            chat.state
+                .dispatch(cayenchat_app::Command::SelectChannel(channel));
+        },
+        // The same conversation, with another member on the clicked row.
+        |chat| {
+            let name = chat.state.selected_channel().unwrap().name.clone();
+            let members = crate::support::members(&["me", "aaron", "alice"]);
+            chat.state.set_members(NetworkId(1), &name, members);
+        },
+    ];
+    // The position does hit a member's row while the frame is current.
+    cx.simulate_mouse_move(second, None, none);
+    cx.simulate_mouse_down(second, MouseButton::Left, none);
+    cx.simulate_mouse_up(second, MouseButton::Left, none);
+    cx.run_until_parked();
+    assert_eq!(
+        chat.read_with(cx, |chat, cx| chat.whois_target(cx))
+            .as_deref(),
+        Some("alice")
+    );
+    chat.update(cx, |chat, cx| chat.clear_member_selection(cx));
+    for change in changes {
+        for button in [MouseButton::Right, MouseButton::Left] {
+            // Draw the rows of the state before the change.
+            let before = chat.update(cx, |chat, cx| {
+                cx.notify();
+                let conversation = chat.state.selected_channel().unwrap();
+                (conversation.id, conversation.members.clone())
+            });
+            cx.simulate_mouse_move(second, None, none);
+            cx.run_until_parked();
+            chat.update(cx, |chat, _| change(chat));
+            cx.simulate_mouse_down(second, button, none);
+            cx.simulate_mouse_up(second, button, none);
+            cx.run_until_parked();
+            unchanged(cx);
+            chat.update(cx, |chat, _| {
+                let name = chat.state.conversation(before.0).unwrap().name.clone();
+                chat.state.set_members(NetworkId(1), &name, before.1);
+                chat.state
+                    .dispatch(cayenchat_app::Command::SelectChannel(before.0));
+            });
+        }
+    }
+}
+
 #[gpui::test]
 fn the_color_picker_and_palette_edit_the_color_fields(cx: &mut TestAppContext) {
     use crate::color_picker::{ColorChanged, format_hex};
