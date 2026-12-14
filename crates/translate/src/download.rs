@@ -446,7 +446,7 @@ mod tests {
     use std::net::TcpListener;
     use std::process::{Child, Command, Stdio};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
     use std::time::Instant;
 
@@ -898,12 +898,17 @@ mod tests {
 
     /// A second process of this test binary in the middle of a download into
     /// `directory`: five bytes are in the partial file.
-    struct OtherProcess(Child);
+    struct OtherProcess {
+        child: Child,
+        continue_download: Arc<AtomicBool>,
+    }
 
     impl OtherProcess {
         fn downloading(directory: &Path) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/model.gguf", listener.local_addr().unwrap());
+            let continue_download = Arc::new(AtomicBool::new(false));
+            let server_continue = continue_download.clone();
             thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -920,9 +925,12 @@ mod tests {
                 );
                 let _ = stream.write_all(head.as_bytes());
                 let _ = stream.write_all(&BODY[..5]);
-                // The rest after the child has taken the first bytes; it
-                // reads them once it is told to go on.
-                thread::sleep(Duration::from_millis(200));
+                // Keep the response open until the parent lets the child
+                // continue, so the child never races a socket timeout while
+                // holding the download lock for the test.
+                while !server_continue.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(10));
+                }
                 let _ = stream.write_all(&BODY[5..]);
             });
             let child = Command::new(std::env::current_exe().unwrap())
@@ -934,10 +942,13 @@ mod tests {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let mut other = OtherProcess(child);
+            let mut other = OtherProcess {
+                child,
+                continue_download,
+            };
             let started = Instant::now();
             while !directory.join("holding").exists() {
-                assert!(other.0.try_wait().unwrap().is_none(), "it ended early");
+                assert!(other.child.try_wait().unwrap().is_none(), "it ended early");
                 assert!(started.elapsed() < Duration::from_secs(30));
                 thread::sleep(Duration::from_millis(10));
             }
@@ -946,17 +957,18 @@ mod tests {
 
         /// Lets it finish its download.
         fn finish(mut self) {
-            self.0.stdin.take().unwrap().write_all(b"\n").unwrap();
-            let status = self.0.wait().unwrap();
+            self.continue_download.store(true, Ordering::SeqCst);
+            self.child.stdin.take().unwrap().write_all(b"\n").unwrap();
+            let status = self.child.wait().unwrap();
             let mut stdout = String::new();
-            self.0
+            self.child
                 .stdout
                 .take()
                 .unwrap()
                 .read_to_string(&mut stdout)
                 .unwrap();
             let mut stderr = String::new();
-            self.0
+            self.child
                 .stderr
                 .take()
                 .unwrap()
@@ -974,8 +986,9 @@ mod tests {
 
     impl Drop for OtherProcess {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            self.continue_download.store(true, Ordering::SeqCst);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 
