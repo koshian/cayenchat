@@ -7141,11 +7141,19 @@ impl ChatWindow {
                 }),
             )
             // Whatever has the focus (the message input, the log, the
-            // member list), Escape closes the log menu first.
+            // member list), Escape closes the log menu first, then other
+            // open menus.
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && this.log_menu.take().is_some() {
-                    cx.stop_propagation();
-                    cx.notify();
+                if event.keystroke.key == "escape" {
+                    let dismissed = if this.log_menu.is_some() {
+                        this.log_menu.take().is_some()
+                    } else {
+                        this.dismiss_menus(cx)
+                    };
+                    if dismissed {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                 }
             }))
             .size_full()
