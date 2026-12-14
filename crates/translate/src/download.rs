@@ -899,7 +899,7 @@ mod tests {
     /// A second process of this test binary in the middle of a download into
     /// `directory`: five bytes are in the partial file.
     struct OtherProcess {
-        child: Child,
+        child: Option<Child>,
         continue_download: Arc<AtomicBool>,
     }
 
@@ -943,12 +943,22 @@ mod tests {
                 .spawn()
                 .unwrap();
             let mut other = OtherProcess {
-                child,
+                child: Some(child),
                 continue_download,
             };
             let started = Instant::now();
             while !directory.join("holding").exists() {
-                assert!(other.child.try_wait().unwrap().is_none(), "it ended early");
+                let child = other.child.as_mut().unwrap();
+                if let Some(status) = child.try_wait().unwrap() {
+                    let child = other.child.take().unwrap();
+                    let output = child.wait_with_output().unwrap();
+                    panic!(
+                        "child exited early with {}; stdout: {}; stderr: {}",
+                        status,
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr),
+                    );
+                }
                 assert!(started.elapsed() < Duration::from_secs(30));
                 thread::sleep(Duration::from_millis(10));
             }
@@ -958,28 +968,21 @@ mod tests {
         /// Lets it finish its download.
         fn finish(mut self) {
             self.continue_download.store(true, Ordering::SeqCst);
-            self.child.stdin.take().unwrap().write_all(b"\n").unwrap();
-            let status = self.child.wait().unwrap();
-            let mut stdout = String::new();
             self.child
-                .stdout
+                .as_mut()
+                .unwrap()
+                .stdin
                 .take()
                 .unwrap()
-                .read_to_string(&mut stdout)
+                .write_all(b"\n")
                 .unwrap();
-            let mut stderr = String::new();
-            self.child
-                .stderr
-                .take()
-                .unwrap()
-                .read_to_string(&mut stderr)
-                .unwrap();
+            let output = self.child.take().unwrap().wait_with_output().unwrap();
             assert!(
-                status.success(),
+                output.status.success(),
                 "child exited with {}; stdout: {}; stderr: {}",
-                status,
-                stdout,
-                stderr,
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
             );
         }
     }
@@ -987,8 +990,10 @@ mod tests {
     impl Drop for OtherProcess {
         fn drop(&mut self) {
             self.continue_download.store(true, Ordering::SeqCst);
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            if let Some(child) = &mut self.child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 
