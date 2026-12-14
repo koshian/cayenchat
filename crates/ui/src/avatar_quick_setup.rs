@@ -811,6 +811,9 @@ mod tests {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
+            // This test constructs the settings view directly, so the chat
+            // window has no settings handle to notify when the fetch ends.
+            form.update(cx, |_, cx| cx.notify());
             cx.run_until_parked();
             form.read_with(cx, |form, _| {
                 let now = form.icon_image.clone().unwrap();
