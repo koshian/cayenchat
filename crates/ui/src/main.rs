@@ -1762,13 +1762,37 @@ impl ChatWindow {
             #[cfg(test)]
             pane_renders: 0,
         };
-        cx.subscribe(&draft_input, |this, _, event, cx| {
+        let chat_window = window
+            .window_handle()
+            .downcast::<ChatWindow>()
+            .expect("the draft belongs to the chat window");
+        cx.subscribe(&draft_input, move |this, _, event, cx| {
             match event {
                 draft_input::DraftInputEvent::MultilinePaste(input, text) => {
                     this.pending_paste = Some((input.clone(), text.clone()));
                 }
                 draft_input::DraftInputEvent::ClipboardImagePaste(input, item) => {
                     this.pending_image_paste = Some((input.clone(), item.clone()));
+                }
+                draft_input::DraftInputEvent::Send(selection, text, notice) => {
+                    let selection = *selection;
+                    let text = text.clone();
+                    let notice = *notice;
+                    cx.spawn(async move |_, cx| {
+                        let _ = chat_window.update(cx, |this, window, cx| {
+                            if this.state.selection() == selection {
+                                this.handle_draft_command(
+                                    Command::SendText {
+                                        text: &text,
+                                        notice,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }
             cx.notify();
@@ -5396,17 +5420,26 @@ impl ChatWindow {
         true
     }
 
-    fn send_draft(&mut self, notice: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn send_draft(&mut self, notice: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        let selection = self.state.selection();
+        self.draft_input
+            .update(cx, |draft, cx| draft.select(selection, cx));
+        self.draft_input
+            .update(cx, |draft, cx| draft.request_send(notice, cx));
+    }
+
+    fn handle_draft_command(
+        &mut self,
+        command: Command<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Command::SendText { text, notice } = command else {
+            return;
+        };
         let selection = self.state.selection();
         let input = self.draft_for(selection, cx);
-        if input.read(cx).is_composing() {
-            return;
-        }
-        let text = input.read(cx).text().to_owned();
-        if text.trim().is_empty() {
-            return;
-        }
-        match self.send_text(&text, notice, window, cx) {
+        match self.send_text(text, notice, window, cx) {
             Ok(()) => input.update(cx, |input, cx| input.clear_after_send(cx)),
             // The draft stays as typed; the dialog says why it was not sent.
             Err(error) => {

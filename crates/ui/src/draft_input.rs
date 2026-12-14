@@ -6,6 +6,7 @@ use super::*;
 pub(crate) enum DraftInputEvent {
     MultilinePaste(Entity<TextInput>, String),
     ClipboardImagePaste(Entity<TextInput>, ClipboardItem),
+    Send(Selection, String, bool),
 }
 
 pub(crate) struct DraftInput {
@@ -101,6 +102,21 @@ impl DraftInput {
             self.selection = selection;
             cx.notify();
         }
+    }
+
+    pub(crate) fn request_send(&self, notice: bool, cx: &mut Context<Self>) {
+        let Some(input) = self.input(self.selection) else {
+            return;
+        };
+        let input = input.read(cx);
+        if input.is_composing() || input.text().trim().is_empty() {
+            return;
+        }
+        cx.emit(DraftInputEvent::Send(
+            self.selection,
+            input.text().to_owned(),
+            notice,
+        ));
     }
 
     pub(crate) fn set_placeholder(&mut self, placeholder: &str, cx: &mut Context<Self>) {

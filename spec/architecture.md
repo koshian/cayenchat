@@ -613,10 +613,12 @@ it owns the per-selection `TextInput`s, their editing and focus state, the
 bounded sent-message history, and paste events. `ChatWindow` supplies the
 current `app::Selection` and draws the entity in the draft row; it owns send
 settings, action routing and the IRC boundary. Ordinary messages still pass
-through `app::Command::SendText` before the host carries out its effect; local
-and slash commands keep their existing handling in the window. Target
-selection remains an `app::Command` handled by the parent state. The input
-entity has no IRC or network dependency.
+through `app::Command::SendText` before the host carries out its effect. The
+input entity emits a send request with its selection, text and notice flag; the
+window drops it if that selection is no longer current, then routes it through
+`app::Command::SendText`. Local and slash commands keep their existing handling
+in the window. Target selection remains an `app::Command` handled by the parent
+state. The input entity has no IRC or network dependency.
 The two logs are views with their own state (#1507, `ui` `log_view.rs`):
 `ChannelLog` keeps the scroll positions, the text selection, the URL hover, the
 jump emphasis and the row caches, `CombinedLog` its list and rows. A change of
