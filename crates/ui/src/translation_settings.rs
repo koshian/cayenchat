@@ -26,7 +26,7 @@ use cayenchat_storage::{CredentialError, SecretKey, TranslationBackend};
 use cayenchat_translate::download::{self, DownloadError, Phase, Progress};
 use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
 use cayenchat_translate::openai::{self, ServerUrlError};
-use cayenchat_translate::{CancelToken, ModelId, engine_available};
+use cayenchat_translate::{CancelToken, ModelId};
 use futures_util::StreamExt;
 use gpui::{prelude::*, *};
 use gpui_component::setting::{NumberFieldOptions, SettingField, SettingItem};
@@ -37,6 +37,7 @@ use crate::{
     secrets, settings_file,
     settings_kit::{EnglishSearch as _, element_item, field_item},
     settings_theme::{self, switch_field},
+    translate_daemon,
     translation::{model_id, model_key, model_setting, models_on_disk, partial_model_on_disk},
 };
 
@@ -70,6 +71,9 @@ pub(crate) struct Entry {
     installed: bool,
     /// A partial file may be there (an interrupted or failed download).
     partial: bool,
+    /// A removal waits for the model to be let go; pressing again adds
+    /// nothing.
+    removing: bool,
 }
 
 pub(crate) struct TranslationSettings {
@@ -103,6 +107,7 @@ impl TranslationSettings {
                 state: Model::Idle,
                 installed: on_disk.contains(&model),
                 partial: partial_model_on_disk(model),
+                removing: false,
             }),
             consent: None,
             consent_bounds: Rc::default(),
@@ -466,36 +471,46 @@ impl SettingsWindow {
     }
 
     fn remove_translation_model(&mut self, model: ModelId, cx: &mut Context<Self>) {
+        let entry = self.translation.entry_mut(model);
+        if entry.removing || matches!(entry.state, Model::Downloading { .. }) {
+            return;
+        }
+        entry.removing = true;
+        // What uses the model stops and the loaded one is dropped first, so
+        // the file is not in use when it goes (#1189). The thread drops it
+        // later, and Windows cannot delete a mapped file, so the file goes
+        // once the thread says it is done (#1201).
+        let (released_tx, released_rx) = futures_channel::oneshot::channel::<bool>();
+        let _ = self.owner.update(cx, |owner, _, _| {
+            owner.translation.release_then(model, move |released| {
+                let _ = released_tx.send(released);
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            // An Err means nobody asked the daemon.
+            let released = released_rx.await.unwrap_or(false);
+            let _ = this.update(cx, |this, cx| {
+                this.remove_released_model(model, released, cx)
+            });
+        })
+        .detach();
+    }
+
+    fn remove_released_model(&mut self, model: ModelId, released: bool, cx: &mut Context<Self>) {
+        self.translation.entry_mut(model).removing = false;
+        // A download started while the release was pending owns the files.
         if matches!(
             self.translation.entry(model).state,
             Model::Downloading { .. }
         ) {
             return;
         }
-        // What uses the model stops and the loaded one is dropped first, so
-        // the file is not in use when it goes (#1189). The thread drops it
-        // later, and Windows cannot delete a mapped file, so the file goes
-        // once the thread says it is done (#1201).
-        let (released_tx, released_rx) = futures_channel::oneshot::channel::<()>();
-        let _ = self.owner.update(cx, |owner, _, _| {
-            owner.translation.release_then(model, move || {
-                let _ = released_tx.send(());
-            })
-        });
-        cx.spawn(async move |this, cx| {
-            // An Err means the thread ended without answering: the model is gone too.
-            let _ = released_rx.await;
-            let _ = this.update(cx, |this, cx| this.remove_released_model(model, cx));
-        })
-        .detach();
-    }
-
-    fn remove_released_model(&mut self, model: ModelId, cx: &mut Context<Self>) {
-        // A download started while the release was pending owns the files.
-        if matches!(
-            self.translation.entry(model).state,
-            Model::Downloading { .. }
-        ) {
+        // The daemon may still hold the file: it stays, and can be removed
+        // again.
+        if !released {
+            let text = self.i18n.text(Key::TranslationModelInUse);
+            self.translation.entry_mut(model).state = Model::RemovalFailed(text);
+            cx.notify();
             return;
         }
         if let Some(store) = store(model)
@@ -551,7 +566,7 @@ impl SettingsWindow {
             items.push(self.command_item(this));
             return items;
         }
-        if !engine_available() {
+        if !translate_daemon::available() {
             items.push(element_item(this, |this, _, cx| {
                 div()
                     .text_color(settings_theme::palette(cx).text_secondary)
@@ -1573,9 +1588,6 @@ mod tests {
     fn the_other_settings_are_shown_only_with_a_model(cx: &mut TestAppContext) {
         use crate::settings_window::SettingsTab;
         let (form, cx) = open_without_models(cx, M::Plamo0_8b, true);
-        if !super::engine_available() {
-            return;
-        }
         form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
         cx.run_until_parked();
         let rows = |form: &Entity<SettingsWindow>, cx: &mut VisualTestContext| {
@@ -1603,9 +1615,6 @@ mod tests {
     fn the_device_and_where_the_model_runs_are_shown_with_a_model(cx: &mut TestAppContext) {
         use crate::settings_window::SettingsTab;
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, true);
-        if !super::engine_available() {
-            return;
-        }
         form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
         cx.run_until_parked();
         let rows = |form: &Entity<SettingsWindow>, cx: &mut VisualTestContext| {
@@ -1627,9 +1636,6 @@ mod tests {
         use cayenchat_storage::TranslationDevice;
         use cayenchat_translate::{Language, Request, Translator};
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, true);
-        if !super::engine_available() {
-            return;
-        }
         // A model loaded on the CPU, before any choice.
         let owner = form.read_with(cx, |form, _| form.owner);
         let (done, loaded) = std::sync::mpsc::channel();
@@ -1673,9 +1679,6 @@ mod tests {
     fn the_question_opens_below_its_model_and_moves_to_another(cx: &mut TestAppContext) {
         use crate::settings_window::SettingsTab;
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
-        if !super::engine_available() {
-            return;
-        }
         form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
         cx.run_until_parked();
         crate::support::scroll_settings_to(cx, "translation-model-download-31b");
@@ -1702,9 +1705,6 @@ mod tests {
         use crate::settings_window::SettingsTab;
         use gpui::Modifiers;
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
-        if !super::engine_available() {
-            return;
-        }
         form.update(cx, |form, cx| form.show_tab(SettingsTab::Experimental, cx));
         cx.run_until_parked();
         form.update(cx, |form, cx| form.ask_model_license(ModelId::Plamo2b, cx));
@@ -1827,19 +1827,17 @@ mod tests {
             ));
         });
         assert!(partial.exists());
-        if super::engine_available() {
-            crate::support::scroll_settings_to(cx, "translation-model-download-2b");
-            let button = cx.debug_bounds("translation-model-download-2b").unwrap();
-            cx.simulate_click(button.center(), Modifiers::default());
-            cx.run_until_parked();
-            form.read_with(cx, |form, _| {
-                assert_eq!(form.translation.consent, Some(model));
-                assert!(!matches!(
-                    form.translation.entry(model).state,
-                    Model::Downloading { .. }
-                ));
-            });
-        }
+        crate::support::scroll_settings_to(cx, "translation-model-download-2b");
+        let button = cx.debug_bounds("translation-model-download-2b").unwrap();
+        cx.simulate_click(button.center(), Modifiers::default());
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.translation.consent, Some(model));
+            assert!(!matches!(
+                form.translation.entry(model).state,
+                Model::Downloading { .. }
+            ));
+        });
         // The removal can be tried again once the other one is done.
         drop(lock);
         form.update(cx, |form, cx| form.remove_translation_model(model, cx));
@@ -1847,6 +1845,64 @@ mod tests {
         assert!(!partial.exists());
         super::TEST_DIRECTORY.set(None);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A daemon that does not let go of the model (here too busy to be
+    /// asked) keeps the file, which can be removed again later.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_model_the_daemon_did_not_let_go_is_not_removed(cx: &mut TestAppContext) {
+        let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
+        // The daemon is asked on a thread of its own, which wakes the task.
+        cx.executor().allow_parking();
+        let daemon = crate::support::daemon(|_, _| Ok(String::new()));
+        let model = ModelId::Plamo2b;
+        let directory = crate::support::tempdir().unwrap();
+        super::TEST_DIRECTORY.set(Some(directory.path().to_owned()));
+        let partial = directory
+            .path()
+            .join(format!("{}.part", model.spec().file_name));
+        std::fs::write(&partial, b"part").unwrap();
+        // All the connections the daemon serves at once, held open.
+        let held: Vec<_> = (0..2 * cayenchat_translate::MAX_QUEUED)
+            .map(|_| std::os::unix::net::UnixStream::connect(daemon.endpoint()).unwrap())
+            .collect();
+        let remove = |cx: &mut VisualTestContext| {
+            form.update(cx, |form, cx| {
+                form.translation.entry_mut(model).partial = true;
+                form.remove_translation_model(model, cx);
+                assert!(form.translation.entry(model).removing);
+                // Pressed again while it waits: nothing more is asked.
+                form.remove_translation_model(model, cx);
+            });
+            for _ in 0..2000 {
+                cx.run_until_parked();
+                if !form.read_with(cx, |form, _| form.translation.entry(model).removing) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the removal did not end");
+        };
+        remove(cx);
+        form.read_with(cx, |form, _| {
+            assert!(matches!(
+                form.translation.entry(model).state,
+                Model::RemovalFailed(_)
+            ));
+        });
+        assert!(partial.exists());
+        drop(held);
+        // The daemon gives the connections back shortly after.
+        for _ in 0..200 {
+            remove(cx);
+            if !partial.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!partial.exists());
+        super::TEST_DIRECTORY.set(None);
     }
 
     #[gpui::test]

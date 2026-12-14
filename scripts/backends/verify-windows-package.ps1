@@ -10,7 +10,7 @@ $extract = Join-Path (Join-Path (Get-Location) 'target/tmp') ('windows-package-æ
 New-Item -ItemType Directory -Force -Path $extract | Out-Null
 try {
   Expand-Archive -LiteralPath $archivePath -DestinationPath $extract
-  foreach ($name in @('cayenchat.exe', 'llama.dll', 'ggml.dll', 'ggml-base.dll', 'LICENSE-llama.cpp-MIT.txt', 'manifest.json')) {
+  foreach ($name in @('cayenchat.exe', 'cayenslated.exe', 'llama.dll', 'ggml.dll', 'ggml-base.dll', 'LICENSE-llama.cpp-MIT.txt', 'manifest.json')) {
     $path = if ($name -eq 'manifest.json') { Join-Path $extract 'backends/manifest.json' }
       elseif ($name -eq 'LICENSE-llama.cpp-MIT.txt') { Join-Path $extract "backends/$name" }
       else { Join-Path $extract $name }
@@ -36,10 +36,13 @@ try {
   $files = @(Get-ChildItem (Join-Path $extract 'backends') -File -Filter 'ggml-*.dll' | Select-Object -ExpandProperty Name)
   if ($files.Count -ne $seen.Count -or @($files | Where-Object { -not $seen.ContainsKey($_) }).Count -ne 0) { throw 'backend directory and manifest differ' }
 
-  # The executable imports the core DLLs: it starts only if Windows resolves
-  # them beside it. This command prints its help and exits.
+  # This command prints its help and exits.
   $app = Start-Process -FilePath (Join-Path $extract 'cayenchat.exe') -ArgumentList 'translate', '--help' -Wait -PassThru
   if ($app.ExitCode -ne 0) { throw "cayenchat.exe did not start (exit code $($app.ExitCode))" }
+  # The daemon (D125) imports the core DLLs: it starts only if Windows
+  # resolves them beside it. Without arguments it prints its usage.
+  $daemon = Start-Process -FilePath (Join-Path $extract 'cayenslated.exe') -Wait -PassThru -NoNewWindow
+  if ($daemon.ExitCode -ne 2) { throw "cayenslated.exe did not start (exit code $($daemon.ExitCode))" }
   & (Get-Process -Id $PID).Path -NoProfile -File (Join-Path $PSScriptRoot 'verify-windows-load.ps1') $extract
   if ($LASTEXITCODE -ne 0) { throw 'the bundled DLLs did not load' }
   Write-Host "Validated package layout, $($manifest.modules.Count) module checksums, and DLL loading for key $ExpectedKey"

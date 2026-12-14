@@ -138,6 +138,7 @@ if command -v pwsh >/dev/null 2>&1; then
   # ZIP check must still name it (it stops before any DLL is loaded).
   cp -r "$WORK/winpkg" "$WORK/winzip"
   echo app > "$WORK/winzip/cayenchat.exe"
+  echo daemon > "$WORK/winzip/cayenslated.exe"
   rm "$WORK/winzip/backends/ggml-cpu-x64.dll"
   jq 'del(.modules[] | select(.path == "ggml-cpu-x64.dll"))' "$WORK/winpkg/backends/manifest.json" > "$WORK/winzip/backends/manifest.json"
   (cd "$WORK/winzip" && pwsh -NoProfile -Command 'Compress-Archive -Path * -DestinationPath ../short.zip')
@@ -189,6 +190,9 @@ cp "$WORK/macpkg/lib/"*.dylib "$APP/Contents/Frameworks/"
 cp -R "$WORK/macpkg/backends" "$APP/Contents/Resources/backends"
 printf '#!/bin/sh\n' > "$APP/Contents/MacOS/CayenChat"
 chmod +x "$APP/Contents/MacOS/CayenChat"
+# The daemon run without arguments prints its usage and exits with 2.
+printf '#!/bin/sh\nexit 2\n' > "$APP/Contents/MacOS/cayenslated"
+chmod +x "$APP/Contents/MacOS/cayenslated"
 printf '#!/bin/sh\n' > "$WORK/mactools/codesign"
 printf '#!/bin/sh\ncat >/dev/null\n' > "$WORK/mactools/python3"
 cat > "$WORK/mactools/otool" <<'EOF'
@@ -202,6 +206,9 @@ EOF
 chmod +x "$WORK/mactools/"*
 verify_app() { PATH="$WORK/mactools:$PATH" ./verify-macos-bundle.sh "$APP" "$KEY1"; }
 expect pass "verify a bundle of the collected files" verify_app
+mv "$APP/Contents/MacOS/cayenslated" "$WORK/kept.daemon"
+expect fail "verify a bundle without the daemon" verify_app
+mv "$WORK/kept.daemon" "$APP/Contents/MacOS/cayenslated"
 for n in llama ggml ggml-base; do
   mv "$APP/Contents/Frameworks/lib$n.1.dylib" "$WORK/kept.dylib"
   expect fail "verify a bundle without lib$n" verify_app

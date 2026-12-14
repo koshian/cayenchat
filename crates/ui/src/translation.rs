@@ -13,7 +13,6 @@
 //! translation that was cancelled, pressed again or removed is dropped.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +34,7 @@ use crate::copy_helper;
 use crate::localization::Key as TextKey;
 use crate::theme::Theme;
 use crate::tooltip::TextTooltip;
+use crate::translate_daemon;
 
 /// The group of a message row: its button shows while the row is hovered.
 pub(crate) const ROW_GROUP: &str = "message-row";
@@ -288,8 +288,8 @@ pub(crate) fn model_key(model: ModelId) -> TextKey {
 
 pub(crate) struct Translations {
     enabled: bool,
-    /// The model files that are there. Whether the engine is in this build
-    /// is not part of it ([`cayenchat_translate::engine_available`]).
+    /// The model files that are there. Whether this install has the daemon is
+    /// not part of it ([`translate_daemon::available`]).
     installed: HashSet<ModelId>,
     /// The model of received messages, and of the uses that name none.
     model: ModelId,
@@ -390,13 +390,16 @@ impl Translations {
     pub(crate) fn set_device(&mut self, device: TranslationDevice) {
         // Applying other settings again must not make the worker forget that
         // the GPU failed (the model would load again to try it): only a
-        // change of the choice does.
+        // change of the choice does. "Auto" and "GPU" ask for the same device,
+        // so the daemon, which remembers the failure, is told to try again
+        // ([`Translator::retry_gpu`]).
         if self.device == device {
             return;
         }
         self.device = device;
         if let Some(translator) = &self.translator {
             translator.set_device(engine_device(device));
+            translator.retry_gpu();
         }
     }
 
@@ -515,23 +518,23 @@ impl Translations {
             .filter(|model| self.installed.contains(model) && !installed.contains(model))
             .collect();
         self.installed = installed;
-        if let Some(translator) = &self.translator {
-            for &model in &lost {
-                translator.release(model);
-            }
+        for &model in &lost {
+            self.release_then(model, |_| {});
         }
         lost
     }
 
     /// The model of `model`'s file is about to go: stops what uses it before
     /// the file is removed.
-    /// `done` is called once the model is dropped, at once when there is
-    /// nothing to wait for (#1201).
-    pub(crate) fn release_then(&self, model: ModelId, done: impl FnOnce() + Send + 'static) {
-        match &self.translator {
-            Some(translator) => translator.release_then(model, done),
-            None => done(),
+    /// `done` is called once the daemon has let go of the model, which it may
+    /// hold for any client, or at once when there is nothing to wait for
+    /// (#1201), with false when it could not be made to
+    /// ([`translate_daemon::release`]).
+    pub(crate) fn release_then(&self, model: ModelId, done: impl FnOnce(bool) + Send + 'static) {
+        if let Some(translator) = &self.translator {
+            translator.release(model);
         }
+        translate_daemon::release(model, done);
     }
 
     fn clear(&mut self) -> Vec<Key> {
@@ -561,6 +564,9 @@ impl Translations {
         if self.translator.is_none() {
             let translator = make(self.server.as_ref())?;
             translator.set_device(engine_device(self.device));
+            // The choice may have changed while there was no translator, or
+            // the app restarted, with the daemon still running.
+            translator.retry_gpu();
             self.translator = Some(Arc::new(translator));
         }
         self.translator.clone()
@@ -691,7 +697,7 @@ impl Translations {
 
 /// The engine's device for a choice of the settings: both GPU choices ask for
 /// a GPU, which the worker replaces by the CPU when none can be used (D120).
-fn engine_device(choice: TranslationDevice) -> Device {
+pub(crate) fn engine_device(choice: TranslationDevice) -> Device {
     match choice {
         TranslationDevice::Cpu => Device::Cpu,
         TranslationDevice::Auto | TranslationDevice::Gpu => Device::Gpu,
@@ -743,12 +749,47 @@ fn key_for<'a>(secret: &'a Secret, url: &str) -> Option<&'a str> {
     (saved_for == url && !key.is_empty()).then_some(key)
 }
 
+/// The translator of the backend the settings choose, for the app and
+/// `cayenslate` alike: `server`, or the shared daemon (D125) with the model
+/// files of this user. `None` without the daemon. `read_key` reads the saved
+/// API key of the server.
+pub(crate) fn backend_translator(
+    server: Option<&Server>,
+    read_key: impl Fn(&CancelToken) -> Result<Option<Secret>, Error> + Send + 'static,
+) -> Option<Translator> {
+    match server {
+        Some(server) => Some(server_translator(server, read_key)),
+        None => translate_daemon::translator(),
+    }
+}
+
+/// Reads the saved API key through the app's store thread (D087).
+fn app_key_reader(cx: &App) -> impl Fn(&CancelToken) -> Result<Option<Secret>, Error> + use<> {
+    let reader = crate::secrets::Reader::new(cx);
+    move |cancel| {
+        let mut reading = reader.get(SecretKey::TranslationServerKey);
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            match reading.try_recv() {
+                Ok(Some(Ok(secret))) => return Ok(secret),
+                // The read failed, or the store thread is gone.
+                Ok(Some(Err(_))) | Err(_) => return Err(Error::Server),
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+}
+
 /// A translator for `server`. Without a key saved for its address, nothing
 /// is read from the store. With one, the key is read each time the worker
-/// connects, through the store thread (D087), so a failed read is tried
-/// again with the next request, and it is sent only if it was saved for this
-/// address.
-fn server_translator(server: &Server, cx: &App) -> Translator {
+/// connects, so a failed read is tried again with the next request, and it is
+/// sent only if it was saved for this address.
+fn server_translator(
+    server: &Server,
+    read_key: impl Fn(&CancelToken) -> Result<Option<Secret>, Error> + Send + 'static,
+) -> Translator {
     let sends_key = server.sends_key();
     let Server { url, model, .. } = server.clone();
     if !sends_key {
@@ -756,20 +797,8 @@ fn server_translator(server: &Server, cx: &App) -> Translator {
             Ok(openai::OpenAiBackend::new(&url, model.clone(), None))
         });
     }
-    let reader = crate::secrets::Reader::new(cx);
     Translator::external(move |cancel| {
-        let mut reading = reader.get(SecretKey::TranslationServerKey);
-        let secret = loop {
-            if cancel.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            match reading.try_recv() {
-                Ok(Some(Ok(secret))) => break secret,
-                // The read failed, or the store thread is gone.
-                Ok(Some(Err(_))) | Err(_) => return Err(Error::Server),
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            }
-        };
+        let secret = read_key(cancel)?;
         let key = secret
             .as_ref()
             .and_then(|secret| key_for(secret, &url))
@@ -779,18 +808,11 @@ fn server_translator(server: &Server, cx: &App) -> Translator {
 }
 
 impl ChatWindow {
-    pub(crate) fn translation_directory() -> Option<PathBuf> {
-        cayenchat_storage::translation_model_directory().ok()
-    }
-
     /// The shared translator of every use, for the backend of the settings.
     pub(crate) fn shared_translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>> {
         let mut changes = None;
         let translator = self.translation.translator(|server| {
-            let translator = match server {
-                Some(server) => server_translator(server, cx),
-                None => Translator::new(Self::translation_directory()?),
-            };
+            let translator = backend_translator(server, app_key_reader(cx))?;
             // Whatever the use that loads, drops or falls back the model, the
             // settings window shows it: one notice from the worker instead
             // of one redraw per use.
@@ -906,8 +928,8 @@ impl ChatWindow {
     }
 
     fn refresh_translation_model(&mut self) -> Vec<ModelId> {
-        // A build without an engine has no model that counts as there.
-        let installed = if cayenchat_translate::engine_available() {
+        // Without the daemon no model counts as there.
+        let installed = if translate_daemon::available() {
             models_on_disk()
         } else {
             HashSet::new()
@@ -1328,5 +1350,75 @@ mod device_tests {
         assert_eq!(translator.device(), Device::Gpu);
         translations.set_device(TranslationDevice::Cpu);
         assert_eq!(translator.device(), Device::Cpu);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod retry_tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, mpsc};
+
+    use cayenchat_storage::TranslationDevice;
+    use cayenchat_translate::daemon::Client;
+    use cayenchat_translate::{CancelToken, ModelId, Request};
+
+    use super::{Translations, backend_translator};
+
+    /// The daemon keeps a GPU failure until it is told the user chose again,
+    /// also between "auto" and "GPU", which are the same device to it.
+    #[test]
+    fn choosing_the_device_again_asks_the_daemon_to_retry_the_gpu() {
+        let directory = crate::support::tempdir().unwrap();
+        let endpoint = directory.path().join("daemon.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        // Answers every request and tells which device it asked for.
+        let (asked, devices) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let mut header = String::new();
+                stream.read_line(&mut header).unwrap();
+                let fields: Vec<String> = header.trim_end().split(' ').map(Into::into).collect();
+                let mut body = vec![0; fields[6].parse().unwrap()];
+                stream.read_exact(&mut body).unwrap();
+                stream.get_mut().write_all(b"ok 1 cpu-fallback\ny").unwrap();
+                asked.send(fields[5].clone()).unwrap();
+            }
+        });
+        let client = Client::new(endpoint, "/nonexistent/cayenslated", directory.path());
+        crate::support::put_model(directory.path(), ModelId::default());
+        crate::translate_daemon::set_daemon(Some((Arc::new(client), directory.path().into())));
+        let mut translations = Translations::new();
+        translations.set_device(TranslationDevice::Auto);
+        let translator = translations
+            .translator(|server| backend_translator(server, |_| Ok(None)))
+            .unwrap();
+        let ask = || {
+            let (done, result) = mpsc::channel();
+            let request = Request {
+                text: "x".into(),
+                source: None,
+                target: None,
+                model: None,
+            };
+            translator
+                .submit(request, CancelToken::new(), move |translated| {
+                    let _ = done.send(translated);
+                })
+                .unwrap();
+            result.recv().unwrap().unwrap();
+            devices.recv().unwrap()
+        };
+        assert_eq!(ask(), "gpu-retry");
+        assert_eq!(ask(), "gpu");
+        translations.set_device(TranslationDevice::Gpu);
+        assert_eq!(ask(), "gpu-retry");
+        assert_eq!(ask(), "gpu");
+        translations.set_device(TranslationDevice::Cpu);
+        assert_eq!(ask(), "cpu");
+        translations.set_device(TranslationDevice::Auto);
+        assert_eq!(ask(), "gpu-retry");
+        crate::translate_daemon::set_daemon(None);
     }
 }

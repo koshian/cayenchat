@@ -12,7 +12,10 @@ ignored = ["native-theme-derive"]
 [package.metadata.deb]
 assets = [
   ["target/release/cayenchat", "usr/bin/", "755"],
-  # The dynamic backends of the same build (D121): the libraries the binary
+  # The translation daemon (D125, crates/cayenslated), beside the app, which
+  # starts it from there. package.yml builds both.
+  ["target/release/cayenslated", "usr/bin/", "755"],
+  # The dynamic backends of the same build (D121): the libraries the daemon
   # finds through its RPATH `../lib/cayenchat`, and the CPU modules with their
   # manifest in `backends` below them. Made by `scripts/backends/collect.sh` in
   # package.yml, not committed.
@@ -102,11 +105,11 @@ futures-util.workspace = true
 zeroize = "1"
 
 [features]
-# Local translation of received messages (#1162, experimental): builds the
-# llama.cpp engine, which needs CMake and a C++ compiler, and takes the
-# llama-cpp-rs git dependency (D098). Without it the app builds and runs
-# everywhere and the Experimental tab says the build has no translation engine.
-translation = ["cayenchat-translate/llama"]
+# Local translation (#1162) no longer needs a feature here: the app asks the
+# daemon `cayenslated` (D125), whose `llama` feature builds the engine. This
+# one does nothing and is kept because package.yml names it for every ref: a
+# ref from before the daemon still needs it (Test Build).
+translation = []
 # See cayenchat-storage's `test-build`; also marks the window title.
 test-build = ["cayenchat-storage/test-build"]
 # Measurement and GUI checks only: links to images.cayenchat.test are read

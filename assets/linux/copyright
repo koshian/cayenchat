@@ -7,14 +7,21 @@ Copyright: 2026 Sugano `Koshian' Yoshihisa(E)
 License: GPL-3.0-only AND MPL-2.0 AND Apache-2.0 AND MIT
  The binary combines the GPL-3.0-only front end (crates/ui), the MPL-2.0
  core crates (model, irc-core, storage, media, upload, app), GPUI and other
- dependencies under their own licenses. Test Build packages also link
- llama.cpp (MIT, Copyright The ggml authors) for the experimental
- translation feature.
+ dependencies under their own licenses.
  .
  The license texts are installed in this directory: LICENSE (GPL-3.0-only)
  and licenses/ (MPL-2.0, Apache-2.0 for GPUI, MPL-2.0 for the irc crate, ISC
  for Lucide icons, MIT for llama.cpp). THIRD_PARTY_NOTICES.md lists the third-party software
  and which file holds its license.
+
+Files: usr/bin/cayenslated usr/lib/cayenchat/*
+Copyright: 2026 Sugano `Koshian' Yoshihisa(E)
+ 2023-2026 The ggml authors
+License: MPL-2.0 AND MIT
+ The translation daemon (MPL-2.0, crates/cayenslated and crates/translate),
+ which links llama.cpp (MIT, Copyright The ggml authors) for the experimental
+ translation, and the llama.cpp libraries and backend modules it loads. Its
+ other dependencies are listed in THIRD_PARTY_LICENSES.html.
 
 Files: usr/share/cayenchat/locales/*
  usr/share/applications/cayenchat.desktop

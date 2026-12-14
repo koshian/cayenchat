@@ -23,15 +23,90 @@ use std::thread;
 use std::time::Duration;
 
 use crate::model::{ModelId, ModelStore};
-use crate::{CancelToken, Device, Error, IDLE_UNLOAD, MAX_QUEUED, Request, prompt};
+use crate::{CancelToken, Device, Error, IDLE_UNLOAD, MAX_QUEUED, Request, daemon, prompt};
 
 /// A loaded model that can translate. Dropped when it has been idle.
 pub(crate) trait Backend {
     fn translate(&mut self, request: &Request, cancel: &CancelToken) -> Result<String, Error>;
+
+    /// The answer as it is shown: character references the model wrote become
+    /// plain text, once (#1175). The daemon's answers already are.
+    fn clean(&self, text: String) -> String {
+        crate::entities::decode(&text)
+    }
+
+    /// Whether the model runs where [`Backend::translate`] does, so that
+    /// loading it says on which device. The daemon's is told by each answer
+    /// ([`Backend::ran`]).
+    fn runs_here(&self) -> bool {
+        true
+    }
+
+    /// Where the last answer ran, for a model that does not run here.
+    fn ran(&self) -> crate::daemon::Ran {
+        None
+    }
+
+    /// Whether the next [`Backend::translate`] is to try the GPU again for its
+    /// model: for a model that runs elsewhere, whose fallback is remembered
+    /// there.
+    fn retry_gpu(&mut self, _retry: bool) {}
+
+    /// Whether a retry request still needs to reach a backend after this job.
+    fn retry_gpu_pending(&self) -> bool {
+        true
+    }
+}
+
+/// [`Translator::daemon`]'s end of the daemon.
+struct Remote {
+    client: Arc<daemon::Client>,
+    device: Device,
+    retry_gpu: bool,
+    ran: daemon::Ran,
+}
+
+impl Backend for Remote {
+    fn translate(&mut self, request: &Request, cancel: &CancelToken) -> Result<String, Error> {
+        let translation = if self.retry_gpu && self.device == Device::Gpu {
+            let mut consumed = false;
+            let result = self
+                .client
+                .translate_retrying_gpu(request, cancel, &mut consumed);
+            if consumed {
+                self.retry_gpu = false;
+            }
+            result?
+        } else {
+            self.client.translate(request, self.device, cancel)?
+        };
+        self.ran = translation.device;
+        Ok(translation.text)
+    }
+
+    fn clean(&self, text: String) -> String {
+        text
+    }
+
+    fn runs_here(&self) -> bool {
+        false
+    }
+
+    fn ran(&self) -> daemon::Ran {
+        self.ran
+    }
+
+    fn retry_gpu(&mut self, retry: bool) {
+        self.retry_gpu = retry;
+    }
+
+    fn retry_gpu_pending(&self) -> bool {
+        self.retry_gpu
+    }
 }
 
 /// Loads a model on a device and says which one it ended up on.
-type Loader =
+pub(crate) type Loader =
     Box<dyn Fn(ModelId, Device, &CancelToken) -> Result<(Box<dyn Backend>, Device), Error> + Send>;
 
 /// Loads with `load` on `device`. A GPU that cannot be used (an
@@ -65,6 +140,9 @@ struct Job {
     /// The device this request asks for, chosen when the thread takes it up;
     /// `None` keeps the one chosen.
     device: Option<Device>,
+    /// Whether it tries the GPU again for its model, also set when the thread
+    /// takes it up ([`Translator::retry_gpu`]).
+    retry_gpu: bool,
 }
 
 #[derive(Default)]
@@ -84,6 +162,9 @@ struct Queue {
     /// Models whose GPU load failed since `device` was last chosen: they load
     /// on the CPU without trying the GPU again.
     gpu_failed: Vec<ModelId>,
+    /// Models whose next request asks the backend to try the GPU again
+    /// ([`Translator::retry_gpu`]).
+    retry_gpu: Vec<ModelId>,
 }
 
 impl Queue {
@@ -183,10 +264,11 @@ pub struct Translator {
     // spawned leaves it here for the next request.
     loader: Arc<Mutex<Option<(Loader, Duration)>>>,
     /// The process's place for a model in memory; `None` for a backend that
-    /// holds no model (an external server, [`Translator::external`]): every
-    /// request goes to it whatever model it names, and releasing a model
-    /// touches none of them.
+    /// holds none in this process (the daemon, an external server).
     slot: Option<&'static Slot>,
+    /// An external server ([`Translator::external`]): every request goes to it
+    /// whatever model it names, and releasing a model touches none of them.
+    external: bool,
     /// Starts the thread; the system's, except in a test that makes it fail.
     spawn: fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
 }
@@ -263,11 +345,32 @@ impl Translator {
         let loader: Loader = Box::new(move |_, device, cancel| {
             connect(cancel).map(|backend| (Box::new(backend) as Box<dyn Backend>, device))
         });
-        Self::build(None, loader, IDLE_UNLOAD, None)
+        let mut translator = Self::build(None, loader, IDLE_UNLOAD, None);
+        translator.external = true;
+        translator
+    }
+
+    /// A translator that asks the shared daemon (D125) to translate with the
+    /// models in `directory`, so that no model is loaded in this process.
+    /// The same queue and cancellation as the others; the device chosen goes
+    /// with each request, and [`Translator::device_in_use`] is what the last
+    /// answer said. [`Translator::release`] stops this translator's requests
+    /// only; the daemon's model is let go by [`daemon::Client::release`].
+    pub fn daemon(client: Arc<daemon::Client>, directory: impl Into<PathBuf>) -> Self {
+        let loader: Loader = Box::new(move |_, device, _| {
+            let remote = Remote {
+                client: client.clone(),
+                device,
+                retry_gpu: false,
+                ran: None,
+            };
+            Ok((Box::new(remote) as Box<dyn Backend>, device))
+        });
+        Self::build(Some(directory.into()), loader, IDLE_UNLOAD, None)
     }
 
     #[cfg(test)]
-    fn with_loader(loader: Loader, idle: Duration) -> Self {
+    pub(crate) fn with_loader(loader: Loader, idle: Duration) -> Self {
         Self::build(None, loader, idle, Some(Box::leak(Box::new(Slot::new()))))
     }
 
@@ -287,6 +390,7 @@ impl Translator {
             directory,
             loader: Arc::new(Mutex::new(Some((loader, idle)))),
             slot,
+            external: false,
             spawn: spawn_thread,
         }
     }
@@ -297,6 +401,14 @@ impl Translator {
     pub fn set_device(&self, device: Device) {
         let mut queue = self.shared.queue.lock().unwrap();
         self.shared.choose_device(&mut queue, device);
+    }
+
+    /// For a [`Translator::daemon`], where the daemon remembers that a model's
+    /// GPU load failed: the next request for each model asks it to try the GPU
+    /// again, if a GPU is chosen then. For when the user chooses the device,
+    /// not for every translator.
+    pub fn retry_gpu(&self) {
+        self.shared.queue.lock().unwrap().retry_gpu = ModelId::ALL.to_vec();
     }
 
     /// The device chosen with [`Translator::set_device`].
@@ -345,7 +457,7 @@ impl Translator {
     /// An external translator holds no model file: nothing is cancelled and
     /// `done` is called at once.
     pub fn release_then(&self, model: ModelId, done: impl FnOnce() + Send + 'static) {
-        if self.slot.is_none() {
+        if self.external {
             done();
             return;
         }
@@ -384,37 +496,41 @@ impl Translator {
         cancel: CancelToken,
         done: impl FnOnce(Result<String, Error>) + Send + 'static,
     ) -> Result<(), Error> {
-        self.enqueue(request, None, cancel, Box::new(done))
+        self.enqueue(request, None, false, cancel, Box::new(done))
     }
 
     /// Like [`Translator::submit`] for a request with a device of its own (the
     /// daemon's): it is chosen as by [`Translator::set_device`], if it is
     /// another one, when the thread takes the request up, so a refused or
-    /// waiting request changes nothing for the running one.
+    /// waiting request changes nothing for the running one. With `retry_gpu`,
+    /// a model whose GPU load failed tries the GPU again.
     pub(crate) fn submit_on(
         &self,
         device: Device,
+        retry_gpu: bool,
         request: Request,
         cancel: CancelToken,
         done: impl FnOnce(Result<String, Error>) + Send + 'static,
     ) -> Result<(), Error> {
-        self.enqueue(request, Some(device), cancel, Box::new(done))
+        self.enqueue(request, Some(device), retry_gpu, cancel, Box::new(done))
     }
 
     fn enqueue(
         &self,
         mut request: Request,
         device: Option<Device>,
+        retry_gpu: bool,
         cancel: CancelToken,
         done: Done,
     ) -> Result<(), Error> {
-        if self.slot.is_none() {
+        if self.external {
             // One server for every use: a model named by a use must not make
             // the worker drop and connect the backend again.
             request.model = None;
         }
         if let Some(directory) = &self.directory {
-            if !crate::engine_available() {
+            // A model that runs in this process needs the engine here.
+            if self.slot.is_some() && !crate::engine_available() {
                 return Err(Error::Unavailable);
             }
             let model = request.model.unwrap_or_default();
@@ -435,6 +551,7 @@ impl Translator {
             cancel,
             done,
             device,
+            retry_gpu,
         });
         if !queue.started {
             queue.started = true;
@@ -529,16 +646,21 @@ fn run(shared: &Shared, loader: Loader, idle: Duration, slot: Option<&'static Sl
                         std::mem::take(&mut queue.release),
                     );
                 }
-                if let Some(job) = queue.jobs.pop_front() {
+                if let Some(mut job) = queue.jobs.pop_front() {
+                    let model = job.request.model.unwrap_or_default();
                     if let Some(chosen) = job.device
-                        && chosen != queue.device
                         && !job.cancel.is_cancelled()
                     {
-                        shared.choose_device(&mut queue, chosen);
+                        if chosen != queue.device {
+                            shared.choose_device(&mut queue, chosen);
+                        } else if job.retry_gpu {
+                            // This model only: the others keep what is known.
+                            queue.gpu_failed.retain(|failed| *failed != model);
+                        }
                     }
-                    let model = job.request.model.unwrap_or_default();
                     let device = queue.device_for(model);
                     let device_revision = queue.device_revision;
+                    job.retry_gpu |= take(&mut queue.retry_gpu, model);
                     queue.running = Some((model, job.cancel.clone()));
                     break (Some(job), device, device_revision, Vec::new());
                 }
@@ -580,9 +702,31 @@ fn run(shared: &Shared, loader: Loader, idle: Duration, slot: Option<&'static Sl
                 slot,
             )
         };
-        shared.queue.lock().unwrap().running = None;
+        {
+            let mut queue = shared.queue.lock().unwrap();
+            queue.running = None;
+            // A request that failed may never have reached the backend: the
+            // next one asks again.
+            let model = job.request.model.unwrap_or_default();
+            if job.retry_gpu
+                && result.is_err()
+                && backend
+                    .as_ref()
+                    .is_none_or(|loaded| loaded.backend.retry_gpu_pending())
+                && !queue.retry_gpu.contains(&model)
+            {
+                queue.retry_gpu.push(model);
+            }
+        }
         (job.done)(result);
     }
+}
+
+/// Removes `model` from `models`; whether it was there.
+fn take(models: &mut Vec<ModelId>, model: ModelId) -> bool {
+    let before = models.len();
+    models.retain(|other| *other != model);
+    models.len() != before
 }
 
 /// The model in memory, which one it is and the device it runs on.
@@ -610,6 +754,23 @@ impl<'a> Active<'a> {
         }
         shared.notify_changed();
         Self(shared)
+    }
+
+    /// For a model that runs elsewhere: nothing is known until it says.
+    fn elsewhere(shared: &'a Shared) -> Self {
+        Self(shared)
+    }
+
+    /// Notes what an answer said about where `model` ran.
+    fn told(&self, model: ModelId, ran: daemon::Ran) {
+        let Some((device, fell_back)) = ran else {
+            return;
+        };
+        let now = Some((model, device, fell_back));
+        let before = std::mem::replace(&mut *self.0.active.lock().unwrap(), now);
+        if before != now {
+            self.0.notify_changed();
+        }
     }
 }
 
@@ -661,11 +822,16 @@ fn translate<'a>(
                 queue.gpu_failed.push(model);
             }
         }
+        let activity = if loaded.runs_here() {
+            Active::new(shared, model, active)
+        } else {
+            Active::elsewhere(shared)
+        };
         *backend = Some(Loaded {
             model,
             device: active,
             backend: loaded,
-            _active: Active::new(shared, model, active),
+            _active: activity,
             _slot: slot,
         });
     }
@@ -673,6 +839,7 @@ fn translate<'a>(
     // request, down; the model is dropped and loaded again next time.
     let mut result = {
         let loaded = &mut backend.as_mut().expect("loaded above").backend;
+        loaded.retry_gpu(job.retry_gpu);
         catch_unwind(AssertUnwindSafe(|| {
             loaded.translate(&job.request, &job.cancel)
         }))
@@ -722,9 +889,12 @@ fn translate<'a>(
     }
     match result {
         // The one place every translation passes (received messages,
-        // translate and send, the window): character references the model
-        // wrote become plain text, once (#1175).
-        Ok(result) => result.map(|text| crate::entities::decode(&text)),
+        // translate and send, the window).
+        Ok(result) => {
+            let loaded = backend.as_ref().expect("loaded above");
+            loaded._active.told(model, loaded.backend.ran());
+            result.map(|text| loaded.backend.clean(text))
+        }
         Err(_) => {
             *backend = None;
             Err(Error::Engine("the engine stopped unexpectedly".into()))

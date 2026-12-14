@@ -307,10 +307,12 @@ settings also show the device the loaded model actually runs on, D122, #1468).
 `cayenslated` (`crates/cayenslated`, MPL-2.0, feature `llama`) is the on-demand
 translation daemon of D125, one per user: a thin executable over `daemon`,
 which serves a `Translator` over the `ipc` transport at a destination of its
-own and holds the client that starts it when needed. Not used yet (D125): the
-app and `cayenslate translate` will ask it, `ui` will stop linking llama.cpp,
-and `cayenslate panel` stays on the app's socket. The rest of this section
-describes what the app does now.
+own and holds the client that starts it when needed. The local model runs only
+there: the app and `cayenslate` use `Translator::daemon`, the same worker,
+queue and cancellation, whose backend sends each request with the chosen device
+(`ui`: `translate_daemon.rs` finds the executable beside its own and holds the
+one client). `ui` does not link llama.cpp. `cayenslate --panel` stays on the
+app's socket.
 
 Local translation of messages (#1162, D098), without GPUI or IRC types
 (MPL-2.0): the PFML3 prompt as segments (`prompt`), the model file and its
@@ -323,8 +325,9 @@ process's download, #1195, #1534; a verified file gets its name only from
 result, #1232), and
 `Translator`, one background thread with a bounded queue that loads the model
 for the first request and drops it when idle. The llama.cpp engine is behind
-the `llama` feature (the `ui` crate's `translation` feature); without it
-`Translator::submit` refuses with `Error::Unavailable`. Requests name source
+the `llama` feature (`cayenslated`'s feature of that name); without it
+`Translator::submit` of a model in the process refuses with
+`Error::Unavailable`, as the daemon then answers. Requests name source
 and target (each `Option<Language>`; `None` is the model's own omission:
 detect, and Japanese/English switching, D100) among the 53 languages of the
 model card, and carry a `CancelToken`. The `ui` crate keeps what is shown
@@ -338,7 +341,8 @@ D102): a Unix socket or Windows named pipe reachable by the owner only, one
 request and one answer per connection, a `Handler` trait that the `ui` crate
 implements (`translate_ipc.rs`, which hands each command to the chat window
 and answers from the same `Translator`). `cli.rs` is `cayenchat translate` /
-`cayenslate`, a client of that door that starts no GUI; `cli_link.rs` makes the
+`cayenslate`, which starts no GUI: it translates through the daemon or the
+external server itself and uses that door for `--panel`; `cli_link.rs` makes the
 macOS `cayenslate` link. `copy_helper.rs` (with `copy_helper/macos.rs` and
 `copy_helper/windows.rs`) is `cayenchat copy-helper`, the clipboard watcher the
 app starts as a child process (#1179, D102): the clipboard of each system is a

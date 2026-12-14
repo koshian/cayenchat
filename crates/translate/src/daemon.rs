@@ -6,13 +6,15 @@
 //! and the one-request-per-connection framing of [`crate::ipc`]:
 //!
 //! ```text
-//! cayenslated/1 translate <source|-> <target|-> <model> <cpu|gpu> <bytes>\n<text>
+//! cayenslated/1 translate <source|-> <target|-> <model> <cpu|gpu|gpu-retry> <bytes>\n<text>
 //! cayenslated/1 release <model>\n
 //! ok <bytes>[ <cpu|gpu|cpu-fallback>]\n<text>
 //! err <reason> <bytes>\n<message>
 //! ```
 //!
 //! It reads no settings: each request names its model, languages and device.
+//! `gpu-retry` is `gpu` for a model whose GPU load failed before: it is tried
+//! again, after the user chose the device.
 //! Closing the connection cancels that request only. `release` lets go of a
 //! model before its file is deleted, cancelling the requests for it from every
 //! client. Nothing here writes a text anywhere.
@@ -64,6 +66,9 @@ fn device_code(device: Device) -> &'static str {
     }
 }
 
+/// [`Device::Gpu`], trying the GPU again for the model of the request.
+const GPU_RETRY: &str = "gpu-retry";
+
 /// The device a translation ran on, as [`Translator::device_in_use`] says it:
 /// the device and whether it is the CPU because the GPU failed.
 pub type Ran = Option<(Device, bool)>;
@@ -91,17 +96,32 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn translate(&self, request: Request, device: Device, peer: &Peer) -> Result<Answer, Reason> {
+    fn translate(
+        &self,
+        request: Request,
+        device: Device,
+        retry_gpu: bool,
+        peer: &Peer,
+    ) -> Result<Answer, Reason> {
         let cancel = CancelToken::new();
         let (done, result) = mpsc::channel();
         let translator = Arc::downgrade(&self.translator);
         self.translator
-            .submit_on(device, request, cancel.clone(), move |translated| {
-                // On the worker, before it can load another model.
-                let ran = translator.upgrade().and_then(|t| t.device_in_use());
-                let _ = done.send((translated, ran));
-            })
-            .map_err(|error| Reason::from(&error))?;
+            .submit_on(
+                device,
+                retry_gpu,
+                request,
+                cancel.clone(),
+                move |translated| {
+                    // On the worker, before it can load another model.
+                    let ran = translator.upgrade().and_then(|t| t.device_in_use());
+                    let _ = done.send((translated, ran));
+                },
+            )
+            .map_err(|error| match error {
+                Error::Engine(_) => Reason::WorkerStart,
+                error => Reason::from(&error),
+            })?;
         loop {
             match result.recv_timeout(PEER_POLL) {
                 Ok((translated, ran)) => {
@@ -150,9 +170,10 @@ impl Service for Daemon {
                 None => Err(Reason::BadInput),
             }),
             [PROTOCOL, "translate", source, target, model, device, length] => {
-                let device = match device {
-                    "cpu" => Device::Cpu,
-                    "gpu" => Device::Gpu,
+                let (device, retry_gpu) = match device {
+                    "cpu" => (Device::Cpu, false),
+                    "gpu" => (Device::Gpu, false),
+                    GPU_RETRY => (Device::Gpu, true),
                     _ => return Ok(Err(Reason::BadInput)),
                 };
                 let (Ok(source), Ok(target), Some(model), Ok(length)) = (
@@ -178,7 +199,7 @@ impl Service for Daemon {
                     model: Some(model),
                 };
                 Ok(Ok(Box::new(move |peer: &Peer| {
-                    self.translate(request, device, peer)
+                    self.translate(request, device, retry_gpu, peer)
                 })))
             }
             _ => Ok(Err(Reason::BadInput)),
@@ -333,6 +354,27 @@ impl Client {
         device: Device,
         cancel: &CancelToken,
     ) -> Result<Translation, Error> {
+        self.ask(request, device_code(device), cancel, None)
+    }
+
+    /// [`Client::translate`] on a GPU, asking the daemon to try it again for
+    /// the model even if its GPU load failed before.
+    pub(crate) fn translate_retrying_gpu(
+        &self,
+        request: &Request,
+        cancel: &CancelToken,
+        consumed: &mut bool,
+    ) -> Result<Translation, Error> {
+        self.ask(request, GPU_RETRY, cancel, Some(consumed))
+    }
+
+    fn ask(
+        &self,
+        request: &Request,
+        device: &str,
+        cancel: &CancelToken,
+        consumed: Option<&mut bool>,
+    ) -> Result<Translation, Error> {
         // Refused here rather than by a daemon started for it.
         if request.text.is_empty() || request.text.len() > MAX_INPUT_BYTES {
             return Err(Error::BadInput);
@@ -343,7 +385,7 @@ impl Client {
             code(request.source),
             code(request.target),
             request.model.unwrap_or_default().code(),
-            device_code(device),
+            device,
             request.text.len()
         )
         .into_bytes();
@@ -354,7 +396,7 @@ impl Client {
             Err(error) if not_running(&error) => self.start(epoch, cancel)?,
             Err(error) => return Err(unreachable_daemon(&error)),
         };
-        let received = self.call(stream, &message, epoch, cancel)?;
+        let received = self.call(stream, &message, epoch, cancel, consumed)?;
         Ok(Translation {
             device: received.tag.as_deref().and_then(ran_from_code),
             text: received.text,
@@ -387,7 +429,7 @@ impl Client {
             thread::sleep(PEER_POLL);
         };
         let message = format!("{PROTOCOL} release {}\n", model.code());
-        self.call(stream, message.as_bytes(), epoch, &CancelToken::new())
+        self.call(stream, message.as_bytes(), epoch, &CancelToken::new(), None)
             .map(drop)
     }
 
@@ -405,6 +447,7 @@ impl Client {
         message: &[u8],
         epoch: u64,
         cancel: &CancelToken,
+        mut consumed: Option<&mut bool>,
     ) -> Result<ipc::Received, Error> {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -417,10 +460,20 @@ impl Client {
         let mut starts = self.starts();
         match result {
             Ok(received) => {
+                if let Some(consumed) = consumed.as_deref_mut() {
+                    *consumed = true;
+                }
                 starts.succeeded();
                 Ok(received)
             }
             Err(ClientError::Refused(reason)) => {
+                if matches!(
+                    reason,
+                    Reason::Engine | Reason::Cancelled | Reason::ModelDamaged | Reason::Server
+                ) && let Some(consumed) = consumed
+                {
+                    *consumed = true;
+                }
                 starts.succeeded();
                 Err(refusal(reason))
             }
@@ -523,6 +576,11 @@ impl Client {
         {
             command.current_dir(directory);
         }
+        // Windows hands every inheritable handle to the daemon, also this
+        // process's own output: a pipe it is read through would stay open
+        // until the daemon exits (`cayenslate` in a pipeline).
+        #[cfg(windows)]
+        keep_standard_handles();
         // The daemon serves other clients too: what ends or interrupts this
         // one's process group or console must not reach it.
         #[cfg(unix)]
@@ -539,6 +597,28 @@ impl Client {
             command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
         }
         command.spawn()
+    }
+}
+
+/// Stops children from inheriting this process's standard handles. A child
+/// that is to use them is given duplicates by the standard library.
+#[cfg(windows)]
+fn keep_standard_handles() {
+    use windows_sys::Win32::Foundation::{
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: the flag of a handle this process owns is changed; a
+        // missing or closed one is refused by the call.
+        unsafe {
+            let handle = GetStdHandle(which);
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
     }
 }
 
@@ -577,7 +657,7 @@ fn refusal(reason: Reason) -> Error {
         Reason::Cancelled => Error::Cancelled,
         Reason::ModelDamaged => Error::ModelDamaged,
         Reason::Server => Error::Server,
-        Reason::Engine | Reason::Disabled => {
+        Reason::Engine | Reason::Disabled | Reason::WorkerStart => {
             Error::Engine("the translation daemon could not translate".into())
         }
     }
