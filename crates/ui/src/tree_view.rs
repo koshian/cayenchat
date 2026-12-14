@@ -1,0 +1,1032 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The channel tree, a view of its own (#1508).
+//!
+//! It owns what only the tree needs: the list and its scroll position, the
+//! guides of a channel drag and the group name field. Selecting, moving and
+//! grouping go to the [`ChatWindow`] as app commands; which headings are
+//! folded is saved state and stays there too.
+//!
+//! Everything a row shows of the window's state is copied into [`TreeData`]
+//! and the rows are drawn from that copy alone. The tree observes the window
+//! and redraws only when the copy differs, so a new input of a row belongs in
+//! [`TreeData`] and needs no call where it changes.
+
+use super::*;
+use channel_groups::{GroupEditTarget, highlight_icon, tree_icon};
+
+/// Keys of the tree's rows (`LogList::sync_unordered`): a server's rows have
+/// its position in the high half, a group's rows carry these bits.
+const GROUP_KEY: u64 = 1 << 63;
+const GROUP_CHANNEL_KEY: u64 = 1 << 62;
+const NEW_GROUP_KEY: u64 = 1 << 40;
+
+/// A row of the channel tree.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum TreeRow {
+    /// With the marks of the conversations listed under it, which a
+    /// collapsed heading shows.
+    Server(NetworkId, HeadingMarks),
+    /// The heading of a group (D075).
+    /// With the marks of its channels, which a collapsed heading shows.
+    Group(GroupId, HeadingMarks),
+    /// The row where the name of a group being created is typed.
+    NewGroup,
+    /// The conversation and its position within its server's channels (D009).
+    Channel(ConversationId, usize),
+}
+
+/// What a row shows besides what its [`TreeRow`] says.
+#[derive(Clone, PartialEq)]
+enum RowLook {
+    Server {
+        label: String,
+        status: Option<ConnectionStatus>,
+        status_tip: SharedString,
+        collapsed: bool,
+    },
+    Group {
+        name: String,
+        collapsed: bool,
+    },
+    NewGroup,
+    Channel {
+        /// As received; neutralized where it is drawn.
+        name: String,
+        network: NetworkId,
+        private: bool,
+        /// The server's name, shown after a channel listed in a group.
+        server_label: Option<String>,
+        unread: bool,
+        highlighted: bool,
+        joined: bool,
+    },
+}
+
+/// The window state the tree shows (see the module documentation).
+#[derive(Default, PartialEq)]
+pub(crate) struct TreeData {
+    pub(crate) rows: Vec<TreeRow>,
+    /// One per row.
+    looks: Vec<RowLook>,
+    /// One per row, for [`LogList::sync_unordered`].
+    keys: Vec<u64>,
+    /// Where each channel is listed, folded away or not.
+    parents: HashMap<ConversationId, Parent>,
+    selection: Option<Selection>,
+    font: String,
+    font_size: u16,
+}
+
+impl TreeData {
+    /// `naming_new_group` adds the row where a new group is named.
+    fn of(chat: &ChatWindow, naming_new_group: bool, cx: &App) -> Self {
+        let state = &chat.state;
+        let selection = state.selection();
+        let fonts = chat.appearance.fonts(theme::current(cx).dark);
+        let mut data = Self {
+            selection: Some(selection),
+            font: fonts.channel_tree_font.clone(),
+            font_size: fonts.channel_tree_font_size,
+            ..Self::default()
+        };
+        // One order for the rows, the shortcuts and the drag guides (D075):
+        // the groups first, then each server with what is left under it.
+        let display = state.display_tree();
+        let conversations: HashMap<ConversationId, _> =
+            state.conversations().iter().map(|c| (c.id, c)).collect();
+        let networks: HashMap<NetworkId, _> = state.networks().iter().map(|n| (n.id, n)).collect();
+        let labels: HashMap<NetworkId, String> = state
+            .networks()
+            .iter()
+            .map(|network| (network.id, chat.network_label(network)))
+            .collect();
+        let channel = |id: ConversationId, grouped: bool| {
+            let conversation = conversations.get(&id)?;
+            Some(RowLook::Channel {
+                name: conversation.name.clone(),
+                network: conversation.network,
+                private: conversation.is_private(),
+                // Channels of one name on several servers are told apart by
+                // the server shown after the name.
+                server_label: grouped.then(|| {
+                    labels
+                        .get(&conversation.network)
+                        .cloned()
+                        .unwrap_or_default()
+                }),
+                unread: state.is_unread(id),
+                highlighted: state.is_highlighted(id),
+                joined: state.is_active_channel(id),
+            })
+        };
+        for (group, children) in &display.groups {
+            let marks = state.heading_marks(children);
+            let Some(shown) = state.group(*group) else {
+                continue;
+            };
+            let collapsed = shown.collapsed;
+            data.push(
+                TreeRow::Group(*group, marks),
+                RowLook::Group {
+                    name: shown.name.clone(),
+                    collapsed,
+                },
+                GROUP_KEY | u64::from(group.0),
+            );
+            for (position, id) in children.iter().enumerate() {
+                data.parents.insert(*id, Parent::Group(*group));
+                // A collapsed group still shows the selected channel.
+                if collapsed && selection != Selection::Channel(*id) {
+                    continue;
+                }
+                if let Some(look) = channel(*id, true) {
+                    data.push(
+                        TreeRow::Channel(*id, position),
+                        look,
+                        GROUP_CHANNEL_KEY | (u64::from(id.0) + 1),
+                    );
+                }
+            }
+        }
+        if naming_new_group {
+            data.push(
+                TreeRow::NewGroup,
+                RowLook::NewGroup,
+                GROUP_KEY | NEW_GROUP_KEY,
+            );
+        }
+        for (index, (network, children)) in display.servers.iter().enumerate() {
+            let base = (index as u64) << 32;
+            // Only what is listed under the server counts; channels moved
+            // into a group show their unread on the group heading.
+            let marks = state.heading_marks(children);
+            let collapsed = chat.server_collapsed(*network);
+            // Every server shows its state, also before any connection.
+            let status = state.status(*network);
+            if networks.contains_key(network) {
+                data.push(
+                    TreeRow::Server(*network, marks),
+                    RowLook::Server {
+                        label: labels.get(network).cloned().unwrap_or_default(),
+                        status: status.cloned(),
+                        status_tip: match status {
+                            None => chat.i18n.text(Key::StatusNotConnected).into(),
+                            status => chat.status_text(status).into(),
+                        },
+                        collapsed,
+                    },
+                    base,
+                );
+            }
+            for (position, id) in children.iter().enumerate() {
+                data.parents.insert(*id, Parent::Server(*network));
+                // A folded server still shows the selected channel.
+                if collapsed && selection != Selection::Channel(*id) {
+                    continue;
+                }
+                if let Some(look) = channel(*id, false) {
+                    // Private conversations follow the network's channels;
+                    // the bit keeps keys ascending in that order.
+                    let private = if conversations[id].is_private() {
+                        1 << 31
+                    } else {
+                        0
+                    };
+                    data.push(
+                        TreeRow::Channel(*id, position),
+                        look,
+                        base | private | (u64::from(id.0) + 1),
+                    );
+                }
+            }
+        }
+        data
+    }
+
+    fn push(&mut self, row: TreeRow, look: RowLook, key: u64) {
+        self.rows.push(row);
+        self.looks.push(look);
+        self.keys.push(key);
+    }
+
+    /// The row the selection is on.
+    fn selected_row(&self) -> Option<usize> {
+        let selection = self.selection?;
+        self.rows.iter().position(|row| match *row {
+            TreeRow::Server(id, _) => selection == Selection::Server(id),
+            TreeRow::Channel(id, _) => selection == Selection::Channel(id),
+            TreeRow::Group(..) | TreeRow::NewGroup => false,
+        })
+    }
+}
+
+/// The name field in the tree: a new group's row, or a renamed heading.
+pub(crate) struct GroupEdit {
+    pub(crate) target: GroupEditTarget,
+    pub(crate) input: Entity<TextInput>,
+    /// Leaving the field cancels the edit.
+    _blur: Subscription,
+}
+
+/// A heading a dragged channel would be dropped on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadingTarget {
+    Group(GroupId),
+    Server(NetworkId),
+}
+
+/// What a drag in the channel tree carries: the conversation and the place
+/// it may be dropped (same server, same kind).
+pub(crate) fn shortcut_digit(index: usize) -> Option<char> {
+    "1234567890".chars().nth(index)
+}
+
+/// Whether the insertion line of a drop on the channel at `index` of its
+/// server goes above the row: the dragged channel comes from below it. Both
+/// positions are within the server, as the move itself is. `None` when the
+/// dragged channel has no row.
+pub(crate) fn drop_line_on_top(
+    rows: &[TreeRow],
+    dragged: ConversationId,
+    index: usize,
+) -> Option<bool> {
+    rows.iter().find_map(|row| match *row {
+        TreeRow::Channel(id, from) if id == dragged => Some(from > index),
+        _ => None,
+    })
+}
+
+/// The command of a list key, and whether it activates the row (which hands
+/// the keyboard back to the draft).
+pub(crate) struct KeyCommand {
+    pub(crate) command: Command<'static>,
+    pub(crate) activate: bool,
+}
+
+/// The tree of servers, groups and conversations.
+pub(crate) struct ChannelTree {
+    chat: WeakEntity<ChatWindow>,
+    pub(crate) list: LogList,
+    /// What the last draw showed.
+    pub(crate) data: TreeData,
+    /// The selection the tree last scrolled to; a different one is revealed.
+    revealed: Option<Selection>,
+    /// The reveal waits for the rows up to the selection to be laid out.
+    pub(crate) reveal_pending: bool,
+    /// The group name field was just opened; its row is scrolled into view.
+    pub(crate) group_edit_reveal: bool,
+    /// The name field of a group being created or renamed.
+    pub(crate) group_edit: Option<GroupEdit>,
+    /// The channel being dragged, while its numbers are shown.
+    dragging_channel: Option<ConversationId>,
+    /// The channel row under the pointer during that drag.
+    drop_target: Option<ConversationId>,
+    /// Whether the pointer is in the lower half of that row.
+    drop_lower: bool,
+    /// The group or server heading under the pointer during that drag.
+    drop_heading: Option<HeadingTarget>,
+    _chat_changed: Subscription,
+}
+
+impl ChannelTree {
+    pub(crate) fn new(chat: &Entity<ChatWindow>, cx: &mut Context<Self>) -> Self {
+        Self {
+            chat: chat.downgrade(),
+            list: LogList::new_top(),
+            data: TreeData::default(),
+            revealed: None,
+            reveal_pending: false,
+            group_edit_reveal: false,
+            group_edit: None,
+            dragging_channel: None,
+            drop_target: None,
+            drop_lower: false,
+            drop_heading: None,
+            _chat_changed: cx.observe(chat, |tree, chat, cx| {
+                if tree.data != TreeData::of(chat.read(cx), tree.naming_new_group(), cx) {
+                    cx.notify();
+                }
+            }),
+        }
+    }
+
+    fn naming_new_group(&self) -> bool {
+        self.group_edit
+            .as_ref()
+            .is_some_and(|edit| matches!(edit.target, GroupEditTarget::New(_)))
+    }
+
+    pub(crate) fn group_edit_focused(&self, window: &Window, cx: &App) -> bool {
+        self.group_edit
+            .as_ref()
+            .is_some_and(|edit| edit.input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    pub(crate) fn group_edit_snapshot(&self, cx: &App) -> Option<(GroupEditTarget, String, bool)> {
+        self.group_edit.as_ref().map(|edit| {
+            (
+                edit.target,
+                edit.input.read(cx).text().to_owned(),
+                edit.input.read(cx).is_composing(),
+            )
+        })
+    }
+
+    pub(crate) fn group_edit_composing(&self, cx: &App) -> bool {
+        self.group_edit
+            .as_ref()
+            .is_some_and(|edit| edit.input.read(cx).is_composing())
+    }
+
+    /// Opens the name field and gives it the keyboard.
+    pub(crate) fn begin_group_edit(
+        &mut self,
+        target: GroupEditTarget,
+        initial: &str,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| TextInput::new_field(placeholder, initial, false, cx));
+        input.update(cx, |input, cx| input.select_everything(cx));
+        let handle = input.focus_handle(cx);
+        let blur = cx.on_blur(&handle, window, |tree, _, cx| {
+            tree.end_group_edit(cx);
+        });
+        self.group_edit = Some(GroupEdit {
+            target,
+            input,
+            _blur: blur,
+        });
+        window.focus(&handle, cx);
+        self.group_edit_reveal = true;
+        cx.notify();
+    }
+
+    /// Closes the name field; whether it was open.
+    pub(crate) fn end_group_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        let open = self.group_edit.take().is_some();
+        if open {
+            cx.notify();
+        }
+        open
+    }
+
+    /// What a list key does with the rows last drawn: `None` when the key
+    /// selects nothing.
+    pub(crate) fn key_command(&self, key: list_keys::ListKey) -> Option<KeyCommand> {
+        use list_keys::ListKey;
+        let rows = &self.data.rows;
+        let current = self.data.selected_row();
+        let target = match (key, current) {
+            // A channel's parent is its server; one shown in a group has no
+            // selectable parent row.
+            (ListKey::Parent, Some(at)) => rows[..at]
+                .iter()
+                .rposition(|row| !matches!(row, TreeRow::Channel(..)))
+                .filter(|&parent| matches!(rows[parent], TreeRow::Server(..)))
+                .filter(|_| matches!(rows[at], TreeRow::Channel(..))),
+            (ListKey::Child, Some(at)) => (at + 1 < rows.len()
+                && matches!(rows[at], TreeRow::Server(..))
+                && matches!(rows[at + 1], TreeRow::Channel(..)))
+            .then_some(at + 1),
+            (ListKey::Activate, at) => at,
+            (ListKey::Parent | ListKey::Child, None) => None,
+            _ => {
+                let page =
+                    (f32::from(self.list.state.viewport_bounds().size.height) / 22.) as usize;
+                list_keys::target(current, rows.len(), key, page)
+            }
+        };
+        // Group headings are not selectable: the movement goes on to the
+        // next row that is, in the direction of the key.
+        let forward = matches!(key, ListKey::Next | ListKey::PageDown | ListKey::Last);
+        let selectable = |row: &TreeRow| matches!(row, TreeRow::Server(..) | TreeRow::Channel(..));
+        let at = target.and_then(|at| match key {
+            ListKey::Activate => Some(at),
+            _ if forward => (at..rows.len()).find(|&i| selectable(&rows[i])),
+            _ => (0..=at).rev().find(|&i| selectable(&rows[i])),
+        })?;
+        let command = match *rows.get(at)? {
+            TreeRow::Server(id, _) => Command::SelectServer(id),
+            TreeRow::Channel(id, _) => Command::SelectChannel(id),
+            TreeRow::Group(..) | TreeRow::NewGroup => return None,
+        };
+        Some(KeyCommand {
+            command,
+            activate: key == ListKey::Activate,
+        })
+    }
+
+    /// Ends the guides of a drag.
+    fn clear_drag(&mut self, cx: &mut Context<Self>) {
+        self.dragging_channel = None;
+        self.drop_target = None;
+        self.drop_heading = None;
+        cx.notify();
+    }
+
+    /// Follows the pointer over a heading during a channel drag.
+    fn set_heading_target(&mut self, target: HeadingTarget, inside: bool, cx: &mut Context<Self>) {
+        if inside && self.drop_heading != Some(target) {
+            self.drop_heading = Some(target);
+            cx.notify();
+        } else if !inside && self.drop_heading == Some(target) {
+            self.drop_heading = None;
+            cx.notify();
+        }
+    }
+
+    /// Follows the pointer over channel row `id` during a channel drag.
+    fn set_drop_target(
+        &mut self,
+        id: ConversationId,
+        inside: bool,
+        lower: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if inside && (self.drop_target != Some(id) || self.drop_lower != lower) {
+            self.drop_target = Some(id);
+            self.drop_lower = lower;
+            cx.notify();
+        } else if !inside && self.drop_target == Some(id) {
+            self.drop_target = None;
+            cx.notify();
+        }
+    }
+
+    /// Scrolls the row of the selection (or of the group name field) into
+    /// view.
+    fn reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Whatever changed the selection (shortcut, tree key, click), bring
+        // its row into view once, by the row order just built; scrolling the
+        // tree by hand later is left alone.
+        let selection = self.data.selection;
+        let changed = self.revealed != selection;
+        if self.group_edit_reveal {
+            // The name field takes keys only while it is laid out, so its row
+            // goes into view first, with the same follow-up passes.
+            let at = self.group_edit.as_ref().and_then(|edit| {
+                self.data
+                    .rows
+                    .iter()
+                    .position(|row| match (row, &edit.target) {
+                        (TreeRow::NewGroup, GroupEditTarget::New(_)) => true,
+                        (TreeRow::Group(id, _), GroupEditTarget::Rename(target)) => id == target,
+                        _ => false,
+                    })
+            });
+            self.group_edit_reveal = at.is_some_and(|at| self.list.reveal(at));
+            if self.group_edit_reveal {
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
+            }
+        } else if changed || self.reveal_pending {
+            self.revealed = selection;
+            self.reveal_pending = false;
+            // Rows far from the viewport are not laid out yet; the list
+            // then needs further passes, each after a layout.
+            if let Some(at) = self.data.selected_row()
+                && self.list.reveal(at)
+            {
+                self.reveal_pending = true;
+                // Notifying while drawing does not schedule another
+                // frame; the next one is requested explicitly.
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
+            }
+        }
+    }
+
+    fn row(&mut self, row: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (Some(&shape), Some(look)) = (self.data.rows.get(row), self.data.looks.get(row)) else {
+            return div().into_any_element();
+        };
+        match (shape, look.clone()) {
+            (
+                TreeRow::Server(id, marks),
+                RowLook::Server {
+                    label,
+                    status,
+                    status_tip,
+                    collapsed,
+                },
+            ) => self.server_row(id, marks, label, status, status_tip, collapsed, cx),
+            (TreeRow::Group(id, marks), RowLook::Group { name, collapsed }) => {
+                self.group_row(id, marks, &name, collapsed, cx)
+            }
+            (TreeRow::NewGroup, _) => self.new_group_row(cx),
+            (
+                TreeRow::Channel(id, index),
+                RowLook::Channel {
+                    name,
+                    network,
+                    private,
+                    server_label,
+                    unread,
+                    highlighted,
+                    joined,
+                },
+            ) => {
+                let theme = theme::current(cx);
+                let parent = self.data.parents.get(&id).copied();
+                let grouped = matches!(parent, Some(Parent::Group(_)));
+                let selected = self.data.selection == Some(Selection::Channel(id));
+                // While a channel is dragged, every row shows the digit that
+                // reaches it, and the row under the pointer shows where the
+                // drop would put the dragged channel.
+                let dragging = self.dragging_channel.is_some();
+                let digit = shortcut_digit(index).filter(|_| dragging);
+                let drop_line_on_top = self
+                    .dragging_channel
+                    .zip(self.drop_target)
+                    .filter(|(dragged, target)| dragged != target && *target == id)
+                    .and_then(|(dragged, _)| {
+                        // From another parent the dragged channel goes
+                        // before the row, or after it from its lower half.
+                        if self.data.parents.get(&dragged) != parent.as_ref() {
+                            return Some(!self.drop_lower);
+                        }
+                        drop_line_on_top(&self.data.rows, dragged, index)
+                    });
+                let dragged = DraggedChannel {
+                    id,
+                    network,
+                    private,
+                    name: name.clone(),
+                };
+                // Into a group from anywhere, but a server row takes only
+                // channels of that server.
+                let accepts = move |dragged: &DraggedChannel| {
+                    if grouped {
+                        !dragged.private && !private
+                    } else {
+                        dragged.network == network && dragged.private == private
+                    }
+                };
+                let tree = cx.weak_entity();
+                let (drop_chat, menu_chat, click_chat) =
+                    (self.chat.clone(), self.chat.clone(), self.chat.clone());
+                let menu_name = name.clone();
+                div()
+                    .id(("channel", id.0))
+                    .relative()
+                    // The whole row width is the drop area, also while the
+                    // digit gutter makes it a flex row.
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .when(dragging, |d| d.pl_1())
+                    .when(!dragging, |d| d.pl_4())
+                    .pr_2()
+                    .py(px(2.))
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(theme.selected))
+                    .when(!joined, |d| d.text_color(theme.text_muted))
+                    .when(highlighted, |d| d.text_color(theme.panes.highlight))
+                    .hover(|d| d.bg(theme.hover_strong))
+                    .when(dragging, |d| {
+                        d.child(
+                            div()
+                                .w(px(12.))
+                                .flex_none()
+                                .text_color(theme.text_muted)
+                                .children(digit.map(|digit| digit.to_string())),
+                        )
+                    })
+                    .when(highlighted, |d| {
+                        d.child(highlight_icon(theme.panes.highlight))
+                    })
+                    .child(
+                        // Only the name is bold when unread; the server label
+                        // and the drag digit keep the normal weight.
+                        div()
+                            .min_w_0()
+                            .when(unread, |d| d.font_weight(FontWeight::BOLD))
+                            .child(display::neutralize_bidi(&name).into_owned()),
+                    )
+                    .when_some(server_label, |d, label| {
+                        d.child(
+                            div()
+                                .ml_2()
+                                .flex_none()
+                                .text_color(theme.text_muted)
+                                .child(label),
+                        )
+                    })
+                    .when_some(drop_line_on_top, |d, on_top| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .h(px(3.))
+                                .bg(theme.text)
+                                .when(on_top, |line| line.top_0())
+                                .when(!on_top, |line| line.bottom_0()),
+                        )
+                    })
+                    .on_drag(dragged, move |dragged, _, _, cx| {
+                        let (id, label) = (dragged.id, dragged.name.clone());
+                        let _ = tree.update(cx, |tree, cx| {
+                            tree.dragging_channel = Some(id);
+                            tree.drop_target = None;
+                            cx.notify();
+                        });
+                        cx.new(|_| ChannelDragPreview::new(&label))
+                    })
+                    .on_drag_move(cx.listener(
+                        move |tree, event: &DragMoveEvent<DraggedChannel>, _, cx| {
+                            let inside = event.bounds.contains(&event.event.position)
+                                && accepts(event.drag(cx));
+                            let lower = event.event.position.y
+                                > event.bounds.origin.y + event.bounds.size.height / 2.;
+                            tree.set_drop_target(id, inside, lower, cx);
+                        },
+                    ))
+                    .on_drop({
+                        let tree = cx.weak_entity();
+                        move |dragged: &DraggedChannel, _, cx| {
+                            // The half the pointer was in at the last move.
+                            let Ok(after) = tree.update(cx, |tree, cx| {
+                                let after = tree.drop_target == Some(id)
+                                    && tree.drop_lower
+                                    && tree.data.parents.get(&dragged.id) != parent.as_ref();
+                                tree.clear_drag(cx);
+                                after
+                            }) else {
+                                return;
+                            };
+                            if !accepts(dragged) {
+                                return;
+                            }
+                            let _ = drop_chat.update(cx, |chat, cx| {
+                                if after {
+                                    chat.run_command(
+                                        Command::MoveAfter {
+                                            id: dragged.id,
+                                            other: id,
+                                        },
+                                        cx,
+                                    );
+                                } else {
+                                    chat.move_conversation(dragged.id, MoveTo::Place(id), cx);
+                                }
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                        let viewport = window.viewport_size();
+                        let menu = ChannelMenu {
+                            position: point(
+                                event
+                                    .position
+                                    .x
+                                    .min((viewport.width - px(176.)).max(px(0.))),
+                                event
+                                    .position
+                                    .y
+                                    .min((viewport.height - px(110.)).max(px(0.))),
+                            ),
+                            network,
+                            conversation: id,
+                            channel: menu_name.clone(),
+                            joined,
+                            private,
+                            grouped,
+                            groups_open: false,
+                        };
+                        cx.stop_propagation();
+                        let _ = menu_chat.update(cx, |chat, cx| {
+                            chat.server_menu = None;
+                            chat.member_menu = None;
+                            chat.channel_menu = Some(menu);
+                            chat.group_menu = None;
+                            chat.log_menu = None;
+                            chat.member_prompt = None;
+                            cx.notify();
+                        });
+                    })
+                    .on_click(move |event, window, cx| {
+                        let _ = click_chat.update(cx, |chat, cx| {
+                            chat.dispatch_keeping_focus(Command::SelectChannel(id), window, cx);
+                            // Only the second click of a double click acts, on
+                            // the row clicked, whichever channel was selected.
+                            if event.click_count() == 2 {
+                                chat.activate_channel_row(id, window, cx);
+                            }
+                        });
+                    })
+                    .into_any_element()
+            }
+            _ => div().into_any_element(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // What the row shows.
+    fn server_row(
+        &self,
+        server_id: NetworkId,
+        marks: HeadingMarks,
+        label: String,
+        status: Option<ConnectionStatus>,
+        status_tip: SharedString,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = theme::current(cx);
+        let (status_icon, status_color) = match status {
+            Some(ConnectionStatus::Online) => ("link", theme.status_connected),
+            Some(ConnectionStatus::Connecting | ConnectionStatus::SigningIn) => {
+                ("ellipsis", theme.text_secondary)
+            }
+            _ => ("unlink", theme.text_muted),
+        };
+        let (fold_chat, drop_chat, menu_chat, click_chat) = (
+            self.chat.clone(),
+            self.chat.clone(),
+            self.chat.clone(),
+            self.chat.clone(),
+        );
+        let tree = cx.weak_entity();
+        div()
+            .id(("server", server_id.0))
+            .px_2()
+            .pt_2()
+            .pb_1()
+            .when(marks.unread, |d| d.font_weight(FontWeight::BOLD))
+            .cursor_pointer()
+            .when(
+                self.data.selection == Some(Selection::Server(server_id)),
+                |d| d.bg(theme.selected),
+            )
+            .hover(|d| d.bg(theme.hover_strong))
+            .when(
+                self.drop_heading == Some(HeadingTarget::Server(server_id)),
+                |d| d.bg(theme.selected),
+            )
+            .when(marks.highlighted, |d| d.text_color(theme.panes.highlight))
+            .flex()
+            .items_center()
+            .child(
+                // The arrow alone folds the server; a click on it
+                // does not reach the heading (select, double click).
+                div()
+                    .id(("server-fold", server_id.0))
+                    .pr_1()
+                    .child(tree_icon(
+                        if collapsed {
+                            "chevron-right"
+                        } else {
+                            "chevron-down"
+                        },
+                        if marks.highlighted {
+                            theme.panes.highlight
+                        } else {
+                            theme.text
+                        },
+                    ))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let _ = fold_chat.update(cx, |chat, cx| chat.toggle_server(server_id, cx));
+                    }),
+            )
+            .child(
+                // State only: it takes no click of its own.
+                div()
+                    .id(("server-status", server_id.0))
+                    .flex_shrink_0()
+                    .pr_1()
+                    .child(
+                        svg()
+                            .path(format!("icons/ui/{status_icon}.svg"))
+                            .size(px(13.))
+                            .text_color(status_color),
+                    )
+                    .tooltip(move |_, cx| {
+                        let tip = status_tip.clone();
+                        cx.new(|_| tooltip::TextTooltip(tip)).into()
+                    }),
+            )
+            .when(marks.highlighted, |d| {
+                d.child(highlight_icon(theme.panes.highlight))
+            })
+            .child(div().min_w_0().truncate().child(label))
+            .on_drag_move(
+                cx.listener(move |tree, event: &DragMoveEvent<DraggedChannel>, _, cx| {
+                    let dragged = event.drag(cx);
+                    let grouped =
+                        matches!(tree.data.parents.get(&dragged.id), Some(Parent::Group(_)));
+                    let inside = event.bounds.contains(&event.event.position)
+                        && channel_groups::server_accepts(dragged, server_id, grouped);
+                    tree.set_heading_target(HeadingTarget::Server(server_id), inside, cx);
+                }),
+            )
+            .on_drop(move |dragged: &DraggedChannel, _, cx| {
+                let _ = tree.update(cx, |tree, cx| tree.clear_drag(cx));
+                let _ =
+                    drop_chat.update(cx, |chat, cx| chat.drop_on_server(dragged, server_id, cx));
+            })
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                let viewport = window.viewport_size();
+                let position = point(
+                    event
+                        .position
+                        .x
+                        .min((viewport.width - px(176.)).max(px(0.))),
+                    event
+                        .position
+                        .y
+                        .min((viewport.height - px(76.)).max(px(0.))),
+                );
+                cx.stop_propagation();
+                let _ = menu_chat.update(cx, |chat, cx| {
+                    chat.server_menu = Some(ServerMenu {
+                        position,
+                        network: server_id,
+                    });
+                    chat.member_menu = None;
+                    chat.channel_menu = None;
+                    chat.group_menu = None;
+                    chat.log_menu = None;
+                    chat.member_prompt = None;
+                    cx.notify();
+                });
+            })
+            .on_click(move |event, window, cx| {
+                let _ = click_chat.update(cx, |chat, cx| {
+                    chat.dispatch_keeping_focus(Command::SelectServer(server_id), window, cx);
+                    // The double click is one gesture: only its second
+                    // click acts, so it cannot connect and then disconnect.
+                    if event.click_count() == 2 {
+                        chat.activate_server_row(server_id, window, cx);
+                    }
+                });
+            })
+            .into_any_element()
+    }
+
+    /// A group heading, or the heading of the group being renamed.
+    fn group_row(
+        &self,
+        id: GroupId,
+        HeadingMarks {
+            unread,
+            highlighted,
+        }: HeadingMarks,
+        name: &str,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = theme::current(cx);
+        let renaming = self
+            .group_edit
+            .as_ref()
+            .filter(|edit| matches!(edit.target, GroupEditTarget::Rename(group) if group == id));
+        let target = self.drop_heading == Some(HeadingTarget::Group(id));
+        let row = div()
+            .id(("group", id.0))
+            .px_2()
+            .pt_2()
+            .pb_1()
+            .when(unread, |d| d.font_weight(FontWeight::BOLD))
+            .cursor_pointer()
+            .hover(|d| d.bg(theme.hover_strong))
+            .when(target, |d| d.bg(theme.selected))
+            .when(highlighted, |d| d.text_color(theme.panes.highlight));
+        if let Some(edit) = renaming {
+            return self.group_edit_row(row, edit.input.clone());
+        }
+        let color = if highlighted {
+            theme.panes.highlight
+        } else {
+            theme.text
+        };
+        let tree = cx.weak_entity();
+        let (drop_chat, menu_chat, click_chat) =
+            (self.chat.clone(), self.chat.clone(), self.chat.clone());
+        row.flex()
+            .items_center()
+            .child(
+                tree_icon(
+                    if collapsed {
+                        "chevron-right"
+                    } else {
+                        "chevron-down"
+                    },
+                    color,
+                )
+                .mr_1(),
+            )
+            .when(highlighted, |d| d.child(highlight_icon(color)))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(display::neutralize_bidi(name).into_owned()),
+            )
+            .on_drag_move(
+                cx.listener(move |tree, event: &DragMoveEvent<DraggedChannel>, _, cx| {
+                    let inside =
+                        event.bounds.contains(&event.event.position) && !event.drag(cx).private;
+                    tree.set_heading_target(HeadingTarget::Group(id), inside, cx);
+                }),
+            )
+            .on_drop(move |dragged: &DraggedChannel, _, cx| {
+                let _ = tree.update(cx, |tree, cx| tree.clear_drag(cx));
+                if !dragged.private {
+                    let _ = drop_chat.update(cx, |chat, cx| chat.drop_on_group(dragged, id, cx));
+                }
+            })
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                let _ = menu_chat.update(cx, |chat, cx| {
+                    chat.open_group_menu(id, event.position, window);
+                    cx.notify();
+                });
+            })
+            .on_click(move |_, _, cx| {
+                let _ = click_chat.update(cx, |chat, cx| chat.toggle_group(id, cx));
+            })
+            .into_any_element()
+    }
+
+    /// The row of a group being created, with its name field.
+    fn new_group_row(&self, _: &mut Context<Self>) -> AnyElement {
+        let Some(input) = self
+            .group_edit
+            .as_ref()
+            .filter(|edit| matches!(edit.target, GroupEditTarget::New(_)))
+            .map(|edit| edit.input.clone())
+        else {
+            return div().into_any_element();
+        };
+        let row = div().id("group-new").px_2().pt_2().pb_1();
+        self.group_edit_row(row, input)
+    }
+
+    /// Enter commits and Escape cancels, wherever the field's key goes.
+    fn group_edit_row(&self, row: Stateful<Div>, input: Entity<TextInput>) -> AnyElement {
+        let chat = self.chat.clone();
+        row.child(input)
+            .on_key_down(move |event, window, cx| {
+                if event.keystroke.key == "escape" {
+                    let _ = chat.update(cx, |chat, cx| chat.cancel_group_edit(window, cx));
+                    cx.stop_propagation();
+                }
+            })
+            .into_any_element()
+    }
+}
+
+impl Render for ChannelTree {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(chat) = self.chat.upgrade() else {
+            return div().into_any_element();
+        };
+        #[cfg(test)]
+        chat.update(cx, |chat, _| chat.pane_renders += 1);
+        let theme = theme::current(cx);
+        if !cx.has_active_drag() {
+            self.dragging_channel = None;
+            self.drop_target = None;
+            self.drop_heading = None;
+        }
+        // The tree is virtualized like the logs: it builds only the rows near
+        // the viewport. Keys identify rows (server position, then
+        // conversation id) and follow the order the user chose, so they need
+        // not ascend; rows that kept their place keep their measured heights
+        // and the scroll.
+        self.data = TreeData::of(chat.read(cx), self.naming_new_group(), cx);
+        self.list.sync_unordered(0, &self.data.keys);
+        self.reveal(window, cx);
+        // The background is the pane's own (see `ChatWindow::render_chat`),
+        // so the wallpaper behind this view shows.
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .when(!self.data.font.is_empty(), |d| {
+                d.font_family(self.data.font.clone())
+            })
+            .when_some(
+                pane_text_size(self.data.font_size, Some(LIST_PANE_TEXT_SIZE)),
+                |d, size| d.text_size(size),
+            )
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list(self.list.state.clone(), cx.processor(Self::row)).size_full())
+                    .child(scrollbar::scrollbar(
+                        "scrollbar-channels",
+                        &self.list.state,
+                        theme.text_muted,
+                    )),
+            )
+            .into_any_element()
+    }
+}
