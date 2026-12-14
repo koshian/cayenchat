@@ -61,6 +61,11 @@ pub struct WindowsWindowState {
     /// composition it commits is dropped instead of reaching the newly
     /// focused field.
     pub discarding_ime_commit: Cell<bool>,
+    /// CayenChat patch (#1502): the composition changed, so the IME windows
+    /// are placed again once a frame with its layout has been presented.
+    pub ime_position_stale: Cell<bool>,
+    /// CayenChat patch (#1502): a frame reached `PlatformWindow::draw`.
+    pub frame_presented: Cell<bool>,
     pub pending_surrogate: Cell<Option<u16>>,
     pub last_reported_modifiers: Cell<Option<Modifiers>>,
     pub last_reported_capslock: Cell<Option<Capslock>>,
@@ -178,6 +183,8 @@ impl WindowsWindowState {
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             discarding_ime_commit: Cell::new(false),
+            ime_position_stale: Cell::new(false),
+            frame_presented: Cell::new(false),
             pending_surrogate: Cell::new(pending_surrogate),
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
@@ -1059,6 +1066,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
+        self.state.frame_presented.set(true);
         self.state
             .renderer
             .borrow_mut()

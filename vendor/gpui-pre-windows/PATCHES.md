@@ -82,3 +82,26 @@ application.
 Channel masks are added after the header only for the 40-byte
 BITMAPINFOHEADER (`BI_BITFIELDS` 12 bytes, `BI_ALPHABITFIELDS` 16); the V4 and
 V5 headers contain them, so a well-formed V4/V5 DIB is accepted.
+
+## Candidate window follows the converted clause (CayenChat #1502)
+
+Upstream places the IME windows only on `WM_IME_STARTCOMPOSITION`. After a
+`WM_IME_COMPOSITION` with `GCS_COMPSTR` or `GCS_COMPATTR`, `events.rs`
+(`place_ime_at_clause`) now places both again at the first
+`ATTR_TARGET_CONVERTED` / `ATTR_TARGET_NOTCONVERTED` unit of the composition,
+or at the composition's start when there is none. It reads the attribute
+itself: the input handler's selection is the caret, which is at the end of the
+composition during conversion. Without marked text (a plain result), or when
+the attribute cannot be read, nothing moves.
+
+The bounds come from the input's last painted layout, so the message only
+places them right while the text stays. `draw_window` therefore places them
+once more after the next presented frame (`window.rs` marks it in
+`PlatformWindow::draw`): a conversion that rewraps the clause moves the
+candidate window without another IME message. A throttled or deferred frame
+request presents nothing and leaves it for a later one.
+
+Check on Windows 11 with MS-IME and ATOK: convert multiple clauses, move the
+target left and right while candidates are visible, and repeat in the
+multi-line paste dialog, also stopping right after a conversion moves the
+target to the next row.
