@@ -233,7 +233,10 @@ fn a_property_is_kept_up_to_the_limit_and_dropped_over_it() {
         assert!(client.filter_event(&event, commits).unwrap());
     };
 
-    let long = commit(&"a".repeat(60_000));
+    // Stay below X11's maximum request size on servers that do not support
+    // BIG-REQUESTS (such as the Xvfb used in CI). A 64 KiB message lets the
+    // property reach its 1 MiB limit with fewer round trips.
+    let long = commit(&"a".repeat(64_000));
     let fitting = MAX_PROPERTY_BYTES / long.len();
     for _ in 0..fitting {
         server_side.append(window, &long);

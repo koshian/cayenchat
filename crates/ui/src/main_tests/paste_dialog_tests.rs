@@ -33,7 +33,7 @@ fn paste_lines(chat: &mut ChatWindow, window: &mut Window, cx: &mut Context<Chat
     let id = chat.state.conversations()[0].id;
     chat.state
         .dispatch(cayenchat_app::Command::SelectChannel(id));
-    let input = chat.inputs[&chat.state.selection()].clone();
+    let input = chat.draft_for(chat.state.selection(), cx);
     input.update(cx, |input, cx| input.paste_clipboard(window, cx));
 }
 
@@ -48,7 +48,7 @@ fn a_multiline_paste_is_joined_with_spaces_when_switched_off(cx: &mut TestAppCon
     });
     cx.run_until_parked();
     chat.update_in(cx, |chat, _, cx| {
-        let input = chat.inputs[&chat.state.selection()].clone();
+        let input = chat.draft_for(chat.state.selection(), cx);
         // One space per line break, an empty line included.
         assert_eq!(input.read(cx).text(), "one two  three ");
         assert!(chat.pending_paste.is_none());
@@ -58,7 +58,7 @@ fn a_multiline_paste_is_joined_with_spaces_when_switched_off(cx: &mut TestAppCon
 fn drive_dialog(chat: &mut ChatWindow, window: &mut Window, cx: &mut Context<ChatWindow>) {
     // The frame drawn after the paste opened the question.
     assert!(chat.pending_paste.is_none());
-    let input = chat.inputs[&chat.state.selection()].clone();
+    let input = chat.draft_for(chat.state.selection(), cx);
     assert_eq!(input.read(cx).text(), "", "nothing inserted");
     assert_eq!(lines_shown(chat, cx), ["one", "two", "", "three"]);
     let quote = chat.paste_prompt.as_ref().unwrap().quote.clone();
@@ -97,7 +97,7 @@ fn an_image_paste_is_deferred_until_the_input_update_finishes(cx: &mut TestAppCo
     let (chat, cx) =
         cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
     chat.update_in(cx, |chat, _, cx| {
-        let input = chat.inputs[&chat.state.selection()].clone();
+        let input = chat.draft_for(chat.state.selection(), cx);
         input.update(cx, |_, cx| {
             cx.emit(crate::input::ClipboardImagePaste(ClipboardItem::new_image(
                 &gpui::Image::empty(),

@@ -608,6 +608,17 @@ with `AnyView::cached`: a keystroke redraws only the window shell and the input,
 while each pane reuses its previous layout and paint until the chat window is
 notified of a state change (or the pane itself scrolls or changes hover state).
 State changes that affect panes must call `cx.notify()` on the chat window.
+The draft row is a separate GPUI entity (`DraftInput`, `ui` `draft_input.rs`):
+it owns the per-selection `TextInput`s, their editing and focus state, the
+bounded sent-message history, and paste events. `ChatWindow` supplies the
+current `app::Selection` and draws the entity in the draft row; it owns send
+settings, action routing and the IRC boundary. Ordinary messages still pass
+through `app::Command::SendText` before the host carries out its effect. The
+input entity emits a send request with its selection, text and notice flag; the
+window drops it if that selection is no longer current, then routes it through
+`app::Command::SendText`. Local and slash commands keep their existing handling
+in the window. Target selection remains an `app::Command` handled by the parent
+state. The input entity has no IRC or network dependency.
 The two logs are views with their own state (#1507, `ui` `log_view.rs`):
 `ChannelLog` keeps the scroll positions, the text selection, the URL hover, the
 jump emphasis and the row caches, `CombinedLog` its list and rows. A change of

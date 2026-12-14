@@ -18,7 +18,7 @@ fn a_failed_send_opens_one_dialog_and_keeps_the_draft(cx: &mut TestAppContext) {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     cx.run_until_parked();
-    let input = chat.read_with(cx, |chat, _| chat.inputs[&chat.state.selection()].clone());
+    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
     input.update(cx, |input, cx| input.set_text("hello", cx));
     chat.update_in(cx, |chat, window, cx| chat.send_draft(false, window, cx));
     cx.run_until_parked();
@@ -208,7 +208,7 @@ fn only_what_the_draft_said_is_answered_by_a_dialog(cx: &mut TestAppContext) {
         });
     };
     let send = |cx: &mut gpui::VisualTestContext, text: &str| {
-        let input = chat.read_with(cx, |chat, _| chat.inputs[&chat.state.selection()].clone());
+        let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
         input.update(cx, |input, cx| input.set_text(text, cx));
         chat.update_in(cx, |chat, window, cx| chat.send_draft(false, window, cx));
         cx.run_until_parked();

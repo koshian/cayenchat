@@ -982,7 +982,10 @@ impl ChatWindow {
             .and_then(|p| p.inputs().next())
         {
             Some(next) => window.focus(&next.focus_handle(cx), cx),
-            None => window.focus(&self.inputs[&self.state.selection()].focus_handle(cx), cx),
+            None => window.focus(
+                &self.draft_for(self.state.selection(), cx).focus_handle(cx),
+                cx,
+            ),
         }
     }
 

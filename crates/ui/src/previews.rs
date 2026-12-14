@@ -1063,9 +1063,9 @@ mod tests {
         let fetcher = fetcher();
         let (chat, cx) = open(cx, "#a", true, &fetcher);
         say(&chat, cx, "bob", A);
-        let input = chat.read_with(cx, |chat, _| {
+        let input = chat.read_with(cx, |chat, cx| {
             assert_eq!(chat.previews.cache().stats().ready, 1);
-            chat.inputs[&chat.state.selection()].clone()
+            chat.draft_for(chat.state.selection(), cx)
         });
         cx.update(|window, cx| window.focus(&input.focus_handle(cx), cx));
         cx.run_until_parked();

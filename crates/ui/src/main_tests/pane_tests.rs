@@ -619,7 +619,8 @@ fn focused_lists_take_the_standard_movement_keys(cx: &mut TestAppContext) {
     );
     cx.simulate_keystrokes("down enter");
     assert!(
-        chat.update_in(cx, |chat, window, cx| chat.inputs[&chat.state.selection()]
+        chat.update_in(cx, |chat, window, cx| chat
+            .draft_for(chat.state.selection(), cx)
             .focus_handle(cx)
             .is_focused(window)),
         "Enter activates the channel and returns to the draft"
@@ -664,7 +665,7 @@ fn typing_in_the_log_goes_to_the_draft(cx: &mut TestAppContext) {
     chat.update_in(cx, |chat, window, cx| window.focus(&chat.log_focus, cx));
     cx.simulate_keystrokes("h i");
     let (text, focused) = chat.update_in(cx, |chat, window, cx| {
-        let input = chat.inputs[&chat.state.selection()].clone();
+        let input = chat.draft_for(chat.state.selection(), cx);
         (
             input.read(cx).text().to_owned(),
             input.focus_handle(cx).is_focused(window),
@@ -687,7 +688,7 @@ fn composing_in_the_log_goes_to_the_draft(cx: &mut TestAppContext) {
         chat.replace_text_in_range(None, "日本", window, cx);
     });
     let (text, focused) = chat.update_in(cx, |chat, window, cx| {
-        let input = chat.inputs[&chat.state.selection()].clone();
+        let input = chat.draft_for(chat.state.selection(), cx);
         (
             input.read(cx).text().to_owned(),
             input.focus_handle(cx).is_focused(window),
@@ -705,7 +706,7 @@ fn the_log_input_handler_mirrors_a_non_empty_draft(cx: &mut TestAppContext) {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     chat.update_in(cx, |chat, window, cx| {
-        let input = chat.inputs[&chat.state.selection()].clone();
+        let input = chat.draft_for(chat.state.selection(), cx);
         input.update(cx, |input, cx| input.set_text("abc", cx));
         window.focus(&chat.log_focus, cx);
         // The cursor and composition are the draft's, not an empty log's.
@@ -738,7 +739,7 @@ fn the_list_panes_forward_typing_and_candidate_position(cx: &mut TestAppContext)
     });
     for pane in ["members", "tree"] {
         chat.update_in(cx, |chat, window, cx| {
-            let input = chat.inputs[&chat.state.selection()].clone();
+            let input = chat.draft_for(chat.state.selection(), cx);
             input.update(cx, |input, cx| input.set_text("", cx));
             match pane {
                 "members" => window.focus(&chat.members_focus, cx),
@@ -747,7 +748,7 @@ fn the_list_panes_forward_typing_and_candidate_position(cx: &mut TestAppContext)
         });
         cx.simulate_keystrokes("h i");
         let (text, focused) = chat.update_in(cx, |chat, window, cx| {
-            let input = chat.inputs[&chat.state.selection()].clone();
+            let input = chat.draft_for(chat.state.selection(), cx);
             (
                 input.read(cx).text().to_owned(),
                 input.focus_handle(cx).is_focused(window),
@@ -758,7 +759,7 @@ fn the_list_panes_forward_typing_and_candidate_position(cx: &mut TestAppContext)
     }
     // The candidate window follows the draft, not the pane that forwards.
     chat.update_in(cx, |chat, window, cx| {
-        let input = chat.inputs[&chat.state.selection()].clone();
+        let input = chat.draft_for(chat.state.selection(), cx);
         let own = input.read(cx).last_bounds().expect("the draft was painted");
         let stray = gpui::Bounds::new(gpui::point(px(900.), px(5.)), gpui::size(px(10.), px(10.)));
         let forwarded = chat.bounds_for_range(0..0, stray, window, cx).unwrap();
@@ -2773,7 +2774,12 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
         });
         chat.close_private_conversation(cx);
         assert!(chat.state.private_id(one, "bob").is_none());
-        assert!(!chat.inputs.contains_key(&Selection::Channel(new_bob)));
+        assert!(
+            chat.draft_input
+                .read(cx)
+                .input(Selection::Channel(new_bob))
+                .is_none()
+        );
     });
 }
 
@@ -3542,8 +3548,10 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
         assert_eq!(conversation.messages[1].sender, "alice");
         assert_eq!(conversation.messages[2].text, "[NOTICE] notice");
         assert!(
-            chat.inputs
-                .contains_key(&Selection::Channel(conversation.id))
+            chat.draft_input
+                .read(cx)
+                .input(Selection::Channel(conversation.id))
+                .is_some()
         );
         let id = conversation.id;
         chat.state
@@ -3676,11 +3684,12 @@ fn events_stay_with_their_server_and_removed_servers_disappear(cx: &mut TestAppC
         chat.apply_servers(next, cx);
         assert_eq!(chat.state.networks().len(), 1);
         assert!(!chat.sessions.contains_key(&custom_net));
-        assert!(
-            removed
-                .iter()
-                .all(|id| !chat.inputs.contains_key(&Selection::Channel(*id)))
-        );
+        assert!(removed.iter().all(|id| {
+            chat.draft_input
+                .read(cx)
+                .input(Selection::Channel(*id))
+                .is_none()
+        }));
         assert_eq!(texts(chat, ircnet), ["ircnet"]);
     });
     cx.run_until_parked();
@@ -3830,11 +3839,11 @@ fn typing_reuses_panes_and_new_messages_redraw_them(cx: &mut TestAppContext) {
     let (chat, cx) =
         cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
     cx.run_until_parked();
-    let (channel, input) = chat.update(cx, |chat, _| {
+    let (channel, input) = chat.update(cx, |chat, cx| {
         let channel = chat.state.conversations()[0].id;
         chat.state
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
-        (channel, chat.inputs[&Selection::Channel(channel)].clone())
+        (channel, chat.draft_for(Selection::Channel(channel), cx))
     });
     cx.update(|window, cx| {
         window.focus(&input.focus_handle(cx), cx);
@@ -3965,7 +3974,7 @@ fn quitting_asks_first_only_when_switched_on(cx: &mut TestAppContext) {
     chat.read_with(cx, |chat, _| assert!(!chat.quit_prompt_open));
 
     chat.update(cx, |chat, _| chat.confirm_quit = true);
-    let input = chat.read_with(cx, |chat, _| chat.inputs[&chat.state.selection()].clone());
+    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
     cx.update(|window, cx| window.focus(&input.focus_handle(cx), cx));
     cx.simulate_input("unsent");
 
@@ -4153,7 +4162,7 @@ fn quit_dialog_window(
 #[gpui::test]
 fn quit_question_keeps_enter_and_space_on_cancel(cx: &mut TestAppContext) {
     let (chat, cx) = quit_dialog_window(cx);
-    let input = chat.read_with(cx, |chat, _| chat.inputs[&chat.state.selection()].clone());
+    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
     // The question is already open; cancel it, then focus the input, which
     // is where the focus must come back to.
     cx.simulate_keystrokes("escape");
@@ -4176,7 +4185,7 @@ fn quit_question_keeps_enter_and_space_on_cancel(cx: &mut TestAppContext) {
 #[gpui::test]
 fn quit_question_quits_only_through_the_confirm_button(cx: &mut TestAppContext) {
     let (chat, cx) = quit_dialog_window(cx);
-    let input = chat.read_with(cx, |chat, _| chat.inputs[&chat.state.selection()].clone());
+    let input = chat.read_with(cx, |chat, cx| chat.draft_for(chat.state.selection(), cx));
     // Tab goes to the confirm button and a second Tab back to Cancel, where
     // Enter cancels.
     cx.simulate_keystrokes("tab tab enter");
