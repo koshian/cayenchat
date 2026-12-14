@@ -6429,6 +6429,9 @@ Decided while moving the app and the command to the daemon (#1527):
   although "auto" and "GPU" are the same device to the daemon: the app's next
   request for each model says `gpu-retry`, as does a new translator of the app.
   `cayenslate` never does, so each run does not try a broken GPU again.
+  The app consumes that retry after the daemon accepts the request, even when
+  translation then fails; only a request the daemon did not take keeps it for
+  the next attempt.
 - **The device in the settings** is what the last answer of the daemon to this
   app said (with the fallback), and "not loaded" after the idle time or before
   the first answer.

@@ -528,3 +528,18 @@ fn a_fallback_is_kept_until_a_retry_is_asked_for_that_model() {
     assert_eq!(other.device, fell_back);
     assert_eq!(ask(ModelId::Plamo2b), gpu);
 }
+
+#[test]
+fn a_gpu_retry_is_consumed_when_the_daemon_answers_with_an_engine_error() {
+    let daemon = run(
+        Translator::from_fn(|_, _| Err(crate::Error::Engine("failed".into()))),
+        KEPT,
+    );
+    let mut consumed = false;
+    let result =
+        daemon
+            .client()
+            .translate_retrying_gpu(&request("x"), &CancelToken::new(), &mut consumed);
+    assert!(matches!(result, Err(crate::Error::Engine(_))));
+    assert!(consumed);
+}

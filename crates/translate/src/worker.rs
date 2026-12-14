@@ -51,6 +51,11 @@ pub(crate) trait Backend {
     /// model: for a model that runs elsewhere, whose fallback is remembered
     /// there.
     fn retry_gpu(&mut self, _retry: bool) {}
+
+    /// Whether a retry request still needs to reach a backend after this job.
+    fn retry_gpu_pending(&self) -> bool {
+        true
+    }
 }
 
 /// [`Translator::daemon`]'s end of the daemon.
@@ -64,7 +69,14 @@ struct Remote {
 impl Backend for Remote {
     fn translate(&mut self, request: &Request, cancel: &CancelToken) -> Result<String, Error> {
         let translation = if self.retry_gpu && self.device == Device::Gpu {
-            self.client.translate_retrying_gpu(request, cancel)?
+            let mut consumed = false;
+            let result = self
+                .client
+                .translate_retrying_gpu(request, cancel, &mut consumed);
+            if consumed {
+                self.retry_gpu = false;
+            }
+            result?
         } else {
             self.client.translate(request, self.device, cancel)?
         };
@@ -86,6 +98,10 @@ impl Backend for Remote {
 
     fn retry_gpu(&mut self, retry: bool) {
         self.retry_gpu = retry;
+    }
+
+    fn retry_gpu_pending(&self) -> bool {
+        self.retry_gpu
     }
 }
 
@@ -692,7 +708,13 @@ fn run(shared: &Shared, loader: Loader, idle: Duration, slot: Option<&'static Sl
             // A request that failed may never have reached the backend: the
             // next one asks again.
             let model = job.request.model.unwrap_or_default();
-            if job.retry_gpu && result.is_err() && !queue.retry_gpu.contains(&model) {
+            if job.retry_gpu
+                && result.is_err()
+                && backend
+                    .as_ref()
+                    .is_none_or(|loaded| loaded.backend.retry_gpu_pending())
+                && !queue.retry_gpu.contains(&model)
+            {
                 queue.retry_gpu.push(model);
             }
         }

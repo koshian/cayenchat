@@ -118,7 +118,10 @@ impl Daemon {
                     let _ = done.send((translated, ran));
                 },
             )
-            .map_err(|error| Reason::from(&error))?;
+            .map_err(|error| match error {
+                Error::Engine(_) => Reason::WorkerStart,
+                error => Reason::from(&error),
+            })?;
         loop {
             match result.recv_timeout(PEER_POLL) {
                 Ok((translated, ran)) => {
@@ -351,7 +354,7 @@ impl Client {
         device: Device,
         cancel: &CancelToken,
     ) -> Result<Translation, Error> {
-        self.ask(request, device_code(device), cancel)
+        self.ask(request, device_code(device), cancel, None)
     }
 
     /// [`Client::translate`] on a GPU, asking the daemon to try it again for
@@ -360,8 +363,9 @@ impl Client {
         &self,
         request: &Request,
         cancel: &CancelToken,
+        consumed: &mut bool,
     ) -> Result<Translation, Error> {
-        self.ask(request, GPU_RETRY, cancel)
+        self.ask(request, GPU_RETRY, cancel, Some(consumed))
     }
 
     fn ask(
@@ -369,6 +373,7 @@ impl Client {
         request: &Request,
         device: &str,
         cancel: &CancelToken,
+        consumed: Option<&mut bool>,
     ) -> Result<Translation, Error> {
         // Refused here rather than by a daemon started for it.
         if request.text.is_empty() || request.text.len() > MAX_INPUT_BYTES {
@@ -391,7 +396,7 @@ impl Client {
             Err(error) if not_running(&error) => self.start(epoch, cancel)?,
             Err(error) => return Err(unreachable_daemon(&error)),
         };
-        let received = self.call(stream, &message, epoch, cancel)?;
+        let received = self.call(stream, &message, epoch, cancel, consumed)?;
         Ok(Translation {
             device: received.tag.as_deref().and_then(ran_from_code),
             text: received.text,
@@ -424,7 +429,7 @@ impl Client {
             thread::sleep(PEER_POLL);
         };
         let message = format!("{PROTOCOL} release {}\n", model.code());
-        self.call(stream, message.as_bytes(), epoch, &CancelToken::new())
+        self.call(stream, message.as_bytes(), epoch, &CancelToken::new(), None)
             .map(drop)
     }
 
@@ -442,6 +447,7 @@ impl Client {
         message: &[u8],
         epoch: u64,
         cancel: &CancelToken,
+        mut consumed: Option<&mut bool>,
     ) -> Result<ipc::Received, Error> {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -454,10 +460,20 @@ impl Client {
         let mut starts = self.starts();
         match result {
             Ok(received) => {
+                if let Some(consumed) = consumed.as_deref_mut() {
+                    *consumed = true;
+                }
                 starts.succeeded();
                 Ok(received)
             }
             Err(ClientError::Refused(reason)) => {
+                if matches!(
+                    reason,
+                    Reason::Engine | Reason::Cancelled | Reason::ModelDamaged | Reason::Server
+                ) && let Some(consumed) = consumed
+                {
+                    *consumed = true;
+                }
                 starts.succeeded();
                 Err(refusal(reason))
             }
@@ -641,7 +657,7 @@ fn refusal(reason: Reason) -> Error {
         Reason::Cancelled => Error::Cancelled,
         Reason::ModelDamaged => Error::ModelDamaged,
         Reason::Server => Error::Server,
-        Reason::Engine | Reason::Disabled => {
+        Reason::Engine | Reason::Disabled | Reason::WorkerStart => {
             Error::Engine("the translation daemon could not translate".into())
         }
     }

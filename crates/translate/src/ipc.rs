@@ -333,6 +333,8 @@ pub enum Reason {
     /// The external translation server is not set up, could not be reached
     /// or refused the request (#1390).
     Server,
+    /// The daemon could not start its worker, so it did not take the request.
+    WorkerStart,
 }
 
 impl Reason {
@@ -348,6 +350,7 @@ impl Reason {
             Reason::Engine => "engine",
             Reason::ModelDamaged => "model-damaged",
             Reason::Server => "server",
+            Reason::WorkerStart => "worker-start",
         }
     }
 
@@ -363,6 +366,7 @@ impl Reason {
             Reason::Engine,
             Reason::ModelDamaged,
             Reason::Server,
+            Reason::WorkerStart,
         ]
         .into_iter()
         .find(|reason| reason.code() == code)
@@ -384,6 +388,7 @@ impl Reason {
             Reason::Server => {
                 "the translation server is not set up, could not be reached or refused the request; check the translation settings of CayenChat"
             }
+            Reason::WorkerStart => "the translation worker could not start",
             Reason::Engine => {
                 "the translation failed (if the model could not be loaded, for example for lack of memory, choose a smaller one)"
             }
