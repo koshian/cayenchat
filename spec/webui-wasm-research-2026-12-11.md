@@ -119,14 +119,18 @@ JSON schemaの互換性は追加フィールドを許す方式とし、未知の
 
 message `sequence` は10進文字列で送る。配列順は古いものから新しいものとし、
 この値を JavaScript の binary64 JSON number に変換して精度を落とさない。
-server log からは `DIAGNOSTIC_SENDER` の接続診断行を除外する。設定から接続先が
-入る network 名も公開せず、`Network <id>` 形式の固定ラベルを使う。
+共有可否は出力元で記録し、snapshot は共有可能な行だけを投影する。通常の server
+notice と IRC 会話行は共有可能とする。接続診断、設定を表示する `/charset` の結果、
+会話ログ保存障害などホスト専用行、および IRC の未解釈 `ServerLine` fallback は
+ローカル表示に限る。文字列内容から秘密らしさを推測して除外しない。server log からは
+`DIAGNOSTIC_SENDER` の接続診断行も除外する。設定から接続先が入る network 名も公開せず、
+`Network <id>` 形式の固定ラベルを使う。
 
 snapshotは各呼出し時に明示変換し、AppStateやmodel型を直接serializeしない。private
 peer key、timestamp/msgid/account/provenance/highlight/link metadata、接続診断ログ、
 設定上の接続先名、選択状態、未読・
 通知、avatar URL、設定・接続先・credential・path・account metadataは含めない。
-topic、nick、本文、切断理由等の表示文字列は含むため、HTTP配信側は認可境界として
+topic、nick、本文、切断理由等の共有可能な表示文字列は含むため、HTTP配信側は認可境界として
 扱う必要がある。logs と members はAppStateの既存上限に従う。snapshotはHTTP transport、
 Host/Origin検証、更新通知や認証方式を定めない。
 

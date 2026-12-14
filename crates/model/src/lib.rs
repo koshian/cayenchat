@@ -288,6 +288,8 @@ pub struct Message {
     pub account: Option<ServicesAccount>,
     pub sender: String,
     pub text: String,
+    /// Whether this rendered line may leave the local presentation.
+    pub shareable: bool,
     /// Byte ranges of `text` that mention us or contain a keyword, drawn in
     /// the highlight color. Decided once when the message arrives; empty
     /// for history, activity and our own messages.

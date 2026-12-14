@@ -96,7 +96,9 @@ impl AppState {
                         messages: self
                             .server_messages(network.id)
                             .iter()
-                            .filter(|message| message.sender != DIAGNOSTIC_SENDER)
+                            .filter(|message| {
+                                message.shareable && message.sender != DIAGNOSTIC_SENDER
+                            })
                             .map(message)
                             .collect(),
                     }
@@ -117,7 +119,12 @@ impl AppState {
                     topic: conversation.topic.clone(),
                     mode_label: conversation.mode_label.clone(),
                     members: conversation.members.iter().map(member_snapshot).collect(),
-                    messages: conversation.messages.iter().map(message).collect(),
+                    messages: conversation
+                        .messages
+                        .iter()
+                        .filter(|message| message.shareable)
+                        .map(message)
+                        .collect(),
                 })
                 .collect(),
         }
@@ -191,6 +198,19 @@ mod tests {
             "irc.secret.example:6697 TLS transcript PRIVMSG".into(),
         );
         state.append_server_message(network, "Server notice".into());
+        state.append_local_server_message(
+            network,
+            "conversation log failed at /home/private/chatlogs".into(),
+        );
+        state.append_local_server_message(
+            network,
+            "METADATA #room avatar https://private.example/avatar".into(),
+        );
+        state.append_local_conversation_activity(
+            id,
+            "#room charset: ISO-2022-JP (saved channel setting)".into(),
+        );
+        state.append_conversation_activity(id, "Alice joined #room".into());
 
         // A private conversation's folded peer key must not cross the boundary.
         let private_id = state
@@ -217,6 +237,8 @@ mod tests {
         assert_eq!(json["networks"][0]["status"]["state"], "online");
         assert_eq!(json["conversations"][0]["kind"], "channel");
         assert_eq!(json["networks"][0]["messages"][0]["text"], "Server notice");
+        assert_eq!(snapshot.networks[0].messages.len(), 1);
+        assert_eq!(snapshot.conversations[0].messages.len(), 2);
         assert!(
             snapshot.networks[0]
                 .messages
@@ -248,6 +270,10 @@ mod tests {
         assert!(!serialized.contains("account"));
         assert!(!serialized.contains("private-account"));
         assert!(!serialized.contains("private-msgid"));
+        assert!(!serialized.contains("chatlogs"));
+        assert!(!serialized.contains("ISO-2022-JP"));
+        assert!(!serialized.contains("METADATA"));
+        assert!(!serialized.contains("private.example/avatar"));
         assert!(!serialized.contains("secret.example"));
         assert!(!serialized.contains("transcript"));
         assert!(!serialized.contains("password"));

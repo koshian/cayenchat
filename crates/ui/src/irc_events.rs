@@ -494,7 +494,7 @@ impl ChatWindow {
                 changed_by,
                 server_time,
             },
-            Event::ServerLine(line) => app::Event::ServerNotice(line),
+            Event::ServerLine(line) => app::Event::LocalServerLine(line),
             Event::SendFailed { command, reason } => {
                 let key = if command {
                     Key::EventCommandFailed

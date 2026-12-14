@@ -35,6 +35,8 @@ pub enum Event {
     Diagnostic(String),
     /// A line of the server log.
     ServerNotice(String),
+    /// A raw protocol fallback line retained for the local desktop only.
+    LocalServerLine(String),
     /// A server log line that the combined log shows too.
     SystemNotice(String),
     /// How the network compares names from now on.
@@ -475,6 +477,7 @@ impl AppState {
         match event {
             Event::Diagnostic(line) => self.append_diagnostic_message(network, line),
             Event::ServerNotice(line) => self.append_server_message(network, line),
+            Event::LocalServerLine(line) => self.append_local_server_message(network, line),
             Event::SystemNotice(line) => self.append_system_message(network, line),
             Event::NameRule(rule) => self.set_name_rule(network, rule),
             Event::SigningIn { name_rule, line } => {
