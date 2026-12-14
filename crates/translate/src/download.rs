@@ -889,7 +889,8 @@ mod tests {
                 if !held {
                     held = true;
                     fs::write(store.directory().join("holding"), b"").unwrap();
-                    io::stdin().read_line(&mut String::new()).unwrap();
+                    let mut input = String::new();
+                    io::stdin().read_line(&mut input).unwrap();
                 }
             },
         ));
@@ -929,7 +930,8 @@ mod tests {
                 .env(CHILD_DIRECTORY, directory)
                 .env(CHILD_URL, url)
                 .stdin(Stdio::piped())
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
             let mut other = OtherProcess(child);
@@ -945,7 +947,28 @@ mod tests {
         /// Lets it finish its download.
         fn finish(mut self) {
             self.0.stdin.take().unwrap().write_all(b"\n").unwrap();
-            assert!(self.0.wait().unwrap().success());
+            let status = self.0.wait().unwrap();
+            let mut stdout = String::new();
+            self.0
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut stdout)
+                .unwrap();
+            let mut stderr = String::new();
+            self.0
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut stderr)
+                .unwrap();
+            assert!(
+                status.success(),
+                "child exited with {}; stdout: {}; stderr: {}",
+                status,
+                stdout,
+                stderr,
+            );
         }
     }
 
