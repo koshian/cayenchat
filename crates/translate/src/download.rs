@@ -897,12 +897,13 @@ mod tests {
 
     /// A second process of this test binary in the middle of a download into
     /// `directory`: five bytes are in the partial file.
-    struct OtherProcess(Child);
+    struct OtherProcess(Child, Option<std::sync::mpsc::Sender<()>>);
 
     impl OtherProcess {
         fn downloading(directory: &Path) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/model.gguf", listener.local_addr().unwrap());
+            let (finish_response, response_finished) = std::sync::mpsc::channel();
             thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -919,9 +920,9 @@ mod tests {
                 );
                 let _ = stream.write_all(head.as_bytes());
                 let _ = stream.write_all(&BODY[..5]);
-                // The rest after the child has taken the first bytes; it
-                // reads them once it is told to go on.
-                thread::sleep(Duration::from_millis(200));
+                // Keep the response open until the parent has checked that a
+                // second download waits for this process's lock.
+                let _ = response_finished.recv();
                 let _ = stream.write_all(&BODY[5..]);
             });
             let child = Command::new(std::env::current_exe().unwrap())
@@ -932,7 +933,7 @@ mod tests {
                 .stdout(Stdio::inherit())
                 .spawn()
                 .unwrap();
-            let mut other = OtherProcess(child);
+            let mut other = OtherProcess(child, Some(finish_response));
             let started = Instant::now();
             while !directory.join("holding").exists() {
                 assert!(other.0.try_wait().unwrap().is_none(), "it ended early");
@@ -944,6 +945,7 @@ mod tests {
 
         /// Lets it finish its download.
         fn finish(mut self) {
+            self.1.take().unwrap().send(()).unwrap();
             self.0.stdin.take().unwrap().write_all(b"\n").unwrap();
             let status = self.0.wait().unwrap();
             assert!(status.success(), "child test process exited with {status}");
@@ -952,6 +954,9 @@ mod tests {
 
     impl Drop for OtherProcess {
         fn drop(&mut self) {
+            if let Some(finish_response) = self.1.take() {
+                let _ = finish_response.send(());
+            }
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
