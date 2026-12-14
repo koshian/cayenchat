@@ -663,9 +663,10 @@ events affecting a member in the selected roster; ordinary events do not scan
 or copy the roster's avatar URLs. The router notifies the member list only when
 those inputs change. When an avatar load succeeds or fails, its source is
 matched against the selected roster and the list is notified when it uses the
-image. A retry timer redraws the list when it has visible avatar rows, and a
-cache eviction notifies the member list only when an evicted source belongs to
-the selected roster; both avatar panes then release their references.
+image. A retry timer notifies only panes with visible rows for due sources.
+Cache releases retain each image's source and notify only panes currently
+showing it; the texture is dropped after those panes redraw, without waking a
+pane that never held the image.
 Applying server settings notifies the list when the selected network's avatar
 setting or displayed saved avatar URL changes. Row listeners call the chat window,
 which then updates the list, because the list cannot be updated while it
@@ -3096,9 +3097,9 @@ the setting off there is no slot, no lookup, no fetch, no decode and no
 default avatar; turning it off
 cancels loads, drops late results (cache generation), releases the
 records and drops the HTTP agent. Released images are removed from the GPU
-atlas only after both cached panes that draw avatars (channel log and member
-list) have redrawn, since a cached pane replays its last paint; if one
-lags, both are redrawn on the next frame.
+atlas after the cached panes that currently show an image have redrawn, since
+a cached pane replays its last paint. Each such pane is notified directly;
+panes that never showed the image do not redraw for its release.
 
 `media::policy::avatar_url` separates recognition from safety: an avatar
 URL was supplied as an image, so no file extension is required (unlike

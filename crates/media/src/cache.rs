@@ -183,7 +183,7 @@ pub struct PreviewCache<T, R, K = MediaRef> {
     ready_bytes: usize,
     clock: u64,
     /// Evicted or discarded ready images the UI must release.
-    released: Vec<T>,
+    released: Vec<(K, T)>,
     stats: Stats,
 }
 
@@ -219,10 +219,10 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
         }
         self.generation += 1;
         self.queue = VecDeque::new();
-        for (_, record) in std::mem::take(&mut self.records) {
+        for (source, record) in std::mem::take(&mut self.records) {
             match record.state {
                 State::Loading(cancel, ..) => cancel.cancel(),
-                State::Ready { value, .. } => self.released.push(value),
+                State::Ready { value, .. } => self.released.push((source, value)),
                 State::Queued | State::Failed { .. } => {}
             }
         }
@@ -533,7 +533,7 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
                 Some(State::Loading(cancel, ..)) => cancel.cancel(),
                 Some(State::Ready { value, bytes }) => {
                     self.ready_bytes -= bytes;
-                    self.released.push(value);
+                    self.released.push((source.clone(), value));
                 }
                 _ => {}
             }
@@ -543,7 +543,7 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
 
     /// Ready images removed from the cache since the last call. The UI
     /// frees their GPU textures.
-    pub fn take_released(&mut self) -> Vec<T> {
+    pub fn take_released(&mut self) -> Vec<(K, T)> {
         std::mem::take(&mut self.released)
     }
 
@@ -600,7 +600,7 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
             }) = self.records.remove(&victim)
             {
                 self.ready_bytes -= bytes;
-                self.released.push(value);
+                self.released.push((victim.clone(), value));
             }
             self.stats.evicted += 1;
         }
@@ -906,7 +906,7 @@ mod tests {
             cache.request(&link(0), 0, now);
         }
         assert_eq!(cache.ready_bytes(), 200);
-        assert_eq!(cache.take_released(), ["image 1"]);
+        assert_eq!(cache.take_released(), [(link(1), "image 1".to_owned())]);
         assert!(matches!(cache.request(&link(0), 0, now), Lookup::Ready(_)));
         assert_eq!(
             cache.request(&link(1), 0, now),
@@ -1046,6 +1046,24 @@ mod tests {
     }
 
     #[test]
+    fn request_time_eviction_keeps_the_released_source_key() {
+        let mut cache = cache(CacheLimits {
+            max_records: 1,
+            ..CacheLimits::default()
+        });
+        let now = Instant::now();
+        cache.request(&link(1), 0, now);
+        let job = cache.next_job().unwrap();
+        cache.finish(job, Ok(("image 1".into(), 100)), now);
+
+        assert_eq!(
+            cache.request(&link(2), 0, now),
+            Lookup::Pending { slow: false }
+        );
+        assert_eq!(cache.take_released(), [(link(1), "image 1".to_owned())]);
+    }
+
+    #[test]
     fn disabling_cancels_loads_releases_images_and_ignores_late_results() {
         let mut cache = cache(CacheLimits::default());
         let now = Instant::now();
@@ -1059,7 +1077,7 @@ mod tests {
 
         cache.set_enabled(false);
         assert!(cancel.is_cancelled());
-        assert_eq!(cache.take_released(), ["ready"]);
+        assert_eq!(cache.take_released(), [(link(1), "ready".to_owned())]);
         assert_eq!(
             (cache.records(), cache.queued(), cache.ready_bytes()),
             (0, 0, 0)

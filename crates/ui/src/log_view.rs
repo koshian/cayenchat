@@ -545,7 +545,6 @@ impl ChannelLog {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)] // The row, its log and its window.
     fn message_row(
         &mut self,
         chat: &ChatWindow,
@@ -1109,13 +1108,9 @@ impl Render for ChannelLog {
             chat.previews.release(window);
             // The rows about to be drawn mark theirs again.
             chat.previews.spinners.borrow_mut().clear();
-            // Avatars appear in two cached views; an image is freed only
-            // after both redrew. Redraw both once more if one lags.
-            if chat.avatars.release(avatars::Pane::ChannelLog, window) {
-                cx.on_next_frame(window, |chat, _, cx| {
-                    App::notify(cx, chat.member_list.entity_id());
-                });
-            }
+            chat.avatars
+                .release(avatars::Pane::ChannelLog, window, chat, cx);
+            chat.avatars.begin_pane_render(avatars::Pane::ChannelLog);
             let look = chat.channel_log_look(theme);
             (
                 ChannelData::of(chat),

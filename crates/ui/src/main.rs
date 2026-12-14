@@ -7698,7 +7698,6 @@ impl ChatWindow {
     /// The fixed avatar slot of a message or member row: the image when it
     /// is ready, blank while it loads, and the nickname's default avatar
     /// when there is none or it failed. It never changes the row's height.
-    #[allow(clippy::too_many_arguments)] // The row, its pane and its window.
     fn avatar_slot(
         &self,
         avatar: Option<Arc<str>>,
@@ -7720,15 +7719,13 @@ impl ChatWindow {
             Some(avatar) => self.avatars.lookup(avatar, pixels),
             None => avatars::Shown::None,
         };
-        if self.avatars.has_released() && self.avatars.release(pane, window) {
-            match pane {
-                avatars::Pane::ChannelLog => cx.on_next_frame(window, |chat, _, cx| {
-                    App::notify(cx, chat.member_list.entity_id());
-                }),
-                avatars::Pane::MemberList => cx.on_next_frame(window, |chat, _, cx| {
-                    chat.redraw_channel_log(cx);
-                }),
-            }
+        if matches!(shown, avatars::Shown::Image(_))
+            && let Some(avatar) = &avatar
+        {
+            self.avatars.record_shown(pane, avatar);
+        }
+        if self.avatars.has_released() {
+            self.avatars.release(pane, window, self, cx);
         }
         match shown {
             avatars::Shown::Image(image) => slot.child(img(image).size_full()),

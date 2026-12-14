@@ -18,7 +18,12 @@
 //! looked up, fetched, decoded or drawn, and the fetcher with its idle
 //! connections is dropped.
 
-use std::{cell::RefCell, collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 
 use cayenchat_media::{
     Fetcher, HttpFetcher, Limits, LoadError, MediaRef, Original,
@@ -175,16 +180,22 @@ pub enum Shown {
     None,
 }
 
-/// An image that left the cache, awaiting redraws of both cached avatar panes.
+/// An image that left the cache, awaiting redraws of panes that showed it.
 struct Released {
+    key: Key,
     image: Arc<RenderImage>,
-    channel_log: bool,
-    member_list: bool,
+    routed: bool,
+    channel_log_pending: bool,
+    member_list_pending: bool,
+    channel_log_notified: bool,
+    member_list_notified: bool,
 }
 
 pub struct Avatars {
     cache: RefCell<PreviewCache<Arc<RenderImage>, (), Key>>,
     originals: RefCell<Originals>,
+    channel_log_sources: RefCell<HashSet<MediaRef>>,
+    member_list_sources: RefCell<HashSet<MediaRef>>,
     limits: Limits,
     /// Some server shows avatars in the chat.
     chat_on: bool,
@@ -211,6 +222,8 @@ impl Avatars {
         let mut avatars = Self {
             cache: RefCell::new(PreviewCache::new(cache_limits())),
             originals: RefCell::default(),
+            channel_log_sources: RefCell::default(),
+            member_list_sources: RefCell::default(),
             // The thumbnail size is set per load, from the key.
             limits: Limits::avatar(ORIGINAL_PIXELS),
             chat_on: false,
@@ -258,8 +271,8 @@ impl Avatars {
         self.defaults.borrow().len()
     }
 
-    /// Off cancels loads, forgets every record and queues the images for
-    /// release once both panes have redrawn without them.
+    /// Off cancels loads, forgets every record and queues images for the
+    /// panes that may still replay them.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.chat_on = enabled;
         self.sync_live();
@@ -359,35 +372,89 @@ impl Avatars {
         self.cache.borrow().has_released()
     }
 
-    /// Frees GPU textures after both cached avatar panes have redrawn.
-    /// Call while `pane` redraws, never while it may be reused from its cache.
-    pub fn release(&self, pane: Pane, window: &mut Window) -> bool {
+    pub fn begin_pane_render(&self, pane: Pane) {
+        match pane {
+            Pane::ChannelLog => self.channel_log_sources.borrow_mut().clear(),
+            Pane::MemberList => self.member_list_sources.borrow_mut().clear(),
+        }
+    }
+
+    pub fn record_shown(&self, pane: Pane, avatar: &str) {
+        let Some(source) = policy::avatar_url(avatar, ORIGINAL_PIXELS) else {
+            return;
+        };
+        match pane {
+            Pane::ChannelLog => self.channel_log_sources.borrow_mut().insert(source),
+            Pane::MemberList => self.member_list_sources.borrow_mut().insert(source),
+        };
+    }
+
+    /// Frees GPU textures after each pane that displayed the image redraws.
+    /// Call once per pane render, never while that pane may reuse its cache.
+    pub fn release(
+        &self,
+        pane: Pane,
+        window: &mut Window,
+        chat: &ChatWindow,
+        cx: &mut Context<ChatWindow>,
+    ) {
         let mut released = self.released.borrow_mut();
         released.extend(
             self.cache
                 .borrow_mut()
                 .take_released()
                 .into_iter()
-                .map(|image| Released {
+                .map(|(key, image)| Released {
+                    key,
                     image,
-                    channel_log: false,
-                    member_list: false,
+                    routed: false,
+                    channel_log_pending: false,
+                    member_list_pending: false,
+                    channel_log_notified: false,
+                    member_list_notified: false,
                 }),
         );
         for entry in released.iter_mut() {
+            if !entry.routed {
+                let source = &entry.key.source;
+                entry.channel_log_pending = self.channel_log_sources.borrow().contains(source);
+                entry.member_list_pending = self.member_list_sources.borrow().contains(source);
+                entry.routed = true;
+            }
             match pane {
-                Pane::ChannelLog => entry.channel_log = true,
-                Pane::MemberList => entry.member_list = true,
+                Pane::ChannelLog => entry.channel_log_pending = false,
+                Pane::MemberList => entry.member_list_pending = false,
             }
         }
         released.retain(|entry| {
-            let done = entry.channel_log && entry.member_list;
+            let done = entry.routed && !entry.channel_log_pending && !entry.member_list_pending;
             if done {
                 let _ = window.drop_image(entry.image.clone());
             }
             !done
         });
-        !released.is_empty()
+        let wake_log = released.iter_mut().any(|entry| {
+            if entry.channel_log_pending && !entry.channel_log_notified {
+                entry.channel_log_notified = true;
+                true
+            } else {
+                false
+            }
+        });
+        let wake_members = released.iter_mut().any(|entry| {
+            if entry.member_list_pending && !entry.member_list_notified {
+                entry.member_list_notified = true;
+                true
+            } else {
+                false
+            }
+        });
+        if wake_log {
+            App::notify(cx, chat.channel_log.entity_id());
+        }
+        if wake_members {
+            App::notify(cx, chat.member_list.entity_id());
+        }
     }
     #[cfg(test)]
     pub fn use_fetcher(&mut self, fetcher: Arc<dyn Fetcher>) {
@@ -893,7 +960,7 @@ mod tests {
         chat.read_with(cx, |chat, _| {
             let cache = chat.avatars.cache();
             assert_eq!((cache.records(), cache.ready_bytes()), (0, 0));
-            assert_eq!(chat.avatars.waiting_release(), 0, "both panes redrew");
+            assert_eq!(chat.avatars.waiting_release(), 0, "cached images released");
         });
         events(
             &chat,
@@ -1345,10 +1412,29 @@ mod tests {
         // retry more than once; only the direction is asserted.)
         for _ in 0..5 {
             let before = count(FLAKY);
+            let pane_renders = chat.read_with(cx, |chat, _| chat.pane_renders);
+            let log_renders = chat.read_with(cx, |chat, cx| {
+                (
+                    chat.channel_log.read(cx).renders,
+                    chat.combined_log.read(cx).renders,
+                )
+            });
             std::thread::sleep(Duration::from_millis(60));
             cx.executor().advance_clock(Duration::from_secs(1));
             cx.run_until_parked();
             assert!(count(FLAKY) > before, "the timer retried");
+            let after_logs = chat.read_with(cx, |chat, cx| {
+                (
+                    chat.channel_log.read(cx).renders,
+                    chat.combined_log.read(cx).renders,
+                )
+            });
+            assert_eq!(after_logs.1, log_renders.1, "the combined log stays cached");
+            assert_eq!(
+                chat.read_with(cx, |chat, _| chat.pane_renders) - pane_renders,
+                after_logs.0 - log_renders.0,
+                "a log-only retry does not redraw the member list"
+            );
         }
         assert!(count(FLAKY) >= 6, "no attempt limit");
         // Permanent errors are not retried, and an avatar that is not on
@@ -1434,6 +1520,74 @@ mod tests {
             log_renders,
             "a member-only avatar retry leaves both logs cached"
         );
+    }
+
+    #[gpui::test]
+    fn evicting_a_log_only_avatar_releases_without_waking_the_member_list(cx: &mut TestAppContext) {
+        let fetcher = Arc::new(FakeFetcher::default());
+        let (chat, cx) = open(cx, true, false, &fetcher);
+        events(
+            &chat,
+            cx,
+            vec![
+                Event::Names {
+                    channel: "#a".into(),
+                    users: crate::support::members(&["me"]),
+                },
+                avatar("alice", Some("https://avatars.example.com/alice")),
+                say("alice", "first"),
+            ],
+        );
+        assert_eq!(
+            chat.read_with(cx, |chat, _| chat.avatars.cache().stats().ready),
+            1
+        );
+        let source = cayenchat_media::policy::avatar_url(
+            "https://avatars.example.com/alice",
+            super::ORIGINAL_PIXELS,
+        )
+        .unwrap();
+        assert!(chat.read_with(cx, |chat, _| {
+            chat.avatars.channel_log_sources.borrow().contains(&source)
+        }));
+        // The pane still holds its last image, but the state no longer asks
+        // for it. Release routing must use the pane's drawn source set.
+        chat.update(cx, |chat, _| {
+            chat.state.set_avatar(NetworkId(1), "alice", None);
+            chat.avatars
+                .cache
+                .get_mut()
+                .forget(|key| key.source == source);
+        });
+        let log_renders = chat.read_with(cx, |chat, cx| chat.channel_log.read(cx).renders);
+        let combined_renders = chat.read_with(cx, |chat, cx| chat.combined_log.read(cx).renders);
+        let rendered = chat.read_with(cx, |chat, _| chat.pane_renders);
+        chat.update(cx, |chat, cx| chat.redraw_channel_log(cx));
+        cx.run_until_parked();
+        let next_log_renders = chat.read_with(cx, |chat, cx| chat.channel_log.read(cx).renders);
+        assert!(
+            next_log_renders > log_renders,
+            "the selected log releases its cached image"
+        );
+        assert_eq!(
+            chat.read_with(cx, |chat, cx| chat.combined_log.read(cx).renders),
+            combined_renders,
+            "avatar release does not wake the combined log"
+        );
+        assert_eq!(
+            chat.read_with(cx, |chat, _| chat.pane_renders) - rendered,
+            next_log_renders - log_renders,
+            "the member list is not woken for a log-only image"
+        );
+        assert_eq!(
+            chat.read_with(cx, |chat, _| chat.avatars.waiting_release()),
+            0
+        );
+        let stable = chat.read_with(cx, |chat, _| chat.pane_renders);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(chat.read_with(cx, |chat, _| chat.pane_renders), stable);
     }
 
     #[gpui::test]

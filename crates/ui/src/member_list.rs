@@ -164,6 +164,10 @@ impl MemberList {
     }
 
     pub(crate) fn shows_avatar_source(&self, chat: &ChatWindow, source: &MediaRef) -> bool {
+        Self::selected_roster_shows_avatar(chat, source)
+    }
+
+    pub(crate) fn selected_roster_shows_avatar(chat: &ChatWindow, source: &MediaRef) -> bool {
         let Some(channel) = chat.state.selected_channel() else {
             return false;
         };
@@ -307,18 +311,11 @@ impl Render for MemberList {
             self.avatar_revision,
             self.menu.is_some(),
         ));
-        // Avatars appear in two cached views (this and the channel log); an
-        // image is freed only after both redrew. Redraw both once more if one
-        // lags.
-        if chat
-            .read(cx)
-            .avatars
-            .release(avatars::Pane::MemberList, window)
-        {
-            chat.update(cx, |_, cx| {
-                cx.on_next_frame(window, |chat, _, cx| chat.redraw_channel_log(cx));
-            });
-        }
+        chat.update(cx, |chat, cx| {
+            chat.avatars
+                .release(avatars::Pane::MemberList, window, chat, cx);
+            chat.avatars.begin_pane_render(avatars::Pane::MemberList);
+        });
         let member_count = selected_participants(&chat.read(cx).state).len();
         let theme = theme::current(cx);
         div()
