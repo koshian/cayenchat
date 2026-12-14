@@ -430,7 +430,7 @@ impl ChatWindow {
             focus_pending: true,
         });
         self.server_menu = None;
-        self.member_menu = None;
+        self.close_member_menu(cx);
         self.channel_menu = None;
         self.log_menu = None;
         cx.notify();

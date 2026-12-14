@@ -64,6 +64,7 @@ mod localization;
 mod log_list;
 mod log_search;
 mod log_view;
+mod member_list;
 mod member_selection;
 mod menu_bar;
 mod multiline;
@@ -1008,6 +1009,9 @@ struct ChatWindow {
     /// selection and rows.
     channel_log: Entity<ChannelLog>,
     combined_log: Entity<CombinedLog>,
+    /// The member list, a view of its own that keeps the chosen members, the
+    /// member menu and its scroll position.
+    member_list: Entity<member_list::MemberList>,
     // The wallpapers of the four areas (#928, #962).
     wallpapers: channel_look::Wallpapers,
     // Created on first render, when this window's entity exists.
@@ -1048,15 +1052,12 @@ struct ChatWindow {
     key_write_clock: u64,
     key_notes_applied: std::collections::BTreeMap<(String, String), u64>,
     server_menu: Option<ServerMenu>,
-    member_menu: Option<MemberMenu>,
     channel_menu: Option<ChannelMenu>,
     /// The menu of a right click on a group heading (D075).
     group_menu: Option<GroupMenu>,
     /// The menu of a right click in the channel log.
     log_menu: Option<LogMenu>,
     member_prompt: Option<MemberPrompt>,
-    /// Members chosen in the member list of the selected channel.
-    member_selection: member_selection::MemberSelection,
     /// Sent drafts recalled with Up/Down in the draft input.
     input_history: input_history::InputHistory,
     /// One row per server whose nickname was rejected during registration,
@@ -1181,7 +1182,6 @@ struct ChatWindow {
     /// standard list keys (see [`list_keys`]) while focused.
     tree_focus: FocusHandle,
     members_focus: FocusHandle,
-    members_scroll: UniformListScrollHandle,
     /// Share of the two logs' height taken by the channel log; changed by
     /// dragging the bottom edge of the draft input, kept for this run only.
     log_split: f32,
@@ -1320,31 +1320,6 @@ enum LogMenuChoice {
     Private,
 }
 
-struct MemberMenu {
-    position: Point<Pixels>,
-    network: NetworkId,
-    nickname: String,
-    channel: String,
-    /// The menu is about the peer of a private conversation: no channel
-    /// actions (invite, op).
-    private: bool,
-    /// The chosen members when the menu was opened on one of two or more
-    /// chosen members: it then acts on all of them (and `nickname` is the one
-    /// clicked). Empty for a menu about one member.
-    group: Vec<String>,
-    /// The CTCP submenu is open.
-    ctcp_open: bool,
-}
-
-/// The CTCP submenu items in order: the menu label key and the request tag.
-const MEMBER_CTCP_ITEMS: [(Key, &str); 5] = [
-    (Key::MemberCtcpPing, "PING"),
-    (Key::MemberCtcpTime, "TIME"),
-    (Key::MemberCtcpVersion, "VERSION"),
-    (Key::MemberCtcpUserinfo, "USERINFO"),
-    (Key::MemberCtcpClientinfo, "CLIENTINFO"),
-];
-
 #[derive(Clone, Copy)]
 enum MemberPromptKind {
     PrivateMessage,
@@ -1384,15 +1359,6 @@ struct NickPrompt {
     /// Set when shown from an event; render focuses the input if no other
     /// nickname field has focus.
     focus_pending: bool,
-}
-
-#[derive(Clone, Copy)]
-enum MemberMenuChoice {
-    Whois,
-    PrivateMessage,
-    Invite,
-    GiveOp,
-    Deop,
 }
 
 struct MemberPrompt {
@@ -1667,6 +1633,7 @@ impl ChatWindow {
             state,
             channel_log: cx.new(|cx| ChannelLog::new(&chat, log_focus.clone(), cx)),
             combined_log: cx.new(|cx| CombinedLog::new(&chat, cx)),
+            member_list: cx.new(|cx| member_list::MemberList::new(&chat, cx)),
             wallpapers: channel_look::Wallpapers::default(),
             panes: None,
             join_selected: None,
@@ -1692,11 +1659,9 @@ impl ChatWindow {
             next_network_id,
             server_menu: None,
             group_menu: None,
-            member_menu: None,
             channel_menu: None,
             log_menu: None,
             member_prompt: None,
-            member_selection: Default::default(),
             input_history: Default::default(),
             nick_prompts: Vec::new(),
             key_prompts: Vec::new(),
@@ -1776,7 +1741,6 @@ impl ChatWindow {
             log_focus,
             tree_focus: cx.focus_handle(),
             members_focus: cx.focus_handle(),
-            members_scroll: UniformListScrollHandle::new(),
             log_split: DEFAULT_LOG_SPLIT,
             log_split_dragging: false,
             left_column_bounds: Rc::new(Cell::new(None)),
@@ -2028,13 +1992,15 @@ impl ChatWindow {
 
     /// Whoever left (or renamed) is no longer chosen, so a later user of that
     /// nickname is not.
-    fn retain_chosen_members(&mut self, network: NetworkId, id: ConversationId) {
+    fn retain_chosen_members(&mut self, network: NetworkId, id: ConversationId, cx: &mut App) {
         if let Some(conversation) = self.state.conversation(id) {
-            self.member_selection.retain_present(
-                self.state.name_rule(network),
-                id,
-                &conversation.members,
-            );
+            self.member_list.update(cx, |list, _| {
+                list.selection.retain_present(
+                    self.state.name_rule(network),
+                    id,
+                    &conversation.members,
+                )
+            });
         }
     }
 
@@ -2063,10 +2029,16 @@ impl ChatWindow {
     /// offered on ourselves, and a menu left open for the peer is closed so it
     /// does not act on a row that is no longer the chosen one. Returns whether
     /// the click was ours.
-    fn right_click_on_self(&mut self, private: bool, network: NetworkId, nickname: &str) -> bool {
+    fn right_click_on_self(
+        &mut self,
+        private: bool,
+        network: NetworkId,
+        nickname: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let own = private && self.is_own_nickname(network, nickname);
         if own {
-            self.dismiss_menus();
+            self.dismiss_menus(cx);
         }
         own
     }
@@ -2096,14 +2068,6 @@ impl ChatWindow {
             .map(|profile| profile.avatar_url.trim())
             .filter(|url| !url.is_empty());
         Some(url.map(Into::into))
-    }
-
-    /// What the right-hand list shows for the selected conversation: a
-    /// channel's members, or for a private conversation its two participants
-    /// (us, then the peer). The peer stays listed after they quit, as long as
-    /// the conversation exists.
-    fn participants(&self) -> member_selection::Participants<'_> {
-        selected_participants(&self.state)
     }
 
     /// Mentions of our nickname and keywords in an incoming message, looked
@@ -2731,8 +2695,8 @@ impl ChatWindow {
         self.state.connection_starting(network);
         self.state
             .set_own_nickname(network, config.nickname.clone());
-        if self.menus_for(network) {
-            self.member_menu = None;
+        if self.menus_for(network, cx) {
+            self.close_member_menu(cx);
             self.channel_menu = None;
             self.log_menu = None;
         }
@@ -2818,8 +2782,10 @@ impl ChatWindow {
     }
 
     /// Whether the open member or channel menu belongs to `network`.
-    fn menus_for(&self, network: NetworkId) -> bool {
-        self.member_menu
+    fn menus_for(&self, network: NetworkId, cx: &App) -> bool {
+        self.member_list
+            .read(cx)
+            .menu
             .as_ref()
             .is_some_and(|menu| menu.network == network)
             || self
@@ -3309,86 +3275,12 @@ impl ChatWindow {
                 reason,
                 line: message.clone(),
             },
+            cx,
         );
         // Another server's disconnect is shown in its tree row and log only.
         if announce && self.selected_network_id() == Some(network) {
             self.raise_error(Some(network), message, notices::Origin::Background, cx);
         }
-    }
-
-    /// Opens or closes the CTCP submenu of the open member menu; nothing is
-    /// sent.
-    fn set_member_ctcp_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        if let Some(menu) = self.member_menu.as_mut()
-            && menu.ctcp_open != open
-        {
-            menu.ctcp_open = open;
-            cx.notify();
-        }
-    }
-
-    fn member_command(&mut self, command: MemberCommand, cx: &mut Context<Self>) {
-        let Some(menu) = self.member_menu.take() else {
-            return;
-        };
-        if command == MemberCommand::Whois {
-            let result = self.request_whois(menu.network, &menu.nickname, cx);
-            self.report_sent(menu.network, result, cx);
-            cx.notify();
-            return;
-        }
-        let result = self
-            .registered_connection(menu.network)
-            .and_then(|connection| connection.send_member_command(&menu.nickname, command.clone()));
-        self.report_sent(menu.network, result, cx);
-        cx.notify();
-    }
-
-    /// The members of a group menu who are still chosen, now. The menu keeps
-    /// the nicknames it was opened with, but while it is open someone may have
-    /// left and someone else taken the nickname; the choice is trimmed with
-    /// every roster, so a newcomer is not among the chosen.
-    fn menu_group_now(&self, menu: &MemberMenu) -> Vec<String> {
-        let Some(id) = self.state.channel_id(menu.network, &menu.channel) else {
-            return Vec::new();
-        };
-        let Some(conversation) = self.state.conversation(id) else {
-            return Vec::new();
-        };
-        let mapping = self.state.name_rule(menu.network);
-        let chosen = self
-            .member_selection
-            .nicknames(mapping, id, &conversation.members)
-            .iter()
-            .map(|nickname| cayenchat_irc_core::text::nickname_key(mapping, nickname))
-            .collect::<Vec<_>>();
-        menu.group
-            .iter()
-            .filter(|nickname| {
-                chosen.contains(&cayenchat_irc_core::text::nickname_key(
-                    mapping,
-                    nickname.as_str(),
-                ))
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// Gives or takes op or voice for every member the open menu acts on, as
-    /// chosen at the moment of the click.
-    fn member_modes(&mut self, mode: cayenchat_irc_core::MemberMode, cx: &mut Context<Self>) {
-        let Some(menu) = self.member_menu.take() else {
-            return;
-        };
-        let group = self.menu_group_now(&menu);
-        // Nobody left to act on: nothing is sent.
-        if !group.is_empty() {
-            let result = self
-                .registered_connection(menu.network)
-                .and_then(|connection| connection.send_member_modes(&menu.channel, mode, &group));
-            self.report_sent(menu.network, result, cx);
-        }
-        cx.notify();
     }
 
     /// Just before the machine sleeps: sends QUIT with the sleep message on
@@ -3629,9 +3521,12 @@ impl ChatWindow {
         }
     }
 
-    fn dismiss_menus(&mut self) -> bool {
+    fn dismiss_menus(&mut self, cx: &mut App) -> bool {
         let server = self.server_menu.take().is_some();
-        let member = self.member_menu.take().is_some();
+        let member = self
+            .member_list
+            .update(cx, |list, _| list.menu.take())
+            .is_some();
         let channel = self.channel_menu.take().is_some();
         let log = self.log_menu.take().is_some();
         let group = self.group_menu.take().is_some();
@@ -3686,7 +3581,7 @@ impl ChatWindow {
             .map(str::to_owned);
         let viewport = window.viewport_size();
         self.server_menu = None;
-        self.member_menu = None;
+        self.close_member_menu(cx);
         self.channel_menu = None;
         self.member_prompt = None;
         self.log_menu = Some(LogMenu {
@@ -3889,7 +3784,7 @@ impl ChatWindow {
 
     /// What the toolbar's buttons can do now. Computed when the chat state
     /// changes (see `toolbar`), never while drawing.
-    fn toolbar_state(&self) -> toolbar::State {
+    fn toolbar_state(&self, cx: &App) -> toolbar::State {
         let channel = self.state.selected_channel().filter(|c| !c.is_private());
         let registered = self
             .selected_network_id()
@@ -3909,33 +3804,9 @@ impl ChatWindow {
                 .conversations()
                 .iter()
                 .any(|conversation| self.state.is_unread(conversation.id)),
-            can_whois: registered && self.can_whois_selected(),
+            can_whois: registered && self.can_whois_selected(cx),
             can_upload: self.inputs.contains_key(&self.state.selection()),
         }
-    }
-
-    /// Whether `whois_target` has someone, without walking the member list,
-    /// which this runs for on every chat notification.
-    fn can_whois_selected(&self) -> bool {
-        let Some(conversation) = self.state.selected_channel() else {
-            return false;
-        };
-        conversation.is_private() || self.member_selection.count(conversation.id) == 1
-    }
-
-    /// Whom the toolbar's WHOIS asks about: the peer of a private
-    /// conversation, or the one member chosen in the member list.
-    fn whois_target(&self) -> Option<String> {
-        let conversation = self.state.selected_channel()?;
-        if conversation.is_private() {
-            return Some(conversation.name.clone());
-        }
-        let mut chosen = self.member_selection.nicknames(
-            self.state.name_rule(conversation.network),
-            conversation.id,
-            &conversation.members,
-        );
-        (chosen.len() == 1).then(|| chosen.remove(0))
     }
 
     fn toolbar_join_or_part(&mut self, cx: &mut Context<Self>) {
@@ -3951,7 +3822,7 @@ impl ChatWindow {
     }
 
     fn toolbar_whois(&mut self, cx: &mut Context<Self>) {
-        let (Some(network), Some(nickname)) = (self.selected_network_id(), self.whois_target())
+        let (Some(network), Some(nickname)) = (self.selected_network_id(), self.whois_target(cx))
         else {
             return;
         };
@@ -4363,7 +4234,7 @@ impl ChatWindow {
             ((viewport.width - px(300.)) / 2.).max(px(0.)),
             ((viewport.height - px(140.)) / 2.).max(px(0.)),
         );
-        self.member_menu = None;
+        self.close_member_menu(cx);
         self.server_menu = None;
         self.show_member_prompt(
             network,
@@ -4381,7 +4252,7 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(menu) = self.member_menu.take() else {
+        let Some(menu) = self.take_member_menu(cx) else {
             return;
         };
         self.show_member_prompt(menu.network, menu.nickname, kind, menu.position, window, cx);
@@ -4459,7 +4330,7 @@ impl ChatWindow {
     fn show_nick_prompt(&mut self, network: NetworkId, rejected: String, cx: &mut Context<Self>) {
         let suggestion = format!("{rejected}_");
         self.server_menu = None;
-        self.member_menu = None;
+        self.close_member_menu(cx);
         self.channel_menu = None;
         self.log_menu = None;
         if let Some(prompt) = self
@@ -5183,23 +5054,6 @@ impl ChatWindow {
         cx.notify();
     }
 
-    fn clear_member_selection(&mut self, cx: &mut Context<Self>) {
-        self.member_selection.clear();
-        cx.notify();
-    }
-
-    /// Applies a click on row `index` of the selected channel's member list.
-    fn click_member(&mut self, index: usize, click: member_selection::Click) {
-        let Some(channel) = self.state.selected_channel() else {
-            return;
-        };
-        let conversation = channel.id;
-        let mapping = self.state.name_rule(channel.network);
-        let members = selected_participants(&self.state);
-        self.member_selection
-            .click(mapping, conversation, &members, index, click);
-    }
-
     /// The standard list keys while the channel tree has focus. Moving
     /// selects as it goes and keeps focus on the tree; Enter selects and
     /// returns to the draft.
@@ -5222,62 +5076,6 @@ impl ChatWindow {
             self.dispatch(command.command, window, cx);
         } else {
             self.dispatch_keeping_focus(command.command, window, cx);
-        }
-    }
-
-    /// The standard list keys while the member list has focus: they move
-    /// the one chosen member.
-    fn members_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.modifiers.modified() {
-            return;
-        }
-        let Some(key) = list_keys::ListKey::from_key(event.keystroke.key.as_str()) else {
-            return;
-        };
-        let Some(channel) = self.state.selected_channel() else {
-            return;
-        };
-        cx.stop_propagation();
-        let conversation = channel.id;
-        let mapping = self.state.name_rule(channel.network);
-        let members = selected_participants(&self.state);
-        let current = self
-            .member_selection
-            .anchor_index(mapping, conversation, &members);
-        // The measured row height and the pixel range now in view.
-        let (row_height, view_top, view_bottom) = {
-            let state = self.members_scroll.0.borrow();
-            let row_height = state
-                .last_item_size
-                .map_or(22., |size| {
-                    f32::from(size.contents.height) / members.len() as f32
-                })
-                .max(1.);
-            let top = -f32::from(state.base_handle.offset().y);
-            let height = f32::from(state.base_handle.bounds().size.height);
-            (row_height, top, top + height)
-        };
-        let page = ((view_bottom - view_top) / row_height) as usize;
-        if let Some(index) = list_keys::target(current, members.len(), key, page) {
-            self.member_selection.click(
-                mapping,
-                conversation,
-                &members,
-                index,
-                member_selection::Click::Only,
-            );
-            // Scrolls only when the row is out of view, by the least amount:
-            // a row above the view lands at the top, one below at the bottom.
-            let (row_top, row_bottom) =
-                (index as f32 * row_height, (index + 1) as f32 * row_height);
-            if row_top < view_top {
-                self.members_scroll
-                    .scroll_to_item(index, ScrollStrategy::Top);
-            } else if row_bottom > view_bottom {
-                self.members_scroll
-                    .scroll_to_item(index, ScrollStrategy::Bottom);
-            }
-            cx.notify();
         }
     }
 
@@ -5309,7 +5107,7 @@ impl ChatWindow {
             return;
         }
         self.server_menu = None;
-        self.member_menu = None;
+        self.close_member_menu(cx);
         self.channel_menu = None;
         self.log_menu = None;
         let effects = self.state.dispatch(command);
@@ -5445,8 +5243,9 @@ impl ChatWindow {
                 // one (large channels republish on every JOIN and PART);
                 // only who left in between still matters.
                 if let Some(id) = self.state.channel_id(network, channel) {
-                    self.member_selection
-                        .retain_present(self.state.name_rule(network), id, users);
+                    let rule = self.state.name_rule(network);
+                    self.member_list
+                        .update(cx, |list, _| list.selection.retain_present(rule, id, users));
                 }
                 continue;
             }
@@ -5499,6 +5298,7 @@ impl ChatWindow {
                         cayenchat_app::events::Event::JoinRefusedQuietly {
                             channel: channel.clone(),
                         },
+                        cx,
                     );
                     continue;
                 }
@@ -6254,7 +6054,7 @@ impl Render for ChatWindow {
             let bar = match &self.toolbar {
                 Some(bar) => bar.clone(),
                 None => {
-                    let bar = toolbar::view(self.toolbar_state(), cx);
+                    let bar = toolbar::view(self.toolbar_state(cx), cx);
                     self.toolbar = Some(bar.clone());
                     bar
                 }
@@ -6441,42 +6241,6 @@ impl ChatWindow {
 }
 
 impl ChatWindow {
-    fn render_pane(
-        &mut self,
-        kind: PaneKind,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        #[cfg(test)]
-        {
-            self.pane_renders += 1;
-        }
-        let theme = theme::current(cx);
-        match kind {
-            PaneKind::MemberList => {
-                let member_count = self.participants().len();
-                div()
-                    .relative()
-                    .size_full()
-                    .child(
-                        uniform_list(
-                            "members",
-                            member_count,
-                            cx.processor(Self::render_member_rows),
-                        )
-                        .track_scroll(&self.members_scroll)
-                        .size_full(),
-                    )
-                    .child(scrollbar::scrollbar(
-                        "scrollbar-members",
-                        &self.members_scroll,
-                        theme.text_muted,
-                    ))
-                    .into_any_element()
-            }
-        }
-    }
-
     fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme::current(cx);
         self.sync_log_lists(cx);
@@ -6598,6 +6362,7 @@ impl ChatWindow {
                 ChatPanes::new(
                     self.channel_log.clone().into(),
                     self.combined_log.clone().into(),
+                    self.member_list.clone().into(),
                     self.previews.spinners.clone(),
                     cx,
                 )
@@ -7261,214 +7026,7 @@ impl ChatWindow {
             }
             popup
         });
-        let member_menu = self.member_menu.as_ref().map(|menu| {
-            let mut popup = div()
-                .id("member-context-menu")
-                .occlude()
-                .w(px(210.))
-                .p_1()
-                .bg(theme.surface)
-                .border_1()
-                .border_color(border)
-                .shadow_md();
-            let enabled = self.registered_connection(menu.network).is_ok();
-            if !menu.group.is_empty() {
-                use cayenchat_irc_core::MemberMode;
-                popup = popup
-                    .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .text_color(theme.text_secondary)
-                            .child(self.i18n.member_group_title(&menu.group.len().to_string())),
-                    )
-                    .child(div().my_1().border_t_1().border_color(theme.separator));
-                for (index, (mode, key)) in [
-                    (MemberMode::Op, Key::MemberGiveOp),
-                    (MemberMode::Deop, Key::MemberDeop),
-                    (MemberMode::Voice, Key::MemberGiveVoice),
-                    (MemberMode::Devoice, Key::MemberDevoice),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    popup = popup.child(
-                        div()
-                            .id(("member-group-action", index))
-                            .px_2()
-                            .py_1()
-                            .child(self.i18n.text(key))
-                            .when(enabled, |d| {
-                                d.cursor_pointer()
-                                    .hover(|d| d.bg(theme.hover_strong))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.member_modes(mode, cx)
-                                    }))
-                            })
-                            .when(!enabled, |d| d.text_color(theme.text_muted)),
-                    );
-                }
-                return popup;
-            }
-            let choices = [
-                (MemberMenuChoice::Whois, Key::MemberWhois),
-                (MemberMenuChoice::PrivateMessage, Key::MemberPrivateMessage),
-                (MemberMenuChoice::Invite, Key::MemberInvite),
-                (MemberMenuChoice::GiveOp, Key::MemberGiveOp),
-                (MemberMenuChoice::Deop, Key::MemberDeop),
-            ];
-            let shown = member_menu_choice_count(menu.private, choices.len());
-            for (index, (choice, key)) in choices.into_iter().take(shown).enumerate() {
-                if index == 3 {
-                    popup = popup.child(div().my_1().border_t_1().border_color(theme.separator));
-                }
-                let channel = menu.channel.clone();
-                popup = popup.child(
-                    div()
-                        .id(("member-menu-action", index))
-                        .px_2()
-                        .py_1()
-                        .child(self.i18n.text(key))
-                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                            if *hovered {
-                                this.set_member_ctcp_open(false, cx);
-                            }
-                        }))
-                        .when(enabled, |d| {
-                            d.cursor_pointer()
-                                .hover(|d| d.bg(theme.hover_strong))
-                                .on_click(cx.listener(move |this, _, window, cx| match choice {
-                                    MemberMenuChoice::Whois => {
-                                        this.member_command(MemberCommand::Whois, cx)
-                                    }
-                                    MemberMenuChoice::PrivateMessage => this.open_member_prompt(
-                                        MemberPromptKind::PrivateMessage,
-                                        window,
-                                        cx,
-                                    ),
-                                    MemberMenuChoice::Invite => this.open_member_prompt(
-                                        MemberPromptKind::Invite,
-                                        window,
-                                        cx,
-                                    ),
-                                    MemberMenuChoice::GiveOp => this.member_command(
-                                        MemberCommand::GiveOp {
-                                            channel: channel.clone(),
-                                        },
-                                        cx,
-                                    ),
-                                    MemberMenuChoice::Deop => this.member_command(
-                                        MemberCommand::Deop {
-                                            channel: channel.clone(),
-                                        },
-                                        cx,
-                                    ),
-                                }))
-                        })
-                        .when(!enabled, |d| d.text_color(theme.text_muted)),
-                );
-            }
-            // The CTCP submenu opens to the right, or to the left when the
-            // window has no room there. Opening it sends nothing.
-            let submenu_left = menu.position.x + px(210. * 2.) > window.viewport_size().width;
-            let mut ctcp_row = div()
-                .id("member-menu-ctcp")
-                .relative()
-                .flex()
-                .justify_between()
-                .px_2()
-                .py_1()
-                .child(self.i18n.text(Key::MemberCtcp))
-                .child(channel_groups::tree_icon(
-                    "chevron-right",
-                    if enabled {
-                        theme.text
-                    } else {
-                        theme.text_muted
-                    },
-                ))
-                .when(enabled, |d| {
-                    d.cursor_pointer()
-                        .hover(|d| d.bg(theme.hover_strong))
-                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                            if *hovered {
-                                this.set_member_ctcp_open(true, cx);
-                            }
-                        }))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let open = this.member_menu.as_ref().is_some_and(|m| !m.ctcp_open);
-                            this.set_member_ctcp_open(open, cx);
-                        }))
-                })
-                .when(!enabled, |d| d.text_color(theme.text_muted));
-            if enabled && menu.ctcp_open {
-                let mut submenu = div()
-                    .id("member-menu-ctcp-items")
-                    .occlude()
-                    .absolute()
-                    .top(px(-4.))
-                    .w(px(130.))
-                    .p_1()
-                    .bg(theme.surface)
-                    .border_1()
-                    .border_color(border)
-                    .shadow_md();
-                submenu = if submenu_left {
-                    submenu.right(px(210. - 8.))
-                } else {
-                    submenu.left(px(210. - 8.))
-                };
-                for (index, (key, tag)) in MEMBER_CTCP_ITEMS.into_iter().enumerate() {
-                    submenu = submenu.child(
-                        div()
-                            .id(("member-menu-ctcp-item", index))
-                            .px_2()
-                            .py_1()
-                            .child(self.i18n.text(key))
-                            .cursor_pointer()
-                            .hover(|d| d.bg(theme.hover_strong))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.member_command(
-                                    MemberCommand::Ctcp {
-                                        tag: tag.to_owned(),
-                                    },
-                                    cx,
-                                )
-                            })),
-                    );
-                }
-                ctcp_row = ctcp_row.child(submenu);
-            }
-            popup = popup
-                .child(div().my_1().border_t_1().border_color(theme.separator))
-                .child(ctcp_row);
-            // On our own row in a channel, changing the nickname comes last.
-            if !menu.private && self.is_own_nickname(menu.network, &menu.nickname) {
-                popup = popup
-                    .child(div().my_1().border_t_1().border_color(theme.separator))
-                    .child(
-                        div()
-                            .id("member-menu-nick")
-                            .px_2()
-                            .py_1()
-                            .child(self.i18n.text(Key::ServerMenuNick))
-                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                if *hovered {
-                                    this.set_member_ctcp_open(false, cx);
-                                }
-                            }))
-                            .when(enabled, |d| {
-                                d.cursor_pointer()
-                                    .hover(|d| d.bg(theme.hover_strong))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_member_prompt(MemberPromptKind::Nick, window, cx)
-                                    }))
-                            })
-                            .when(!enabled, |d| d.text_color(theme.text_muted)),
-                    );
-            }
-            popup
-        });
+        let member_menu = self.render_member_menu(window, cx);
         if let Some(prompt) = self.member_prompt.as_mut()
             && prompt.focus_pending
         {
@@ -7572,14 +7130,14 @@ impl ChatWindow {
             .key_context("ChatWindow")
             .relative()
             .on_click(cx.listener(|this, _, _, cx| {
-                if this.dismiss_menus() {
+                if this.dismiss_menus(cx) {
                     cx.notify();
                 }
             }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
-                    if this.dismiss_menus() {
+                    if this.dismiss_menus(cx) {
                         cx.notify();
                     }
                 }),
@@ -7659,10 +7217,9 @@ impl ChatWindow {
                 self.server_menu.as_ref().zip(server_menu),
                 |d, (at, menu)| d.child(snapped_menu(at.position, menu)),
             )
-            .when_some(
-                self.member_menu.as_ref().zip(member_menu),
-                |d, (at, menu)| d.child(snapped_menu(at.position, menu)),
-            )
+            .when_some(member_menu, |d, (position, menu)| {
+                d.child(snapped_menu(position, menu))
+            })
             .when_some(
                 self.channel_menu.as_ref().zip(channel_menu),
                 |d, (at, menu)| d.child(snapped_menu(at.position, menu)),
@@ -7773,44 +7330,11 @@ impl ChatWindow {
     }
 }
 
-#[derive(Clone, Copy)]
-enum PaneKind {
-    MemberList,
-}
-
-/// A chat window pane rendered as its own view. GPUI redraws the whole window
-/// whenever the draft input changes; used with [`AnyView::cached`], a pane
-/// instead reuses its previous layout and paint unless it was notified. The
-/// pane re-renders whenever the chat window is notified (state changes) and
-/// when its own list scrolls or a row's hover state changes. The logs are
-/// views of their own with their own state ([`log_view`]).
-struct ChatPane {
-    chat: WeakEntity<ChatWindow>,
-    kind: PaneKind,
-    _chat_changed: Subscription,
-}
-
-impl Render for ChatPane {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let kind = self.kind;
-        // Rows and their listeners belong to the chat window, so build them in
-        // its context; it is not being updated while panes lay out.
-        self.chat
-            .update(cx, |chat, cx| {
-                // Avatars appear in two cached views (this and the channel
-                // log); an image is freed only after both redrew. Redraw both
-                // once more if one lags.
-                if matches!(kind, PaneKind::MemberList)
-                    && chat.avatars.release(avatars::Pane::MemberList, window)
-                {
-                    cx.on_next_frame(window, |chat, _, cx| chat.redraw_channel_log(cx));
-                }
-                chat.render_pane(kind, window, cx)
-            })
-            .unwrap_or_else(|_| div().into_any_element())
-    }
-}
-
+/// The views of the window's panes. GPUI redraws the whole window whenever
+/// the draft input changes; used with [`AnyView::cached`], a pane instead
+/// reuses its previous layout and paint unless it was notified. The logs
+/// ([`log_view`]), the member list ([`member_list`]) and the channel tree
+/// ([`tree_view`]) are views with their own state.
 #[derive(Clone)]
 struct ChatPanes {
     channel_log: AnyView,
@@ -7824,22 +7348,15 @@ impl ChatPanes {
     fn new(
         channel_log: AnyView,
         combined_log: AnyView,
+        member_list: AnyView,
         spinners: previews::SpinnerSlots,
         cx: &mut Context<ChatWindow>,
     ) -> Self {
         let chat = cx.entity();
-        let mut pane = |kind| {
-            let chat = chat.clone();
-            AnyView::from(cx.new(|cx| ChatPane {
-                chat: chat.downgrade(),
-                kind,
-                _chat_changed: cx.observe(&chat, |_, _, cx| cx.notify()),
-            }))
-        };
         Self {
             channel_log,
             combined_log,
-            member_list: pane(PaneKind::MemberList),
+            member_list,
             channel_tree: cx.new(|cx| tree_view::ChannelTree::new(&chat, cx)),
             preview_spinners: cx
                 .new(|_| previews::SpinnerOverlay { slots: spinners })
@@ -8102,167 +7619,6 @@ impl ChatWindow {
                 slot.child(img(self.avatars.default_sized(nickname, pixels)).size_full())
             }
         }
-    }
-
-    fn render_member_rows(
-        &mut self,
-        range: std::ops::Range<usize>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let theme = theme::current(cx);
-        let Some(channel) = self.state.selected_channel() else {
-            return Vec::new();
-        };
-        let participants = self.participants();
-        let end = range.end.min(participants.len());
-        let start = range.start.min(end);
-        let network = channel.network;
-        let conversation = channel.id;
-        let private = channel.is_private();
-        let avatars_shown = self.avatars_shown(network);
-        (start..end)
-            .map(|index| {
-                let member = participants.get(index).cloned().unwrap_or_default();
-                let selected = self.member_selection.contains(
-                    self.state.name_rule(network),
-                    conversation,
-                    &member,
-                );
-                let channel = channel.name.clone();
-                let nickname = member.nickname.clone();
-                let label: SharedString = display::neutralize_bidi(&member.label())
-                    .into_owned()
-                    .into();
-                let avatar = avatars_shown.then(|| {
-                    self.own_avatar_for(network, &nickname).unwrap_or_else(|| {
-                        self.state
-                            .avatars()
-                            .current(
-                                network,
-                                &cayenchat_irc_core::text::nickname_key(
-                                    self.state.name_rule(network),
-                                    &nickname,
-                                ),
-                            )
-                            .cloned()
-                    })
-                });
-                let has_avatar = avatar.is_some();
-                exclusive_row(div().id(("member", index)))
-                    .debug_selector(move || format!("member-row-{index}"))
-                    .px_2()
-                    .py(px(1.))
-                    .when(selected, |d| d.bg(theme.selected))
-                    .when(!selected, |d| d.hover(|d| d.bg(theme.hover)))
-                    .when_some(avatar, |row, avatar| {
-                        row.flex().items_center().gap_1().child(self.avatar_slot(
-                            avatar,
-                            &nickname,
-                            avatars::SLOT,
-                            window.scale_factor(),
-                            cx,
-                        ))
-                    })
-                    // The list gives every row the height of the first, so a
-                    // nickname that wrapped would overlap the next row.
-                    // Beside an avatar the row is a flex row and the name
-                    // takes what is left of it; without one the row is a
-                    // block and the name is as wide as the row.
-                    .child(
-                        div()
-                            .when(has_avatar, |name| name.flex_1())
-                            .min_w_0()
-                            .truncate()
-                            .child(label.clone()),
-                    )
-                    // A shortened name is read in full on hover.
-                    .tooltip({
-                        move |_, cx| {
-                            let full = label.clone();
-                            cx.new(|_| tooltip::TextTooltip(full)).into()
-                        }
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            // The row blocks the pane's own handler below it.
-                            window.focus(&this.members_focus, cx);
-                            let click = if event.modifiers.secondary(cx) {
-                                member_selection::Click::Toggle
-                            } else if event.modifiers.shift {
-                                member_selection::Click::Range
-                            } else {
-                                member_selection::Click::Only
-                            };
-                            this.click_member(index, click);
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            // A menu for a member outside the chosen ones
-                            // acts on that member alone.
-                            if !selected {
-                                this.click_member(index, member_selection::Click::Only);
-                            }
-                            // Nothing to offer on ourselves in a private
-                            // conversation.
-                            if this.right_click_on_self(private, network, &nickname) {
-                                cx.stop_propagation();
-                                cx.notify();
-                                return;
-                            }
-                            // On one of several chosen members the menu acts
-                            // on all of them; participants of a private
-                            // conversation have no channel modes to give.
-                            let group = if private {
-                                Vec::new()
-                            } else {
-                                let participants = this.participants();
-                                this.state
-                                    .selected_channel()
-                                    .map(|channel| {
-                                        this.member_selection.nicknames(
-                                            this.state.name_rule(channel.network),
-                                            channel.id,
-                                            &participants,
-                                        )
-                                    })
-                                    .filter(|chosen| chosen.len() >= 2)
-                                    .unwrap_or_default()
-                            };
-                            let viewport = window.viewport_size();
-                            this.server_menu = None;
-                            this.channel_menu = None;
-                            this.log_menu = None;
-                            this.member_prompt = None;
-                            this.member_menu = Some(MemberMenu {
-                                position: point(
-                                    event
-                                        .position
-                                        .x
-                                        .min((viewport.width - px(210.)).max(px(0.))),
-                                    event
-                                        .position
-                                        .y
-                                        .min((viewport.height - px(220.)).max(px(0.))),
-                                ),
-                                network,
-                                nickname: nickname.clone(),
-                                channel: channel.clone(),
-                                private,
-                                group,
-                                ctcp_open: false,
-                            });
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
-                    .into_any_element()
-            })
-            .collect()
     }
 }
 
@@ -9240,49 +8596,6 @@ mod startup_read_tests;
 #[cfg(test)]
 #[path = "main_tests/notice_tests.rs"]
 mod notice_tests;
-
-/// [`conversation_participants`] of the selected conversation. Takes the
-/// fields rather than the window so the rows can be held while the member
-/// selection is changed.
-fn selected_participants(state: &AppState) -> member_selection::Participants<'_> {
-    let Some(conversation) = state.selected_channel() else {
-        return member_selection::Participants::plain(Cow::Borrowed(&[]));
-    };
-    let own = state.own_nickname(conversation.network);
-    conversation_participants(state.name_rule(conversation.network), conversation, own)
-}
-
-/// The rows of the right-hand list for `conversation`: a channel's members
-/// with our own row first (borrowed, as this runs on every draw), or for a
-/// private conversation us followed by the peer, once when both are the same
-/// nickname.
-fn conversation_participants<'a>(
-    mapping: names::NameRule,
-    conversation: &'a cayenchat_model::Conversation,
-    own_nickname: Option<&str>,
-) -> member_selection::Participants<'a> {
-    if !conversation.is_private() {
-        return member_selection::Participants::own_first(
-            mapping,
-            &conversation.members,
-            own_nickname,
-        );
-    }
-    let mut participants = Vec::with_capacity(2);
-    if let Some(own) = own_nickname
-        && !cayenchat_irc_core::text::same_nickname(mapping, own, &conversation.name)
-    {
-        participants.push(Member::plain(own));
-    }
-    participants.push(Member::plain(conversation.name.clone()));
-    member_selection::Participants::plain(Cow::Owned(participants))
-}
-
-/// How many of the member menu's choices apply: a private conversation's
-/// peer gets only WHOIS and a private message, no channel operations.
-fn member_menu_choice_count(private: bool, total: usize) -> usize {
-    if private { 2.min(total) } else { total }
-}
 
 #[cfg(test)]
 #[path = "main_tests/support.rs"]

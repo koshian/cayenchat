@@ -175,9 +175,9 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
     let row = |index: usize| point(px(x), px(toolbar + 22. * index as f32 + 11.));
     let none = Modifiers::none();
     let chosen = |chat: &gpui::Entity<ChatWindow>, cx: &mut gpui::VisualTestContext| {
-        chat.read_with(cx, |chat, _| {
+        chat.read_with(cx, |chat, cx| {
             let channel = chat.state.selected_channel().unwrap();
-            chat.member_selection.nicknames(
+            chat.member_list.read(cx).selection.nicknames(
                 cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 channel.id,
                 &channel.members,
@@ -214,12 +214,13 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
     };
     right_click(cx, row(3));
     assert_eq!(chosen(&chat, cx), ["alice", "carol"]);
-    assert!(chat.read_with(cx, |chat, _| chat.member_menu.is_some()));
+    let open_menu = |chat: &gpui::Entity<ChatWindow>, cx: &mut gpui::VisualTestContext| {
+        chat.read_with(cx, |chat, cx| chat.member_list.read(cx).menu.clone())
+    };
+    assert!(open_menu(&chat, cx).is_some());
     // On one of several chosen members the menu acts on all of them.
     let group = |chat: &gpui::Entity<ChatWindow>, cx: &mut gpui::VisualTestContext| {
-        chat.read_with(cx, |chat, _| {
-            chat.member_menu.as_ref().map(|menu| menu.group.clone())
-        })
+        open_menu(chat, cx).map(|menu| menu.group)
     };
     assert_eq!(
         group(&chat, cx),
@@ -228,10 +229,7 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
     right_click(cx, row(2));
     assert_eq!(chosen(&chat, cx), ["bob"]);
     assert_eq!(
-        chat.read_with(cx, |chat, _| chat
-            .member_menu
-            .as_ref()
-            .map(|menu| menu.nickname.clone())),
+        open_menu(&chat, cx).map(|menu| menu.nickname),
         Some("bob".to_owned())
     );
     // On a member who was not chosen it is the menu for that one member.
@@ -244,8 +242,8 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
     // Choosing a mode closes the menu; without a connection it says so
     // and sends nothing. An open menu blocks the rows under it, so close
     // it first.
-    chat.update(cx, |chat, _| {
-        chat.dismiss_menus();
+    chat.update(cx, |chat, cx| {
+        chat.dismiss_menus(cx);
     });
     click(cx, row(1), none);
     click(cx, row(3), crate::shortcuts::secondary_modifiers());
@@ -253,7 +251,7 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
     assert_eq!(group(&chat, cx).map(|group| group.len()), Some(2));
     chat.update(cx, |chat, cx| {
         chat.member_modes(cayenchat_irc_core::MemberMode::Op, cx);
-        assert!(chat.member_menu.is_none());
+        assert!(chat.member_list.read(cx).menu.is_none());
         assert!(
             chat.notices
                 .all()
@@ -338,12 +336,12 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     hover(cx, row(0));
     hover(cx, row(1));
     chat.update(cx, |chat, cx| {
-        chat.click_member(1, crate::member_selection::Click::Only);
+        chat.click_member(1, crate::member_selection::Click::Only, cx);
         cx.notify();
     });
     cx.run_until_parked();
     chat.update(cx, |chat, cx| {
-        chat.member_menu = Some(crate::MemberMenu {
+        let menu = crate::member_list::MemberMenu {
             position: row(1),
             network: NetworkId(1),
             nickname: "alice".into(),
@@ -351,7 +349,9 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
             private: false,
             group: Vec::new(),
             ctcp_open: false,
-        });
+        };
+        chat.member_list
+            .update(cx, |list, _| list.menu = Some(menu));
         cx.notify();
     });
     cx.run_until_parked();
@@ -361,7 +361,7 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     chat.update(cx, |chat, cx| chat.set_member_ctcp_open(true, cx));
     cx.run_until_parked();
     chat.update(cx, |chat, cx| {
-        assert!(chat.dismiss_menus());
+        assert!(chat.dismiss_menus(cx));
         cx.notify();
     });
     cx.run_until_parked();
@@ -628,9 +628,9 @@ fn focused_lists_take_the_standard_movement_keys(cx: &mut TestAppContext) {
     chat.update_in(cx, |chat, window, cx| window.focus(&chat.members_focus, cx));
     cx.simulate_keystrokes("down down");
     let chosen = |cx: &mut gpui::VisualTestContext| {
-        chat.read_with(cx, |chat, _| {
+        chat.read_with(cx, |chat, cx| {
             let channel = chat.state.selected_channel().unwrap();
-            chat.member_selection.nicknames(
+            chat.member_list.read(cx).selection.nicknames(
                 cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 channel.id,
                 &channel.members,
@@ -812,15 +812,15 @@ fn member_keys_scroll_only_when_the_row_leaves_the_view(cx: &mut TestAppContext)
     cx.run_until_parked();
     chat.update_in(cx, |chat, window, cx| window.focus(&chat.members_focus, cx));
     let top = |cx: &mut gpui::VisualTestContext| {
-        chat.read_with(cx, |chat, _| {
-            let handle = chat.members_scroll.0.borrow();
+        chat.read_with(cx, |chat, cx| {
+            let handle = chat.member_list.read(cx).scroll.0.borrow();
             (-f32::from(handle.base_handle.offset().y) / 22.).round() as usize
         })
     };
     let chosen = |cx: &mut gpui::VisualTestContext| {
-        chat.read_with(cx, |chat, _| {
+        chat.read_with(cx, |chat, cx| {
             let channel = chat.state.selected_channel().unwrap();
-            chat.member_selection.anchor_index(
+            chat.member_list.read(cx).selection.anchor_index(
                 cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 channel.id,
                 &channel.members,
@@ -839,16 +839,9 @@ fn member_keys_scroll_only_when_the_row_leaves_the_view(cx: &mut TestAppContext)
     cx.run_until_parked();
     let (row, first) = (chosen(cx).unwrap(), top(cx));
     assert!(row > 3 && first > 0 && first <= row, "{first} {row}");
-    let visible = chat.read_with(cx, |chat, _| {
-        (f32::from(
-            chat.members_scroll
-                .0
-                .borrow()
-                .base_handle
-                .bounds()
-                .size
-                .height,
-        ) / 22.) as usize
+    let visible = chat.read_with(cx, |chat, cx| {
+        let handle = chat.member_list.read(cx).scroll.0.borrow();
+        (f32::from(handle.base_handle.bounds().size.height) / 22.) as usize
     });
     assert!(row < first + visible + 1, "{first} {row} {visible}");
 
@@ -860,8 +853,8 @@ fn member_keys_scroll_only_when_the_row_leaves_the_view(cx: &mut TestAppContext)
     // After the wheel moves the view away from the chosen row, a key
     // brings the new row in at the nearest edge, not the far one.
     let wheel_to = |cx: &mut gpui::VisualTestContext, row: usize| {
-        chat.update(cx, |chat, _| {
-            let handle = chat.members_scroll.0.borrow();
+        chat.update(cx, |chat, cx| {
+            let handle = chat.member_list.read(cx).scroll.0.borrow();
             let mut offset = handle.base_handle.offset();
             offset.y = px(-(row as f32) * 22.);
             handle.base_handle.set_offset(offset);
@@ -924,9 +917,9 @@ fn a_member_who_leaves_stays_unchosen_when_the_nickname_is_taken_again(cx: &mut 
     });
     cx.run_until_parked();
     let chosen = |chat: &gpui::Entity<ChatWindow>, cx: &mut gpui::VisualTestContext| {
-        chat.read_with(cx, |chat, _| {
+        chat.read_with(cx, |chat, cx| {
             let channel = chat.state.selected_channel().unwrap();
-            chat.member_selection.nicknames(
+            chat.member_list.read(cx).selection.nicknames(
                 cayenchat_irc_core::CaseMapping::Rfc1459.rule(),
                 channel.id,
                 &channel.members,
@@ -1001,9 +994,10 @@ fn a_member_who_leaves_stays_unchosen_when_the_nickname_is_taken_again(cx: &mut 
     cx.simulate_mouse_move(bob, None, none);
     cx.simulate_mouse_down(bob, MouseButton::Right, none);
     cx.run_until_parked();
-    let (menu_group, now) = chat.read_with(cx, |chat, _| {
-        let menu = chat.member_menu.as_ref().expect("group menu open");
-        (menu.group.clone(), chat.menu_group_now(menu))
+    let (menu_group, now) = chat.read_with(cx, |chat, cx| {
+        let menu = chat.member_list.read(cx).menu.as_ref();
+        let menu = menu.expect("group menu open");
+        (menu.group.clone(), chat.menu_group_now(menu, cx))
     });
     assert_eq!(menu_group, ["alice", "bob"]);
     assert_eq!(now, ["alice", "bob"]);
@@ -1013,9 +1007,10 @@ fn a_member_who_leaves_stays_unchosen_when_the_nickname_is_taken_again(cx: &mut 
         });
         cx.run_until_parked();
     }
-    let (menu_group, now) = chat.read_with(cx, |chat, _| {
-        let menu = chat.member_menu.as_ref().expect("the menu stays open");
-        (menu.group.clone(), chat.menu_group_now(menu))
+    let (menu_group, now) = chat.read_with(cx, |chat, cx| {
+        let menu = chat.member_list.read(cx).menu.as_ref();
+        let menu = menu.expect("the menu stays open");
+        (menu.group.clone(), chat.menu_group_now(menu, cx))
     });
     assert_eq!(menu_group, ["alice", "bob"], "opened with both");
     assert_eq!(now, ["bob"], "the newcomer named alice is not acted on");
