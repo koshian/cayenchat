@@ -481,6 +481,28 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
             .min()
     }
 
+    /// Sources whose transient failure is ready for another visible-row
+    /// request. The cache does not poll them; callers use this only when its
+    /// single retry wake fires to choose affected views.
+    pub fn retryable_sources(&self, now: Instant) -> Vec<K> {
+        self.records
+            .iter()
+            .filter_map(|(source, record)| match &record.state {
+                State::Failed { at, error }
+                    if error.is_transient()
+                        && self
+                            .limits
+                            .max_attempts
+                            .is_none_or(|max| record.attempts < max)
+                        && now.saturating_duration_since(*at) >= self.limits.retry_after =>
+                {
+                    Some(source.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Forgets rows that no longer exist (removed servers, dropped
     /// conversations). Queued requests left without rows are dropped.
     pub fn retain_waiters(&mut self, mut keep: impl FnMut(&R) -> bool) {
@@ -523,6 +545,10 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
     /// frees their GPU textures.
     pub fn take_released(&mut self) -> Vec<T> {
         std::mem::take(&mut self.released)
+    }
+
+    pub fn has_released(&self) -> bool {
+        !self.released.is_empty()
     }
 
     pub fn ready_bytes(&self) -> usize {
@@ -923,6 +949,23 @@ mod tests {
         );
         assert!(cache.next_job().is_none());
         assert_eq!(cache.stats().jobs_started, 3);
+    }
+
+    #[test]
+    fn retryable_sources_are_only_transient_failures_due_for_another_attempt() {
+        let mut cache = cache(CacheLimits::default());
+        let start = Instant::now();
+        for (source, error) in [
+            (link(1), LoadError::Network),
+            (link(2), LoadError::NotImage),
+        ] {
+            cache.request(&source, 0, start);
+            let job = cache.next_job().unwrap();
+            cache.finish(job, Err(error), start);
+        }
+        assert!(cache.retryable_sources(start).is_empty());
+        let due = start + CacheLimits::default().retry_after;
+        assert_eq!(cache.retryable_sources(due), [link(1)]);
     }
 
     #[test]
