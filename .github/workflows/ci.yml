@@ -185,7 +185,11 @@ jobs:
       # XIM is only used on X11, and the crate does not resolve on other hosts.
       - name: Test vendored zed-xim
         if: runner.os == 'Linux'
-        run: scripts/test-zed-xim.sh
+        run: |
+          for attempt in {1..20}; do
+            echo "zed-xim Xvfb run $attempt of 20"
+            scripts/test-zed-xim.sh
+          done
 
       - name: Test vendored irc-proto
         run: cargo test -p irc-proto --locked

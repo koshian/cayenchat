@@ -62,4 +62,7 @@ if [ -n "$stale" ]; then
   exit 1
 fi
 cp "$lock" Cargo.lock
-xvfb-run -a cargo test --locked --features x11rb-client,x11rb-server,xlib-client
+if ! xvfb-run -a -e "$tmp/xvfb.log" cargo test --locked --features x11rb-client,x11rb-server,xlib-client; then
+  cat "$tmp/xvfb.log" >&2
+  exit 1
+fi
