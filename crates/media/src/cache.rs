@@ -113,7 +113,7 @@ pub struct Confirmation<K = MediaRef> {
 
 /// The outcome of [`PreviewCache::finish`].
 #[derive(Debug, PartialEq, Eq)]
-pub struct Finished<R> {
+pub struct Finished<R, K = MediaRef> {
     /// Whether the record changed (false for stale or unknown jobs).
     pub applied: bool,
     /// Whether the waiting rows were drawn without the placeholder: the
@@ -121,6 +121,8 @@ pub struct Finished<R> {
     pub measured_as_text: bool,
     /// Rows that showed the record while it was pending.
     pub waiters: Vec<R>,
+    /// Sources whose ready images were removed to enforce the cache limits.
+    pub evicted: Vec<K>,
 }
 
 #[derive(Debug)]
@@ -417,7 +419,7 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
         job: Job<K>,
         result: Result<(T, usize), LoadError>,
         now: Instant,
-    ) -> Finished<R> {
+    ) -> Finished<R, K> {
         self.in_flight = self.in_flight.saturating_sub(1);
         let current = self.enabled && job.generation == self.generation;
         let record = self.records.get_mut(&job.source).filter(|record| {
@@ -429,27 +431,30 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
                 applied: false,
                 measured_as_text: false,
                 waiters: Vec::new(),
+                evicted: Vec::new(),
             };
         };
         let measured_as_text = self.limits.pending_after_confirmation
             && matches!(record.state, State::Loading(_, _, false, _));
         let waiters = std::mem::take(&mut record.waiters);
-        match result {
+        let evicted = match result {
             Ok((value, bytes)) => {
                 record.state = State::Ready { value, bytes };
                 self.ready_bytes += bytes;
                 self.stats.ready += 1;
-                self.evict(Some(&job.source));
+                self.evict(Some(&job.source))
             }
             Err(error) => {
                 record.state = State::Failed { at: now, error };
                 self.stats.failed += 1;
+                Vec::new()
             }
-        }
+        };
         Finished {
             applied: true,
             measured_as_text,
             waiters,
+            evicted,
         }
     }
 
@@ -542,7 +547,8 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
 
     /// Drops the least recently used ready or failed records until the
     /// budget and the record limit hold. `keep` is never dropped.
-    fn evict(&mut self, keep: Option<&K>) {
+    fn evict(&mut self, keep: Option<&K>) -> Vec<K> {
+        let mut evicted = Vec::new();
         while self.ready_bytes > self.limits.budget_bytes
             || self.records.len() > self.limits.max_records
         {
@@ -561,6 +567,7 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
                 .min_by_key(|(_, record)| record.last_used)
                 .map(|(source, _)| source.clone());
             let Some(victim) = victim else { break };
+            evicted.push(victim.clone());
             if let Some(Record {
                 state: State::Ready { value, bytes },
                 ..
@@ -571,6 +578,7 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
             }
             self.stats.evicted += 1;
         }
+        evicted
     }
 }
 
@@ -864,7 +872,10 @@ mod tests {
         for n in 0..3 {
             cache.request(&link(n), 0, now);
             let job = cache.next_job().unwrap();
-            cache.finish(job, Ok((format!("image {n}"), 100)), now);
+            let finished = cache.finish(job, Ok((format!("image {n}"), 100)), now);
+            if n == 2 {
+                assert_eq!(finished.evicted, [link(1)]);
+            }
             // Keep the first one in use.
             cache.request(&link(0), 0, now);
         }

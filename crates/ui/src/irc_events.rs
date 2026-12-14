@@ -90,10 +90,15 @@ impl ChatWindow {
             Effect::DropOwnMessage { local_id } => self.drop_own_message(network, local_id),
             Effect::DropOwnMessages => self.drop_own_messages(network),
             Effect::MembersChanged(id) => self.retain_chosen_members(network, id, cx),
-            Effect::Parted(id) => self.member_list.update(cx, |list, _| {
-                list.selection.forget_conversation(id);
-                list.selection_revision = list.selection_revision.wrapping_add(1);
-            }),
+            Effect::Parted(id) => {
+                let selected = self.state.selected_channel().map(|channel| channel.id) == Some(id);
+                self.member_list.update(cx, |list, _| {
+                    list.selection.forget_conversation(id);
+                    if selected {
+                        list.selection_revision = list.selection_revision.wrapping_add(1);
+                    }
+                });
+            }
             Effect::JoinSelected(id) => self.join_selected = Some(id),
         }
     }
@@ -223,8 +228,22 @@ impl ChatWindow {
         event: Event,
         cx: &mut Context<Self>,
     ) {
+        let member_avatar_changed = self.member_list.read_with(cx, |list, _| {
+            list.avatar_event_affects(self, network, &event)
+        });
         if let Some(event) = self.translate_event(network, event, cx) {
             self.apply_event(network, event, cx);
+            if member_avatar_changed {
+                self.member_list.update(cx, |list, _| {
+                    list.avatar_revision = list.avatar_revision.wrapping_add(1);
+                });
+            }
+            let member_list_changed = self
+                .member_list
+                .read_with(cx, |list, _| list.needs_redraw(self));
+            if member_list_changed {
+                App::notify(cx, self.member_list.entity_id());
+            }
         }
     }
 

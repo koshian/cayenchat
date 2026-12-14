@@ -655,14 +655,21 @@ it owns the virtual list's scroll position, the chosen members and the member
 context menu (the popup itself is drawn by the chat window, above the panes).
 The roster, names, rank marks and avatars stay app and window state: rows are
 built in the chat window's context. Its `MemberData` compares the selected
-conversation and its member revision, the selected network's avatar revision,
-own nickname, name rule, avatar setting and appearance. `AppState` advances a
-conversation's member revision only when its roster changes. The router
-notifies the member list only when those inputs change. When an avatar image
-finishes loading, its source is matched against the selected roster and only
-that member list is notified when it uses the image. Row listeners call the
-chat window, which then updates the list, because the list cannot be updated
-while it handles its own event and the window reaches into it.
+conversation and its member revision, a member-list avatar revision, a private
+peer's display name, own nickname, name rule, avatar setting and appearance.
+`AppState` advances a conversation's member revision only when its roster
+changes. The avatar revision advances only for avatar metadata or reset/move
+events affecting a member in the selected roster; ordinary events do not scan
+or copy the roster's avatar URLs. The router notifies the member list only when
+those inputs change. When an avatar load succeeds or fails, its source is
+matched against the selected roster and the list is notified when it uses the
+image. A retry timer redraws the list when it has visible avatar rows, and a
+cache eviction notifies the member list only when an evicted source belongs to
+the selected roster; both avatar panes then release their references.
+Applying server settings notifies the list when the selected network's avatar
+setting or displayed saved avatar URL changes. Row listeners call the chat window,
+which then updates the list, because the list cannot be updated while it
+handles its own event and the window reaches into it.
 GPUI redraws every view, cached or not, after `window.refresh()`, which it
 calls itself when the focus moves and when a mouse button goes down or up on a
 clickable element. So a click still redraws the logs; this is not something a

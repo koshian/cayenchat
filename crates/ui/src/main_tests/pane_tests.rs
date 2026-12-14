@@ -159,8 +159,14 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
             Worker::Running,
             cx,
         );
-        let members = crate::support::members(&["@op", "alice", "bob", "carol"]);
-        chat.state.set_members(NetworkId(1), "#a", members);
+        chat.handle_event(
+            NetworkId(1),
+            Event::Names {
+                channel: "#a".into(),
+                users: crate::support::members(&["@op", "alice", "bob", "carol"]),
+            },
+            cx,
+        );
         let channel = chat.state.conversations()[0].id;
         chat.state
             .dispatch(cayenchat_app::Command::SelectChannel(channel));
@@ -385,7 +391,26 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
         "a roster change redraws only the member list"
     );
 
-    // An avatar notification redraws the logs.
+    let pane_renders = chat.read_with(cx, |chat, _| chat.pane_renders);
+    chat.update(cx, |chat, cx| {
+        chat.handle_event(
+            NetworkId(1),
+            Event::Names {
+                channel: "#b".into(),
+                users: crate::support::members(&["elsewhere"]),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        chat.read_with(cx, |chat, _| chat.pane_renders),
+        pane_renders,
+        "another channel's roster does not redraw the selected member list"
+    );
+
+    // Avatars are disabled in these settings, so the avatar state is not an
+    // input to the member list.
     let pane_renders = chat.read_with(cx, |chat, _| chat.pane_renders);
     chat.update(cx, |chat, cx| {
         let event = cayenchat_irc_core::Event::UserAvatar {
@@ -399,8 +424,8 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     assert!(after_avatar.0 > before.0 && after_avatar.1 > before.1);
     assert_eq!(
         chat.read_with(cx, |chat, _| chat.pane_renders),
-        pane_renders + 3,
-        "a visible avatar redraws both logs and the member list"
+        pane_renders + 2,
+        "an avatar hidden by settings redraws only the logs"
     );
     let before = after_avatar;
 
@@ -444,6 +469,164 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     let after_history = renders(cx);
     assert!(after_history.0 > after_other.0);
     assert_eq!(after_history.1, after_other.1);
+}
+
+#[gpui::test]
+fn avatar_metadata_only_redraws_a_member_list_that_shows_that_member(cx: &mut TestAppContext) {
+    use cayenchat_irc_core::Event;
+
+    crate::support::install_test_globals(cx);
+    let mut settings = crate::settings_with_channels("#a,#b");
+    settings.servers[0].user_avatars = true;
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    chat.update(cx, |chat, cx| {
+        chat.handle_events(
+            NetworkId(1),
+            vec![
+                Event::Registered {
+                    nickname: "me".into(),
+                },
+                Event::Joined {
+                    channel: "#a".into(),
+                },
+                Event::Joined {
+                    channel: "#b".into(),
+                },
+                Event::Names {
+                    channel: "#a".into(),
+                    users: crate::support::members(&["me", "alice"]),
+                },
+                Event::Names {
+                    channel: "#b".into(),
+                    users: crate::support::members(&["me", "bob"]),
+                },
+            ],
+            Worker::Running,
+            cx,
+        );
+        let channel = chat
+            .state
+            .conversations()
+            .iter()
+            .find(|conversation| conversation.name == "#b")
+            .unwrap()
+            .id;
+        chat.state
+            .dispatch(cayenchat_app::Command::SelectChannel(channel));
+    });
+    cx.run_until_parked();
+    let before = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let avatar_revision = chat.read_with(cx, |chat, cx| chat.member_list.read(cx).avatar_revision);
+    chat.update(cx, |chat, cx| {
+        chat.handle_event(
+            NetworkId(1),
+            Event::UserAvatar {
+                nickname: "alice".into(),
+                url: Some("https://example.com/alice.png".into()),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        chat.read_with(cx, |chat, _| chat.pane_renders),
+        before + 2,
+        "an avatar for another channel's member redraws the logs only"
+    );
+    assert_eq!(
+        chat.read_with(cx, |chat, cx| chat.member_list.read(cx).avatar_revision),
+        avatar_revision
+    );
+
+    let before = chat.read_with(cx, |chat, _| chat.pane_renders);
+    let avatar_revision = chat.read_with(cx, |chat, cx| chat.member_list.read(cx).avatar_revision);
+    chat.update(cx, |chat, cx| {
+        chat.handle_event(
+            NetworkId(1),
+            Event::UserAvatar {
+                nickname: "bob".into(),
+                url: Some("https://example.com/bob.png".into()),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(
+        chat.read_with(cx, |chat, _| chat.pane_renders) > before + 2,
+        "an avatar used by the selected roster redraws its member list as well as the logs"
+    );
+    assert_eq!(
+        chat.read_with(cx, |chat, cx| chat.member_list.read(cx).avatar_revision),
+        avatar_revision + 1
+    );
+}
+
+#[gpui::test]
+fn a_private_peer_rename_redraws_the_selected_member_list(cx: &mut TestAppContext) {
+    use cayenchat_irc_core::Event;
+
+    crate::support::install_test_globals(cx);
+    let settings = crate::settings_with_channels("#a");
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    cx.run_until_parked();
+    chat.update(cx, |chat, cx| {
+        chat.handle_events(
+            NetworkId(1),
+            vec![
+                Event::Registered {
+                    nickname: "me".into(),
+                },
+                Event::PrivateMessage {
+                    sender: "charlie".into(),
+                    text: "hello".into(),
+                    notice: false,
+                    server_time: None,
+                    msgid: None,
+                    account: None,
+                    replayed: false,
+                },
+            ],
+            Worker::Running,
+            cx,
+        );
+        let conversation = chat
+            .state
+            .conversations()
+            .iter()
+            .find(|conversation| conversation.is_private())
+            .unwrap()
+            .id;
+        chat.state
+            .dispatch(cayenchat_app::Command::SelectChannel(conversation));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let before = chat.read_with(cx, |chat, _| chat.pane_renders);
+    chat.update(cx, |chat, cx| {
+        chat.handle_event(
+            NetworkId(1),
+            Event::UserNickChanged {
+                from: "charlie".into(),
+                to: "ChArLiE".into(),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(
+        chat.read_with(cx, |chat, _| chat.pane_renders) > before,
+        "the selected member list redraws when its private peer's display name changes"
+    );
+    assert_eq!(
+        chat.read_with(cx, |chat, _| {
+            chat.state.selected_channel().unwrap().name.clone()
+        }),
+        "ChArLiE"
+    );
 }
 
 use gpui::{Context, IntoElement, Window, div, prelude::*, px};
@@ -2733,13 +2916,18 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
         assert!(!chat.state.is_highlighted(bob));
 
         // Nick changes follow the peer; a quit leaves a boundary line.
+        chat.handle_event(
+            one,
+            Event::UserNickChanged {
+                from: "Bob".into(),
+                to: "robert".into(),
+            },
+            cx,
+        );
+        assert_eq!(chat.state.conversation(bob).unwrap().name, "robert");
         chat.handle_events(
             one,
             vec![
-                Event::UserNickChanged {
-                    from: "Bob".into(),
-                    to: "robert".into(),
-                },
                 Event::UserQuit {
                     nickname: "robert".into(),
                     reason: Some("bye".into()),

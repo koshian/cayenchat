@@ -2040,12 +2040,13 @@ impl ChatWindow {
     fn retain_chosen_members(&mut self, network: NetworkId, id: ConversationId, cx: &mut App) {
         if let Some(conversation) = self.state.conversation(id) {
             self.member_list.update(cx, |list, _| {
-                list.selection.retain_present(
+                if list.selection.retain_present(
                     self.state.name_rule(network),
                     id,
                     &conversation.members,
-                );
-                list.selection_revision = list.selection_revision.wrapping_add(1);
+                ) {
+                    list.selection_revision = list.selection_revision.wrapping_add(1);
+                }
             });
         }
     }
@@ -2464,6 +2465,25 @@ impl ChatWindow {
     /// appear disconnected, removed ones are disconnected and dropped, and a
     /// changed host renames the server.
     fn apply_servers(&mut self, mut settings: Settings, cx: &mut Context<Self>) {
+        let member_avatar_settings_changed = self
+            .state
+            .selected_channel()
+            .and_then(|channel| {
+                self.sessions
+                    .get(&channel.network)
+                    .map(|session| session.profile_id.as_str())
+            })
+            .is_some_and(|profile_id| {
+                match (self.saved.profile(profile_id), settings.profile(profile_id)) {
+                    (Some(before), Some(after)) => {
+                        before.user_avatars != after.user_avatars
+                            || ((before.user_avatars || after.user_avatars)
+                                && before.avatar_url != after.avatar_url)
+                    }
+                    (None, None) => false,
+                    _ => true,
+                }
+            });
         let mut networks = Vec::new();
         let mut realname_errors = Vec::new();
         let mut key_refreshes = Vec::new();
@@ -2641,6 +2661,9 @@ impl ChatWindow {
         self.refresh_whois_avatars(cx);
         // Server labels and whose avatars show are read from these.
         self.redraw_logs(cx);
+        if member_avatar_settings_changed {
+            App::notify(cx, self.member_list.entity_id());
+        }
     }
 
     /// Fetches the saved icon of server `profile_id` again: the explicit
@@ -5294,8 +5317,9 @@ impl ChatWindow {
                 if let Some(id) = self.state.channel_id(network, channel) {
                     let rule = self.state.name_rule(network);
                     self.member_list.update(cx, |list, _| {
-                        list.selection.retain_present(rule, id, users);
-                        list.selection_revision = list.selection_revision.wrapping_add(1);
+                        if list.selection.retain_present(rule, id, users) {
+                            list.selection_revision = list.selection_revision.wrapping_add(1);
+                        }
                     });
                 }
                 continue;

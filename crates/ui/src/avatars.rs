@@ -475,10 +475,9 @@ impl ChatWindow {
         result: Result<(Arc<RenderImage>, usize), LoadError>,
         cx: &mut Context<Self>,
     ) {
-        let ready_member_avatar = result.is_ok()
-            && self.member_list.read_with(cx, |list, _| {
-                list.shows_avatar_source(self, &job.source.source)
-            });
+        let member_avatar = self.member_list.read_with(cx, |list, _| {
+            list.shows_avatar_source(self, &job.source.source)
+        });
         self.avatars.originals.get_mut().settle(&job.source.source);
         let finished = self
             .avatars
@@ -491,10 +490,17 @@ impl ChatWindow {
             self.refresh_whois_avatars(cx);
             // The settings icon draws from this cache too.
             self.refresh_settings(cx);
-            if ready_member_avatar {
+            if member_avatar {
                 App::notify(cx, self.member_list.entity_id());
             }
             self.redraw_channel_log(cx);
+            let member_avatar_evicted = finished.evicted.iter().any(|key| {
+                self.member_list
+                    .read_with(cx, |list, _| list.shows_avatar_source(self, &key.source))
+            });
+            if member_avatar_evicted {
+                App::notify(cx, self.member_list.entity_id());
+            }
         }
         self.schedule_avatar_retry(cx);
         self.pump_avatars(cx);
@@ -519,6 +525,14 @@ impl ChatWindow {
             this.update(cx, |chat, cx| {
                 chat.avatars.retry_wake = None;
                 chat.redraw_channel_log(cx);
+                let should_retry_members = chat.member_list.read_with(cx, |list, _| {
+                    chat.state.selected_channel().is_some_and(|channel| {
+                        chat.avatars_shown(channel.network) && list.has_avatars(chat)
+                    })
+                });
+                if should_retry_members {
+                    App::notify(cx, chat.member_list.entity_id());
+                }
                 chat.schedule_avatar_retry(cx);
             })
             .ok();
