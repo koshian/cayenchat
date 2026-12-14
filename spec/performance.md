@@ -2158,45 +2158,50 @@ were not run.
 
 ## Pane-specific redraw routing (#1564)
 
-Three release runs of `perf_baseline::perf_baseline` before and after routing
-window notifications to panes whose displayed inputs changed. Linux x86_64,
-`rustc 1.99.1`, same shared-container machine; medians of the three run
-medians, in µs:
+Release `perf_baseline::perf_baseline`, exact ignored test, three runs before
+and after (`cargo test --release --locked -p cayenchat-ui
+perf_baseline::perf_baseline -- --ignored --nocapture --test-threads=1
+--exact`). Linux x86_64, `rustc 1.99.1`, same shared-container machine;
+10 channels, 50 members per channel, 20,000 retained messages, previews and
+avatars off. Each cell lists run 1 / 2 / 3 and their median, in µs. The before
+build is `4cd7a99f`; the after build is `eb78dd90`.
 
-| Step | Before | After |
+| Step | Before (runs → median) | After (runs → median) |
 |---|---:|---:|
-| `typing` | 242.7 | 245.3 |
-| `channel_switch` | 1,690.4 | 1,681.7 |
-| `select_same` | 1,301.4 | 1,314.0 |
-| `switch_unread` | 1,690.6 | 1,681.1 |
-| `scroll_20_rows` | 1,298.5 | 1,294.6 |
-| `event_batch_256` | 1,669.5 | 1,499.5 |
-| `typing_after` | 250.4 | 255.3 |
-| `roster_2000` | 680.8 | 695.8 |
-| `roster_burst_32` | 1,684.5 | 1,701.9 |
-| `resize` | 2,103.1 | 2,118.4 |
+| `typing` | 234.9 / 243.9 / 292.9 → 243.9 | 264.6 / 245.3 / 244.6 → 245.3 |
+| `channel_switch` | 1,619.6 / 1,692.4 / 1,690.4 → 1,690.4 | 1,682.3 / 1,675.1 / 1,678.1 → 1,678.1 |
+| `select_same` | 1,469.9 / 1,344.8 / 1,290.4 → 1,344.8 | 1,297.5 / 1,287.5 / 1,282.1 → 1,287.5 |
+| `switch_unread` | 1,768.5 / 1,673.9 / 1,677.9 → 1,677.9 | 1,668.8 / 1,672.3 / 1,656.4 → 1,668.8 |
+| `scroll_20_rows` | 1,289.9 / 1,294.4 / 1,305.0 → 1,294.4 | 1,283.5 / 1,283.6 / 1,280.7 → 1,283.5 |
+| `event_batch_256` | 1,668.2 / 1,688.9 / 1,669.5 → 1,669.5 | 1,666.4 / 1,675.9 / 1,663.2 → 1,666.4 |
+| `typing_after` | 252.0 / 254.6 / 250.4 → 252.0 | 306.4 / 252.2 / 247.1 → 252.2 |
+| `roster_2000` | 680.8 / 680.1 / 677.3 → 680.1 | 788.9 / 677.0 / 669.7 → 677.0 |
+| `roster_burst_32` | 1,703.8 / 1,761.2 / 1,684.5 → 1,703.8 | 1,702.4 / 1,465.2 / 1,463.2 → 1,465.2 |
+| `resize` | 2,114.5 / 2,129.7 / 2,099.6 → 2,114.5 | 2,406.7 / 2,110.8 / 2,089.3 → 2,110.8 |
 
-The three `event_batch_256` run medians after the change were 2,400.6,
-1,496.5 and 1,499.5 µs; the first run was an outlier. The other steps stayed
-within their run-to-run spread.
+S4a used `xvfb-run -a -s '-screen 0 1280x900x24' python3
+scripts/perf/run_baseline.py --runs 3 --load-only`, with the same fixture
+defaults on both builds: 200 messages/s across 10 channels, 30-second steady
+flood, 30-second CPU sample and 10-second settle. Both builds rendered in an
+isolated Xvfb display. CPU is percent of one core; the JSON records the exact
+source commit, parameters and per-run data:
 
-S4a (`run_baseline.py --runs 3 --load-only`) used the same Linux x86_64
-machine and Xvfb display for both builds, with 200 messages/s across 10
-channels. CPU is percent of one core, medians across three runs:
+| Build | Commit | S4a CPU % per run → median (range) |
+|---|---|---|
+| Before | `4cd7a99f` | 110.73 / 107.38 / 112.40 → 110.73 (107.38–112.40) |
+| After | `eb78dd90` | 108.80 / 105.84 / 111.05 → 108.80 (105.84–111.05) |
 
-| Build | S4a CPU % | Range |
-|---|---:|---:|
-| Before | 110.73 | 107.38–112.40 |
-| After | 108.17 | 107.34–112.39 |
+Drain lag was 0.001 s or less in each S4a run; PING round-trip median was
+0.4–0.6 ms before and 0.5 ms after. Linux's sampler has no desktop visibility
+probe (`window visible: None`), so this compares rendered windows in Xvfb, not
+a physical desktop. The single-threaded headless measurements and process
+measurements are within their run-to-run spread; S4a's medians are likewise
+within its range.
 
-The after S4a drain lag was 0.0–0.001 s and PING round-trip median 0.4–0.6
-ms. Linux's sampler has no desktop visibility probe (`window visible: None`),
-so this is a rendered Xvfb comparison, not a measurement on a physical
-desktop. Both builds rendered in the isolated Xvfb display; an initial after
-attempt that shared another test's display was discarded and not used above.
-
-The member-list update is now based on its selected conversation's roster and
-avatar revisions; cache completion redraws it only when the selected roster
-uses that avatar. The pane render counter test checks that selected-channel
-lines redraw only their log, roster changes redraw only the member list, and
-an avatar used by the selected roster redraws that list along with both logs.
+The member-list router compares the selected conversation's roster revision,
+a member-list avatar revision and the private peer's display name. Avatar
+metadata advances that revision only when the selected roster uses the
+nickname; completed or failed fetches notify the list only for a source it
+uses, and eviction only when a dropped source belongs to that roster. Tests
+also cover an avatar in another channel, a renamed DM peer and a selected
+roster update through IRC events.
