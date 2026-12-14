@@ -646,7 +646,7 @@ fn run(shared: &Shared, loader: Loader, idle: Duration, slot: Option<&'static Sl
                         std::mem::take(&mut queue.release),
                     );
                 }
-                if let Some(mut job) = queue.jobs.pop_front() {
+                if let Some(job) = queue.jobs.pop_front() {
                     let model = job.request.model.unwrap_or_default();
                     if let Some(chosen) = job.device
                         && !job.cancel.is_cancelled()
@@ -660,7 +660,6 @@ fn run(shared: &Shared, loader: Loader, idle: Duration, slot: Option<&'static Sl
                     }
                     let device = queue.device_for(model);
                     let device_revision = queue.device_revision;
-                    job.retry_gpu |= take(&mut queue.retry_gpu, model);
                     queue.running = Some((model, job.cancel.clone()));
                     break (Some(job), device, device_revision, Vec::new());
                 }
@@ -688,14 +687,14 @@ fn run(shared: &Shared, loader: Loader, idle: Duration, slot: Option<&'static Sl
         for (_, done) in released {
             done();
         }
-        let Some(job) = job else { continue };
+        let Some(mut job) = job else { continue };
         let result = if job.cancel.is_cancelled() {
             Err(Error::Cancelled)
         } else {
             translate(
                 &mut backend,
                 &loader,
-                &job,
+                &mut job,
                 device,
                 device_revision,
                 shared,
@@ -784,7 +783,7 @@ impl Drop for Active<'_> {
 fn translate<'a>(
     backend: &mut Option<Loaded<'a>>,
     loader: &Loader,
-    job: &Job,
+    job: &mut Job,
     device: Device,
     device_revision: u64,
     shared: &'a Shared,
@@ -834,6 +833,16 @@ fn translate<'a>(
             _active: activity,
             _slot: slot,
         });
+    }
+    // Taken only now that the request reaches the backend: one cancelled while
+    // it waited, or whose model did not load, leaves it for the next (#1549).
+    // A device chosen since this one was taken up keeps its retry for a request
+    // that runs with that choice.
+    {
+        let mut queue = shared.queue.lock().unwrap();
+        if queue.device_revision == device_revision {
+            job.retry_gpu |= take(&mut queue.retry_gpu, model);
+        }
     }
     // A panic in the engine must not take the worker, and with it every later
     // request, down; the model is dropped and loaded again next time.
@@ -1054,6 +1063,57 @@ mod tests {
             ask(&translator, "next").recv().unwrap(),
             Ok("en>next".into())
         );
+    }
+
+    #[test]
+    fn a_request_cancelled_while_waiting_leaves_the_gpu_retry_for_the_next() {
+        /// Like the daemon's: a retry is consumed by the request it goes with.
+        struct Retrying {
+            retry: bool,
+            seen: mpsc::Sender<(String, bool)>,
+            gate: Arc<Mutex<mpsc::Receiver<()>>>,
+        }
+        impl Backend for Retrying {
+            fn translate(&mut self, request: &Request, _: &CancelToken) -> Result<String, Error> {
+                let retry = std::mem::take(&mut self.retry);
+                self.seen.send((request.text.clone(), retry)).unwrap();
+                if request.text == "slow" {
+                    self.gate.lock().unwrap().recv().unwrap();
+                }
+                Ok(request.text.clone())
+            }
+            fn retry_gpu(&mut self, retry: bool) {
+                self.retry = retry;
+            }
+            fn retry_gpu_pending(&self) -> bool {
+                self.retry
+            }
+        }
+        let (seen, sent) = mpsc::channel();
+        let (open, gate) = mpsc::channel();
+        let gate = Arc::new(Mutex::new(gate));
+        let loader: Loader = Box::new(move |_, device, _| {
+            let backend = Retrying {
+                retry: false,
+                seen: seen.clone(),
+                gate: gate.clone(),
+            };
+            Ok((Box::new(backend), device))
+        });
+        let translator = Translator::with_loader(loader, IDLE_UNLOAD);
+        let slow = ask(&translator, "slow");
+        assert_eq!(sent.recv().unwrap(), ("slow".into(), false));
+        translator.retry_gpu();
+        let cancel = CancelToken::new();
+        translator
+            .submit(request("cancelled"), cancel.clone(), |_| {})
+            .unwrap();
+        cancel.cancel();
+        let next = ask(&translator, "next");
+        open.send(()).unwrap();
+        slow.recv().unwrap().unwrap();
+        next.recv().unwrap().unwrap();
+        assert_eq!(sent.recv().unwrap(), ("next".into(), true));
     }
 
     #[test]
