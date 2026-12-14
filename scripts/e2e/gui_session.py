@@ -264,8 +264,9 @@ def first_frame(display, state, args):
     while time.time() < deadline:
         display.xdo("mousemove", "5", "5")
         display.xdo("mousemove", "6", "6")
-        if any(row[0::4].strip(b"\0") or row[1::4].strip(b"\0") or row[2::4].strip(b"\0")
-               for row in display.grab()[2]):
+        shot = display.grab()
+        if any(any(channel for channel in row[offset::4])
+               for row in shot[2] for offset in range(3)):
             break
         time.sleep(0.5)
     save(display, "started", timeout=15, still=1.5)
