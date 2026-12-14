@@ -3,7 +3,7 @@
 
 use cayenchat_model::{Member, Message};
 
-use crate::{AppState, ConnectionStatus};
+use crate::{AppState, ConnectionStatus, DIAGNOSTIC_SENDER};
 
 /// Current display state without host configuration or protocol identifiers.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -58,7 +58,9 @@ pub struct MemberSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct MessageSnapshot {
     pub time: String,
-    pub sequence: u64,
+    /// Decimal string preserves the full sequence in JavaScript and other
+    /// consumers whose JSON number type is IEEE-754 binary64.
+    pub sequence: String,
     pub sender: String,
     pub text: String,
     pub activity: bool,
@@ -87,11 +89,14 @@ impl AppState {
                     };
                     NetworkSnapshot {
                         id: network.id.0,
-                        name: network.name.clone(),
+                        // Network names can be populated from connection settings
+                        // (including the server address). Do not expose them here.
+                        name: format!("Network {}", network.id.0),
                         status,
                         messages: self
                             .server_messages(network.id)
                             .iter()
+                            .filter(|message| message.sender != DIAGNOSTIC_SENDER)
                             .map(message)
                             .collect(),
                     }
@@ -130,7 +135,7 @@ fn member_snapshot(member: &Member) -> MemberSnapshot {
 fn message(message: &Message) -> MessageSnapshot {
     MessageSnapshot {
         time: message.time.to_string(),
-        sequence: message.sequence,
+        sequence: message.sequence.to_string(),
         sender: message.sender.clone(),
         text: message.text.clone(),
         activity: message.activity,
@@ -143,18 +148,18 @@ fn message(message: &Message) -> MessageSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use cayenchat_model::{Member, NetworkId};
+    use cayenchat_model::{Member, NetworkId, Provenance, names::NameRule};
 
-    use crate::{AppState, ConnectionStatus, Kind, MessageMeta, NetworkConfig, Unread, test_rules};
+    use crate::{AppState, ConnectionStatus, Kind, MessageMeta, Missing, NetworkConfig, Unread};
 
     #[test]
     fn snapshot_maps_display_fields_and_omits_protocol_and_host_values() {
         let network = NetworkId(7);
         let mut state = AppState::with_networks(vec![NetworkConfig {
             id: network,
-            name: "Local".into(),
+            name: "irc.secret.example:6697 (TLS)".into(),
             channels: vec!["#room".into()],
-            name_rule: test_rules::ASCII,
+            name_rule: NameRule::EXACT,
         }]);
         state.set_status(network, ConnectionStatus::Online);
         state.set_topic(network, "#room", "Welcome");
@@ -173,12 +178,36 @@ mod tests {
             "alice",
             "hello",
             Kind::Message,
+            MessageMeta {
+                account: Some(cayenchat_model::ServicesAccount::new("private-account").unwrap()),
+                native_id: Some(cayenchat_model::NativeMessageId::new("private-msgid").unwrap()),
+                provenance: Provenance::Live,
+                ..MessageMeta::default()
+            },
+            Unread::Leave,
+        );
+        state.append_diagnostic_message(
+            network,
+            "irc.secret.example:6697 TLS transcript PRIVMSG".into(),
+        );
+        state.append_server_message(network, "Server notice".into());
+
+        // A private conversation's folded peer key must not cross the boundary.
+        let private_id = state
+            .private_conversation(network, "secret-peer-key", "bob", Missing::Create)
+            .unwrap();
+        state.append_conversation_message(
+            private_id,
+            "bob",
+            "private text",
+            Kind::Message,
             MessageMeta::default(),
             Unread::Leave,
         );
 
         let snapshot = state.web_snapshot();
         assert_eq!(snapshot.networks[0].status, super::NetworkStatus::Online);
+        assert_eq!(snapshot.networks[0].name, "Network 7");
         assert_eq!(snapshot.conversations[0].name, "#room");
         assert_eq!(snapshot.conversations[0].topic, "Welcome");
         assert_eq!(snapshot.conversations[0].members[0].nickname, "alice");
@@ -187,6 +216,27 @@ mod tests {
         let serialized = json.to_string();
         assert_eq!(json["networks"][0]["status"]["state"], "online");
         assert_eq!(json["conversations"][0]["kind"], "channel");
+        assert_eq!(json["networks"][0]["messages"][0]["text"], "Server notice");
+        assert!(
+            snapshot.networks[0]
+                .messages
+                .iter()
+                .all(|m| m.sender != "diagnostic")
+        );
+        assert!(
+            snapshot
+                .conversations
+                .iter()
+                .any(|c| c.kind == super::ConversationType::Private)
+        );
+        let sequence = json["conversations"][0]["messages"][0]["sequence"]
+            .as_str()
+            .unwrap();
+        assert_eq!(sequence, snapshot.conversations[0].messages[0].sequence);
+        assert_eq!(
+            json["conversations"][0]["messages"][0]["sequence"],
+            sequence
+        );
         let time = json["conversations"][0]["messages"][0]["time"]
             .as_str()
             .unwrap();
@@ -194,7 +244,12 @@ mod tests {
         assert_eq!(&time[2..3], ":");
         assert!(time.as_bytes()[3..].iter().all(u8::is_ascii_digit));
         assert!(!serialized.contains("peer_key"));
+        assert!(!serialized.contains("secret-peer-key"));
         assert!(!serialized.contains("account"));
+        assert!(!serialized.contains("private-account"));
+        assert!(!serialized.contains("private-msgid"));
+        assert!(!serialized.contains("secret.example"));
+        assert!(!serialized.contains("transcript"));
         assert!(!serialized.contains("password"));
         assert!(!serialized.contains("path"));
     }

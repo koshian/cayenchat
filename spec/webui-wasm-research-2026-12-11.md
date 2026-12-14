@@ -104,7 +104,8 @@ WebAssembly showcase はこれらの CayenChat での動作保証ではない。
 
 `app::web_snapshot::Snapshot` は `AppState::web_snapshot()` が都度生成する、
 読み取り専用の protocol-independent なコピーである。`Snapshot` は `networks` と
-`conversations` を持ち、network は数値 ID、表示名、接続状態、server log を含む。
+`conversations` を持ち、network は数値 ID、接続先を含まない固定表示名、接続状態、
+通常の server notice log を含む。
 conversation は数値 ID、network ID、`channel` / `private` の種別、表示名、topic、
 mode label、members、log を含む。member は nickname / prefix symbol / operator flag、
 message は時刻文字列 (`HH:MM`)、sequence、sender、text、activity / alert / notice /
@@ -116,8 +117,14 @@ action / delivery_failed flag のみである。status は `connecting`、`signi
 JSON schemaの互換性は追加フィールドを許す方式とし、未知の値を読む実装は無視する。
 接続未開始時の状態は `disconnected` / `Not connected` とする。
 
+message `sequence` は10進文字列で送る。配列順は古いものから新しいものとし、
+この値を JavaScript の binary64 JSON number に変換して精度を落とさない。
+server log からは `DIAGNOSTIC_SENDER` の接続診断行を除外する。設定から接続先が
+入る network 名も公開せず、`Network <id>` 形式の固定ラベルを使う。
+
 snapshotは各呼出し時に明示変換し、AppStateやmodel型を直接serializeしない。private
-peer key、timestamp/msgid/account/provenance/highlight/link metadata、選択状態、未読・
+peer key、timestamp/msgid/account/provenance/highlight/link metadata、接続診断ログ、
+設定上の接続先名、選択状態、未読・
 通知、avatar URL、設定・接続先・credential・path・account metadataは含めない。
 topic、nick、本文、切断理由等の表示文字列は含むため、HTTP配信側は認可境界として
 扱う必要がある。logs と members はAppStateの既存上限に従う。snapshotはHTTP transport、
