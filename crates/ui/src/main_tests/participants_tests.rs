@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{conversation_participants, member_menu_choice_count};
+use crate::member_list::{conversation_participants, member_menu_choice_count};
 use crate::member_selection::{Participants, Roster};
 use crate::support::members;
 use cayenchat_model::{Conversation, ConversationId, ConversationKind, Member, NetworkId};
