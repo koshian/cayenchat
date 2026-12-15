@@ -32,11 +32,12 @@ Reusable GPUI components used by CayenChat and Cayenslate live in
 `cayenchat-ui-common` (`crates/ui-common`), separate from the chat application
 crate. The crate is GPL-3.0-only, like `ui`, and must not depend on chat, IRC,
 upload, storage, or credential code. It owns generic dialog components, theme
-tokens, locale catalogs, input selection and wrapping algorithms, list
-navigation, and pane splitters. Product adapters provide settings-backed
-language choices, locale paths, native theme integration, and input host
-behavior. CayenChat uses these shared types and algorithms while retaining its
-typed message keys and chat-specific editor hooks.
+tokens, locale catalogs, the reusable `TextInput` and its editing, selection,
+wrapping and IME behavior, list navigation, and pane splitters. Product adapters
+provide settings-backed language choices, locale paths, native theme
+integration, and product-specific `TextInput` hooks. CayenChat retains its
+typed message keys and chat-specific editor behavior, including nickname
+completion, attachment handling and URL shortening.
 
 Each product supplies its own bundled English and Japanese catalogs to the
 shared loader and reverse lookup. Locale directories are tried in order until
