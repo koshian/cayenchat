@@ -2214,6 +2214,23 @@ uses. Evicted images are matched by image ID to each pane's current cached
 draw, and the chat window drops its own atlas entry after those panes redraw.
 Tests also cover an avatar in another channel, a renamed DM peer and a selected
 roster update through IRC events.
+
+## Incoming-message redraw batching decision (#1565)
+
+The S4a comparison above does not justify adding a redraw rate limit. The
+pane-specific routing change reduced the median CPU from 110.73% to 108.80%
+under a 200-message/s, 30-second flood; the run ranges overlap (107.38–112.40%
+before and 105.84–111.05% after), and drain lag stayed at or below 1 ms. This
+shows no measurable redraw pressure that needs a 30 fps cap. Therefore incoming
+message redraws remain event driven and no batching limit is adopted. Input,
+scrolling and channel switches continue to redraw immediately.
+
+The existing GPUI pane tests confirm that typing reuses cached panes, a new
+message redraws its displayed pane, and unrelated changes leave other panes
+cached. The baseline comparison also reports responsive channel switching,
+typing, scrolling and unread selection; their before/after medians remain
+within run-to-run spread. These checks show displayed content stays current
+without a redraw timer or delayed user interaction.
 ## Translation daemon against loading in each client (2026-12-14, #1528)
 
 Before D125 every program that translated loaded the model itself; now one
