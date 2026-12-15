@@ -23,7 +23,8 @@ The exact crate boundaries may evolve as implementation experience accumulates.
 ### License boundary (D042)
 
 The GPUI-free crates (`model`, `irc-core`, `storage`, `media`, `upload`, `translate`,
-`cayenslated`, `app`) are MPL-2.0; `ui` is GPL-3.0-only. Each crate states its own
+`cayenslated`, `app`) are MPL-2.0; `ui` and `ui-common` are GPL-3.0-only. Each
+crate states its own
 `license` in `Cargo.toml` and core crates carry a `LICENSE` notice in their
 directory. A core crate must not depend on `ui` or on GPL-only code, and
 code from other projects is not copied into one. Moving code out of `ui`
@@ -34,9 +35,11 @@ MPL-2.0 as well.
 Every `.rs` file under `crates/` (including `tests/` and `benches/`) starts
 with an SPDX identifier on line 1, before any `//!` module doc:
 `// SPDX-License-Identifier: MPL-2.0` in the core crates and
-`GPL-3.0-only` in `ui`. `crates/ui/src/input.rs`, adapted from GPUI, is
+`GPL-3.0-only` in `ui` and `ui-common`. `crates/ui/src/input.rs`, adapted from GPUI, is
 `Apache-2.0` and keeps its provenance comment. `vendor/` keeps its upstream
-licenses and gets no identifier. `scripts/check-spdx.sh` enforces this in CI
+licenses and gets no identifier. `ui-common` contains reusable GPUI components
+and must not depend on chat, IRC, upload, storage, or credential code.
+`scripts/check-spdx.sh` enforces this in CI
 (the `changes` job, which runs for every pull request); a file moved between
 crates gets the identifier of its new crate.
 
@@ -477,13 +480,34 @@ nothing:
 Making connections, their configuration and credentials, and dialogs stay in
 `ui`.
 
+### ui-common
+
+Reusable GPUI presentation primitives shared by CayenChat and Cayenslate.
+It owns generic dialog frames and buttons, common theme tokens, locale catalog
+loading and placeholder formatting, list navigation, pane splitters, and the
+input selection and wrapping algorithms. Product adapters provide their own
+bundled English and Japanese catalogs, locale directories, and mapping from
+saved language preferences to `UiLanguage`. Locale directories are tried in
+order until both reading and JSON parsing succeed; missing keys fall back only
+to that product's bundled catalogs. The reverse lookup uses the same catalogs.
+crate depends on `model` only for protocol-independent Japanese phrase
+selection and has no dependency on `app`, `storage`, IRC, or upload.
+
 ### ui
 
 GPUI desktop interface.
 
 Consumes application state and emits application commands. Protocol details should not leak into UI components unless they are genuinely user-visible IRC concepts.
 
-The shared parts `localization.rs`, `input.rs` (`TextInput`) and `dialog.rs` name no IRC, upload, `app`, attachment or `ChatWindow` code (#1466), so another window can use them; a test (`paste_hooks::tests`) reads their source and fails when one is named again. What the chat window needs from them is passed in: the text of a failed link or send comes from `failure_reason::localized`, and the clipboard rules of attachments, the Amazon link shortening and the spacing of an inserted link are plain functions in the `input::PasteHooks` global that `paste_hooks::hooks` fills at start-up (without it an input pastes text only, shortens nothing and inserts a link as it is). `dialog::check_row` is generic over its window type.
+`ui` maps storage language settings and CayenChat's locale search paths to
+`ui-common::localization::Catalog`, while retaining the generated typed message
+keys. The chat's `TextInput` uses the shared input algorithms and owns its
+nickname completion, translation animation, and host paste behavior; those
+pieces must be passed through a host API before the editor itself is shared.
+The failed-link wording comes from `failure_reason::localized`; clipboard rules
+for attachments, Amazon link shortening and inserted-link spacing are supplied
+by the `input::PasteHooks` host adapter. Native checkbox rows remain a thin
+adapter around the shared dialog buttons and frames.
 
 Choosing files, folders and save destinations goes through one entry, `file_dialog` (D112). It handles a system chooser that could not be opened (on Linux and FreeBSD by asking for the path, `path_entry`), so callers only learn whether something was chosen. `clippy.toml` disallows GPUI's own path prompts elsewhere. A chosen save destination that is written in place (theme export, the debug log) is opened through `file_dialog::open_regular`, which refuses anything but a regular file from the opened handle and never waits on a FIFO; the path entry's own check is only early feedback (#1350). An attachment (image or file) is opened through it too, so a file swapped for a FIFO after the reader's own check is refused instead of leaving the read waiting for a writer (#1450). So is a theme file being imported and a wallpaper read into an exported theme (#1454).
 

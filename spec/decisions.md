@@ -26,6 +26,24 @@ Desktop and WebUI use the same protocol-independent presentation data types and,
 
 Keep `AppState` as the application coordinator, not a serialized presentation model. It currently stores desktop selection and unread state alongside shared values; those interaction values belong to each frontend and are not part of the common display model. Connection profiles, credentials, local paths, handles, IRC session state and other host-only data also remain outside shared presentation data. IRC adapters translate protocol events into shared `model` / `app` values. Initial state and live updates use the same presentation types; serialization and HTTP remain transport responsibilities. Do not copy/convert the whole state when WebUI is disabled, and preserve desktop memory/performance. See `spec/architecture.md`, "Shared presentation state and host boundary", for the concrete implementation order and checks, and `spec/webui-wasm-research-2026-12-11.md` for the existing-type inventory, call-site investigation, wasm limits, and staged verification criteria.
 
+## D127 — Share GPUI components in a separate UI crate
+
+Reusable GPUI components used by CayenChat and Cayenslate live in
+`cayenchat-ui-common` (`crates/ui-common`), separate from the chat application
+crate. The crate is GPL-3.0-only, like `ui`, and must not depend on chat, IRC,
+upload, storage, or credential code. It owns generic dialog components, theme
+tokens, locale catalogs, input selection and wrapping algorithms, list
+navigation, and pane splitters. Product adapters provide settings-backed
+language choices, locale paths, native theme integration, and input host
+behavior. CayenChat uses these shared types and algorithms while retaining its
+typed message keys and chat-specific editor hooks.
+
+Each product supplies its own bundled English and Japanese catalogs to the
+shared loader and reverse lookup. Locale directories are tried in order until
+both reading and JSON parsing succeed; malformed or unreadable candidates do
+not prevent later directories from being used. Missing product keys fall back
+only to that product's bundled catalogs.
+
 ## D003 — LimeChat as behavioral reference
 
 **Status:** Accepted
