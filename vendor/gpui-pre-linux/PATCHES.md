@@ -86,16 +86,15 @@ primary selection) are unchanged.
 ## X11 click during XIM composition (CayenChat #1605)
 
 Clicking another control while an XIM composition is active resets the input
-context and unmarks the visible preedit in that window. Some input methods
-then send the reset's empty preedit callbacks followed by a commit containing
-that same text, sometimes after forwarding a modifier key. The X11 client
-retains the clicked window's text until a matching commit consumes the match
-state, independent of intervening keys, different text, other windows, or empty
-preedit callbacks. The matching commit is dropped; different commits are
-committed normally without clearing it. If reset ends without a commit, a later
-commit of that same text is indistinguishable from a delayed reset commit and
-is dropped. This limitation avoids duplicating delayed commits without letting
-an unrelated event clear the match prematurely.
+context. The text field's focus-loss rendering unmarks and retains its visible
+preedit. Reset callbacks can arrive after the search field takes focus, so the
+X11 client ignores reset preedit and commit callbacks until a non-modifier key
+starts new input. Modifier keys do not end this short-lived suppression: IBus can forward
+Shift before replying to ResetIC and then send the reset callbacks. A later
+same-text commit after a reset that sent no commit is kept, because its key
+starts new input and clears the suppression before it is forwarded. The state
+contains no copy of the typed text and is cleared when the XIM connection is
+given up.
 
 ## XIM errors by severity (CayenChat #1356, D113)
 
