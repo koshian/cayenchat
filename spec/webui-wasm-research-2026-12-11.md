@@ -1,4 +1,4 @@
-# WebUI / wasm32 調査 (#1384, 2026-12-11)
+# WebUI / wasm32 調査 (#1384, #1569, 2026-12-11 — 2026-12-15 更新)
 
 この調査は既存の Rust 部品をブラウザでも使うための実現条件をまとめる。
 UI を JavaScript で作り直す案は採らない。ブラウザでも同じ GPUI の view を使う
@@ -54,9 +54,13 @@ WebAssembly showcase はこれらの CayenChat での動作保証ではない。
 - [GPUI Kit WebAssembly guide](https://gpui-kit.com/docs/webassembly/)
 - [GPUI repository](https://github.com/zed-industries/gpui)
 
-## 3. #260 に渡す状態と境界
+## 3. 既存モデルと WebUI の境界
 
 ### 既存の protocol-independent な型
+
+- `model::Network`, `Conversation`, `Message`, `Member` は表示状態の中心であり、デスクトップUIはこれらを直接読む。WebUIも同じ型を実際の表示コンポーネントで読むことを受け入れ条件とする。型の別名化や共通クレートへの移動だけでは不十分で、両UIの具体的な利用箇所をレビュー可能にする。
+- 現行のデスクトップ利用箇所は `crates/ui/src/main.rs` の選択中network/conversation、`crates/ui/src/log_view.rs` の `AppState::selected_channel()` から得る `Conversation.messages` と `Message` の描画、`crates/ui/src/member_list.rs` の `Conversation.members` と `Member` 描画である。`AppState::server_messages()` もserver logの `Message` 参照を返す。後続実装ではWeb側にも対応する具体的な参照箇所を作り、同じmodel型と表示関数を使うことを差分で確認する。
+- これらの型には `Conversation.revision` や `Message` 内の表示用計算結果など、デスクトップの再描画や描画最適化に関わる状態もある。wasm向けの複製 DTO を先に作るのではなく、利用箇所を確認して表示に必要な共有フィールドとUI固有状態を整理する。共有型変更はデスクトップの保持量・描画経路に影響しないことをサイズと既存性能基準で確認する。
 
 - `model::Network`, `Conversation`, `Message` は表示状態の中心。ただし
   `Conversation.messages` と `members` は `Vec`、`Message` は表示用の
@@ -96,9 +100,27 @@ WebAssembly showcase はこれらの CayenChat での動作保証ではない。
 - `model::Attachment.bytes` は `Arc<[u8]>`。大きさの上限、転送形式と寿命を決めない
   まま JSON に載せると不要な複製とメモリ増加を招く。
 - `AppState` の内部 index、`SystemTime`、`Arc` / boxed range collections、非 Serde
-  の domain type は直接シリアライズできないか、安定した外部形式になっていない。
-  #260 では状態更新 API と表示用 snapshot の境界を定め、必要な値だけ明示的に写す。
-  snapshot の wire format / transport 自体は #1385 以降の範囲。
+  の domain type は通信境界へ直接渡さない。`AppState` は選択・未読・履歴要求・検索index等を含む調整器で、表示用データ型ではない。
+
+### 決定する共通化と責務
+
+- 共通表示の候補は既存 `model` 型 (`Network`, `Conversation`, `Message`, `Member`) と、プロトコルに依存しない `app::ConnectionStatus`。デスクトップUIが既に利用している型を基準とし、WebUIでも同じインスタンスのデータを同じ表示ロジックへ渡す。
+- `AppState` はホストと表示間の調整境界に残す。接続設定 (`NetworkConfig` / `storage::ServerProfile`)、資格情報、ファイルパス、ウィンドウ状態、接続ハンドル、IRCセッション、未読・選択などホストまたはフロントエンド固有の状態は、共有表示モデルに混ぜない。必要な表示値は既存のmodel/app型として構造的に保持する。
+- IRC adapter は IRC event とIRC固有の case mapping / modes / metadata を既存 model/app のプロトコル非依存な表示値に変換する。WebUIはこの adapter やIRC wire型に依存しない。別プロトコルの adapter も同じ表示型を供給できる。
+- 表示ロジックの共有は型共有と同じ受け入れ条件に含める。GPUI依存の描画部品とwasm browser entry / backendの境界を分け、GPUI-freeな表示整形・選択可能なview logicは両targetから使える位置に置く。UI部品のGPL境界とcoreのMPL境界を越えて依存させない。
+- 初期状態とリアルタイム更新は同じ表示型を使う。transportが必要とする encoding / schema / HTTP、認証とOrigin/Host検査は通信層に閉じ、表示型はJSONや特定transportに依存させない。AppState全体のserializationは禁止する。
+- WebUI無効時にweb向けの全件コピー・変換を常時行わない。モデル共有は余分な投影を作る意味ではなく、両UIが同じ型を読むことを指す。更新配信に必要な差分/複製は後続設計で必要性、上限、寿命を定める。
+
+### 実装段階と確認条件 (#1569, #1590–#1592)
+
+1. この変更 (#1569): 既存型、desktop利用箇所、wasm制約と責務境界を調査し、この節と decisions に記録する。旧 `web_snapshot` wire DTO / serde依存およびsnapshot専用ログ分類は採用しない。
+2. #1590: model/app表示モデルと表示ロジックを必要最小限に整理し、Desktop UIで共通型を実際に使う。型のlayout / messageサイズ、desktopの再描画・ログ経路を既存基準と比較する。
+3. #1591: 現行GPUI pinの実測を踏まえてbrowser entry/backend/toolchainを整える。model/appのwasm checkだけをWebUI実装完了の証拠としない。
+4. #1592: wasm WebUIがdesktopと同じ表示型および共有表示ロジックを使う箇所をコードとテストで示す。初期ロードとリアルタイム更新の両方を同じ型で検証する。
+
+完了レビューでは、desktopとWebUIそれぞれの共通型・表示ロジックの使用箇所、AppState/host専用型を通信境界へ露出しないこと、wasm browser entryから実表示までの検証、無効時の余分な複製がないこと、protocol adapterがIRC型を表示層へ漏らさないことを確認する。性能影響があるログ・イベント経路は `spec/performance.md` の比較基準に従う。
+
+この調査段階ではsnapshot wire schema、snapshot生成API、HTTP transportは定義・実装しない。
 
 ## 4. 読み取り専用 Web 配信の制約
 
@@ -125,4 +147,4 @@ WebAssembly showcase はこれらの CayenChat での動作保証ではない。
 - 現行 0.3.12 での wasm GPUI renderer、4-pane の描画 / scrolling / resize。
 - 日本語フォントの選定と module サイズ、ブラウザ IME composition とアクセシビリティ。
 - WebGPU / WebGL2 を含む実ブラウザ起動と配信ヘッダー。
-- 読み取り snapshot の schema / transport と認証の具体方式 (#260 の後続範囲)。
+- 初期状態とリアルタイム更新の通信schema / transport、認証の具体方式 (後続のWeb配信実装で決定)。
