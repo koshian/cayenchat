@@ -102,13 +102,13 @@ fn incoming(sequence: usize, images: bool, long_urls: bool, nick_links: bool) ->
         TEXTS[sequence % TEXTS.len()].to_owned()
     };
     [
-        Event::Wire {
+        Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Wire {
             at: std::time::SystemTime::now(),
             elapsed: Duration::from_millis(sequence as u64),
             direction: WireDirection::Received,
             line: format!(":{sender}!{sender}@load.invalid PRIVMSG {channel} :{text}"),
-        },
-        Event::ChannelMessage {
+        }),
+        Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
             channel,
             sender,
             text,
@@ -117,7 +117,7 @@ fn incoming(sequence: usize, images: bool, long_urls: bool, nick_links: bool) ->
             msgid: None,
             account: None,
             replayed: false,
-        },
+        }),
     ]
 }
 
@@ -352,24 +352,28 @@ fn run_with(
     }
 
     // Registered session with rosters and saturated logs and diagnostics.
-    let mut setup = vec![Event::Registered {
-        nickname: "perfclient".into(),
-    }];
+    let mut setup = vec![Event::Connection(
+        cayenchat_irc_core::ConnectionEvent::Registered {
+            nickname: "perfclient".into(),
+        },
+    )];
     for index in 0..CHANNELS {
-        setup.push(Event::Joined {
+        setup.push(Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
             channel: channel(index),
-        });
-        setup.push(Event::Names {
+        }));
+        setup.push(Event::Roster(cayenchat_irc_core::RosterEvent::Names {
             channel: channel(index),
             users: (0..MEMBERS)
                 .map(|member| Member::plain(format!("user{member:03}")))
                 .collect(),
-        });
+        }));
     }
     if avatars {
-        setup.extend((0..MEMBERS).map(|member| Event::UserAvatar {
-            nickname: format!("user{member:03}"),
-            url: Some(format!("https://avatars.load.example/{member:03}/{{size}}")),
+        setup.extend((0..MEMBERS).map(|member| {
+            Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar {
+                nickname: format!("user{member:03}"),
+                url: Some(format!("https://avatars.load.example/{member:03}/{{size}}")),
+            })
         }));
     }
     for network in &networks {
@@ -585,10 +589,10 @@ fn run_with(
         if index % 2 == 1 {
             users.push(Member::plain("joiner"));
         }
-        let names = vec![Event::Names {
+        let names = vec![Event::Roster(cayenchat_irc_core::RosterEvent::Names {
             channel: channel(0),
             users,
-        }];
+        })];
         roster.time(|| {
             chat.update(cx, |chat, cx| {
                 chat.handle_events(networks[0], names, Worker::Running, cx)
@@ -605,10 +609,10 @@ fn run_with(
             .map(|joined| {
                 let mut users = large.clone();
                 users.extend((0..joined).map(|n| Member::plain(format!("joiner{n:02}"))));
-                Event::Names {
+                Event::Roster(cayenchat_irc_core::RosterEvent::Names {
                     channel: channel(0),
                     users,
-                }
+                })
             })
             .collect();
         burst.time(|| {

@@ -22,8 +22,8 @@
 //! - PART, KICK and QUIT forget users who no longer share a channel; NICK
 //!   moves the entry (forgetting a stale holder of the new name); our own PART or KICK removes the channel from all.
 //!
-//! Every change is reported as [`Event::UserAccount`] or
-//! [`Event::UserAccountForgotten`], so the application can mirror it.
+//! Every change is reported as [`Event::Roster(crate::RosterEvent::UserAccount)`] or
+//! [`Event::Roster(crate::RosterEvent::UserAccountForgotten)`], so the application can mirror it.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -136,11 +136,11 @@ impl Accounts {
 
     fn report(&self, key: &str) -> Event {
         let known = &self.users[key];
-        Event::UserAccount {
+        Event::Roster(crate::RosterEvent::UserAccount {
             nickname: known.nickname.clone(),
             account: known.account.clone(),
             realname: known.realname.clone(),
-        }
+        })
     }
 
     /// Records what is known about `nickname` in `channels`. Reports only a
@@ -192,9 +192,9 @@ impl Accounts {
 
     fn forget(&mut self, key: &str, events: &mut Vec<Event>) {
         if let Some(known) = self.users.remove(key) {
-            events.push(Event::UserAccountForgotten {
+            events.push(Event::Roster(crate::RosterEvent::UserAccountForgotten {
                 nickname: known.nickname,
-            });
+            }));
         }
     }
 
@@ -334,9 +334,9 @@ impl Accounts {
                     // here because the entry was just taken out.
                     self.forget(&key, &mut events);
                     if let Some(mut known) = moved {
-                        events.push(Event::UserAccountForgotten {
+                        events.push(Event::Roster(crate::RosterEvent::UserAccountForgotten {
                             nickname: known.nickname.clone(),
-                        });
+                        }));
                         known.nickname = new_nick.clone();
                         self.users.insert(key.clone(), known);
                         events.push(self.report(&key));
@@ -517,16 +517,18 @@ mod tests {
         events
             .into_iter()
             .map(|event| match event {
-                Event::UserAccount {
+                Event::Roster(crate::RosterEvent::UserAccount {
                     nickname,
                     account,
                     realname,
-                } => format!(
+                }) => format!(
                     "{nickname} account={} real={}",
                     account.as_deref().unwrap_or("-"),
                     realname.as_deref().unwrap_or("-")
                 ),
-                Event::UserAccountForgotten { nickname } => format!("{nickname} gone"),
+                Event::Roster(crate::RosterEvent::UserAccountForgotten { nickname }) => {
+                    format!("{nickname} gone")
+                }
                 other => panic!("{other:?}"),
             })
             .collect()

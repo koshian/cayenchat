@@ -5838,16 +5838,16 @@ mod escape_tests {
     ) {
         owner
             .update(cx, |chat, _, cx| {
-                let mut events = vec![cayenchat_irc_core::Event::Registered {
-                    nickname: "me".into(),
-                }];
-                events.extend(
-                    channels
-                        .iter()
-                        .map(|channel| cayenchat_irc_core::Event::Joined {
-                            channel: (*channel).to_owned(),
-                        }),
-                );
+                let mut events = vec![cayenchat_irc_core::Event::Connection(
+                    cayenchat_irc_core::ConnectionEvent::Registered {
+                        nickname: "me".into(),
+                    },
+                )];
+                events.extend(channels.iter().map(|channel| {
+                    cayenchat_irc_core::Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
+                        channel: (*channel).to_owned(),
+                    })
+                }));
                 chat.handle_events(
                     cayenchat_model::NetworkId(1),
                     events,

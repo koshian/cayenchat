@@ -26,12 +26,12 @@ fn the_title_shows_the_member_count_of_a_channel(cx: &mut TestAppContext) {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -71,9 +71,11 @@ fn rosters_around_a_case_mapping_change_update_both_conversations(cx: &mut TestA
     let (chat, cx) = cx.add_window_view(|window, cx| {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
-    let names = |channel: &str, user: &str| Event::Names {
-        channel: channel.into(),
-        users: vec![cayenchat_model::Member::plain(user)],
+    let names = |channel: &str, user: &str| {
+        Event::Roster(cayenchat_irc_core::RosterEvent::Names {
+            channel: channel.into(),
+            users: vec![cayenchat_model::Member::plain(user)],
+        })
     };
     let rosters = |chat: &ChatWindow| {
         chat.state
@@ -86,22 +88,26 @@ fn rosters_around_a_case_mapping_change_update_both_conversations(cx: &mut TestA
     // names are different conversations at its start.
     let setup = || {
         vec![
-            Event::Registered {
+            Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                 nickname: "me".into(),
-            },
-            Event::NameRule(CaseMapping::Ascii.rule()),
-            Event::Joined {
+            }),
+            Event::Connection(cayenchat_irc_core::ConnectionEvent::NameRule(
+                CaseMapping::Ascii.rule(),
+            )),
+            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                 channel: "#foo[1]".into(),
-            },
-            Event::Joined {
+            }),
+            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                 channel: "#foo{1}".into(),
-            },
+            }),
         ]
     };
     let events = || {
         vec![
             names("#foo{1}", "before"),
-            Event::NameRule(CaseMapping::Rfc1459.rule()),
+            Event::Connection(cayenchat_irc_core::ConnectionEvent::NameRule(
+                CaseMapping::Rfc1459.rule(),
+            )),
             names("#foo{1}", "after"),
         ]
     };
@@ -149,12 +155,12 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -285,15 +291,17 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
         );
     };
     chat.update(cx, |chat, cx| {
-        let joined = |channel: &str| Event::Joined {
-            channel: channel.into(),
+        let joined = |channel: &str| {
+            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
+                channel: channel.into(),
+            })
         };
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
+                }),
                 joined("#a"),
                 joined("#b"),
             ],
@@ -381,10 +389,11 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
 
     // An avatar notification redraws the logs.
     chat.update(cx, |chat, cx| {
-        let event = cayenchat_irc_core::Event::UserAvatar {
-            nickname: "bob".into(),
-            url: Some("https://example.com/b.png".into()),
-        };
+        let event =
+            cayenchat_irc_core::Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar {
+                nickname: "bob".into(),
+                url: Some("https://example.com/b.png".into()),
+            });
         chat.handle_event(NetworkId(1), event, cx);
     });
     cx.run_until_parked();
@@ -513,13 +522,13 @@ fn member_rows_do_not_overlap(cx: &mut TestAppContext) {
             chat.handle_events(
                 NetworkId(1),
                 vec![
-                    Event::Registered {
+                    Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                         nickname: "me".into(),
-                    },
-                    Event::Joined {
+                    }),
+                    Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                         channel: "#a".into(),
-                    },
-                    Event::Names {
+                    }),
+                    Event::Roster(cayenchat_irc_core::RosterEvent::Names {
                         channel: "#a".into(),
                         // The middle one is too long for the list and
                         // has places where a line could break.
@@ -528,7 +537,7 @@ fn member_rows_do_not_overlap(cx: &mut TestAppContext) {
                             "a-very-long-nickname-that-does-not-fit|in[the]narrow-list",
                             "bob",
                         ]),
-                    },
+                    }),
                 ],
                 Worker::Running,
                 cx,
@@ -565,17 +574,19 @@ fn focused_lists_take_the_standard_movement_keys(cx: &mut TestAppContext) {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     chat.update(cx, |chat, cx| {
-        let mut events = vec![Event::Registered {
-            nickname: "me".into(),
-        }];
+        let mut events = vec![Event::Connection(
+            cayenchat_irc_core::ConnectionEvent::Registered {
+                nickname: "me".into(),
+            },
+        )];
         for channel in ["#a", "#b"] {
-            events.push(Event::Joined {
+            events.push(Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                 channel: channel.into(),
-            });
-            events.push(Event::Names {
+            }));
+            events.push(Event::Roster(cayenchat_irc_core::RosterEvent::Names {
                 channel: channel.into(),
                 users: crate::support::members(&["@op", "alice", "bob"]),
-            });
+            }));
         }
         chat.handle_events(NetworkId(1), events, Worker::Running, cx);
         let first = chat.state.conversations()[0].id;
@@ -791,16 +802,16 @@ fn member_keys_scroll_only_when_the_row_leaves_the_view(cx: &mut TestAppContext)
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::Names {
+                }),
+                Event::Roster(cayenchat_irc_core::RosterEvent::Names {
                     channel: "#a".into(),
                     users,
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -892,20 +903,22 @@ fn a_member_who_leaves_stays_unchosen_when_the_nickname_is_taken_again(cx: &mut 
     let (chat, cx) = cx.add_window_view(|window, cx| {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
-    let names = |users: &[&str]| Event::Names {
-        channel: "#a".into(),
-        users: crate::support::members(users),
+    let names = |users: &[&str]| {
+        Event::Roster(cayenchat_irc_core::RosterEvent::Names {
+            channel: "#a".into(),
+            users: crate::support::members(users),
+        })
     };
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
                 names(&["@op", "alice", "bob"]),
             ],
             Worker::Running,
@@ -1032,15 +1045,17 @@ fn a_click_on_a_stale_member_row_does_nothing(cx: &mut TestAppContext) {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     chat.update(cx, |chat, cx| {
-        let joined = |channel: &str| Event::Joined {
-            channel: channel.into(),
+        let joined = |channel: &str| {
+            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
+                channel: channel.into(),
+            })
         };
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
+                }),
                 joined("#a"),
                 joined("#b"),
             ],
@@ -1661,7 +1676,9 @@ fn a_connection_the_user_ended_is_not_reconnected(cx: &mut TestAppContext) {
         connected(chat);
         chat.handle_events(
             network,
-            vec![Event::Disconnected("gone".into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Disconnected("gone".into()),
+            )],
             Worker::Running,
             cx,
         );
@@ -1673,7 +1690,9 @@ fn a_connection_the_user_ended_is_not_reconnected(cx: &mut TestAppContext) {
         connected(chat);
         chat.handle_events(
             network,
-            vec![Event::Closed("bye".into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Closed("bye".into()),
+            )],
             Worker::Running,
             cx,
         );
@@ -1692,29 +1711,31 @@ fn repeated_message_ids_are_shown_and_notified_once(cx: &mut TestAppContext) {
     let (chat, cx) =
         cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
     let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_790_553_511_123);
-    let mention = |msgid: &str, replayed| Event::ChannelMessage {
-        channel: "#b".into(),
-        sender: "bob".into(),
-        text: "alice: look".into(),
-        notice: false,
-        server_time: Some(stamp),
-        msgid: Some(msgid.into()),
-        account: None,
-        replayed,
+    let mention = |msgid: &str, replayed| {
+        Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
+            channel: "#b".into(),
+            sender: "bob".into(),
+            text: "alice: look".into(),
+            notice: false,
+            server_time: Some(stamp),
+            msgid: Some(msgid.into()),
+            account: None,
+            replayed,
+        })
     };
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "alice".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#b".into(),
-                },
+                }),
                 mention("m1", false),
                 // A bouncer or history request delivering it again.
                 mention("m1", true),
@@ -1750,16 +1771,20 @@ fn latest_reply(
     use cayenchat_irc_core::Event;
     let mut events: Vec<_> = messages
         .into_iter()
-        .map(|message| Event::HistoryLine {
-            channel: channel.into(),
-            request: None,
-            message,
+        .map(|message| {
+            Event::History(cayenchat_irc_core::HistoryEvent::HistoryLine {
+                channel: channel.into(),
+                request: None,
+                message,
+            })
         })
         .collect();
-    events.push(Event::ChannelHistory {
-        channel: channel.into(),
-        incomplete,
-    });
+    events.push(Event::History(
+        cayenchat_irc_core::HistoryEvent::ChannelHistory {
+            channel: channel.into(),
+            incomplete,
+        },
+    ));
     events
 }
 
@@ -1773,17 +1798,21 @@ fn older_reply(
     use cayenchat_irc_core::Event;
     let mut events: Vec<_> = messages
         .into_iter()
-        .map(|message| Event::HistoryLine {
-            channel: channel.into(),
-            request: Some(request),
-            message,
+        .map(|message| {
+            Event::History(cayenchat_irc_core::HistoryEvent::HistoryLine {
+                channel: channel.into(),
+                request: Some(request),
+                message,
+            })
         })
         .collect();
-    events.push(Event::OlderChannelHistory {
-        channel: channel.into(),
-        request,
-        status,
-    });
+    events.push(Event::History(
+        cayenchat_irc_core::HistoryEvent::OlderChannelHistory {
+            channel: channel.into(),
+            request,
+            status,
+        },
+    ));
     events
 }
 
@@ -1808,20 +1837,20 @@ fn requested_history_is_inserted_quietly_before_newer_lines(cx: &mut TestAppCont
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "alice".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#b".into(),
-                },
-                Event::HistoryRequested {
+                }),
+                Event::History(cayenchat_irc_core::HistoryEvent::HistoryRequested {
                     channel: "#b".into(),
                     resumed: false,
-                },
-                Event::ChannelMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
                     channel: "#b".into(),
                     sender: "bob".into(),
                     text: "alice: live".into(),
@@ -1830,7 +1859,7 @@ fn requested_history_is_inserted_quietly_before_newer_lines(cx: &mut TestAppCont
                     msgid: Some("live1".into()),
                     account: None,
                     replayed: false,
-                },
+                }),
             ]
             .into_iter()
             .chain(latest_reply(
@@ -1910,19 +1939,19 @@ fn history_inserted_later_reaches_the_combined_log(cx: &mut TestAppContext) {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "alice".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#b".into(),
-                },
-                Event::HistoryRequested {
+                }),
+                Event::History(cayenchat_irc_core::HistoryEvent::HistoryRequested {
                     channel: "#b".into(),
                     resumed: false,
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -1981,11 +2010,11 @@ fn discovered_direct_messages_open_quietly_and_overlap_is_dropped(cx: &mut TestA
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "alice".into(),
-                },
+                }),
                 // A conversation we already know, with one live line.
-                Event::PrivateMessage {
+                Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage {
                     sender: "Bob".into(),
                     text: "live".into(),
                     notice: false,
@@ -1995,12 +2024,12 @@ fn discovered_direct_messages_open_quietly_and_overlap_is_dropped(cx: &mut TestA
                     msgid: Some("d2".into()),
                     account: None,
                     replayed: false,
-                },
+                }),
                 // Discovery: a new peer, and Bob again in another case.
-                Event::HistoryRequested {
+                Event::History(cayenchat_irc_core::HistoryEvent::HistoryRequested {
                     channel: "carol".into(),
                     resumed: false,
-                },
+                }),
             ]
             .into_iter()
             .chain(latest_reply(
@@ -2011,10 +2040,12 @@ fn discovered_direct_messages_open_quietly_and_overlap_is_dropped(cx: &mut TestA
                 ],
                 false,
             ))
-            .chain([Event::HistoryRequested {
-                channel: "BOB".into(),
-                resumed: false,
-            }])
+            .chain([Event::History(
+                cayenchat_irc_core::HistoryEvent::HistoryRequested {
+                    channel: "BOB".into(),
+                    resumed: false,
+                },
+            )])
             .chain(latest_reply(
                 "BOB",
                 vec![
@@ -2105,20 +2136,20 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "alice".into(),
-                },
-                Event::HistoryAvailable(true),
-                Event::Joined {
+                }),
+                Event::History(cayenchat_irc_core::HistoryEvent::HistoryAvailable(true)),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#b".into(),
-                },
-                Event::HistoryRequested {
+                }),
+                Event::History(cayenchat_irc_core::HistoryEvent::HistoryRequested {
                     channel: "#b".into(),
                     resumed: false,
-                },
+                }),
             ]
             .into_iter()
             .chain(latest_reply(
@@ -2181,7 +2212,7 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
             NetworkId(1),
             vec![
                 // A live line while the page is on its way.
-                Event::ChannelMessage {
+                Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
                     channel: "#b".into(),
                     sender: "carol".into(),
                     text: "live".into(),
@@ -2190,7 +2221,7 @@ fn scrolling_to_the_top_loads_one_older_page_quietly(cx: &mut TestAppContext) {
                     msgid: Some("l1".into()),
                     account: None,
                     replayed: false,
-                },
+                }),
             ]
             .into_iter()
             .chain(older_reply(
@@ -2269,23 +2300,25 @@ fn sent_messages_are_confirmed_in_place_and_unconfirmed_ones_are_marked(cx: &mut
     settings.language = cayenchat_storage::Language::English;
     let (chat, cx) =
         cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
-    let accepted = |local_id, text: &str| Event::OutgoingAccepted {
-        local_id,
-        channel: "#a".into(),
-        text: text.into(),
-        notice: false,
-        action: None,
+    let accepted = |local_id, text: &str| {
+        Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
+            local_id,
+            channel: "#a".into(),
+            text: text.into(),
+            notice: false,
+            action: None,
+        })
     };
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
                 // Shown at once, before any confirmation.
                 accepted(Some(1), "hello  world"),
                 accepted(Some(2), "rejected"),
@@ -2316,17 +2349,17 @@ fn sent_messages_are_confirmed_in_place_and_unconfirmed_ones_are_marked(cx: &mut
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::OutgoingConfirmed {
+                Event::Message(cayenchat_irc_core::MessageEvent::OutgoingConfirmed {
                     local_id: 1,
                     text: Some("hello world".into()),
                     action: None,
                     msgid: Some("m1".into()),
                     server_time: None,
-                },
-                Event::OutgoingFailed {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::OutgoingFailed {
                     local_id: 2,
                     reason: "Cannot send to channel".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -2351,7 +2384,9 @@ fn sent_messages_are_confirmed_in_place_and_unconfirmed_ones_are_marked(cx: &mut
         // A link that ends with a message unconfirmed marks it.
         chat.handle_events(
             NetworkId(1),
-            vec![Event::Disconnected("gone".into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Disconnected("gone".into()),
+            )],
             Worker::Running,
             cx,
         );
@@ -2368,7 +2403,9 @@ fn sent_messages_are_confirmed_in_place_and_unconfirmed_ones_are_marked(cx: &mut
         assert_eq!(lost(chat), 1);
         chat.handle_events(
             NetworkId(1),
-            vec![Event::Disconnected("still gone".into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Disconnected("still gone".into()),
+            )],
             Worker::Running,
             cx,
         );
@@ -2389,22 +2426,22 @@ fn tracked_accounts_fill_whois_and_are_forgotten_with_the_connection(cx: &mut Te
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::UserAccount {
+                }),
+                Event::Roster(cayenchat_irc_core::RosterEvent::UserAccount {
                     nickname: "Bob".into(),
                     account: Some("bob-acct".into()),
                     realname: Some("Bob Builder".into()),
-                },
-                Event::UserAccount {
+                }),
+                Event::Roster(cayenchat_irc_core::RosterEvent::UserAccount {
                     nickname: "Eve".into(),
                     account: None,
                     realname: None,
-                },
-                Event::UserAccountForgotten {
+                }),
+                Event::Roster(cayenchat_irc_core::RosterEvent::UserAccountForgotten {
                     nickname: "EVE".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -2439,7 +2476,9 @@ fn tracked_accounts_fill_whois_and_are_forgotten_with_the_connection(cx: &mut Te
         assert_eq!(said.account.as_deref(), Some("server-acct"));
         chat.handle_events(
             NetworkId(1),
-            vec![Event::Disconnected("gone".into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Disconnected("gone".into()),
+            )],
             Worker::Running,
             cx,
         );
@@ -2457,15 +2496,17 @@ fn a_reconnect_recovers_missed_lines_after_the_disconnect_line(cx: &mut TestAppC
     let (chat, cx) =
         cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
     let at = |secs: u64| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
-    let message = |text: &str, secs: u64, msgid: &str| Event::ChannelMessage {
-        channel: "#a".into(),
-        sender: "bob".into(),
-        text: text.into(),
-        notice: false,
-        server_time: at(secs),
-        msgid: Some(msgid.into()),
-        account: None,
-        replayed: false,
+    let message = |text: &str, secs: u64, msgid: &str| {
+        Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
+            channel: "#a".into(),
+            sender: "bob".into(),
+            text: text.into(),
+            notice: false,
+            server_time: at(secs),
+            msgid: Some(msgid.into()),
+            account: None,
+            replayed: false,
+        })
     };
     let history = |text: &str, secs: u64, msgid: &str| HistoryMessage {
         sender: "bob".into(),
@@ -2477,13 +2518,13 @@ fn a_reconnect_recovers_missed_lines_after_the_disconnect_line(cx: &mut TestAppC
     };
     let session = |events: Vec<Event>| {
         let mut all = vec![
-            Event::Registered {
+            Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                 nickname: "alice".into(),
-            },
-            Event::HistoryAvailable(true),
-            Event::Joined {
+            }),
+            Event::History(cayenchat_irc_core::HistoryEvent::HistoryAvailable(true)),
+            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                 channel: "#a".into(),
-            },
+            }),
         ];
         all.extend(events);
         all
@@ -2498,7 +2539,9 @@ fn a_reconnect_recovers_missed_lines_after_the_disconnect_line(cx: &mut TestAppC
             NetworkId(1),
             session(vec![
                 message("A", 1_790_550_000, "m1"),
-                Event::Disconnected("connection reset".into()),
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Disconnected(
+                    "connection reset".into(),
+                )),
             ]),
             Worker::Running,
             cx,
@@ -2523,10 +2566,10 @@ fn a_reconnect_recovers_missed_lines_after_the_disconnect_line(cx: &mut TestAppC
             NetworkId(1),
             session(
                 vec![
-                    Event::HistoryRequested {
+                    Event::History(cayenchat_irc_core::HistoryEvent::HistoryRequested {
                         channel: "#a".into(),
                         resumed: true,
-                    },
+                    }),
                     message("D", 1_790_560_000, "m4"),
                 ]
                 .into_iter()
@@ -2583,23 +2626,27 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
     settings.add_server("two.example");
     let (chat, cx) =
         cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
-    let pm = |sender: &str, text: &str, notice, replayed| Event::PrivateMessage {
-        sender: sender.into(),
-        text: text.into(),
-        notice,
-        server_time: None,
-        msgid: None,
-        account: None,
-        replayed,
+    let pm = |sender: &str, text: &str, notice, replayed| {
+        Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage {
+            sender: sender.into(),
+            text: text.into(),
+            notice,
+            server_time: None,
+            msgid: None,
+            account: None,
+            replayed,
+        })
     };
     chat.update(cx, |chat, cx| {
         let (one, two) = (chat.state.networks()[0].id, chat.state.networks()[1].id);
         for network in [one, two] {
             chat.handle_events(
                 network,
-                vec![Event::Registered {
-                    nickname: "alice".into(),
-                }],
+                vec![Event::Connection(
+                    cayenchat_irc_core::ConnectionEvent::Registered {
+                        nickname: "alice".into(),
+                    },
+                )],
                 Worker::Running,
                 cx,
             );
@@ -2607,32 +2654,32 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
         chat.handle_events(
             one,
             vec![
-                Event::Joined {
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
                 pm("Bob", "hello", false, false),
                 pm("bob", "again", false, false),
                 // Services' notices stay in the server log.
                 pm("NickServ", "This nickname is registered", true, false),
                 pm("carol", "old", false, true),
-                Event::OutgoingAccepted {
+                Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: None,
                     channel: "BOB".into(),
                     text: "hi bob".into(),
                     notice: false,
                     action: None,
-                },
-                Event::OwnPrivateMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::OwnPrivateMessage {
                     target: "bob".into(),
                     text: "from my phone".into(),
                     notice: false,
                     server_time: None,
                     msgid: None,
                     replayed: false,
-                },
+                }),
                 // A notice from someone we already talk to joins them.
                 pm("bob", "psst", true, false),
-                Event::ChannelMessage {
+                Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
                     channel: "#a".into(),
                     sender: "bob".into(),
                     text: "in the channel".into(),
@@ -2641,7 +2688,7 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -2724,14 +2771,14 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
         chat.handle_events(
             one,
             vec![
-                Event::UserNickChanged {
+                Event::Roster(cayenchat_irc_core::RosterEvent::UserNickChanged {
                     from: "Bob".into(),
                     to: "robert".into(),
-                },
-                Event::UserQuit {
+                }),
+                Event::Roster(cayenchat_irc_core::RosterEvent::UserQuit {
                     nickname: "robert".into(),
                     reason: Some("bye".into()),
-                },
+                }),
                 pm("bob", "a new bob", false, false),
             ],
             Worker::Running,
@@ -2890,14 +2937,14 @@ fn colored_mentions_highlight_where_they_are_drawn(cx: &mut TestAppContext) {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "alice".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
                 // A client that colors nicknames in replies.
-                Event::ChannelMessage {
+                Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
                     channel: "#a".into(),
                     sender: "bob".into(),
                     text: "\u{3}04alice\u{3}: \u{2}deploy\u{2}?".into(),
@@ -2906,7 +2953,7 @@ fn colored_mentions_highlight_where_they_are_drawn(cx: &mut TestAppContext) {
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -2932,28 +2979,30 @@ fn notices_are_shown_without_highlight_or_unread(cx: &mut TestAppContext) {
     let (chat, cx) =
         cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
     chat.update(cx, |chat, cx| {
-        let notice_channel = |text: &str| Event::ChannelMessage {
-            channel: "#a".into(),
-            sender: "bob".into(),
-            text: text.into(),
-            notice: true,
-            server_time: None,
-            msgid: None,
-            account: None,
-            replayed: false,
+        let notice_channel = |text: &str| {
+            Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
+                channel: "#a".into(),
+                sender: "bob".into(),
+                text: text.into(),
+                notice: true,
+                server_time: None,
+                msgid: None,
+                account: None,
+                replayed: false,
+            })
         };
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "alice".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#b".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -2968,7 +3017,7 @@ fn notices_are_shown_without_highlight_or_unread(cx: &mut TestAppContext) {
                 notice_channel("\u{3}04alice\u{3}: \u{2}deploy\u{2}?"),
                 // A private NOTICE without a conversation goes to the
                 // server log behind the sender.
-                Event::PrivateMessage {
+                Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage {
                     sender: "bot".into(),
                     text: "alice: deploy".into(),
                     notice: true,
@@ -2976,7 +3025,7 @@ fn notices_are_shown_without_highlight_or_unread(cx: &mut TestAppContext) {
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -2997,15 +3046,17 @@ fn notices_are_shown_without_highlight_or_unread(cx: &mut TestAppContext) {
         // An existing private conversation shows the NOTICE without unread.
         chat.handle_events(
             NetworkId(1),
-            vec![Event::PrivateMessage {
-                sender: "carol".into(),
-                text: "hi".into(),
-                notice: false,
-                server_time: None,
-                msgid: None,
-                account: None,
-                replayed: false,
-            }],
+            vec![Event::Message(
+                cayenchat_irc_core::MessageEvent::PrivateMessage {
+                    sender: "carol".into(),
+                    text: "hi".into(),
+                    notice: false,
+                    server_time: None,
+                    msgid: None,
+                    account: None,
+                    replayed: false,
+                },
+            )],
             Worker::Running,
             cx,
         );
@@ -3017,15 +3068,17 @@ fn notices_are_shown_without_highlight_or_unread(cx: &mut TestAppContext) {
         let before = chat.state.conversations().last().unwrap().messages.len();
         chat.handle_events(
             NetworkId(1),
-            vec![Event::PrivateMessage {
-                sender: "carol".into(),
-                text: "alice: deploy".into(),
-                notice: true,
-                server_time: None,
-                msgid: None,
-                account: None,
-                replayed: false,
-            }],
+            vec![Event::Message(
+                cayenchat_irc_core::MessageEvent::PrivateMessage {
+                    sender: "carol".into(),
+                    text: "alice: deploy".into(),
+                    notice: true,
+                    server_time: None,
+                    msgid: None,
+                    account: None,
+                    replayed: false,
+                },
+            )],
             Worker::Running,
             cx,
         );
@@ -3053,26 +3106,28 @@ fn action_verbs_and_senders_are_not_keywords_and_old_lines_stay(cx: &mut TestApp
     settings.notifications.keywords = vec!["action".into(), "bob".into(), "deploy".into()];
     let (chat, cx) =
         cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
-    let message = |text: &str| Event::ChannelMessage {
-        channel: "#a".into(),
-        sender: "bob".into(),
-        text: text.into(),
-        notice: false,
-        server_time: None,
-        msgid: None,
-        account: None,
-        replayed: false,
+    let message = |text: &str| {
+        Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
+            channel: "#a".into(),
+            sender: "bob".into(),
+            text: text.into(),
+            notice: false,
+            server_time: None,
+            msgid: None,
+            account: None,
+            replayed: false,
+        })
     };
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "alice".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
                 // Neither the verb nor the sender is searched.
                 message("\u{1}ACTION waves\u{1}"),
                 message("\u{1}ACTION deploys\u{1}"),
@@ -3098,9 +3153,9 @@ fn action_verbs_and_senders_are_not_keywords_and_old_lines_stay(cx: &mut TestApp
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::NickChanged {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::NickChanged {
                     nickname: "carol".into(),
-                },
+                }),
                 message("hello carol, deploy"),
             ],
             Worker::Running,
@@ -3124,12 +3179,12 @@ fn a_nickname_inside_a_link_is_not_a_mention(cx: &mut TestAppContext) {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "alice".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -3182,12 +3237,12 @@ fn excluded_text_cancels_overlapping_mentions_and_keywords(cx: &mut TestAppConte
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "dalk".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -3229,29 +3284,31 @@ fn highlights_and_private_messages_notify_unless_visible(cx: &mut TestAppContext
     settings.notifications.keywords = vec!["deploy".into()];
     let (chat, cx) =
         cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
-    let message = |channel: &str, text: &str| Event::ChannelMessage {
-        channel: channel.into(),
-        sender: "bob".into(),
-        text: text.into(),
-        notice: false,
-        server_time: None,
-        msgid: None,
-        account: None,
-        replayed: false,
+    let message = |channel: &str, text: &str| {
+        Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
+            channel: channel.into(),
+            sender: "bob".into(),
+            text: text.into(),
+            notice: false,
+            server_time: None,
+            msgid: None,
+            account: None,
+            replayed: false,
+        })
     };
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "alice".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#b".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -3268,7 +3325,7 @@ fn highlights_and_private_messages_notify_unless_visible(cx: &mut TestAppContext
                 message("#b", "\u{2}alice\u{2}: ping"),
                 message("#b", "Deploy done"),
                 message("#b", "\u{1}ACTION deploys\u{1}"),
-                Event::ChannelMessage {
+                Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
                     channel: "#b".into(),
                     sender: "bob".into(),
                     text: "alice: deploy from the backlog".into(),
@@ -3277,8 +3334,8 @@ fn highlights_and_private_messages_notify_unless_visible(cx: &mut TestAppContext
                     server_time: None,
                     msgid: None,
                     account: None,
-                },
-                Event::PrivateMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage {
                     sender: "carol".into(),
                     text: "old psst".into(),
                     notice: false,
@@ -3286,8 +3343,8 @@ fn highlights_and_private_messages_notify_unless_visible(cx: &mut TestAppContext
                     server_time: None,
                     msgid: None,
                     account: None,
-                },
-                Event::PrivateMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage {
                     sender: "carol".into(),
                     text: "psst".into(),
                     notice: false,
@@ -3295,8 +3352,8 @@ fn highlights_and_private_messages_notify_unless_visible(cx: &mut TestAppContext
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
-                Event::PrivateMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage {
                     sender: "NickServ".into(),
                     text: "notice".into(),
                     notice: true,
@@ -3304,7 +3361,7 @@ fn highlights_and_private_messages_notify_unless_visible(cx: &mut TestAppContext
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -3388,16 +3445,18 @@ fn highlights_and_private_messages_notify_unless_visible(cx: &mut TestAppContext
             .dispatch(cayenchat_app::Command::SelectChannel(a));
         chat.handle_events(
             NetworkId(1),
-            vec![Event::ChannelMessage {
-                channel: "#b".into(),
-                sender: "tiarra".into(),
-                text: "12:34 <bob> alice: deploy".into(),
-                notice: true,
-                replayed: true,
-                server_time: None,
-                msgid: None,
-                account: None,
-            }],
+            vec![Event::Message(
+                cayenchat_irc_core::MessageEvent::ChannelMessage {
+                    channel: "#b".into(),
+                    sender: "tiarra".into(),
+                    text: "12:34 <bob> alice: deploy".into(),
+                    notice: true,
+                    replayed: true,
+                    server_time: None,
+                    msgid: None,
+                    account: None,
+                },
+            )],
             Worker::Running,
             cx,
         );
@@ -3426,15 +3485,15 @@ fn old_server_times_display_locally_and_still_notify(cx: &mut TestAppContext) {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "alice".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#b".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -3445,7 +3504,7 @@ fn old_server_times_display_locally_and_still_notify(cx: &mut TestAppContext) {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::ChannelMessage {
+                Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
                     channel: "#b".into(),
                     sender: "bob".into(),
                     text: "now".into(),
@@ -3454,8 +3513,8 @@ fn old_server_times_display_locally_and_still_notify(cx: &mut TestAppContext) {
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
-                Event::ChannelMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
                     channel: "#b".into(),
                     sender: "bob".into(),
                     text: "alice: from years ago".into(),
@@ -3464,7 +3523,7 @@ fn old_server_times_display_locally_and_still_notify(cx: &mut TestAppContext) {
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -3495,17 +3554,17 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "alice".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: channel.into(),
-                },
-                Event::Names {
+                }),
+                Event::Roster(cayenchat_irc_core::RosterEvent::Names {
                     channel: channel.into(),
                     users: crate::support::members(&["@alice", "bob"]),
-                },
-                Event::ChannelMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
                     channel: channel.into(),
                     sender: "bob".into(),
                     text: "hello".into(),
@@ -3514,21 +3573,21 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
-                Event::OutgoingAccepted {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: None,
                     channel: channel.into(),
                     text: "reply".into(),
                     notice: false,
                     action: None,
-                },
-                Event::OutgoingAccepted {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: None,
                     channel: channel.into(),
                     text: "notice".into(),
                     notice: true,
                     action: None,
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -3558,9 +3617,9 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
             .dispatch(cayenchat_app::Command::SelectChannel(id));
         chat.handle_events(
             NetworkId(1),
-            vec![Event::Parted {
+            vec![Event::Channel(cayenchat_irc_core::ChannelEvent::Parted {
                 channel: channel.into(),
-            }],
+            })],
             Worker::Running,
             cx,
         );
@@ -3603,19 +3662,19 @@ fn events_stay_with_their_server_and_removed_servers_disappear(cx: &mut TestAppC
     let (ircnet, custom_net) = (NetworkId(1), NetworkId(2));
     let session_events = |channel: &str, text: &str| {
         vec![
-            Event::Registered {
+            Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                 nickname: "me".into(),
-            },
-            Event::Joined {
+            }),
+            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                 channel: channel.into(),
-            },
-            Event::Wire {
+            }),
+            Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Wire {
                 at: std::time::SystemTime::now(),
                 elapsed: Duration::ZERO,
                 direction: WireDirection::Received,
                 line: text.into(),
-            },
-            Event::ChannelMessage {
+            }),
+            Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
                 channel: channel.into(),
                 sender: "bob".into(),
                 text: text.into(),
@@ -3624,7 +3683,7 @@ fn events_stay_with_their_server_and_removed_servers_disappear(cx: &mut TestAppC
                 msgid: None,
                 account: None,
                 replayed: false,
-            },
+            }),
         ]
     };
     chat.update(cx, |chat, cx| {
@@ -3661,7 +3720,9 @@ fn events_stay_with_their_server_and_removed_servers_disappear(cx: &mut TestAppC
         // A disconnect on one server leaves the other registered.
         chat.handle_events(
             custom_net,
-            vec![Event::Disconnected("gone".into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Disconnected("gone".into()),
+            )],
             Worker::Running,
             cx,
         );
@@ -3708,9 +3769,11 @@ fn each_server_that_rejects_a_nickname_gets_its_own_field(cx: &mut TestAppContex
     });
     let (first, second) = (NetworkId(1), NetworkId(2));
     let rejected = |nickname: &str| {
-        vec![Event::NicknameRejected {
-            nickname: nickname.into(),
-        }]
+        vec![Event::Connection(
+            cayenchat_irc_core::ConnectionEvent::NicknameRejected {
+                nickname: nickname.into(),
+            },
+        )]
     };
     chat.update(cx, |chat, cx| {
         chat.handle_events(first, rejected("alice"), Worker::Running, cx);
@@ -3755,9 +3818,11 @@ fn each_server_that_rejects_a_nickname_gets_its_own_field(cx: &mut TestAppContex
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             first,
-            vec![Event::Registered {
-                nickname: "alice_x_".into(),
-            }],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Registered {
+                    nickname: "alice_x_".into(),
+                },
+            )],
             Worker::Running,
             cx,
         )
@@ -4248,30 +4313,32 @@ fn actions_are_kept_as_their_own_text_on_every_path(cx: &mut TestAppContext) {
     let (chat, cx) = cx.add_window_view(|window, cx| {
         ChatWindow::with_settings(crate::settings_with_channels("#a"), None, window, cx)
     });
-    let channel_message = |text: &str, notice: bool| Event::ChannelMessage {
-        channel: "#a".into(),
-        sender: "bob".into(),
-        text: text.into(),
-        notice,
-        server_time: None,
-        msgid: None,
-        account: None,
-        replayed: false,
+    let channel_message = |text: &str, notice: bool| {
+        Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
+            channel: "#a".into(),
+            sender: "bob".into(),
+            text: text.into(),
+            notice,
+            server_time: None,
+            msgid: None,
+            account: None,
+            replayed: false,
+        })
     };
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "alice".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::HistoryRequested {
+                }),
+                Event::History(cayenchat_irc_core::HistoryEvent::HistoryRequested {
                     channel: "#a".into(),
                     resumed: false,
-                },
+                }),
                 channel_message("\u{1}ACTION waves\u{1}", false),
                 // No closing U+0001 is still an action.
                 channel_message("\u{1}ACTION nods", false),
@@ -4279,7 +4346,7 @@ fn actions_are_kept_as_their_own_text_on_every_path(cx: &mut TestAppContext) {
                 channel_message("\u{1}ACTION\u{1}", false),
                 channel_message("\u{1}ACTIONwaves\u{1}", false),
                 channel_message("\u{1}ACTION waves\u{1}", true),
-                Event::PrivateMessage {
+                Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage {
                     sender: "carol".into(),
                     text: "\u{1}ACTION sighs\u{1}".into(),
                     notice: false,
@@ -4287,21 +4354,21 @@ fn actions_are_kept_as_their_own_text_on_every_path(cx: &mut TestAppContext) {
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
-                Event::OutgoingAccepted {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: Some(1),
                     channel: "#a".into(),
                     text: "* dances".into(),
                     notice: false,
                     action: Some("dances".into()),
-                },
-                Event::OutgoingConfirmed {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::OutgoingConfirmed {
                     local_id: 1,
                     text: None,
                     action: Some("dances!".into()),
                     msgid: None,
                     server_time: None,
-                },
+                }),
             ]
             .into_iter()
             .chain(latest_reply(
@@ -4472,19 +4539,21 @@ fn the_title_leads_with_the_known_modes_of_the_selected_channel(cx: &mut TestApp
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     chat.update(cx, |chat, cx| {
-        let modes = |label: &str| Event::ChannelModes {
-            channel: "#a".into(),
-            label: label.into(),
+        let modes = |label: &str| {
+            Event::Channel(cayenchat_irc_core::ChannelEvent::ChannelModes {
+                channel: "#a".into(),
+                label: label.into(),
+            })
         };
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -4507,9 +4576,9 @@ fn the_title_leads_with_the_known_modes_of_the_selected_channel(cx: &mut TestApp
         chat.handle_events(NetworkId(1), vec![modes("+m")], Worker::Running, cx);
         chat.handle_events(
             NetworkId(1),
-            vec![Event::Parted {
+            vec![Event::Channel(cayenchat_irc_core::ChannelEvent::Parted {
                 channel: "#a".into(),
-            }],
+            })],
             Worker::Running,
             cx,
         );
@@ -4593,10 +4662,12 @@ fn the_regain_setting_reaches_an_automatic_reconnect(cx: &mut TestAppContext) {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "alice".into(),
-                },
-                Event::Disconnected("connection reset".into()),
+                }),
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Disconnected(
+                    "connection reset".into(),
+                )),
             ],
             Worker::Running,
             cx,
@@ -4652,10 +4723,12 @@ fn saved_credential_transport_policies_reach_an_automatic_reconnect(cx: &mut Tes
             chat.handle_events(
                 network,
                 vec![
-                    Event::Registered {
+                    Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                         nickname: nickname.into(),
-                    },
-                    Event::Disconnected("connection reset".into()),
+                    }),
+                    Event::Connection(cayenchat_irc_core::ConnectionEvent::Disconnected(
+                        "connection reset".into(),
+                    )),
                 ],
                 Worker::Running,
                 cx,
@@ -4752,9 +4825,11 @@ fn nicknames_are_compared_under_the_networks_casemapping(cx: &mut TestAppContext
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             NetworkId(1),
-            vec![Event::Registered {
-                nickname: "me[m]".into(),
-            }],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Registered {
+                    nickname: "me[m]".into(),
+                },
+            )],
             Worker::Running,
             cx,
         );
@@ -4764,7 +4839,9 @@ fn nicknames_are_compared_under_the_networks_casemapping(cx: &mut TestAppContext
         assert!(!chat.find_mentions(net, "bob", "hi me{m}").ranges.is_empty());
         chat.handle_events(
             net,
-            vec![Event::NameRule(CaseMapping::Ascii.rule())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::NameRule(CaseMapping::Ascii.rule()),
+            )],
             Worker::Running,
             cx,
         );

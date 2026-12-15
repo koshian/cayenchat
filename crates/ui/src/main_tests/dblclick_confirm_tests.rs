@@ -35,12 +35,12 @@ fn registered<'a>(
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -169,7 +169,9 @@ fn a_dont_ask_is_not_saved_when_nothing_was_disconnected(cx: &mut TestAppContext
         // The server is lost while the question is open.
         chat.handle_events(
             NetworkId(1),
-            vec![Event::Disconnected("lost".into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Disconnected("lost".into()),
+            )],
             Worker::Running,
             cx,
         );

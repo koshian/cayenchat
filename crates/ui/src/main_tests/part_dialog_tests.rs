@@ -46,12 +46,12 @@ fn a_double_click_on_a_joined_row_asks_before_leaving(cx: &mut TestAppContext) {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -103,9 +103,9 @@ fn a_double_click_on_a_joined_row_asks_before_leaving(cx: &mut TestAppContext) {
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             NetworkId(1),
-            vec![Event::Parted {
+            vec![Event::Channel(cayenchat_irc_core::ChannelEvent::Parted {
                 channel: "#a".into(),
-            }],
+            })],
             Worker::Running,
             cx,
         );
@@ -160,12 +160,12 @@ fn the_reason_is_typed_tabbed_and_sent_literally(cx: &mut TestAppContext) {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,

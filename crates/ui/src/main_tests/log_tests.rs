@@ -231,12 +231,14 @@ fn stage_notes_of_a_lost_registered_connection_stay_with_diagnostics_off(
         chat.handle_events(
             network,
             vec![
-                Event::Diagnostic {
+                Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Diagnostic {
                     at: SystemTime::now(),
                     elapsed: Duration::from_secs(1),
                     message: "IRC stream failed: broken pipe".into(),
-                },
-                Event::Disconnected("gone".into()),
+                }),
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Disconnected(
+                    "gone".into(),
+                )),
             ],
             Worker::Running,
             cx,
