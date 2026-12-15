@@ -18,6 +18,14 @@ Use GPUI as the primary desktop UI framework.
 
 Target both macOS and Windows from the beginning. If a required feature exposes a serious platform blocker, document the issue before changing frameworks.
 
+## D126 — Shared presentation model for the WebUI
+
+**Status:** Accepted
+
+Desktop and WebUI use the same protocol-independent presentation data types and, where practical, the same display logic. Reuse and refine existing `model` / `app` types before introducing parallel WebUI DTOs. The acceptance criterion is actual use by both UIs, reviewable at their call sites; renaming or moving a type alone does not satisfy it.
+
+Keep `AppState` as the host/application coordinator, not a serialized presentation model. Connection profiles, credentials, local paths, handles, IRC session state, and frontend-specific selection/unread state remain structurally outside shared presentation data. IRC adapters translate protocol events into shared `model` / `app` values. Initial state and live updates use the same presentation types; serialization and HTTP remain transport responsibilities. Do not copy/convert the whole state when WebUI is disabled, and preserve desktop memory/performance. See `spec/webui-wasm-research-2026-12-11.md` for the existing-type inventory, call-site investigation, wasm limits, and staged verification criteria.
+
 ## D003 — LimeChat as behavioral reference
 
 **Status:** Accepted
