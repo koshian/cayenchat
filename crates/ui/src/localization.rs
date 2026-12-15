@@ -22,19 +22,27 @@ impl Localizer {
             Language::English => UiLanguage::English,
         };
         Self {
-            catalog: Catalog::new(language, &locale_directories()),
+            catalog: Catalog::from_bundled(
+                language,
+                include_str!("../../../locales/en.json"),
+                include_str!("../../../locales/ja.json"),
+                &locale_directories(),
+            ),
         }
     }
 
     /// The bundled catalog only, whatever catalog lies beside the executable.
-    #[cfg(test)]
     pub fn bundled_only(language: Language) -> Self {
         let language = match language {
             Language::System | Language::English => UiLanguage::English,
             Language::Japanese => UiLanguage::Japanese,
         };
         Self {
-            catalog: Catalog::bundled_only(language),
+            catalog: Catalog::bundled(
+                language,
+                include_str!("../../../locales/en.json"),
+                include_str!("../../../locales/ja.json"),
+            ),
         }
     }
 
@@ -73,9 +81,11 @@ impl Localizer {
             Language::English => Key::LanguageEnglish,
         })
     }
-}
 
-pub use cayenchat_ui_common::localization::english_of;
+    pub fn english_of(&self, shown: &str) -> &[String] {
+        self.catalog.english_of(shown)
+    }
+}
 
 fn locale_directories() -> Vec<PathBuf> {
     let mut paths = Vec::new();

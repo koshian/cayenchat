@@ -445,8 +445,11 @@ Making connections, their configuration and credentials, and dialogs stay in
 Reusable GPUI presentation primitives shared by CayenChat and Cayenslate.
 It owns generic dialog frames and buttons, common theme tokens, locale catalog
 loading and placeholder formatting, list navigation, pane splitters, and the
-input selection and wrapping algorithms. Product adapters provide locale
-directories and map their saved language preferences to `UiLanguage`. The
+input selection and wrapping algorithms. Product adapters provide their own
+bundled English and Japanese catalogs, locale directories, and mapping from
+saved language preferences to `UiLanguage`. Locale directories are tried in
+order until both reading and JSON parsing succeed; missing keys fall back only
+to that product's bundled catalogs. The reverse lookup uses the same catalogs.
 crate depends on `model` only for protocol-independent Japanese phrase
 selection and has no dependency on `app`, `storage`, IRC, or upload.
 

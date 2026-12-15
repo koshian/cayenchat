@@ -38,6 +38,12 @@ language choices, locale paths, native theme integration, and input host
 behavior. CayenChat uses these shared types and algorithms while retaining its
 typed message keys and chat-specific editor hooks.
 
+Each product supplies its own bundled English and Japanese catalogs to the
+shared loader and reverse lookup. Locale directories are tried in order until
+both reading and JSON parsing succeed; malformed or unreadable candidates do
+not prevent later directories from being used. Missing product keys fall back
+only to that product's bundled catalogs.
+
 ## D003 — LimeChat as behavioral reference
 
 **Status:** Accepted
