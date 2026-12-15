@@ -62,7 +62,17 @@ if [ -n "$stale" ]; then
   exit 1
 fi
 cp "$lock" Cargo.lock
-if ! xvfb-run -a -e "$tmp/xvfb.log" cargo test --locked --features x11rb-client,x11rb-server,xlib-client; then
-  cat "$tmp/xvfb.log" >&2
-  exit 1
-fi
+run_count=${ZED_XIM_TEST_RUNS:-1}
+case $run_count in
+  ''|*[!0-9]*|0)
+    echo "ZED_XIM_TEST_RUNS must be a positive integer" >&2
+    exit 2
+    ;;
+esac
+for ((attempt = 1; attempt <= run_count; attempt++)); do
+  echo "zed-xim Xvfb run $attempt of $run_count"
+  if ! xvfb-run -a -e "$tmp/xvfb.log" cargo test --locked --features x11rb-client,x11rb-server,xlib-client; then
+    cat "$tmp/xvfb.log" >&2
+    exit 1
+  fi
+done
