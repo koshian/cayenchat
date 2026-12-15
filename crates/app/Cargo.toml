@@ -9,8 +9,6 @@ license = "MPL-2.0"
 [dependencies]
 cayenchat-model.workspace = true
 jiff.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 url = "2.5.8"
 
 # In a browser (wasm32-unknown-unknown) the standard library has no clock or

@@ -929,8 +929,6 @@ version = "1.3.0"
 dependencies = [
  "cayenchat-model",
  "jiff",
- "serde",
- "serde_json",
  "url",
 ]
 
