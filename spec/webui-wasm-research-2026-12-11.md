@@ -27,8 +27,9 @@ lockfile に関わる変更で選択される。これは UI やネットワー�
 
 このリポジトリの現行版は `gpui-pre` / platform 0.3.12 と `gpui-component`
 0.9.1 (D094)。`gpui-pre` には wasm 向けの executor、UUID / randomness 依存などが
-含まれるが、現行 dependency set に browser window backend の
-`gpui-pre-web` はなく、4-pane の web entry point もない。現行 pin で
+含まれる。wasm target の dependency graph では `gpui-pre-platform` と `gpui-kit` の両方から
+`gpui-pre-web 0.3.12` に到達する。ただし、アプリの4-pane browser entry point
+はない。現行 pin で
 `cargo check --target wasm32-unknown-unknown -p gpui-pre --locked` を試すと、
 依存 `wasm_thread 0.3.3` が stable では使えない nightly feature
 `stdarch_wasm_atomic_wait` を要求して失敗する。したがって `model` / `app` の
@@ -64,7 +65,7 @@ WebAssembly showcase はこれらの CayenChat での動作保証ではない。
 
 ### 既存の protocol-independent な型
 
-- `model::Network`, `Conversation`, `Message`, `Member` は表示状態の中心であり、デスクトップUIはこれらを直接読む。WebUIも同じ型を実際の表示コンポーネントで読むことを受け入れ条件とする。型の別名化や共通クレートへの移動だけでは不十分で、両UIの具体的な利用箇所をレビュー可能にする。
+- `model::Network`, `Conversation`, `Message`, `Member` は表示状態の中心であり、デスクトップUIはこれらを直接読む。`Conversation` は表示名・topic・messages・members・`mode_label` と更新用 revision を持つ。`Member` は `nickname`、表示する最高権限の `symbol`、operator 一覧用の `operator` を分けて持つ。WebUIも同じ型を実際の表示コンポーネントで読むことを受け入れ条件とする。型の別名化や共通クレートへの移動だけでは不十分で、両UIの具体的な利用箇所をレビュー可能にする。
 - 現行のデスクトップ利用箇所は `crates/ui/src/main.rs` の選択中network/conversation、`crates/ui/src/log_view.rs` の `AppState::selected_channel()` から得る `Conversation.messages` と `Message` の描画、`crates/ui/src/member_list.rs` の `Conversation.members` と `Member` 描画である。`AppState::server_messages()` もserver logの `Message` 参照を返す。後続実装ではWeb側にも対応する具体的な参照箇所を作り、同じmodel型と表示関数を使うことを差分で確認する。
 - これらの型には `Conversation.revision` や `Message` 内の表示用計算結果など、デスクトップの再描画や描画最適化に関わる状態もある。wasm向けの複製 DTO を先に作るのではなく、利用箇所を確認して表示に必要な共有フィールドとUI固有状態を整理する。共有型変更はデスクトップの保持量・描画経路に影響しないことをサイズと既存性能基準で確認する。
 
@@ -85,16 +86,17 @@ WebAssembly showcase はこれらの CayenChat での動作保証ではない。
 ### IRC に固有の値
 
 - `model::ConversationKind::Private.peer_key` は IRC adapter が折り畳んだ nickname
-  key。`Conversation.modes` は IRC channel mode letters。
-- `model::names::CaseMapping` と `app::ConnectionStatus` は、現在は IRC の接続と
-  ISUPPORT CASEMAPPING を反映する。
+  key。`Conversation.mode_label` は接続中 channel の表示用 mode label。
+- `CaseMapping` は `irc-core` の IRC 固有型で、`model` が持つのはプロトコル非依存の
+  `model::names::NameRule`。IRC adapter が `CaseMapping::rule()` で変換して
+  model/app に渡す。`app::ConnectionStatus` は backend が接続段階を対応付ける
+  プロトコル非依存の表示状態。
 - `irc-core` の `Event` には IRC command / numerics、IRCv3 tags、CAP と各機能設定、
   channel/member modes、role prefix symbols、server-time / msgid / account、
   nickname、channel target がある。これらは backend adapter 内に置き、共有表示型に
   wire message や IRC parser の型を漏らさない。
-- メンバーの権限は `irc-core::MemberMode` と PREFIX mapping で表現される。
-  現在 app の `Conversation.members` は mock 用の名前だけで、role と nick を別々に
-  表現しない。
+- メンバーの権限は backend の IRC `MemberMode` と PREFIX mapping から解釈し、現在は
+  `model::Member` の `symbol` と `operator` に反映する。
 
 ### ホストに固有の値とシリアライズ上の障害
 
@@ -111,20 +113,19 @@ WebAssembly showcase はこれらの CayenChat での動作保証ではない。
 ### 決定する共通化と責務
 
 - 共通表示の候補は既存 `model` 型 (`Network`, `Conversation`, `Message`, `Member`) と、プロトコルに依存しない `app::ConnectionStatus`。デスクトップUIが既に利用している型を基準とし、WebUIでも同じインスタンスのデータを同じ表示ロジックへ渡す。
-- `AppState` はホストと表示間の調整境界に残す。接続設定 (`NetworkConfig` / `storage::ServerProfile`)、資格情報、ファイルパス、ウィンドウ状態、接続ハンドル、IRCセッション、未読・選択などホストまたはフロントエンド固有の状態は、共有表示モデルに混ぜない。必要な表示値は既存のmodel/app型として構造的に保持する。
+- `AppState` はアプリケーション調整境界に残す。現在 `AppState` は desktop の選択・未読状態も保持するが、これらは共通表示値ではなく frontend ごとの interaction state として扱う。接続設定 (`NetworkConfig` / `storage::ServerProfile`)、資格情報、ファイルパス、ウィンドウ状態、接続ハンドル、IRCセッションなどhost専用データも共有表示モデルに混ぜない。必要な表示値は既存のmodel/app型として構造的に保持する。
 - IRC adapter は IRC event とIRC固有の case mapping / modes / metadata を既存 model/app のプロトコル非依存な表示値に変換する。WebUIはこの adapter やIRC wire型に依存しない。別プロトコルの adapter も同じ表示型を供給できる。
 - 表示ロジックの共有は型共有と同じ受け入れ条件に含める。GPUI依存の描画部品とwasm browser entry / backendの境界を分け、GPUI-freeな表示整形・選択可能なview logicは両targetから使える位置に置く。UI部品のGPL境界とcoreのMPL境界を越えて依存させない。
-- 初期状態とリアルタイム更新は同じ表示型を使う。transportが必要とする encoding / schema / HTTP、認証とOrigin/Host検査は通信層に閉じ、表示型はJSONや特定transportに依存させない。AppState全体のserializationは禁止する。
+- 初期状態とリアルタイム更新は同じ表示型を使う。transportが必要とする encoding / schema / HTTP、認証とOrigin/Host検査は通信層に閉じ、表示型はJSONや特定transportに依存させない。AppState全体のserializationは禁止する。共有型の利用に投影は必須ではない。transportが projection を必要とする場合だけ、公開 allowlist とサイズ・寿命の上限を通信境界で定める。
 - WebUI無効時にweb向けの全件コピー・変換を常時行わない。モデル共有は余分な投影を作る意味ではなく、両UIが同じ型を読むことを指す。更新配信に必要な差分/複製は後続設計で必要性、上限、寿命を定める。
 
-### 実装段階と確認条件 (#1569, #1590–#1592)
+### 実装段階と確認条件 (#1596–#1598)
 
-1. この変更 (#1569): 既存型、desktop利用箇所、wasm制約と責務境界を調査し、この節と decisions に記録する。旧 `web_snapshot` wire DTO / serde依存およびsnapshot専用ログ分類は採用しない。
-2. #1590: model/app表示モデルと表示ロジックを必要最小限に整理し、Desktop UIで共通型を実際に使う。型のlayout / messageサイズ、desktopの再描画・ログ経路を既存基準と比較する。
-3. #1591: 現行GPUI pinの実測を踏まえてbrowser entry/backend/toolchainを整える。model/appのwasm checkだけをWebUI実装完了の証拠としない。
-4. #1592: wasm WebUIがdesktopと同じ表示型および共有表示ロジックを使う箇所をコードとテストで示す。初期ロードとリアルタイム更新の両方を同じ型で検証する。
+1. #1596: 既存型、desktop利用箇所、wasm制約と責務境界を調査し、この節と decisions に記録する。旧 `web_snapshot` wire DTO / serde依存およびsnapshot専用ログ分類は採用しない。
+2. #1597: model/app表示モデルと表示ロジックを必要最小限に整理し、Desktop UIで共通型を実際に使う。初期化は `AppState::with_networks`、更新は adapter event から `AppState::apply` と desktop描画箇所まで追い、型のlayout / messageサイズと desktop の再描画・ログ経路を既存基準と比較する。
+3. #1598: WebUIをdesktopと同じ表示型および共有表示ロジックで描画し、その初期表示とイベント更新の利用箇所をコードとテストで示す。wasm/browser entry・renderer確認では現行GPUI pinの既知制約を区別し、model/appのwasm checkだけをWebUI実装完了の証拠としない。
 
-完了レビューでは、desktopとWebUIそれぞれの共通型・表示ロジックの使用箇所、AppState/host専用型を通信境界へ露出しないこと、wasm browser entryから実表示までの検証、無効時の余分な複製がないこと、protocol adapterがIRC型を表示層へ漏らさないことを確認する。性能影響があるログ・イベント経路は `spec/performance.md` の比較基準に従う。
+各実装のレビューでは、該当段階のUIにおける共通型・表示ロジックの使用箇所、初期表示と更新の一致を確認する。WebUIに通信境界を設ける場合はAppState/host専用型を境界へ露出しないこと、公開項目・サイズ上限・無効時に余分な複製がないこと、protocol adapterがIRC型を表示層へ漏らさないことも確認する。配信・Host/Origin検証・認証は親Issueの通信基盤の範囲であり、#1597/#1598 の前提工程にはしない。性能影響があるログ・イベント経路は `spec/performance.md` の比較基準に従う。
 
 この調査段階ではsnapshot wire schema、snapshot生成API、HTTP transportは定義・実装しない。
 
