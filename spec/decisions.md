@@ -6499,3 +6499,23 @@ executable, `cayenchat_translate::daemon` what it serves and its client):
   nothing to another user's; the path is not trusted, since a directory above
   it may be somebody else's. The Windows transport already checks the server's
   user.
+# D126 — WebUI とデスクトップの共有表示モデル境界 (#1596)
+
+デスクトップ UI と将来の WebUI は、同じ protocol-independent な
+`model` / `app::AppState` を表示状態の基準にする。初期表示とリアルタイム更新は
+同じ状態モデルを使い、IRC 固有の `irc-core` event は backend adapter が
+`app::events::Event` に変換して `AppState::apply` に渡す。UI ごとに IRC event
+解釈や表示状態を複製しない。
+
+`AppState` は内部 index、pending request、runtime effect を持つため wire schema
+ではない。ブラウザ境界が必要とする場合、明示的な bounded display projection を
+設け、credential、filesystem path、native window state、attachment bytes、IRC
+parser / wire type を含めない。ネットワーク接続、永続化、credential、file chooser、
+notification と window/runtime 操作は host 側に残す。HTTP 配信、Host / Origin
+検証、認証はこの共有モデル境界に含めず、別段階で扱う。
+
+実装順は、既存デスクトップ利用を保ちながらの共有値抽出、初期状態と event 更新の
+projection 定義、WebUI と host adapter、配信・セキュリティ境界の順とする。
+各段階の照合・確認項目は `spec/architecture.md` の同名節に記す。現行 GPUI pin
+では wasm renderer の成立を仮定せず、制約と未検証項目は
+`spec/webui-wasm-research-2026-12-11.md` に従う。

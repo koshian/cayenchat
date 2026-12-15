@@ -56,6 +56,12 @@ WebAssembly showcase はこれらの CayenChat での動作保証ではない。
 
 ## 3. #260 に渡す状態と境界
 
+この調査で見た既存型と利用箇所から決めた共有表示モデルの境界、初期状態と
+イベント更新の同一性、段階的な実装順は `spec/architecture.md` の
+「Shared presentation state and host boundary」と D126 に記録した。
+この節の型一覧は具体的な候補を示すものであり、`AppState` 自体を
+シリアライズする決定ではない。
+
 ### 既存の protocol-independent な型
 
 - `model::Network`, `Conversation`, `Message` は表示状態の中心。ただし

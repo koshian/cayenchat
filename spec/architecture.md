@@ -42,6 +42,41 @@ crates gets the identifier of its new crate.
 
 ## Responsibilities
 
+### Shared presentation state and host boundary (D126)
+
+`model` owns the protocol-independent values that describe networks,
+conversations, members and retained messages. `app::AppState` owns the live
+presentation state built from those values: selection, connection status,
+unread marks, groups, history and bounded logs. Desktop UI reads that same
+state; its startup path creates `AppState::with_networks` from configured
+profiles and later IRC events pass through `app::events::Event` and
+`AppState::apply`. A future WebUI must render an initial view and subsequent
+updates from the same presentation model and update semantics, not construct a
+second interpretation of IRC events.
+
+The boundary is semantic, not a promise that `AppState` is a wire format.
+Its private indexes, pending requests, host effects and runtime helpers remain
+internal. A browser-facing snapshot, if needed, must explicitly project only
+display data; credentials, filesystem paths, native window state, attachment
+bytes and IRC parser/wire types do not cross it. `irc-core` remains behind a
+backend adapter that maps protocol events into `app::events::Event`; it does
+not depend on a UI or browser transport. Host-specific operations (network
+connection, persistence, credentials, file selection, notifications and
+window/runtime integration) stay in the host layer.
+
+The implementation order is: (1) extract the smallest protocol-independent
+display values from existing model/app state and use them in the desktop
+renderer; (2) define an explicit bounded read-only snapshot/update projection
+from that same state; (3) implement WebUI rendering and its host adapter;
+(4) add serving, origin/host validation and authentication as a separate
+transport concern. Each stage checks its types and call sites against this
+boundary. The desktop extraction is checked with focused model/app/UI tests
+and the normal workspace checks; the projection is checked for initial-state
+and event-update equivalence, size bounds and omission of host/protocol data;
+the WebUI stage checks wasm compilation and browser rendering/input; serving
+checks security and response bounds. The current GPUI pin cannot yet satisfy
+the wasm renderer check; see `spec/webui-wasm-research-2026-12-11.md`.
+
 ### model
 
 Small domain types shared by the application, such as networks, conversations, users, messages, IDs, and connection state.
