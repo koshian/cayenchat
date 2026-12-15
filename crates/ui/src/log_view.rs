@@ -22,6 +22,8 @@
 
 use super::*;
 
+// `LogList` overdraws 400 px; rows are at least 16 px high.
+
 /// What the cached Reiwa mode leads of a channel were derived from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReiwaShapeKey {
@@ -33,7 +35,7 @@ struct ReiwaShapeKey {
 /// The window state the channel log draws that tells by its value whether it
 /// changed (see the module documentation).
 #[derive(PartialEq)]
-struct ChannelData {
+pub(crate) struct ChannelData {
     selection: Selection,
     /// The lines on show: the selected conversation's revision, or the newest
     /// line of the selected server's log, which only grows at its end.
@@ -48,7 +50,7 @@ struct ChannelData {
 }
 
 impl ChannelData {
-    fn of(chat: &ChatWindow) -> Self {
+    pub(crate) fn of(chat: &ChatWindow) -> Self {
         let network = chat.selected_network_id();
         let lines = match chat.state.selected_channel() {
             Some(channel) => channel.revision,
@@ -106,13 +108,13 @@ impl CombinedSource {
 
 /// [`ChannelData`] of the combined log.
 #[derive(PartialEq)]
-struct CombinedData {
+pub(crate) struct CombinedData {
     source: CombinedSource,
     wallpaper: Option<ImageId>,
 }
 
 impl CombinedData {
-    fn of(chat: &ChatWindow) -> Self {
+    pub(crate) fn of(chat: &ChatWindow) -> Self {
         Self {
             source: CombinedSource::of(&chat.state),
             wallpaper: chat.wallpapers.combined_log.image_id(),
@@ -148,7 +150,6 @@ pub(crate) struct ChannelLog {
     drawn: Option<ChannelData>,
     #[cfg(test)]
     pub(crate) renders: usize,
-    _chat_changed: Subscription,
 }
 
 impl ChannelLog {
@@ -156,7 +157,7 @@ impl ChannelLog {
     pub(crate) fn new(
         chat: &Entity<ChatWindow>,
         focus: FocusHandle,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> Self {
         Self {
             chat: chat.downgrade(),
@@ -174,11 +175,12 @@ impl ChannelLog {
             drawn: None,
             #[cfg(test)]
             renders: 0,
-            _chat_changed: cx.observe(chat, |log, chat, cx| {
-                if log.drawn.as_ref() != Some(&ChannelData::of(chat.read(cx))) {
-                    cx.notify();
-                }
-            }),
+        }
+    }
+
+    pub(crate) fn notify_if_changed(&self, data: &ChannelData, cx: &mut Context<Self>) {
+        if self.drawn.as_ref() != Some(data) {
+            cx.notify();
         }
     }
 
@@ -381,8 +383,13 @@ impl ChannelLog {
         let Some(chat) = self.chat.upgrade() else {
             return div().into_any_element();
         };
+        // `row` is supplied by the list's rendered range. Do not infer
+        // visibility from the logical scroll anchor: while following the tail
+        // that anchor is item_count, even though the list lays out many rows.
         let log = cx.weak_entity();
-        chat.update(cx, |chat, cx| self.build_row(chat, &log, row, window, cx))
+        chat.update(cx, |chat, cx| {
+            self.build_row(chat, &log, row, true, window, cx)
+        })
     }
 
     fn build_row(
@@ -390,6 +397,7 @@ impl ChannelLog {
         chat: &mut ChatWindow,
         log: &WeakEntity<Self>,
         row: usize,
+        track_avatar_inputs: bool,
         window: &mut Window,
         cx: &mut Context<ChatWindow>,
     ) -> AnyElement {
@@ -418,7 +426,17 @@ impl ChannelLog {
             ChannelLogRow::Message(index) => match chat.state.selected_channel() {
                 Some(channel) => {
                     let id = channel.id;
-                    self.message_row(chat, log, id, index, &style, window.scale_factor(), cx)
+                    self.message_row(
+                        chat,
+                        log,
+                        id,
+                        index,
+                        &style,
+                        window.scale_factor(),
+                        track_avatar_inputs,
+                        window,
+                        cx,
+                    )
                 }
                 None => self.server_row(chat, log, index, &style, cx),
             },
@@ -536,7 +554,7 @@ impl ChannelLog {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)] // The row, its log and its window.
+    #[allow(clippy::too_many_arguments)] // The row, its log, pane and window.
     fn message_row(
         &mut self,
         chat: &ChatWindow,
@@ -545,6 +563,8 @@ impl ChannelLog {
         index: usize,
         style: &LogStyle,
         scale_factor: f32,
+        track_avatar_inputs: bool,
+        window: &mut Window,
         cx: &mut Context<ChatWindow>,
     ) -> AnyElement {
         // The channel's own colors are in the style's theme.
@@ -741,6 +761,13 @@ impl ChannelLog {
                 .into_any_element()
         };
         let avatars_on = chat.avatars_shown(network);
+        if track_avatar_inputs {
+            chat.avatars.record_nickname(
+                avatars::Pane::ChannelLog,
+                chat.state.name_rule(network),
+                &message.sender,
+            );
+        }
         let avatar =
             (!message.activity && avatars_on && lead == reiwa_group::Lead::Header).then(|| {
                 chat.avatar_slot(
@@ -759,12 +786,15 @@ impl ChannelLog {
                                 .cloned()
                         }),
                     &message.sender,
+                    avatars::Pane::ChannelLog,
                     if reiwa {
                         avatars::SLOT * 2.
                     } else {
                         avatars::SLOT
                     },
                     scale_factor,
+                    track_avatar_inputs,
+                    window,
                     cx,
                 )
             });
@@ -1097,11 +1127,9 @@ impl Render for ChannelLog {
             chat.previews.release(window);
             // The rows about to be drawn mark theirs again.
             chat.previews.spinners.borrow_mut().clear();
-            // Avatars appear in two cached views; an image is freed only
-            // after both redrew. Redraw both once more if one lags.
-            if chat.avatars.release(avatars::Pane::ChannelLog, window) {
-                cx.on_next_frame(window, |chat, _, cx| chat.redraw_channel_log(cx));
-            }
+            chat.avatars
+                .release(avatars::Pane::ChannelLog, window, chat, cx);
+            chat.avatars.begin_pane_render(avatars::Pane::ChannelLog);
             let look = chat.channel_log_look(theme);
             (
                 ChannelData::of(chat),
@@ -1185,11 +1213,10 @@ pub(crate) struct CombinedLog {
     drawn: Option<CombinedData>,
     #[cfg(test)]
     pub(crate) renders: usize,
-    _chat_changed: Subscription,
 }
 
 impl CombinedLog {
-    pub(crate) fn new(chat: &Entity<ChatWindow>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(chat: &Entity<ChatWindow>, _cx: &mut Context<Self>) -> Self {
         Self {
             chat: chat.downgrade(),
             list: LogList::new(),
@@ -1198,11 +1225,12 @@ impl CombinedLog {
             drawn: None,
             #[cfg(test)]
             renders: 0,
-            _chat_changed: cx.observe(chat, |log, chat, cx| {
-                if log.drawn.as_ref() != Some(&CombinedData::of(chat.read(cx))) {
-                    cx.notify();
-                }
-            }),
+        }
+    }
+
+    pub(crate) fn notify_if_changed(&self, data: &CombinedData, cx: &mut Context<Self>) {
+        if self.drawn.as_ref() != Some(data) {
+            cx.notify();
         }
     }
 

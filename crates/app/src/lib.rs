@@ -733,7 +733,10 @@ impl AppState {
                     // A reply can only come from the connection that ended.
                     self.pending_history.remove(&channel.id);
                     self.older_history.remove(&channel.id);
-                    channel.members.clear();
+                    if !channel.members.is_empty() {
+                        channel.members.clear();
+                        channel.members_revision = channel.members_revision.wrapping_add(1);
+                    }
                     channel.mode_label = None;
                 }
             }
@@ -1148,6 +1151,7 @@ impl AppState {
                 members: Vec::new(),
                 mode_label: None,
                 revision: 0,
+                members_revision: 0,
             },
         );
         Some(id)
@@ -1183,7 +1187,10 @@ impl AppState {
             self.older_history.remove(&id);
             self.resume_points.remove(&id);
             if let Some(channel) = self.conversation_mut(id) {
-                channel.members.clear();
+                if !channel.members.is_empty() {
+                    channel.members.clear();
+                    channel.members_revision = channel.members_revision.wrapping_add(1);
+                }
                 channel.mode_label = None;
             }
         }
@@ -1193,7 +1200,11 @@ impl AppState {
         if let Some(id) = self.channel_id(network, name)
             && let Some(channel) = self.conversation_mut(id)
         {
-            channel.members = sorted_members(members);
+            let members = sorted_members(members);
+            if channel.members != members {
+                channel.members = members;
+                channel.members_revision = channel.members_revision.wrapping_add(1);
+            }
         }
     }
 
@@ -1203,6 +1214,9 @@ impl AppState {
         self.change_members(network, name, |members| {
             if member_position(members, nickname).is_none() {
                 insert_member(members, Member::plain(nickname));
+                true
+            } else {
+                false
             }
         });
     }
@@ -1212,6 +1226,9 @@ impl AppState {
         self.change_members(network, name, |members| {
             if let Some(position) = member_position(members, nickname) {
                 members.remove(position);
+                true
+            } else {
+                false
             }
         });
     }
@@ -1227,6 +1244,9 @@ impl AppState {
                 }
                 to.clone_into(&mut member.nickname);
                 insert_member(members, member);
+                true
+            } else {
+                false
             }
         });
     }
@@ -1235,8 +1255,14 @@ impl AppState {
     pub fn member_role(&mut self, network: NetworkId, name: &str, member: Member) {
         self.change_members(network, name, |members| {
             if let Some(position) = member_position(members, &member.nickname) {
+                if members[position] == member {
+                    return false;
+                }
                 members.remove(position);
                 insert_member(members, member);
+                true
+            } else {
+                false
             }
         });
     }
@@ -1245,12 +1271,13 @@ impl AppState {
         &mut self,
         network: NetworkId,
         name: &str,
-        change: impl FnOnce(&mut Vec<Member>),
+        change: impl FnOnce(&mut Vec<Member>) -> bool,
     ) {
         if let Some(id) = self.channel_id(network, name)
             && let Some(channel) = self.conversation_mut(id)
+            && change(&mut channel.members)
         {
-            change(&mut channel.members);
+            channel.members_revision = channel.members_revision.wrapping_add(1);
         }
     }
 

@@ -52,7 +52,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | WHOIS collection capped (32 pending nicknames, 512 items each, 256 KiB total channel-entry bytes and 256 KiB total extra-line bytes); rosters cached only for joined channels | `irc-core` `MAX_PENDING_WHOIS`, `MAX_WHOIS_ITEMS`, `MAX_WHOIS_CHANNEL_BYTES`, `MAX_WHOIS_EXTRA_BYTES` | Same. |
 | Virtualized panes: both logs, member list and channel tree use GPUI `list`/`uniform_list` with 400 px overdraw | `ui::log_list` | Only rows near the viewport are laid out. |
 | `LogList::sync` splices only rows whose sequences appeared or disappeared | `ui::log_list` | Measured row heights and scroll position survive appends, trims and channel switches. |
-| The four panes are separate views drawn with `AnyView::cached` | `ui` `ChatPanes`, `log_view`, `member_list`, `tree_view` | A keystroke redraws only the window shell and the draft; a GPUI test (`typing_reuses_panes_and_new_messages_redraw_them`) asserts it. State changes that affect panes must `cx.notify()` the chat window. The logs own their selection, hover, emphasis and scroll state, and a change of it redraws that log alone (the same test). A notification of the window redraws a log only when what it draws changed (`architecture.md`, `the_logs_redraw_for_their_lines_and_not_for_the_member_menu`). |
+| The four panes are separate views drawn with `AnyView::cached`; one window router sends redraws to panes whose displayed inputs changed | `ui` `ChatWindow::notify_changed_panes`, `log_view`, `member_list`, `tree_view` | A keystroke redraws only the window shell and the draft; a GPUI test (`typing_reuses_panes_and_new_messages_redraw_them`) asserts it. The logs own their selection, hover, emphasis and scroll state, and a change of it redraws that log alone. The member list compares the selected roster and avatar revisions, so line-only changes leave it cached. |
 | Message times stored as minutes (`TimeOfDay`); a retained `Message` is 64 bytes plus its sender and text | `model` | Smaller logs, one fewer allocation per line. |
 | Member changes are sent as deltas (the whole list only at the end of NAMES); a QUIT or NICK touches only the channels that listed the user; a delta is placed by binary search in the sorted list; roster sort keys computed once per member | `irc-core` `MemberTable`, `app` `member_joined` and the like, `sorted_members` | Large channels. |
 | Linux: bounded per-word shaping cache (swept every 128 lines, entries unused for four sweeps dropped). **Not applied since GPUI 0.3.12 (D094):** the cache key lacks the text direction | `vendor/gpui` (0.2.2 reference), see `PATCHES.md` | A channel switch does not reshape every newly visible line from scratch (issue #5). |
@@ -91,7 +91,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | Preview decoding (PNG, JPEG, GIF, WebP, AVIF, BMP, ICO) | one at a time; ≤ 8192 px a side, ≤ 16.7 MP, decoder allocation ≤ 48 MiB | process | The decode gate covers decoder construction and header parsing as well as pixel decoding; one limited decoder supplies both dimensions and pixels. PNG iCCP/text metadata is discarded before decoding; its full input length is conservatively charged before making the filtered copy, and twice any eXIf length is charged because `png` keeps it twice under a limit fixed at construction, and the raster declared by IHDR is also taken off that limit (PNG only; a PNG not starting with a valid IHDR is rejected before stripping, and 512 KiB is kept aside for `png` buffers outside its limit, measured 283–299 KiB plain/Adam7 near the limit). The source raster and copy are charged before decoder intermediate buffers, including partial GIF frames, use the remaining budget. BMP and ICO (D018): BMP ignores `max_alloc` but allocates only the charged raster; ICO is reduced to its one chosen entry first (directory read once), a PNG entry going through the PNG handling above and a DIB entry being repacked with its copy charged. AVIF (D018, `avif.rs`, `rav1d` has no allocation limit): the sequence headers (primary and alpha item, each required to hold one header and one frame) are parsed first and the frame is refused unless an estimate (padded planes at their sample size and layout, the alpha item likewise with the primary planes held, 1 byte a pixel of working memory, two copies of the file) fits the budget, so 4096 × 4096 4:2:0 8-bit fits (measured peak 32 MiB, planes 24 MiB, working memory 0.6–0.7 B/px at 2048², 3000² and 4096²) and 4:4:4 10-bit (107 MiB) is refused up front; the picture is averaged straight down to the thumbnail with no full RGBA copy, film grain is off, one thread. Decoding 4096 × 4096 takes about 0.35 s (release, no assembly; plasma test image). TIFF is not previewed (nested JPEG strips escape the budget). Peaks are measured in `decode_allocations.rs`. An image with alpha is shrunk with its colors multiplied by alpha, in place, so no buffer is added (#1296); `thumbnail` of an RGBA PNG (release, median of 15, background load present) took 4.2 → 6.1–6.8 ms at 1024² and 74 → 94–113 ms at 4096 × 3000, off the UI thread. The full image is freed once the thumbnail exists. |
 | Conversion of a chosen file for upload (HEIC/HEIF, BMP, TIFF; D109) | one at a time, under the preview decode gate; ≤ 16384 px a side, ≤ 67 MP, decoded raster ≤ 256 MiB (`Limits::own_file`); input file ≤ 32 MiB | process | Bounds for a local file the user chose, apart from the preview's, so that 24 MP (iPhone 15 and later) to 50 MP photos can be sent (#1325). Peaks exceed the raster: measured near these limits up to 229 MiB for BMP, 493 MiB for HEIC and 621 MiB for TIFF (#1399), so the limits were kept (#1401). See "Upload conversion memory and time" below. |
 | Preview retries | transient failures (network, 408/429/5xx) once more after 5 min; others never | per record | While the record is retained; redraws never retry. |
-| Avatar image retries (ui) | transient failures (same classification) every 5 min with no attempt limit; others never | per record | The failed avatar shows the default icon. A retry starts only when a visible row asks after the 5 minutes; one timer (none while nothing waits) redraws the avatar panes at the earliest due time so visible rows retry without input, and rows off screen cause no request. Ready images are never refreshed. A changed URL is a new record. |
+| Avatar image retries (ui) | transient failures (same classification) every 5 min with no attempt limit; others never | per record | The failed avatar shows the default icon. A retry starts only when a visible row asks after the 5 minutes; one timer (none while nothing waits) notifies only panes with visible rows for due URL-and-pixel-size keys so they retry without input, and rows off screen cause no request. Ready images are never refreshed. A changed URL is a new record. |
 | Avatar metadata (irc-core) | 2,048 users with an avatar; values ≤ 2,048 bytes; 16 deferred channel syncs, 3 per channel | per connection | Only the `avatar` key is kept; later users get none. Reset on reconnect or lost capability. |
 | Avatar lookups for later joiners (irc-core) | 64 pending, 8 unanswered, 2 sent per second after a 2 s pause, 2 attempts, 30 s timeout | per connection | Only live JOINs of users sharing no other channel; never NAMES, redraws or history. Further joiners are skipped until the table drains. |
 | Own avatar requests (irc-core, app) | 1 outstanding, 20 s timeout, URL ≤ 400 bytes | per connection | Only on Send to / Remove from IRC Server, or after an avatar image upload. |
@@ -102,7 +102,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | Avatar loads | 2 in flight; with previews at most 3 media fetches in flight together | application | Decoding stays one at a time in the process (shared with previews). |
 | Queued avatar requests | 32, newest first | application | Only from drawn rows. |
 | Avatar records | 256 (ready, failed, queued, loading), keyed by URL and pixel size | application | Least recently used ready or failed first. |
-| Ready avatars | 2 MiB charged (32×32 BGRA × 2 for CPU copy and GPU tile = 8 KiB each at 2×; 16×16 at 1× and 48×48 at 3× are 2 and 18 KiB; a 96×96 WHOIS image is 72 KiB) | application | Separate from the 32 MiB preview budget. Open WHOIS windows add their larger images to the same budget, so many of them evict the least recently used log images, which are made again from the kept originals. Released images leave the GPU atlas after both avatar panes redrew. |
+| Ready avatars | 2 MiB charged (32×32 BGRA × 2 for CPU copy and GPU tile = 8 KiB each at 2×; 16×16 at 1× and 48×48 at 3× are 2 and 18 KiB; a 96×96 WHOIS image is 72 KiB) | application | Separate from the 32 MiB preview budget. Open WHOIS windows add their larger images to the same budget, so many of them evict the least recently used log images, which are made again from the kept originals. Released images keep their source key and leave the GPU atlas after the panes currently showing them redraw. |
 | Avatar response and decode | 2 MiB, 3 redirects, 5 s connect, 10 s total; ≤ 4096 px a side, ≤ 4.2 MP, decoder ≤ 24 MiB | per load | The process decode gate and allocation limit apply from decoder construction and header parsing. PNG iCCP/text metadata is discarded; its full input length is conservatively charged before making the filtered copy, and twice any eXIf length is charged because `png` keeps it twice under a limit fixed at construction, and the raster declared by IHDR is also taken off that limit (PNG only; a PNG not starting with a valid IHDR is rejected before stripping, and 512 KiB is kept aside for `png` buffers outside its limit, measured 283–299 KiB plain/Adam7 near the limit). The source raster and copy are charged before decoder intermediate buffers use the remainder. One decoder supplies both dimensions and pixels. Centered square cropped and scaled (area average, as for previews) to the size asked for, never enlarged. A `{size}` URL is always fetched at 128 px. |
 | Channel log looks (D084) | 256 channels, paths ≤ 1,024 bytes | settings | Looked up per drawn channel row by a linear scan of this list (empty for most users). |
 | Channel wallpaper (D084) | one image ≤ 640 px a side (about 1.6 MB BGRA), file ≤ 16 MiB | window | The selected channel's, loaded, blurred and toned (brightness, saturation; D092, about 4 ms) once per file, blur and tone setting on a background thread, never per frame. Pictures of other channels' looks that were shown once stay loaded (one ~1.6 MB image each, shared by key between the areas, D093) and are released when no look or standard names them any more. Decoding shares the process decode gate. The range editor of the channel settings window (D088) holds one decoded image ≤ 2048 px a side (about 16 MB) only while it is open, decoded and cut on background threads. |
@@ -2164,6 +2164,56 @@ this change does not touch, ran 289, 285, 285 on the parent and 309, 286, 322
 on the branch: run-to-run spread. The process scenarios (`run_baseline.py`)
 were not run.
 
+## Pane-specific redraw routing (#1564)
+
+Release `perf_baseline::perf_baseline`, exact ignored test, three runs before
+and after (`cargo test --release --locked -p cayenchat-ui
+perf_baseline::perf_baseline -- --ignored --nocapture --test-threads=1
+--exact`). Linux x86_64, `rustc 1.99.1`, same shared-container machine;
+10 channels, 50 members per channel, 20,000 retained messages, previews and
+avatars off. Each cell lists run 1 / 2 / 3 and their median, in µs. The before
+build is `4cd7a99f`; the after build is `eb78dd90`.
+
+| Step | Before (runs → median) | After (runs → median) |
+|---|---:|---:|
+| `typing` | 234.9 / 243.9 / 292.9 → 243.9 | 264.6 / 245.3 / 244.6 → 245.3 |
+| `channel_switch` | 1,619.6 / 1,692.4 / 1,690.4 → 1,690.4 | 1,682.3 / 1,675.1 / 1,678.1 → 1,678.1 |
+| `select_same` | 1,469.9 / 1,344.8 / 1,290.4 → 1,344.8 | 1,297.5 / 1,287.5 / 1,282.1 → 1,287.5 |
+| `switch_unread` | 1,768.5 / 1,673.9 / 1,677.9 → 1,677.9 | 1,668.8 / 1,672.3 / 1,656.4 → 1,668.8 |
+| `scroll_20_rows` | 1,289.9 / 1,294.4 / 1,305.0 → 1,294.4 | 1,283.5 / 1,283.6 / 1,280.7 → 1,283.5 |
+| `event_batch_256` | 1,668.2 / 1,688.9 / 1,669.5 → 1,669.5 | 1,666.4 / 1,675.9 / 1,663.2 → 1,666.4 |
+| `typing_after` | 252.0 / 254.6 / 250.4 → 252.0 | 306.4 / 252.2 / 247.1 → 252.2 |
+| `roster_2000` | 680.8 / 680.1 / 677.3 → 680.1 | 788.9 / 677.0 / 669.7 → 677.0 |
+| `roster_burst_32` | 1,703.8 / 1,761.2 / 1,684.5 → 1,703.8 | 1,702.4 / 1,465.2 / 1,463.2 → 1,465.2 |
+| `resize` | 2,114.5 / 2,129.7 / 2,099.6 → 2,114.5 | 2,406.7 / 2,110.8 / 2,089.3 → 2,110.8 |
+
+S4a used `xvfb-run -a -s '-screen 0 1280x900x24' python3
+scripts/perf/run_baseline.py --runs 3 --load-only`, with the same fixture
+defaults on both builds: 200 messages/s across 10 channels, 30-second steady
+flood, 30-second CPU sample and 10-second settle. Both builds rendered in an
+isolated Xvfb display. CPU is percent of one core; the JSON records the exact
+source commit, parameters and per-run data:
+
+| Build | Commit | S4a CPU % per run → median (range) |
+|---|---|---|
+| Before | `4cd7a99f` | 110.73 / 107.38 / 112.40 → 110.73 (107.38–112.40) |
+| After | `eb78dd90` | 108.80 / 105.84 / 111.05 → 108.80 (105.84–111.05) |
+
+Drain lag was 0.001 s or less in each S4a run; PING round-trip median was
+0.4–0.6 ms before and 0.5 ms after. Linux's sampler has no desktop visibility
+probe (`window visible: None`), so this compares rendered windows in Xvfb, not
+a physical desktop. The single-threaded headless measurements and process
+measurements are within their run-to-run spread; S4a's medians are likewise
+within its range.
+
+The member-list router compares the selected conversation's roster revision,
+a member-list avatar revision and the private peer's display name. Avatar
+metadata advances that revision only when the selected roster uses the
+nickname; completed or failed fetches notify the list only for a source it
+uses. Evicted images are matched by image ID to each pane's current cached
+draw, and the chat window drops its own atlas entry after those panes redraw.
+Tests also cover an avatar in another channel, a renamed DM peer and a selected
+roster update through IRC events.
 ## Translation daemon against loading in each client (2026-12-14, #1528)
 
 Before D125 every program that translated loaded the model itself; now one
