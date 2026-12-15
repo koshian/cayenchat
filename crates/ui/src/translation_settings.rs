@@ -1863,10 +1863,27 @@ mod tests {
             .path()
             .join(format!("{}.part", model.spec().file_name));
         std::fs::write(&partial, b"part").unwrap();
-        // All the connections the daemon serves at once, held open.
+        // Connections do not take a slot until the daemon accepts them. Keep
+        // them open, then confirm that the next request is refused as busy.
         let held: Vec<_> = (0..2 * cayenchat_translate::MAX_QUEUED)
             .map(|_| std::os::unix::net::UnixStream::connect(daemon.endpoint()).unwrap())
             .collect();
+        let client = cayenchat_translate::daemon::Client::new(
+            daemon.endpoint(),
+            "/nonexistent/cayenslated",
+            directory.path(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if matches!(client.release(model), Err(cayenchat_translate::Error::Busy)) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the daemon did not refuse release as busy"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let remove = |cx: &mut VisualTestContext| {
             form.update(cx, |form, cx| {
                 form.translation.entry_mut(model).partial = true;
@@ -1893,14 +1910,19 @@ mod tests {
         });
         assert!(partial.exists());
         drop(held);
-        // The daemon gives the connections back shortly after.
-        for _ in 0..200 {
-            remove(cx);
-            if !partial.exists() {
+        // Wait until the daemon has accepted requests again before retrying.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if client.release(model).is_ok() {
                 break;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the daemon did not accept release after connections closed"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        remove(cx);
         assert!(!partial.exists());
         super::TEST_DIRECTORY.set(None);
     }
