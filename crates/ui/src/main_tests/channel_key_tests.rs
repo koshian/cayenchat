@@ -62,13 +62,13 @@ fn event(chat: &mut ChatWindow, event: Event, cx: &mut gpui::Context<ChatWindow>
 }
 
 fn registered() -> Event {
-    Event::Registered {
+    Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
         nickname: "me".into(),
-    }
+    })
 }
 
 fn refused(channel: &str, bad_key: bool) -> Event {
-    Event::ChannelActivity {
+    Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
         channel: channel.into(),
         actor: "server".into(),
         kind: ChannelActivityKind::JoinFailed {
@@ -77,13 +77,13 @@ fn refused(channel: &str, bad_key: bool) -> Event {
             reason: "Cannot join channel".into(),
         },
         server_time: None,
-    }
+    })
 }
 
 fn joined(channel: &str) -> Event {
-    Event::Joined {
+    Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
         channel: channel.into(),
-    }
+    })
 }
 
 fn key_of(store: &CredentialStore, chat: &ChatWindow) -> Option<String> {
@@ -671,7 +671,9 @@ fn names_are_matched_under_the_casemapping_announced_later(cx: &mut TestAppConte
         event(chat, registered(), cx);
         event(
             chat,
-            Event::NameRule(cayenchat_irc_core::CaseMapping::Ascii.rule()),
+            Event::Connection(cayenchat_irc_core::ConnectionEvent::NameRule(
+                cayenchat_irc_core::CaseMapping::Ascii.rule(),
+            )),
             cx,
         );
         // `[` and `{` are different channels now; each has its own JOIN.

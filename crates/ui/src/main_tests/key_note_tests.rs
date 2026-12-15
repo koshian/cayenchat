@@ -191,9 +191,11 @@ fn noted_on_file(chat: &ChatWindow) -> Option<Vec<String>> {
 fn registered(chat: &mut ChatWindow, cx: &mut gpui::Context<ChatWindow>) {
     chat.handle_events(
         NET,
-        vec![Event::Registered {
-            nickname: "me".into(),
-        }],
+        vec![Event::Connection(
+            cayenchat_irc_core::ConnectionEvent::Registered {
+                nickname: "me".into(),
+            },
+        )],
         Worker::Running,
         cx,
     );
@@ -295,8 +297,10 @@ fn saving_a_key_notes_it_and_forgetting_it_removes_the_note(cx: &mut TestAppCont
         remember,
         stale,
     };
-    let joined = || Event::Joined {
-        channel: "#a".into(),
+    let joined = || {
+        Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
+            channel: "#a".into(),
+        })
     };
     opened.chat.update(cx, |chat, cx| {
         registered(chat, cx);
@@ -346,9 +350,9 @@ fn a_key_saved_on_join_is_noted_in_the_file_for_the_next_start(cx: &mut TestAppC
         });
         chat.handle_events(
             NET,
-            vec![Event::Joined {
+            vec![Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                 channel: "#a".into(),
-            }],
+            })],
             Worker::Running,
             cx,
         );

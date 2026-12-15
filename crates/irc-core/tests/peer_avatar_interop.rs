@@ -61,7 +61,7 @@ impl Client {
         self.events
             .iter()
             .filter(|event| {
-                matches!(event, Event::Wire { direction: WireDirection::Sent, line, .. }
+                matches!(event, Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Wire { direction: WireDirection::Sent, line, .. })
                     if line.starts_with(prefix))
             })
             .count()
@@ -85,7 +85,12 @@ fn a_picture_follows_the_mask_through_a_real_server() {
     let user = format!("u{run}");
     let cache = PeerAvatarCache::default();
     let mut client = Client::connect(&host, port, &me, &channel, &cache);
-    client.wait("join", |event| matches!(event, Event::Joined { .. }));
+    client.wait("join", |event| {
+        matches!(
+            event,
+            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined { .. })
+        )
+    });
 
     // The bot's first line comes before anything is known about it: the
     // picture arrives afterwards, for the application to show on that line.
@@ -93,25 +98,26 @@ fn a_picture_follows_the_mask_through_a_real_server() {
     bot.send(&format!("PRIVMSG {channel} :first line"));
     client.wait(
         "first line",
-        |event| matches!(event, Event::ChannelMessage { text, .. } if text == "first line"),
+        |event| matches!(event, Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage { text, .. }) if text == "first line"),
     );
-    assert!(
-        client
-            .events
-            .iter()
-            .all(|e| !matches!(e, Event::PeerAvatar { .. }))
-    );
+    assert!(client.events.iter().all(|e| !matches!(
+        e,
+        Event::Metadata(cayenchat_irc_core::MetadataEvent::PeerAvatar { .. })
+    )));
     bot.expect(|line| line.contains("\u{1}AVATAR\u{1}"));
     bot.send(&format!("NOTICE {me} :\u{1}AVATAR {PICTURE} M\u{1}"));
     let event = client.wait("the picture", |event| {
-        matches!(event, Event::PeerAvatar { .. })
+        matches!(
+            event,
+            Event::Metadata(cayenchat_irc_core::MetadataEvent::PeerAvatar { .. })
+        )
     });
     assert_eq!(
         event,
-        Event::PeerAvatar {
+        Event::Metadata(cayenchat_irc_core::MetadataEvent::PeerAvatar {
             nickname: bot_nick.clone(),
             url: Some(PICTURE.into())
-        }
+        })
     );
     assert_eq!(cache.len(), 1);
     let asked = client.sent("PRIVMSG ");
@@ -122,7 +128,7 @@ fn a_picture_follows_the_mask_through_a_real_server() {
     // sent; one query still goes out, to hear of a later change.
     bot.send("QUIT :back soon");
     client.wait("quit", |event| {
-        matches!(event, Event::ChannelActivity { actor, kind: ChannelActivityKind::Quit { .. }, .. }
+        matches!(event, Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity { actor, kind: ChannelActivityKind::Quit { .. }, .. })
             if *actor == bot_nick)
     });
     let who = client.sent("WHO ");
@@ -130,12 +136,12 @@ fn a_picture_follows_the_mask_through_a_real_server() {
     let before = client.events.len();
     client.wait(
         "the remembered picture",
-        |event| matches!(event, Event::PeerAvatar { nickname, .. } if *nickname == bot_nick),
+        |event| matches!(event, Event::Metadata(cayenchat_irc_core::MetadataEvent::PeerAvatar { nickname, .. }) if *nickname == bot_nick),
     );
     bot.send(&format!("PRIVMSG {channel} :second line"));
     client.wait(
         "second line",
-        |event| matches!(event, Event::ChannelMessage { text, .. } if text == "second line"),
+        |event| matches!(event, Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage { text, .. }) if text == "second line"),
     );
     thread::sleep(Duration::from_secs(3));
     while let Some(event) = client.connection.try_recv() {
@@ -155,10 +161,10 @@ fn a_picture_follows_the_mask_through_a_real_server() {
     other.send(&format!("PRIVMSG {channel} :new name"));
     client.wait(
         "new name",
-        |event| matches!(event, Event::ChannelMessage { sender, .. } if *sender == other_nick),
+        |event| matches!(event, Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage { sender, .. }) if *sender == other_nick),
     );
     client.wait("a lookup", |event| {
-        matches!(event, Event::Wire { direction: WireDirection::Sent, line, .. }
+        matches!(event, Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Wire { direction: WireDirection::Sent, line, .. })
             if *line == format!("WHO {other_nick}"))
     });
     other.send("QUIT");

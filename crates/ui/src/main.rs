@@ -319,12 +319,15 @@ fn superseded_rosters(batch: &[Event]) -> std::collections::HashSet<usize> {
     let mut superseded = std::collections::HashSet::new();
     for (index, event) in batch.iter().enumerate().rev() {
         match event {
-            Event::Names { channel, .. } => {
+            Event::Roster(cayenchat_irc_core::RosterEvent::Names { channel, .. }) => {
                 if !later.insert(channel.as_str()) {
                     superseded.insert(index);
                 }
             }
-            Event::NameRule(_) | Event::TransportConnected => later.clear(),
+            Event::Connection(cayenchat_irc_core::ConnectionEvent::NameRule(_))
+            | Event::Connection(cayenchat_irc_core::ConnectionEvent::TransportConnected) => {
+                later.clear()
+            }
             _ => {}
         }
     }
@@ -5269,20 +5272,21 @@ impl ChatWindow {
         let own_avatar_changed = batch.iter().any(|event| {
             matches!(
                 event,
-                Event::Registered { .. }
-                    | Event::Disconnected(_)
-                    | Event::Closed(_)
-                    | Event::Refused(_)
-                    | Event::AvatarsReset
-                    | Event::MetadataReady
-                    | Event::OwnAvatar { .. }
-                    | Event::OwnAvatarFailed { .. }
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered { .. })
+                    | Event::Connection(cayenchat_irc_core::ConnectionEvent::Disconnected(_))
+                    | Event::Connection(cayenchat_irc_core::ConnectionEvent::Closed(_))
+                    | Event::Connection(cayenchat_irc_core::ConnectionEvent::Refused(_))
+                    | Event::Metadata(cayenchat_irc_core::MetadataEvent::AvatarsReset)
+                    | Event::Metadata(cayenchat_irc_core::MetadataEvent::MetadataReady)
+                    | Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatar { .. })
+                    | Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatarFailed { .. })
             )
         });
         let superseded = superseded_rosters(&batch);
         for (index, event) in batch.into_iter().enumerate() {
             if superseded.contains(&index)
-                && let Event::Names { channel, users } = &event
+                && let Event::Roster(cayenchat_irc_core::RosterEvent::Names { channel, users }) =
+                    &event
             {
                 // A later roster of the channel in this batch replaces this
                 // one (large channels republish on every JOIN and PART);
@@ -5295,16 +5299,18 @@ impl ChatWindow {
                 continue;
             }
             match &event {
-                Event::Disconnected(_) => disconnected = true,
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Disconnected(_)) => {
+                    disconnected = true
+                }
                 // Disconnect or /quit: the user ended it, so no reconnecting.
-                Event::Closed(_) => {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Closed(_)) => {
                     disconnected = true;
                     // Ended for sleep is not the user's doing.
                     if let Some(session) = self.sessions.get_mut(&network) {
                         session.lifecycle.closed_by_us();
                     }
                 }
-                Event::Refused(reason) => {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Refused(reason)) => {
                     disconnected = true;
                     refused = true;
                     let sent = self
@@ -5313,10 +5319,10 @@ impl ChatWindow {
                         .is_some_and(|session| session.server_password_used);
                     password_refusal = connect_auth::Refusal::of(reason, sent);
                 }
-                Event::NicknameRejected { nickname } => {
-                    self.show_nick_prompt(network, nickname.clone(), cx)
-                }
-                Event::Registered { .. } => {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::NicknameRejected {
+                    nickname,
+                }) => self.show_nick_prompt(network, nickname.clone(), cx),
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered { .. }) => {
                     if let Some(session) = self.sessions.get_mut(&network) {
                         // Registered: no refusal can follow, so the sent
                         // passwords are not needed again.
@@ -5328,14 +5334,15 @@ impl ChatWindow {
                         .retain(|prompt| prompt.network != network);
                     self.start_key_tracking(network, cx);
                 }
-                Event::Joined { channel } | Event::JoinedReplayed { channel } => {
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined { channel })
+                | Event::Channel(cayenchat_irc_core::ChannelEvent::JoinedReplayed { channel }) => {
                     self.key_join_succeeded(network, channel, cx)
                 }
-                Event::ChannelActivity {
+                Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
                     channel,
                     kind: ChannelActivityKind::JoinFailed { bad_key, .. },
                     ..
-                } if self.key_join_refused(network, channel, *bad_key, cx) => {
+                }) if self.key_join_refused(network, channel, *bad_key, cx) => {
                     // The key dialog is the notice; the refusal is not
                     // logged, as the JOIN usually works with the key.
                     self.apply_event(
@@ -5389,7 +5396,9 @@ impl ChatWindow {
             );
             self.handle_event(
                 network,
-                Event::Disconnected("IRC worker stopped unexpectedly.".into()),
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Disconnected(
+                    "IRC worker stopped unexpectedly.".into(),
+                )),
                 cx,
             );
             cx.notify();

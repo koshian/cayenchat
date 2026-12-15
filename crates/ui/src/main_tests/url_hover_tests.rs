@@ -11,26 +11,28 @@ fn the_pointer_is_a_hand_over_a_url_in_the_channel_log(cx: &mut TestAppContext) 
     let (chat, cx) = cx.add_window_view(|window, cx| {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
-    let message = |text: &str| Event::ChannelMessage {
-        channel: "#a".into(),
-        sender: "bob".into(),
-        text: text.into(),
-        notice: false,
-        server_time: None,
-        msgid: None,
-        account: None,
-        replayed: false,
+    let message = |text: &str| {
+        Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
+            channel: "#a".into(),
+            sender: "bob".into(),
+            text: text.into(),
+            notice: false,
+            server_time: None,
+            msgid: None,
+            account: None,
+            replayed: false,
+        })
     };
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
                 message("https://example.org/x"),
                 message("hello there"),
             ],
@@ -68,16 +70,16 @@ fn the_combined_log_flows_channel_network_and_nickname_into_the_text(cx: &mut Te
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#b".into(),
-                },
-                Event::ChannelMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
                     channel: "#b".into(),
                     sender: "bob".into(),
                     text: "hello".into(),
@@ -86,7 +88,7 @@ fn the_combined_log_flows_channel_network_and_nickname_into_the_text(cx: &mut Te
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -122,13 +124,13 @@ fn a_decoded_reference_shows_its_original_and_copies_only_that(cx: &mut TestAppC
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::ChannelMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
                     channel: "#a".into(),
                     sender: "bob".into(),
                     text: "&#x1F352;&#127826; hi".into(),
@@ -137,7 +139,7 @@ fn a_decoded_reference_shows_its_original_and_copies_only_that(cx: &mut TestAppC
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -183,13 +185,13 @@ fn selecting_decoded_text_copies_the_characters_shown(cx: &mut TestAppContext) {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::ChannelMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
                     channel: "#a".into(),
                     sender: "bob".into(),
                     text: "&#x1F352;&#127826; hi".into(),
@@ -198,7 +200,7 @@ fn selecting_decoded_text_copies_the_characters_shown(cx: &mut TestAppContext) {
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -240,13 +242,13 @@ fn copying_an_action_adds_the_prefix_only_when_it_is_selected_whole(cx: &mut Tes
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::ChannelMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
                     channel: "#a".into(),
                     sender: "bob".into(),
                     text: "\u{1}ACTION waves\u{1}".into(),
@@ -255,7 +257,7 @@ fn copying_an_action_adds_the_prefix_only_when_it_is_selected_whole(cx: &mut Tes
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -302,26 +304,28 @@ fn copying_several_lines_carries_the_time_and_sender_drawn_on_each(cx: &mut Test
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     let at = |seconds: u64| Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seconds));
-    let message = |text: &str, seconds: u64| Event::ChannelMessage {
-        channel: "#a".into(),
-        sender: "bob".into(),
-        text: text.into(),
-        notice: false,
-        server_time: at(seconds),
-        msgid: None,
-        account: None,
-        replayed: false,
+    let message = |text: &str, seconds: u64| {
+        Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
+            channel: "#a".into(),
+            sender: "bob".into(),
+            text: text.into(),
+            notice: false,
+            server_time: at(seconds),
+            msgid: None,
+            account: None,
+            replayed: false,
+        })
     };
     let id = chat.update(cx, |chat, cx| {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
                 message("one &#127826;", 0),
                 message("two", 10),
                 message("three", 120),
@@ -418,13 +422,13 @@ fn open_with_url(
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::ChannelMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
                     channel: "#a".into(),
                     sender: "bob".into(),
                     text: "https://example.org/x".into(),
@@ -433,7 +437,7 @@ fn open_with_url(
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
+                }),
             ],
             Worker::Running,
             cx,
