@@ -71,26 +71,25 @@ case $run_count in
 esac
 for ((attempt = 1; attempt <= run_count; attempt++)); do
   echo "zed-xim Xvfb run $attempt of $run_count"
-  if ((run_count == 1)); then
-    test_command=(cargo test --locked --features x11rb-client,x11rb-server,xlib-client)
-  else
-    if ((attempt == 1)); then
-      build_output=$(cargo test --locked --features x11rb-client,x11rb-server,xlib-client --no-run --message-format=json)
-      test_binary=
-      while IFS= read -r line; do
-        if [[ $line =~ \"executable\":\"([^\"]+)\" ]]; then
-          test_binary=${BASH_REMATCH[1]}
-        fi
-      done <<<"$build_output"
-      if [ -z "$test_binary" ]; then
-        echo "cargo test did not report the zed-xim test binary" >&2
-        exit 1
+  if ((attempt == 1)); then
+    build_output=$(cargo test --locked --features x11rb-client,x11rb-server,xlib-client --no-run --message-format=json)
+    test_binary=
+    while IFS= read -r line; do
+      if [[ $line =~ \"executable\":\"([^\"]+)\" ]]; then
+        test_binary=${BASH_REMATCH[1]}
       fi
+    done <<<"$build_output"
+    if [ -z "$test_binary" ]; then
+      echo "cargo test did not report the zed-xim test binary" >&2
+      exit 1
     fi
-    test_command=("$test_binary")
   fi
-  if ! xvfb-run -a -e "$tmp/xvfb.log" "${test_command[@]}"; then
-    cat "$tmp/xvfb.log" >&2
-    exit 1
-  fi
+  mapfile -t test_names < <("$test_binary" --list | awk '/: test$/ { sub(/: test$/, ""); print }')
+  for test_name in "${test_names[@]}"; do
+    echo "zed-xim test: $test_name"
+    if ! xvfb-run -a -e "$tmp/xvfb.log" "$test_binary" "$test_name" --exact; then
+      cat "$tmp/xvfb.log" >&2
+      exit 1
+    fi
+  done
 done

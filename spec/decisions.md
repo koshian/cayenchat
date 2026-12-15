@@ -6017,6 +6017,9 @@ the original is never sent instead.
   counted by the waits. The waits restart once, when the input context appears.
   Tests in `vendor/zed-xim/src/x11rb/tests.rs` (`scripts/test-zed-xim.sh`)
   check the window is destroyed and repeated failures leave none.
+  The test runner gives each test a fresh Xvfb process: serializing tests on
+  one server did not prevent intermittent `ConnectionReset` errors at
+  `RustConnection::connect(None)`, and the cause remains unknown.
 
 ## D116 — OpenAI-compatible server backend for translation (#1389)
 
