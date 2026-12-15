@@ -60,7 +60,6 @@ mod input_history;
 mod irc_events;
 mod ircv3_settings;
 mod key_recorder;
-mod list_keys;
 mod localization;
 mod log_list;
 mod log_search;
@@ -68,7 +67,6 @@ mod log_view;
 mod member_list;
 mod member_selection;
 mod menu_bar;
-mod multiline;
 mod notices;
 mod notifier;
 mod os_text;
@@ -90,7 +88,6 @@ mod remove_channel_dialog;
 mod render_image;
 mod scrollbar;
 mod secrets;
-mod select_unit;
 mod session;
 mod settings_file;
 mod settings_items;
@@ -105,7 +102,6 @@ mod shortcuts;
 #[cfg(unix_desktop)]
 mod signals;
 mod slider;
-mod splitter;
 mod system_info;
 mod theme;
 mod theme_settings;
@@ -152,6 +148,8 @@ use cayenchat_storage::{
     ServerProfile, Settings, TextKeyTheme, ThemeMode, TranslateSendKey, UnreadLogPosition,
     WallpaperRegion,
 };
+use cayenchat_ui_common::input::select_unit;
+use cayenchat_ui_common::{list_keys, splitter};
 use channel_groups::GroupMenu;
 use futures_util::StreamExt;
 use gpui::{prelude::*, *};

@@ -7,7 +7,9 @@
 //! in a GPUI global so every window reads the same colors.
 
 use cayenchat_storage::{Appearance, ThemeMode, color_value};
-use gpui::{App, Global, Hsla, Rgba, WindowAppearance, hsla, rgb, rgba};
+use cayenchat_ui_common::theme::UiTheme;
+use gpui::{App, Global, Rgba, WindowAppearance, hsla, rgb, rgba};
+use std::ops::{Deref, DerefMut};
 
 /// Log pane colors chosen in the Appearance settings for the active theme.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,36 +39,28 @@ pub struct PaneColors {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
-    pub dark: bool,
-    pub text: Rgba,
-    /// Secondary text such as descriptions and diagnostics.
-    pub text_secondary: Rgba,
-    /// Disabled items and unjoined channels.
-    pub text_muted: Rgba,
-    pub placeholder: Hsla,
+    ui: UiTheme,
     pub time: Rgba,
     pub nickname: Rgba,
-    pub link: Rgba,
-    pub warning: Rgba,
-    /// Server heading icon: registered.
     pub status_connected: Rgba,
-    pub border: Rgba,
-    pub separator: Rgba,
-    /// Settings and WHOIS window background.
-    pub window: Rgba,
-    /// Inputs, menus, buttons and cards.
-    pub surface: Rgba,
-    pub tab_inactive: Rgba,
-    pub selected: Rgba,
-    /// Hover over selectable rows in the channel tree and menus.
-    pub hover_strong: Rgba,
-    /// Hover over log and list rows.
-    pub hover: Rgba,
-    pub text_selection: Rgba,
     pub panes: PaneColors,
 }
 
 impl Global for Theme {}
+
+impl Deref for Theme {
+    type Target = UiTheme;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ui
+    }
+}
+
+impl DerefMut for Theme {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.ui
+    }
+}
 
 impl Theme {
     pub fn new(mode: ThemeMode, system: WindowAppearance, appearance: &Appearance) -> Self {
@@ -87,25 +81,27 @@ impl Theme {
 
     fn light(appearance: &Appearance) -> Self {
         Self {
-            dark: false,
-            text: rgb(0x20262d),
-            text_secondary: rgb(0x52606c),
-            text_muted: rgb(0x8a9097),
-            placeholder: hsla(0., 0., 0., 0.2),
+            ui: UiTheme {
+                dark: false,
+                text: rgb(0x20262d),
+                text_secondary: rgb(0x52606c),
+                text_muted: rgb(0x8a9097),
+                placeholder: hsla(0., 0., 0., 0.2),
+                link: rgb(0x0645ad),
+                warning: rgb(0x9a4b28),
+                border: rgb(0xb7bdc4),
+                separator: rgb(0xd8dde3),
+                window: rgb(0xf5f6f8),
+                surface: rgb(0xffffff),
+                tab_inactive: rgb(0xe8ebef),
+                selected: rgb(0xcbdbea),
+                hover_strong: rgb(0xdce5ee),
+                hover: rgb(0xe8eff6),
+                text_selection: rgba(0x3311ff30),
+            },
             time: rgb(0x747b82),
             nickname: rgb(0x315b83),
-            link: rgb(0x0645ad),
-            warning: rgb(0x9a4b28),
             status_connected: rgb(0x3d8a4f),
-            border: rgb(0xb7bdc4),
-            separator: rgb(0xd8dde3),
-            window: rgb(0xf5f6f8),
-            surface: rgb(0xffffff),
-            tab_inactive: rgb(0xe8ebef),
-            selected: rgb(0xcbdbea),
-            hover_strong: rgb(0xdce5ee),
-            hover: rgb(0xe8eff6),
-            text_selection: rgba(0x3311ff30),
             panes: PaneColors {
                 member_list: pane_color(
                     &appearance.member_list_background,
@@ -155,25 +151,27 @@ impl Theme {
     fn dark(appearance: &Appearance) -> Self {
         let colors = &appearance.dark;
         Self {
-            dark: true,
-            text: rgb(0xe3e6ea),
-            text_secondary: rgb(0xa3acb6),
-            text_muted: rgb(0x767d85),
-            placeholder: hsla(0., 0., 1., 0.25),
+            ui: UiTheme {
+                dark: true,
+                text: rgb(0xe3e6ea),
+                text_secondary: rgb(0xa3acb6),
+                text_muted: rgb(0x767d85),
+                placeholder: hsla(0., 0., 1., 0.25),
+                link: rgb(0x78aaff),
+                warning: rgb(0xe39a66),
+                border: rgb(0x3d434b),
+                separator: rgb(0x353a41),
+                window: rgb(0x202225),
+                surface: rgb(0x2a2d32),
+                tab_inactive: rgb(0x25282c),
+                selected: rgb(0x35506c),
+                hover_strong: rgb(0x2d3b4a),
+                hover: rgb(0x2c3238),
+                text_selection: rgba(0x5a8dee55),
+            },
             time: rgb(0x8c949c),
             nickname: rgb(0x86b4e3),
-            link: rgb(0x78aaff),
-            warning: rgb(0xe39a66),
             status_connected: rgb(0x6cb67c),
-            border: rgb(0x3d434b),
-            separator: rgb(0x353a41),
-            window: rgb(0x202225),
-            surface: rgb(0x2a2d32),
-            tab_inactive: rgb(0x25282c),
-            selected: rgb(0x35506c),
-            hover_strong: rgb(0x2d3b4a),
-            hover: rgb(0x2c3238),
-            text_selection: rgba(0x5a8dee55),
             panes: PaneColors {
                 member_list: pane_color(
                     &colors.member_list_background,

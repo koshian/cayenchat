@@ -16,8 +16,10 @@ use gpui::{
 };
 use unicode_segmentation::*;
 
-use crate::multiline::WrappedText;
-use crate::select_unit::{self, SelectUnit};
+use cayenchat_ui_common::input::{
+    multiline::WrappedText,
+    select_unit::{self, SelectUnit},
+};
 
 actions!(
     text_input,

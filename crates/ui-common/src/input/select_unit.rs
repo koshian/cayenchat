@@ -24,7 +24,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 /// How far a click selects.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum SelectUnit {
+pub enum SelectUnit {
     /// A phrase or word (double click).
     Word,
     /// The whole line (triple click).
@@ -32,7 +32,7 @@ pub(crate) enum SelectUnit {
 }
 
 /// The unit a press with this click count selects: none for a single click.
-pub(crate) fn of_click(click_count: usize) -> Option<SelectUnit> {
+pub fn of_click(click_count: usize) -> Option<SelectUnit> {
     match click_count {
         0 | 1 => None,
         2 => Some(SelectUnit::Word),
@@ -41,7 +41,7 @@ pub(crate) fn of_click(click_count: usize) -> Option<SelectUnit> {
 }
 
 /// The range `unit` selects around the byte `offset` of `text`.
-pub(crate) fn range(text: &str, offset: usize, unit: SelectUnit) -> Range<usize> {
+pub fn range(text: &str, offset: usize, unit: SelectUnit) -> Range<usize> {
     let mut offset = offset.min(text.len());
     while !text.is_char_boundary(offset) {
         offset -= 1;

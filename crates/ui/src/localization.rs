@@ -1,83 +1,49 @@
 // SPDX-License-Identifier: GPL-3.0-only
+//! CayenChat's typed locale keys and product-specific catalog paths.
+
 use cayenchat_storage::Language;
-use std::{
-    collections::HashMap,
-    fs,
-    path::PathBuf,
-    sync::{Arc, OnceLock},
-};
+use cayenchat_ui_common::localization::{Catalog, UiLanguage};
+use std::path::PathBuf;
 
-const ENGLISH: &str = include_str!("../../../locales/en.json");
-const JAPANESE: &str = include_str!("../../../locales/ja.json");
-
-// `Key`, the enum of the catalog keys, and one `Localizer` method for each text
-// with placeholders, generated from `locales/*.json` by `build.rs`.
+// `Key` and placeholder-safe methods are generated from `locales/*.json` by
+// this crate's build script. The catalog implementation itself is shared.
 include!(concat!(env!("OUT_DIR"), "/locale_keys.rs"));
 
 #[derive(Clone)]
 pub struct Localizer {
-    strings: Arc<HashMap<String, String>>,
-    bundled: Arc<HashMap<String, String>>,
-    fallback: Arc<HashMap<String, String>>,
+    catalog: Catalog,
 }
 
 impl Localizer {
     pub fn new(preference: Language) -> Self {
         let language = match preference {
-            Language::System => language_for_tag(sys_locale::get_locale().as_deref()),
-            explicit => explicit,
+            Language::System => UiLanguage::System,
+            Language::Japanese => UiLanguage::Japanese,
+            Language::English => UiLanguage::English,
         };
-        let fallback = Arc::new(parse(ENGLISH));
-        let bundled = if language == Language::English {
-            fallback.clone()
-        } else {
-            Arc::new(parse(JAPANESE))
-        };
-        let filename = if language == Language::Japanese {
-            "ja"
-        } else {
-            "en"
-        };
-        let strings = Arc::new(read_catalog(filename).unwrap_or_else(|| (*bundled).clone()));
         Self {
-            strings,
-            bundled,
-            fallback,
+            catalog: Catalog::new(language, &locale_directories()),
         }
     }
 
-    /// The bundled catalog of `language` only, whatever catalog lies beside
-    /// the executable, so a test can expect the bundled wording.
+    /// The bundled catalog only, whatever catalog lies beside the executable.
     #[cfg(test)]
     pub fn bundled_only(language: Language) -> Self {
-        let fallback = Arc::new(parse(ENGLISH));
-        let bundled = if language == Language::Japanese {
-            Arc::new(parse(JAPANESE))
-        } else {
-            fallback.clone()
+        let language = match language {
+            Language::System | Language::English => UiLanguage::English,
+            Language::Japanese => UiLanguage::Japanese,
         };
         Self {
-            strings: bundled.clone(),
-            bundled,
-            fallback,
+            catalog: Catalog::bundled_only(language),
         }
     }
 
     pub fn text(&self, key: Key) -> String {
-        let name = key.as_str();
-        self.strings
-            .get(name)
-            .or_else(|| self.bundled.get(name))
-            .or_else(|| self.fallback.get(name))
-            .cloned()
-            .unwrap_or_else(|| name.to_owned())
+        self.catalog.text(key.as_str())
     }
 
-    /// Fills the placeholders of a text. A text with placeholders is filled
-    /// through its own generated method, whose arguments the compiler checks;
-    /// this is for a key chosen at run time, whose caller gives the values of
-    /// every text it may pick (a text takes the ones it names and ignores the
-    /// rest, so a value a text does not name is no error).
+    /// Fills the placeholders of a text, checking that callers supply each
+    /// field named by this typed key.
     pub fn format(&self, key: Key, values: &[(&str, &str)]) -> String {
         debug_assert!(
             key.placeholders()
@@ -86,23 +52,18 @@ impl Localizer {
             "{key:?} takes {:?}",
             key.placeholders()
         );
-        self.fill(key, values)
+        self.catalog.format(key.as_str(), values)
     }
 
     fn fill(&self, key: Key, values: &[(&str, &str)]) -> String {
-        fill(&self.text(key), values)
+        self.catalog.format(key.as_str(), values)
     }
 
-    /// Fills `{nickname}` for display: the nickname comes from a server, so
-    /// bidirectional controls are neutralized. Callers keep the raw value.
+    /// Fills `{nickname}` after neutralizing bidirectional controls from the
+    /// untrusted server-provided nickname.
     pub fn format_nickname(&self, key: Key, nickname: &str) -> String {
-        self.format(
-            key,
-            &[(
-                "nickname",
-                &cayenchat_model::display::neutralize_bidi(nickname),
-            )],
-        )
+        let nickname = cayenchat_model::display::neutralize_bidi(nickname);
+        self.format(key, &[("nickname", &nickname)])
     }
 
     pub fn preference_label(&self, preference: Language) -> String {
@@ -114,140 +75,21 @@ impl Localizer {
     }
 }
 
-/// Replaces each `{name}` in `template` with its value in one pass over the
-/// template. Values often come from servers or other users, so a value that
-/// itself contains `{name}` is inserted as it is, never expanded. Unknown
-/// placeholders stay as written.
-fn fill(template: &str, values: &[(&str, &str)]) -> String {
-    let mut text = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        text.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        let value = after.find('}').and_then(|close| {
-            let name = &after[..close];
-            values
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| (*value, close))
-        });
-        match value {
-            Some((value, close)) => {
-                text.push_str(value);
-                rest = &after[close + 1..];
-            }
-            None => {
-                text.push('{');
-                rest = after;
-            }
-        }
-    }
-    text.push_str(rest);
-    text
-}
+pub use cayenchat_ui_common::localization::english_of;
 
-fn language_for_tag(tag: Option<&str>) -> Language {
-    if tag.is_some_and(|tag| tag.to_ascii_lowercase().starts_with("ja")) {
-        Language::Japanese
-    } else {
-        Language::English
-    }
-}
-
-/// The English texts of the bundled catalog whose Japanese text is `shown`
-/// (#623): the Japanese settings search also finds a setting by its English
-/// name or description. It reads the bundled catalogs, so no second list of
-/// names exists; a text that is not a bundled Japanese one (English mode, a
-/// formatted text, a catalog edited on disk) has none.
-pub fn english_of(shown: &str) -> &'static [String] {
-    static REVERSE: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
-    let reverse = REVERSE.get_or_init(|| {
-        let (english, japanese) = (parse(ENGLISH), parse(JAPANESE));
-        let mut reverse: HashMap<String, Vec<String>> = HashMap::new();
-        for (key, text) in &japanese {
-            let Some(en) = english.get(key).filter(|en| *en != text) else {
-                continue;
-            };
-            let entry = reverse.entry(text.clone()).or_default();
-            if !entry.contains(en) {
-                entry.push(en.clone());
-            }
-        }
-        reverse
-    });
-    reverse.get(shown).map_or(&[], Vec::as_slice)
-}
-
-fn parse(source: &str) -> HashMap<String, String> {
-    serde_json::from_str(source).expect("bundled locale catalog must be valid JSON")
-}
-
-fn read_catalog(language: &str) -> Option<HashMap<String, String>> {
-    let filename = format!("{language}.json");
-    let mut paths = Vec::<PathBuf>::new();
+fn locale_directories() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
     if let Ok(executable) = std::env::current_exe()
         && let Some(directory) = executable.parent()
     {
-        paths.push(directory.join("locales").join(&filename));
-        paths.push(directory.join("../Resources/locales").join(&filename));
+        paths.push(directory.join("locales"));
+        paths.push(directory.join("../Resources/locales"));
         #[cfg(debug_assertions)]
-        paths.push(directory.join("../../locales").join(&filename));
+        paths.push(directory.join("../../locales"));
     }
     #[cfg(unix_desktop)]
-    paths.push(PathBuf::from("/usr/share/cayenchat/locales").join(&filename));
-    // The FreeBSD package installs below `/usr/local`.
+    paths.push(PathBuf::from("/usr/share/cayenchat/locales"));
     #[cfg(target_os = "freebsd")]
-    paths.push(PathBuf::from("/usr/local/share/cayenchat/locales").join(&filename));
-    paths.into_iter().find_map(|path| {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|source| serde_json::from_str(&source).ok())
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn english_of_gives_the_english_text_of_a_japanese_one() {
-        let japanese = Localizer::new(Language::Japanese);
-        let english = Localizer::new(Language::English);
-        let shown = japanese.text(Key::Ircv3AvatarUrl);
-        assert_eq!(english_of(&shown), [english.text(Key::Ircv3AvatarUrl)]);
-        // English text and an unknown text have nothing to add.
-        assert!(english_of(&english.text(Key::Ircv3AvatarUrl)).is_empty());
-        assert!(english_of("no such text").is_empty());
-    }
-
-    #[test]
-    fn catalogs_have_matching_keys_and_locale_detection_is_specific() {
-        let english = parse(ENGLISH);
-        let japanese = parse(JAPANESE);
-        assert_eq!(
-            english.keys().collect::<std::collections::HashSet<_>>(),
-            japanese.keys().collect()
-        );
-        assert_eq!(language_for_tag(Some("ja_JP.UTF-8")), Language::Japanese);
-        assert_eq!(language_for_tag(Some("ja-JP")), Language::Japanese);
-        assert_eq!(language_for_tag(Some("en-US")), Language::English);
-        assert_eq!(language_for_tag(None), Language::English);
-    }
-
-    #[test]
-    fn values_are_inserted_once_and_never_expanded() {
-        let quit = "{nick} quit ({reason})";
-        assert_eq!(
-            fill(quit, &[("nick", "{reason}"), ("reason", "bye")]),
-            "{reason} quit (bye)"
-        );
-        assert_eq!(
-            fill(quit, &[("reason", "{nick}"), ("nick", "bob")]),
-            "bob quit ({nick})"
-        );
-        // Unknown placeholders and lone braces stay as written.
-        assert_eq!(fill("{a} {b} { x}", &[("a", "1")]), "1 {b} { x}");
-        assert_eq!(fill("{a", &[("a", "1")]), "{a");
-        assert_eq!(fill("日本{a}語", &[("a", "🙂")]), "日本🙂語");
-    }
+    paths.push(PathBuf::from("/usr/local/share/cayenchat/locales"));
+    paths
 }

@@ -8,6 +8,7 @@ members = [
   "crates/translate",
   "crates/cayenslated",
   "crates/app",
+  "crates/ui-common",
   "crates/ui",
 ]
 default-members = ["crates/ui"]
@@ -28,6 +29,7 @@ cayenchat-irc-core = { path = "crates/irc-core" }
 cayenchat-upload = { path = "crates/upload" }
 cayenchat-media = { path = "crates/media" }
 cayenchat-translate = { path = "crates/translate" }
+cayenchat-ui-common = { path = "crates/ui-common" }
 # Local translation (#1162). A git reference, pinned by commit: crates.io's
 # 0.1.161 vendors a llama.cpp that has the `plamo3` model architecture but not
 # the `plamo3` tokenizer, so PLaMo 3 Translate's GGUF fails to load there

@@ -26,6 +26,18 @@ Desktop and WebUI use the same protocol-independent presentation data types and,
 
 Keep `AppState` as the host/application coordinator, not a serialized presentation model. Connection profiles, credentials, local paths, handles, IRC session state, and frontend-specific selection/unread state remain structurally outside shared presentation data. IRC adapters translate protocol events into shared `model` / `app` values. Initial state and live updates use the same presentation types; serialization and HTTP remain transport responsibilities. Do not copy/convert the whole state when WebUI is disabled, and preserve desktop memory/performance. See `spec/webui-wasm-research-2026-12-11.md` for the existing-type inventory, call-site investigation, wasm limits, and staged verification criteria.
 
+## D127 — Share GPUI components in a separate UI crate
+
+Reusable GPUI components used by CayenChat and Cayenslate live in
+`cayenchat-ui-common` (`crates/ui-common`), separate from the chat application
+crate. The crate is GPL-3.0-only, like `ui`, and must not depend on chat, IRC,
+upload, storage, or credential code. It owns generic dialog components, theme
+tokens, locale catalogs, input selection and wrapping algorithms, list
+navigation, and pane splitters. Product adapters provide settings-backed
+language choices, locale paths, native theme integration, and input host
+behavior. CayenChat uses these shared types and algorithms while retaining its
+typed message keys and chat-specific editor hooks.
+
 ## D003 — LimeChat as behavioral reference
 
 **Status:** Accepted
