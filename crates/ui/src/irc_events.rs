@@ -529,7 +529,7 @@ impl ChatWindow {
                 server_time,
             },
             Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::ServerLine(line)) => {
-                app::Event::LocalServerLine(line)
+                app::Event::ServerNotice(line)
             }
             Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::SendFailed {
                 command,

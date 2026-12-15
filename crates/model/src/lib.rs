@@ -256,14 +256,12 @@ pub enum Provenance {
     Replayed,
     /// History this client explicitly requested.
     Requested,
-    /// Added only for the local desktop; not part of the shared transcript.
-    LocalOnly,
 }
 
 impl Provenance {
     /// Replayed or requested history rather than a live message.
     pub fn is_history(self) -> bool {
-        matches!(self, Self::Replayed | Self::Requested)
+        self != Self::Live
     }
 }
 
@@ -387,7 +385,6 @@ mod tests {
         assert!(!Provenance::Live.is_history());
         assert!(Provenance::Replayed.is_history());
         assert!(Provenance::Requested.is_history());
-        assert!(!Provenance::LocalOnly.is_history());
         assert_eq!(Provenance::default(), Provenance::Live);
     }
 

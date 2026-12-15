@@ -4153,7 +4153,7 @@ impl ChatWindow {
             }
         };
         self.state
-            .append_local_conversation_activity(conversation, report);
+            .append_conversation_activity(conversation, report);
         cx.notify();
         Ok(())
     }
