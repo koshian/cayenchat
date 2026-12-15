@@ -7725,10 +7725,6 @@ impl ChatWindow {
             .flex_shrink_0()
             .overflow_hidden();
         let pixels = avatars::pixels_for(size, scale_factor);
-        if let Some(channel) = self.state.selected_channel() {
-            self.avatars
-                .record_nickname(pane, self.state.name_rule(channel.network), nickname);
-        }
         let shown = match &avatar {
             Some(avatar) => self.avatars.lookup_pane(pane, avatar, pixels),
             None => avatars::Shown::None,

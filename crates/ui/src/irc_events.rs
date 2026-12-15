@@ -90,15 +90,11 @@ impl ChatWindow {
             Effect::DropOwnMessage { local_id } => self.drop_own_message(network, local_id),
             Effect::DropOwnMessages => self.drop_own_messages(network),
             Effect::MembersChanged(id) => self.retain_chosen_members(network, id, cx),
-            Effect::Parted(id) => {
-                let selected = self.state.selected_channel().map(|channel| channel.id) == Some(id);
-                self.member_list.update(cx, |list, _| {
-                    list.selection.forget_conversation(id);
-                    if selected {
-                        list.selection_revision = list.selection_revision.wrapping_add(1);
-                    }
-                });
-            }
+            Effect::Parted(id) => self.member_list.update(cx, |list, _| {
+                if list.selection.forget_conversation(id) {
+                    list.selection_revision = list.selection_revision.wrapping_add(1);
+                }
+            }),
             Effect::JoinSelected(id) => self.join_selected = Some(id),
         }
     }
@@ -228,17 +224,19 @@ impl ChatWindow {
         event: Event,
         cx: &mut Context<Self>,
     ) {
+        let avatar_event = matches!(
+            event,
+            Event::Metadata(
+                cayenchat_irc_core::MetadataEvent::UserAvatar { .. }
+                    | cayenchat_irc_core::MetadataEvent::PeerAvatar { .. }
+                    | cayenchat_irc_core::MetadataEvent::AvatarMoved { .. }
+                    | cayenchat_irc_core::MetadataEvent::AvatarsReset
+            )
+        );
         let member_avatar_changed = self.member_list.read_with(cx, |list, _| {
             list.avatar_event_affects(self, network, &event)
         });
         let log_avatar_changed = self.log_avatar_event_affects(network, &event);
-        let avatar_event = matches!(
-            event,
-            Event::UserAvatar { .. }
-                | Event::PeerAvatar { .. }
-                | Event::AvatarMoved { .. }
-                | Event::AvatarsReset
-        );
         if let Some(event) = self.translate_event(network, event, cx) {
             self.apply_event(network, event, cx);
             if avatar_event && self.avatars_shown(network) && log_avatar_changed {
@@ -274,17 +272,16 @@ impl ChatWindow {
                 .pane_shows_nickname(avatars::Pane::ChannelLog, mapping, nickname)
         };
         match event {
-            Event::UserAvatar { nickname, .. } | Event::PeerAvatar { nickname, .. } => {
+            Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar { nickname, .. })
+            | Event::Metadata(cayenchat_irc_core::MetadataEvent::PeerAvatar { nickname, .. }) => {
                 matches_sender(nickname)
             }
-            Event::AvatarMoved { from, to } => matches_sender(from) || matches_sender(to),
-            // Reset clears every remembered avatar for this network. Rows
-            // already drawn with an image must repaint even when their
-            // current message nickname no longer has a directory entry.
-            Event::AvatarsReset => self
-                .avatars
-                .pane_has_avatar_sources(avatars::Pane::ChannelLog),
-            Event::Disconnected(_) | Event::Closed(_) | Event::Refused(_) => false,
+            Event::Metadata(cayenchat_irc_core::MetadataEvent::AvatarMoved { from, to }) => {
+                matches_sender(from) || matches_sender(to)
+            }
+            Event::Metadata(cayenchat_irc_core::MetadataEvent::AvatarsReset) => {
+                self.avatars.pane_has_images(avatars::Pane::ChannelLog)
+            }
             _ => false,
         }
     }

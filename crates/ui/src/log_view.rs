@@ -751,6 +751,11 @@ impl ChannelLog {
                 .into_any_element()
         };
         let avatars_on = chat.avatars_shown(network);
+        chat.avatars.record_nickname(
+            avatars::Pane::ChannelLog,
+            chat.state.name_rule(network),
+            &message.sender,
+        );
         let avatar =
             (!message.activity && avatars_on && lead == reiwa_group::Lead::Header).then(|| {
                 chat.avatar_slot(

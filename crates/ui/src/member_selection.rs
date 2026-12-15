@@ -184,9 +184,12 @@ impl MemberSelection {
     /// Forgets the choice and the range start when it belongs to
     /// `conversation`, e.g. after we left that channel: whoever is listed on
     /// a rejoin is not the member who was chosen before.
-    pub fn forget_conversation(&mut self, conversation: ConversationId) {
+    pub fn forget_conversation(&mut self, conversation: ConversationId) -> bool {
         if self.conversation == Some(conversation) {
             self.clear();
+            true
+        } else {
+            false
         }
     }
 

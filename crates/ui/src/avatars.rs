@@ -437,6 +437,15 @@ impl Avatars {
         }
     }
 
+    /// Whether a pane's last rendered rows contain a texture from this
+    /// cache. This survives a metadata reset until that pane repaints.
+    pub fn pane_has_images(&self, pane: Pane) -> bool {
+        match pane {
+            Pane::ChannelLog => !self.channel_log_images.borrow().is_empty(),
+            Pane::MemberList => !self.member_list_images.borrow().is_empty(),
+        }
+    }
+
     pub fn record_image(&self, pane: Pane, avatar: &str, image: &RenderImage) {
         let Some(source) = policy::avatar_url(avatar, ORIGINAL_PIXELS) else {
             return;
@@ -515,18 +524,25 @@ impl Avatars {
     ) {
         let mut released = self.released.borrow_mut();
         for (_, image) in self.cache.borrow_mut().take_released() {
+            // Atlas ownership outlives the row's visibility. Drop the texture
+            // even when its row has since scrolled out of the viewport.
+            let used_by_chat = self.channel_log_images.borrow().contains_key(&image.id)
+                || self.member_list_images.borrow().contains_key(&image.id);
             let channel_log_pending = self.channel_log_images.borrow().contains_key(&image.id);
             let member_list_pending = self.member_list_images.borrow().contains_key(&image.id);
-            if channel_log_pending {
-                App::notify(cx, log);
-            }
-            if member_list_pending {
-                App::notify(cx, members);
-            }
-            if channel_log_pending || member_list_pending {
+            if used_by_chat {
+                // Notify the panes that recorded this image ID. Their next
+                // render acknowledges release even if the row has scrolled
+                // out of view since it was drawn.
+                if channel_log_pending {
+                    App::notify(cx, log);
+                }
+                if member_list_pending {
+                    App::notify(cx, members);
+                }
                 released.push(Released {
                     image,
-                    used_by_chat: true,
+                    used_by_chat,
                     channel_log_pending,
                     member_list_pending,
                     frame_requested: false,
@@ -1269,7 +1285,13 @@ mod tests {
                 chat.combined_log.read(cx).renders,
             )
         });
-        events(&chat, cx, vec![Event::AvatarsReset]);
+        events(
+            &chat,
+            cx,
+            vec![Event::Metadata(
+                cayenchat_irc_core::MetadataEvent::AvatarsReset,
+            )],
+        );
         let after = chat.read_with(cx, |chat, cx| {
             (
                 chat.channel_log.read(cx).renders,
@@ -1278,6 +1300,58 @@ mod tests {
         });
         assert!(after.0 > before.0, "the selected log drops the old avatar");
         assert_eq!(after.1, before.1, "the combined log has no such message");
+    }
+
+    #[gpui::test]
+    fn resetting_avatars_redraws_a_historical_image_after_nickname_reuse(cx: &mut TestAppContext) {
+        let fetcher = Arc::new(FakeFetcher::default());
+        let (chat, cx) = open(cx, true, false, &fetcher);
+        events(
+            &chat,
+            cx,
+            vec![
+                avatar("bob", Some("https://avatars.example.com/first")),
+                say("bob", "first occupant"),
+            ],
+        );
+        cx.run_until_parked();
+        events(
+            &chat,
+            cx,
+            vec![cayenchat_irc_core::Event::Channel(
+                cayenchat_irc_core::ChannelEvent::Parted {
+                    channel: "#a".into(),
+                },
+            )],
+        );
+        events(
+            &chat,
+            cx,
+            vec![
+                avatar("bob", Some("https://avatars.example.com/second")),
+                say("bob", "second occupant"),
+            ],
+        );
+        cx.run_until_parked();
+        assert!(chat.read_with(cx, |chat, _| {
+            chat.avatars
+                .channel_log_images
+                .borrow()
+                .values()
+                .any(|source| matches!(source, cayenchat_media::MediaRef::Link(url) if url.as_str().contains("/first")))
+        }));
+        let renders = chat.read_with(cx, |chat, cx| chat.channel_log.read(cx).renders);
+        events(
+            &chat,
+            cx,
+            vec![cayenchat_irc_core::Event::Metadata(
+                cayenchat_irc_core::MetadataEvent::AvatarsReset,
+            )],
+        );
+        assert!(
+            chat.read_with(cx, |chat, cx| chat.channel_log.read(cx).renders) > renders,
+            "capability loss refreshes log rows that used the historical avatar"
+        );
     }
 
     #[gpui::test]
@@ -1617,10 +1691,10 @@ mod tests {
             &chat,
             cx,
             vec![
-                Event::Names {
+                Event::Roster(cayenchat_irc_core::RosterEvent::Names {
                     channel: "#a".into(),
                     users: crate::support::members(&["me", "bob"]),
-                },
+                }),
                 avatar("bob", Some(FLAKY)),
             ],
         );
@@ -1671,10 +1745,10 @@ mod tests {
             &chat,
             cx,
             vec![
-                Event::Names {
+                Event::Roster(cayenchat_irc_core::RosterEvent::Names {
                     channel: "#a".into(),
                     users: crate::support::members(&["me"]),
-                },
+                }),
                 avatar("alice", Some("https://avatars.example.com/alice")),
                 say("alice", "first"),
             ],
@@ -1747,6 +1821,70 @@ mod tests {
             .advance_clock(std::time::Duration::from_secs(1));
         cx.run_until_parked();
         assert_eq!(chat.read_with(cx, |chat, _| chat.pane_renders), stable);
+    }
+
+    #[gpui::test]
+    fn evicting_an_avatar_after_its_row_leaves_the_viewport_drops_the_atlas_image(
+        cx: &mut TestAppContext,
+    ) {
+        let fetcher = Arc::new(FakeFetcher::default());
+        let (chat, cx) = open(cx, true, false, &fetcher);
+        events(
+            &chat,
+            cx,
+            vec![
+                avatar("alice", Some("https://avatars.example.com/alice")),
+                say("alice", "first"),
+            ],
+        );
+        cx.run_until_parked();
+        let image = chat.read_with(cx, |chat, _| {
+            match chat.avatars.lookup("https://avatars.example.com/alice", 32) {
+                super::Shown::Image(image) => image,
+                _ => panic!("the visible avatar is ready"),
+            }
+        });
+        chat.update(cx, |chat, cx| {
+            for index in 0..40 {
+                chat.log_message(
+                    NetworkId(1),
+                    crate::Scope::Channel,
+                    "#a",
+                    "me",
+                    &format!("filler {index}"),
+                    cayenchat_app::Kind::Message,
+                    None,
+                );
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let source = cayenchat_media::policy::avatar_url(
+            "https://avatars.example.com/alice",
+            super::ORIGINAL_PIXELS,
+        )
+        .unwrap();
+        chat.update(cx, |chat, _| {
+            chat.avatars
+                .cache
+                .get_mut()
+                .forget(|key| key.source == source);
+        });
+        chat.update(cx, |chat, cx| chat.redraw_channel_log(cx));
+        cx.run_until_parked();
+        assert!(
+            !cx.cx.update(|app| {
+                app.with_window(chat.entity_id(), |window, _| {
+                    window.has_image_atlas_entry(&image)
+                })
+                .unwrap()
+            }),
+            "a texture leaves the atlas even after its row scrolls away"
+        );
+        assert_eq!(
+            chat.read_with(cx, |chat, _| chat.avatars.waiting_release()),
+            0
+        );
     }
 
     #[gpui::test]

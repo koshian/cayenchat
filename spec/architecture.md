@@ -650,10 +650,11 @@ is, and a line in the selected channel leaves the combined log. And
 everything else a row shows asks where it changes, with
 `ChatWindow::redraw_logs` (appearance, servers, removed conversations) or
 `redraw_channel_log` (search, translation, avatar pictures and avatar
-metadata/reset events affecting displayed rows). Avatar metadata, completion
-and retry are matched against the nicknames and sources requested by rows in
-the last drawn frame, so off-screen history and roster entries do not wake a
-pane. **A new input of
+metadata/reset events affecting displayed rows). Avatar metadata and resets
+are matched against the nicknames of rows laid out in the last drawn frame;
+completion and retry are matched against the avatar sources requested by
+those rows. Thus off-screen history and roster entries do not wake a pane,
+while a visible row without an avatar can still receive a new one. **A new input of
 a log row needs one of the two**, or the row stays stale. A log is leased while
 it builds rows, so nothing reached from there may read or update it through the
 chat window.

@@ -167,10 +167,10 @@ fn clicking_members_selects_them_and_the_menu_keeps_a_chosen_group(cx: &mut Test
         );
         chat.handle_event(
             NetworkId(1),
-            Event::Names {
+            Event::Roster(cayenchat_irc_core::RosterEvent::Names {
                 channel: "#a".into(),
                 users: crate::support::members(&["@op", "alice", "bob", "carol"]),
-            },
+            }),
             cx,
         );
         let channel = chat.state.conversations()[0].id;
@@ -403,10 +403,10 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
     chat.update(cx, |chat, cx| {
         chat.handle_event(
             NetworkId(1),
-            Event::Names {
+            Event::Roster(cayenchat_irc_core::RosterEvent::Names {
                 channel: "#b".into(),
                 users: crate::support::members(&["elsewhere"]),
-            },
+            }),
             cx,
         );
     });
@@ -494,23 +494,23 @@ fn avatar_metadata_only_redraws_a_member_list_that_shows_that_member(cx: &mut Te
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#b".into(),
-                },
-                Event::Names {
+                }),
+                Event::Roster(cayenchat_irc_core::RosterEvent::Names {
                     channel: "#a".into(),
                     users: crate::support::members(&["me", "alice"]),
-                },
-                Event::Names {
+                }),
+                Event::Roster(cayenchat_irc_core::RosterEvent::Names {
                     channel: "#b".into(),
                     users: crate::support::members(&["me", "bob"]),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -537,10 +537,10 @@ fn avatar_metadata_only_redraws_a_member_list_that_shows_that_member(cx: &mut Te
     chat.update(cx, |chat, cx| {
         chat.handle_event(
             NetworkId(1),
-            Event::UserAvatar {
+            Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar {
                 nickname: "alice".into(),
                 url: Some("https://example.com/alice.png".into()),
-            },
+            }),
             cx,
         );
     });
@@ -574,10 +574,10 @@ fn avatar_metadata_only_redraws_a_member_list_that_shows_that_member(cx: &mut Te
     chat.update(cx, |chat, cx| {
         chat.handle_event(
             NetworkId(1),
-            Event::UserAvatar {
+            Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar {
                 nickname: "bob".into(),
                 url: Some("https://example.com/bob.png".into()),
-            },
+            }),
             cx,
         );
     });
@@ -614,10 +614,10 @@ fn a_private_peer_rename_redraws_the_selected_member_list(cx: &mut TestAppContex
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::PrivateMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage {
                     sender: "charlie".into(),
                     text: "hello".into(),
                     notice: false,
@@ -625,7 +625,7 @@ fn a_private_peer_rename_redraws_the_selected_member_list(cx: &mut TestAppContex
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -646,10 +646,10 @@ fn a_private_peer_rename_redraws_the_selected_member_list(cx: &mut TestAppContex
     chat.update(cx, |chat, cx| {
         chat.handle_event(
             NetworkId(1),
-            Event::UserNickChanged {
+            Event::Roster(cayenchat_irc_core::RosterEvent::UserNickChanged {
                 from: "charlie".into(),
                 to: "ChArLiE".into(),
-            },
+            }),
             cx,
         );
     });
@@ -681,10 +681,10 @@ fn disconnecting_a_private_peer_refreshes_only_its_member_avatar(cx: &mut TestAp
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::PrivateMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage {
                     sender: "charlie".into(),
                     text: "hello".into(),
                     notice: false,
@@ -692,11 +692,11 @@ fn disconnecting_a_private_peer_refreshes_only_its_member_avatar(cx: &mut TestAp
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
-                Event::UserAvatar {
+                }),
+                Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar {
                     nickname: "charlie".into(),
                     url: Some("https://example.com/charlie.png".into()),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -721,7 +721,13 @@ fn disconnecting_a_private_peer_refreshes_only_its_member_avatar(cx: &mut TestAp
         )
     });
     chat.update(cx, |chat, cx| {
-        chat.handle_event(NetworkId(1), Event::Disconnected("closed".into()), cx);
+        chat.handle_event(
+            NetworkId(1),
+            Event::Connection(cayenchat_irc_core::ConnectionEvent::Disconnected(
+                "closed".into(),
+            )),
+            cx,
+        );
     });
     cx.run_until_parked();
     assert_eq!(chat.read_with(cx, |chat, _| chat.pane_renders), before + 1);
@@ -3062,10 +3068,10 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
         // Nick changes follow the peer; a quit leaves a boundary line.
         chat.handle_event(
             one,
-            Event::UserNickChanged {
+            Event::Roster(cayenchat_irc_core::RosterEvent::UserNickChanged {
                 from: "Bob".into(),
                 to: "robert".into(),
-            },
+            }),
             cx,
         );
         assert_eq!(chat.state.conversation(bob).unwrap().name, "robert");

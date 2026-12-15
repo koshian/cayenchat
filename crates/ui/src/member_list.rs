@@ -179,10 +179,16 @@ impl MemberList {
                 .pane_shows_nickname(avatars::Pane::MemberList, mapping, nickname)
         };
         match event {
-            cayenchat_irc_core::Event::UserAvatar { nickname, .. }
-            | cayenchat_irc_core::Event::PeerAvatar { nickname, .. } => listed(nickname),
-            cayenchat_irc_core::Event::AvatarMoved { from, to } => listed(from) || listed(to),
-            cayenchat_irc_core::Event::AvatarsReset => chat
+            cayenchat_irc_core::Event::Metadata(
+                cayenchat_irc_core::MetadataEvent::UserAvatar { nickname, .. }
+                | cayenchat_irc_core::MetadataEvent::PeerAvatar { nickname, .. },
+            ) => listed(nickname),
+            cayenchat_irc_core::Event::Metadata(
+                cayenchat_irc_core::MetadataEvent::AvatarMoved { from, to },
+            ) => listed(from) || listed(to),
+            cayenchat_irc_core::Event::Metadata(
+                cayenchat_irc_core::MetadataEvent::AvatarsReset,
+            ) => chat
                 .avatars
                 .pane_has_avatar_sources(avatars::Pane::MemberList),
             _ => false,
@@ -604,6 +610,11 @@ impl ChatWindow {
         (start..end)
             .map(|index| {
                 let member = participants.get(index).cloned().unwrap_or_default();
+                self.avatars.record_nickname(
+                    avatars::Pane::MemberList,
+                    self.state.name_rule(network),
+                    &member.nickname,
+                );
                 let selected =
                     selection.contains(self.state.name_rule(network), conversation, &member);
                 let nickname: SharedString = member.nickname.clone().into();
