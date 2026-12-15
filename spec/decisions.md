@@ -18,7 +18,7 @@ Use GPUI as the primary desktop UI framework.
 
 Target both macOS and Windows from the beginning. If a required feature exposes a serious platform blocker, document the issue before changing frameworks.
 
-## D125 — Shared presentation model for the WebUI
+## D126 — Shared presentation model for the WebUI
 
 **Status:** Accepted
 
