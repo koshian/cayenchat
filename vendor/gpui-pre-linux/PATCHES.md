@@ -86,10 +86,12 @@ primary selection) are unchanged.
 ## X11 click during XIM composition (CayenChat #1605)
 
 Clicking another control while an XIM composition is active resets the input
-context and unmarks the visible preedit in the text field. Some input methods
+context and unmarks the visible preedit in that window. Some input methods
 then send the reset's empty preedit callbacks followed by a commit containing
-that same text. The X11 client drops only a commit matching the preedit that
-was visible at reset; a new non-empty preedit clears the pending match.
+that same text. The X11 client drops a matching commit only for that window;
+the pending match expires at the next key press, focus-out, or XIM connection
+loss. A new non-empty preedit also clears it. This lets a later key commit the
+same text when the reset ended without a commit.
 
 ## XIM errors by severity (CayenChat #1356, D113)
 
