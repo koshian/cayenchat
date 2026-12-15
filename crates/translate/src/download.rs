@@ -898,7 +898,10 @@ mod tests {
 
     /// A second process of this test binary in the middle of a download into
     /// `directory`: five bytes are in the partial file.
-    struct OtherProcess(Child, Option<std::sync::mpsc::Sender<()>>);
+    struct OtherProcess {
+        child: Option<Child>,
+        finish_response: Option<std::sync::mpsc::Sender<()>>,
+    }
 
     impl OtherProcess {
         fn downloading(directory: &Path) -> Self {
@@ -931,13 +934,27 @@ mod tests {
                 .env(CHILD_DIRECTORY, directory)
                 .env(CHILD_URL, url)
                 .stdin(Stdio::piped())
-                .stdout(Stdio::inherit())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let mut other = OtherProcess(child, Some(finish_response));
+            let mut other = OtherProcess {
+                child: Some(child),
+                finish_response: Some(finish_response),
+            };
             let started = Instant::now();
             while !directory.join("holding").exists() {
-                assert!(other.0.try_wait().unwrap().is_none(), "it ended early");
+                let child = other.child.as_mut().unwrap();
+                if child.try_wait().unwrap().is_some() {
+                    let child = other.child.take().unwrap();
+                    let output = child.wait_with_output().unwrap();
+                    panic!(
+                        "child exited early with {}; stdout: {}; stderr: {}",
+                        output.status,
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr),
+                    );
+                }
                 assert!(started.elapsed() < Duration::from_secs(30));
                 thread::sleep(Duration::from_millis(10));
             }
@@ -946,20 +963,35 @@ mod tests {
 
         /// Lets it finish its download.
         fn finish(mut self) {
-            self.1.take().unwrap().send(()).unwrap();
-            self.0.stdin.take().unwrap().write_all(b"\n").unwrap();
-            let status = self.0.wait().unwrap();
-            assert!(status.success(), "child test process exited with {status}");
+            self.finish_response.take().unwrap().send(()).unwrap();
+            self.child
+                .as_mut()
+                .unwrap()
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"\n")
+                .unwrap();
+            let output = self.child.take().unwrap().wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "child test process exited with {}; stdout: {}; stderr: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
         }
     }
 
     impl Drop for OtherProcess {
         fn drop(&mut self) {
-            if let Some(finish_response) = self.1.take() {
+            if let Some(finish_response) = self.finish_response.take() {
                 let _ = finish_response.send(());
             }
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            if let Some(child) = &mut self.child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 
