@@ -149,10 +149,10 @@ impl Echoes {
             .is_some_and(|p| now.duration_since(p.sent) >= PENDING_TTL)
         {
             let pending = self.pending.pop_front().expect("front exists");
-            events.push(Event::OutgoingFailed {
+            events.push(Event::Message(crate::MessageEvent::OutgoingFailed {
                 local_id: pending.local_id,
                 reason: "The server did not confirm the message.".into(),
-            });
+            }));
         }
         events
     }
@@ -163,9 +163,11 @@ impl Echoes {
         self.batches.clear();
         self.pending
             .drain(..)
-            .map(|pending| Event::OutgoingFailed {
-                local_id: pending.local_id,
-                reason: "The server stopped confirming messages.".into(),
+            .map(|pending| {
+                Event::Message(crate::MessageEvent::OutgoingFailed {
+                    local_id: pending.local_id,
+                    reason: "The server stopped confirming messages.".into(),
+                })
             })
             .collect()
     }
@@ -195,13 +197,13 @@ impl Echoes {
             ),
             _ => (None, None, None, None),
         };
-        Event::OutgoingConfirmed {
+        Event::Message(crate::MessageEvent::OutgoingConfirmed {
             local_id: pending.local_id,
             text,
             action,
             msgid,
             server_time,
-        }
+        })
     }
 
     /// Looks at an incoming line. `Some` means it belonged to a message we
@@ -275,19 +277,19 @@ impl Echoes {
                 }
                 IrcCommand::Raw(verb, args) if verb.eq_ignore_ascii_case("FAIL") => {
                     if let Some(pending) = self.take_labeled(&label) {
-                        events.push(Event::OutgoingFailed {
+                        events.push(Event::Message(crate::MessageEvent::OutgoingFailed {
                             local_id: pending.local_id,
                             reason: args.last().cloned().unwrap_or_default(),
-                        });
+                        }));
                         return Some(events);
                     }
                 }
                 IrcCommand::Response(response, args) if is_error(response) => {
                     if let Some(pending) = self.take_labeled(&label) {
-                        events.push(Event::OutgoingFailed {
+                        events.push(Event::Message(crate::MessageEvent::OutgoingFailed {
                             local_id: pending.local_id,
                             reason: args.last().cloned().unwrap_or_default(),
-                        });
+                        }));
                         return Some(events);
                     }
                 }
@@ -354,17 +356,19 @@ mod tests {
             .expect("belongs to a sent message")
             .into_iter()
             .map(|event| match event {
-                Event::OutgoingConfirmed {
+                Event::Message(crate::MessageEvent::OutgoingConfirmed {
                     local_id,
                     text,
                     msgid,
                     ..
-                } => format!(
+                }) => format!(
                     "{local_id} ok {} {}",
                     text.unwrap_or_else(|| "=".into()),
                     msgid.unwrap_or_default()
                 ),
-                Event::OutgoingFailed { local_id, reason } => format!("{local_id} failed {reason}"),
+                Event::Message(crate::MessageEvent::OutgoingFailed { local_id, reason }) => {
+                    format!("{local_id} failed {reason}")
+                }
                 other => panic!("{other:?}"),
             })
             .collect()
@@ -400,7 +404,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             events.as_slice(),
-            [Event::OutgoingConfirmed { text: None, action: Some(action), .. }] if action == "dances"
+            [Event::Message(crate::MessageEvent::OutgoingConfirmed { text: None, action: Some(action), .. })] if action == "dances"
         ));
     }
 
@@ -417,11 +421,11 @@ mod tests {
             .unwrap();
         assert!(matches!(
             events.as_slice(),
-            [Event::OutgoingConfirmed {
+            [Event::Message(crate::MessageEvent::OutgoingConfirmed {
                 text: None,
                 action: None,
                 ..
-            }]
+            })]
         ));
     }
 

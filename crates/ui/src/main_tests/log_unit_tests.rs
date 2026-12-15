@@ -24,13 +24,13 @@ fn open_channel<'a>(
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::ChannelMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
                     channel: "#a".into(),
                     sender: "bob".into(),
                     text: text.into(),
@@ -39,7 +39,7 @@ fn open_channel<'a>(
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
+                }),
             ],
             Worker::Running,
             cx,

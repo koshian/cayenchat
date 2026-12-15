@@ -124,7 +124,7 @@ pub struct HistoryResume {
     pub after: MessageReference,
 }
 
-/// How an older-page request ended ([`crate::Event::OlderChannelHistory`]).
+/// How an older-page request ended ([`crate::HistoryEvent::OlderChannelHistory`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OlderHistoryStatus {
     /// Lines arrived and the server did not say they were the oldest.

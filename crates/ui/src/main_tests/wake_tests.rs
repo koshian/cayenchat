@@ -147,8 +147,12 @@ fn a_wake_checks_only_live_connections_and_reconnects_the_silent_one(cx: &mut Te
                 .and_then(Connection::try_recv)
             {
                 match event {
-                    Event::Disconnected(_) => seen.push((network, false)),
-                    Event::Registered { .. } => seen.push((network, true)),
+                    Event::Connection(cayenchat_irc_core::ConnectionEvent::Disconnected(_)) => {
+                        seen.push((network, false))
+                    }
+                    Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
+                        ..
+                    }) => seen.push((network, true)),
                     _ => {}
                 }
                 batch.push(event);
@@ -315,8 +319,13 @@ fn sleep_quits_the_live_servers_and_the_wake_reconnects_only_those(cx: &mut Test
                 .and_then(Connection::try_recv)
             {
                 match event {
-                    Event::Registered { .. } => registered += 1,
-                    Event::Closed(_) | Event::Disconnected(_) => closed.push(network),
+                    Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
+                        ..
+                    }) => registered += 1,
+                    Event::Connection(cayenchat_irc_core::ConnectionEvent::Closed(_))
+                    | Event::Connection(cayenchat_irc_core::ConnectionEvent::Disconnected(_)) => {
+                        closed.push(network)
+                    }
                     _ => {}
                 }
                 batch.push(event);
@@ -624,7 +633,11 @@ fn sleep_holds_back_a_retry_that_is_reading_passwords(cx: &mut TestAppContext) {
             .and_then(|session| session.irc.as_mut())
             .and_then(Connection::try_recv)
         {
-            if matches!(event, Event::Registered { .. }) && !dropped {
+            if matches!(
+                event,
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered { .. })
+            ) && !dropped
+            {
                 drop_link.send(()).unwrap();
                 dropped = true;
             }
