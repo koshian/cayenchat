@@ -54,6 +54,7 @@ enum MemberMenuChoice {
 pub(crate) struct MemberList {
     chat: WeakEntity<ChatWindow>,
     pub(crate) scroll: UniformListScrollHandle,
+    avatar_visible_start: usize,
     /// Members chosen in the list of the selected channel.
     pub(crate) selection: MemberSelection,
     pub(crate) selection_revision: u64,
@@ -141,6 +142,7 @@ impl MemberList {
         Self {
             chat: chat.downgrade(),
             scroll: UniformListScrollHandle::new(),
+            avatar_visible_start: 0,
             selection: MemberSelection::default(),
             selection_revision: 0,
             avatar_revision: 0,
@@ -258,9 +260,20 @@ impl MemberList {
     ) -> Vec<AnyElement> {
         let selection = &self.selection;
         let member_menu_open = self.menu.is_some();
+        // UniformList builds row 0 for measurement even when it is scrolled
+        // offscreen; only that measurement pass should be ignored.
+        let track_avatar_inputs =
+            !(range.start == 0 && range.end == 1 && self.avatar_visible_start > 0);
         self.chat
             .update(cx, |chat, cx| {
-                chat.render_member_rows(selection, member_menu_open, range, window, cx)
+                chat.render_member_rows(
+                    selection,
+                    member_menu_open,
+                    range,
+                    track_avatar_inputs,
+                    window,
+                    cx,
+                )
             })
             .unwrap_or_default()
     }
@@ -273,6 +286,7 @@ impl Render for MemberList {
         };
         #[cfg(test)]
         chat.update(cx, |chat, _| chat.pane_renders += 1);
+        self.avatar_visible_start = self.scroll.0.borrow().base_handle.logical_scroll_top().0;
         self.drawn = Some(MemberData::of(
             chat.read(cx),
             self.selection_revision,
@@ -593,6 +607,7 @@ impl ChatWindow {
         selection: &MemberSelection,
         member_menu_open: bool,
         range: std::ops::Range<usize>,
+        track_avatar_inputs: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -610,11 +625,13 @@ impl ChatWindow {
         (start..end)
             .map(|index| {
                 let member = participants.get(index).cloned().unwrap_or_default();
-                self.avatars.record_nickname(
-                    avatars::Pane::MemberList,
-                    self.state.name_rule(network),
-                    &member.nickname,
-                );
+                if track_avatar_inputs {
+                    self.avatars.record_nickname(
+                        avatars::Pane::MemberList,
+                        self.state.name_rule(network),
+                        &member.nickname,
+                    );
+                }
                 let selected =
                     selection.contains(self.state.name_rule(network), conversation, &member);
                 let nickname: SharedString = member.nickname.clone().into();
@@ -651,6 +668,7 @@ impl ChatWindow {
                             avatars::Pane::MemberList,
                             avatars::SLOT,
                             window.scale_factor(),
+                            track_avatar_inputs,
                             window,
                             cx,
                         ))

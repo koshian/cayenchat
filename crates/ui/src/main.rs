@@ -7715,6 +7715,7 @@ impl ChatWindow {
         pane: avatars::Pane,
         size: f32,
         scale_factor: f32,
+        track_input: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -7725,17 +7726,21 @@ impl ChatWindow {
             .flex_shrink_0()
             .overflow_hidden();
         let pixels = avatars::pixels_for(size, scale_factor);
-        let shown = match &avatar {
-            Some(avatar) => self.avatars.lookup_pane(pane, avatar, pixels),
-            None => avatars::Shown::None,
+        let shown = match (&avatar, track_input) {
+            (Some(avatar), true) => self.avatars.lookup_pane(pane, avatar, pixels),
+            (Some(_), false) => avatars::Shown::Pending,
+            (None, _) => avatars::Shown::None,
         };
-        if let (Some(avatar), avatars::Shown::Image(image)) = (&avatar, &shown) {
-            self.avatars.record_image(pane, avatar, image);
+        if let (Some(avatar), avatars::Shown::Image(image)) = (&avatar, &shown)
+            && track_input
+        {
+            self.avatars.record_image(pane, avatar, pixels, image);
         }
         if self.avatars.has_released() {
             self.avatars.queue_released(
                 self.channel_log.entity_id(),
                 self.member_list.entity_id(),
+                Some(&mut *window),
                 cx,
             );
             window.request_animation_frame();
@@ -7743,7 +7748,9 @@ impl ChatWindow {
         match shown {
             avatars::Shown::Image(image) => slot.child(img(image).size_full()),
             avatars::Shown::Pending => {
-                self.pump_avatars(cx);
+                if track_input {
+                    self.pump_avatars(cx);
+                }
                 slot
             }
             avatars::Shown::None => {

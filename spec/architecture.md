@@ -3095,9 +3095,10 @@ lines, the server log or the combined log) and member rows get a
 fixed 16×16 slot (below the 20 px line height, so rows keep their height)
 between the time and the nickname, or before the member name. Rows ask for
 their avatar while they are drawn, so only visible rows plus the log's
-400 px overdraw cause requests; a large roster fetches nothing until its
-rows are on screen, and a URL shared by several users is fetched once. A
-loading avatar leaves the slot blank; a missing or failed one shows the
+400 px overdraw cause requests; list row-height measurement does not register
+an avatar input. A large roster fetches nothing until its rows are on screen,
+and a URL shared by several users is fetched once. A loading avatar leaves
+the slot blank; a missing or failed one shows the
 nickname's default avatar (`ui::default_avatar`: the `defaultAvatar.js`
 port, an SVG of 32 px rasterized by GPUI's `img`, kept per look in
 `ui::avatars`, at most 512, cleared when the setting is turned off). With
@@ -3107,7 +3108,12 @@ cancels loads, drops late results (cache generation), releases the
 records and drops the HTTP agent. Released images are removed from the GPU
 atlas after the cached panes that currently show an image have redrawn, since
 a cached pane replays its last paint. Each such pane is notified directly;
-panes that never showed the image do not redraw for its release.
+panes that no longer show the image do not redraw for its release. Atlas
+registration is tracked separately from the image keys in the current cached
+draw, so an image whose row has scrolled away is dropped without waking a
+pane. Fetch completion and retry notifications match both the URL and pixel
+size requested by a drawn row; losing the metadata capability also redraws a
+drawn row whose image is still loading.
 
 `media::policy::avatar_url` separates recognition from safety: an avatar
 URL was supplied as an image, so no file extension is required (unlike

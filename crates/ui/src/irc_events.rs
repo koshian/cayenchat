@@ -279,9 +279,9 @@ impl ChatWindow {
             Event::Metadata(cayenchat_irc_core::MetadataEvent::AvatarMoved { from, to }) => {
                 matches_sender(from) || matches_sender(to)
             }
-            Event::Metadata(cayenchat_irc_core::MetadataEvent::AvatarsReset) => {
-                self.avatars.pane_has_images(avatars::Pane::ChannelLog)
-            }
+            Event::Metadata(cayenchat_irc_core::MetadataEvent::AvatarsReset) => self
+                .avatars
+                .pane_has_avatar_sources(avatars::Pane::ChannelLog),
             _ => false,
         }
     }

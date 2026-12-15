@@ -192,12 +192,14 @@ struct Released {
 pub struct Avatars {
     cache: RefCell<PreviewCache<Arc<RenderImage>, (), Key>>,
     originals: RefCell<Originals>,
-    channel_log_sources: RefCell<HashSet<MediaRef>>,
-    member_list_sources: RefCell<HashSet<MediaRef>>,
+    channel_log_sources: RefCell<HashSet<Key>>,
+    member_list_sources: RefCell<HashSet<Key>>,
     channel_log_nicknames: RefCell<HashSet<String>>,
     member_list_nicknames: RefCell<HashSet<String>>,
-    channel_log_images: RefCell<HashMap<ImageId, MediaRef>>,
-    member_list_images: RefCell<HashMap<ImageId, MediaRef>>,
+    channel_log_images: RefCell<HashMap<ImageId, Key>>,
+    member_list_images: RefCell<HashMap<ImageId, Key>>,
+    channel_log_atlas: RefCell<HashMap<ImageId, Key>>,
+    member_list_atlas: RefCell<HashMap<ImageId, Key>>,
     limits: Limits,
     /// Some server shows avatars in the chat.
     chat_on: bool,
@@ -230,6 +232,8 @@ impl Avatars {
             member_list_nicknames: RefCell::default(),
             channel_log_images: RefCell::default(),
             member_list_images: RefCell::default(),
+            channel_log_atlas: RefCell::default(),
+            member_list_atlas: RefCell::default(),
             // The thumbnail size is set per load, from the key.
             limits: Limits::avatar(ORIGINAL_PIXELS),
             chat_on: false,
@@ -354,16 +358,16 @@ impl Avatars {
         let Some(source) = policy::avatar_url(avatar, ORIGINAL_PIXELS) else {
             return Shown::None;
         };
-        if let Some(pane) = pane {
-            match pane {
-                Pane::ChannelLog => self.channel_log_sources.borrow_mut().insert(source.clone()),
-                Pane::MemberList => self.member_list_sources.borrow_mut().insert(source.clone()),
-            };
-        }
         let key = Key {
             source,
             pixels: pixels.clamp(1, MAX_DEFAULT_PIXELS),
         };
+        if let Some(pane) = pane {
+            match pane {
+                Pane::ChannelLog => self.channel_log_sources.borrow_mut().insert(key.clone()),
+                Pane::MemberList => self.member_list_sources.borrow_mut().insert(key.clone()),
+            };
+        }
         match self.cache.borrow_mut().request(&key, (), Instant::now()) {
             Lookup::Ready(image) => Shown::Image(image.clone()),
             // Avatars show no loading or failure states.
@@ -396,10 +400,12 @@ impl Avatars {
             Pane::ChannelLog => {
                 self.channel_log_sources.borrow_mut().clear();
                 self.channel_log_nicknames.borrow_mut().clear();
+                self.channel_log_images.borrow_mut().clear();
             }
             Pane::MemberList => {
                 self.member_list_sources.borrow_mut().clear();
                 self.member_list_nicknames.borrow_mut().clear();
+                self.member_list_images.borrow_mut().clear();
             }
         }
     }
@@ -437,30 +443,34 @@ impl Avatars {
         }
     }
 
-    /// Whether a pane's last rendered rows contain a texture from this
-    /// cache. This survives a metadata reset until that pane repaints.
-    pub fn pane_has_images(&self, pane: Pane) -> bool {
-        match pane {
-            Pane::ChannelLog => !self.channel_log_images.borrow().is_empty(),
-            Pane::MemberList => !self.member_list_images.borrow().is_empty(),
-        }
-    }
-
-    pub fn record_image(&self, pane: Pane, avatar: &str, image: &RenderImage) {
+    pub fn record_image(&self, pane: Pane, avatar: &str, pixels: u32, image: &RenderImage) {
         let Some(source) = policy::avatar_url(avatar, ORIGINAL_PIXELS) else {
             return;
         };
+        let key = Key {
+            source,
+            pixels: pixels.clamp(1, MAX_DEFAULT_PIXELS),
+        };
         match pane {
-            Pane::ChannelLog => self.channel_log_images.borrow_mut(),
-            Pane::MemberList => self.member_list_images.borrow_mut(),
+            Pane::ChannelLog => {
+                self.channel_log_atlas
+                    .borrow_mut()
+                    .insert(image.id, key.clone());
+                self.channel_log_images.borrow_mut().insert(image.id, key);
+            }
+            Pane::MemberList => {
+                self.member_list_atlas
+                    .borrow_mut()
+                    .insert(image.id, key.clone());
+                self.member_list_images.borrow_mut().insert(image.id, key);
+            }
         }
-        .insert(image.id, source);
     }
 
-    pub fn pane_shows_source(&self, pane: Pane, source: &MediaRef) -> bool {
+    fn pane_shows_key(&self, pane: Pane, key: &Key) -> bool {
         match pane {
-            Pane::ChannelLog => self.channel_log_sources.borrow().contains(source),
-            Pane::MemberList => self.member_list_sources.borrow().contains(source),
+            Pane::ChannelLog => self.channel_log_sources.borrow().contains(key),
+            Pane::MemberList => self.member_list_sources.borrow().contains(key),
         }
     }
 
@@ -476,6 +486,7 @@ impl Avatars {
         self.queue_released(
             chat.channel_log.entity_id(),
             chat.member_list.entity_id(),
+            Some(&mut *window),
             cx,
         );
         let mut released = self.released.borrow_mut();
@@ -501,6 +512,8 @@ impl Avatars {
             // placing it in the chat window's sprite atlas.
             if done && entry.used_by_chat {
                 let _ = window.drop_image(entry.image.clone());
+                self.channel_log_atlas.borrow_mut().remove(&entry.image.id);
+                self.member_list_atlas.borrow_mut().remove(&entry.image.id);
             }
             !done
         });
@@ -520,17 +533,24 @@ impl Avatars {
         &self,
         log: gpui::EntityId,
         members: gpui::EntityId,
+        window: Option<&mut Window>,
         cx: &mut Context<ChatWindow>,
     ) {
+        let mut window = window;
         let mut released = self.released.borrow_mut();
         for (_, image) in self.cache.borrow_mut().take_released() {
             // Atlas ownership outlives the row's visibility. Drop the texture
             // even when its row has since scrolled out of the viewport.
-            let used_by_chat = self.channel_log_images.borrow().contains_key(&image.id)
-                || self.member_list_images.borrow().contains_key(&image.id);
+            let used_by_chat = self.channel_log_atlas.borrow().contains_key(&image.id)
+                || self.member_list_atlas.borrow().contains_key(&image.id);
             let channel_log_pending = self.channel_log_images.borrow().contains_key(&image.id);
             let member_list_pending = self.member_list_images.borrow().contains_key(&image.id);
-            if used_by_chat {
+            if used_by_chat && !channel_log_pending && !member_list_pending {
+                let image_id = image.id;
+                App::drop_image(cx, image, window.as_deref_mut());
+                self.channel_log_atlas.borrow_mut().remove(&image_id);
+                self.member_list_atlas.borrow_mut().remove(&image_id);
+            } else if used_by_chat {
                 // Notify the panes that recorded this image ID. Their next
                 // render acknowledges release even if the row has scrolled
                 // out of view since it was drawn.
@@ -551,19 +571,19 @@ impl Avatars {
         }
     }
 
-    fn pane_needs_release(&self, pane: Pane, source: &MediaRef) -> bool {
-        self.pane_shows_source(pane, source)
+    fn pane_needs_release(&self, pane: Pane, key: &Key) -> bool {
+        self.pane_shows_key(pane, key)
             || match pane {
                 Pane::ChannelLog => self
                     .channel_log_images
                     .borrow()
                     .values()
-                    .any(|shown| shown == source),
+                    .any(|shown| shown == key),
                 Pane::MemberList => self
                     .member_list_images
                     .borrow()
                     .values()
-                    .any(|shown| shown == source),
+                    .any(|shown| shown == key),
             }
     }
     #[cfg(test)]
@@ -604,12 +624,6 @@ impl Avatars {
 }
 
 impl ChatWindow {
-    fn log_uses_avatar_sources(&self, sources: &[MediaRef]) -> bool {
-        sources
-            .iter()
-            .any(|source| self.avatars.pane_shows_source(Pane::ChannelLog, source))
-    }
-
     /// Media loads in flight (avatars and previews).
     pub(crate) fn media_loads(&self) -> usize {
         self.avatars.in_flight() + self.previews.in_flight()
@@ -657,11 +671,9 @@ impl ChatWindow {
         result: Result<(Arc<RenderImage>, usize), LoadError>,
         cx: &mut Context<Self>,
     ) {
-        let source = job.source.source.clone();
-        let member_avatar = self
-            .avatars
-            .pane_shows_source(Pane::MemberList, &job.source.source);
-        self.avatars.originals.get_mut().settle(&job.source.source);
+        let key = job.source.clone();
+        let member_avatar = self.avatars.pane_shows_key(Pane::MemberList, &key);
+        self.avatars.originals.get_mut().settle(&key.source);
         let finished = self
             .avatars
             .cache
@@ -670,6 +682,7 @@ impl ChatWindow {
         self.avatars.queue_released(
             self.channel_log.entity_id(),
             self.member_list.entity_id(),
+            None,
             cx,
         );
         if finished.applied {
@@ -681,20 +694,20 @@ impl ChatWindow {
             if member_avatar {
                 App::notify(cx, self.member_list.entity_id());
             }
-            if self.log_uses_avatar_sources(std::slice::from_ref(&source)) {
+            if self.avatars.pane_shows_key(Pane::ChannelLog, &key) {
                 self.redraw_channel_log(cx);
             }
-            let log_avatar_evicted = finished.evicted.iter().any(|key| {
-                self.avatars
-                    .pane_needs_release(Pane::ChannelLog, &key.source)
-            });
+            let log_avatar_evicted = finished
+                .evicted
+                .iter()
+                .any(|key| self.avatars.pane_needs_release(Pane::ChannelLog, key));
             if log_avatar_evicted {
                 self.redraw_channel_log(cx);
             }
-            let member_avatar_evicted = finished.evicted.iter().any(|key| {
-                self.avatars
-                    .pane_needs_release(Pane::MemberList, &key.source)
-            });
+            let member_avatar_evicted = finished
+                .evicted
+                .iter()
+                .any(|key| self.avatars.pane_needs_release(Pane::MemberList, key));
             if member_avatar_evicted {
                 App::notify(cx, self.member_list.entity_id());
             }
@@ -726,14 +739,15 @@ impl ChatWindow {
                     .cache
                     .borrow()
                     .retryable_sources(Instant::now());
-                let sources: Vec<_> = due_sources.iter().map(|key| key.source.clone()).collect();
-                let log_uses = chat.log_uses_avatar_sources(&sources);
+                let log_uses = due_sources
+                    .iter()
+                    .any(|key| chat.avatars.pane_shows_key(Pane::ChannelLog, key));
                 if log_uses {
                     chat.redraw_channel_log(cx);
                 }
-                let should_retry_members = sources
+                let should_retry_members = due_sources
                     .iter()
-                    .any(|source| chat.avatars.pane_shows_source(Pane::MemberList, source));
+                    .any(|key| chat.avatars.pane_shows_key(Pane::MemberList, key));
                 if should_retry_members {
                     App::notify(cx, chat.member_list.entity_id());
                 }
@@ -1303,6 +1317,97 @@ mod tests {
     }
 
     #[gpui::test]
+    fn resetting_avatars_redraws_a_log_with_a_not_ready_avatar(cx: &mut TestAppContext) {
+        let fetcher = Arc::new(FakeFetcher::default());
+        fetcher
+            .down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let (chat, cx) = open(cx, true, false, &fetcher);
+        events(
+            &chat,
+            cx,
+            vec![
+                avatar("bob", Some("https://avatars.example.com/flaky")),
+                say("bob", "loading avatar"),
+            ],
+        );
+        assert!(chat.read_with(cx, |chat, _| {
+            chat.avatars.channel_log_images.borrow().is_empty()
+                && chat
+                    .avatars
+                    .pane_has_avatar_sources(super::Pane::ChannelLog)
+        }));
+        let renders = chat.read_with(cx, |chat, cx| chat.channel_log.read(cx).renders);
+        events(
+            &chat,
+            cx,
+            vec![cayenchat_irc_core::Event::Metadata(
+                cayenchat_irc_core::MetadataEvent::AvatarsReset,
+            )],
+        );
+        assert!(
+            chat.read_with(cx, |chat, cx| chat.channel_log.read(cx).renders) > renders,
+            "capability loss redraws a row while its image is not ready"
+        );
+    }
+
+    #[gpui::test]
+    fn avatar_notifications_keep_same_url_sizes_separate(cx: &mut TestAppContext) {
+        let fetcher = Arc::new(FakeFetcher::default());
+        let (chat, cx) = open(cx, true, false, &fetcher);
+        chat.update(cx, |chat, _| chat.appearance.reiwa_mode = true);
+        events(
+            &chat,
+            cx,
+            vec![
+                Event::Roster(cayenchat_irc_core::RosterEvent::Names {
+                    channel: "#a".into(),
+                    users: crate::support::members(&["me", "bob"]),
+                }),
+                avatar("bob", Some("https://avatars.example.com/same")),
+                say("bob", "hello"),
+            ],
+        );
+        let source = cayenchat_media::policy::avatar_url(
+            "https://avatars.example.com/same",
+            super::ORIGINAL_PIXELS,
+        )
+        .unwrap();
+        let log_key = super::Key {
+            source: source.clone(),
+            pixels: 32,
+        };
+        let member_key = super::Key { source, pixels: 16 };
+        chat.update(cx, |chat, _| {
+            chat.avatars.begin_pane_render(super::Pane::ChannelLog);
+            chat.avatars.begin_pane_render(super::Pane::MemberList);
+            let _ = chat.avatars.lookup_pane(
+                super::Pane::ChannelLog,
+                "https://avatars.example.com/same",
+                32,
+            );
+            let _ = chat.avatars.lookup_pane(
+                super::Pane::MemberList,
+                "https://avatars.example.com/same",
+                16,
+            );
+            assert!(
+                chat.avatars
+                    .pane_shows_key(super::Pane::ChannelLog, &log_key)
+            );
+            assert!(
+                chat.avatars
+                    .pane_shows_key(super::Pane::MemberList, &member_key)
+            );
+            assert!(
+                !chat
+                    .avatars
+                    .pane_shows_key(super::Pane::MemberList, &log_key)
+            );
+        });
+    }
+
+    #[gpui::test]
     fn resetting_avatars_redraws_a_historical_image_after_nickname_reuse(cx: &mut TestAppContext) {
         let fetcher = Arc::new(FakeFetcher::default());
         let (chat, cx) = open(cx, true, false, &fetcher);
@@ -1335,10 +1440,10 @@ mod tests {
         cx.run_until_parked();
         assert!(chat.read_with(cx, |chat, _| {
             chat.avatars
-                .channel_log_images
+                .channel_log_atlas
                 .borrow()
                 .values()
-                .any(|source| matches!(source, cayenchat_media::MediaRef::Link(url) if url.as_str().contains("/first")))
+                .any(|key| matches!(&key.source, cayenchat_media::MediaRef::Link(url) if url.as_str().contains("/first")))
         }));
         let renders = chat.read_with(cx, |chat, cx| chat.channel_log.read(cx).renders);
         events(
@@ -1359,20 +1464,29 @@ mod tests {
         let fetcher = Arc::new(FakeFetcher::default());
         let (chat, cx) = open(cx, true, false, &fetcher);
         events(&chat, cx, roster(300));
+        chat.update(cx, |chat, cx| {
+            let handle = chat.member_list.read(cx).scroll.0.borrow();
+            let mut offset = handle.base_handle.offset();
+            offset.y = gpui::px(-200. * 22.);
+            handle.base_handle.set_offset(offset);
+            drop(handle);
+            chat.member_list.update(cx, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
         let visible = chat.read_with(cx, |chat, _| {
             chat.avatars.pane_shows_nickname(
                 super::Pane::MemberList,
                 chat.state.name_rule(NetworkId(1)),
-                "user299",
+                "user000",
             )
         });
-        assert!(!visible, "the last roster row is outside the drawn range");
+        assert!(!visible, "the measured first row is outside the viewport");
         let renders = chat.read_with(cx, |chat, _| chat.pane_renders);
         events(
             &chat,
             cx,
             vec![avatar(
-                "user299",
+                "user000",
                 Some("https://avatars.example.com/changed"),
             )],
         );
@@ -1775,7 +1889,11 @@ mod tests {
         )
         .unwrap();
         assert!(chat.read_with(cx, |chat, _| {
-            chat.avatars.channel_log_sources.borrow().contains(&source)
+            chat.avatars
+                .channel_log_sources
+                .borrow()
+                .iter()
+                .any(|key| key.source == source)
         }));
         // The pane still holds its last image, but the state no longer asks
         // for it. Release routing must use the pane's drawn source set.
@@ -1844,34 +1962,53 @@ mod tests {
                 _ => panic!("the visible avatar is ready"),
             }
         });
-        chat.update(cx, |chat, cx| {
-            for index in 0..40 {
-                chat.log_message(
-                    NetworkId(1),
-                    crate::Scope::Channel,
-                    "#a",
-                    "me",
-                    &format!("filler {index}"),
-                    cayenchat_app::Kind::Message,
-                    None,
-                );
-            }
-            cx.notify();
+        events(
+            &chat,
+            cx,
+            (0..300)
+                .map(|index| say("me", &format!("filler {index}")))
+                .collect(),
+        );
+        let selection = chat.read_with(cx, |chat, _| chat.state.selection());
+        let (visible_start, item_count, still_drawn) = chat.read_with(cx, |chat, cx| {
+            (
+                chat.channel_log.read(cx).avatar_visible_start,
+                chat.channel_log.read(cx).lists[&selection]
+                    .state
+                    .item_count(),
+                chat.avatars
+                    .channel_log_images
+                    .borrow()
+                    .contains_key(&image.id),
+            )
         });
-        cx.run_until_parked();
+        assert!(
+            visible_start > 20 && !still_drawn,
+            "{visible_start}, {item_count}, {still_drawn}"
+        );
         let source = cayenchat_media::policy::avatar_url(
             "https://avatars.example.com/alice",
             super::ORIGINAL_PIXELS,
         )
         .unwrap();
-        chat.update(cx, |chat, _| {
+        let log_renders = chat.read_with(cx, |chat, cx| {
+            (
+                chat.channel_log.read(cx).renders,
+                chat.combined_log.read(cx).renders,
+            )
+        });
+        chat.update(cx, |chat, cx| {
             chat.avatars
                 .cache
                 .get_mut()
                 .forget(|key| key.source == source);
+            chat.avatars.queue_released(
+                chat.channel_log.entity_id(),
+                chat.member_list.entity_id(),
+                None,
+                cx,
+            );
         });
-        chat.update(cx, |chat, cx| chat.redraw_channel_log(cx));
-        cx.run_until_parked();
         assert!(
             !cx.cx.update(|app| {
                 app.with_window(chat.entity_id(), |window, _| {
@@ -1880,6 +2017,14 @@ mod tests {
                 .unwrap()
             }),
             "a texture leaves the atlas even after its row scrolls away"
+        );
+        assert_eq!(
+            chat.read_with(cx, |chat, cx| (
+                chat.channel_log.read(cx).renders,
+                chat.combined_log.read(cx).renders,
+            )),
+            log_renders,
+            "releasing an offscreen image does not redraw either log"
         );
         assert_eq!(
             chat.read_with(cx, |chat, _| chat.avatars.waiting_release()),
