@@ -71,8 +71,10 @@ case $run_count in
 esac
 for ((attempt = 1; attempt <= run_count; attempt++)); do
   echo "zed-xim Xvfb run $attempt of $run_count"
+  # These tests share one Xvfb server. Serialize their client connections so
+  # they do not all connect while other tests are generating X11 traffic.
   if ((run_count == 1)); then
-    test_command=(cargo test --locked --features x11rb-client,x11rb-server,xlib-client)
+    test_command=(cargo test --locked --features x11rb-client,x11rb-server,xlib-client -- --test-threads=1)
   else
     if ((attempt == 1)); then
       build_output=$(cargo test --locked --features x11rb-client,x11rb-server,xlib-client --no-run --message-format=json)
@@ -87,7 +89,7 @@ for ((attempt = 1; attempt <= run_count; attempt++)); do
         exit 1
       fi
     fi
-    test_command=("$test_binary")
+    test_command=("$test_binary" --test-threads=1)
   fi
   if ! xvfb-run -a -e "$tmp/xvfb.log" "${test_command[@]}"; then
     cat "$tmp/xvfb.log" >&2
