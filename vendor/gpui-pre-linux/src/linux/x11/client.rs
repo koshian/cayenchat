@@ -1278,7 +1278,7 @@ impl X11Client {
                                 let pre_edit =
                                     state.pre_edit_text.clone().unwrap_or(String::default());
                                 drop(state);
-                                window.handle_ime_preedit(pre_edit);
+                                window.handle_ime_preedit(pre_edit, None);
                                 state = self.0.borrow_mut();
                             }
                             xkbc::Status::Cancelled => {
@@ -1288,7 +1288,7 @@ impl X11Client {
                                     window.handle_ime_commit(pre_edit);
                                 }
                                 if let Some(current_key) = keystroke_underlying_dead_key(keysym) {
-                                    window.handle_ime_preedit(current_key);
+                                    window.handle_ime_preedit(current_key, None);
                                 }
                                 state = self.0.borrow_mut();
                                 compose_state.feed(keysym);
@@ -1621,8 +1621,8 @@ impl X11Client {
             XimCallbackEvent::XimCommitEvent(window, text) => {
                 self.xim_handle_commit(window, text);
             }
-            XimCallbackEvent::XimPreeditEvent(window, text) => {
-                self.xim_handle_preedit(window, text);
+            XimCallbackEvent::XimPreeditEvent(window, text, selected, ended) => {
+                self.xim_handle_preedit(window, text, selected, ended);
             }
         };
     }
@@ -1680,7 +1680,13 @@ impl X11Client {
         Some(())
     }
 
-    fn xim_handle_preedit(&self, window: xproto::Window, text: String) -> Option<()> {
+    fn xim_handle_preedit(
+        &self,
+        window: xproto::Window,
+        text: String,
+        selected: Option<std::ops::Range<usize>>,
+        ended: bool,
+    ) -> Option<()> {
         let Some(window) = self.get_window(window) else {
             log::error!("bug: Failed to get window for XIM preedit");
             return None;
@@ -1690,9 +1696,13 @@ impl X11Client {
         let (mut ximc, xim_handler) = state.take_xim()?;
         reset_commit_on_preedit(&mut state.ignore_reset_commit, &text);
         state.xim_preedit_text.clone_from(&text);
-        state.composing = !text.is_empty();
+        state.composing = !ended && !text.is_empty();
         drop(state);
-        window.handle_ime_preedit(text);
+        if ended {
+            window.handle_ime_delete();
+        } else {
+            window.handle_ime_preedit(text, selected);
+        }
 
         if let Some(scaled_area) = window.get_ime_area() {
             let ic_attributes = xim_handler.spot_ic_attributes(

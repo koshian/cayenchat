@@ -239,7 +239,7 @@ pub fn reconnect<C>(
 
 pub enum XimCallbackEvent {
     XimXEvent(x11rb::protocol::Event),
-    XimPreeditEvent(xproto::Window, String),
+    XimPreeditEvent(xproto::Window, String, Option<std::ops::Range<usize>>, bool),
     XimCommitEvent(xproto::Window, String),
 }
 
@@ -259,6 +259,8 @@ pub struct XimHandler {
     waiting_since: Option<std::time::Instant>,
     pub window: xproto::Window,
     pub last_callback_event: Option<XimCallbackEvent>,
+    preedit_text: String,
+    preedit_feedbacks: Vec<xim::Feedback>,
     /// The input method is open and the style is chosen, so the input context
     /// can be created once a window has the focus (`ClientWindow` needs one).
     ready: bool,
@@ -274,6 +276,8 @@ impl XimHandler {
     /// How long the server may take to answer one step of the handshake, or
     /// `CREATE_IC`, before the connection is given up and made again (#1369).
     pub const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    /// Bound the text and per-character feedback retained for one preedit.
+    pub const MAX_PREEDIT_CHARS: usize = 16_384;
 
     /// Made with the connection, whose handshake has just started.
     pub fn new() -> Self {
@@ -286,6 +290,8 @@ impl XimHandler {
             waiting_since: Some(std::time::Instant::now()),
             window: Default::default(),
             last_callback_event: None,
+            preedit_text: String::new(),
+            preedit_feedbacks: Vec::new(),
             ready: false,
             creating: false,
             focused: false,
@@ -488,6 +494,8 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         _input_context_id: u16,
         text: &str,
     ) -> Result<(), ClientError> {
+        self.preedit_text.clear();
+        self.preedit_feedbacks.clear();
         self.last_callback_event = Some(XimCallbackEvent::XimCommitEvent(
             self.window,
             String::from(text),
@@ -526,24 +534,298 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         _input_method_id: u16,
         _input_context_id: u16,
         _caret: i32,
-        _chg_first: i32,
-        _chg_len: i32,
-        _status: xim::PreeditDrawStatus,
+        chg_first: i32,
+        chg_len: i32,
+        status: xim::PreeditDrawStatus,
         preedit_string: &str,
-        _feedbacks: Vec<xim::Feedback>,
+        feedbacks: Vec<xim::Feedback>,
     ) -> Result<(), ClientError> {
-        // XIMReverse: 1, XIMPrimary: 8, XIMTertiary: 32: selected text
-        // XIMUnderline: 2, XIMSecondary: 16: underlined text
-        // XIMHighlight: 4: normal text
-        // XIMVisibleToForward: 64, XIMVisibleToBackward: 128, XIMVisibleCenter: 256: text align position
-        // XIMPrimary, XIMHighlight, XIMSecondary, XIMTertiary are not specified,
-        // but interchangeable as above
-        // Currently there's no way to support these.
+        if !apply_preedit_draw(
+            &mut self.preedit_text,
+            &mut self.preedit_feedbacks,
+            chg_first,
+            chg_len,
+            status,
+            preedit_string,
+            feedbacks,
+        ) {
+            return Ok(());
+        }
+        let selected = selected_feedback_range(&self.preedit_feedbacks);
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
             self.window,
-            String::from(preedit_string),
+            self.preedit_text.clone(),
+            selected,
+            false,
         ));
         Ok(())
+    }
+
+    fn handle_preedit_start(
+        &mut self,
+        _client: &mut C,
+        _input_method_id: u16,
+        _input_context_id: u16,
+    ) -> Result<(), ClientError> {
+        self.preedit_text.clear();
+        self.preedit_feedbacks.clear();
+        Ok(())
+    }
+
+    fn handle_preedit_done(
+        &mut self,
+        _client: &mut C,
+        _input_method_id: u16,
+        _input_context_id: u16,
+    ) -> Result<(), ClientError> {
+        self.preedit_text.clear();
+        self.preedit_feedbacks.clear();
+        self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
+            self.window,
+            String::new(),
+            None,
+            true,
+        ));
+        Ok(())
+    }
+
+    fn handle_reset_ic(
+        &mut self,
+        _client: &mut C,
+        _input_method_id: u16,
+        _input_context_id: u16,
+        _preedit_text: &str,
+    ) -> Result<(), ClientError> {
+        self.preedit_text.clear();
+        self.preedit_feedbacks.clear();
+        self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
+            self.window,
+            String::new(),
+            None,
+            true,
+        ));
+        Ok(())
+    }
+}
+
+fn apply_preedit_draw(
+    text: &mut String,
+    feedbacks: &mut Vec<xim::Feedback>,
+    chg_first: i32,
+    chg_len: i32,
+    status: xim::PreeditDrawStatus,
+    replacement: &str,
+    replacement_feedbacks: Vec<xim::Feedback>,
+) -> bool {
+    let no_string = status.contains(xim::PreeditDrawStatus::NO_STRING);
+    let no_feedback = status.contains(xim::PreeditDrawStatus::NO_FEEDBACK);
+    let attributes_only = no_string && !no_feedback;
+    if chg_first < 0 || (chg_len < 0 && !attributes_only) {
+        return false;
+    }
+    let start = chg_first as usize;
+    let chars: Vec<_> = text
+        .char_indices()
+        .map(|(byte, _)| byte)
+        .chain([text.len()])
+        .collect();
+    let Some(&byte_start) = chars.get(start) else {
+        return false;
+    };
+    let old_len = if attributes_only { 0 } else { chg_len as usize };
+    let Some(&byte_end) = chars.get(start.saturating_add(old_len)) else {
+        return false;
+    };
+    if !no_string && !no_feedback && replacement_feedbacks.len() != replacement.chars().count() {
+        return false;
+    }
+    let inserted_len = if no_string {
+        if no_feedback {
+            0
+        } else {
+            replacement_feedbacks.len()
+        }
+    } else {
+        replacement.chars().count()
+    };
+    let current_len = chars.len() - 1;
+    let removed_len = if no_string && !no_feedback {
+        inserted_len
+    } else {
+        old_len
+    };
+    if start
+        .checked_add(removed_len)
+        .is_none_or(|end| end > current_len)
+    {
+        return false;
+    }
+    let next_len = current_len - removed_len + inserted_len;
+    if next_len > XimHandler::MAX_PREEDIT_CHARS
+        || (no_string && no_feedback && !replacement_feedbacks.is_empty())
+    {
+        return false;
+    }
+    if !no_string {
+        text.replace_range(byte_start..byte_end, replacement);
+        feedbacks.splice(
+            start..start + old_len,
+            std::iter::repeat(xim::Feedback::empty()).take(inserted_len),
+        );
+        if !no_feedback {
+            feedbacks.splice(start..start + inserted_len, replacement_feedbacks);
+        }
+    } else if no_feedback {
+        text.replace_range(byte_start..byte_end, "");
+        feedbacks.splice(start..start + old_len, std::iter::empty());
+    } else {
+        let Some(end) = start
+            .checked_add(inserted_len)
+            .filter(|&end| end <= feedbacks.len())
+        else {
+            return false;
+        };
+        feedbacks.splice(start..end, replacement_feedbacks);
+    }
+    if feedbacks.len() != text.chars().count() {
+        feedbacks.resize(text.chars().count(), xim::Feedback::empty());
+    }
+    true
+}
+
+fn selected_feedback_range(feedbacks: &[xim::Feedback]) -> Option<std::ops::Range<usize>> {
+    let is_selected = |feedback: &xim::Feedback| {
+        feedback.intersects(xim::Feedback::REVERSE | xim::Feedback::PRIMARY | xim::Feedback::TERTIARY)
+    };
+    let start = feedbacks.iter().position(is_selected)?;
+    let end = start
+        + feedbacks[start..]
+            .iter()
+            .take_while(|feedback| is_selected(feedback))
+            .count();
+    Some(start..end)
+}
+
+#[cfg(test)]
+mod preedit_tests {
+    use super::*;
+
+    #[test]
+    fn preedit_draw_updates_text_and_feedback_ranges_in_characters() {
+        let mut text = String::from("日本語入力");
+        let mut feedbacks = vec![xim::Feedback::UNDERLINE; 5];
+        apply_preedit_draw(
+            &mut text,
+            &mut feedbacks,
+            2,
+            1,
+            xim::PreeditDrawStatus::empty(),
+            "漢字",
+            vec![xim::Feedback::REVERSE; 2],
+        );
+        assert_eq!(text, "日本漢字入力");
+        assert_eq!(selected_feedback_range(&feedbacks), Some(2..4));
+
+        apply_preedit_draw(
+            &mut text,
+            &mut feedbacks,
+            0,
+            4,
+            xim::PreeditDrawStatus::NO_STRING,
+            "",
+            vec![xim::Feedback::REVERSE; 2]
+                .into_iter()
+                .chain([xim::Feedback::UNDERLINE; 2])
+                .collect(),
+        );
+        assert_eq!(text, "日本漢字入力");
+        assert_eq!(selected_feedback_range(&feedbacks), Some(0..2));
+
+        apply_preedit_draw(
+            &mut text,
+            &mut feedbacks,
+            0,
+            3,
+            xim::PreeditDrawStatus::NO_STRING,
+            "",
+            vec![xim::Feedback::REVERSE; 3],
+        );
+        assert_eq!(text, "日本漢字入力");
+        assert_eq!(selected_feedback_range(&feedbacks), Some(0..3));
+    }
+
+    #[test]
+    fn malformed_preedit_range_does_not_change_composition() {
+        let mut text = String::from("かな");
+        let mut feedbacks = vec![xim::Feedback::REVERSE; 2];
+        apply_preedit_draw(
+            &mut text,
+            &mut feedbacks,
+            8,
+            1,
+            xim::PreeditDrawStatus::empty(),
+            "あ",
+            vec![xim::Feedback::UNDERLINE],
+        );
+        assert_eq!(text, "かな");
+        assert_eq!(selected_feedback_range(&feedbacks), Some(0..2));
+    }
+
+    #[test]
+    fn feedback_only_draw_uses_feedback_length_and_deletes_exactly_that_range() {
+        let mut text = String::from("日本語入力");
+        let mut feedbacks = vec![xim::Feedback::UNDERLINE; 5];
+        assert!(apply_preedit_draw(
+            &mut text,
+            &mut feedbacks,
+            2,
+            0,
+            xim::PreeditDrawStatus::NO_STRING,
+            "",
+            vec![xim::Feedback::REVERSE; 2],
+        ));
+        assert_eq!(text, "日本語入力");
+        assert_eq!(selected_feedback_range(&feedbacks), Some(2..4));
+
+        assert!(apply_preedit_draw(
+            &mut text,
+            &mut feedbacks,
+            1,
+            2,
+            xim::PreeditDrawStatus::NO_STRING | xim::PreeditDrawStatus::NO_FEEDBACK,
+            "",
+            vec![],
+        ));
+        assert_eq!(text, "日入力");
+        assert_eq!(feedbacks.len(), 3);
+    }
+
+    #[test]
+    fn oversized_or_malformed_draw_does_not_change_or_emit_preedit() {
+        let mut text = String::from("かな");
+        let mut feedbacks = vec![xim::Feedback::REVERSE; 2];
+        let replacement = "あ".repeat(XimHandler::MAX_PREEDIT_CHARS + 1);
+        assert!(!apply_preedit_draw(
+            &mut text,
+            &mut feedbacks,
+            0,
+            2,
+            xim::PreeditDrawStatus::empty(),
+            &replacement,
+            vec![xim::Feedback::UNDERLINE; replacement.chars().count()],
+        ));
+        assert_eq!(text, "かな");
+        assert_eq!(feedbacks.len(), 2);
+        assert!(!apply_preedit_draw(
+            &mut text,
+            &mut feedbacks,
+            0,
+            0,
+            xim::PreeditDrawStatus::empty(),
+            "あ",
+            vec![],
+        ));
+        assert_eq!(text, "かな");
     }
 }
 

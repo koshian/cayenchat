@@ -1234,14 +1234,26 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn handle_ime_preedit(&self, text: String) {
+    pub fn handle_ime_preedit(&self, text: String, selected: Option<std::ops::Range<usize>>) {
         if self.is_blocked() {
             return;
         }
         let mut state = self.state.borrow_mut();
         if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
-            input_handler.replace_and_mark_text_in_range(None, &text, None);
+            let selected = selected.map(|range| {
+                let to_utf16 = |count: usize| text.chars().take(count).map(char::len_utf16).sum();
+                to_utf16(range.start)..to_utf16(range.end)
+            });
+            if text.is_empty() {
+                if let Some(marked) = input_handler.marked_text_range() {
+                    input_handler.replace_text_in_range(Some(marked), "");
+                }
+                let mut state = self.state.borrow_mut();
+                state.input_handler = Some(input_handler);
+                return;
+            }
+            input_handler.replace_and_mark_text_in_range(None, &text, selected);
             let mut state = self.state.borrow_mut();
             state.input_handler = Some(input_handler);
         }

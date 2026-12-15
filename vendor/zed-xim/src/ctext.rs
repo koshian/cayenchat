@@ -5,7 +5,8 @@
 //! as ASCII followed by a UTF-8 or JIS X 0208 segment, which made the whole
 //! application panic. This decoder tracks the G0 (GL) and G1 (GR) designations
 //! separately, supports ASCII, Latin-1, JIS X 0201 katakana, JIS X 0208 and UTF-8
-//! segments, and never fails: unsupported segments are dropped.
+//! segments, and never fails: unsupported characters become replacement
+//! characters so XIM character offsets remain aligned with the decoded text.
 
 use alloc::string::String;
 
@@ -19,7 +20,8 @@ enum Set {
     Jis,
     Gb,
     Ks,
-    Skip,
+    SkipOne,
+    SkipTwo,
 }
 
 pub(crate) fn decode(bytes: &[u8]) -> String {
@@ -54,14 +56,16 @@ pub(crate) fn decode(bytes: &[u8]) -> String {
                 (b"$(" | b"$", Some(b'B')) => gl = Set::Jis,
                 (b"$(" | b"$", Some(b'A')) => gl = Set::Gb,
                 (b"$(", Some(b'C')) => gl = Set::Ks,
-                (b"$(" | b"$" | b"(", _) => gl = Set::Skip,
+                (b"$(" | b"$", _) => gl = Set::SkipTwo,
+                (b"(", _) => gl = Set::SkipOne,
                 (b")", Some(b'I')) => gr = Set::Kana,
                 (b")", Some(b'B' | b'J')) => gr = Set::Ascii,
                 (b"$)", Some(b'B')) => gr = Set::Jis,
                 (b"$)", Some(b'A')) => gr = Set::Gb,
                 (b"$)", Some(b'C')) => gr = Set::Ks,
                 (b"-", Some(b'A')) => gr = Set::Latin1,
-                (b"$)" | b")" | b"-", _) => gr = Set::Skip,
+                (b"$)", _) => gr = Set::SkipTwo,
+                (b")" | b"-", _) => gr = Set::SkipOne,
                 _ => {}
             }
             continue;
@@ -115,7 +119,17 @@ pub(crate) fn decode(bytes: &[u8]) -> String {
                 }
                 _ => {}
             },
-            Set::Skip => {}
+            Set::SkipOne => out.push('\u{FFFD}'),
+            Set::SkipTwo => {
+                if (0x21..=0x7E).contains(&low)
+                    && bytes.get(i).is_some_and(|second| {
+                        *second != ESC && (0x21..=0x7E).contains(&(*second & 0x7F))
+                    })
+                {
+                    i += 1;
+                }
+                out.push('\u{FFFD}');
+            }
         }
     }
     out
@@ -170,6 +184,28 @@ mod tests {
     fn halfwidth_katakana_and_latin1() {
         assert_eq!(decode(b"\x1b)I\xb1\xb2\xb3"), "ｱｲｳ");
         assert_eq!(decode(b"\x1b$(B\x46\x7c\x1b(B caf\xe9"), "日 café");
+    }
+
+    #[test]
+    fn unsupported_character_preserves_compound_text_character_offset() {
+        // Xlib output for Aąあ, where the Latin-2 character uses an
+        // unsupported designation between ASCII and JIS X 0208.
+        let decoded = decode(b"A\x1b$(D\x24\x22\x1b$(B\x24\x22\x1b(B");
+        assert_eq!(decoded, "A\u{FFFD}あ");
+        assert_eq!(decoded.chars().count(), 3);
+
+        // XIM's subsequent delta still addresses all three source characters.
+        let whole_replacement = decode(b"\x1b%G\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\x1b%@");
+        assert_eq!(whole_replacement, "日本語");
+    }
+
+    #[test]
+    fn unsupported_single_byte_set_preserves_following_characters() {
+        // Xlib output for AąĄあ and Aąxあ. ESC - B designates an
+        // unsupported single-byte GR set (ISO-8859-2).
+        assert_eq!(decode(b"A\x1b-B\xb1\xa1\x1b$(B\x24\x22\x1b(B"), "A��あ");
+        assert_eq!(decode(b"A\x1b-B\xb1x\x1b$(B\x24\x22\x1b(B"), "A�xあ");
+        assert_eq!(decode(b"A\x1b-B\xb1x\x1b(B"), "A�x");
     }
 
     // Sent by IBus with Mozc for "tesutotesuto" (ESC $ ( A, GB2312).
