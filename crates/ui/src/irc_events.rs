@@ -270,19 +270,21 @@ impl ChatWindow {
         }
         let mapping = self.state.name_rule(network);
         let matches_sender = |nickname: &str| {
-            let key = cayenchat_irc_core::text::nickname_key(mapping, nickname);
-            channel.messages.iter().any(|message| {
-                cayenchat_irc_core::text::nickname_key(mapping, &message.sender) == key
-            })
+            self.avatars
+                .pane_shows_nickname(avatars::Pane::ChannelLog, mapping, nickname)
         };
         match event {
             Event::UserAvatar { nickname, .. } | Event::PeerAvatar { nickname, .. } => {
                 matches_sender(nickname)
             }
             Event::AvatarMoved { from, to } => matches_sender(from) || matches_sender(to),
-            Event::AvatarsReset | Event::Disconnected(_) | Event::Closed(_) | Event::Refused(_) => {
-                false
-            }
+            // Reset clears every remembered avatar for this network. Rows
+            // already drawn with an image must repaint even when their
+            // current message nickname no longer has a directory entry.
+            Event::AvatarsReset => self
+                .avatars
+                .pane_has_avatar_sources(avatars::Pane::ChannelLog),
+            Event::Disconnected(_) | Event::Closed(_) | Event::Refused(_) => false,
             _ => false,
         }
     }

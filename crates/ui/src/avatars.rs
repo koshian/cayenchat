@@ -30,7 +30,7 @@ use cayenchat_media::{
     cache::{CacheLimits, Job, Lookup, PreviewCache},
     policy,
 };
-use gpui::{App, Context, RenderImage, Window};
+use gpui::{App, Context, ImageId, RenderImage, Window};
 
 use crate::{ChatWindow, default_avatar};
 
@@ -182,14 +182,11 @@ pub enum Shown {
 
 /// An image that left the cache, awaiting redraws of panes that showed it.
 struct Released {
-    key: Key,
     image: Arc<RenderImage>,
-    routed: bool,
     used_by_chat: bool,
     channel_log_pending: bool,
     member_list_pending: bool,
-    channel_log_notified: bool,
-    member_list_notified: bool,
+    frame_requested: bool,
 }
 
 pub struct Avatars {
@@ -197,6 +194,10 @@ pub struct Avatars {
     originals: RefCell<Originals>,
     channel_log_sources: RefCell<HashSet<MediaRef>>,
     member_list_sources: RefCell<HashSet<MediaRef>>,
+    channel_log_nicknames: RefCell<HashSet<String>>,
+    member_list_nicknames: RefCell<HashSet<String>>,
+    channel_log_images: RefCell<HashMap<ImageId, MediaRef>>,
+    member_list_images: RefCell<HashMap<ImageId, MediaRef>>,
     limits: Limits,
     /// Some server shows avatars in the chat.
     chat_on: bool,
@@ -225,6 +226,10 @@ impl Avatars {
             originals: RefCell::default(),
             channel_log_sources: RefCell::default(),
             member_list_sources: RefCell::default(),
+            channel_log_nicknames: RefCell::default(),
+            member_list_nicknames: RefCell::default(),
+            channel_log_images: RefCell::default(),
+            member_list_images: RefCell::default(),
             // The thumbnail size is set per load, from the key.
             limits: Limits::avatar(ORIGINAL_PIXELS),
             chat_on: false,
@@ -324,16 +329,23 @@ impl Avatars {
         if !self.enabled() {
             return Shown::None;
         }
-        self.lookup_live(avatar, pixels)
+        self.lookup_live(None, avatar, pixels)
+    }
+
+    pub fn lookup_pane(&self, pane: Pane, avatar: &str, pixels: u32) -> Shown {
+        if !self.enabled() {
+            return Shown::None;
+        }
+        self.lookup_live(Some(pane), avatar, pixels)
     }
 
     /// [`Self::lookup`] for the settings icon: needs only the live cache,
     /// not the chat's avatar setting.
     pub fn lookup_icon(&self, avatar: &str, pixels: u32) -> Shown {
-        self.lookup_live(avatar, pixels)
+        self.lookup_live(None, avatar, pixels)
     }
 
-    fn lookup_live(&self, avatar: &str, pixels: u32) -> Shown {
+    fn lookup_live(&self, pane: Option<Pane>, avatar: &str, pixels: u32) -> Shown {
         if self.fetcher.is_none() {
             return Shown::None;
         }
@@ -342,6 +354,12 @@ impl Avatars {
         let Some(source) = policy::avatar_url(avatar, ORIGINAL_PIXELS) else {
             return Shown::None;
         };
+        if let Some(pane) = pane {
+            match pane {
+                Pane::ChannelLog => self.channel_log_sources.borrow_mut().insert(source.clone()),
+                Pane::MemberList => self.member_list_sources.borrow_mut().insert(source.clone()),
+            };
+        }
         let key = Key {
             source,
             pixels: pixels.clamp(1, MAX_DEFAULT_PIXELS),
@@ -375,19 +393,66 @@ impl Avatars {
 
     pub fn begin_pane_render(&self, pane: Pane) {
         match pane {
-            Pane::ChannelLog => self.channel_log_sources.borrow_mut().clear(),
-            Pane::MemberList => self.member_list_sources.borrow_mut().clear(),
+            Pane::ChannelLog => {
+                self.channel_log_sources.borrow_mut().clear();
+                self.channel_log_nicknames.borrow_mut().clear();
+            }
+            Pane::MemberList => {
+                self.member_list_sources.borrow_mut().clear();
+                self.member_list_nicknames.borrow_mut().clear();
+            }
         }
     }
 
-    pub fn record_shown(&self, pane: Pane, avatar: &str) {
+    pub fn record_nickname(
+        &self,
+        pane: Pane,
+        mapping: cayenchat_model::names::NameRule,
+        nick: &str,
+    ) {
+        let key = cayenchat_irc_core::text::nickname_key(mapping, nick);
+        match pane {
+            Pane::ChannelLog => self.channel_log_nicknames.borrow_mut().insert(key),
+            Pane::MemberList => self.member_list_nicknames.borrow_mut().insert(key),
+        };
+    }
+
+    pub fn pane_shows_nickname(
+        &self,
+        pane: Pane,
+        mapping: cayenchat_model::names::NameRule,
+        nick: &str,
+    ) -> bool {
+        let key = cayenchat_irc_core::text::nickname_key(mapping, nick);
+        match pane {
+            Pane::ChannelLog => self.channel_log_nicknames.borrow().contains(&key),
+            Pane::MemberList => self.member_list_nicknames.borrow().contains(&key),
+        }
+    }
+
+    pub fn pane_has_avatar_sources(&self, pane: Pane) -> bool {
+        match pane {
+            Pane::ChannelLog => !self.channel_log_sources.borrow().is_empty(),
+            Pane::MemberList => !self.member_list_sources.borrow().is_empty(),
+        }
+    }
+
+    pub fn record_image(&self, pane: Pane, avatar: &str, image: &RenderImage) {
         let Some(source) = policy::avatar_url(avatar, ORIGINAL_PIXELS) else {
             return;
         };
         match pane {
-            Pane::ChannelLog => self.channel_log_sources.borrow_mut().insert(source),
-            Pane::MemberList => self.member_list_sources.borrow_mut().insert(source),
-        };
+            Pane::ChannelLog => self.channel_log_images.borrow_mut(),
+            Pane::MemberList => self.member_list_images.borrow_mut(),
+        }
+        .insert(image.id, source);
+    }
+
+    pub fn pane_shows_source(&self, pane: Pane, source: &MediaRef) -> bool {
+        match pane {
+            Pane::ChannelLog => self.channel_log_sources.borrow().contains(source),
+            Pane::MemberList => self.member_list_sources.borrow().contains(source),
+        }
     }
 
     /// Frees GPU textures after each pane that displayed the image redraws.
@@ -399,38 +464,30 @@ impl Avatars {
         chat: &ChatWindow,
         cx: &mut Context<ChatWindow>,
     ) {
-        let mut released = self.released.borrow_mut();
-        released.extend(
-            self.cache
-                .borrow_mut()
-                .take_released()
-                .into_iter()
-                .map(|(key, image)| Released {
-                    key,
-                    image,
-                    routed: false,
-                    used_by_chat: false,
-                    channel_log_pending: false,
-                    member_list_pending: false,
-                    channel_log_notified: false,
-                    member_list_notified: false,
-                }),
+        self.queue_released(
+            chat.channel_log.entity_id(),
+            chat.member_list.entity_id(),
+            cx,
         );
+        let mut released = self.released.borrow_mut();
         for entry in released.iter_mut() {
-            if !entry.routed {
-                let source = &entry.key.source;
-                entry.channel_log_pending = self.channel_log_sources.borrow().contains(source);
-                entry.member_list_pending = self.member_list_sources.borrow().contains(source);
-                entry.used_by_chat = entry.channel_log_pending || entry.member_list_pending;
-                entry.routed = true;
-            }
             match pane {
-                Pane::ChannelLog => entry.channel_log_pending = false,
-                Pane::MemberList => entry.member_list_pending = false,
+                Pane::ChannelLog => {
+                    if entry.channel_log_pending {
+                        entry.channel_log_pending = false;
+                        self.channel_log_images.borrow_mut().remove(&entry.image.id);
+                    }
+                }
+                Pane::MemberList => {
+                    if entry.member_list_pending {
+                        entry.member_list_pending = false;
+                        self.member_list_images.borrow_mut().remove(&entry.image.id);
+                    }
+                }
             }
         }
         released.retain(|entry| {
-            let done = entry.routed && !entry.channel_log_pending && !entry.member_list_pending;
+            let done = !entry.channel_log_pending && !entry.member_list_pending;
             // A settings window can hold an image from this cache without
             // placing it in the chat window's sprite atlas.
             if done && entry.used_by_chat {
@@ -438,28 +495,60 @@ impl Avatars {
             }
             !done
         });
-        let wake_log = released.iter_mut().any(|entry| {
-            if entry.channel_log_pending && !entry.channel_log_notified {
-                entry.channel_log_notified = true;
-                true
-            } else {
-                false
+        let mut request_frame = false;
+        for entry in released.iter_mut() {
+            if !entry.frame_requested && (entry.channel_log_pending || entry.member_list_pending) {
+                entry.frame_requested = true;
+                request_frame = true;
             }
-        });
-        let wake_members = released.iter_mut().any(|entry| {
-            if entry.member_list_pending && !entry.member_list_notified {
-                entry.member_list_notified = true;
-                true
-            } else {
-                false
+        }
+        if request_frame {
+            window.request_animation_frame();
+        }
+    }
+
+    pub fn queue_released(
+        &self,
+        log: gpui::EntityId,
+        members: gpui::EntityId,
+        cx: &mut Context<ChatWindow>,
+    ) {
+        let mut released = self.released.borrow_mut();
+        for (_, image) in self.cache.borrow_mut().take_released() {
+            let channel_log_pending = self.channel_log_images.borrow().contains_key(&image.id);
+            let member_list_pending = self.member_list_images.borrow().contains_key(&image.id);
+            if channel_log_pending {
+                App::notify(cx, log);
             }
-        });
-        if wake_log {
-            App::notify(cx, chat.channel_log.entity_id());
+            if member_list_pending {
+                App::notify(cx, members);
+            }
+            if channel_log_pending || member_list_pending {
+                released.push(Released {
+                    image,
+                    used_by_chat: true,
+                    channel_log_pending,
+                    member_list_pending,
+                    frame_requested: false,
+                });
+            }
         }
-        if wake_members {
-            App::notify(cx, chat.member_list.entity_id());
-        }
+    }
+
+    fn pane_needs_release(&self, pane: Pane, source: &MediaRef) -> bool {
+        self.pane_shows_source(pane, source)
+            || match pane {
+                Pane::ChannelLog => self
+                    .channel_log_images
+                    .borrow()
+                    .values()
+                    .any(|shown| shown == source),
+                Pane::MemberList => self
+                    .member_list_images
+                    .borrow()
+                    .values()
+                    .any(|shown| shown == source),
+            }
     }
     #[cfg(test)]
     pub fn use_fetcher(&mut self, fetcher: Arc<dyn Fetcher>) {
@@ -500,29 +589,9 @@ impl Avatars {
 
 impl ChatWindow {
     fn log_uses_avatar_sources(&self, sources: &[MediaRef]) -> bool {
-        let Some(conversation) = self.state.selected_channel() else {
-            return false;
-        };
-        self.avatars_shown(conversation.network)
-            && conversation.messages.iter().any(|message| {
-                self.own_avatar_for(conversation.network, &message.sender)
-                    .unwrap_or_else(|| {
-                        self.state
-                            .avatars()
-                            .for_message(
-                                conversation.network,
-                                &cayenchat_irc_core::text::nickname_key(
-                                    self.state.name_rule(conversation.network),
-                                    &message.sender,
-                                ),
-                                message.sequence,
-                            )
-                            .cloned()
-                    })
-                    .as_deref()
-                    .and_then(|url| policy::avatar_url(url, ORIGINAL_PIXELS))
-                    .is_some_and(|source| sources.contains(&source))
-            })
+        sources
+            .iter()
+            .any(|source| self.avatars.pane_shows_source(Pane::ChannelLog, source))
     }
 
     /// Media loads in flight (avatars and previews).
@@ -573,15 +642,20 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let source = job.source.source.clone();
-        let member_avatar = self.member_list.read_with(cx, |list, _| {
-            list.shows_avatar_source(self, &job.source.source)
-        });
+        let member_avatar = self
+            .avatars
+            .pane_shows_source(Pane::MemberList, &job.source.source);
         self.avatars.originals.get_mut().settle(&job.source.source);
         let finished = self
             .avatars
             .cache
             .get_mut()
             .finish(job, result, Instant::now());
+        self.avatars.queue_released(
+            self.channel_log.entity_id(),
+            self.member_list.entity_id(),
+            cx,
+        );
         if finished.applied {
             // A cached avatar is shown in the channel log and, when one of
             // the selected roster's entries uses it, in that member pane.
@@ -594,16 +668,16 @@ impl ChatWindow {
             if self.log_uses_avatar_sources(std::slice::from_ref(&source)) {
                 self.redraw_channel_log(cx);
             }
-            let log_avatar_evicted = finished
-                .evicted
-                .iter()
-                .any(|key| self.log_uses_avatar_sources(std::slice::from_ref(&key.source)));
+            let log_avatar_evicted = finished.evicted.iter().any(|key| {
+                self.avatars
+                    .pane_needs_release(Pane::ChannelLog, &key.source)
+            });
             if log_avatar_evicted {
                 self.redraw_channel_log(cx);
             }
             let member_avatar_evicted = finished.evicted.iter().any(|key| {
-                self.member_list
-                    .read_with(cx, |list, _| list.shows_avatar_source(self, &key.source))
+                self.avatars
+                    .pane_needs_release(Pane::MemberList, &key.source)
             });
             if member_avatar_evicted {
                 App::notify(cx, self.member_list.entity_id());
@@ -641,11 +715,9 @@ impl ChatWindow {
                 if log_uses {
                     chat.redraw_channel_log(cx);
                 }
-                let should_retry_members = chat.member_list.read_with(cx, |list, _| {
-                    sources
-                        .iter()
-                        .any(|source| list.shows_avatar_source(chat, source))
-                });
+                let should_retry_members = sources
+                    .iter()
+                    .any(|source| chat.avatars.pane_shows_source(Pane::MemberList, source));
                 if should_retry_members {
                     App::notify(cx, chat.member_list.entity_id());
                 }
@@ -1174,6 +1246,64 @@ mod tests {
     }
 
     #[gpui::test]
+    fn resetting_avatars_redraws_a_log_holding_the_old_image(cx: &mut TestAppContext) {
+        let fetcher = Arc::new(FakeFetcher::default());
+        let (chat, cx) = open(cx, true, false, &fetcher);
+        events(
+            &chat,
+            cx,
+            vec![avatar("bob", Some(BOB)), say("bob", "with avatar")],
+        );
+        assert!(chat.read_with(cx, |chat, _| {
+            !chat.avatars.channel_log_images.borrow().is_empty()
+        }));
+        let before = chat.read_with(cx, |chat, cx| {
+            (
+                chat.channel_log.read(cx).renders,
+                chat.combined_log.read(cx).renders,
+            )
+        });
+        events(&chat, cx, vec![Event::AvatarsReset]);
+        let after = chat.read_with(cx, |chat, cx| {
+            (
+                chat.channel_log.read(cx).renders,
+                chat.combined_log.read(cx).renders,
+            )
+        });
+        assert!(after.0 > before.0, "the selected log drops the old avatar");
+        assert_eq!(after.1, before.1, "the combined log has no such message");
+    }
+
+    #[gpui::test]
+    fn avatar_metadata_for_an_offscreen_member_keeps_the_list_cached(cx: &mut TestAppContext) {
+        let fetcher = Arc::new(FakeFetcher::default());
+        let (chat, cx) = open(cx, true, false, &fetcher);
+        events(&chat, cx, roster(300));
+        let visible = chat.read_with(cx, |chat, _| {
+            chat.avatars.pane_shows_nickname(
+                super::Pane::MemberList,
+                chat.state.name_rule(NetworkId(1)),
+                "user299",
+            )
+        });
+        assert!(!visible, "the last roster row is outside the drawn range");
+        let renders = chat.read_with(cx, |chat, _| chat.pane_renders);
+        events(
+            &chat,
+            cx,
+            vec![avatar(
+                "user299",
+                Some("https://avatars.example.com/changed"),
+            )],
+        );
+        assert_eq!(
+            chat.read_with(cx, |chat, _| chat.pane_renders),
+            renders,
+            "offscreen metadata does not notify the member list"
+        );
+    }
+
+    #[gpui::test]
     fn avatars_and_previews_share_the_fetch_limit(cx: &mut TestAppContext) {
         let fetcher = Arc::new(FakeFetcher::default());
         let (chat, cx) = open(cx, true, true, &fetcher);
@@ -1547,6 +1677,18 @@ mod tests {
             chat.read_with(cx, |chat, _| chat.avatars.cache().stats().ready),
             1
         );
+        let image = chat.read_with(cx, |chat, _| {
+            match chat.avatars.lookup("https://avatars.example.com/alice", 32) {
+                super::Shown::Image(image) => image,
+                _ => panic!("the visible avatar is ready"),
+            }
+        });
+        assert!(cx.cx.update(|app| {
+            app.with_window(chat.entity_id(), |window, _| {
+                window.has_image_atlas_entry(&image)
+            })
+            .unwrap()
+        }));
         let source = cayenchat_media::policy::avatar_url(
             "https://avatars.example.com/alice",
             super::ORIGINAL_PIXELS,
@@ -1588,6 +1730,12 @@ mod tests {
             chat.read_with(cx, |chat, _| chat.avatars.waiting_release()),
             0
         );
+        assert!(!cx.cx.update(|app| {
+            app.with_window(chat.entity_id(), |window, _| {
+                window.has_image_atlas_entry(&image)
+            })
+            .unwrap()
+        }));
         let stable = chat.read_with(cx, |chat, _| chat.pane_renders);
         cx.executor()
             .advance_clock(std::time::Duration::from_secs(1));

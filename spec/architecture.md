@@ -644,9 +644,12 @@ of the other conversations, the system lines and the wallpaper picture. So a
 line in another channel or a member list update leaves the channel log as it
 is, and a line in the selected channel leaves the combined log. And
 everything else a row shows asks where it changes, with
-`ChatWindow::redraw_logs` (appearance, servers, removed conversations,
-avatar notifications from a server, even with avatars hidden or an unchanged
-URL) or `redraw_channel_log` (search, translation, avatar pictures). **A new input of
+`ChatWindow::redraw_logs` (appearance, servers, removed conversations) or
+`redraw_channel_log` (search, translation, avatar pictures and avatar
+metadata/reset events affecting displayed rows). Avatar metadata, completion
+and retry are matched against the nicknames and sources requested by rows in
+the last drawn frame, so off-screen history and roster entries do not wake a
+pane. **A new input of
 a log row needs one of the two**, or the row stays stale. A log is leased while
 it builds rows, so nothing reached from there may read or update it through the
 chat window.
@@ -662,11 +665,11 @@ changes. The avatar revision advances only for avatar metadata or reset/move
 events affecting a member in the selected roster; ordinary events do not scan
 or copy the roster's avatar URLs. The router notifies the member list only when
 those inputs change. When an avatar load succeeds or fails, its source is
-matched against the selected roster and the list is notified when it uses the
-image. A retry timer notifies only panes with visible rows for due sources.
-Cache releases retain each image's source and notify only panes currently
-showing it; the texture is dropped after those panes redraw, without waking a
-pane that never held the image.
+matched against sources requested by the last drawn member rows. A retry timer
+notifies only panes with visible rows for due sources.
+Cache releases use the image ID recorded by each pane when it draws the image.
+Only panes that registered that ID are notified, and the atlas entry is dropped
+after those panes redraw, including when the row has since scrolled off screen.
 Applying server settings notifies the list when the selected network's avatar
 setting or displayed saved avatar URL changes. Row listeners call the chat window,
 which then updates the list, because the list cannot be updated while it

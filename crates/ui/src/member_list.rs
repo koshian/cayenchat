@@ -11,10 +11,8 @@
 //! while the window might reach into it: row listeners are plain closures that
 //! call the window, which then updates the list.
 
-use cayenchat_media::{MediaRef, policy};
-
 use super::*;
-use member_selection::{Click, MemberSelection, Participants, Roster};
+use member_selection::{Click, MemberSelection, Participants};
 
 /// The context menu of a right click on a member.
 #[derive(Clone)]
@@ -163,41 +161,6 @@ impl MemberList {
         })
     }
 
-    pub(crate) fn shows_avatar_source(&self, chat: &ChatWindow, source: &MediaRef) -> bool {
-        Self::selected_roster_shows_avatar(chat, source)
-    }
-
-    pub(crate) fn selected_roster_shows_avatar(chat: &ChatWindow, source: &MediaRef) -> bool {
-        let Some(channel) = chat.state.selected_channel() else {
-            return false;
-        };
-        let network = channel.network;
-        if !chat.avatars_shown(network) {
-            return false;
-        }
-        selected_participants(&chat.state).entries().any(|member| {
-            let avatar = chat
-                .own_avatar_for(network, &member.nickname)
-                .unwrap_or_else(|| {
-                    chat.state
-                        .avatars()
-                        .current(
-                            network,
-                            &cayenchat_irc_core::text::nickname_key(
-                                chat.state.name_rule(network),
-                                &member.nickname,
-                            ),
-                        )
-                        .cloned()
-                });
-            avatar
-                .as_deref()
-                .and_then(|url| policy::avatar_url(url, avatars::ORIGINAL_PIXELS))
-                .as_ref()
-                == Some(source)
-        })
-    }
-
     pub(crate) fn avatar_event_affects(
         &self,
         chat: &ChatWindow,
@@ -211,18 +174,17 @@ impl MemberList {
             return false;
         }
         let mapping = chat.state.name_rule(network);
-        let members = selected_participants(&chat.state);
         let listed = |nickname: &str| {
-            let key = cayenchat_irc_core::text::nickname_key(mapping, nickname);
-            members.entries().any(|member| {
-                cayenchat_irc_core::text::nickname_key(mapping, &member.nickname) == key
-            })
+            chat.avatars
+                .pane_shows_nickname(avatars::Pane::MemberList, mapping, nickname)
         };
         match event {
             cayenchat_irc_core::Event::UserAvatar { nickname, .. }
             | cayenchat_irc_core::Event::PeerAvatar { nickname, .. } => listed(nickname),
             cayenchat_irc_core::Event::AvatarMoved { from, to } => listed(from) || listed(to),
-            cayenchat_irc_core::Event::AvatarsReset => members.entries().next().is_some(),
+            cayenchat_irc_core::Event::AvatarsReset => chat
+                .avatars
+                .pane_has_avatar_sources(avatars::Pane::MemberList),
             _ => false,
         }
     }

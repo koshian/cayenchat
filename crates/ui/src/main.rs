@@ -7716,17 +7716,24 @@ impl ChatWindow {
             .flex_shrink_0()
             .overflow_hidden();
         let pixels = avatars::pixels_for(size, scale_factor);
+        if let Some(channel) = self.state.selected_channel() {
+            self.avatars
+                .record_nickname(pane, self.state.name_rule(channel.network), nickname);
+        }
         let shown = match &avatar {
-            Some(avatar) => self.avatars.lookup(avatar, pixels),
+            Some(avatar) => self.avatars.lookup_pane(pane, avatar, pixels),
             None => avatars::Shown::None,
         };
-        if matches!(shown, avatars::Shown::Image(_))
-            && let Some(avatar) = &avatar
-        {
-            self.avatars.record_shown(pane, avatar);
+        if let (Some(avatar), avatars::Shown::Image(image)) = (&avatar, &shown) {
+            self.avatars.record_image(pane, avatar, image);
         }
         if self.avatars.has_released() {
-            self.avatars.release(pane, window, self, cx);
+            self.avatars.queue_released(
+                self.channel_log.entity_id(),
+                self.member_list.entity_id(),
+                cx,
+            );
+            window.request_animation_frame();
         }
         match shown {
             avatars::Shown::Image(image) => slot.child(img(image).size_full()),
