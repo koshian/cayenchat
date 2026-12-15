@@ -765,7 +765,10 @@ impl X11Client {
                 // The connection works once its input context exists; the wait
                 // starts over then, once.
                 if !xim_connected
-                    && state.xim_handler.as_ref().is_some_and(|handler| handler.connected)
+                    && state
+                        .xim_handler
+                        .as_ref()
+                        .is_some_and(|handler| handler.connected)
                 {
                     log::info!("XIM input context created");
                     state.xim_reconnect.succeeded();
@@ -1577,8 +1580,8 @@ impl X11Client {
             XimCallbackEvent::XimCommitEvent(window, text) => {
                 self.xim_handle_commit(window, text);
             }
-            XimCallbackEvent::XimPreeditEvent(window, text, selected) => {
-                self.xim_handle_preedit(window, text, selected);
+            XimCallbackEvent::XimPreeditEvent(window, text, selected, ended) => {
+                self.xim_handle_preedit(window, text, selected, ended);
             }
         };
     }
@@ -1634,6 +1637,7 @@ impl X11Client {
         window: xproto::Window,
         text: String,
         selected: Option<std::ops::Range<usize>>,
+        ended: bool,
     ) -> Option<()> {
         let Some(window) = self.get_window(window) else {
             log::error!("bug: Failed to get window for XIM preedit");
@@ -1642,9 +1646,13 @@ impl X11Client {
 
         let mut state = self.0.borrow_mut();
         let (mut ximc, xim_handler) = state.take_xim()?;
-        state.composing = !text.is_empty();
+        state.composing = !ended && !text.is_empty();
         drop(state);
-        window.handle_ime_preedit(text, selected);
+        if ended {
+            window.handle_ime_preedit(String::new(), None);
+        } else {
+            window.handle_ime_preedit(text, selected);
+        }
 
         if let Some(scaled_area) = window.get_ime_area() {
             let ic_attributes = xim_handler.spot_ic_attributes(

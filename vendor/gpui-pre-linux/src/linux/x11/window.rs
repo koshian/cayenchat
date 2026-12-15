@@ -1245,6 +1245,14 @@ impl X11WindowStatePtr {
                 let to_utf16 = |count: usize| text.chars().take(count).map(char::len_utf16).sum();
                 to_utf16(range.start)..to_utf16(range.end)
             });
+            if text.is_empty() {
+                if let Some(marked) = input_handler.marked_text_range() {
+                    input_handler.replace_text_in_range(Some(marked), "");
+                }
+                let mut state = self.state.borrow_mut();
+                state.input_handler = Some(input_handler);
+                return;
+            }
             input_handler.replace_and_mark_text_in_range(None, &text, selected);
             let mut state = self.state.borrow_mut();
             state.input_handler = Some(input_handler);

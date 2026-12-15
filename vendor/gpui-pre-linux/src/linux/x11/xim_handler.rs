@@ -239,7 +239,7 @@ pub fn reconnect<C>(
 
 pub enum XimCallbackEvent {
     XimXEvent(x11rb::protocol::Event),
-    XimPreeditEvent(xproto::Window, String, Option<std::ops::Range<usize>>),
+    XimPreeditEvent(xproto::Window, String, Option<std::ops::Range<usize>>, bool),
     XimCommitEvent(xproto::Window, String),
 }
 
@@ -276,6 +276,8 @@ impl XimHandler {
     /// How long the server may take to answer one step of the handshake, or
     /// `CREATE_IC`, before the connection is given up and made again (#1369).
     pub const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    /// Bound the text and per-character feedback retained for one preedit.
+    pub const MAX_PREEDIT_CHARS: usize = 16_384;
 
     /// Made with the connection, whose handshake has just started.
     pub fn new() -> Self {
@@ -538,7 +540,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         preedit_string: &str,
         feedbacks: Vec<xim::Feedback>,
     ) -> Result<(), ClientError> {
-        apply_preedit_draw(
+        if !apply_preedit_draw(
             &mut self.preedit_text,
             &mut self.preedit_feedbacks,
             chg_first,
@@ -546,12 +548,15 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
             status,
             preedit_string,
             feedbacks,
-        );
+        ) {
+            return Ok(());
+        }
         let selected = selected_feedback_range(&self.preedit_feedbacks);
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
             self.window,
             self.preedit_text.clone(),
             selected,
+            false,
         ));
         Ok(())
     }
@@ -579,6 +584,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
             self.window,
             String::new(),
             None,
+            true,
         ));
         Ok(())
     }
@@ -596,6 +602,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
             self.window,
             String::new(),
             None,
+            true,
         ));
         Ok(())
     }
@@ -609,32 +616,87 @@ fn apply_preedit_draw(
     status: xim::PreeditDrawStatus,
     replacement: &str,
     replacement_feedbacks: Vec<xim::Feedback>,
-) {
-    if chg_first < 0 || chg_len < 0 {
-        return;
+) -> bool {
+    let no_string = status.contains(xim::PreeditDrawStatus::NO_STRING);
+    let no_feedback = status.contains(xim::PreeditDrawStatus::NO_FEEDBACK);
+    let attributes_only = no_string && !no_feedback;
+    if chg_first < 0 || (chg_len < 0 && !attributes_only) {
+        return false;
     }
     let start = chg_first as usize;
-    let old_len = chg_len as usize;
-    let chars: Vec<_> = text.char_indices().map(|(byte, _)| byte).chain([text.len()]).collect();
-    let Some(&byte_start) = chars.get(start) else { return };
-    let Some(&byte_end) = chars.get(start.saturating_add(old_len)) else { return };
-    let no_string = status.contains(xim::PreeditDrawStatus::NO_STRING);
-    let inserted_len = if no_string { old_len } else { replacement.chars().count() };
+    let chars: Vec<_> = text
+        .char_indices()
+        .map(|(byte, _)| byte)
+        .chain([text.len()])
+        .collect();
+    let Some(&byte_start) = chars.get(start) else {
+        return false;
+    };
+    let old_len = if attributes_only { 0 } else { chg_len as usize };
+    let Some(&byte_end) = chars.get(start.saturating_add(old_len)) else {
+        return false;
+    };
+    if !no_string && !no_feedback && replacement_feedbacks.len() != replacement.chars().count() {
+        return false;
+    }
+    let inserted_len = if no_string {
+        if no_feedback {
+            0
+        } else {
+            replacement_feedbacks.len()
+        }
+    } else {
+        replacement.chars().count()
+    };
+    let current_len = chars.len() - 1;
+    let removed_len = if no_string && !no_feedback {
+        inserted_len
+    } else {
+        old_len
+    };
+    if start
+        .checked_add(removed_len)
+        .is_none_or(|end| end > current_len)
+    {
+        return false;
+    }
+    let next_len = current_len - removed_len + inserted_len;
+    if next_len > XimHandler::MAX_PREEDIT_CHARS
+        || (no_string && no_feedback && !replacement_feedbacks.is_empty())
+    {
+        return false;
+    }
     if !no_string {
         text.replace_range(byte_start..byte_end, replacement);
-        feedbacks.splice(start..start + old_len, std::iter::repeat(xim::Feedback::empty()).take(inserted_len));
-    }
-    if !status.contains(xim::PreeditDrawStatus::NO_FEEDBACK) && replacement_feedbacks.len() == inserted_len {
-        feedbacks.splice(start..start + inserted_len, replacement_feedbacks);
+        feedbacks.splice(
+            start..start + old_len,
+            std::iter::repeat(xim::Feedback::empty()).take(inserted_len),
+        );
+        if !no_feedback {
+            feedbacks.splice(start..start + inserted_len, replacement_feedbacks);
+        }
+    } else if no_feedback {
+        text.replace_range(byte_start..byte_end, "");
+        feedbacks.splice(start..start + old_len, std::iter::empty());
+    } else {
+        let Some(end) = start
+            .checked_add(inserted_len)
+            .filter(|&end| end <= feedbacks.len())
+        else {
+            return false;
+        };
+        feedbacks.splice(start..end, replacement_feedbacks);
     }
     if feedbacks.len() != text.chars().count() {
         feedbacks.resize(text.chars().count(), xim::Feedback::empty());
     }
+    true
 }
 
 fn selected_feedback_range(feedbacks: &[xim::Feedback]) -> Option<std::ops::Range<usize>> {
     let is_selected = |feedback: &xim::Feedback| {
-        feedback.intersects(xim::Feedback::REVERSE | xim::Feedback::PRIMARY | xim::Feedback::TERTIARY)
+        feedback
+            .intersects(xim::Feedback::REVERSE | xim::Feedback::PRIMARY | xim::Feedback::TERTIARY)
     };
     let start = feedbacks.iter().position(is_selected)?;
     let end = start
@@ -708,6 +770,63 @@ mod preedit_tests {
         );
         assert_eq!(text, "かな");
         assert_eq!(selected_feedback_range(&feedbacks), Some(0..2));
+    }
+
+    #[test]
+    fn feedback_only_draw_uses_feedback_length_and_deletes_exactly_that_range() {
+        let mut text = String::from("日本語入力");
+        let mut feedbacks = vec![xim::Feedback::UNDERLINE; 5];
+        assert!(apply_preedit_draw(
+            &mut text,
+            &mut feedbacks,
+            2,
+            0,
+            xim::PreeditDrawStatus::NO_STRING,
+            "",
+            vec![xim::Feedback::REVERSE; 2],
+        ));
+        assert_eq!(text, "日本語入力");
+        assert_eq!(selected_feedback_range(&feedbacks), Some(2..4));
+
+        assert!(apply_preedit_draw(
+            &mut text,
+            &mut feedbacks,
+            1,
+            2,
+            xim::PreeditDrawStatus::NO_STRING | xim::PreeditDrawStatus::NO_FEEDBACK,
+            "",
+            vec![],
+        ));
+        assert_eq!(text, "日入力");
+        assert_eq!(feedbacks.len(), 3);
+    }
+
+    #[test]
+    fn oversized_or_malformed_draw_does_not_change_or_emit_preedit() {
+        let mut text = String::from("かな");
+        let mut feedbacks = vec![xim::Feedback::REVERSE; 2];
+        let replacement = "あ".repeat(XimHandler::MAX_PREEDIT_CHARS + 1);
+        assert!(!apply_preedit_draw(
+            &mut text,
+            &mut feedbacks,
+            0,
+            2,
+            xim::PreeditDrawStatus::empty(),
+            &replacement,
+            vec![xim::Feedback::UNDERLINE; replacement.chars().count()],
+        ));
+        assert_eq!(text, "かな");
+        assert_eq!(feedbacks.len(), 2);
+        assert!(!apply_preedit_draw(
+            &mut text,
+            &mut feedbacks,
+            0,
+            0,
+            xim::PreeditDrawStatus::empty(),
+            "あ",
+            vec![],
+        ));
+        assert_eq!(text, "かな");
     }
 }
 
@@ -866,7 +985,11 @@ mod tests {
         let sent = client.sent.clone();
         let (mut ximc, mut handler) = (Some(client), Some(XimHandler::new()));
         assert!(!stalled_after(BEFORE, &mut ximc, &mut handler));
-        assert!(stalled_after(XimHandler::ANSWER_TIMEOUT, &mut ximc, &mut handler));
+        assert!(stalled_after(
+            XimHandler::ANSWER_TIMEOUT,
+            &mut ximc,
+            &mut handler
+        ));
         assert!(ximc.is_none() && handler.is_none());
         assert!(sent.borrow().is_empty());
 
@@ -877,7 +1000,11 @@ mod tests {
         ClientHandler::<Recording>::handle_connect(&mut open, &mut client).unwrap();
         let (mut ximc, mut handler) = (Some(client), Some(open));
         assert!(!stalled_after(BEFORE, &mut ximc, &mut handler));
-        assert!(stalled_after(XimHandler::ANSWER_TIMEOUT, &mut ximc, &mut handler));
+        assert!(stalled_after(
+            XimHandler::ANSWER_TIMEOUT,
+            &mut ximc,
+            &mut handler
+        ));
         assert_eq!(*sent.borrow(), ["Open", "Disconnect"]);
     }
 
@@ -889,7 +1016,11 @@ mod tests {
         handshake(&mut handler, &mut client);
         // Ready and nobody focused: nothing is awaited.
         let (mut ximc, mut held) = (Some(client), Some(handler));
-        assert!(!stalled_after(XimHandler::ANSWER_TIMEOUT * 100, &mut ximc, &mut held));
+        assert!(!stalled_after(
+            XimHandler::ANSWER_TIMEOUT * 100,
+            &mut ximc,
+            &mut held
+        ));
         let (mut client, mut handler) = (ximc.unwrap(), held.unwrap());
 
         handler.window = 10;
@@ -904,7 +1035,11 @@ mod tests {
             ["Open", "GetImValues", "CreateIc", "SetIcFocus"]
         );
         let (mut ximc, mut held) = (Some(client), Some(handler));
-        assert!(!stalled_after(XimHandler::ANSWER_TIMEOUT * 100, &mut ximc, &mut held));
+        assert!(!stalled_after(
+            XimHandler::ANSWER_TIMEOUT * 100,
+            &mut ximc,
+            &mut held
+        ));
         assert!(ximc.is_some() && held.is_some());
     }
 
@@ -926,7 +1061,11 @@ mod tests {
         let (mut ximc, mut handler, _) = creating();
         long_ago(handler.as_mut().unwrap());
         handler.as_mut().unwrap().heard_from_server();
-        assert!(stalled_after(std::time::Duration::ZERO, &mut ximc, &mut handler));
+        assert!(stalled_after(
+            std::time::Duration::ZERO,
+            &mut ximc,
+            &mut handler
+        ));
 
         // Nothing awaited stays so.
         let mut client = Recording::default();
@@ -951,31 +1090,51 @@ mod tests {
 
     /// After giving up, the wait of #1358 passes and a new connection makes
     /// its own single input context.
-    fn reconnects_with_one_new_context(ximc: &mut Option<Recording>, handler: &mut Option<XimHandler>) {
+    fn reconnects_with_one_new_context(
+        ximc: &mut Option<Recording>,
+        handler: &mut Option<XimHandler>,
+    ) {
         use std::time::{Duration, Instant};
         let mut retry = XimReconnect::default();
         let now = Instant::now();
         // What `X11Client::xim_given_up` does.
         assert_eq!(retry.failed(now), XimReconnect::FIRST_INTERVAL);
-        assert!(!reconnect(&mut retry, now, ximc, handler, || -> Result<Recording, _> {
-            panic!("connected during the wait")
-        }));
+        assert!(!reconnect(
+            &mut retry,
+            now,
+            ximc,
+            handler,
+            || -> Result<Recording, _> { panic!("connected during the wait") }
+        ));
         let client = Recording::default();
         let sent = client.sent.clone();
-        assert!(reconnect(&mut retry, now + Duration::from_secs(1), ximc, handler, || Ok(client)));
+        assert!(reconnect(
+            &mut retry,
+            now + Duration::from_secs(1),
+            ximc,
+            handler,
+            || Ok(client)
+        ));
         let (mut client, mut handler) = (ximc.take().unwrap(), handler.take().unwrap());
         handshake(&mut handler, &mut client);
         handler.window = 10;
         handler.focus_in(&mut client, None).unwrap();
         created(&mut handler, &mut client, 2);
-        assert_eq!(sent.borrow().iter().filter(|r| **r == "CreateIc").count(), 1);
+        assert_eq!(
+            sent.borrow().iter().filter(|r| **r == "CreateIc").count(),
+            1
+        );
     }
 
     #[test]
     fn a_creation_without_reply_is_given_up_and_connected_again() {
         let (mut ximc, mut handler, sent) = creating();
         assert!(!stalled_after(BEFORE, &mut ximc, &mut handler));
-        assert!(stalled_after(XimHandler::ANSWER_TIMEOUT, &mut ximc, &mut handler));
+        assert!(stalled_after(
+            XimHandler::ANSWER_TIMEOUT,
+            &mut ximc,
+            &mut handler
+        ));
         assert!(ximc.is_none() && handler.is_none());
         // No second `CREATE_IC` on this connection, and it is let go.
         assert_eq!(*sent.borrow(), ["CreateIc", "Disconnect"]);
@@ -1253,14 +1412,22 @@ mod tests {
         let t1 = start + Duration::from_secs(1);
         assert!(!reconnect(&mut retry, t1, &mut ximc, &mut handler, fail));
         assert_eq!(attempts.get(), 2);
-        assert!(!reconnect(&mut retry, t1 + Duration::from_secs(1), &mut ximc, &mut handler, fail));
+        assert!(!reconnect(
+            &mut retry,
+            t1 + Duration::from_secs(1),
+            &mut ximc,
+            &mut handler,
+            fail
+        ));
         assert_eq!(attempts.get(), 2);
 
         // The server is back: the next try after the wait connects.
         let t2 = t1 + Duration::from_secs(2);
         let client = Recording::default();
         let sent = client.sent.clone();
-        assert!(reconnect(&mut retry, t2, &mut ximc, &mut handler, || Ok(client)));
+        assert!(reconnect(&mut retry, t2, &mut ximc, &mut handler, || Ok(
+            client
+        )));
         let (mut client, mut handler) = (ximc.take().unwrap(), handler.take().unwrap());
         assert!(!handler.connected);
 
@@ -1272,7 +1439,10 @@ mod tests {
         handler.focus_in(&mut client, None).unwrap();
         created(&mut handler, &mut client, 3);
         assert!(handler.connected);
-        assert_eq!(sent.borrow().iter().filter(|r| **r == "CreateIc").count(), 1);
+        assert_eq!(
+            sent.borrow().iter().filter(|r| **r == "CreateIc").count(),
+            1
+        );
         assert_eq!(sent.borrow().last(), Some(&"SetIcFocus"));
 
         // A working connection starts the waits over.
@@ -1286,16 +1456,22 @@ mod tests {
         let mut retry = XimReconnect::default();
         let mut ximc = Some(Recording::default());
         let mut handler = Some(XimHandler::new());
-        let made = reconnect(&mut retry, std::time::Instant::now(), &mut ximc, &mut handler, || {
-            panic!("connected twice")
-        });
+        let made = reconnect(
+            &mut retry,
+            std::time::Instant::now(),
+            &mut ximc,
+            &mut handler,
+            || panic!("connected twice"),
+        );
         assert!(!made);
     }
 
     #[test]
     fn a_connection_given_up_and_made_again_gets_its_own_single_context() {
         let mut state = Composing::new(true);
-        assert!(state.fail(ClientError::from(x11rb::errors::ConnectionError::UnknownError)));
+        assert!(state.fail(ClientError::from(
+            x11rb::errors::ConnectionError::UnknownError
+        )));
         state.assert_given_up();
 
         let mut retry = XimReconnect::default();
@@ -1303,7 +1479,13 @@ mod tests {
         let client = Recording::default();
         let sent = client.sent.clone();
         sent.borrow_mut().clear();
-        assert!(reconnect(&mut retry, now, &mut state.ximc, &mut state.handler, || Ok(client)));
+        assert!(reconnect(
+            &mut retry,
+            now,
+            &mut state.ximc,
+            &mut state.handler,
+            || Ok(client)
+        ));
         let (mut client, mut handler) = (state.ximc.take().unwrap(), state.handler.take().unwrap());
         ClientHandler::<Recording>::handle_open(&mut handler, &mut client, 1).unwrap();
         handler.ready = true;
@@ -1312,7 +1494,10 @@ mod tests {
         created(&mut handler, &mut client, 4);
         handler.focus_out(&mut client, false).unwrap();
         handler.focus_in(&mut client, None).unwrap();
-        assert_eq!(sent.borrow().iter().filter(|r| **r == "CreateIc").count(), 1);
+        assert_eq!(
+            sent.borrow().iter().filter(|r| **r == "CreateIc").count(),
+            1
+        );
     }
 
     impl ClientCore for IdsOnly {
@@ -1387,7 +1572,10 @@ mod tests {
         );
         let with = handler.create_ic_attributes(&client(), Some(xim::Point { x: 1, y: 2 }));
         assert_eq!(style_of(&with), 0x0402);
-        assert_eq!(ids(&with).last(), Some(&id(AttributeName::PreeditAttributes)));
+        assert_eq!(
+            ids(&with).last(),
+            Some(&id(AttributeName::PreeditAttributes))
+        );
     }
 
     #[test]
