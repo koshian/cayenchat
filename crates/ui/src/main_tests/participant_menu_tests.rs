@@ -25,9 +25,11 @@ fn right_click_on_self_closes_the_peer_menu(cx: &mut TestAppContext) {
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             network,
-            vec![Event::Registered {
-                nickname: "alice".into(),
-            }],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Registered {
+                    nickname: "alice".into(),
+                },
+            )],
             Worker::Running,
             cx,
         );

@@ -9,9 +9,9 @@ fn install_globals(cx: &mut TestAppContext) {
 }
 
 fn joined(channel: &str) -> Event {
-    Event::Joined {
+    Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
         channel: channel.into(),
-    }
+    })
 }
 
 fn events(
@@ -79,16 +79,18 @@ fn a_refused_join_keeps_the_view(cx: &mut TestAppContext) {
         &chat,
         cx,
         NetworkId(1),
-        vec![Event::ChannelActivity {
-            channel: "#full".into(),
-            actor: String::new(),
-            kind: ChannelActivityKind::JoinFailed {
-                reason: "full".into(),
-                bad_key: false,
-                banned: false,
+        vec![Event::Roster(
+            cayenchat_irc_core::RosterEvent::ChannelActivity {
+                channel: "#full".into(),
+                actor: String::new(),
+                kind: ChannelActivityKind::JoinFailed {
+                    reason: "full".into(),
+                    bad_key: false,
+                    banned: false,
+                },
+                server_time: None,
             },
-            server_time: None,
-        }],
+        )],
     );
     assert_eq!(selected_name(&chat, cx).as_deref(), Some("#a"));
     // A later confirmation (say, an auto-join) no longer selects it.
@@ -133,16 +135,18 @@ fn several_channels_end_on_the_last_one_joined(cx: &mut TestAppContext) {
         &chat,
         cx,
         NetworkId(1),
-        vec![Event::ChannelActivity {
-            channel: "#z".into(),
-            actor: String::new(),
-            kind: ChannelActivityKind::JoinFailed {
-                reason: "banned".into(),
-                bad_key: false,
-                banned: false,
+        vec![Event::Roster(
+            cayenchat_irc_core::RosterEvent::ChannelActivity {
+                channel: "#z".into(),
+                actor: String::new(),
+                kind: ChannelActivityKind::JoinFailed {
+                    reason: "banned".into(),
+                    bad_key: false,
+                    banned: false,
+                },
+                server_time: None,
             },
-            server_time: None,
-        }],
+        )],
     );
     assert_eq!(selected_name(&chat, cx).as_deref(), Some("#y"));
     assert!(chat.update(cx, |chat, _| {
@@ -173,9 +177,11 @@ fn a_reconnect_forgets_the_request(cx: &mut TestAppContext) {
         &chat,
         cx,
         NetworkId(1),
-        vec![Event::Registered {
-            nickname: "me".into(),
-        }],
+        vec![Event::Connection(
+            cayenchat_irc_core::ConnectionEvent::Registered {
+                nickname: "me".into(),
+            },
+        )],
     );
     events(&chat, cx, NetworkId(1), vec![joined("#new")]);
     assert_eq!(selected_name(&chat, cx).as_deref(), Some("#a"));
@@ -205,13 +211,15 @@ fn the_same_channel_name_on_another_network_is_not_confused(cx: &mut TestAppCont
 }
 
 fn replayed(channel: &str) -> Vec<Event> {
-    vec![Event::JoinedReplayed {
-        channel: channel.into(),
-    }]
+    vec![Event::Channel(
+        cayenchat_irc_core::ChannelEvent::JoinedReplayed {
+            channel: channel.into(),
+        },
+    )]
 }
 
 fn refused(channel: &str) -> Event {
-    Event::ChannelActivity {
+    Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
         channel: channel.into(),
         actor: String::new(),
         kind: ChannelActivityKind::JoinFailed {
@@ -220,7 +228,7 @@ fn refused(channel: &str) -> Event {
             banned: false,
         },
         server_time: None,
-    }
+    })
 }
 
 #[gpui::test]

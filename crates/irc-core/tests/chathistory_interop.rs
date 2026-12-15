@@ -82,9 +82,9 @@ impl Client {
             .unwrap();
         match self.wait(
             "older page",
-            |event| matches!(event, Event::OlderChannelHistory { request: r, .. } if *r == request),
+            |event| matches!(event, Event::History(cayenchat_irc_core::HistoryEvent::OlderChannelHistory { request: r, .. }) if *r == request),
         ) {
-            Event::OlderChannelHistory { status, .. } => {
+            Event::History(cayenchat_irc_core::HistoryEvent::OlderChannelHistory { status, .. }) => {
                 (self.take_lines(channel, Some(request)), status)
             }
             _ => unreachable!(),
@@ -95,11 +95,11 @@ impl Client {
     fn take_lines(&mut self, channel: &str, request: Option<u64>) -> Vec<HistoryMessage> {
         let mut lines = Vec::new();
         self.events.retain(|event| match event {
-            Event::HistoryLine {
+            Event::History(cayenchat_irc_core::HistoryEvent::HistoryLine {
                 channel: c,
                 request: r,
                 message,
-            } if c.eq_ignore_ascii_case(channel) && *r == request => {
+            }) if c.eq_ignore_ascii_case(channel) && *r == request => {
                 lines.push(message.clone());
                 false
             }
@@ -114,9 +114,9 @@ impl Client {
 
     fn history_reply(&mut self, channel: &str) -> (Vec<HistoryMessage>, bool) {
         match self.wait("history reply", |event| {
-            matches!(event, Event::ChannelHistory { channel: c, .. } if c.eq_ignore_ascii_case(channel))
+            matches!(event, Event::History(cayenchat_irc_core::HistoryEvent::ChannelHistory { channel: c, .. }) if c.eq_ignore_ascii_case(channel))
         }) {
-            Event::ChannelHistory { incomplete, .. } => {
+            Event::History(cayenchat_irc_core::HistoryEvent::ChannelHistory { incomplete, .. }) => {
                 (self.take_lines(channel, None), incomplete)
             }
             _ => unreachable!(),
@@ -126,7 +126,12 @@ impl Client {
     fn quit(self) {
         self.connection.disconnect().unwrap();
         let mut client = self;
-        client.wait("disconnect", |event| matches!(event, Event::Closed(_)));
+        client.wait("disconnect", |event| {
+            matches!(
+                event,
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Closed(_))
+            )
+        });
     }
 }
 
@@ -158,7 +163,7 @@ fn recent_channel_history_against_a_real_server() {
         vec![busy.clone(), quiet.clone()],
     );
     client.wait("chathistory negotiated", |event| {
-        matches!(event, Event::Diagnostic { message, .. } if message.contains("draft/chathistory enabled"))
+        matches!(event, Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Diagnostic { message, .. }) if message.contains("draft/chathistory enabled"))
     });
     let busy_history = client.history(&busy);
     assert!(
@@ -201,11 +206,11 @@ fn recent_channel_history_against_a_real_server() {
         .events
         .iter()
         .filter_map(|event| match event {
-            Event::Wire {
+            Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Wire {
                 direction: WireDirection::Sent,
                 line,
                 ..
-            } if line.starts_with("CHATHISTORY") && !line.starts_with("CHATHISTORY TARGETS") => {
+            }) if line.starts_with("CHATHISTORY") && !line.starts_with("CHATHISTORY TARGETS") => {
                 Some(line.clone())
             }
             _ => None,
@@ -221,12 +226,17 @@ fn recent_channel_history_against_a_real_server() {
     // History never arrived as live messages; a new line does.
     peer.send(&format!("PRIVMSG {busy} :live after history"));
     client.wait("live line", |event| {
-        matches!(event, Event::ChannelMessage { text, replayed: false, .. } if text == "live after history")
+        matches!(event, Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage { text, replayed: false, .. }) if text == "live after history")
     });
     let live = client
         .events
         .iter()
-        .filter(|event| matches!(event, Event::ChannelMessage { .. }))
+        .filter(|event| {
+            matches!(
+                event,
+                Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage { .. })
+            )
+        })
         .count();
     assert_eq!(live, 1);
 }
@@ -250,7 +260,10 @@ fn older_channel_history_pages_against_a_real_server() {
 
     let mut client = Client::connect(&host, port, &format!("cp{run}"), vec![channel.clone()]);
     client.wait("history available", |event| {
-        matches!(event, Event::HistoryAvailable(true))
+        matches!(
+            event,
+            Event::History(cayenchat_irc_core::HistoryEvent::HistoryAvailable(true))
+        )
     });
     let recent = client.history(&channel);
     let oldest = recent
@@ -306,11 +319,11 @@ fn older_channel_history_pages_against_a_real_server() {
         .events
         .iter()
         .filter_map(|event| match event {
-            Event::Wire {
+            Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Wire {
                 direction: WireDirection::Sent,
                 line,
                 ..
-            } if line.starts_with("CHATHISTORY BEFORE") => Some(line.clone()),
+            }) if line.starts_with("CHATHISTORY BEFORE") => Some(line.clone()),
             _ => None,
         })
         .collect();
@@ -318,12 +331,10 @@ fn older_channel_history_pages_against_a_real_server() {
     assert!(requests[0].contains(" msgid="), "{requests:?}");
     assert!(requests[1].contains(" timestamp="), "{requests:?}");
     // No history line arrived as live traffic.
-    assert!(
-        !client
-            .events
-            .iter()
-            .any(|event| matches!(event, Event::ChannelMessage { .. }))
-    );
+    assert!(!client.events.iter().any(|event| matches!(
+        event,
+        Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage { .. })
+    )));
 }
 
 #[test]
@@ -341,11 +352,11 @@ fn reconnect_recovers_missed_lines_against_a_real_server() {
     let mut client = Client::connect(&host, port, &nick, vec![channel.clone()]);
     client.history(&channel);
     peer.send(&format!("PRIVMSG {channel} :A before the gap"));
-    let Event::ChannelMessage {
+    let Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
         msgid, server_time, ..
-    } = client.wait(
+    }) = client.wait(
         "A",
-        |event| matches!(event, Event::ChannelMessage { text, .. } if text == "A before the gap"),
+        |event| matches!(event, Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage { text, .. }) if text == "A before the gap"),
     )
     else {
         unreachable!()
@@ -383,21 +394,19 @@ fn reconnect_recovers_missed_lines_against_a_real_server() {
         .collect();
     assert_eq!(texts, ["B in the gap", "C in the gap"]);
     assert!(!incomplete);
-    assert!(
-        client
-            .events
-            .iter()
-            .any(|event| matches!(event, Event::HistoryRequested { resumed: true, .. }))
-    );
+    assert!(client.events.iter().any(|event| matches!(
+        event,
+        Event::History(cayenchat_irc_core::HistoryEvent::HistoryRequested { resumed: true, .. })
+    )));
     let sent: Vec<_> = client
         .events
         .iter()
         .filter_map(|event| match event {
-            Event::Wire {
+            Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Wire {
                 direction: WireDirection::Sent,
                 line,
                 ..
-            } if line.starts_with("CHATHISTORY") && !line.starts_with("CHATHISTORY TARGETS") => {
+            }) if line.starts_with("CHATHISTORY") && !line.starts_with("CHATHISTORY TARGETS") => {
                 Some(line.clone())
             }
             _ => None,
@@ -413,7 +422,7 @@ fn reconnect_recovers_missed_lines_against_a_real_server() {
     // A live line afterwards is live.
     peer.send(&format!("PRIVMSG {channel} :D after"));
     client.wait("D", |event| {
-        matches!(event, Event::ChannelMessage { text, replayed: false, .. } if text == "D after")
+        matches!(event, Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage { text, replayed: false, .. }) if text == "D after")
     });
     client.quit();
 

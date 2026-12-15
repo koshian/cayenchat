@@ -70,7 +70,7 @@
 //! Pictures are tied to a mask, not to presence (D058). CTCP AVATAR is a
 //! stop-gap for servers without metadata, so it is not held to the
 //! occupancy rules metadata follows. A picture learned from a user is
-//! reported as [`Event::PeerAvatar`] (the application keeps it for the
+//! reported as [`Event::Metadata(crate::MetadataEvent::PeerAvatar)`] (the application keeps it for the
 //! name) and remembered in a [`PeerAvatarCache`] under the mask
 //! `nick!user@host`, loosened as `avatar_mask` describes. The cache lives in
 //! memory across connections of a network. Whoever is seen with a
@@ -724,10 +724,10 @@ impl PeerAvatars {
             self.cache
                 .set(&AvatarMask::new(self.casemapping, nick, user, host), None);
             self.set_peer(nick, None);
-            return Some(Event::PeerAvatar {
+            return Some(Event::Metadata(crate::MetadataEvent::PeerAvatar {
                 nickname: nick.to_owned(),
                 url: None,
-            });
+            }));
         }
         let from_metadata = self
             .avatars
@@ -1038,10 +1038,10 @@ impl PeerAvatars {
                         Some(url),
                     );
                 }
-                events.push(Event::PeerAvatar {
+                events.push(Event::Metadata(crate::MetadataEvent::PeerAvatar {
                     nickname: to.to_owned(),
                     url: Some(url.clone()),
-                });
+                }));
             }
             self.avatars.insert(to_key, sources);
         }
@@ -1057,10 +1057,10 @@ impl PeerAvatars {
         if url.is_some() || self.avatars.contains_key(&key) {
             self.track(nickname, |sources| sources.peer = url.clone());
         }
-        Some(Event::PeerAvatar {
+        Some(Event::Metadata(crate::MetadataEvent::PeerAvatar {
             nickname: nickname.to_owned(),
             url,
-        })
+        }))
     }
 
     /// Applies one source's change. A new user beyond the bound is ignored.
@@ -1087,10 +1087,10 @@ impl PeerAvatars {
     pub(crate) fn observe_metadata(&mut self, events: &[Event]) {
         for event in events {
             match event {
-                Event::UserAvatar { nickname, url } => {
+                Event::Metadata(crate::MetadataEvent::UserAvatar { nickname, url }) => {
                     self.track(nickname, |sources| sources.metadata = url.clone());
                 }
-                Event::AvatarsReset => {
+                Event::Metadata(crate::MetadataEvent::AvatarsReset) => {
                     self.avatars.retain(|_, sources| {
                         sources.metadata = None;
                         sources.peer.is_some()
@@ -1170,11 +1170,14 @@ mod tests {
         events
             .iter()
             .map(|event| match event {
-                Event::UserAvatar { nickname, url } | Event::PeerAvatar { nickname, url } => {
+                Event::Metadata(crate::MetadataEvent::UserAvatar { nickname, url })
+                | Event::Metadata(crate::MetadataEvent::PeerAvatar { nickname, url }) => {
                     format!("{nickname}={}", url.as_deref().unwrap_or("-"))
                 }
-                Event::AvatarMoved { from, to } => format!("{from}->{to}"),
-                Event::AvatarsReset => "reset".into(),
+                Event::Metadata(crate::MetadataEvent::AvatarMoved { from, to }) => {
+                    format!("{from}->{to}")
+                }
+                Event::Metadata(crate::MetadataEvent::AvatarsReset) => "reset".into(),
                 other => format!("{other:?}"),
             })
             .collect()
@@ -1349,10 +1352,10 @@ mod tests {
         )
         .unwrap();
         assert!(peers.queue.is_empty());
-        peers.observe_metadata(&[Event::UserAvatar {
+        peers.observe_metadata(&[Event::Metadata(crate::MetadataEvent::UserAvatar {
             nickname: "bob".into(),
             url: Some("https://example.com/bob.png".into()),
-        }]);
+        })]);
         observe(&mut peers, ":bob!u@h PRIVMSG alice :\u{1}AVATAR\u{1}", now).unwrap();
         assert!(peers.queue.is_empty());
         // Channel queries and replayed ones are not asked back either.
@@ -1993,9 +1996,11 @@ mod tests {
     #[test]
     fn metadata_stops_queries_and_peer_pictures_are_reported_apart() {
         let rosters = rosters();
-        let meta = |nick: &str, url: Option<&str>| Event::UserAvatar {
-            nickname: nick.into(),
-            url: url.map(str::to_owned),
+        let meta = |nick: &str, url: Option<&str>| {
+            Event::Metadata(crate::MetadataEvent::UserAvatar {
+                nickname: nick.into(),
+                url: url.map(str::to_owned),
+            })
         };
         let both = |peers: &PeerAvatars, nick: &str| {
             peers
@@ -2018,7 +2023,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(avatars(&handled.events), ["kv=https://peer.example/kv.png"]);
-        assert!(matches!(handled.events[0], Event::PeerAvatar { .. }));
+        assert!(matches!(
+            handled.events[0],
+            Event::Metadata(crate::MetadataEvent::PeerAvatar { .. })
+        ));
         peers.observe_metadata(&[meta("kv", None)]);
         assert_eq!(
             both(&peers, "kv"),
@@ -2037,7 +2045,7 @@ mod tests {
             ))
         );
         // Losing metadata forgets its avatars and keeps ours.
-        peers.observe_metadata(&[Event::AvatarsReset]);
+        peers.observe_metadata(&[Event::Metadata(crate::MetadataEvent::AvatarsReset)]);
         assert_eq!(
             both(&peers, "kv2"),
             Some((None, Some("https://peer.example/kv.png".into())))

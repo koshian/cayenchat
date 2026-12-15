@@ -460,9 +460,9 @@ mod disconnect_tests {
             cx.add_window_view(|window, cx| ChatWindow::with_settings(settings, None, window, cx));
         chat.update(cx, |chat, cx| {
             let events = vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
+                }),
                 ended,
             ];
             chat.handle_events(NetworkId(1), events, Worker::Running, cx);
@@ -474,7 +474,12 @@ mod disconnect_tests {
     #[gpui::test]
     fn a_disconnect_the_user_asked_for_raises_no_notice(cx: &mut TestAppContext) {
         assert_eq!(
-            notices_after(Event::Closed("Disconnected by user.".into()), cx),
+            notices_after(
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Closed(
+                    "Disconnected by user.".into()
+                )),
+                cx
+            ),
             0
         );
     }
@@ -482,7 +487,12 @@ mod disconnect_tests {
     #[gpui::test]
     fn a_lost_connection_raises_no_notice(cx: &mut TestAppContext) {
         assert_eq!(
-            notices_after(Event::Disconnected("Connection reset".into()), cx),
+            notices_after(
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Disconnected(
+                    "Connection reset".into()
+                )),
+                cx
+            ),
             0
         );
     }
@@ -586,6 +596,14 @@ mod disconnect_tests {
 
     #[gpui::test]
     fn a_refused_connection_still_raises_a_notice(cx: &mut TestAppContext) {
-        assert_eq!(notices_after(Event::Refused("SASL failed".into()), cx), 1);
+        assert_eq!(
+            notices_after(
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Refused(
+                    "SASL failed".into()
+                )),
+                cx
+            ),
+            1
+        );
     }
 }

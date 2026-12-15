@@ -93,10 +93,12 @@ fn server_rejections_open_a_dialog_only_as_the_answer_to_the_user(cx: &mut TestA
     });
     cx.run_until_parked();
     let network = chat.read_with(cx, |chat, _| chat.state.networks()[0].id);
-    let reject = |code, command: Option<&str>, reason: &str| Event::CommandRejected {
-        code,
-        command: command.map(str::to_owned),
-        reason: reason.to_owned(),
+    let reject = |code, command: Option<&str>, reason: &str| {
+        Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::CommandRejected {
+            code,
+            command: command.map(str::to_owned),
+            reason: reason.to_owned(),
+        })
     };
 
     // Nothing was sent by the user: only the log (written from the
@@ -169,13 +171,13 @@ fn only_what_the_draft_said_is_answered_by_a_dialog(cx: &mut TestAppContext) {
         chat.handle_events(
             network,
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::PrivateMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage {
                     sender: "bob".into(),
                     text: "hi".into(),
                     notice: false,
@@ -183,16 +185,18 @@ fn only_what_the_draft_said_is_answered_by_a_dialog(cx: &mut TestAppContext) {
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
+                }),
             ],
             super::Worker::Running,
             cx,
         );
     });
-    let reject = |code, command: Option<&str>| Event::CommandRejected {
-        code,
-        command: command.map(str::to_owned),
-        reason: "Refused".to_owned(),
+    let reject = |code, command: Option<&str>| {
+        Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::CommandRejected {
+            code,
+            command: command.map(str::to_owned),
+            reason: "Refused".to_owned(),
+        })
     };
     let select = |cx: &mut gpui::VisualTestContext, private: bool| {
         chat.update(cx, |chat, _| {

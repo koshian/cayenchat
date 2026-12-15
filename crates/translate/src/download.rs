@@ -889,7 +889,8 @@ mod tests {
                 if !held {
                     held = true;
                     fs::write(store.directory().join("holding"), b"").unwrap();
-                    io::stdin().read_line(&mut String::new()).unwrap();
+                    let mut input = String::new();
+                    io::stdin().read_line(&mut input).unwrap();
                 }
             },
         ));

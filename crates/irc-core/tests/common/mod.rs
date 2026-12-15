@@ -128,9 +128,11 @@ impl Client {
                 continue;
             };
             match &event {
-                Event::Wire {
-                    direction, line, ..
-                } => println!(
+                Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Wire {
+                    direction,
+                    line,
+                    ..
+                }) => println!(
                     "cayenchat {} {line}",
                     if *direction == WireDirection::Sent {
                         ">>"
@@ -138,11 +140,19 @@ impl Client {
                         "<<"
                     }
                 ),
-                Event::Diagnostic { message, .. } => println!("cayenchat note {message}"),
+                Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Diagnostic {
+                    message,
+                    ..
+                }) => {
+                    println!("cayenchat note {message}")
+                }
                 other => println!("cayenchat event {other:?}"),
             }
             assert!(
-                !matches!(event, Event::Disconnected(_)),
+                !matches!(
+                    event,
+                    Event::Connection(cayenchat_irc_core::ConnectionEvent::Disconnected(_))
+                ),
                 "CayenChat was disconnected: {event:?}"
             );
             self.events.push(event.clone());

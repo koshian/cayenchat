@@ -245,14 +245,12 @@ impl MetadataState {
     /// Forgets everything; the capability was withdrawn. A request still
     /// waiting for the server fails.
     pub(crate) fn reset(&mut self) -> Vec<Event> {
-        let failed =
-            self.own
-                .take()
-                .and_then(|own| own.request)
-                .map(|request| Event::OwnAvatarFailed {
-                    request,
-                    failure: AvatarRequestFailure::CapabilityLost,
-                });
+        let failed = self.own.take().and_then(|own| own.request).map(|request| {
+            Event::Metadata(crate::MetadataEvent::OwnAvatarFailed {
+                request,
+                failure: AvatarRequestFailure::CapabilityLost,
+            })
+        });
         *self = Self::new(self.utf8);
         failed.into_iter().collect()
     }
@@ -319,10 +317,14 @@ impl MetadataState {
         });
         if self.own.as_ref().is_some_and(|own| own.deadline <= now) {
             match self.own.take().and_then(|own| own.request) {
-                Some(request) => handled.events.push(Event::OwnAvatarFailed {
-                    request,
-                    failure: AvatarRequestFailure::NoReply,
-                }),
+                Some(request) => {
+                    handled
+                        .events
+                        .push(Event::Metadata(crate::MetadataEvent::OwnAvatarFailed {
+                            request,
+                            failure: AvatarRequestFailure::NoReply,
+                        }))
+                }
                 None => handled
                     .notes
                     .push("Server did not answer the query for our own avatar.".into()),
@@ -477,9 +479,12 @@ impl MetadataState {
                 None
             };
             let url = value.and_then(|value| avatar_value(value, self.utf8));
-            return std::iter::once(Event::OwnAvatar { url, request })
-                .chain(self.avatar(current_nick, value))
-                .collect();
+            return std::iter::once(Event::Metadata(crate::MetadataEvent::OwnAvatar {
+                url,
+                request,
+            }))
+            .chain(self.avatar(current_nick, value))
+            .collect();
         }
         if !valid_channel(target) && valid_nickname(target) {
             let key = nickname_key(self.casemapping, target);
@@ -519,10 +524,10 @@ impl MetadataState {
             // Nothing to remove.
             return None;
         }
-        Some(Event::UserAvatar {
+        Some(Event::Metadata(crate::MetadataEvent::UserAvatar {
             nickname: target.to_owned(),
             url,
-        })
+        }))
     }
 
     /// `FAIL METADATA <code> [<params>…] :<description>` (`args` start at
@@ -577,10 +582,10 @@ impl MetadataState {
             };
             if code == "KEY_NOT_SET" && own.removing {
                 // Removing a key that was not set: the goal holds.
-                return std::iter::once(Event::OwnAvatar {
+                return std::iter::once(Event::Metadata(crate::MetadataEvent::OwnAvatar {
                     url: None,
                     request: Some(request),
-                })
+                }))
                 .chain(self.avatar(current_nick, None))
                 .collect();
             }
@@ -594,7 +599,10 @@ impl MetadataState {
                     description: description.to_owned(),
                 }
             };
-            return vec![Event::OwnAvatarFailed { request, failure }];
+            return vec![Event::Metadata(crate::MetadataEvent::OwnAvatarFailed {
+                request,
+                failure,
+            })];
         }
         if target_first && let Some(target) = first {
             let key = nickname_key(self.casemapping, target);
@@ -673,10 +681,12 @@ impl MetadataState {
                 self.rename_lookup(actor, new, now);
                 if self.known.remove(&nickname_key(self.casemapping, actor)) {
                     self.known.insert(nickname_key(self.casemapping, new));
-                    handled.events.push(Event::AvatarMoved {
-                        from: actor.to_owned(),
-                        to: new.clone(),
-                    });
+                    handled
+                        .events
+                        .push(Event::Metadata(crate::MetadataEvent::AvatarMoved {
+                            from: actor.to_owned(),
+                            to: new.clone(),
+                        }));
                     return handled;
                 }
                 // A known avatar under the new name belonged to someone
@@ -693,9 +703,11 @@ impl MetadataState {
         handled.events.extend(
             gone.into_iter()
                 .filter(|nick| self.known.remove(&nickname_key(self.casemapping, nick)))
-                .map(|nickname| Event::UserAvatar {
-                    nickname,
-                    url: None,
+                .map(|nickname| {
+                    Event::Metadata(crate::MetadataEvent::UserAvatar {
+                        nickname,
+                        url: None,
+                    })
                 }),
         );
         handled
@@ -938,7 +950,9 @@ mod tests {
             .events
             .into_iter()
             .map(|event| match event {
-                Event::UserAvatar { nickname, url } => (nickname, url),
+                Event::Metadata(crate::MetadataEvent::UserAvatar { nickname, url }) => {
+                    (nickname, url)
+                }
                 other => panic!("unexpected {other:?}"),
             })
             .collect()
@@ -985,14 +999,14 @@ mod tests {
                 now
             ),
             [
-                Event::OwnAvatar {
+                Event::Metadata(crate::MetadataEvent::OwnAvatar {
                     url: Some("https://example.com/me".into()),
                     request: None
-                },
-                Event::UserAvatar {
+                }),
+                Event::Metadata(crate::MetadataEvent::UserAvatar {
                     nickname: "me".into(),
                     url: Some("https://example.com/me".into())
-                }
+                })
             ]
         );
         assert!(state.reset().is_empty());
@@ -1193,13 +1207,17 @@ mod tests {
     fn publishing_and_removing_follow_the_servers_answers() {
         let now = Instant::now();
         let mut state = ready(now);
-        let own = |url: Option<&str>, request: Option<u64>| Event::OwnAvatar {
-            url: url.map(str::to_owned),
-            request,
+        let own = |url: Option<&str>, request: Option<u64>| {
+            Event::Metadata(crate::MetadataEvent::OwnAvatar {
+                url: url.map(str::to_owned),
+                request,
+            })
         };
-        let mine = |url: Option<&str>| Event::UserAvatar {
-            nickname: "me".into(),
-            url: url.map(str::to_owned),
+        let mine = |url: Option<&str>| {
+            Event::Metadata(crate::MetadataEvent::UserAvatar {
+                nickname: "me".into(),
+                url: url.map(str::to_owned),
+            })
         };
 
         // Confirmed by 761 for our nickname; the server may rewrite it.
@@ -1253,7 +1271,9 @@ mod tests {
     fn rejections_rate_limits_and_timeouts_end_the_request() {
         let now = Instant::now();
         let mut state = ready(now);
-        let failed = |request, failure| Event::OwnAvatarFailed { request, failure };
+        let failed = |request, failure| {
+            Event::Metadata(crate::MetadataEvent::OwnAvatarFailed { request, failure })
+        };
         let url = Some("https://example.com/a.png");
 
         // A warning about another key does not answer our request.
@@ -1354,10 +1374,10 @@ mod tests {
                 ":srv 761 me me avatar * :https://example.com/a.png",
                 now
             )[0],
-            Event::OwnAvatar {
+            Event::Metadata(crate::MetadataEvent::OwnAvatar {
                 url: Some("https://example.com/a.png".into()),
                 request: None
-            },
+            }),
             "stale answer confirms nothing"
         );
 
@@ -1388,10 +1408,10 @@ mod tests {
         ] {
             assert_eq!(
                 observe(&mut state, text, now)[0],
-                Event::OwnAvatar {
+                Event::Metadata(crate::MetadataEvent::OwnAvatar {
                     url: Some("https://example.com/other.png".into()),
                     request: None
-                }
+                })
             );
         }
         assert_eq!(
@@ -1400,10 +1420,10 @@ mod tests {
                 ":srv 761 me me avatar * :https://example.com/mine.png",
                 now
             )[0],
-            Event::OwnAvatar {
+            Event::Metadata(crate::MetadataEvent::OwnAvatar {
                 url: Some("https://example.com/mine.png".into()),
                 request: Some(1)
-            }
+            })
         );
     }
 
@@ -1507,10 +1527,10 @@ mod tests {
                 .events
                 .into_iter()
                 .map(|event| match event {
-                    Event::UserAvatar {
+                    Event::Metadata(crate::MetadataEvent::UserAvatar {
                         nickname,
                         url: None,
-                    } => nickname,
+                    }) => nickname,
                     other => panic!("{other:?}"),
                 })
                 .collect()
@@ -1618,10 +1638,10 @@ mod tests {
                 ":srv 761 me bob avatar * :https://example.com/b",
                 now
             ),
-            [Event::UserAvatar {
+            [Event::Metadata(crate::MetadataEvent::UserAvatar {
                 nickname: "bob".into(),
                 url: Some("https://example.com/b".into())
-            }]
+            })]
         );
         assert_eq!(state.next_deadline(), None, "nothing left to do");
 
@@ -1690,10 +1710,10 @@ mod tests {
                 ":srv 761 me carol2 avatar * :https://example.com/new",
                 t
             ),
-            [Event::UserAvatar {
+            [Event::Metadata(crate::MetadataEvent::UserAvatar {
                 nickname: "carol2".into(),
                 url: Some("https://example.com/new".into())
-            }]
+            })]
         );
     }
 
