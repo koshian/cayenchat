@@ -32,8 +32,10 @@ fn open_chat(
     chat.update(cx, |chat, cx| {
         let events = ["#a", "#b"]
             .into_iter()
-            .map(|channel| Event::Joined {
-                channel: channel.into(),
+            .map(|channel| {
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
+                    channel: channel.into(),
+                })
             })
             .collect();
         chat.handle_events(NetworkId(1), events, Worker::Running, cx);

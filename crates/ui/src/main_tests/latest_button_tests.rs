@@ -37,12 +37,12 @@ fn open_chat(
     });
     chat.update(cx, |chat, cx| {
         let events = vec![
-            Event::Registered {
+            Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                 nickname: "me".into(),
-            },
-            Event::Joined {
+            }),
+            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                 channel: "#a".into(),
-            },
+            }),
         ];
         chat.handle_events(NetworkId(1), events, Worker::Running, cx);
         let first = chat.state.conversations()[0].id;
