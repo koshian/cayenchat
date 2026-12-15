@@ -24,7 +24,7 @@ Target both macOS and Windows from the beginning. If a required feature exposes 
 
 Desktop and WebUI use the same protocol-independent presentation data types and, where practical, the same display logic. Reuse and refine existing `model` / `app` types before introducing parallel WebUI DTOs. The acceptance criterion is actual use by both UIs, reviewable at their call sites; renaming or moving a type alone does not satisfy it.
 
-Keep `AppState` as the host/application coordinator, not a serialized presentation model. Connection profiles, credentials, local paths, handles, IRC session state, and frontend-specific selection/unread state remain structurally outside shared presentation data. IRC adapters translate protocol events into shared `model` / `app` values. Initial state and live updates use the same presentation types; serialization and HTTP remain transport responsibilities. Do not copy/convert the whole state when WebUI is disabled, and preserve desktop memory/performance. See `spec/webui-wasm-research-2026-12-11.md` for the existing-type inventory, call-site investigation, wasm limits, and staged verification criteria.
+Keep `AppState` as the application coordinator, not a serialized presentation model. It currently stores desktop selection and unread state alongside shared values; those interaction values belong to each frontend and are not part of the common display model. Connection profiles, credentials, local paths, handles, IRC session state and other host-only data also remain outside shared presentation data. IRC adapters translate protocol events into shared `model` / `app` values. Initial state and live updates use the same presentation types; serialization and HTTP remain transport responsibilities. Do not copy/convert the whole state when WebUI is disabled, and preserve desktop memory/performance. See `spec/architecture.md`, "Shared presentation state and host boundary", for the concrete implementation order and checks, and `spec/webui-wasm-research-2026-12-11.md` for the existing-type inventory, call-site investigation, wasm limits, and staged verification criteria.
 
 ## D127 — Share GPUI components in a separate UI crate
 
@@ -6525,3 +6525,24 @@ executable, `cayenchat_translate::daemon` what it serves and its client):
   nothing to another user's; the path is not trusted, since a directory above
   it may be somebody else's. The Windows transport already checks the server's
   user.
+# D126 — WebUI とデスクトップの共有表示モデル境界 (#1596)
+
+デスクトップ UI と将来の WebUI は、同じ protocol-independent な
+`model` / `app::AppState` を表示状態の基準にする。初期表示とリアルタイム更新は
+同じ状態モデルを使い、IRC 固有の `irc-core` event は backend adapter が
+`app::events::Event` に変換して `AppState::apply` に渡す。UI ごとに IRC event
+解釈や表示状態を複製しない。
+
+`AppState` は内部 index、pending request、runtime effect を持つため wire schema
+ではない。現在の `AppState` は desktop の選択・未読状態も保持するが、それらは
+frontend ごとの interaction state であり共通表示値ではない。ブラウザ境界が必要と
+する projection は transport の責務とし、credential、filesystem path、native
+window state、attachment bytes、IRC parser / wire type を含めない。ネットワーク接続、
+永続化、credential、file chooser、notification と window/runtime 操作は host 側に
+残す。HTTP 配信、Host / Origin 検証、認証はこの共有モデル境界に含めず、親の通信基盤
+で扱う。
+
+実装順と各段階の確認項目は `spec/architecture.md` の同名節および
+`spec/webui-wasm-research-2026-12-11.md` に記す。共有型の利用に projection は
+必須ではない。現行 GPUI pin では wasm renderer の成立を仮定せず、制約と未検証項目は
+`spec/webui-wasm-research-2026-12-11.md` に従う。

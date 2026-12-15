@@ -45,6 +45,46 @@ crates gets the identifier of its new crate.
 
 ## Responsibilities
 
+### Shared presentation state and host boundary (D126)
+
+`model` owns the protocol-independent values that describe networks,
+conversations, members and retained messages. `app::AppState` coordinates the
+live state built from those values, including connection status, groups,
+history and bounded logs. It also currently stores desktop selection and
+unread state; these are frontend interaction state, not shared display values.
+The desktop starts it with `AppState::with_networks` from configured profiles
+and applies IRC events through `app::events::Event` and `AppState::apply`.
+Desktop and WebUI use the same `model` values and `app::ConnectionStatus` for
+initial display and subsequent updates, while each frontend owns its own
+selection and unread interaction state. A WebUI must not construct a second
+interpretation of IRC events.
+
+The boundary is semantic, not a promise that `AppState` is a wire format.
+Its private indexes, pending requests, desktop selection/unread state, host
+effects and runtime helpers remain internal. A browser-facing projection is
+only a transport concern if one becomes necessary; it explicitly selects
+bounded display data and excludes credentials, filesystem paths, native
+window state, attachment bytes and IRC parser/wire types. `irc-core` remains
+behind a backend adapter that maps protocol events into `app::events::Event`;
+it does not depend on a UI or browser transport. Host-specific operations
+(network connection, persistence, credentials, file selection, notifications
+and window/runtime integration) stay in the host layer.
+
+Implementation follows the issue plan: (1) #1597 refines the smallest
+protocol-independent display values as needed and applies them in the desktop
+renderer; (2) #1598 uses those same values and display logic in WebUI. Both
+stages check concrete call sites for initial display and live updates. The
+desktop stage checks the existing `AppState::with_networks` startup and
+`Event`/`AppState::apply` path with focused model/app/UI checks. The WebUI stage
+checks its browser entry and renderer against the current wasm constraints and
+verifies initial and updated display from the same values. A projection is
+not a prerequisite for sharing these types; if the transport needs one, its
+allowlist, bounds, and omission of host/protocol data are specified and
+verified at that transport boundary. Serving, Host/Origin validation and
+authentication are separate work outside #1597 and #1598. The current GPUI
+pin cannot yet satisfy the wasm renderer check; see
+`spec/webui-wasm-research-2026-12-11.md`.
+
 ### model
 
 Small domain types shared by the application, such as networks, conversations, users, messages, IDs, and connection state.
