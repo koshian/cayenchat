@@ -14,12 +14,12 @@ fn open_chat(cx: &mut TestAppContext) -> (gpui::Entity<ChatWindow>, &mut gpui::V
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,

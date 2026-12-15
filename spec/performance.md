@@ -175,6 +175,14 @@ and 354 / 307 µs respectively. These differences are within the observed
 run-to-run spread. The edit path adds no pane redraw: the existing
 `typing_reuses_panes_and_new_messages_redraw_them` test still passes.
 
+### Grouped IRC events (#264, 2026-12-15)
+
+Three headless release runs of `perf_baseline::perf_baseline` on Linux x86_64
+with `rustc 1.99.1` measured the 256-event batch at 1,788, 1,917 and 1,905 µs
+(median 1,905 µs). The existing baseline records 2,001–2,094 µs for the same
+batch. This shows no event-batch regression; the runs were not paired against
+a fresh build of the parent commit.
+
 ### Scenarios and load
 
 Defaults: 10 channels (`#perf00`–`#perf09`), 50 NAMES entries each, 10 s

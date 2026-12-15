@@ -25,13 +25,17 @@ pub(super) fn open_chat<'a>(
     chat.update(cx, |chat, cx| {
         let joined = channels
             .split(',')
-            .map(|channel| Event::Joined {
-                channel: channel.trim().to_owned(),
+            .map(|channel| {
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
+                    channel: channel.trim().to_owned(),
+                })
             })
             .collect::<Vec<_>>();
-        let mut events = vec![Event::Registered {
-            nickname: "me".into(),
-        }];
+        let mut events = vec![Event::Connection(
+            cayenchat_irc_core::ConnectionEvent::Registered {
+                nickname: "me".into(),
+            },
+        )];
         events.extend(joined);
         chat.handle_events(NetworkId(1), events, Worker::Running, cx);
         let channel = chat.state.conversations()[0].id;

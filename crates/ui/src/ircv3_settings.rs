@@ -1789,8 +1789,10 @@ mod own_avatar_tests {
         config.port = port;
         config.use_tls = false;
         let connection = Connection::connect(config).unwrap();
-        let registered = || Event::Registered {
-            nickname: "me".into(),
+        let registered = || {
+            Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
+                nickname: "me".into(),
+            })
         };
         let unsupported =
             |chat: &Entity<ChatWindow>, cx: &mut VisualTestContext| status(chat, cx).unsupported;
@@ -1806,7 +1808,9 @@ mod own_avatar_tests {
         chat.update(cx, |chat, cx| {
             chat.handle_events(
                 NetworkId(1),
-                vec![Event::MetadataReady],
+                vec![Event::Metadata(
+                    cayenchat_irc_core::MetadataEvent::MetadataReady,
+                )],
                 Worker::Running,
                 cx,
             );
@@ -1888,7 +1892,10 @@ mod own_avatar_tests {
             session.irc = Some(connection);
         });
         pump(&chat, cx, |event| {
-            matches!(event, Event::PrivateMessage { .. })
+            matches!(
+                event,
+                Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage { .. })
+            )
         });
         let answering = |chat: &Entity<ChatWindow>, cx: &mut VisualTestContext| {
             chat.read_with(cx, |chat, _| {
@@ -1921,7 +1928,7 @@ mod own_avatar_tests {
         pump(
             &chat,
             cx,
-            |event| matches!(event, Event::Wire { line, .. } if line.starts_with("NOTICE kv ")),
+            |event| matches!(event, Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Wire { line, .. }) if line.starts_with("NOTICE kv ")),
         );
         // Turning the option off stops answering at once.
         chat.update(cx, |chat, cx| {
@@ -1943,7 +1950,7 @@ mod own_avatar_tests {
         pump(
             &chat,
             cx,
-            |event| matches!(event, Event::PrivateMessage { text, .. } if text == "still there?"),
+            |event| matches!(event, Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage { text, .. }) if text == "still there?"),
         );
         chat.update(cx, |chat, _| {
             chat.sessions.get_mut(&NetworkId(1)).unwrap().close();
@@ -2015,7 +2022,10 @@ mod own_avatar_tests {
             chat.sessions.get_mut(&NetworkId(1)).unwrap().irc = Some(connection);
         });
         pump(&chat, cx, |event| {
-            matches!(event, Event::OwnAvatar { request: None, .. })
+            matches!(
+                event,
+                Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatar { request: None, .. })
+            )
         });
         let ready = status(&chat, cx);
         assert!(ready.can_request, "{ready:?}");
@@ -2047,10 +2057,10 @@ mod own_avatar_tests {
         pump(&chat, cx, |event| {
             matches!(
                 event,
-                Event::OwnAvatar {
+                Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatar {
                     request: Some(_),
                     ..
-                }
+                })
             )
         });
         let published = status(&chat, cx);
@@ -2071,10 +2081,10 @@ mod own_avatar_tests {
         pump(&chat, cx, |event| {
             matches!(
                 event,
-                Event::OwnAvatar {
+                Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatar {
                     request: Some(_),
                     ..
-                }
+                })
             )
         });
         let removed = status(&chat, cx);
@@ -2091,7 +2101,12 @@ mod own_avatar_tests {
                 .disconnect()
                 .unwrap();
         });
-        pump(&chat, cx, |event| matches!(event, Event::Closed(_)));
+        pump(&chat, cx, |event| {
+            matches!(
+                event,
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Closed(_))
+            )
+        });
         let offline = status(&chat, cx);
         assert!(!offline.can_request && !offline.waiting);
         assert_eq!(offline.confirmed, Confirmed::Unknown);

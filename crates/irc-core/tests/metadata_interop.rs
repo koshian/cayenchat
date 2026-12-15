@@ -83,23 +83,23 @@ impl Client {
     /// Waits for the answer to our request `request`.
     fn own(&mut self, request: u64) -> Event {
         self.wait("own avatar answer", |event| {
-            matches!(event, Event::OwnAvatar { request: Some(r), .. } | Event::OwnAvatarFailed { request: r, .. } if *r == request)
+            matches!(event, Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatar { request: Some(r), .. }) | Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatarFailed { request: r, .. }) if *r == request)
         })
     }
 
     fn sent(&self, prefix: &str) -> usize {
         self.events
             .iter()
-            .filter(|event| matches!(event, Event::Wire { direction: WireDirection::Sent, line, .. } if line.starts_with(prefix)))
+            .filter(|event| matches!(event, Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Wire { direction: WireDirection::Sent, line, .. }) if line.starts_with(prefix)))
             .count()
     }
 }
 
 fn avatar(nickname: &str, url: Option<&str>) -> Event {
-    Event::UserAvatar {
+    Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar {
         nickname: nickname.into(),
         url: url.map(str::to_owned),
-    }
+    })
 }
 
 #[test]
@@ -131,16 +131,18 @@ fn avatar_metadata_against_a_real_server() {
 
     // Negotiation, subscription, our own state and initial delivery.
     let mut client = Client::connect(&host, port, &me, &channel);
-    client.wait("MetadataReady", |event| *event == Event::MetadataReady);
+    client.wait("MetadataReady", |event| {
+        *event == Event::Metadata(cayenchat_irc_core::MetadataEvent::MetadataReady)
+    });
     assert_eq!(
         client.wait("own state", |event| matches!(
             event,
-            Event::OwnAvatar { .. }
+            Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatar { .. })
         )),
-        Event::OwnAvatar {
+        Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatar {
             url: None,
             request: None
-        }
+        })
     );
     client.wait("bob's avatar on join", |event| {
         *event == avatar(&bob, Some(&url("bob")))
@@ -154,10 +156,10 @@ fn avatar_metadata_against_a_real_server() {
         .unwrap();
     assert_eq!(
         client.own(1),
-        Event::OwnAvatar {
+        Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatar {
             url: Some(url("me")),
             request: Some(1)
-        }
+        })
     );
     peer.expect(|line| line.contains(&format!(" {me} avatar ")) && line.contains(&url("me")));
 
@@ -168,10 +170,10 @@ fn avatar_metadata_against_a_real_server() {
         .unwrap();
     assert!(matches!(
         client.own(2),
-        Event::OwnAvatar {
+        Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatar {
             request: Some(2),
             ..
-        }
+        })
     ));
     peer.expect(|line| line.contains(&url("me2")));
 
@@ -196,10 +198,10 @@ fn avatar_metadata_against_a_real_server() {
     later.send(&format!("NICK {dave}"));
     client.wait("move", |event| {
         *event
-            == Event::AvatarMoved {
+            == Event::Metadata(cayenchat_irc_core::MetadataEvent::AvatarMoved {
                 from: carol.clone(),
                 to: dave.clone(),
-            }
+            })
     });
     later.send("QUIT :bye");
     client.wait("dave quit", |event| *event == avatar(&dave, None));
@@ -208,10 +210,10 @@ fn avatar_metadata_against_a_real_server() {
     let mut reuse = Peer::connect(&host, port, &dave);
     reuse.send(&format!("JOIN {channel}"));
     client.wait("lookup of the new dave", |event| {
-        matches!(event, Event::Wire { direction: WireDirection::Sent, line, .. } if *line == format!("METADATA {dave} GET avatar"))
+        matches!(event, Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Wire { direction: WireDirection::Sent, line, .. }) if *line == format!("METADATA {dave} GET avatar"))
     });
     client.wait("answer for the new dave", |event| {
-        matches!(event, Event::Wire { direction: WireDirection::Received, line, .. } if line.contains(&format!(" 766 {me} {dave} avatar")))
+        matches!(event, Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Wire { direction: WireDirection::Received, line, .. }) if line.contains(&format!(" 766 {me} {dave} avatar")))
     });
     thread::sleep(Duration::from_millis(500));
     while let Some(event) = client.connection.try_recv() {
@@ -220,7 +222,7 @@ fn avatar_metadata_against_a_real_server() {
     let reused: Vec<_> = client
         .events
         .iter()
-        .filter(|event| matches!(event, Event::UserAvatar { nickname, url: Some(_) } if *nickname == dave))
+        .filter(|event| matches!(event, Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar { nickname, url: Some(_) }) if *nickname == dave))
         .collect();
     assert!(reused.is_empty(), "new occupant got an avatar: {reused:?}");
 
@@ -228,10 +230,10 @@ fn avatar_metadata_against_a_real_server() {
     client.connection.set_own_avatar(3, None).unwrap();
     assert_eq!(
         client.own(3),
-        Event::OwnAvatar {
+        Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatar {
             url: None,
             request: Some(3)
-        }
+        })
     );
     peer.expect(|line| line.contains(" 766 ") && line.contains(&format!(" {me} avatar")));
 
@@ -242,10 +244,10 @@ fn avatar_metadata_against_a_real_server() {
     println!("long value: {rejected:?}");
     assert!(matches!(
         rejected,
-        Event::OwnAvatarFailed {
+        Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatarFailed {
             failure: AvatarRequestFailure::Rejected { .. },
             ..
-        }
+        })
     ));
 
     // Rate limit: Ergo allows 10 changes per 2 minutes by default.
@@ -255,10 +257,10 @@ fn avatar_metadata_against_a_real_server() {
             .connection
             .set_own_avatar(request, Some(&url(&format!("r{request}"))))
             .unwrap();
-        if let Event::OwnAvatarFailed {
+        if let Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatarFailed {
             failure: failure @ AvatarRequestFailure::RateLimited { .. },
             ..
-        } = client.own(request)
+        }) = client.own(request)
         {
             limited = Some(failure);
             break;
@@ -271,11 +273,21 @@ fn avatar_metadata_against_a_real_server() {
     // kept, and Bob's avatar arrives again.
     let published = client.sent("METADATA * SET");
     client.connection.disconnect().unwrap();
-    client.wait("disconnect", |event| matches!(event, Event::Closed(_)));
+    client.wait("disconnect", |event| {
+        matches!(
+            event,
+            Event::Connection(cayenchat_irc_core::ConnectionEvent::Closed(_))
+        )
+    });
     let mut again = Client::connect(&host, port, &me, &channel);
-    again.wait("MetadataReady", |event| *event == Event::MetadataReady);
+    again.wait("MetadataReady", |event| {
+        *event == Event::Metadata(cayenchat_irc_core::MetadataEvent::MetadataReady)
+    });
     let kept = again.wait("own state", |event| {
-        matches!(event, Event::OwnAvatar { .. })
+        matches!(
+            event,
+            Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatar { .. })
+        )
     });
     println!("after reconnect: {kept:?} (published {published} SETs before)");
     again.wait("bob again", |event| {
@@ -303,10 +315,12 @@ fn join_bursts_and_repeated_updates_stay_bounded() {
         % 100_000;
     let channel = format!("#cc-burst-{run}");
     let mut client = Client::connect(&host, port, &format!("cb{run}"), &channel);
-    client.wait("MetadataReady", |event| *event == Event::MetadataReady);
+    client.wait("MetadataReady", |event| {
+        *event == Event::Metadata(cayenchat_irc_core::MetadataEvent::MetadataReady)
+    });
     client.wait(
         "joined",
-        |event| matches!(event, Event::Names { users, .. } if !users.is_empty()),
+        |event| matches!(event, Event::Roster(cayenchat_irc_core::RosterEvent::Names { users, .. }) if !users.is_empty()),
     );
 
     const JOINERS: usize = 24;
@@ -329,12 +343,15 @@ fn join_bursts_and_repeated_updates_stay_bounded() {
     let joined_with_avatar = |events: &[Event]| {
         events
             .iter()
-            .filter(|event| matches!(event, Event::UserAvatar { nickname, url: Some(_) } if nickname.starts_with('j')))
+            .filter(|event| matches!(event, Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar { nickname, url: Some(_) }) if nickname.starts_with('j')))
             .count()
     };
     while joined_with_avatar(&client.events) < JOINERS / 2 {
         client.wait("joiner avatars", |event| {
-            matches!(event, Event::UserAvatar { .. })
+            matches!(
+                event,
+                Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar { .. })
+            )
         });
     }
     let elapsed = started.elapsed();
@@ -345,11 +362,11 @@ fn join_bursts_and_repeated_updates_stay_bounded() {
             .events
             .iter()
             .filter_map(|event| match event {
-                Event::Wire {
+                Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Wire {
                     direction: WireDirection::Sent,
                     line,
                     ..
-                } if line.starts_with("METADATA j") => Some(line.clone()),
+                }) if line.starts_with("METADATA j") => Some(line.clone()),
                 _ => None,
             })
             .collect()
@@ -386,7 +403,7 @@ fn join_bursts_and_repeated_updates_stay_bounded() {
     }
     let nick = format!("j0x{run}");
     client.wait("last update", |event| {
-        matches!(event, Event::UserAvatar { nickname, url: Some(url) } if *nickname == nick && url.ends_with("v7.png"))
+        matches!(event, Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar { nickname, url: Some(url) }) if *nickname == nick && url.ends_with("v7.png"))
     });
     assert_eq!(client.sent("METADATA"), before, "updates cost no requests");
     // A NAMES refresh asks nothing either.

@@ -832,12 +832,12 @@ mod tests {
             &chat,
             cx,
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
             ],
         );
         chat.update(cx, |chat, cx| {
@@ -858,14 +858,14 @@ mod tests {
     }
 
     fn avatar(nickname: &str, url: Option<&str>) -> Event {
-        Event::UserAvatar {
+        Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar {
             nickname: nickname.into(),
             url: url.map(Into::into),
-        }
+        })
     }
 
     fn say(sender: &str, text: &str) -> Event {
-        Event::ChannelMessage {
+        Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
             channel: "#a".into(),
             sender: sender.into(),
             text: text.into(),
@@ -874,7 +874,7 @@ mod tests {
             msgid: None,
             account: None,
             replayed: false,
-        }
+        })
     }
 
     fn set_avatars(chat: &Entity<ChatWindow>, cx: &mut VisualTestContext, on: bool) {
@@ -901,13 +901,13 @@ mod tests {
     fn roster(count: usize) -> Vec<Event> {
         let mut users: Vec<String> = (0..count).map(|n| format!("user{n:03}")).collect();
         users.extend(["me".into(), "bob".into(), "carol".into()]);
-        let mut batch = vec![Event::Names {
+        let mut batch = vec![Event::Roster(cayenchat_irc_core::RosterEvent::Names {
             channel: "#a".into(),
             users: users
                 .into_iter()
                 .map(cayenchat_model::Member::plain)
                 .collect(),
-        }];
+        })];
         batch.extend((0..count).map(|n| {
             let url = format!("https://avatars.example.com/member/{n}");
             avatar(&format!("user{n:03}"), Some(&url))
@@ -1194,9 +1194,11 @@ mod tests {
         events(
             &chat,
             cx,
-            vec![Event::Registered {
-                nickname: "me".into(),
-            }],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Registered {
+                    nickname: "me".into(),
+                },
+            )],
         );
         chat.read_with(cx, |chat, _| {
             assert!(chat.state.avatars().current(NetworkId(1), "bob").is_none());
@@ -1207,9 +1209,11 @@ mod tests {
     fn a_ctcp_avatar_answer_also_shows_on_the_line_that_caused_the_lookup(cx: &mut TestAppContext) {
         let fetcher = Arc::new(FakeFetcher::default());
         let (chat, cx) = open(cx, true, false, &fetcher);
-        let peer = |url: Option<&str>| Event::PeerAvatar {
-            nickname: "Bob".into(),
-            url: url.map(Into::into),
+        let peer = |url: Option<&str>| {
+            Event::Metadata(cayenchat_irc_core::MetadataEvent::PeerAvatar {
+                nickname: "Bob".into(),
+                url: url.map(Into::into),
+            })
         };
         // bob's first line comes before his answer.
         events(&chat, cx, vec![say("bob", "first line")]);
@@ -1222,9 +1226,11 @@ mod tests {
         events(
             &chat,
             cx,
-            vec![Event::Registered {
-                nickname: "me".into(),
-            }],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Registered {
+                    nickname: "me".into(),
+                },
+            )],
         );
         chat.read_with(cx, |chat, _| {
             let messages = &chat.state.selected_channel().unwrap().messages;
@@ -1379,17 +1385,17 @@ mod tests {
             &chat,
             cx,
             vec![
-                Event::MetadataReady,
-                Event::OwnAvatar {
+                Event::Metadata(cayenchat_irc_core::MetadataEvent::MetadataReady),
+                Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatar {
                     url: Some(BOB.into()),
                     request: None,
-                },
+                }),
                 avatar("me", Some(BOB)),
                 avatar("dave", Some(CAROL)),
-                Event::OwnAvatarFailed {
+                Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatarFailed {
                     request: 99,
                     failure: cayenchat_irc_core::AvatarRequestFailure::NoReply,
-                },
+                }),
             ],
         );
         chat.update(cx, |_, cx| cx.notify());
@@ -1418,11 +1424,11 @@ mod tests {
             &chat,
             cx,
             vec![
-                Event::MetadataReady,
-                Event::OwnAvatar {
+                Event::Metadata(cayenchat_irc_core::MetadataEvent::MetadataReady),
+                Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatar {
                     url: Some(CAROL.into()),
                     request: None,
-                },
+                }),
                 say("me", "hello"),
             ],
         );
@@ -1862,9 +1868,11 @@ mod tests {
         chat.update(cx, |chat, cx| {
             chat.handle_events(
                 NetworkId(2),
-                vec![Event::Registered {
-                    nickname: "me".into(),
-                }],
+                vec![Event::Connection(
+                    cayenchat_irc_core::ConnectionEvent::Registered {
+                        nickname: "me".into(),
+                    },
+                )],
                 Worker::Running,
                 cx,
             );

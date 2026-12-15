@@ -127,15 +127,15 @@ fn removing_a_joined_channel_parts_it_and_forgets_its_place(cx: &mut TestAppCont
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#c".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -198,9 +198,9 @@ fn removing_a_joined_channel_parts_it_and_forgets_its_place(cx: &mut TestAppCont
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             NetworkId(1),
-            vec![Event::Parted {
+            vec![Event::Channel(cayenchat_irc_core::ChannelEvent::Parted {
                 channel: "#c".into(),
-            }],
+            })],
             Worker::Running,
             cx,
         );

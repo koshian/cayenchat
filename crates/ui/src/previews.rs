@@ -690,9 +690,11 @@ mod tests {
         chat.update(cx, |chat, cx| {
             chat.handle_events(
                 NetworkId(1),
-                vec![Event::Registered {
-                    nickname: "me".into(),
-                }],
+                vec![Event::Connection(
+                    cayenchat_irc_core::ConnectionEvent::Registered {
+                        nickname: "me".into(),
+                    },
+                )],
                 Worker::Running,
                 cx,
             );
@@ -710,16 +712,18 @@ mod tests {
             let name = chat.state.selected_channel().unwrap().name.clone();
             chat.handle_events(
                 NetworkId(1),
-                vec![Event::ChannelMessage {
-                    channel: name,
-                    sender: sender.into(),
-                    text: text.into(),
-                    notice: false,
-                    server_time: None,
-                    msgid: None,
-                    account: None,
-                    replayed: false,
-                }],
+                vec![Event::Message(
+                    cayenchat_irc_core::MessageEvent::ChannelMessage {
+                        channel: name,
+                        sender: sender.into(),
+                        text: text.into(),
+                        notice: false,
+                        server_time: None,
+                        msgid: None,
+                        account: None,
+                        replayed: false,
+                    },
+                )],
                 Worker::Running,
                 cx,
             );
@@ -1126,16 +1130,18 @@ mod tests {
         chat.update(cx, |chat, cx| {
             chat.handle_events(
                 NetworkId(1),
-                vec![Event::ChannelMessage {
-                    channel: "#b".into(),
-                    sender: "bob".into(),
-                    text: B.into(),
-                    notice: false,
-                    server_time: None,
-                    msgid: None,
-                    account: None,
-                    replayed: false,
-                }],
+                vec![Event::Message(
+                    cayenchat_irc_core::MessageEvent::ChannelMessage {
+                        channel: "#b".into(),
+                        sender: "bob".into(),
+                        text: B.into(),
+                        notice: false,
+                        server_time: None,
+                        msgid: None,
+                        account: None,
+                        replayed: false,
+                    },
+                )],
                 Worker::Running,
                 cx,
             );
@@ -1180,24 +1186,28 @@ mod tests {
         chat.update(cx, |chat, cx| {
             chat.handle_events(
                 second,
-                vec![Event::Registered {
-                    nickname: "me".into(),
-                }],
+                vec![Event::Connection(
+                    cayenchat_irc_core::ConnectionEvent::Registered {
+                        nickname: "me".into(),
+                    },
+                )],
                 Worker::Running,
                 cx,
             );
             chat.handle_events(
                 second,
-                vec![Event::ChannelMessage {
-                    channel: "#a".into(),
-                    sender: "carol".into(),
-                    text: A.into(),
-                    notice: false,
-                    server_time: None,
-                    msgid: None,
-                    account: None,
-                    replayed: false,
-                }],
+                vec![Event::Message(
+                    cayenchat_irc_core::MessageEvent::ChannelMessage {
+                        channel: "#a".into(),
+                        sender: "carol".into(),
+                        text: A.into(),
+                        notice: false,
+                        server_time: None,
+                        msgid: None,
+                        account: None,
+                        replayed: false,
+                    },
+                )],
                 Worker::Running,
                 cx,
             );

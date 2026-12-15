@@ -472,6 +472,10 @@ application commands
 network tasks
 ```
 
+`irc-core` exposes IRC events through `Event`, whose payload is grouped into
+connection, channel, roster, message, history, metadata, WHOIS and diagnostic
+enums. The protocol adapter translates those groups into application events.
+
 Tokio is a likely runtime for networking, but the integration strategy should be validated against current GPUI behavior before being treated as final.
 
 ## Untrusted values and their sinks

@@ -455,7 +455,9 @@ fn a_464_asks_for_the_server_password_and_does_not_retry(cx: &mut TestAppContext
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             NET,
-            vec![Event::Refused(PASSWORD_REFUSED.into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Refused(PASSWORD_REFUSED.into()),
+            )],
             Worker::Running,
             cx,
         );
@@ -480,7 +482,9 @@ fn clicking_remembering_keeps_the_password_field_focused(cx: &mut TestAppContext
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             NET,
-            vec![Event::Refused(PASSWORD_REFUSED.into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Refused(PASSWORD_REFUSED.into()),
+            )],
             Worker::Running,
             cx,
         );
@@ -527,7 +531,9 @@ fn a_464_after_sending_a_password_says_it_seems_wrong(cx: &mut TestAppContext) {
         chat.sessions.get_mut(&NET).unwrap().server_password_used = true;
         chat.handle_events(
             NET,
-            vec![Event::Refused(PASSWORD_REFUSED.into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Refused(PASSWORD_REFUSED.into()),
+            )],
             Worker::Running,
             cx,
         );
@@ -553,7 +559,11 @@ fn a_sasl_failure_asks_for_the_sasl_password_without_reading_the_store(cx: &mut 
         chat.saved.servers[0].set_sasl_password_saved(true);
         chat.handle_events(
             NET,
-            vec![Event::Refused(cayenchat_irc_core::SASL_FAILED.into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Refused(
+                    cayenchat_irc_core::SASL_FAILED.into(),
+                ),
+            )],
             Worker::Running,
             cx,
         );
@@ -578,7 +588,9 @@ fn another_refusal_still_raises_the_error_dialog(cx: &mut TestAppContext) {
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             NET,
-            vec![Event::Refused("Server requires UTF-8.".into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Refused("Server requires UTF-8.".into()),
+            )],
             Worker::Running,
             cx,
         );
@@ -596,7 +608,11 @@ fn a_refused_sasl_key_raises_an_error_and_no_password_dialog(cx: &mut TestAppCon
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             NET,
-            vec![Event::Refused(cayenchat_irc_core::SASL_KEY_REFUSED.into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Refused(
+                    cayenchat_irc_core::SASL_KEY_REFUSED.into(),
+                ),
+            )],
             Worker::Running,
             cx,
         );
@@ -729,7 +745,9 @@ fn a_464_asks_only_for_the_server_password_and_sends_the_typed_sasl_password_aga
     chat.update(cx, |chat, cx| {
         chat.handle_events(
             NET,
-            vec![Event::Refused(PASSWORD_REFUSED.into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Refused(PASSWORD_REFUSED.into()),
+            )],
             Worker::Running,
             cx,
         );
@@ -768,7 +786,11 @@ fn a_sasl_failure_asks_for_the_account_and_password_and_sends_the_server_passwor
         session.sent_secrets = (Some(Secret::new("server")), Some(Secret::new("wrong")));
         chat.handle_events(
             NET,
-            vec![Event::Refused(cayenchat_irc_core::SASL_FAILED.into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Refused(
+                    cayenchat_irc_core::SASL_FAILED.into(),
+                ),
+            )],
             Worker::Running,
             cx,
         );
@@ -813,12 +835,20 @@ fn sent_passwords_are_dropped_unless_a_refusal_uses_them(cx: &mut TestAppContext
             (Some(Secret::new("a")), Some(Secret::new("b")));
     };
     for events in [
-        vec![Event::Registered {
-            nickname: "me".into(),
-        }],
-        vec![Event::Disconnected("lost".into())],
-        vec![Event::Refused("Server requires UTF-8.".into())],
-        vec![Event::Closed("bye".into())],
+        vec![Event::Connection(
+            cayenchat_irc_core::ConnectionEvent::Registered {
+                nickname: "me".into(),
+            },
+        )],
+        vec![Event::Connection(
+            cayenchat_irc_core::ConnectionEvent::Disconnected("lost".into()),
+        )],
+        vec![Event::Connection(
+            cayenchat_irc_core::ConnectionEvent::Refused("Server requires UTF-8.".into()),
+        )],
+        vec![Event::Connection(
+            cayenchat_irc_core::ConnectionEvent::Closed("bye".into()),
+        )],
     ] {
         chat.update(cx, |chat, cx| {
             hold(chat);
@@ -844,7 +874,9 @@ fn cancelling_the_dialog_drops_the_carried_password(cx: &mut TestAppContext) {
         session.sent_secrets = (None, Some(Secret::new("typed")));
         chat.handle_events(
             NET,
-            vec![Event::Refused(PASSWORD_REFUSED.into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Refused(PASSWORD_REFUSED.into()),
+            )],
             Worker::Running,
             cx,
         );
@@ -942,9 +974,11 @@ fn dialog_left_open_by_a_reconnect_that_registers(
         assert!(chat.sessions[&NET].irc.is_some(), "the reconnect ran");
         chat.handle_events(
             NET,
-            vec![Event::Registered {
-                nickname: "me".into(),
-            }],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Registered {
+                    nickname: "me".into(),
+                },
+            )],
             Worker::Running,
             cx,
         );
@@ -1182,7 +1216,9 @@ fn a_dialog_that_cannot_carry_the_sasl_password_to_a_changed_host_stays_open(
         stop(chat);
         chat.handle_events(
             NET,
-            vec![Event::Refused(PASSWORD_REFUSED.into())],
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Refused(PASSWORD_REFUSED.into()),
+            )],
             Worker::Running,
             cx,
         );

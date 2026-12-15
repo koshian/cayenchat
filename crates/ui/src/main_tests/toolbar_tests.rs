@@ -86,12 +86,12 @@ fn buttons_follow_the_connection_and_the_selection(cx: &mut TestAppContext) {
         events(
             chat,
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
             ],
             cx,
         );
@@ -113,37 +113,43 @@ fn buttons_follow_the_connection_and_the_selection(cx: &mut TestAppContext) {
         let joined = |chat: &ChatWindow, cx: &gpui::App| chat.toolbar_state(cx).joined;
         events(
             chat,
-            vec![Event::Parted {
+            vec![Event::Channel(cayenchat_irc_core::ChannelEvent::Parted {
                 channel: "#a".into(),
-            }],
+            })],
             cx,
         );
         assert!(!joined(chat, cx), "after PART");
         events(
             chat,
-            vec![Event::Joined {
+            vec![Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                 channel: "#a".into(),
-            }],
+            })],
             cx,
         );
         assert!(joined(chat, cx), "after JOIN completes");
         // A KICK of ours arrives as a part.
         events(
             chat,
-            vec![Event::Parted {
+            vec![Event::Channel(cayenchat_irc_core::ChannelEvent::Parted {
                 channel: "#a".into(),
-            }],
+            })],
             cx,
         );
         assert!(!joined(chat, cx), "after KICK");
         events(
             chat,
-            vec![Event::Joined {
+            vec![Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                 channel: "#a".into(),
-            }],
+            })],
             cx,
         );
-        events(chat, vec![Event::Disconnected("gone".into())], cx);
+        events(
+            chat,
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::Disconnected("gone".into()),
+            )],
+            cx,
+        );
         let state = chat.toolbar_state(cx);
         assert!(!state.joined, "after the connection ended");
         assert!(!state.can_join_or_part, "nothing to join through");
@@ -155,12 +161,12 @@ fn buttons_follow_the_connection_and_the_selection(cx: &mut TestAppContext) {
         events(
             chat,
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
             ],
             cx,
         );
@@ -208,12 +214,12 @@ fn topic_mode_and_nick_open_the_shared_prompt_from_the_toolbar(cx: &mut TestAppC
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -317,12 +323,12 @@ fn a_toolbar_click_opens_the_prompt_and_an_unavailable_one_ignores_it(cx: &mut T
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#a".into(),
-                },
+                }),
             ],
             Worker::Running,
             cx,

@@ -925,20 +925,7 @@ pub enum WireDirection {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Event {
-    Diagnostic {
-        /// When the event happened, for the copied log; `elapsed` is the time
-        /// since the connection attempt began.
-        at: SystemTime,
-        elapsed: Duration,
-        message: String,
-    },
-    Wire {
-        at: SystemTime,
-        elapsed: Duration,
-        direction: WireDirection,
-        line: String,
-    },
+pub enum ConnectionEvent {
     TransportConnected,
     Registered {
         nickname: String,
@@ -949,6 +936,34 @@ pub enum Event {
     NameRule(NameRule),
     /// Current connection's advertised file upload endpoint, or `None` when withdrawn.
     FileHost(Option<String>),
+    NickChanged {
+        nickname: String,
+    },
+    /// The server rejected the registration nickname (432/433). The link
+    /// stays open until the UI supplies another one with
+    /// [`Connection::change_nickname`].
+    NicknameRejected {
+        nickname: String,
+    },
+    /// Our realname is now `realname` (without the avatar mark): the server
+    /// confirmed our `SETNAME`, or another client of ours changed it.
+    RealNameChanged {
+        realname: String,
+    },
+    /// Our `SETNAME` did not succeed.
+    RealNameFailed(RealNameFailure),
+    Disconnected(String),
+    /// The user ended the connection (Disconnect, `/quit`, quitting the
+    /// app). Terminal like `Disconnected`; nothing should reconnect.
+    Closed(String),
+    /// The server rejected credentials or this configuration. Terminal like
+    /// `Disconnected`, but reconnecting with the same settings would only be
+    /// rejected again, so callers must not retry automatically.
+    Refused(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChannelEvent {
     Joined {
         channel: String,
     },
@@ -969,9 +984,74 @@ pub enum Event {
     Parted {
         channel: String,
     },
-    NickChanged {
-        nickname: String,
+    /// The topic of a channel: on joining (`RPL_TOPIC`, `RPL_NOTOPIC`) or
+    /// when someone changes it. Empty when there is none. The line itself
+    /// also stays a [`crate::DiagnosticEvent::ServerLine`].
+    Topic {
+        channel: String,
+        topic: String,
+        /// Who changed it, for a `TOPIC` command; `None` for the topic a
+        /// server states on joining.
+        changed_by: Option<String>,
+        server_time: Option<SystemTime>,
     },
+    /// Progress of getting operator status back in `channel` (#444).
+    OpRegain {
+        channel: String,
+        status: OpRegainStatus,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RosterEvent {
+    ChannelActivity {
+        channel: String,
+        actor: String,
+        kind: ChannelActivityKind,
+        server_time: Option<SystemTime>,
+    },
+    /// Another user changed nickname (ours is [`crate::ConnectionEvent::NickChanged`]).
+    UserNickChanged { from: String, to: String },
+    /// Another user quit. Only users sharing a channel with us are seen.
+    UserQuit {
+        nickname: String,
+        reason: Option<String>,
+    },
+    /// Every member of a channel we joined, with the highest role of each.
+    /// Sent at the end of a NAMES reply, and again when the server changes
+    /// `PREFIX`; the changes after it come as [`crate::RosterEvent::MemberJoined`],
+    /// [`crate::RosterEvent::MemberLeft`], [`crate::RosterEvent::MemberRenamed`] and
+    /// [`crate::RosterEvent::MemberRole`].
+    Names { channel: String, users: Vec<Member> },
+    /// Another user joined `channel`, with no role.
+    MemberJoined { channel: String, nickname: String },
+    /// A member left `channel` (PART, KICK or QUIT), named as the list had
+    /// them.
+    MemberLeft { channel: String, nickname: String },
+    /// A member of `channel` changed nickname; the role stays with them.
+    MemberRenamed {
+        channel: String,
+        from: String,
+        to: String,
+    },
+    /// A member's highest rank in `channel` changed: how they are now listed.
+    MemberRole { channel: String, member: Member },
+    /// What is known about a user we share a channel with (opt-in "user
+    /// accounts"): their services account (`None`: not logged in or not
+    /// known) and real name, from `extended-join`, `account-notify` or a
+    /// WHOX reply. Sent again when either changes, also under a new
+    /// nickname; the old one is then [`crate::RosterEvent::UserAccountForgotten`].
+    UserAccount {
+        nickname: String,
+        account: Option<String>,
+        realname: Option<String>,
+    },
+    /// The user no longer shares a channel with us: forget what was known.
+    UserAccountForgotten { nickname: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessageEvent {
     ChannelMessage {
         channel: String,
         sender: String,
@@ -989,25 +1069,8 @@ pub enum Event {
         /// a user; it must not notify again.
         replayed: bool,
     },
-    ChannelActivity {
-        channel: String,
-        actor: String,
-        kind: ChannelActivityKind,
-        server_time: Option<SystemTime>,
-    },
-    /// The topic of a channel: on joining (`RPL_TOPIC`, `RPL_NOTOPIC`) or
-    /// when someone changes it. Empty when there is none. The line itself
-    /// also stays a [`Event::ServerLine`].
-    Topic {
-        channel: String,
-        topic: String,
-        /// Who changed it, for a `TOPIC` command; `None` for the topic a
-        /// server states on joining.
-        changed_by: Option<String>,
-        server_time: Option<SystemTime>,
-    },
     /// A PRIVMSG or NOTICE a user sent to our nickname. Server notices stay
-    /// [`Event::ServerLine`]; CTCP other than ACTION is handled by `ctcp`.
+    /// [`crate::DiagnosticEvent::ServerLine`]; CTCP other than ACTION is handled by `ctcp`.
     PrivateMessage {
         sender: String,
         text: String,
@@ -1022,7 +1085,7 @@ pub enum Event {
     },
     /// A PRIVMSG or NOTICE we sent to a user, seen on the wire: a bouncer
     /// relaying what another of our clients sent, or its playback. (Our own
-    /// messages from this client arrive as [`Event::OutgoingAccepted`].)
+    /// messages from this client arrive as [`crate::MessageEvent::OutgoingAccepted`].)
     OwnPrivateMessage {
         target: String,
         text: String,
@@ -1031,88 +1094,9 @@ pub enum Event {
         msgid: Option<String>,
         replayed: bool,
     },
-    /// Another user changed nickname (ours is [`Event::NickChanged`]).
-    UserNickChanged {
-        from: String,
-        to: String,
-    },
-    /// Another user quit. Only users sharing a channel with us are seen.
-    UserQuit {
-        nickname: String,
-        reason: Option<String>,
-    },
-    /// Every member of a channel we joined, with the highest role of each.
-    /// Sent at the end of a NAMES reply, and again when the server changes
-    /// `PREFIX`; the changes after it come as [`Event::MemberJoined`],
-    /// [`Event::MemberLeft`], [`Event::MemberRenamed`] and
-    /// [`Event::MemberRole`].
-    Names {
-        channel: String,
-        users: Vec<Member>,
-    },
-    /// Another user joined `channel`, with no role.
-    MemberJoined {
-        channel: String,
-        nickname: String,
-    },
-    /// A member left `channel` (PART, KICK or QUIT), named as the list had
-    /// them.
-    MemberLeft {
-        channel: String,
-        nickname: String,
-    },
-    /// A member of `channel` changed nickname; the role stays with them.
-    MemberRenamed {
-        channel: String,
-        from: String,
-        to: String,
-    },
-    /// A member's highest rank in `channel` changed: how they are now listed.
-    MemberRole {
-        channel: String,
-        member: Member,
-    },
-    /// What is known about a user we share a channel with (opt-in "user
-    /// accounts"): their services account (`None`: not logged in or not
-    /// known) and real name, from `extended-join`, `account-notify` or a
-    /// WHOX reply. Sent again when either changes, also under a new
-    /// nickname; the old one is then [`Event::UserAccountForgotten`].
-    UserAccount {
-        nickname: String,
-        account: Option<String>,
-        realname: Option<String>,
-    },
-    /// The user no longer shares a channel with us: forget what was known.
-    UserAccountForgotten {
-        nickname: String,
-    },
-    ServerLine(String),
-    /// A line or command of ours was not sent. `reason` is a short text or
-    /// one of the `REASON_*` constants, never a library error; the technical
-    /// cause is in the diagnostics. `command` tells a command from a message.
-    SendFailed {
-        command: bool,
-        reason: String,
-    },
-    /// The server refused a command with 417 `ERR_INPUTTOOLONG` or 400
-    /// `ERR_UNKNOWNERROR`. The line also stays a [`Event::ServerLine`]. It is
-    /// not tied to anything we sent: the UI decides whether a user action
-    /// explains it.
-    CommandRejected {
-        code: u16,
-        /// The command a 400 names; 417 names none.
-        command: Option<String>,
-        /// The server's own text.
-        reason: String,
-    },
-    /// A line about CTCP (a request, a reply, a refusal): a server line that
-    /// the combined log shows too.
-    CtcpLine(String),
-    /// A completed WHOIS reply, emitted at end-of-WHOIS (318).
-    Whois(Box<WhoisInfo>),
     /// `local_id`: set when the connection tracks this message for its
-    /// server echo (`echo-message`): [`Event::OutgoingConfirmed`] or
-    /// [`Event::OutgoingFailed`] with the same id follows, or the connection
+    /// server echo (`echo-message`): [`crate::MessageEvent::OutgoingConfirmed`] or
+    /// [`crate::MessageEvent::OutgoingFailed`] with the same id follows, or the connection
     /// ends first.
     OutgoingAccepted {
         local_id: Option<u64>,
@@ -1126,12 +1110,67 @@ pub enum Event {
         /// for a message and for credentials sent to services.
         action: Option<String>,
     },
-    /// The server rejected the registration nickname (432/433). The link
-    /// stays open until the UI supplies another one with
-    /// [`Connection::change_nickname`].
-    NicknameRejected {
-        nickname: String,
+    /// The server echoed our message `local_id` back. `text` is the final
+    /// text when the server changed it (and the local line is the text
+    /// itself); `msgid` and `server_time` are what the server recorded.
+    OutgoingConfirmed {
+        local_id: u64,
+        text: Option<String>,
+        /// The final text of a CTCP ACTION, which `text` never replaces.
+        action: Option<String>,
+        msgid: Option<String>,
+        server_time: Option<SystemTime>,
     },
+    /// Our message `local_id` was rejected, or not confirmed in time.
+    OutgoingFailed { local_id: u64, reason: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryEvent {
+    /// We asked the server for `channel`'s latest history (opt-in
+    /// `draft/chathistory`). Its reply is older than every line of the
+    /// channel that arrives after this event. Exactly one
+    /// [`crate::HistoryEvent::ChannelHistory`] follows on this connection. `resumed`: only
+    /// the lines after the channel's [`HistoryResume`] reference were asked
+    /// for (reconnect gap recovery).
+    HistoryRequested { channel: String, resumed: bool },
+    /// One line of the reply to our history request, as it arrives (the
+    /// server's order, which need not be chronological). `request` is the
+    /// older-page request it answers ([`Connection::request_older_history`]),
+    /// `None` for the latest lines asked for on join. At most
+    /// [`MAX_HISTORY_LINES`] follow one request, all before its end event.
+    HistoryLine {
+        channel: String,
+        request: Option<u64>,
+        message: HistoryMessage,
+    },
+    /// The end of the reply to our request for `channel`'s latest lines,
+    /// reported once after any [`crate::HistoryEvent::HistoryLine`]s of it. No lines
+    /// preceded it when the server had nothing, the request failed or timed
+    /// out, or the capability went away; lines that did arrive before a
+    /// failure stay valid.
+    ///
+    /// `incomplete`: a resumed request whose reply reached its limit, so
+    /// lines between the reference and the oldest line returned may be
+    /// missing.
+    ChannelHistory { channel: String, incomplete: bool },
+    /// Whether older channel history can be asked for on this connection
+    /// ([`Connection::request_older_history`]): registered with
+    /// `draft/chathistory` negotiated. Sent when that changes; a new
+    /// connection starts without it.
+    HistoryAvailable(bool),
+    /// The end of older-history request `request` for `channel`, after any
+    /// [`crate::HistoryEvent::HistoryLine`]s of it. Exactly one follows every accepted
+    /// request on this connection.
+    OlderChannelHistory {
+        channel: String,
+        request: u64,
+        status: OlderHistoryStatus,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MetadataEvent {
     /// A user's avatar from IRCv3 metadata (`draft/metadata-2`, opt-in),
     /// or `None` when it was removed or is no longer known (the user quit
     /// or no longer shares a channel with us). The URL is untrusted text;
@@ -1141,7 +1180,7 @@ pub enum Event {
         url: Option<String>,
     },
     /// A user's CTCP AVATAR picture (D058), or `None` when they answered
-    /// that they have none. Unlike [`Event::UserAvatar`] it is not tied to
+    /// that they have none. Unlike [`crate::MetadataEvent::UserAvatar`] it is not tied to
     /// the user's presence: the application keeps it for the name, and
     /// nothing is sent when the user leaves or the connection ends. A
     /// metadata avatar, when there is one, takes precedence. The URL is
@@ -1152,10 +1191,7 @@ pub enum Event {
     },
     /// A user whose avatar may be known changed nickname; the avatar moves
     /// with them. Sent only while metadata is enabled.
-    AvatarMoved {
-        from: String,
-        to: String,
-    },
+    AvatarMoved { from: String, to: String },
     /// Metadata stopped (the capability or `batch` was withdrawn): every
     /// avatar of this connection is unknown from now on, and our own avatar
     /// can no longer be published on it.
@@ -1172,94 +1208,70 @@ pub enum Event {
         url: Option<String>,
         request: Option<u64>,
     },
-    /// Our realname is now `realname` (without the avatar mark): the server
-    /// confirmed our `SETNAME`, or another client of ours changed it.
-    RealNameChanged {
-        realname: String,
-    },
-    /// Our `SETNAME` did not succeed.
-    RealNameFailed(RealNameFailure),
     /// Our request `request` to publish or remove our avatar did not
     /// succeed.
     OwnAvatarFailed {
         request: u64,
         failure: AvatarRequestFailure,
     },
-    /// We asked the server for `channel`'s latest history (opt-in
-    /// `draft/chathistory`). Its reply is older than every line of the
-    /// channel that arrives after this event. Exactly one
-    /// [`Event::ChannelHistory`] follows on this connection. `resumed`: only
-    /// the lines after the channel's [`HistoryResume`] reference were asked
-    /// for (reconnect gap recovery).
-    HistoryRequested {
-        channel: String,
-        resumed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WhoisEvent {
+    /// A completed WHOIS reply, emitted at end-of-WHOIS (318).
+    Whois(Box<WhoisInfo>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiagnosticEvent {
+    Diagnostic {
+        /// When the event happened, for the copied log; `elapsed` is the time
+        /// since the connection attempt began.
+        at: SystemTime,
+        elapsed: Duration,
+        message: String,
     },
-    /// One line of the reply to our history request, as it arrives (the
-    /// server's order, which need not be chronological). `request` is the
-    /// older-page request it answers ([`Connection::request_older_history`]),
-    /// `None` for the latest lines asked for on join. At most
-    /// [`MAX_HISTORY_LINES`] follow one request, all before its end event.
-    HistoryLine {
-        channel: String,
-        request: Option<u64>,
-        message: HistoryMessage,
+    Wire {
+        at: SystemTime,
+        elapsed: Duration,
+        direction: WireDirection,
+        line: String,
     },
-    /// The end of the reply to our request for `channel`'s latest lines,
-    /// reported once after any [`Event::HistoryLine`]s of it. No lines
-    /// preceded it when the server had nothing, the request failed or timed
-    /// out, or the capability went away; lines that did arrive before a
-    /// failure stay valid.
-    ///
-    /// `incomplete`: a resumed request whose reply reached its limit, so
-    /// lines between the reference and the oldest line returned may be
-    /// missing.
-    ChannelHistory {
-        channel: String,
-        incomplete: bool,
-    },
-    /// Whether older channel history can be asked for on this connection
-    /// ([`Connection::request_older_history`]): registered with
-    /// `draft/chathistory` negotiated. Sent when that changes; a new
-    /// connection starts without it.
-    HistoryAvailable(bool),
-    /// The end of older-history request `request` for `channel`, after any
-    /// [`Event::HistoryLine`]s of it. Exactly one follows every accepted
-    /// request on this connection.
-    OlderChannelHistory {
-        channel: String,
-        request: u64,
-        status: OlderHistoryStatus,
-    },
-    /// The server echoed our message `local_id` back. `text` is the final
-    /// text when the server changed it (and the local line is the text
-    /// itself); `msgid` and `server_time` are what the server recorded.
-    OutgoingConfirmed {
-        local_id: u64,
-        text: Option<String>,
-        /// The final text of a CTCP ACTION, which `text` never replaces.
-        action: Option<String>,
-        msgid: Option<String>,
-        server_time: Option<SystemTime>,
-    },
-    /// Our message `local_id` was rejected, or not confirmed in time.
-    OutgoingFailed {
-        local_id: u64,
+    ServerLine(String),
+    /// A line or command of ours was not sent. `reason` is a short text or
+    /// one of the `REASON_*` constants, never a library error; the technical
+    /// cause is in the diagnostics. `command` tells a command from a message.
+    SendFailed {
+        command: bool,
         reason: String,
     },
-    /// Progress of getting operator status back in `channel` (#444).
-    OpRegain {
-        channel: String,
-        status: OpRegainStatus,
+    /// The server refused a command with 417 `ERR_INPUTTOOLONG` or 400
+    /// `ERR_UNKNOWNERROR`. The line also stays a [`crate::DiagnosticEvent::ServerLine`]. It is
+    /// not tied to anything we sent: the UI decides whether a user action
+    /// explains it.
+    CommandRejected {
+        code: u16,
+        /// The command a 400 names; 417 names none.
+        command: Option<String>,
+        /// The server's own text.
+        reason: String,
     },
-    Disconnected(String),
-    /// The user ended the connection (Disconnect, `/quit`, quitting the
-    /// app). Terminal like `Disconnected`; nothing should reconnect.
-    Closed(String),
-    /// The server rejected credentials or this configuration. Terminal like
-    /// `Disconnected`, but reconnecting with the same settings would only be
-    /// rejected again, so callers must not retry automatically.
-    Refused(String),
+    /// A line about CTCP (a request, a reply, a refusal): a server line that
+    /// the combined log shows too.
+    CtcpLine(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+/// An IRC event, grouped by the part of the protocol it describes.
+pub enum Event {
+    Connection(ConnectionEvent),
+    Channel(ChannelEvent),
+    Roster(RosterEvent),
+    Message(MessageEvent),
+    History(HistoryEvent),
+    Metadata(MetadataEvent),
+    Whois(WhoisEvent),
+    Diagnostic(DiagnosticEvent),
 }
 
 /// One operator or voice grant (`+o nick`) or removal (`-v nick`).
@@ -1501,11 +1513,11 @@ async fn next_command(
 
 async fn diagnostic(events: &EventSender, started: Instant, message: impl Into<String>) {
     let _ = events
-        .send(Event::Diagnostic {
+        .send(Event::Diagnostic(crate::DiagnosticEvent::Diagnostic {
             at: SystemTime::now(),
             elapsed: started.elapsed(),
             message: message.into(),
-        })
+        }))
         .await;
 }
 
@@ -1776,12 +1788,12 @@ impl Transcript {
         if let Some(line) = line {
             let _ = self
                 .events
-                .send(Event::Wire {
+                .send(Event::Diagnostic(crate::DiagnosticEvent::Wire {
                     at: SystemTime::now(),
                     elapsed: self.started.elapsed(),
                     direction,
                     line,
-                })
+                }))
                 .await;
         }
     }
@@ -1872,7 +1884,7 @@ fn stream_error_reason(error: &transport::Error) -> String {
 }
 
 /// The reasons of a failed link or send that are not worded by the server
-/// (see [`Event::Disconnected`], [`Event::OutgoingFailed`]). They are fixed
+/// (see [`crate::ConnectionEvent::Disconnected`], [`crate::MessageEvent::OutgoingFailed`]). They are fixed
 /// English texts; the UI replaces them with its own translations.
 pub const REASON_LOST: &str = "The connection to the server was lost.";
 pub const REASON_CERTIFICATE: &str = "The server's certificate could not be verified.";
@@ -2376,14 +2388,17 @@ impl Connection {
                             worker_charsets,
                         )),
                         Err(error) => {
-                            let _ = event_tx
-                                .blocking_send(Event::Disconnected(user_reason(&error).into()));
+                            let _ = event_tx.blocking_send(Event::Connection(
+                                crate::ConnectionEvent::Disconnected(user_reason(&error).into()),
+                            ));
                         }
                     }
                 }));
                 if result.is_err() {
-                    let _ = failure_events.blocking_send(Event::Disconnected(
-                        "IRC worker stopped unexpectedly.".into(),
+                    let _ = failure_events.blocking_send(Event::Connection(
+                        crate::ConnectionEvent::Disconnected(
+                            "IRC worker stopped unexpectedly.".into(),
+                        ),
                     ));
                 }
             })
@@ -2429,7 +2444,7 @@ impl Connection {
         self.chantypes.get().is_channel(name)
     }
 
-    /// Whether `Event::Wire` lines are sent after registration; they always
+    /// Whether `crate::DiagnosticEvent::Wire` lines are sent after registration; they always
     /// are before it. Off by default, since formatting and sending every line
     /// costs work on each message that only the debug transcript reads.
     pub fn set_transcript(&self, on: bool) {
@@ -2713,8 +2728,8 @@ impl Connection {
     /// Publishes our avatar URL (`Some`) or removes our avatar (`None`) on
     /// this connection, through experimental IRCv3 metadata. Only the
     /// `avatar` key is touched. The outcome arrives as
-    /// [`Event::OwnAvatar`] with this `request`, or
-    /// [`Event::OwnAvatarFailed`]; queuing it says nothing about success.
+    /// [`crate::MetadataEvent::OwnAvatar`] with this `request`, or
+    /// [`crate::MetadataEvent::OwnAvatarFailed`]; queuing it says nothing about success.
     /// The URL must already satisfy the caller's URL policy.
     pub fn set_own_avatar(&self, request: u64, url: Option<&str>) -> Result<(), String> {
         if let Some(url) = url {
@@ -2743,7 +2758,7 @@ impl Connection {
     /// Asks `nickname` for their avatar with CTCP AVATAR, even if they were
     /// asked before. It has an effect only when the connection was made with
     /// [`Ircv3Options::peer_avatars`] and we share a channel with the user;
-    /// an answer arrives as [`Event::UserAvatar`].
+    /// an answer arrives as [`crate::MetadataEvent::UserAvatar`].
     pub fn request_peer_avatar(&self, nickname: &str) -> Result<(), String> {
         if !valid_nickname(nickname) {
             return Err("Invalid nickname.".into());
@@ -2753,8 +2768,8 @@ impl Connection {
     }
 
     /// Changes the realname on this connection with IRCv3 `SETNAME`. The
-    /// outcome arrives as [`Event::RealNameChanged`] or
-    /// [`Event::RealNameFailed`]; without `setname` the latter is immediate
+    /// outcome arrives as [`crate::ConnectionEvent::RealNameChanged`] or
+    /// [`crate::ConnectionEvent::RealNameFailed`]; without `setname` the latter is immediate
     /// and the value applies at the next connection. `Err` means the value
     /// cannot be sent and nothing was queued.
     pub fn set_real_name(&self, realname: &str) -> Result<(), String> {
@@ -2768,8 +2783,8 @@ impl Connection {
     /// Asks for up to `limit` lines of `channel`'s history before
     /// `reference` (the oldest message the caller holds), as request
     /// `request`. The lines, or the reason there are none, arrive as one
-    /// [`Event::OlderChannelHistory`] with the same `request`; when history
-    /// is not available ([`Event::HistoryAvailable`]) it arrives at once as
+    /// [`crate::HistoryEvent::OlderChannelHistory`] with the same `request`; when history
+    /// is not available ([`crate::HistoryEvent::HistoryAvailable`]) it arrives at once as
     /// a failure. `Err` means nothing was queued and no event follows.
     pub fn request_older_history(
         &self,
@@ -2793,7 +2808,7 @@ impl Connection {
     /// Verifies that the server still answers, for after the machine has
     /// slept: the worker sends a `PING` with a token of its own and, when no
     /// `PONG` carrying that token arrives within [`ALIVE_CHECK_TIMEOUT`],
-    /// ends with `Event::Disconnected`. Other lines, such as ones that were
+    /// ends with `crate::ConnectionEvent::Disconnected`. Other lines, such as ones that were
     /// already buffered before the sleep, are handled as usual but do not
     /// end the check. A connection that answers is left alone. Only a
     /// registered connection is checked, and a check already running is not
@@ -2820,7 +2835,7 @@ impl Connection {
 
     /// Like [`Connection::disconnect`] for a machine about to sleep: QUIT
     /// carries `reason` and the worker waits at most [`SLEEP_FLUSH_LIMIT`]
-    /// for the server to close. It ends with `Event::Closed`, which the
+    /// for the server to close. It ends with `crate::ConnectionEvent::Closed`, which the
     /// caller must tell apart from a disconnect by the user. Follow with
     /// [`Connection::wait_closed`]. A worker still connecting ends at once.
     /// Like [`Connection::shutdown`] it bypasses the command and event
@@ -2903,7 +2918,7 @@ async fn run_cancellable(
             tokio::net::lookup_host((host.as_str(), port)),
         ) => lookup,
         _ = cancel.notified() => {
-            let _ = events.send(Event::Closed(USER_DISCONNECT.into())).await;
+            let _ = events.send(Event::Connection(crate::ConnectionEvent::Closed(USER_DISCONNECT.into()))).await;
             return;
         }
     };
@@ -3018,7 +3033,7 @@ async fn run_cancellable(
             _ = &mut connect_timeout => break None,
             _ = cancel.notified() => {
                 diagnostic(&events, started, "Transport setup cancelled by the user.").await;
-                let _ = events.send(Event::Closed(USER_DISCONNECT.into())).await;
+                let _ = events.send(Event::Connection(crate::ConnectionEvent::Closed(USER_DISCONNECT.into()))).await;
                 return;
             }
             _ = progress.tick() => diagnostic(&events, started,
@@ -3029,7 +3044,11 @@ async fn run_cancellable(
         Some(Ok(connected)) => connected,
         Some(Err(error)) => {
             let reason = transcript.failure("Transport failed", &error).await;
-            let _ = events.send(Event::Disconnected(reason)).await;
+            let _ = events
+                .send(Event::Connection(crate::ConnectionEvent::Disconnected(
+                    reason,
+                )))
+                .await;
             return;
         }
         None => {
@@ -3038,7 +3057,11 @@ async fn run_cancellable(
                 CONNECT_TIMEOUT.as_secs()
             );
             diagnostic(&events, started, &detail).await;
-            let _ = events.send(Event::Disconnected(detail)).await;
+            let _ = events
+                .send(Event::Connection(crate::ConnectionEvent::Disconnected(
+                    detail,
+                )))
+                .await;
             return;
         }
     };
@@ -3052,7 +3075,13 @@ async fn run_cancellable(
         },
     )
     .await;
-    if events.send(Event::TransportConnected).await.is_err() {
+    if events
+        .send(Event::Connection(
+            crate::ConnectionEvent::TransportConnected,
+        ))
+        .await
+        .is_err()
+    {
         return;
     }
     let opening = negotiation.start();
@@ -3079,7 +3108,11 @@ async fn run_cancellable(
         let line = transcript.line(&message);
         if let Err(error) = sender.send(message) {
             let reason = transcript.failure("Registration send failed", &error).await;
-            let _ = events.send(Event::Disconnected(reason)).await;
+            let _ = events
+                .send(Event::Connection(crate::ConnectionEvent::Disconnected(
+                    reason,
+                )))
+                .await;
             return;
         }
         transcript.record(WireDirection::Sent, line).await;
@@ -3134,7 +3167,7 @@ async fn run_cancellable(
         channel_modes: chanmodes::ChannelModes::default(),
         regain: regain::OpRegain::new(config.regain_ops),
         targets_asked: false,
-        // Last reported Event::HistoryAvailable.
+        // Last reported crate::HistoryEvent::HistoryAvailable.
         history_available: false,
         alive_check: None,
         alive_checks: 0,
@@ -3243,9 +3276,9 @@ async fn run_cancellable(
             () = worker.charsets.refusal() => {
                 let count = worker.charsets.take_refused();
                 if count > 0 {
-                    let notice = Event::ServerLine(format!(
+                    let notice = Event::Diagnostic(crate::DiagnosticEvent::ServerLine(format!(
                         "Send failed: {count} line(s) with a line break or NUL were refused"
-                    ));
+                    )));
                     if worker.emit(notice).await.is_break() {
                         break;
                     }
@@ -3376,7 +3409,12 @@ impl Worker {
 
     /// Reports a failed link and ends the loop.
     async fn disconnect(&self, detail: String) -> Flow {
-        let _ = self.events.send(Event::Disconnected(detail)).await;
+        let _ = self
+            .events
+            .send(Event::Connection(crate::ConnectionEvent::Disconnected(
+                detail,
+            )))
+            .await;
         ControlFlow::Break(())
     }
 
@@ -3463,9 +3501,9 @@ impl Worker {
     async fn queue_lines(&mut self, lines: Vec<Outgoing>) -> Flow {
         if self.paced.len() + lines.len() > MAX_PACED_LINES {
             return self
-                .emit(Event::ServerLine(
+                .emit(Event::Diagnostic(crate::DiagnosticEvent::ServerLine(
                     "Lines not sent: too many are waiting to be sent.".into(),
-                ))
+                )))
                 .await;
         }
         let now = tokio::time::Instant::now();
@@ -3568,7 +3606,9 @@ impl Worker {
                 // Still registering: close as is, without QUIT or waiting.
                 let _ = self
                     .events
-                    .send(Event::Closed(SLEEP_DISCONNECT.into()))
+                    .send(Event::Connection(crate::ConnectionEvent::Closed(
+                        SLEEP_DISCONNECT.into(),
+                    )))
                     .await;
                 ControlFlow::Break(())
             }
@@ -3696,20 +3736,20 @@ impl Worker {
         let event = match result {
             Ok(()) => {
                 self.transcript.record(WireDirection::Sent, line).await;
-                Event::OutgoingAccepted {
+                Event::Message(crate::MessageEvent::OutgoingAccepted {
                     local_id: tracked.then_some(local_id),
                     channel: target,
                     text: shown,
                     notice,
                     action,
-                }
+                })
             }
             Err(error) => {
                 self.echoes.untrack(local_id);
-                Event::SendFailed {
+                Event::Diagnostic(crate::DiagnosticEvent::SendFailed {
                     command: false,
                     reason: error,
-                }
+                })
             }
         };
         self.emit(event).await
@@ -3753,10 +3793,10 @@ impl Worker {
                 ControlFlow::Continue(())
             }
             Err(error) => {
-                self.emit(Event::SendFailed {
+                self.emit(Event::Diagnostic(crate::DiagnosticEvent::SendFailed {
                     command: true,
                     reason: error,
-                })
+                }))
                 .await
             }
         }
@@ -3765,8 +3805,8 @@ impl Worker {
     async fn send_ctcp(&mut self, nick: &str, tag: &str, args: &str) -> Flow {
         if !self.registration.registered {
             return self
-                .emit(Event::CtcpLine(format!(
-                    "CTCP {tag} request to {nick} not sent: not connected yet"
+                .emit(Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(
+                    format!("CTCP {tag} request to {nick} not sent: not connected yet"),
                 )))
                 .await;
         }
@@ -3828,7 +3868,9 @@ impl Worker {
             .await;
         let _ = self
             .events
-            .send(Event::Disconnected(ALIVE_CHECK_FAILED.into()))
+            .send(Event::Connection(crate::ConnectionEvent::Disconnected(
+                ALIVE_CHECK_FAILED.into(),
+            )))
             .await;
     }
 
@@ -3837,10 +3879,10 @@ impl Worker {
     async fn refuse_held(&mut self, command: Outgoing) -> Flow {
         match command {
             Outgoing::OwnAvatar { request, .. } => {
-                self.emit(Event::OwnAvatarFailed {
+                self.emit(Event::Metadata(crate::MetadataEvent::OwnAvatarFailed {
                     request,
                     failure: AvatarRequestFailure::Busy,
-                })
+                }))
                 .await
             }
             Outgoing::OlderHistory {
@@ -3850,9 +3892,9 @@ impl Worker {
                     .await
             }
             _ => {
-                self.emit(Event::ServerLine(
+                self.emit(Event::Diagnostic(crate::DiagnosticEvent::ServerLine(
                     "Command not sent: the connection is being checked.".into(),
-                ))
+                )))
                 .await
             }
         }
@@ -3864,8 +3906,8 @@ impl Worker {
         if count > 0 {
             let _ = self
                 .events
-                .send(Event::ServerLine(format!(
-                    "{count} command(s) not sent: the connection was lost."
+                .send(Event::Diagnostic(crate::DiagnosticEvent::ServerLine(
+                    format!("{count} command(s) not sent: the connection was lost."),
                 )))
                 .await;
         }
@@ -3897,7 +3939,13 @@ impl Worker {
                 self.transcript.record(WireDirection::Sent, line).await;
                 ControlFlow::Continue(())
             }
-            Err(failure) => self.emit(Event::OwnAvatarFailed { request, failure }).await,
+            Err(failure) => {
+                self.emit(Event::Metadata(crate::MetadataEvent::OwnAvatarFailed {
+                    request,
+                    failure,
+                }))
+                .await
+            }
         }
     }
 
@@ -3936,7 +3984,12 @@ impl Worker {
             }
         };
         match failure {
-            Some(failure) => self.emit(Event::RealNameFailed(failure)).await,
+            Some(failure) => {
+                self.emit(Event::Connection(crate::ConnectionEvent::RealNameFailed(
+                    failure,
+                )))
+                .await
+            }
             None => ControlFlow::Continue(()),
         }
     }
@@ -3978,7 +4031,12 @@ impl Worker {
             self.transcript.record(WireDirection::Sent, line).await;
         }
         let _ = tokio::time::timeout(flush_limit, link.close()).await;
-        let _ = self.events.send(Event::Closed(closed.into())).await;
+        let _ = self
+            .events
+            .send(Event::Connection(crate::ConnectionEvent::Closed(
+                closed.into(),
+            )))
+            .await;
         ControlFlow::Break(())
     }
 
@@ -3986,9 +4044,9 @@ impl Worker {
     async fn on_nickname_refused(&mut self) -> Flow {
         if self.registration.registered {
             return self
-                .emit(Event::ServerLine(
+                .emit(Event::Diagnostic(crate::DiagnosticEvent::ServerLine(
                     "Nickname change rejected: the nickname is in use or invalid (432/433).".into(),
-                ))
+                )))
                 .await;
         }
         // The configured policy tries another nickname on this connection
@@ -4017,7 +4075,10 @@ impl Worker {
         .await;
         self.registration.reject_nickname(&self.current_nick);
         let nickname = self.current_nick.clone();
-        self.emit(Event::NicknameRejected { nickname }).await
+        self.emit(Event::Connection(
+            crate::ConnectionEvent::NicknameRejected { nickname },
+        ))
+        .await
     }
 
     async fn on_incoming(
@@ -4046,11 +4107,10 @@ impl Worker {
                 let detail = stream_error_detail(&error);
                 self.note(format!("IRC stream failed: {detail}")).await;
                 let detail = stream_error_reason(&error);
-                let event = self
-                    .registration
-                    .refusal
-                    .take()
-                    .map_or(Event::Disconnected(detail), Event::Refused);
+                let event = self.registration.refusal.take().map_or(
+                    Event::Connection(crate::ConnectionEvent::Disconnected(detail)),
+                    |reason| Event::Connection(crate::ConnectionEvent::Refused(reason)),
+                );
                 let _ = self.events.send(event).await;
                 ControlFlow::Break(())
             }
@@ -4058,8 +4118,12 @@ impl Worker {
                 self.report_held().await;
                 self.note("Server closed the IRC stream.").await;
                 let event = self.registration.refusal.take().map_or_else(
-                    || Event::Disconnected("Server closed the connection.".into()),
-                    Event::Refused,
+                    || {
+                        Event::Connection(crate::ConnectionEvent::Disconnected(
+                            "Server closed the connection.".into(),
+                        ))
+                    },
+                    |reason| Event::Connection(crate::ConnectionEvent::Refused(reason)),
                 );
                 let _ = self.events.send(event).await;
                 ControlFlow::Break(())
@@ -4088,11 +4152,11 @@ impl Worker {
         if !self.wire_encoding.eq_ignore_ascii_case("UTF-8") && requires_utf8(&message) {
             let _ = self
                 .events
-                .send(Event::Refused(
+                .send(Event::Connection(crate::ConnectionEvent::Refused(
                     "Server requires UTF-8 (UTF8ONLY); change this server's character \
                      encoding to UTF-8."
                         .into(),
-                ))
+                )))
                 .await;
             return ControlFlow::Break(());
         }
@@ -4166,7 +4230,10 @@ impl Worker {
                         self.note(note).await;
                     }
                     self.note(format!("Negotiation refused: {error}")).await;
-                    let _ = self.events.send(Event::Refused(error)).await;
+                    let _ = self
+                        .events
+                        .send(Event::Connection(crate::ConnectionEvent::Refused(error)))
+                        .await;
                     return ControlFlow::Break(());
                 }
             }
@@ -4183,7 +4250,7 @@ impl Worker {
                 .metadata
                 .reset()
                 .into_iter()
-                .chain([Event::AvatarsReset])
+                .chain([Event::Metadata(crate::MetadataEvent::AvatarsReset)])
                 .collect();
             self.emit_merged(reset).await?;
         }
@@ -4217,7 +4284,10 @@ impl Worker {
             if let Some(peers) = self.peers.as_mut() {
                 peers.rekey(announced);
             }
-            self.emit(Event::NameRule(announced.rule())).await?;
+            self.emit(Event::Connection(crate::ConnectionEvent::NameRule(
+                announced.rule(),
+            )))
+            .await?;
         }
         if prefix_changed {
             // One channel at a time: its list, then what the regain logic
@@ -4228,14 +4298,18 @@ impl Worker {
                     continue;
                 };
                 let steps = self.regain_summary(&channel, false);
-                self.emit(Event::Names { channel, users }).await?;
+                self.emit(Event::Roster(crate::RosterEvent::Names { channel, users }))
+                    .await?;
                 self.apply_regain(steps).await?;
             }
         }
         if let Some(update) = advertised_filehost(message)
             && let Some(announced) = self.filehost.update(update)
         {
-            self.emit(Event::FileHost(announced)).await?;
+            self.emit(Event::Connection(crate::ConnectionEvent::FileHost(
+                announced,
+            )))
+            .await?;
         }
         ControlFlow::Continue(history_started)
     }
@@ -4254,7 +4328,12 @@ impl Worker {
         ) {
             if let Err(error) = self.negotiation.registered() {
                 self.note(format!("Negotiation refused: {error}")).await;
-                let _ = self.events.send(Event::Refused(error.into())).await;
+                let _ = self
+                    .events
+                    .send(Event::Connection(crate::ConnectionEvent::Refused(
+                        error.into(),
+                    )))
+                    .await;
                 return ControlFlow::Break(());
             }
             self.registration.registered = true;
@@ -4265,8 +4344,10 @@ impl Worker {
         // the application forgets it only on disconnect.
         if self.history_available != (self.registration.registered && self.history_enabled) {
             self.history_available = self.registration.registered && self.history_enabled;
-            self.emit(Event::HistoryAvailable(self.history_available))
-                .await?;
+            self.emit(Event::History(crate::HistoryEvent::HistoryAvailable(
+                self.history_available,
+            )))
+            .await?;
             // Once per connection: which conversations had
             // messages while we were away. Their history
             // follows through the same queue.
@@ -4288,7 +4369,8 @@ impl Worker {
         };
         if !start.is_empty() {
             self.send_commands(start).await?;
-            self.emit(Event::MetadataReady).await?;
+            self.emit(Event::Metadata(crate::MetadataEvent::MetadataReady))
+                .await?;
         }
         // Enabled after registration (CAP NEW): the channels
         // already joined get their history too.
@@ -4320,11 +4402,11 @@ impl Worker {
                         history::Page::Before { request } => Some(request),
                         _ => None,
                     };
-                    self.emit(Event::HistoryLine {
+                    self.emit(Event::History(crate::HistoryEvent::HistoryLine {
                         channel: streamed.channel,
                         request,
                         message: streamed.message,
-                    })
+                    }))
                     .await?;
                     return ControlFlow::Continue(true);
                 }
@@ -4338,8 +4420,10 @@ impl Worker {
         // The server withdrew setname: waiting requests end.
         if self.pending_setname > 0 && !self.negotiation.enabled(cap::SETNAME) {
             self.pending_setname = 0;
-            self.emit(Event::RealNameFailed(RealNameFailure::Unsupported))
-                .await?;
+            self.emit(Event::Connection(crate::ConnectionEvent::RealNameFailed(
+                RealNameFailure::Unsupported,
+            )))
+            .await?;
         }
         // SETNAME is never chat: ours is reported, others' are
         // not tracked.
@@ -4348,9 +4432,9 @@ impl Worker {
                 if self.is_own_source(message) {
                     self.pending_setname = self.pending_setname.saturating_sub(1);
                     let realname = args.last().map(String::as_str).unwrap_or_default();
-                    let event = Event::RealNameChanged {
+                    let event = Event::Connection(crate::ConnectionEvent::RealNameChanged {
                         realname: peer_avatar::without_mark(realname).to_owned(),
-                    };
+                    });
                     self.emit(event).await?;
                 }
                 ControlFlow::Continue(true)
@@ -4364,8 +4448,10 @@ impl Worker {
                     .filter(|_| args.len() > 1)
                     .cloned()
                     .unwrap_or_default();
-                self.emit(Event::RealNameFailed(RealNameFailure::Rejected(detail)))
-                    .await?;
+                self.emit(Event::Connection(crate::ConnectionEvent::RealNameFailed(
+                    RealNameFailure::Rejected(detail),
+                )))
+                .await?;
                 ControlFlow::Continue(true)
             }
             _ => ControlFlow::Continue(false),
@@ -4540,25 +4626,26 @@ impl Worker {
         );
         for event in translated
             .into_iter()
-            .chain(whois_reply.map(|info| Event::Whois(Box::new(info))))
+            .chain(whois_reply.map(|info| Event::Whois(crate::WhoisEvent::Whois(Box::new(info)))))
         {
             match &event {
-                Event::Registered { nickname } | Event::NickChanged { nickname } => {
+                Event::Connection(crate::ConnectionEvent::Registered { nickname })
+                | Event::Connection(crate::ConnectionEvent::NickChanged { nickname }) => {
                     self.current_nick = nickname.clone();
                     self.publish_relay_prefix();
                 }
                 // Someone speaking live may be asked about
                 // their avatar; nobody else is.
-                Event::ChannelMessage {
+                Event::Message(crate::MessageEvent::ChannelMessage {
                     sender,
                     replayed: false,
                     ..
-                }
-                | Event::PrivateMessage {
+                })
+                | Event::Message(crate::MessageEvent::PrivateMessage {
                     sender,
                     replayed: false,
                     ..
-                } => {
+                }) => {
                     let (remembered, note) = match self.peers.as_mut() {
                         Some(peers) => (
                             speaker_identity.as_ref().and_then(|(user, host)| {
@@ -4584,33 +4671,39 @@ impl Worker {
                 _ => {}
             }
             match &event {
-                Event::Joined { channel } | Event::JoinedReplayed { channel } => {
+                Event::Channel(crate::ChannelEvent::Joined { channel })
+                | Event::Channel(crate::ChannelEvent::JoinedReplayed { channel }) => {
                     self.regain.joined(channel)
                 }
-                Event::Parted { channel } => regain_steps.extend(self.regain.parted(channel)),
-                Event::Topic { channel, topic, .. } => self.regain.topic(channel, topic),
-                Event::Names { channel, .. } => {
+                Event::Channel(crate::ChannelEvent::Parted { channel }) => {
+                    regain_steps.extend(self.regain.parted(channel))
+                }
+                Event::Channel(crate::ChannelEvent::Topic { channel, topic, .. }) => {
+                    self.regain.topic(channel, topic)
+                }
+                Event::Roster(crate::RosterEvent::Names { channel, .. }) => {
                     regain_steps.extend(self.regain_summary(channel, names_end))
                 }
-                Event::MemberJoined { channel, .. }
-                | Event::MemberLeft { channel, .. }
-                | Event::MemberRenamed { channel, .. }
-                | Event::MemberRole { channel, .. } => {
+                Event::Roster(crate::RosterEvent::MemberJoined { channel, .. })
+                | Event::Roster(crate::RosterEvent::MemberLeft { channel, .. })
+                | Event::Roster(crate::RosterEvent::MemberRenamed { channel, .. })
+                | Event::Roster(crate::RosterEvent::MemberRole { channel, .. }) => {
                     regain_steps.extend(self.regain_summary(channel, false))
                 }
-                Event::ChannelActivity {
+                Event::Roster(crate::RosterEvent::ChannelActivity {
                     channel,
                     kind: ChannelActivityKind::JoinFailed { .. },
                     ..
-                } => regain_steps.extend(self.regain.join_failed(channel)),
+                }) => regain_steps.extend(self.regain.join_failed(channel)),
                 _ => {}
             }
             if self.track_accounts {
                 match &event {
-                    Event::Names { channel, users } => {
+                    Event::Roster(crate::RosterEvent::Names { channel, users }) => {
                         account_events.extend(self.accounts.names(channel, users))
                     }
-                    Event::Joined { channel } | Event::JoinedReplayed { channel } => {
+                    Event::Channel(crate::ChannelEvent::Joined { channel })
+                    | Event::Channel(crate::ChannelEvent::JoinedReplayed { channel }) => {
                         self.accounts.joined(channel)
                     }
                     _ => {}
@@ -4708,7 +4801,11 @@ impl Worker {
                     self.send_commands(commands).await?;
                 }
                 regain::Step::Status(channel, status) => {
-                    self.emit(Event::OpRegain { channel, status }).await?;
+                    self.emit(Event::Channel(crate::ChannelEvent::OpRegain {
+                        channel,
+                        status,
+                    }))
+                    .await?;
                 }
             }
         }
@@ -4772,9 +4869,11 @@ impl Worker {
                 &self.isupport,
                 self.replay.in_history_batch(message),
             )
-            .map(|(channel, flags)| Event::ChannelModes {
-                channel,
-                label: chanmodes::label(&flags),
+            .map(|(channel, flags)| {
+                Event::Channel(crate::ChannelEvent::ChannelModes {
+                    channel,
+                    label: chanmodes::label(&flags),
+                })
             })
             .into_iter()
             .collect()
@@ -4888,8 +4987,12 @@ impl Worker {
             self.note(format!("SASL did not finish: {stage}.")).await;
         }
         let event = self.registration.refusal.take().map_or_else(
-            || Event::Disconnected("Registration timed out.".into()),
-            Event::Refused,
+            || {
+                Event::Connection(crate::ConnectionEvent::Disconnected(
+                    "Registration timed out.".into(),
+                ))
+            },
+            |reason| Event::Connection(crate::ConnectionEvent::Refused(reason)),
         );
         let _ = self.events.send(event).await;
     }
@@ -4911,7 +5014,11 @@ async fn request_history(
         return true;
     };
     if let Err(detail) = send_all(sender, transcript, vec![command]).await {
-        let _ = events.send(Event::Disconnected(detail)).await;
+        let _ = events
+            .send(Event::Connection(crate::ConnectionEvent::Disconnected(
+                detail,
+            )))
+            .await;
         return false;
     }
     // Only recent history needs its place reserved; an older page goes
@@ -4922,7 +5029,10 @@ async fn request_history(
         history::Page::Before { .. } | history::Page::Targets { .. } => return true,
     };
     events
-        .send(Event::HistoryRequested { channel, resumed })
+        .send(Event::History(crate::HistoryEvent::HistoryRequested {
+            channel,
+            resumed,
+        }))
         .await
         .is_ok()
 }
@@ -4939,15 +5049,19 @@ async fn history_finished(
     }
     let status = finished.older_status();
     let event = match finished.page {
-        history::Page::Latest | history::Page::Resume => Event::ChannelHistory {
-            channel: finished.channel,
-            incomplete: finished.incomplete,
-        },
-        history::Page::Before { request } => Event::OlderChannelHistory {
-            channel: finished.channel,
-            request,
-            status,
-        },
+        history::Page::Latest | history::Page::Resume => {
+            Event::History(crate::HistoryEvent::ChannelHistory {
+                channel: finished.channel,
+                incomplete: finished.incomplete,
+            })
+        }
+        history::Page::Before { request } => {
+            Event::History(crate::HistoryEvent::OlderChannelHistory {
+                channel: finished.channel,
+                request,
+                status,
+            })
+        }
         // Its peers were queued when the reply ended; nothing to report.
         history::Page::Targets { .. } => return true,
     };
@@ -4981,16 +5095,16 @@ async fn send_all(
     Ok(())
 }
 
-/// The reason of [`Event::Refused`] when the server answered registration
+/// The reason of [`crate::ConnectionEvent::Refused`] when the server answered registration
 /// with 464 (password missing or wrong), so a caller can ask for the server
 /// password instead of showing an error.
 pub const PASSWORD_REFUSED: &str = "Server rejected the password (464).";
 
-/// The reason of [`Event::Refused`] when SASL authentication failed (902,
+/// The reason of [`crate::ConnectionEvent::Refused`] when SASL authentication failed (902,
 /// 904 and the like), so a caller can ask for the SASL password again.
 pub const SASL_FAILED: &str = "SASL authentication failed.";
 
-/// The reason of [`Event::Refused`] when the server refused the SASL key of
+/// The reason of [`crate::ConnectionEvent::Refused`] when the server refused the SASL key of
 /// `ECDSA-NIST256P-CHALLENGE`. There is no password to ask for again, so
 /// this is shown as an error and the connection is not retried.
 pub const SASL_KEY_REFUSED: &str = "SASL authentication failed: the server refused the key. Check that the key is registered for this account.";
@@ -5029,10 +5143,10 @@ impl RosterTracker {
                 }
                 Some(actor) if self.members.join(channel, actor) => {
                     self.presence.join(channel, actor);
-                    vec![Event::MemberJoined {
+                    vec![Event::Roster(crate::RosterEvent::MemberJoined {
                         channel: channel.clone(),
                         nickname: actor.to_owned(),
-                    }]
+                    })]
                 }
                 _ => Vec::new(),
             },
@@ -5060,7 +5174,9 @@ impl RosterTracker {
                 self.members
                     .quit(actor)
                     .into_iter()
-                    .map(|(channel, nickname)| Event::MemberLeft { channel, nickname })
+                    .map(|(channel, nickname)| {
+                        Event::Roster(crate::RosterEvent::MemberLeft { channel, nickname })
+                    })
                     .collect()
             }
             IrcCommand::NICK(new_nick) => {
@@ -5072,15 +5188,17 @@ impl RosterTracker {
                     .rename(actor, new_nick)
                     .into_iter()
                     .flat_map(|renamed| {
-                        let renamed_event = Event::MemberRenamed {
+                        let renamed_event = Event::Roster(crate::RosterEvent::MemberRenamed {
                             channel: renamed.channel.clone(),
                             from: renamed.from,
                             to: new_nick.clone(),
-                        };
+                        });
                         // Left out of the list for a limit: gone for the app too.
-                        let dropped = (!renamed.kept).then(|| Event::MemberLeft {
-                            channel: renamed.channel,
-                            nickname: new_nick.clone(),
+                        let dropped = (!renamed.kept).then(|| {
+                            Event::Roster(crate::RosterEvent::MemberLeft {
+                                channel: renamed.channel,
+                                nickname: new_nick.clone(),
+                            })
                         });
                         std::iter::once(renamed_event).chain(dropped)
                     })
@@ -5093,9 +5211,11 @@ impl RosterTracker {
                 self.members
                     .mode(channel, &changes, &isupport.prefixes)
                     .into_iter()
-                    .map(|member| Event::MemberRole {
-                        channel: channel.clone(),
-                        member,
+                    .map(|member| {
+                        Event::Roster(crate::RosterEvent::MemberRole {
+                            channel: channel.clone(),
+                            member,
+                        })
                     })
                     .collect()
             }
@@ -5114,10 +5234,10 @@ impl RosterTracker {
                     return Vec::new();
                 };
                 self.presence.replace_channel(channel, &users);
-                vec![Event::Names {
+                vec![Event::Roster(crate::RosterEvent::Names {
                     channel: channel.clone(),
                     users,
-                }]
+                })]
             }
             _ => Vec::new(),
         }
@@ -5127,10 +5247,10 @@ impl RosterTracker {
         match self.members.part(channel, nickname) {
             Some(listed) => {
                 self.presence.part(channel, nickname);
-                vec![Event::MemberLeft {
+                vec![Event::Roster(crate::RosterEvent::MemberLeft {
                     channel: channel.to_owned(),
                     nickname: listed,
-                }]
+                })]
             }
             None => Vec::new(),
         }
@@ -5259,11 +5379,11 @@ fn command_rejection(message: &IrcMessage) -> Option<Event> {
         [command, .., reason] if code == 400 => (reason, Some(command.clone())),
         [.., reason] => (reason, None),
     };
-    Some(Event::CommandRejected {
+    Some(Event::Diagnostic(crate::DiagnosticEvent::CommandRejected {
         code,
         command,
         reason: reason.clone(),
-    })
+    }))
 }
 
 /// The channel topic a server line states or changes, if it is one.
@@ -5284,11 +5404,13 @@ fn topic_event(
         IrcCommand::TOPIC(..) => message.source_nickname().map(str::to_owned),
         _ => None,
     };
-    types.is_channel(channel).then(|| Event::Topic {
-        channel: channel.clone(),
-        topic,
-        changed_by,
-        server_time,
+    types.is_channel(channel).then(|| {
+        Event::Channel(crate::ChannelEvent::Topic {
+            channel: channel.clone(),
+            topic,
+            changed_by,
+            server_time,
+        })
     })
 }
 
@@ -5319,7 +5441,7 @@ fn private_message(
         && !crate::text::same_nickname(mapping, target, current_nick)
         && valid_nickname(target)
     {
-        return Some(Event::OwnPrivateMessage {
+        return Some(Event::Message(crate::MessageEvent::OwnPrivateMessage {
             target: target.clone(),
             // Another client's IDENTIFY, or its playback, is hidden too.
             text: echo_text(target, text.clone()),
@@ -5327,12 +5449,12 @@ fn private_message(
             server_time,
             msgid: tags::msgid(message).map(str::to_owned),
             replayed,
-        });
+        }));
     }
     if !crate::text::same_nickname(mapping, target, current_nick) {
         return None;
     }
-    Some(Event::PrivateMessage {
+    Some(Event::Message(crate::MessageEvent::PrivateMessage {
         sender: sender.clone(),
         text: text.clone(),
         notice,
@@ -5340,7 +5462,7 @@ fn private_message(
         msgid: tags::msgid(message).map(str::to_owned),
         account: tags::account(message).map(str::to_owned),
         replayed,
-    })
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5380,31 +5502,35 @@ fn translate_message(
                     .filter(|mask| !mask.is_empty())
                     .map(str::to_owned)
             });
-            Event::ChannelActivity {
+            Event::Roster(crate::RosterEvent::ChannelActivity {
                 channel: channel.clone(),
                 actor: actor.clone(),
                 kind: ChannelActivityKind::Joined { mask },
                 server_time,
-            }
+            })
         }),
-        IrcCommand::PART(channel, reason) => actor.as_ref().map(|actor| Event::ChannelActivity {
-            channel: channel.clone(),
-            actor: actor.clone(),
-            kind: ChannelActivityKind::Left {
-                reason: reason.clone(),
-            },
-            server_time,
+        IrcCommand::PART(channel, reason) => actor.as_ref().map(|actor| {
+            Event::Roster(crate::RosterEvent::ChannelActivity {
+                channel: channel.clone(),
+                actor: actor.clone(),
+                kind: ChannelActivityKind::Left {
+                    reason: reason.clone(),
+                },
+                server_time,
+            })
         }),
-        IrcCommand::KICK(channel, target, reason) => Some(Event::ChannelActivity {
-            channel: channel.clone(),
-            actor: actor.clone().unwrap_or_else(|| "server".into()),
-            kind: ChannelActivityKind::Kicked {
-                target: target.clone(),
-                reason: reason.clone(),
-                own: is_own(target),
-            },
-            server_time,
-        }),
+        IrcCommand::KICK(channel, target, reason) => {
+            Some(Event::Roster(crate::RosterEvent::ChannelActivity {
+                channel: channel.clone(),
+                actor: actor.clone().unwrap_or_else(|| "server".into()),
+                kind: ChannelActivityKind::Kicked {
+                    target: target.clone(),
+                    reason: reason.clone(),
+                    own: is_own(target),
+                },
+                server_time,
+            }))
+        }
         IrcCommand::Response(
             response @ (Response::ERR_CHANNELISFULL
             | Response::ERR_INVITEONLYCHAN
@@ -5412,30 +5538,34 @@ fn translate_message(
             | Response::ERR_BADCHANNELKEY),
             args,
         ) => match args.as_slice() {
-            [_, channel, reason, ..] if types.is_channel(channel) => Some(Event::ChannelActivity {
-                channel: channel.clone(),
-                actor: "server".into(),
-                kind: ChannelActivityKind::JoinFailed {
-                    banned: *response == Response::ERR_BANNEDFROMCHAN,
-                    bad_key: *response == Response::ERR_BADCHANNELKEY,
-                    reason: reason.clone(),
-                },
-                server_time,
-            }),
+            [_, channel, reason, ..] if types.is_channel(channel) => {
+                Some(Event::Roster(crate::RosterEvent::ChannelActivity {
+                    channel: channel.clone(),
+                    actor: "server".into(),
+                    kind: ChannelActivityKind::JoinFailed {
+                        banned: *response == Response::ERR_BANNEDFROMCHAN,
+                        bad_key: *response == Response::ERR_BADCHANNELKEY,
+                        reason: reason.clone(),
+                    },
+                    server_time,
+                }))
+            }
             _ => None,
         },
-        IrcCommand::ChannelMODE(channel, modes) => Some(Event::ChannelActivity {
-            channel: channel.clone(),
-            actor: actor.clone().unwrap_or_else(|| "server".into()),
-            kind: ChannelActivityKind::ModeChanged {
-                modes: mode_words(modes).join(" "),
-                privileges: privilege_changes(isupport.mode_changes(modes)),
-                // Only a history batch: a server's own live line has no
-                // user mask but is not a replay.
-                replayed: replay.in_history_batch(&message),
-            },
-            server_time,
-        }),
+        IrcCommand::ChannelMODE(channel, modes) => {
+            Some(Event::Roster(crate::RosterEvent::ChannelActivity {
+                channel: channel.clone(),
+                actor: actor.clone().unwrap_or_else(|| "server".into()),
+                kind: ChannelActivityKind::ModeChanged {
+                    modes: mode_words(modes).join(" "),
+                    privileges: privilege_changes(isupport.mode_changes(modes)),
+                    // Only a history batch: a server's own live line has no
+                    // user mask but is not a replay.
+                    replayed: replay.in_history_batch(&message),
+                },
+                server_time,
+            }))
+        }
         _ => None,
     };
     let member_events = roster.apply(&message, isupport, is_own);
@@ -5443,7 +5573,8 @@ fn translate_message(
     let changed_channels: Vec<String> = member_events
         .iter()
         .filter_map(|event| match event {
-            Event::MemberLeft { channel, .. } | Event::MemberRenamed { channel, .. } => {
+            Event::Roster(crate::RosterEvent::MemberLeft { channel, .. })
+            | Event::Roster(crate::RosterEvent::MemberRenamed { channel, .. }) => {
                 Some(channel.clone())
             }
             _ => None,
@@ -5456,47 +5587,49 @@ fn translate_message(
         return vec![private];
     }
     let mut translated = match &message.command {
-        IrcCommand::Response(Response::RPL_WELCOME, args) => vec![Event::Registered {
-            nickname: args
-                .first()
-                .cloned()
-                .unwrap_or_else(|| current_nick.to_owned()),
-        }],
+        IrcCommand::Response(Response::RPL_WELCOME, args) => {
+            vec![Event::Connection(crate::ConnectionEvent::Registered {
+                nickname: args
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| current_nick.to_owned()),
+            })]
+        }
         IrcCommand::JOIN(channel, _, _) if own_source => {
             let channel = channel.clone();
             vec![if replay.in_history_batch(&message) {
-                Event::JoinedReplayed { channel }
+                Event::Channel(crate::ChannelEvent::JoinedReplayed { channel })
             } else {
-                Event::Joined { channel }
+                Event::Channel(crate::ChannelEvent::Joined { channel })
             }]
         }
         IrcCommand::PART(channel, _) if own_source => {
-            vec![Event::Parted {
+            vec![Event::Channel(crate::ChannelEvent::Parted {
                 channel: channel.clone(),
-            }]
+            })]
         }
         IrcCommand::KICK(channel, nickname, _) if is_own(nickname) => {
-            vec![Event::Parted {
+            vec![Event::Channel(crate::ChannelEvent::Parted {
                 channel: channel.clone(),
-            }]
+            })]
         }
         IrcCommand::NICK(nickname) if own_source => {
-            vec![Event::NickChanged {
+            vec![Event::Connection(crate::ConnectionEvent::NickChanged {
                 nickname: nickname.clone(),
-            }]
+            })]
         }
         IrcCommand::NICK(nickname) => match message.source_nickname() {
-            Some(from) => vec![Event::UserNickChanged {
+            Some(from) => vec![Event::Roster(crate::RosterEvent::UserNickChanged {
                 from: from.to_owned(),
                 to: nickname.clone(),
-            }],
+            })],
             None => Vec::new(),
         },
         IrcCommand::PRIVMSG(target, text) | IrcCommand::NOTICE(target, text)
             if types.is_channel(target) =>
         {
             let sender = message.source_nickname().unwrap_or("server");
-            vec![Event::ChannelMessage {
+            vec![Event::Message(crate::MessageEvent::ChannelMessage {
                 channel: target.clone(),
                 sender: sender.to_owned(),
                 text: text.clone(),
@@ -5505,7 +5638,7 @@ fn translate_message(
                 msgid: tags::msgid(&message).map(str::to_owned),
                 account: tags::account(&message).map(str::to_owned),
                 replayed,
-            }]
+            })]
         }
         // The member list comes from `RosterTracker::apply` below.
         IrcCommand::Response(Response::RPL_ENDOFNAMES, _) => Vec::new(),
@@ -5515,8 +5648,8 @@ fn translate_message(
                 .collect::<Vec<_>>();
             let shown =
                 without_channel_key(&message).or_else(|| without_authenticate_data(&message));
-            events.push(Event::ServerLine(tags::untagged_line(
-                shown.as_ref().unwrap_or(&message),
+            events.push(Event::Diagnostic(crate::DiagnosticEvent::ServerLine(
+                tags::untagged_line(shown.as_ref().unwrap_or(&message)),
             )));
             events.extend(command_rejection(&message));
             events
@@ -5528,36 +5661,32 @@ fn translate_message(
     if let IrcCommand::QUIT(reason) = &message.command
         && let Some(actor) = &actor
     {
-        translated.push(Event::UserQuit {
+        translated.push(Event::Roster(crate::RosterEvent::UserQuit {
             nickname: actor.clone(),
             reason: reason.clone(),
-        });
-        translated.extend(
-            changed_channels
-                .iter()
-                .map(|channel| Event::ChannelActivity {
-                    channel: channel.clone(),
-                    actor: actor.clone(),
-                    kind: ChannelActivityKind::Quit {
-                        reason: reason.clone(),
-                    },
-                    server_time,
-                }),
-        );
+        }));
+        translated.extend(changed_channels.iter().map(|channel| {
+            Event::Roster(crate::RosterEvent::ChannelActivity {
+                channel: channel.clone(),
+                actor: actor.clone(),
+                kind: ChannelActivityKind::Quit {
+                    reason: reason.clone(),
+                },
+                server_time,
+            })
+        }));
     }
     if let IrcCommand::NICK(to) = &message.command
         && let Some(actor) = &actor
     {
-        translated.extend(
-            changed_channels
-                .iter()
-                .map(|channel| Event::ChannelActivity {
-                    channel: channel.clone(),
-                    actor: actor.clone(),
-                    kind: ChannelActivityKind::NickChanged { to: to.clone() },
-                    server_time,
-                }),
-        );
+        translated.extend(changed_channels.iter().map(|channel| {
+            Event::Roster(crate::RosterEvent::ChannelActivity {
+                channel: channel.clone(),
+                actor: actor.clone(),
+                kind: ChannelActivityKind::NickChanged { to: to.clone() },
+                server_time,
+            })
+        }));
     }
     translated.extend(member_events);
     translated
