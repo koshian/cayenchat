@@ -83,6 +83,14 @@ copying an image together with text pastes the image into the send box and
 the text elsewhere. The synchronous `read_text`/`read_image` (X11 path and
 primary selection) are unchanged.
 
+## X11 click during XIM composition (CayenChat #1605)
+
+Clicking another control while an XIM composition is active resets the input
+context and unmarks the visible preedit in the text field. Some input methods
+then send the reset's empty preedit callbacks followed by a commit containing
+that same text. The X11 client drops only a commit matching the preedit that
+was visible at reset; a new non-empty preedit clears the pending match.
+
 ## XIM errors by severity (CayenChat #1356, D113)
 
 Upstream gives XIM up on any error of `filter_event` and leaves the composition

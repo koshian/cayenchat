@@ -212,6 +212,10 @@ pub struct X11ClientState {
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
     pub(crate) xim_handler: Option<XimHandler>,
+    /// The visible preedit before a click reset, whose matching commit may
+    /// arrive after it was already unmarked in the text field.
+    ignore_reset_commit: Option<String>,
+    xim_preedit_text: String,
     /// Paces the attempts to connect to XIM again after it was given up.
     xim_reconnect: XimReconnect,
     pub modifiers: Modifiers,
@@ -529,6 +533,8 @@ impl X11Connection {
                 keyboard_layout,
                 ximc,
                 xim_handler,
+                ignore_reset_commit: None,
+                xim_preedit_text: String::new(),
                 xim_reconnect,
 
                 compose_state,
@@ -1305,6 +1311,7 @@ impl X11Client {
                     self.reset_ime();
                     window.handle_ime_unmark();
                     state = self.0.borrow_mut();
+                    state.ignore_reset_commit = Some(state.xim_preedit_text.clone());
                 } else if let Some(text) = state.pre_edit_text.take() {
                     if let Some(compose_state) = state.compose_state.as_mut() {
                         compose_state.reset();
@@ -1624,6 +1631,9 @@ impl X11Client {
         };
         let mut state = self.0.borrow_mut();
         state.composing = false;
+        if state.ignore_reset_commit.take().as_deref() == Some(text.as_str()) {
+            return Some(());
+        }
         drop(state);
         window.handle_ime_commit(text);
         Some(())
@@ -1637,6 +1647,10 @@ impl X11Client {
 
         let mut state = self.0.borrow_mut();
         let (mut ximc, xim_handler) = state.take_xim()?;
+        if !text.is_empty() {
+            state.ignore_reset_commit = None;
+        }
+        state.xim_preedit_text.clone_from(&text);
         state.composing = !text.is_empty();
         drop(state);
         window.handle_ime_preedit(text);
