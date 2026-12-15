@@ -11,6 +11,12 @@ use cayenchat_app::events::{
 
 use super::*;
 
+pub(crate) enum BatchConnectionEvent {
+    Other,
+    Disconnected,
+    Refused(Option<connect_auth::Refusal>),
+}
+
 /// What a conversation log records for channel activity: joins, parts, nick
 /// changes, kicks and operator or voice (`+o`, `-v`) changes. Other modes,
 /// replayed ones and refused joins are not logged.
@@ -58,6 +64,84 @@ fn activity_log(actor: &str, kind: &ChannelActivityKind) -> Vec<ActivityLog> {
 }
 
 impl ChatWindow {
+    /// Handles connection side effects that must happen before the event is
+    /// translated and applied, while returning what the batch aggregates.
+    pub(crate) fn handle_connection_batch_event(
+        &mut self,
+        network: NetworkId,
+        event: &Event,
+        cx: &mut Context<Self>,
+    ) -> BatchConnectionEvent {
+        use cayenchat_irc_core::ConnectionEvent as E;
+
+        match event {
+            Event::Connection(E::Disconnected(_)) => BatchConnectionEvent::Disconnected,
+            Event::Connection(E::Closed(_)) => {
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    session.lifecycle.closed_by_us();
+                }
+                BatchConnectionEvent::Disconnected
+            }
+            Event::Connection(E::Refused(reason)) => {
+                let sent = self
+                    .sessions
+                    .get(&network)
+                    .is_some_and(|session| session.server_password_used);
+                BatchConnectionEvent::Refused(connect_auth::Refusal::of(reason, sent))
+            }
+            Event::Connection(E::NicknameRejected { nickname }) => {
+                self.show_nick_prompt(network, nickname.clone(), cx);
+                BatchConnectionEvent::Other
+            }
+            Event::Connection(E::Registered { .. }) => {
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    // Registered: no refusal can follow, so sent passwords
+                    // are not needed again.
+                    session.sent_secrets = (None, None);
+                }
+                self.nick_prompts.retain(|prompt| prompt.network != network);
+                // Connected, so a password dialog left open is stale.
+                self.credential_prompts
+                    .retain(|prompt| prompt.network != network);
+                self.start_key_tracking(network, cx);
+                BatchConnectionEvent::Other
+            }
+            _ => BatchConnectionEvent::Other,
+        }
+    }
+
+    /// Handles JOIN key bookkeeping before normal translation. A key prompt
+    /// consumes the refusal notice, which must not also enter the channel log.
+    pub(crate) fn handle_join_batch_event(
+        &mut self,
+        network: NetworkId,
+        event: &Event,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match event {
+            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined { channel })
+            | Event::Channel(cayenchat_irc_core::ChannelEvent::JoinedReplayed { channel }) => {
+                self.key_join_succeeded(network, channel, cx);
+            }
+            Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
+                channel,
+                kind: ChannelActivityKind::JoinFailed { bad_key, .. },
+                ..
+            }) if self.key_join_refused(network, channel, *bad_key, cx) => {
+                self.apply_event(
+                    network,
+                    app::Event::JoinRefusedQuietly {
+                        channel: channel.clone(),
+                    },
+                    cx,
+                );
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
     /// Applies an event to the application state and does what it asks for.
     pub(crate) fn apply_event(&mut self, network: NetworkId, event: app::Event, cx: &mut App) {
         let context = EventContext {
@@ -297,7 +381,7 @@ impl ChatWindow {
         match event {
             Event::Connection(event) => self.connection_event(network, event, cx),
             Event::Channel(event) => self.channel_event(network, event),
-            Event::Roster(event) => self.roster_event(network, event),
+            Event::Roster(event) => self.roster_event(event),
             Event::Message(event) => self.message_event(network, event),
             Event::History(event) => self.history_event(network, event),
             Event::Metadata(event) => self.metadata_event(network, event),
@@ -514,11 +598,7 @@ impl ChatWindow {
         })
     }
 
-    fn roster_event(
-        &mut self,
-        _network: NetworkId,
-        event: cayenchat_irc_core::RosterEvent,
-    ) -> Option<app::Event> {
+    fn roster_event(&self, event: cayenchat_irc_core::RosterEvent) -> Option<app::Event> {
         use cayenchat_irc_core::RosterEvent as E;
 
         Some(match event {
