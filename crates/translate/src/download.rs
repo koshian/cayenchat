@@ -446,7 +446,7 @@ mod tests {
     use std::net::TcpListener;
     use std::process::{Child, Command, Stdio};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
     use std::time::Instant;
 
@@ -900,15 +900,14 @@ mod tests {
     /// `directory`: five bytes are in the partial file.
     struct OtherProcess {
         child: Option<Child>,
-        continue_download: Arc<AtomicBool>,
+        finish_response: Option<std::sync::mpsc::Sender<()>>,
     }
 
     impl OtherProcess {
         fn downloading(directory: &Path) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/model.gguf", listener.local_addr().unwrap());
-            let continue_download = Arc::new(AtomicBool::new(false));
-            let server_continue = continue_download.clone();
+            let (finish_response, response_finished) = std::sync::mpsc::channel();
             thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -925,12 +924,9 @@ mod tests {
                 );
                 let _ = stream.write_all(head.as_bytes());
                 let _ = stream.write_all(&BODY[..5]);
-                // Keep the response open until the parent lets the child
-                // continue, so the child never races a socket timeout while
-                // holding the download lock for the test.
-                while !server_continue.load(Ordering::SeqCst) {
-                    thread::sleep(Duration::from_millis(10));
-                }
+                // Keep the response open until the parent has checked that a
+                // second download waits for this process's lock.
+                let _ = response_finished.recv();
                 let _ = stream.write_all(&BODY[5..]);
             });
             let child = Command::new(std::env::current_exe().unwrap())
@@ -944,17 +940,17 @@ mod tests {
                 .unwrap();
             let mut other = OtherProcess {
                 child: Some(child),
-                continue_download,
+                finish_response: Some(finish_response),
             };
             let started = Instant::now();
             while !directory.join("holding").exists() {
                 let child = other.child.as_mut().unwrap();
-                if let Some(status) = child.try_wait().unwrap() {
+                if child.try_wait().unwrap().is_some() {
                     let child = other.child.take().unwrap();
                     let output = child.wait_with_output().unwrap();
                     panic!(
                         "child exited early with {}; stdout: {}; stderr: {}",
-                        status,
+                        output.status,
                         String::from_utf8_lossy(&output.stdout),
                         String::from_utf8_lossy(&output.stderr),
                     );
@@ -967,7 +963,7 @@ mod tests {
 
         /// Lets it finish its download.
         fn finish(mut self) {
-            self.continue_download.store(true, Ordering::SeqCst);
+            self.finish_response.take().unwrap().send(()).unwrap();
             self.child
                 .as_mut()
                 .unwrap()
@@ -979,7 +975,7 @@ mod tests {
             let output = self.child.take().unwrap().wait_with_output().unwrap();
             assert!(
                 output.status.success(),
-                "child exited with {}; stdout: {}; stderr: {}",
+                "child test process exited with {}; stdout: {}; stderr: {}",
                 output.status,
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr),
@@ -989,7 +985,9 @@ mod tests {
 
     impl Drop for OtherProcess {
         fn drop(&mut self) {
-            self.continue_download.store(true, Ordering::SeqCst);
+            if let Some(finish_response) = self.finish_response.take() {
+                let _ = finish_response.send(());
+            }
             if let Some(child) = &mut self.child {
                 let _ = child.kill();
                 let _ = child.wait();
