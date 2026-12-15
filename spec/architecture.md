@@ -609,9 +609,10 @@ window whenever the draft input changes, so rebuilding every retained line made
 typing, IME composition and channel switching slow, most visibly on Linux. The
 two logs, the member list and the channel tree are therefore separate views drawn
 with `AnyView::cached`: a keystroke redraws only the window shell and the input,
-while each pane reuses its previous layout and paint until the chat window is
-notified of a state change (or the pane itself scrolls or changes hover state).
-State changes that affect panes must call `cx.notify()` on the chat window.
+while each pane reuses its previous layout and paint. A single router observes
+the chat window and notifies only the panes whose rendered inputs changed; a
+pane's own scroll or hover state notifies that pane directly. State changes
+that affect panes still call `cx.notify()` on the chat window.
 The draft row is a separate GPUI entity (`DraftInput`, `ui` `draft_input.rs`):
 it owns the per-selection `TextInput`s, their editing and focus state, the
 bounded sent-message history, and paste events. `ChatWindow` supplies the
@@ -635,8 +636,8 @@ over the window's own elements) shows in none. A log redraws when what it
 compares with its last draw differs, and each value is of what that log shows
 alone. The channel tree is its own `ChannelTree` entity (#1508): it owns the
 virtual list, row projection, reveal position, drag feedback and group-name
-input. It observes the chat window, compares only the values the tree draws,
-and notifies itself when those values change. Selection, folding, moving and
+input. The router compares only the values the tree draws and notifies it when
+those values change. Selection, folding, moving and
 group changes go through the chat window's existing command or saved-layout
 paths. The channel log (`ChannelData`): the selection, the selected
 conversation's revision (or the newest line of the selected server's log), the
@@ -647,9 +648,13 @@ of the other conversations, the system lines and the wallpaper picture. So a
 line in another channel or a member list update leaves the channel log as it
 is, and a line in the selected channel leaves the combined log. And
 everything else a row shows asks where it changes, with
-`ChatWindow::redraw_logs` (appearance, servers, removed conversations,
-avatar notifications from a server, even with avatars hidden or an unchanged
-URL) or `redraw_channel_log` (search, translation, avatar pictures). **A new input of
+`ChatWindow::redraw_logs` (appearance, servers, removed conversations) or
+`redraw_channel_log` (search, translation, avatar pictures and avatar
+metadata/reset events affecting displayed rows). Avatar metadata and resets
+are matched against the nicknames of rows laid out in the last drawn frame;
+completion and retry are matched against the avatar sources requested by
+those rows. Thus off-screen history and roster entries do not wake a pane,
+while a visible row without an avatar can still receive a new one. **A new input of
 a log row needs one of the two**, or the row stays stale. A log is leased while
 it builds rows, so nothing reached from there may read or update it through the
 chat window.
@@ -657,10 +662,28 @@ The member list is its own `MemberList` entity (#1509, `ui` `member_list.rs`):
 it owns the virtual list's scroll position, the chosen members and the member
 context menu (the popup itself is drawn by the chat window, above the panes).
 The roster, names, rank marks and avatars stay app and window state: rows are
-built in the chat window's context, and the list redraws on every
-notification of the window, without keeping a copy to compare. Row listeners
-call the chat window, which then updates the list, because the list cannot be
-updated while it handles its own event and the window reaches into it.
+built in the chat window's context. Its `MemberData` compares the selected
+conversation and its member revision, a member-list avatar revision, a private
+peer's display name, own nickname, name rule, avatar setting and appearance.
+`AppState` advances a conversation's member revision only when its roster
+changes. The avatar revision advances only for avatar metadata or reset/move
+events affecting a member in the selected roster; ordinary events do not scan
+or copy the roster's avatar URLs. The router notifies the member list only when
+those inputs change. When an avatar load succeeds or fails, its source is
+matched against sources requested by the last drawn member rows. A retry timer
+notifies only panes with visible rows for due sources.
+The channel log records the rows supplied by its virtual list, including every
+row laid out when following the tail; it does not infer visibility from the
+logical scroll anchor. The uniform member list's measurement pass is excluded
+from its recorded avatar inputs.
+Cache releases use the image ID recorded by each pane when it draws the image.
+Only panes whose current cached draw references that ID are notified, and the
+atlas entry is dropped from the chat window after those panes redraw, including
+when the row has since scrolled off screen.
+Applying server settings notifies the list when the selected network's avatar
+setting or displayed saved avatar URL changes. Row listeners call the chat window,
+which then updates the list, because the list cannot be updated while it
+handles its own event and the window reaches into it.
 GPUI redraws every view, cached or not, after `window.refresh()`, which it
 calls itself when the focus moves and when a mouse button goes down or up on a
 clickable element. So a click still redraws the logs; this is not something a
@@ -3077,9 +3100,10 @@ lines, the server log or the combined log) and member rows get a
 fixed 16×16 slot (below the 20 px line height, so rows keep their height)
 between the time and the nickname, or before the member name. Rows ask for
 their avatar while they are drawn, so only visible rows plus the log's
-400 px overdraw cause requests; a large roster fetches nothing until its
-rows are on screen, and a URL shared by several users is fetched once. A
-loading avatar leaves the slot blank; a missing or failed one shows the
+400 px overdraw cause requests; list row-height measurement does not register
+an avatar input. A large roster fetches nothing until its rows are on screen,
+and a URL shared by several users is fetched once. A loading avatar leaves
+the slot blank; a missing or failed one shows the
 nickname's default avatar (`ui::default_avatar`: the `defaultAvatar.js`
 port, an SVG of 32 px rasterized by GPUI's `img`, kept per look in
 `ui::avatars`, at most 512, cleared when the setting is turned off). With
@@ -3087,9 +3111,14 @@ the setting off there is no slot, no lookup, no fetch, no decode and no
 default avatar; turning it off
 cancels loads, drops late results (cache generation), releases the
 records and drops the HTTP agent. Released images are removed from the GPU
-atlas only after both cached panes that draw avatars (channel log and member
-list) have redrawn, since a cached pane replays its last paint; if one
-lags, both are redrawn on the next frame.
+atlas after the cached panes that currently show an image have redrawn, since
+a cached pane replays its last paint. Each such pane is notified directly;
+panes that no longer show the image do not redraw for its release. Atlas
+registration is tracked separately from the image keys in the current cached
+draw, so an image whose row has scrolled away is dropped without waking a
+pane. Fetch completion and retry notifications match both the URL and pixel
+size requested by a drawn row; losing the metadata capability also redraws a
+drawn row whose image is still loading.
 
 `media::policy::avatar_url` separates recognition from safety: an avatar
 URL was supplied as an image, so no file extension is required (unlike

@@ -1021,6 +1021,8 @@ struct ChatWindow {
     wallpapers: channel_look::Wallpapers,
     // Created on first render, when this window's entity exists.
     panes: Option<ChatPanes>,
+    /// Routes window state changes only to panes whose rendered inputs changed.
+    _pane_router: Subscription,
     // A channel a typed `/join` just selected; the window catches up (focus,
     // title) after the event batch.
     join_selected: Option<ConversationId>,
@@ -1646,6 +1648,7 @@ impl ChatWindow {
             member_list: cx.new(|cx| member_list::MemberList::new(&chat, cx)),
             wallpapers: channel_look::Wallpapers::default(),
             panes: None,
+            _pane_router: cx.observe_self(|this, cx| this.notify_changed_panes(cx)),
             join_selected: None,
             draft_input: draft_input.clone(),
             startup_notice: feedback.clone(),
@@ -2040,11 +2043,13 @@ impl ChatWindow {
     fn retain_chosen_members(&mut self, network: NetworkId, id: ConversationId, cx: &mut App) {
         if let Some(conversation) = self.state.conversation(id) {
             self.member_list.update(cx, |list, _| {
-                list.selection.retain_present(
+                if list.selection.retain_present(
                     self.state.name_rule(network),
                     id,
                     &conversation.members,
-                )
+                ) {
+                    list.selection_revision = list.selection_revision.wrapping_add(1);
+                }
             });
         }
     }
@@ -2463,6 +2468,25 @@ impl ChatWindow {
     /// appear disconnected, removed ones are disconnected and dropped, and a
     /// changed host renames the server.
     fn apply_servers(&mut self, mut settings: Settings, cx: &mut Context<Self>) {
+        let member_avatar_settings_changed = self
+            .state
+            .selected_channel()
+            .and_then(|channel| {
+                self.sessions
+                    .get(&channel.network)
+                    .map(|session| session.profile_id.as_str())
+            })
+            .is_some_and(|profile_id| {
+                match (self.saved.profile(profile_id), settings.profile(profile_id)) {
+                    (Some(before), Some(after)) => {
+                        before.user_avatars != after.user_avatars
+                            || ((before.user_avatars || after.user_avatars)
+                                && before.avatar_url != after.avatar_url)
+                    }
+                    (None, None) => false,
+                    _ => true,
+                }
+            });
         let mut networks = Vec::new();
         let mut realname_errors = Vec::new();
         let mut key_refreshes = Vec::new();
@@ -2640,6 +2664,9 @@ impl ChatWindow {
         self.refresh_whois_avatars(cx);
         // Server labels and whose avatars show are read from these.
         self.redraw_logs(cx);
+        if member_avatar_settings_changed {
+            App::notify(cx, self.member_list.entity_id());
+        }
     }
 
     /// Fetches the saved icon of server `profile_id` again: the explicit
@@ -5293,8 +5320,11 @@ impl ChatWindow {
                 // only who left in between still matters.
                 if let Some(id) = self.state.channel_id(network, channel) {
                     let rule = self.state.name_rule(network);
-                    self.member_list
-                        .update(cx, |list, _| list.selection.retain_present(rule, id, users));
+                    self.member_list.update(cx, |list, _| {
+                        if list.selection.retain_present(rule, id, users) {
+                            list.selection_revision = list.selection_revision.wrapping_add(1);
+                        }
+                    });
                 }
                 continue;
             }
@@ -6047,6 +6077,7 @@ fn link_background(theme: &Theme, is_url: bool, is_chip: bool) -> Option<Rgba> {
 
 impl Render for ChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.avatars.release_unreferenced(window);
         // The topic can change with any server event, not only on selection.
         let title = self.window_title();
         if title != self.shown_title {
@@ -7647,15 +7678,46 @@ impl ChatWindow {
         self.redraw_channel_log(cx);
     }
 
+    /// A window notification can come from input, a menu, or state changes.
+    /// Route it only to cached panes whose rendered inputs changed.
+    fn notify_changed_panes(&mut self, cx: &mut Context<Self>) {
+        let Some(panes) = self.panes.clone() else {
+            return;
+        };
+        let channel = log_view::ChannelData::of(self);
+        let combined = log_view::CombinedData::of(self);
+        self.channel_log
+            .update(cx, |log, cx| log.notify_if_changed(&channel, cx));
+        self.combined_log
+            .update(cx, |log, cx| log.notify_if_changed(&combined, cx));
+
+        let tree_changed = panes
+            .channel_tree
+            .read_with(cx, |tree, cx| tree.needs_redraw(self, cx));
+        if tree_changed {
+            panes.channel_tree.update(cx, |_, cx| cx.notify());
+        }
+        let members_changed = self
+            .member_list
+            .read_with(cx, |list, _| list.needs_redraw(self));
+        if members_changed {
+            self.member_list.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     /// The fixed avatar slot of a message or member row: the image when it
     /// is ready, blank while it loads, and the nickname's default avatar
     /// when there is none or it failed. It never changes the row's height.
+    #[allow(clippy::too_many_arguments)] // The row, its pane and its window.
     fn avatar_slot(
         &self,
         avatar: Option<Arc<str>>,
         nickname: &str,
+        pane: avatars::Pane,
         size: f32,
         scale_factor: f32,
+        track_input: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let slot = div()
@@ -7665,14 +7727,31 @@ impl ChatWindow {
             .flex_shrink_0()
             .overflow_hidden();
         let pixels = avatars::pixels_for(size, scale_factor);
-        let shown = match &avatar {
-            Some(avatar) => self.avatars.lookup(avatar, pixels),
-            None => avatars::Shown::None,
+        let shown = match (&avatar, track_input) {
+            (Some(avatar), true) => self.avatars.lookup_pane(pane, avatar, pixels),
+            (Some(_), false) => avatars::Shown::Pending,
+            (None, _) => avatars::Shown::None,
         };
+        if let (Some(avatar), avatars::Shown::Image(image)) = (&avatar, &shown)
+            && track_input
+        {
+            self.avatars.record_image(pane, avatar, pixels, image);
+        }
+        if self.avatars.has_released() {
+            self.avatars.queue_released(
+                self.channel_log.entity_id(),
+                self.member_list.entity_id(),
+                Some(&mut *window),
+                cx,
+            );
+            window.request_animation_frame();
+        }
         match shown {
             avatars::Shown::Image(image) => slot.child(img(image).size_full()),
             avatars::Shown::Pending => {
-                self.pump_avatars(cx);
+                if track_input {
+                    self.pump_avatars(cx);
+                }
                 slot
             }
             avatars::Shown::None => {

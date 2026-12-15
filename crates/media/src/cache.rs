@@ -113,7 +113,7 @@ pub struct Confirmation<K = MediaRef> {
 
 /// The outcome of [`PreviewCache::finish`].
 #[derive(Debug, PartialEq, Eq)]
-pub struct Finished<R> {
+pub struct Finished<R, K = MediaRef> {
     /// Whether the record changed (false for stale or unknown jobs).
     pub applied: bool,
     /// Whether the waiting rows were drawn without the placeholder: the
@@ -121,6 +121,8 @@ pub struct Finished<R> {
     pub measured_as_text: bool,
     /// Rows that showed the record while it was pending.
     pub waiters: Vec<R>,
+    /// Sources whose ready images were removed to enforce the cache limits.
+    pub evicted: Vec<K>,
 }
 
 #[derive(Debug)]
@@ -181,7 +183,7 @@ pub struct PreviewCache<T, R, K = MediaRef> {
     ready_bytes: usize,
     clock: u64,
     /// Evicted or discarded ready images the UI must release.
-    released: Vec<T>,
+    released: Vec<(K, T)>,
     stats: Stats,
 }
 
@@ -217,10 +219,10 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
         }
         self.generation += 1;
         self.queue = VecDeque::new();
-        for (_, record) in std::mem::take(&mut self.records) {
+        for (source, record) in std::mem::take(&mut self.records) {
             match record.state {
                 State::Loading(cancel, ..) => cancel.cancel(),
-                State::Ready { value, .. } => self.released.push(value),
+                State::Ready { value, .. } => self.released.push((source, value)),
                 State::Queued | State::Failed { .. } => {}
             }
         }
@@ -417,7 +419,7 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
         job: Job<K>,
         result: Result<(T, usize), LoadError>,
         now: Instant,
-    ) -> Finished<R> {
+    ) -> Finished<R, K> {
         self.in_flight = self.in_flight.saturating_sub(1);
         let current = self.enabled && job.generation == self.generation;
         let record = self.records.get_mut(&job.source).filter(|record| {
@@ -429,27 +431,30 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
                 applied: false,
                 measured_as_text: false,
                 waiters: Vec::new(),
+                evicted: Vec::new(),
             };
         };
         let measured_as_text = self.limits.pending_after_confirmation
             && matches!(record.state, State::Loading(_, _, false, _));
         let waiters = std::mem::take(&mut record.waiters);
-        match result {
+        let evicted = match result {
             Ok((value, bytes)) => {
                 record.state = State::Ready { value, bytes };
                 self.ready_bytes += bytes;
                 self.stats.ready += 1;
-                self.evict(Some(&job.source));
+                self.evict(Some(&job.source))
             }
             Err(error) => {
                 record.state = State::Failed { at: now, error };
                 self.stats.failed += 1;
+                Vec::new()
             }
-        }
+        };
         Finished {
             applied: true,
             measured_as_text,
             waiters,
+            evicted,
         }
     }
 
@@ -474,6 +479,28 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
             })
             .filter(|&due| due > now)
             .min()
+    }
+
+    /// Sources whose transient failure is ready for another visible-row
+    /// request. The cache does not poll them; callers use this only when its
+    /// single retry wake fires to choose affected views.
+    pub fn retryable_sources(&self, now: Instant) -> Vec<K> {
+        self.records
+            .iter()
+            .filter_map(|(source, record)| match &record.state {
+                State::Failed { at, error }
+                    if error.is_transient()
+                        && self
+                            .limits
+                            .max_attempts
+                            .is_none_or(|max| record.attempts < max)
+                        && now.saturating_duration_since(*at) >= self.limits.retry_after =>
+                {
+                    Some(source.clone())
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Forgets rows that no longer exist (removed servers, dropped
@@ -506,7 +533,7 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
                 Some(State::Loading(cancel, ..)) => cancel.cancel(),
                 Some(State::Ready { value, bytes }) => {
                     self.ready_bytes -= bytes;
-                    self.released.push(value);
+                    self.released.push((source.clone(), value));
                 }
                 _ => {}
             }
@@ -516,8 +543,12 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
 
     /// Ready images removed from the cache since the last call. The UI
     /// frees their GPU textures.
-    pub fn take_released(&mut self) -> Vec<T> {
+    pub fn take_released(&mut self) -> Vec<(K, T)> {
         std::mem::take(&mut self.released)
+    }
+
+    pub fn has_released(&self) -> bool {
+        !self.released.is_empty()
     }
 
     pub fn ready_bytes(&self) -> usize {
@@ -542,7 +573,8 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
 
     /// Drops the least recently used ready or failed records until the
     /// budget and the record limit hold. `keep` is never dropped.
-    fn evict(&mut self, keep: Option<&K>) {
+    fn evict(&mut self, keep: Option<&K>) -> Vec<K> {
+        let mut evicted = Vec::new();
         while self.ready_bytes > self.limits.budget_bytes
             || self.records.len() > self.limits.max_records
         {
@@ -561,16 +593,18 @@ impl<T, R: PartialEq, K: Clone + Eq + std::hash::Hash> PreviewCache<T, R, K> {
                 .min_by_key(|(_, record)| record.last_used)
                 .map(|(source, _)| source.clone());
             let Some(victim) = victim else { break };
+            evicted.push(victim.clone());
             if let Some(Record {
                 state: State::Ready { value, bytes },
                 ..
             }) = self.records.remove(&victim)
             {
                 self.ready_bytes -= bytes;
-                self.released.push(value);
+                self.released.push((victim.clone(), value));
             }
             self.stats.evicted += 1;
         }
+        evicted
     }
 }
 
@@ -864,12 +898,15 @@ mod tests {
         for n in 0..3 {
             cache.request(&link(n), 0, now);
             let job = cache.next_job().unwrap();
-            cache.finish(job, Ok((format!("image {n}"), 100)), now);
+            let finished = cache.finish(job, Ok((format!("image {n}"), 100)), now);
+            if n == 2 {
+                assert_eq!(finished.evicted, [link(1)]);
+            }
             // Keep the first one in use.
             cache.request(&link(0), 0, now);
         }
         assert_eq!(cache.ready_bytes(), 200);
-        assert_eq!(cache.take_released(), ["image 1"]);
+        assert_eq!(cache.take_released(), [(link(1), "image 1".to_owned())]);
         assert!(matches!(cache.request(&link(0), 0, now), Lookup::Ready(_)));
         assert_eq!(
             cache.request(&link(1), 0, now),
@@ -912,6 +949,23 @@ mod tests {
         );
         assert!(cache.next_job().is_none());
         assert_eq!(cache.stats().jobs_started, 3);
+    }
+
+    #[test]
+    fn retryable_sources_are_only_transient_failures_due_for_another_attempt() {
+        let mut cache = cache(CacheLimits::default());
+        let start = Instant::now();
+        for (source, error) in [
+            (link(1), LoadError::Network),
+            (link(2), LoadError::NotImage),
+        ] {
+            cache.request(&source, 0, start);
+            let job = cache.next_job().unwrap();
+            cache.finish(job, Err(error), start);
+        }
+        assert!(cache.retryable_sources(start).is_empty());
+        let due = start + CacheLimits::default().retry_after;
+        assert_eq!(cache.retryable_sources(due), [link(1)]);
     }
 
     #[test]
@@ -992,6 +1046,24 @@ mod tests {
     }
 
     #[test]
+    fn request_time_eviction_keeps_the_released_source_key() {
+        let mut cache = cache(CacheLimits {
+            max_records: 1,
+            ..CacheLimits::default()
+        });
+        let now = Instant::now();
+        cache.request(&link(1), 0, now);
+        let job = cache.next_job().unwrap();
+        cache.finish(job, Ok(("image 1".into(), 100)), now);
+
+        assert_eq!(
+            cache.request(&link(2), 0, now),
+            Lookup::Pending { slow: false }
+        );
+        assert_eq!(cache.take_released(), [(link(1), "image 1".to_owned())]);
+    }
+
+    #[test]
     fn disabling_cancels_loads_releases_images_and_ignores_late_results() {
         let mut cache = cache(CacheLimits::default());
         let now = Instant::now();
@@ -1005,7 +1077,7 @@ mod tests {
 
         cache.set_enabled(false);
         assert!(cancel.is_cancelled());
-        assert_eq!(cache.take_released(), ["ready"]);
+        assert_eq!(cache.take_released(), [(link(1), "ready".to_owned())]);
         assert_eq!(
             (cache.records(), cache.queued(), cache.ready_bytes()),
             (0, 0, 0)

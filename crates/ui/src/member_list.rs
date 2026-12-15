@@ -54,10 +54,87 @@ enum MemberMenuChoice {
 pub(crate) struct MemberList {
     chat: WeakEntity<ChatWindow>,
     pub(crate) scroll: UniformListScrollHandle,
+    avatar_visible_start: usize,
     /// Members chosen in the list of the selected channel.
     pub(crate) selection: MemberSelection,
+    pub(crate) selection_revision: u64,
+    pub(crate) avatar_revision: u64,
     pub(crate) menu: Option<MemberMenu>,
-    _chat_changed: Subscription,
+    drawn: Option<MemberData>,
+    _theme_changed: Subscription,
+}
+
+#[derive(PartialEq)]
+struct MemberData {
+    selection: Selection,
+    conversation: Option<ConversationId>,
+    peer_name: Option<String>,
+    members_revision: u64,
+    network: Option<NetworkId>,
+    avatar_revision: u64,
+    own_nickname: Option<String>,
+    name_rule: Option<names::NameRule>,
+    avatars_shown: bool,
+    appearance: Appearance,
+    selection_revision: u64,
+    menu_open: bool,
+}
+
+impl MemberData {
+    fn of(
+        chat: &ChatWindow,
+        selection_revision: u64,
+        avatar_revision: u64,
+        menu_open: bool,
+    ) -> Self {
+        let channel = chat.state.selected_channel();
+        let network = channel.map(|channel| channel.network);
+        Self {
+            selection: chat.state.selection(),
+            conversation: channel.map(|channel| channel.id),
+            peer_name: channel
+                .filter(|channel| channel.is_private())
+                .map(|channel| channel.name.clone()),
+            members_revision: channel.map_or(0, |channel| channel.members_revision),
+            network,
+            avatar_revision,
+            own_nickname: network
+                .and_then(|network| chat.state.own_nickname(network))
+                .map(str::to_owned),
+            name_rule: network.map(|network| chat.state.name_rule(network)),
+            avatars_shown: network.is_some_and(|network| chat.avatars_shown(network)),
+            appearance: chat.appearance.clone(),
+            selection_revision,
+            menu_open,
+        }
+    }
+
+    fn matches(
+        &self,
+        chat: &ChatWindow,
+        selection_revision: u64,
+        avatar_revision: u64,
+        menu_open: bool,
+    ) -> bool {
+        let channel = chat.state.selected_channel();
+        let network = channel.map(|channel| channel.network);
+        self.selection == chat.state.selection()
+            && self.conversation == channel.map(|channel| channel.id)
+            && self.peer_name.as_deref()
+                == channel
+                    .filter(|channel| channel.is_private())
+                    .map(|channel| channel.name.as_str())
+            && self.members_revision == channel.map_or(0, |channel| channel.members_revision)
+            && self.network == network
+            && self.avatar_revision == avatar_revision
+            && self.own_nickname.as_deref()
+                == network.and_then(|network| chat.state.own_nickname(network))
+            && self.name_rule == network.map(|network| chat.state.name_rule(network))
+            && self.avatars_shown == network.is_some_and(|network| chat.avatars_shown(network))
+            && self.appearance == chat.appearance
+            && self.selection_revision == selection_revision
+            && self.menu_open == menu_open
+    }
 }
 
 impl MemberList {
@@ -65,9 +142,58 @@ impl MemberList {
         Self {
             chat: chat.downgrade(),
             scroll: UniformListScrollHandle::new(),
+            avatar_visible_start: 0,
             selection: MemberSelection::default(),
+            selection_revision: 0,
+            avatar_revision: 0,
             menu: None,
-            _chat_changed: cx.observe(chat, |_, _, cx| cx.notify()),
+            drawn: None,
+            _theme_changed: cx.observe_global::<Theme>(|_, cx| cx.notify()),
+        }
+    }
+
+    pub(crate) fn needs_redraw(&self, chat: &ChatWindow) -> bool {
+        self.drawn.as_ref().is_none_or(|data| {
+            !data.matches(
+                chat,
+                self.selection_revision,
+                self.avatar_revision,
+                self.menu.is_some(),
+            )
+        })
+    }
+
+    pub(crate) fn avatar_event_affects(
+        &self,
+        chat: &ChatWindow,
+        network: NetworkId,
+        event: &cayenchat_irc_core::Event,
+    ) -> bool {
+        let Some(channel) = chat.state.selected_channel() else {
+            return false;
+        };
+        if channel.network != network || !chat.avatars_shown(network) {
+            return false;
+        }
+        let mapping = chat.state.name_rule(network);
+        let listed = |nickname: &str| {
+            chat.avatars
+                .pane_shows_nickname(avatars::Pane::MemberList, mapping, nickname)
+        };
+        match event {
+            cayenchat_irc_core::Event::Metadata(
+                cayenchat_irc_core::MetadataEvent::UserAvatar { nickname, .. }
+                | cayenchat_irc_core::MetadataEvent::PeerAvatar { nickname, .. },
+            ) => listed(nickname),
+            cayenchat_irc_core::Event::Metadata(
+                cayenchat_irc_core::MetadataEvent::AvatarMoved { from, to },
+            ) => listed(from) || listed(to),
+            cayenchat_irc_core::Event::Metadata(
+                cayenchat_irc_core::MetadataEvent::AvatarsReset,
+            ) => chat
+                .avatars
+                .pane_has_avatar_sources(avatars::Pane::MemberList),
+            _ => false,
         }
     }
 
@@ -122,6 +248,7 @@ impl MemberList {
         } else if row_bottom > view_bottom {
             self.scroll.scroll_to_item(index, ScrollStrategy::Bottom);
         }
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         true
     }
 
@@ -133,9 +260,21 @@ impl MemberList {
     ) -> Vec<AnyElement> {
         let selection = &self.selection;
         let member_menu_open = self.menu.is_some();
+        // UniformList also builds row zero to measure its height. Skip that
+        // call when the list is scrolled away from the top.
+        let track_avatar_inputs = !(range.start == 0
+            && range.end == 1
+            && self.scroll.0.borrow().base_handle.logical_scroll_top().0 > 0);
         self.chat
             .update(cx, |chat, cx| {
-                chat.render_member_rows(selection, member_menu_open, range, window, cx)
+                chat.render_member_rows(
+                    selection,
+                    member_menu_open,
+                    range,
+                    track_avatar_inputs,
+                    window,
+                    cx,
+                )
             })
             .unwrap_or_default()
     }
@@ -148,18 +287,18 @@ impl Render for MemberList {
         };
         #[cfg(test)]
         chat.update(cx, |chat, _| chat.pane_renders += 1);
-        // Avatars appear in two cached views (this and the channel log); an
-        // image is freed only after both redrew. Redraw both once more if one
-        // lags.
-        if chat
-            .read(cx)
-            .avatars
-            .release(avatars::Pane::MemberList, window)
-        {
-            chat.update(cx, |_, cx| {
-                cx.on_next_frame(window, |chat, _, cx| chat.redraw_channel_log(cx));
-            });
-        }
+        self.avatar_visible_start = self.scroll.0.borrow().base_handle.logical_scroll_top().0;
+        self.drawn = Some(MemberData::of(
+            chat.read(cx),
+            self.selection_revision,
+            self.avatar_revision,
+            self.menu.is_some(),
+        ));
+        chat.update(cx, |chat, cx| {
+            chat.avatars
+                .release(avatars::Pane::MemberList, window, chat, cx);
+            chat.avatars.begin_pane_render(avatars::Pane::MemberList);
+        });
         let member_count = selected_participants(&chat.read(cx).state).len();
         let theme = theme::current(cx);
         div()
@@ -220,15 +359,19 @@ pub(crate) fn member_menu_choice_count(private: bool, total: usize) -> usize {
 /// What the window does with its member list.
 impl ChatWindow {
     pub(crate) fn clear_member_selection(&mut self, cx: &mut Context<Self>) {
-        self.member_list
-            .update(cx, |list, _| list.selection.clear());
+        self.member_list.update(cx, |list, _| {
+            list.selection.clear();
+            list.selection_revision = list.selection_revision.wrapping_add(1);
+        });
         cx.notify();
     }
 
     /// Applies a click on row `index` of the selected channel's member list.
     pub(crate) fn click_member(&mut self, index: usize, click: Click, cx: &mut Context<Self>) {
-        self.member_list
-            .update(cx, |list, _| list.click(&self.state, index, click));
+        self.member_list.update(cx, |list, _| {
+            list.click(&self.state, index, click);
+            list.selection_revision = list.selection_revision.wrapping_add(1);
+        });
     }
 
     /// Closes the member menu; whether one was open.
@@ -465,6 +608,7 @@ impl ChatWindow {
         selection: &MemberSelection,
         member_menu_open: bool,
         range: std::ops::Range<usize>,
+        track_avatar_inputs: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -482,6 +626,13 @@ impl ChatWindow {
         (start..end)
             .map(|index| {
                 let member = participants.get(index).cloned().unwrap_or_default();
+                if track_avatar_inputs {
+                    self.avatars.record_nickname(
+                        avatars::Pane::MemberList,
+                        self.state.name_rule(network),
+                        &member.nickname,
+                    );
+                }
                 let selected =
                     selection.contains(self.state.name_rule(network), conversation, &member);
                 let nickname: SharedString = member.nickname.clone().into();
@@ -515,8 +666,11 @@ impl ChatWindow {
                         row.flex().items_center().gap_1().child(self.avatar_slot(
                             avatar,
                             &nickname,
+                            avatars::Pane::MemberList,
                             avatars::SLOT,
                             window.scale_factor(),
+                            track_avatar_inputs,
+                            window,
                             cx,
                         ))
                     })

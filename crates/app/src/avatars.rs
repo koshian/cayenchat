@@ -139,37 +139,41 @@ impl AvatarDirectory {
     /// Sets or removes a user's avatar. `next` is the sequence the next
     /// message will get.
     pub fn set(&mut self, network: NetworkId, key: &str, avatar: Option<&str>, next: u64) {
-        let avatars = self.networks.entry(network).or_default();
-        match avatar {
-            Some(avatar) => {
-                if let Some(occupancy) = avatars.current.get_mut(key) {
-                    if *occupancy.avatar != *avatar {
-                        occupancy.avatar = avatar.into();
+        {
+            let avatars = self.networks.entry(network).or_default();
+            match avatar {
+                Some(avatar) => {
+                    if let Some(occupancy) = avatars.current.get_mut(key) {
+                        if *occupancy.avatar != *avatar {
+                            occupancy.avatar = avatar.into();
+                        }
+                    } else if avatars.current.len() < MAX_CURRENT_AVATARS {
+                        avatars.current.insert(
+                            key.to_owned(),
+                            Occupancy {
+                                avatar: avatar.into(),
+                                since: next,
+                            },
+                        );
                     }
-                } else if avatars.current.len() < MAX_CURRENT_AVATARS {
-                    avatars.current.insert(
-                        key.to_owned(),
-                        Occupancy {
-                            avatar: avatar.into(),
-                            since: next,
-                        },
-                    );
                 }
+                None => avatars.retire(key, next),
             }
-            None => avatars.retire(key, next),
-        }
-        if avatars.is_empty() {
-            self.networks.remove(&network);
+            if avatars.is_empty() {
+                self.networks.remove(&network);
+            }
         }
     }
 
     /// Sets or removes the CTCP AVATAR picture of a name (see the module
     /// documentation). It is independent of occupancies.
     pub fn set_peer(&mut self, network: NetworkId, key: &str, avatar: Option<&str>) {
-        let avatars = self.networks.entry(network).or_default();
-        avatars.set_peer(key, avatar);
-        if avatars.is_empty() {
-            self.networks.remove(&network);
+        {
+            let avatars = self.networks.entry(network).or_default();
+            avatars.set_peer(key, avatar);
+            if avatars.is_empty() {
+                self.networks.remove(&network);
+            }
         }
     }
 
@@ -198,8 +202,11 @@ impl AvatarDirectory {
     /// Ends every occupancy of a network (disconnect, capability lost).
     /// Older messages keep their avatars.
     pub fn end_all(&mut self, network: NetworkId, next: u64) {
+        let Some(avatars) = self.networks.get(&network) else {
+            return;
+        };
+        let keys: Vec<String> = avatars.current.keys().cloned().collect();
         if let Some(avatars) = self.networks.get_mut(&network) {
-            let keys: Vec<String> = avatars.current.keys().cloned().collect();
             for key in keys {
                 avatars.retire(&key, next);
             }

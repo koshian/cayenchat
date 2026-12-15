@@ -279,6 +279,8 @@ fn joins_leaves_and_members() {
         },
     );
     assert_eq!(effects, [Effect::MembersChanged(a)]);
+    let revision = state.conversation(a).unwrap().members_revision;
+    assert_eq!(revision, 1);
     assert!(
         apply(
             &mut state,
@@ -288,6 +290,13 @@ fn joins_leaves_and_members() {
             },
         )
         .is_empty()
+    );
+    let joined_revision = state.conversation(a).unwrap().members_revision;
+    assert_eq!(joined_revision, revision + 1);
+    state.member_joined(NET, "#a", "eve");
+    assert_eq!(
+        state.conversation(a).unwrap().members_revision,
+        joined_revision
     );
     let effects = apply(
         &mut state,
@@ -317,6 +326,10 @@ fn joins_leaves_and_members() {
     );
     assert_eq!(effects, [Effect::Parted(a)]);
     assert!(!state.is_active_channel(a));
+    assert_eq!(
+        state.conversation(a).unwrap().members_revision,
+        joined_revision + 3
+    );
     assert_eq!(server_texts(&state).last().unwrap(), "parted #a");
 }
 
