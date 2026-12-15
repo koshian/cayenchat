@@ -8,6 +8,12 @@ on:
   # The final checks: ghwatch starts this on an approved pull request's head
   # branch, and it runs every job (scripts/ci-jobs.sh --all).
   workflow_dispatch:
+    inputs:
+      zed_xim_diagnostic:
+        description: 'Xvfb 上で zed-xim テストを100回実行する'
+        required: false
+        type: boolean
+        default: false
 
 # A new push to a pull request cancels the run of the head it replaced, and a
 # new final check run on a branch the one before it. Pushes to master all run;
@@ -185,6 +191,14 @@ jobs:
       # XIM is only used on X11, and the crate does not resolve on other hosts.
       - name: Test vendored zed-xim
         if: runner.os == 'Linux'
+        run: scripts/test-zed-xim.sh
+
+      # Reuse the test binary while restarting Xvfb for every attempt. This is
+      # opt-in because repeated diagnostics do not belong in routine CI.
+      - name: Diagnose intermittent zed-xim Xvfb failures
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.zed_xim_diagnostic
+        env:
+          ZED_XIM_TEST_RUNS: 100
         run: scripts/test-zed-xim.sh
 
       - name: Test vendored irc-proto
