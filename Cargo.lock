@@ -1104,6 +1104,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cayenchat-webui"
+version = "1.3.0"
+dependencies = [
+ "cayenchat-app",
+ "cayenchat-model",
+ "gpui-pre",
+ "gpui-pre-platform",
+ "gpui-pre-web",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "cayenslated"
 version = "1.3.0"
 dependencies = [
