@@ -2210,8 +2210,9 @@ The member-list router compares the selected conversation's roster revision,
 a member-list avatar revision and the private peer's display name. Avatar
 metadata advances that revision only when the selected roster uses the
 nickname; completed or failed fetches notify the list only for a source it
-uses, and eviction only when a dropped source belongs to that roster. Tests
-also cover an avatar in another channel, a renamed DM peer and a selected
+uses. Evicted images are matched by image ID to each pane's current cached
+draw, and the chat window drops its own atlas entry after those panes redraw.
+Tests also cover an avatar in another channel, a renamed DM peer and a selected
 roster update through IRC events.
 ## Translation daemon against loading in each client (2026-12-14, #1528)
 

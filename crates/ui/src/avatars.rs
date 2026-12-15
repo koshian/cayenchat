@@ -491,16 +491,17 @@ impl Avatars {
         );
         let mut released = self.released.borrow_mut();
         for entry in released.iter_mut() {
-            match pane {
-                Pane::ChannelLog => {
-                    if entry.channel_log_pending {
-                        entry.channel_log_pending = false;
+            let pending = match pane {
+                Pane::ChannelLog => &mut entry.channel_log_pending,
+                Pane::MemberList => &mut entry.member_list_pending,
+            };
+            if *pending {
+                *pending = false;
+                match pane {
+                    Pane::ChannelLog => {
                         self.channel_log_images.borrow_mut().remove(&entry.image.id);
                     }
-                }
-                Pane::MemberList => {
-                    if entry.member_list_pending {
-                        entry.member_list_pending = false;
+                    Pane::MemberList => {
                         self.member_list_images.borrow_mut().remove(&entry.image.id);
                     }
                 }
@@ -508,8 +509,6 @@ impl Avatars {
         }
         released.retain(|entry| {
             let done = !entry.channel_log_pending && !entry.member_list_pending;
-            // A settings window can hold an image from this cache without
-            // placing it in the chat window's sprite atlas.
             if done && entry.used_by_chat {
                 let _ = window.drop_image(entry.image.clone());
                 self.channel_log_atlas.borrow_mut().remove(&entry.image.id);
@@ -517,14 +516,18 @@ impl Avatars {
             }
             !done
         });
-        let mut request_frame = false;
-        for entry in released.iter_mut() {
-            if !entry.frame_requested && (entry.channel_log_pending || entry.member_list_pending) {
+        self.request_release_frame(window, &mut released);
+    }
+
+    fn request_release_frame(&self, window: &mut Window, released: &mut [Released]) {
+        if released.iter_mut().any(|entry| {
+            if entry.frame_requested || (!entry.channel_log_pending && !entry.member_list_pending) {
+                false
+            } else {
                 entry.frame_requested = true;
-                request_frame = true;
+                true
             }
-        }
-        if request_frame {
+        }) {
             window.request_animation_frame();
         }
     }
@@ -533,10 +536,9 @@ impl Avatars {
         &self,
         log: gpui::EntityId,
         members: gpui::EntityId,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<ChatWindow>,
     ) {
-        let mut window = window;
         let mut released = self.released.borrow_mut();
         for (_, image) in self.cache.borrow_mut().take_released() {
             // Atlas ownership outlives the row's visibility. Drop the texture
@@ -546,10 +548,20 @@ impl Avatars {
             let channel_log_pending = self.channel_log_images.borrow().contains_key(&image.id);
             let member_list_pending = self.member_list_images.borrow().contains_key(&image.id);
             if used_by_chat && !channel_log_pending && !member_list_pending {
-                let image_id = image.id;
-                App::drop_image(cx, image, window.as_deref_mut());
-                self.channel_log_atlas.borrow_mut().remove(&image_id);
-                self.member_list_atlas.borrow_mut().remove(&image_id);
+                if let Some(window) = window.as_deref_mut() {
+                    let _ = window.drop_image(image.clone());
+                    self.channel_log_atlas.borrow_mut().remove(&image.id);
+                    self.member_list_atlas.borrow_mut().remove(&image.id);
+                } else {
+                    released.push(Released {
+                        image,
+                        used_by_chat,
+                        channel_log_pending,
+                        member_list_pending,
+                        frame_requested: false,
+                    });
+                    cx.notify();
+                }
             } else if used_by_chat {
                 // Notify the panes that recorded this image ID. Their next
                 // render acknowledges release even if the row has scrolled
@@ -569,6 +581,19 @@ impl Avatars {
                 });
             }
         }
+    }
+
+    pub fn release_unreferenced(&self, window: &mut Window) {
+        let mut released = self.released.borrow_mut();
+        released.retain(|entry| {
+            let done = !entry.channel_log_pending && !entry.member_list_pending;
+            if done && entry.used_by_chat {
+                let _ = window.drop_image(entry.image.clone());
+                self.channel_log_atlas.borrow_mut().remove(&entry.image.id);
+                self.member_list_atlas.borrow_mut().remove(&entry.image.id);
+            }
+            !done
+        });
     }
 
     fn pane_needs_release(&self, pane: Pane, key: &Key) -> bool {
@@ -673,6 +698,7 @@ impl ChatWindow {
     ) {
         let key = job.source.clone();
         let member_avatar = self.avatars.pane_shows_key(Pane::MemberList, &key);
+        let log_avatar = self.avatars.pane_shows_key(Pane::ChannelLog, &key);
         self.avatars.originals.get_mut().settle(&key.source);
         let finished = self
             .avatars
@@ -694,7 +720,7 @@ impl ChatWindow {
             if member_avatar {
                 App::notify(cx, self.member_list.entity_id());
             }
-            if self.avatars.pane_shows_key(Pane::ChannelLog, &key) {
+            if log_avatar {
                 self.redraw_channel_log(cx);
             }
             let log_avatar_evicted = finished
@@ -743,7 +769,7 @@ impl ChatWindow {
                     .iter()
                     .any(|key| chat.avatars.pane_shows_key(Pane::ChannelLog, key));
                 if log_uses {
-                    chat.redraw_channel_log(cx);
+                    App::notify(cx, chat.channel_log.entity_id());
                 }
                 let should_retry_members = due_sources
                     .iter()
@@ -1004,6 +1030,7 @@ mod tests {
     fn visible_rows_load_each_avatar_once_when_turned_on_live(cx: &mut TestAppContext) {
         let fetcher = Arc::new(FakeFetcher::default());
         let (chat, cx) = open(cx, false, false, &fetcher);
+        cx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(900.)));
         let mut batch = roster(300);
         batch.extend([
             avatar("bob", Some(BOB)),
@@ -1020,20 +1047,31 @@ mod tests {
             }
         }
         events(&chat, cx, batch);
-        // A bottom-following list reports no rows; look at a scrolled-up
-        // window of rows instead.
+        events(
+            &chat,
+            cx,
+            (0..300)
+                .map(|index| say("me", &format!("tail filler {index}")))
+                .collect(),
+        );
+        cx.run_until_parked();
         chat.update(cx, |chat, cx| {
-            let list = &chat.channel_log.read(cx).lists[&chat.state.selection()].state;
-            list.scroll_to(gpui::ListOffset {
-                item_ix: 4,
-                offset_in_item: gpui::px(0.),
-            });
+            chat.channel_log.read(cx).lists[&chat.state.selection()]
+                .state
+                .scroll_to(gpui::ListOffset {
+                    item_ix: 4,
+                    offset_in_item: gpui::px(0.),
+                });
             cx.notify();
+        });
+        cx.run_until_parked();
+        set_avatars(&chat, cx, true);
+        chat.update(cx, |chat, cx| {
+            chat.channel_log.update(cx, |_, cx| cx.notify());
         });
         cx.run_until_parked();
         let before = row_heights(&chat, cx);
         assert!(before.len() >= 3, "rows were laid out: {before:?}");
-        set_avatars(&chat, cx, true);
         let calls = fetcher.calls();
         assert!(calls.contains(&BOB_URL.to_owned()), "{calls:?}");
         assert_eq!(calls.iter().filter(|url| *url == CAROL).count(), 1);
@@ -1064,6 +1102,11 @@ mod tests {
 
         // Off: records and images go, and nothing is fetched afterwards.
         set_avatars(&chat, cx, false);
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        cx.run_until_parked();
         chat.read_with(cx, |chat, _| {
             let cache = chat.avatars.cache();
             assert_eq!((cache.records(), cache.ready_bytes()), (0, 0));
@@ -1970,9 +2013,12 @@ mod tests {
                 .collect(),
         );
         let selection = chat.read_with(cx, |chat, _| chat.state.selection());
-        let (visible_start, item_count, still_drawn) = chat.read_with(cx, |chat, cx| {
+        let (logical_top, item_count, still_drawn) = chat.read_with(cx, |chat, cx| {
             (
-                chat.channel_log.read(cx).avatar_visible_start,
+                chat.channel_log.read(cx).lists[&selection]
+                    .state
+                    .logical_scroll_top()
+                    .item_ix,
                 chat.channel_log.read(cx).lists[&selection]
                     .state
                     .item_count(),
@@ -1983,8 +2029,8 @@ mod tests {
             )
         });
         assert!(
-            visible_start > 20 && !still_drawn,
-            "{visible_start}, {item_count}, {still_drawn}"
+            logical_top > 20 && !still_drawn,
+            "{logical_top}, {item_count}, {still_drawn}"
         );
         let source = cayenchat_media::policy::avatar_url(
             "https://avatars.example.com/alice",
@@ -1997,7 +2043,7 @@ mod tests {
                 chat.combined_log.read(cx).renders,
             )
         });
-        chat.update(cx, |chat, cx| {
+        chat.update_in(cx, |chat, window, cx| {
             chat.avatars
                 .cache
                 .get_mut()
@@ -2005,7 +2051,7 @@ mod tests {
             chat.avatars.queue_released(
                 chat.channel_log.entity_id(),
                 chat.member_list.entity_id(),
-                None,
+                Some(window),
                 cx,
             );
         });

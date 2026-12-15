@@ -260,10 +260,11 @@ impl MemberList {
     ) -> Vec<AnyElement> {
         let selection = &self.selection;
         let member_menu_open = self.menu.is_some();
-        // UniformList builds row 0 for measurement even when it is scrolled
-        // offscreen; only that measurement pass should be ignored.
-        let track_avatar_inputs =
-            !(range.start == 0 && range.end == 1 && self.avatar_visible_start > 0);
+        // UniformList also builds row zero to measure its height. Skip that
+        // call when the list is scrolled away from the top.
+        let track_avatar_inputs = !(range.start == 0
+            && range.end == 1
+            && self.scroll.0.borrow().base_handle.logical_scroll_top().0 > 0);
         self.chat
             .update(cx, |chat, cx| {
                 chat.render_member_rows(

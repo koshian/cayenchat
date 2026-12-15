@@ -23,7 +23,6 @@
 use super::*;
 
 // `LogList` overdraws 400 px; rows are at least 16 px high.
-const AVATAR_OVERDRAW_ROWS: usize = 25;
 
 /// What the cached Reiwa mode leads of a channel were derived from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,7 +136,6 @@ pub(crate) struct ChannelLog {
     unit: Option<(select_unit::SelectUnit, LogPosition, LogPosition)>,
     /// The row whose URL the pointer is over; it shows a hand.
     pub(crate) url_hover: Option<(ConversationId, usize)>,
-    pub(crate) avatar_visible_start: usize,
     /// The line a jump just chose and when, drawn emphasized while
     /// `reveal_strength` has anything left.
     pub(crate) reveal_flash: Option<(ConversationId, u64, Instant)>,
@@ -169,7 +167,6 @@ impl ChannelLog {
             dragging: false,
             unit: None,
             url_hover: None,
-            avatar_visible_start: 0,
             reveal_flash: None,
             reiwa_shapes: None,
             phrase_joins: Default::default(),
@@ -386,13 +383,12 @@ impl ChannelLog {
         let Some(chat) = self.chat.upgrade() else {
             return div().into_any_element();
         };
-        let track_avatar_inputs = row
-            >= self
-                .avatar_visible_start
-                .saturating_sub(AVATAR_OVERDRAW_ROWS);
+        // `row` is supplied by the list's rendered range. Do not infer
+        // visibility from the logical scroll anchor: while following the tail
+        // that anchor is item_count, even though the list lays out many rows.
         let log = cx.weak_entity();
         chat.update(cx, |chat, cx| {
-            self.build_row(chat, &log, row, track_avatar_inputs, window, cx)
+            self.build_row(chat, &log, row, true, window, cx)
         })
     }
 
@@ -1148,7 +1144,6 @@ impl Render for ChannelLog {
             .lists
             .get_mut(&selection)
             .expect("synced before drawing");
-        self.avatar_visible_start = main.state.logical_scroll_top().item_ix;
         let unfilled = main.unfilled_from();
         if let Selection::Channel(id) = selection {
             let chat = chat.downgrade();

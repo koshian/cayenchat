@@ -6077,6 +6077,7 @@ fn link_background(theme: &Theme, is_url: bool, is_chip: bool) -> Option<Rgba> {
 
 impl Render for ChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.avatars.release_unreferenced(window);
         // The topic can change with any server event, not only on selection.
         let title = self.window_title();
         if title != self.shown_title {
