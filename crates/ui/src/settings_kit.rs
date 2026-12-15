@@ -15,7 +15,7 @@
 //! form, which the existing autosave then validates and stores.
 
 use crate::localization::{Key, Localizer};
-use std::rc::Rc;
+use std::{rc::Rc, sync::OnceLock};
 
 use cayenchat_storage::{Language, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use gpui::{prelude::*, *};
@@ -36,6 +36,11 @@ use crate::{
     settings_window::{FontTarget, SettingsTab},
 };
 
+fn search_localizer() -> &'static Localizer {
+    static LOCALIZER: OnceLock<Localizer> = OnceLock::new();
+    LOCALIZER.get_or_init(|| Localizer::bundled_only(Language::Japanese))
+}
+
 /// Makes a row findable by the English wording of its name and description
 /// (#623). The Kit searches the shown title and description plus the row's
 /// keywords, so in Japanese mode the English texts go into the keywords. The
@@ -49,11 +54,7 @@ impl EnglishSearch for SettingItem {
     fn english(self, texts: &[&str]) -> Self {
         let keywords: Vec<SharedString> = texts
             .iter()
-            .flat_map(|text| {
-                Localizer::bundled_only(Language::Japanese)
-                    .english_of(text)
-                    .to_vec()
-            })
+            .flat_map(|text| search_localizer().english_of(text).to_vec())
             .map(|text| SharedString::from(text.clone()))
             .collect();
         if keywords.is_empty() {
@@ -273,9 +274,7 @@ pub(crate) fn search_terms(texts: &[&str]) -> Vec<SharedString> {
     texts
         .iter()
         .flat_map(|&text| {
-            let english = Localizer::bundled_only(Language::Japanese)
-                .english_of(text)
-                .to_vec();
+            let english = search_localizer().english_of(text).to_vec();
             std::iter::once(text.to_owned()).chain(english)
         })
         .map(SharedString::from)
