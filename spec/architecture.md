@@ -81,8 +81,10 @@ verifies initial and updated display from the same values. A projection is
 not a prerequisite for sharing these types; if the transport needs one, its
 allowlist, bounds, and omission of host/protocol data are specified and
 verified at that transport boundary. Serving, Host/Origin validation and
-authentication are separate work outside #1597 and #1598. The current GPUI
-pin cannot yet satisfy the wasm renderer check; see
+authentication are separate work outside #1597 and #1598. The desktop UI
+dependency graph enables the multithreaded web feature through GPUI Kit, which
+requires an unavailable stable-wasm atomic-wait feature. The minimal WebUI
+uses a separate, single-threaded browser entry without the Kit dependency; see
 `spec/webui-wasm-research-2026-12-11.md`.
 
 ### model
