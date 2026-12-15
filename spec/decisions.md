@@ -5955,10 +5955,16 @@ the original is never sent instead.
   parse, `XIM_ERROR`, an X11 error reply to one request) drops that message and
   keeps the connection. One such error used to turn the input method off for the
   rest of the run, with the candidate window possibly left on screen.
+- XIM preedit deltas are applied only when their character and feedback ranges
+  are valid. A retained preedit is limited to 16,384 Unicode scalar values;
+  an invalid or oversized update is ignored without redrawing stale state.
 - A vanished XIM server or a failing X11 connection gives XIM up, with the
   reason in the log. The composition is ended: the text shown as preedit stays
-  in the field as ordinary text, and a server that is still there is told to
-  reset and destroy the input context and disconnect, without waiting.
+  in the field as ordinary text, its clause selection is collapsed to the end
+  of the preedit, and a server that is still there is told to reset and destroy
+  the input context and disconnect, without waiting. A late end callback only
+  removes an existing composition mark; it does not act on an ordinary edit
+  selection.
 - The log gets the kind of error (and the `XIM_ERROR` code, IM and IC ids and
   their valid flag), never what was typed or the server's detail text. A
   connection given up while the server can still hear us is told `DISCONNECT`
