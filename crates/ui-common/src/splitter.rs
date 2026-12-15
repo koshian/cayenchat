@@ -74,7 +74,7 @@ thread_local! {
 }
 
 /// The view GPUI draws at the pointer while dragging: nothing.
-pub(crate) struct NoGhost;
+pub struct NoGhost;
 
 impl Render for NoGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

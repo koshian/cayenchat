@@ -32,14 +32,14 @@ struct Row {
 }
 
 #[derive(Clone)]
-pub(crate) struct WrappedText {
+pub struct WrappedText {
     lines: Rc<[WrappedLine]>,
     rows: Vec<Row>,
     line_height: Pixels,
 }
 
 impl WrappedText {
-    pub(crate) fn new(lines: impl IntoIterator<Item = WrappedLine>, line_height: Pixels) -> Self {
+    pub fn new(lines: impl IntoIterator<Item = WrappedLine>, line_height: Pixels) -> Self {
         let lines: Vec<WrappedLine> = lines.into_iter().collect();
         let mut rows = Vec::new();
         let mut base = 0;
@@ -81,11 +81,11 @@ impl WrappedText {
         }
     }
 
-    pub(crate) fn line_height(&self) -> Pixels {
+    pub fn line_height(&self) -> Pixels {
         self.line_height
     }
 
-    pub(crate) fn height(&self) -> Pixels {
+    pub fn height(&self) -> Pixels {
         self.line_height * self.rows.len()
     }
 
@@ -101,21 +101,21 @@ impl WrappedText {
     }
 
     /// Where the caret at `offset` is drawn: the top left of its cell.
-    pub(crate) fn point_for_offset(&self, offset: usize) -> Point<Pixels> {
+    pub fn point_for_offset(&self, offset: usize) -> Point<Pixels> {
         let ix = self.row_for_offset(offset);
         point(self.x_in_row(&self.rows[ix], offset), self.line_height * ix)
     }
 
     /// The offset closest to `position`; outside the text it is the nearest
     /// row's start or end.
-    pub(crate) fn offset_for_point(&self, position: Point<Pixels>) -> usize {
+    pub fn offset_for_point(&self, position: Point<Pixels>) -> usize {
         self.offset_at(position, false)
     }
 
     /// Like `offset_for_point`, but the offset stays on the row at `position`:
     /// on a wrapped row it is at most the row's last character, since its end
     /// belongs to the next row. Up and Down use it to really change rows.
-    pub(crate) fn offset_in_row(&self, position: Point<Pixels>) -> usize {
+    pub fn offset_in_row(&self, position: Point<Pixels>) -> usize {
         self.offset_at(position, true)
     }
 
@@ -150,7 +150,7 @@ impl WrappedText {
 
     /// One rectangle per row the range covers, with a small mark where it
     /// includes a line break.
-    pub(crate) fn rects_for_range(&self, range: &std::ops::Range<usize>) -> Vec<Bounds<Pixels>> {
+    pub fn rects_for_range(&self, range: &std::ops::Range<usize>) -> Vec<Bounds<Pixels>> {
         let mut rects = Vec::new();
         for (ix, row) in self.rows.iter().enumerate() {
             let (start, end) = (range.start.max(row.start), range.end.min(row.end));
@@ -172,7 +172,7 @@ impl WrappedText {
     }
 
     /// Draws the text with its top left at `origin`.
-    pub(crate) fn paint(&self, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    pub fn paint(&self, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
         let mut row = 0;
         for line in self.lines.iter() {
             let at = point(origin.x, origin.y + self.line_height * row);

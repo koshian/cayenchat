@@ -12,7 +12,8 @@ use gpui::{
     px, rgb,
 };
 
-use crate::{input::TextInput, splitter::NoGhost};
+use crate::input::TextInput;
+use cayenchat_ui_common::splitter::NoGhost;
 
 /// Side of the saturation/brightness square, and length of the hue bar.
 const SIZE: f32 = 160.;

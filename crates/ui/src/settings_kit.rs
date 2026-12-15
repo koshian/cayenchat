@@ -14,10 +14,10 @@
 //! through a weak handle and does what the previous control did: change the
 //! form, which the existing autosave then validates and stores.
 
-use crate::localization::Key;
+use crate::localization::{Key, Localizer};
 use std::rc::Rc;
 
-use cayenchat_storage::{MAX_FONT_SIZE, MIN_FONT_SIZE};
+use cayenchat_storage::{Language, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme as _,
@@ -49,7 +49,11 @@ impl EnglishSearch for SettingItem {
     fn english(self, texts: &[&str]) -> Self {
         let keywords: Vec<SharedString> = texts
             .iter()
-            .flat_map(|text| crate::localization::english_of(text))
+            .flat_map(|text| {
+                Localizer::bundled_only(Language::Japanese)
+                    .english_of(text)
+                    .to_vec()
+            })
             .map(|text| SharedString::from(text.clone()))
             .collect();
         if keywords.is_empty() {
@@ -269,10 +273,12 @@ pub(crate) fn search_terms(texts: &[&str]) -> Vec<SharedString> {
     texts
         .iter()
         .flat_map(|&text| {
-            let english = crate::localization::english_of(text);
-            std::iter::once(text).chain(english.iter().map(String::as_str))
+            let english = Localizer::bundled_only(Language::Japanese)
+                .english_of(text)
+                .to_vec();
+            std::iter::once(text.to_owned()).chain(english)
         })
-        .map(|text| SharedString::from(text.to_owned()))
+        .map(SharedString::from)
         .collect()
 }
 

@@ -64,6 +64,7 @@ cayenchat-irc-core.workspace = true
 cayenchat-upload.workspace = true
 cayenchat-media.workspace = true
 cayenchat-translate.workspace = true
+cayenchat-ui-common.workspace = true
 cayenchat-model.workspace = true
 cayenchat-storage = { path = "../storage" }
 sha2 = "0.10"
