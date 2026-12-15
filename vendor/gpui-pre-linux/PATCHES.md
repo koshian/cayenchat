@@ -88,10 +88,14 @@ primary selection) are unchanged.
 Clicking another control while an XIM composition is active resets the input
 context and unmarks the visible preedit in that window. Some input methods
 then send the reset's empty preedit callbacks followed by a commit containing
-that same text. The X11 client drops a matching commit only for that window;
-the pending match expires at the next key press, focus-out, or XIM connection
-loss. A new non-empty preedit also clears it. This lets a later key commit the
-same text when the reset ended without a commit.
+that same text, sometimes after forwarding a modifier key. The X11 client
+retains the clicked window's text until a matching commit consumes the match
+state, independent of intervening keys, different text, other windows, or empty
+preedit callbacks. The matching commit is dropped; different commits are
+committed normally without clearing it. If reset ends without a commit, a later
+commit of that same text is indistinguishable from a delayed reset commit and
+is dropped. This limitation avoids duplicating delayed commits without letting
+an unrelated event clear the match prematurely.
 
 ## XIM errors by severity (CayenChat #1356, D113)
 

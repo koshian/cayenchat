@@ -261,19 +261,26 @@ fn ignore_reset_commit(
     window: xproto::Window,
     text: &str,
 ) -> bool {
-    pending
-        .take()
+    if pending
+        .as_ref()
         .is_some_and(|reset| reset.should_ignore(window, text))
-}
-
-fn reset_commit_on_preedit(pending: &mut Option<ResetCommit>, text: &str) {
-    if !text.is_empty() {
-        *pending = None;
+    {
+        pending.take();
+        true
+    } else {
+        false
     }
 }
 
-fn clear_reset_commit(pending: &mut Option<ResetCommit>) {
-    *pending = None;
+fn reset_commit_for_click(
+    pending: &mut Option<ResetCommit>,
+    window: xproto::Window,
+    text: &str,
+) {
+    *pending = Some(ResetCommit {
+        window,
+        text: text.to_owned(),
+    });
 }
 
 #[derive(Clone)]
@@ -899,7 +906,6 @@ impl X11Client {
 
     fn xim_given_up(&self) {
         let mut state = self.0.borrow_mut();
-        clear_reset_commit(&mut state.ignore_reset_commit);
         // The next `FocusIn` connects again, once this wait is over (#1358).
         let wait = state.xim_reconnect.failed(Instant::now());
         log::info!(
@@ -1166,7 +1172,6 @@ impl X11Client {
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
                 state.keyboard_focused_window = None;
-                clear_reset_commit(&mut state.ignore_reset_commit);
                 if let Some(compose_state) = state.compose_state.as_mut() {
                     compose_state.reset();
                 }
@@ -1244,8 +1249,6 @@ impl X11Client {
             Event::KeyPress(event) => {
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
-                clear_reset_commit(&mut state.ignore_reset_commit);
-
                 let modifiers = modifiers_from_state(event.state);
                 state.modifiers = modifiers;
                 state.pre_key_char_down.take();
@@ -1345,10 +1348,14 @@ impl X11Client {
                     self.reset_ime();
                     window.handle_ime_unmark();
                     state = self.0.borrow_mut();
-                    state.ignore_reset_commit = Some(ResetCommit {
-                        window: event.event,
-                        text: state.xim_preedit_text.clone(),
-                    });
+                    // Keep the match until a Commit consumes it. XIM can send
+                    // that callback after forwarding an intervening modifier.
+                    let text = state.xim_preedit_text.clone();
+                    reset_commit_for_click(
+                        &mut state.ignore_reset_commit,
+                        event.event,
+                        &text,
+                    );
                 } else if let Some(text) = state.pre_edit_text.take() {
                     if let Some(compose_state) = state.compose_state.as_mut() {
                         compose_state.reset();
@@ -1631,9 +1638,6 @@ impl X11Client {
         match event {
             Event::KeyPress(key) | Event::KeyRelease(key) => {
                 let mut state = self.0.borrow_mut();
-                if matches!(&event, Event::KeyPress(_)) {
-                    clear_reset_commit(&mut state.ignore_reset_commit);
-                }
                 state.pre_key_char_down = Some(keystroke_from_xkb(
                     &state.xkb,
                     state.modifiers,
@@ -1694,7 +1698,6 @@ impl X11Client {
 
         let mut state = self.0.borrow_mut();
         let (mut ximc, xim_handler) = state.take_xim()?;
-        reset_commit_on_preedit(&mut state.ignore_reset_commit, &text);
         state.xim_preedit_text.clone_from(&text);
         state.composing = !ended && !text.is_empty();
         drop(state);
@@ -3048,7 +3051,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn click_reset_commit_is_ignored_but_same_text_after_next_key_is_inserted() {
+    fn click_reset_commit_is_ignored_after_intervening_modifier() {
         let window = 7;
         let mut pending = Some(ResetCommit {
             window,
@@ -3056,9 +3059,8 @@ mod tests {
         });
         let mut draft = "same".to_owned();
 
-        // IBus/Mozc: ResetIcReply, empty PreeditDraw, PreeditDone, then Commit.
-        reset_commit_on_preedit(&mut pending, "");
-        reset_commit_on_preedit(&mut pending, "");
+        // IBus/Mozc: Shift KeyPress is forwarded before ResetIcReply, empty
+        // PreeditDraw, PreeditDone, and the delayed Commit.
         if !ignore_reset_commit(&mut pending, window, "same") {
             draft.push_str("same");
         }
@@ -3067,7 +3069,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_without_commit_does_not_suppress_same_text_from_next_key() {
+    fn reset_without_commit_suppresses_first_later_matching_commit() {
         let window = 7;
         let mut pending = Some(ResetCommit {
             window,
@@ -3075,9 +3077,11 @@ mod tests {
         });
         // ResetIcReply and empty preedit notifications arrive, but no Commit.
         assert!(pending.is_some());
-        // The next key starts an independent input sequence.
-        clear_reset_commit(&mut pending);
         let mut draft = "same".to_owned();
+        if !ignore_reset_commit(&mut pending, window, "same") {
+            draft.push_str("same");
+        }
+        // Once the stale match is consumed, a later identical commit is new.
         if !ignore_reset_commit(&mut pending, window, "same") {
             draft.push_str("same");
         }
@@ -3091,7 +3095,29 @@ mod tests {
             text: "same".into(),
         });
         assert!(!ignore_reset_commit(&mut pending, 8, "same"));
-        assert!(pending.is_none());
+        assert!(pending.is_some());
+        assert!(ignore_reset_commit(&mut pending, 7, "same"));
+    }
+
+    #[test]
+    fn reset_commit_does_not_suppress_different_text() {
+        let mut pending = Some(ResetCommit {
+            window: 7,
+            text: "same".into(),
+        });
+        assert!(!ignore_reset_commit(&mut pending, 7, "other"));
+        assert!(pending.is_some());
+    }
+
+    #[test]
+    fn reset_commit_state_tracks_click_window_and_is_consumed_once() {
+        let mut pending = None;
+        reset_commit_for_click(&mut pending, 7, "same");
+        assert!(!pending
+            .as_ref()
+            .is_some_and(|reset| reset.should_ignore(8, "same")));
+        assert!(ignore_reset_commit(&mut pending, 7, "same"));
+        assert!(!ignore_reset_commit(&mut pending, 7, "same"));
     }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {
