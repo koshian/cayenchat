@@ -1434,7 +1434,12 @@ impl EntityInputHandler for TextInput {
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         // Observers (the log search) hold back while composing, so ending the
         // composition without a text change must still tell them.
-        if self.marked_range.take().is_some() {
+        if let Some(marked) = self.marked_range.take() {
+            // XIM may leave a clause selected when it disconnects. Once the
+            // mark is gone, that selection would become an ordinary edit
+            // selection and the next typed character would replace the clause.
+            self.selected_range = marked.end..marked.end;
+            self.selection_reversed = false;
             cx.notify();
             self.flush_pending_links(cx);
         }
@@ -2652,6 +2657,37 @@ mod tests {
         input.read_with(cx, |input, _| {
             assert!(!input.is_composing());
             assert_eq!(input.content.as_ref(), "𠮷かな");
+            let end = input.content.len();
+            assert_eq!(input.selected_range, end..end);
+        });
+    }
+
+    #[gpui::test]
+    fn ending_composition_collapses_a_clause_selection_to_the_preedit_end(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler as _;
+        cx.update(|cx| {
+            cx.set_global(crate::theme::Theme::new(
+                cayenchat_storage::ThemeMode::Light,
+                gpui::WindowAppearance::Light,
+                &cayenchat_storage::Appearance::default(),
+            ));
+        });
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new(cx));
+        input.update_in(cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(
+                None,
+                "今日はいい天気です",
+                Some(5..8),
+                window,
+                cx,
+            );
+            input.unmark_text(window, cx);
+            assert!(!input.is_composing());
+            assert_eq!(input.content.as_ref(), "今日はいい天気です");
+            input.replace_text_in_range(None, "z", window, cx);
+            assert_eq!(input.content.as_ref(), "今日はいい天気ですz");
             let end = input.content.len();
             assert_eq!(input.selected_range, end..end);
         });
