@@ -1646,7 +1646,7 @@ impl X11Client {
         state.composing = !ended && !text.is_empty();
         drop(state);
         if ended {
-            window.handle_ime_preedit(String::new(), None);
+            window.handle_ime_delete();
         } else {
             window.handle_ime_preedit(text, selected);
         }
