@@ -695,8 +695,7 @@ fn apply_preedit_draw(
 
 fn selected_feedback_range(feedbacks: &[xim::Feedback]) -> Option<std::ops::Range<usize>> {
     let is_selected = |feedback: &xim::Feedback| {
-        feedback
-            .intersects(xim::Feedback::REVERSE | xim::Feedback::PRIMARY | xim::Feedback::TERTIARY)
+        feedback.intersects(xim::Feedback::REVERSE | xim::Feedback::PRIMARY | xim::Feedback::TERTIARY)
     };
     let start = feedbacks.iter().position(is_selected)?;
     let end = start
@@ -985,11 +984,7 @@ mod tests {
         let sent = client.sent.clone();
         let (mut ximc, mut handler) = (Some(client), Some(XimHandler::new()));
         assert!(!stalled_after(BEFORE, &mut ximc, &mut handler));
-        assert!(stalled_after(
-            XimHandler::ANSWER_TIMEOUT,
-            &mut ximc,
-            &mut handler
-        ));
+        assert!(stalled_after(XimHandler::ANSWER_TIMEOUT, &mut ximc, &mut handler));
         assert!(ximc.is_none() && handler.is_none());
         assert!(sent.borrow().is_empty());
 
@@ -1000,11 +995,7 @@ mod tests {
         ClientHandler::<Recording>::handle_connect(&mut open, &mut client).unwrap();
         let (mut ximc, mut handler) = (Some(client), Some(open));
         assert!(!stalled_after(BEFORE, &mut ximc, &mut handler));
-        assert!(stalled_after(
-            XimHandler::ANSWER_TIMEOUT,
-            &mut ximc,
-            &mut handler
-        ));
+        assert!(stalled_after(XimHandler::ANSWER_TIMEOUT, &mut ximc, &mut handler));
         assert_eq!(*sent.borrow(), ["Open", "Disconnect"]);
     }
 
@@ -1016,11 +1007,7 @@ mod tests {
         handshake(&mut handler, &mut client);
         // Ready and nobody focused: nothing is awaited.
         let (mut ximc, mut held) = (Some(client), Some(handler));
-        assert!(!stalled_after(
-            XimHandler::ANSWER_TIMEOUT * 100,
-            &mut ximc,
-            &mut held
-        ));
+        assert!(!stalled_after(XimHandler::ANSWER_TIMEOUT * 100, &mut ximc, &mut held));
         let (mut client, mut handler) = (ximc.unwrap(), held.unwrap());
 
         handler.window = 10;
@@ -1035,11 +1022,7 @@ mod tests {
             ["Open", "GetImValues", "CreateIc", "SetIcFocus"]
         );
         let (mut ximc, mut held) = (Some(client), Some(handler));
-        assert!(!stalled_after(
-            XimHandler::ANSWER_TIMEOUT * 100,
-            &mut ximc,
-            &mut held
-        ));
+        assert!(!stalled_after(XimHandler::ANSWER_TIMEOUT * 100, &mut ximc, &mut held));
         assert!(ximc.is_some() && held.is_some());
     }
 
@@ -1061,11 +1044,7 @@ mod tests {
         let (mut ximc, mut handler, _) = creating();
         long_ago(handler.as_mut().unwrap());
         handler.as_mut().unwrap().heard_from_server();
-        assert!(stalled_after(
-            std::time::Duration::ZERO,
-            &mut ximc,
-            &mut handler
-        ));
+        assert!(stalled_after(std::time::Duration::ZERO, &mut ximc, &mut handler));
 
         // Nothing awaited stays so.
         let mut client = Recording::default();
@@ -1090,51 +1069,31 @@ mod tests {
 
     /// After giving up, the wait of #1358 passes and a new connection makes
     /// its own single input context.
-    fn reconnects_with_one_new_context(
-        ximc: &mut Option<Recording>,
-        handler: &mut Option<XimHandler>,
-    ) {
+    fn reconnects_with_one_new_context(ximc: &mut Option<Recording>, handler: &mut Option<XimHandler>) {
         use std::time::{Duration, Instant};
         let mut retry = XimReconnect::default();
         let now = Instant::now();
         // What `X11Client::xim_given_up` does.
         assert_eq!(retry.failed(now), XimReconnect::FIRST_INTERVAL);
-        assert!(!reconnect(
-            &mut retry,
-            now,
-            ximc,
-            handler,
-            || -> Result<Recording, _> { panic!("connected during the wait") }
-        ));
+        assert!(!reconnect(&mut retry, now, ximc, handler, || -> Result<Recording, _> {
+            panic!("connected during the wait")
+        }));
         let client = Recording::default();
         let sent = client.sent.clone();
-        assert!(reconnect(
-            &mut retry,
-            now + Duration::from_secs(1),
-            ximc,
-            handler,
-            || Ok(client)
-        ));
+        assert!(reconnect(&mut retry, now + Duration::from_secs(1), ximc, handler, || Ok(client)));
         let (mut client, mut handler) = (ximc.take().unwrap(), handler.take().unwrap());
         handshake(&mut handler, &mut client);
         handler.window = 10;
         handler.focus_in(&mut client, None).unwrap();
         created(&mut handler, &mut client, 2);
-        assert_eq!(
-            sent.borrow().iter().filter(|r| **r == "CreateIc").count(),
-            1
-        );
+        assert_eq!(sent.borrow().iter().filter(|r| **r == "CreateIc").count(), 1);
     }
 
     #[test]
     fn a_creation_without_reply_is_given_up_and_connected_again() {
         let (mut ximc, mut handler, sent) = creating();
         assert!(!stalled_after(BEFORE, &mut ximc, &mut handler));
-        assert!(stalled_after(
-            XimHandler::ANSWER_TIMEOUT,
-            &mut ximc,
-            &mut handler
-        ));
+        assert!(stalled_after(XimHandler::ANSWER_TIMEOUT, &mut ximc, &mut handler));
         assert!(ximc.is_none() && handler.is_none());
         // No second `CREATE_IC` on this connection, and it is let go.
         assert_eq!(*sent.borrow(), ["CreateIc", "Disconnect"]);
@@ -1412,22 +1371,14 @@ mod tests {
         let t1 = start + Duration::from_secs(1);
         assert!(!reconnect(&mut retry, t1, &mut ximc, &mut handler, fail));
         assert_eq!(attempts.get(), 2);
-        assert!(!reconnect(
-            &mut retry,
-            t1 + Duration::from_secs(1),
-            &mut ximc,
-            &mut handler,
-            fail
-        ));
+        assert!(!reconnect(&mut retry, t1 + Duration::from_secs(1), &mut ximc, &mut handler, fail));
         assert_eq!(attempts.get(), 2);
 
         // The server is back: the next try after the wait connects.
         let t2 = t1 + Duration::from_secs(2);
         let client = Recording::default();
         let sent = client.sent.clone();
-        assert!(reconnect(&mut retry, t2, &mut ximc, &mut handler, || Ok(
-            client
-        )));
+        assert!(reconnect(&mut retry, t2, &mut ximc, &mut handler, || Ok(client)));
         let (mut client, mut handler) = (ximc.take().unwrap(), handler.take().unwrap());
         assert!(!handler.connected);
 
@@ -1439,10 +1390,7 @@ mod tests {
         handler.focus_in(&mut client, None).unwrap();
         created(&mut handler, &mut client, 3);
         assert!(handler.connected);
-        assert_eq!(
-            sent.borrow().iter().filter(|r| **r == "CreateIc").count(),
-            1
-        );
+        assert_eq!(sent.borrow().iter().filter(|r| **r == "CreateIc").count(), 1);
         assert_eq!(sent.borrow().last(), Some(&"SetIcFocus"));
 
         // A working connection starts the waits over.
@@ -1456,22 +1404,16 @@ mod tests {
         let mut retry = XimReconnect::default();
         let mut ximc = Some(Recording::default());
         let mut handler = Some(XimHandler::new());
-        let made = reconnect(
-            &mut retry,
-            std::time::Instant::now(),
-            &mut ximc,
-            &mut handler,
-            || panic!("connected twice"),
-        );
+        let made = reconnect(&mut retry, std::time::Instant::now(), &mut ximc, &mut handler, || {
+            panic!("connected twice")
+        });
         assert!(!made);
     }
 
     #[test]
     fn a_connection_given_up_and_made_again_gets_its_own_single_context() {
         let mut state = Composing::new(true);
-        assert!(state.fail(ClientError::from(
-            x11rb::errors::ConnectionError::UnknownError
-        )));
+        assert!(state.fail(ClientError::from(x11rb::errors::ConnectionError::UnknownError)));
         state.assert_given_up();
 
         let mut retry = XimReconnect::default();
@@ -1479,13 +1421,7 @@ mod tests {
         let client = Recording::default();
         let sent = client.sent.clone();
         sent.borrow_mut().clear();
-        assert!(reconnect(
-            &mut retry,
-            now,
-            &mut state.ximc,
-            &mut state.handler,
-            || Ok(client)
-        ));
+        assert!(reconnect(&mut retry, now, &mut state.ximc, &mut state.handler, || Ok(client)));
         let (mut client, mut handler) = (state.ximc.take().unwrap(), state.handler.take().unwrap());
         ClientHandler::<Recording>::handle_open(&mut handler, &mut client, 1).unwrap();
         handler.ready = true;
@@ -1494,10 +1430,7 @@ mod tests {
         created(&mut handler, &mut client, 4);
         handler.focus_out(&mut client, false).unwrap();
         handler.focus_in(&mut client, None).unwrap();
-        assert_eq!(
-            sent.borrow().iter().filter(|r| **r == "CreateIc").count(),
-            1
-        );
+        assert_eq!(sent.borrow().iter().filter(|r| **r == "CreateIc").count(), 1);
     }
 
     impl ClientCore for IdsOnly {
@@ -1572,10 +1505,7 @@ mod tests {
         );
         let with = handler.create_ic_attributes(&client(), Some(xim::Point { x: 1, y: 2 }));
         assert_eq!(style_of(&with), 0x0402);
-        assert_eq!(
-            ids(&with).last(),
-            Some(&id(AttributeName::PreeditAttributes))
-        );
+        assert_eq!(ids(&with).last(), Some(&id(AttributeName::PreeditAttributes)));
     }
 
     #[test]
