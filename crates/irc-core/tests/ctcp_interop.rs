@@ -67,7 +67,7 @@ impl Client {
     fn server_line(&mut self, expected: &str) {
         self.wait(
             expected,
-            |event| matches!(event, Event::CtcpLine(line) if line == expected),
+            |event| matches!(event, Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::CtcpLine(line)) if line == expected),
         );
     }
 
@@ -75,7 +75,9 @@ impl Client {
         self.events
             .iter()
             .filter_map(|event| match event {
-                Event::CtcpLine(line) => Some(line.as_str()),
+                Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::CtcpLine(line)) => {
+                    Some(line.as_str())
+                }
                 _ => None,
             })
             .collect()
@@ -96,14 +98,19 @@ fn ctcp_answers_through_a_real_server() {
     let me = format!("cc{run}");
     let channel = format!("#ctcp{run}");
     let mut client = Client::connect(&host, port, &me, &channel);
-    client.wait("join", |event| matches!(event, Event::Joined { .. }));
+    client.wait("join", |event| {
+        matches!(
+            event,
+            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined { .. })
+        )
+    });
     // Ergo's default channel modes include +C (no CTCP); allow it here.
     client
         .connection
         .send_command(&format!("/MODE {channel} -C"), None)
         .unwrap();
     client.wait("MODE -C", |event| {
-        matches!(event, Event::Wire { direction: WireDirection::Received, line, .. }
+        matches!(event, Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Wire { direction: WireDirection::Received, line, .. })
             if line.contains(" MODE ") && line.contains("-C"))
     });
     let mut bob = Peer::connect(&host, port, &format!("bob{run}"), &channel);
@@ -212,10 +219,10 @@ fn ctcp_answers_through_a_real_server() {
     bob.send(&format!("NOTICE {me} :\u{1}PING {token}\u{1}"));
     let round_trip = client.wait(
         "ping round trip",
-        |event| matches!(event, Event::CtcpLine(line) if line.contains(" ms")),
+        |event| matches!(event, Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::CtcpLine(line)) if line.contains(" ms")),
     );
     println!("{round_trip:?}");
-    let Event::CtcpLine(line) = round_trip else {
+    let Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::CtcpLine(line)) = round_trip else {
         unreachable!()
     };
     assert!(
@@ -226,7 +233,7 @@ fn ctcp_answers_through_a_real_server() {
         client
             .events
             .iter()
-            .filter(|event| matches!(event, Event::CtcpLine(line) if line.contains(" ms")))
+            .filter(|event| matches!(event, Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::CtcpLine(line)) if line.contains(" ms")))
             .count(),
         1
     );
@@ -256,7 +263,7 @@ fn ctcp_answers_through_a_real_server() {
     bob.send(&format!("PRIVMSG {channel} :still here"));
     client.wait(
         "chat after the flood",
-        |event| matches!(event, Event::ChannelMessage { text, .. } if text == "still here"),
+        |event| matches!(event, Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage { text, .. }) if text == "still here"),
     );
     let lines = client.lines();
     assert_eq!(
@@ -270,10 +277,12 @@ fn ctcp_answers_through_a_real_server() {
     // No CTCP became a chat row or a raw line.
     for event in &client.events {
         match event {
-            Event::ChannelMessage { text, .. } | Event::PrivateMessage { text, .. } => {
+            Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage { text, .. })
+            | Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage { text, .. }) => {
                 assert!(!text.contains('\u{1}'), "{text:?}")
             }
-            Event::ServerLine(line) | Event::CtcpLine(line) => {
+            Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::ServerLine(line))
+            | Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::CtcpLine(line)) => {
                 assert!(!line.contains('\u{1}'), "{line:?}")
             }
             _ => {}

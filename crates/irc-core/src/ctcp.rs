@@ -169,10 +169,11 @@ impl CtcpReplies {
         let mut handled = Handled::default();
         let tag = tag.to_ascii_uppercase();
         let refuse = |handled: &mut Handled, why: &str| {
-            handled.events.push(Event::CtcpLine(format!(
-                "CTCP {tag} request to {} not sent: {why}",
-                plain(nick)
-            )));
+            handled
+                .events
+                .push(Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(
+                    format!("CTCP {tag} request to {} not sent: {why}", plain(nick)),
+                )));
         };
         self.expire(now, &mut handled);
         let timed = tag == "PING" && args.is_empty();
@@ -211,10 +212,11 @@ impl CtcpReplies {
             nick.to_owned(),
             format!("\u{1}{body}\u{1}"),
         ));
-        handled.events.push(Event::CtcpLine(format!(
-            "CTCP {tag} request sent to {}",
-            plain(nick)
-        )));
+        handled
+            .events
+            .push(Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(
+                format!("CTCP {tag} request sent to {}", plain(nick)),
+            )));
         handled
     }
 
@@ -239,12 +241,16 @@ impl CtcpReplies {
             .is_some_and(|pending| now.duration_since(pending.sent) >= PING_TIMEOUT)
         {
             let pending = self.pending.pop_front().expect("checked");
-            handled.events.push(Event::CtcpLine(format!(
-                "CTCP PING to {} on {} timed out (no reply in {} seconds)",
-                plain(&pending.nick),
-                self.network,
-                PING_TIMEOUT.as_secs()
-            )));
+            handled
+                .events
+                .push(Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(
+                    format!(
+                        "CTCP PING to {} on {} timed out (no reply in {} seconds)",
+                        plain(&pending.nick),
+                        self.network,
+                        PING_TIMEOUT.as_secs()
+                    ),
+                )));
         }
     }
 
@@ -312,7 +318,9 @@ impl CtcpReplies {
             && tag.eq_ignore_ascii_case("PING")
             && let Some(line) = self.round_trip(mapping, sender, params, now)
         {
-            handled.events.push(Event::CtcpLine(line));
+            handled
+                .events
+                .push(Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(line)));
             return Some(handled);
         }
         let shown_tag = shown_tag(tag);
@@ -330,11 +338,11 @@ impl CtcpReplies {
         match budget.admit(mapping, sender, now) {
             Admission::Admitted => {}
             Admission::Refused => {
-                handled.events.push(Event::CtcpLine(if request {
+                handled.events.push(Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(if request {
                     format!("Too many CTCP requests; ignoring them for now (latest {shown_tag} from {shown_sender}).")
                 } else {
                     format!("Too many CTCP replies; hiding them for now (latest {shown_tag} from {shown_sender}).")
-                }));
+                })));
                 return Some(handled);
             }
             Admission::Muted => return Some(handled),
@@ -346,9 +354,11 @@ impl CtcpReplies {
             } else {
                 format!(": {params}")
             };
-            handled.events.push(Event::CtcpLine(format!(
-                "{shown_tag} reply from {shown_sender}{to}{params}"
-            )));
+            handled
+                .events
+                .push(Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(
+                    format!("{shown_tag} reply from {shown_sender}{to}{params}"),
+                )));
             return Some(handled);
         }
         let answer = (user && !to_channel && crate::valid_nickname(sender))
@@ -361,11 +371,15 @@ impl CtcpReplies {
                     sender.to_owned(),
                     format!("\u{1}{answer}\u{1}"),
                 ));
-                handled.events.push(Event::CtcpLine(line));
+                handled
+                    .events
+                    .push(Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(line)));
             }
             None => handled
                 .events
-                .push(Event::CtcpLine(format!("{line} (not answered)"))),
+                .push(Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(
+                    format!("{line} (not answered)"),
+                ))),
         }
         Some(handled)
     }
@@ -528,7 +542,7 @@ mod tests {
             .events
             .iter()
             .map(|event| match event {
-                Event::CtcpLine(line) => line.clone(),
+                Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(line)) => line.clone(),
                 other => panic!("unexpected event {other:?}"),
             })
             .collect()

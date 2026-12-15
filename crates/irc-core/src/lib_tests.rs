@@ -27,12 +27,12 @@ fn topic_lines_become_topic_events() {
         )
     };
     let event = |channel: &str, text: &str, changed_by: Option<&str>| {
-        Some(Event::Topic {
+        Some(Event::Channel(crate::ChannelEvent::Topic {
             channel: channel.into(),
             topic: text.into(),
             changed_by: changed_by.map(str::to_owned),
             server_time: None,
-        })
+        }))
     };
     assert_eq!(
         topic(":irc.example 332 me #test :Welcome, all"),
@@ -216,7 +216,7 @@ fn account_tags_ride_along_with_channel_and_private_messages() {
         )
     };
     let account = |event: Option<Event>| match event {
-        Some(Event::PrivateMessage { account, .. }) => account,
+        Some(Event::Message(crate::MessageEvent::PrivateMessage { account, .. })) => account,
         other => panic!("{other:?}"),
     };
     assert_eq!(
@@ -253,7 +253,7 @@ fn private_messages_come_only_from_users_to_our_nickname() {
     };
     assert_eq!(
         translate(":alice!u@h PRIVMSG me :hello"),
-        Some(Event::PrivateMessage {
+        Some(Event::Message(crate::MessageEvent::PrivateMessage {
             sender: "alice".into(),
             text: "hello".into(),
             notice: false,
@@ -261,11 +261,11 @@ fn private_messages_come_only_from_users_to_our_nickname() {
             msgid: None,
             account: None,
             replayed: false,
-        })
+        }))
     );
     assert_eq!(
         translate(":alice!u@h NOTICE Me :psst"),
-        Some(Event::PrivateMessage {
+        Some(Event::Message(crate::MessageEvent::PrivateMessage {
             sender: "alice".into(),
             text: "psst".into(),
             notice: true,
@@ -273,11 +273,11 @@ fn private_messages_come_only_from_users_to_our_nickname() {
             msgid: None,
             account: None,
             replayed: false,
-        })
+        }))
     );
     assert!(matches!(
         translate(":alice!u@h PRIVMSG Me :\u{1}ACTION waves\u{1}"),
-        Some(Event::PrivateMessage { .. })
+        Some(Event::Message(crate::MessageEvent::PrivateMessage { .. }))
     ));
     assert_eq!(translate(":alice!u@h PRIVMSG Me :\u{1}VERSION\u{1}"), None);
     assert_eq!(translate(":irc.example NOTICE Me :*** Looking up"), None);
@@ -298,18 +298,18 @@ fn private_messages_come_only_from_users_to_our_nickname() {
     };
     assert_eq!(
         own("@msgid=x1 :me!u@h PRIVMSG bob :sent elsewhere"),
-        Some(Event::OwnPrivateMessage {
+        Some(Event::Message(crate::MessageEvent::OwnPrivateMessage {
             target: "bob".into(),
             text: "sent elsewhere".into(),
             notice: false,
             server_time: None,
             msgid: Some("x1".into()),
             replayed: true,
-        })
+        }))
     );
     assert!(matches!(
         own(":me!u@h PRIVMSG NickServ :IDENTIFY hunter2"),
-        Some(Event::OwnPrivateMessage { text, .. }) if text == "[redacted]"
+        Some(Event::Message(crate::MessageEvent::OwnPrivateMessage { text, .. })) if text == "[redacted]"
     ));
     assert_eq!(own(":me!u@h PRIVMSG #chan :channel"), None);
     assert_eq!(own(":me!u@h PRIVMSG bob :\u{1}VERSION\u{1}"), None);
@@ -522,11 +522,11 @@ fn closed_worker_keeps_buffered_diagnostics_readable() {
     let (commands, _) = mpsc::channel(1);
     let (event_tx, events) = mpsc::channel(1);
     event_tx
-        .try_send(Event::Diagnostic {
+        .try_send(Event::Diagnostic(crate::DiagnosticEvent::Diagnostic {
             at: SystemTime::now(),
             elapsed: Duration::ZERO,
             message: "TLS failed".into(),
-        })
+        }))
         .unwrap();
     drop(event_tx);
     let mut connection = Connection {
@@ -548,7 +548,7 @@ fn closed_worker_keeps_buffered_diagnostics_readable() {
     assert!(!connection.is_closed());
     assert!(matches!(
         connection.try_recv(),
-        Some(Event::Diagnostic { .. })
+        Some(Event::Diagnostic(crate::DiagnosticEvent::Diagnostic { .. }))
     ));
     assert!(connection.is_closed());
 }
@@ -993,7 +993,11 @@ fn pasted_lines_are_spaced_out_and_keep_their_order() {
     });
     let mut connection = alive_check_connection(port);
     wait_for_event(&mut connection, "registration", |event| {
-        matches!(event, Event::Registered { .. }).then_some(())
+        matches!(
+            event,
+            Event::Connection(crate::ConnectionEvent::Registered { .. })
+        )
+        .then_some(())
     });
     let lines: Vec<String> = (0..10).map(|n| format!("l{n}")).collect();
     let start = Instant::now();
@@ -1040,7 +1044,11 @@ fn waiting_pasted_lines_are_dropped_when_the_link_ends() {
     });
     let mut connection = alive_check_connection(port);
     wait_for_event(&mut connection, "registration", |event| {
-        matches!(event, Event::Registered { .. }).then_some(())
+        matches!(
+            event,
+            Event::Connection(crate::ConnectionEvent::Registered { .. })
+        )
+        .then_some(())
     });
     let lines: Vec<String> = (0..10).map(|n| format!("l{n}")).collect();
     connection.send_lines("#c", &lines, false, false).unwrap();
@@ -1072,7 +1080,11 @@ fn taken_events_can_be_awaited_until_the_worker_ends() {
     let mut events = connection.take_events().unwrap();
     assert!(connection.take_events().is_none());
     assert!(connection.try_recv().is_none());
-    event_tx.try_send(Event::TransportConnected).unwrap();
+    event_tx
+        .try_send(Event::Connection(
+            crate::ConnectionEvent::TransportConnected,
+        ))
+        .unwrap();
     drop(event_tx);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -1080,7 +1092,9 @@ fn taken_events_can_be_awaited_until_the_worker_ends() {
     runtime.block_on(async {
         assert!(matches!(
             events.recv().await,
-            Some(Event::TransportConnected)
+            Some(Event::Connection(
+                crate::ConnectionEvent::TransportConnected
+            ))
         ));
         assert!(events.recv().await.is_none());
     });
@@ -1415,7 +1429,7 @@ fn filehost_is_announced_per_connection_and_not_carried_over() {
         events
             .iter()
             .filter_map(|event| match event {
-                Event::FileHost(uri) => Some(uri.clone()),
+                Event::Connection(crate::ConnectionEvent::FileHost(uri)) => Some(uri.clone()),
                 _ => None,
             })
             .collect()
@@ -1423,7 +1437,7 @@ fn filehost_is_announced_per_connection_and_not_carried_over() {
     let sent = |events: &[Event]| {
         events
             .iter()
-            .any(|event| matches!(event, Event::PrivateMessage { text, .. } if text == "sent"))
+            .any(|event| matches!(event, Event::Message(crate::MessageEvent::PrivateMessage { text, .. }) if text == "sent"))
     };
     let options = Ircv3Options {
         message_tags: false,
@@ -1489,8 +1503,14 @@ fn the_transcript_follows_registration_and_the_ui() {
         loop {
             assert!(Instant::now() < deadline, "no message {text}");
             match connection.try_recv() {
-                Some(Event::Wire { line, .. }) => wire.push(line),
-                Some(Event::PrivateMessage { text: got, .. }) if got == text => break wire,
+                Some(Event::Diagnostic(crate::DiagnosticEvent::Wire { line, .. })) => {
+                    wire.push(line)
+                }
+                Some(Event::Message(crate::MessageEvent::PrivateMessage { text: got, .. }))
+                    if got == text =>
+                {
+                    break wire;
+                }
                 Some(_) => {}
                 None => thread::sleep(Duration::from_millis(10)),
             }
@@ -1551,11 +1571,15 @@ fn iso_2022_jp_channel_name_and_message_round_trip() {
     let mut received = false;
     while Instant::now() < deadline && !(joined && received) {
         match connection.try_recv() {
-            Some(Event::Joined { channel }) => joined = channel == "#がが",
-            Some(Event::ChannelMessage { channel, text, .. }) => {
+            Some(Event::Channel(crate::ChannelEvent::Joined { channel })) => {
+                joined = channel == "#がが"
+            }
+            Some(Event::Message(crate::MessageEvent::ChannelMessage { channel, text, .. })) => {
                 received = channel == "#がが" && text == "こんにちは";
             }
-            Some(Event::Disconnected(reason)) => panic!("unexpected disconnect: {reason}"),
+            Some(Event::Connection(crate::ConnectionEvent::Disconnected(reason))) => {
+                panic!("unexpected disconnect: {reason}")
+            }
             _ => thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -1582,8 +1606,12 @@ fn next_channel_message(connection: &mut Connection) -> (String, String) {
     loop {
         assert!(Instant::now() < deadline, "no channel message");
         match connection.try_recv() {
-            Some(Event::ChannelMessage { channel, text, .. }) => return (channel, text),
-            Some(Event::Disconnected(reason)) => panic!("unexpected disconnect: {reason}"),
+            Some(Event::Message(crate::MessageEvent::ChannelMessage { channel, text, .. })) => {
+                return (channel, text);
+            }
+            Some(Event::Connection(crate::ConnectionEvent::Disconnected(reason))) => {
+                panic!("unexpected disconnect: {reason}")
+            }
             _ => thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -1867,8 +1895,10 @@ fn an_endless_line_disconnects_with_the_reason() {
     let reason = loop {
         assert!(Instant::now() < deadline, "the client kept reading");
         match connection.try_recv() {
-            Some(Event::Disconnected(reason)) => break reason,
-            Some(Event::Diagnostic { message, .. }) => diagnostics.push_str(&message),
+            Some(Event::Connection(crate::ConnectionEvent::Disconnected(reason))) => break reason,
+            Some(Event::Diagnostic(crate::DiagnosticEvent::Diagnostic { message, .. })) => {
+                diagnostics.push_str(&message)
+            }
             _ => thread::sleep(Duration::from_millis(10)),
         }
     };
@@ -2083,7 +2113,7 @@ fn bare_hash_channel_can_be_joined_and_left() {
     let (mut joined, mut parted) = (0, 0);
     while Instant::now() < deadline && parted < 2 {
         match connection.try_recv() {
-            Some(Event::Joined { channel }) => {
+            Some(Event::Channel(crate::ChannelEvent::Joined { channel })) => {
                 assert_eq!(channel, "#");
                 joined += 1;
                 if joined == 1 {
@@ -2092,7 +2122,7 @@ fn bare_hash_channel_can_be_joined_and_left() {
                     connection.part_channel("#", Some("bye")).unwrap();
                 }
             }
-            Some(Event::Parted { channel }) => {
+            Some(Event::Channel(crate::ChannelEvent::Parted { channel })) => {
                 assert_eq!(channel, "#");
                 parted += 1;
                 if parted == 1 {
@@ -2149,23 +2179,25 @@ fn safe_channel_join_names_messages_and_part_round_trip() {
     let mut sent = false;
     while Instant::now() < deadline && !parted {
         match connection.try_recv() {
-            Some(Event::Joined { channel }) => {
+            Some(Event::Channel(crate::ChannelEvent::Joined { channel })) => {
                 assert_eq!(channel, "!ABCDEtest");
                 joined = true;
             }
-            Some(Event::Names { channel, users }) if users.len() == 2 => {
+            Some(Event::Roster(crate::RosterEvent::Names { channel, users }))
+                if users.len() == 2 =>
+            {
                 assert_eq!(channel, "!ABCDEtest");
                 assert!(users.contains(&member("@alice")));
                 assert!(users.contains(&member("bob")));
                 names = true;
             }
-            Some(Event::ChannelMessage {
+            Some(Event::Message(crate::MessageEvent::ChannelMessage {
                 channel,
                 sender,
                 text,
                 notice: is_notice,
                 ..
-            }) => {
+            })) => {
                 assert_eq!(channel, "!ABCDEtest");
                 assert_eq!(sender, "bob");
                 assert_eq!(text, if is_notice { "notice" } else { "hello" });
@@ -2175,7 +2207,7 @@ fn safe_channel_join_names_messages_and_part_round_trip() {
                     message = true;
                 }
             }
-            Some(Event::Parted { channel }) => {
+            Some(Event::Channel(crate::ChannelEvent::Parted { channel })) => {
                 assert_eq!(channel, "!ABCDEtest");
                 parted = true;
             }
@@ -2243,7 +2275,9 @@ fn rejoining_after_a_kick_lists_each_member_once() {
     let mut rosters = Vec::new();
     while Instant::now() < deadline && rosters.len() < 2 {
         match connection.try_recv() {
-            Some(Event::Names { users, .. }) => rosters.push(labels(&users)),
+            Some(Event::Roster(crate::RosterEvent::Names { users, .. })) => {
+                rosters.push(labels(&users))
+            }
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(5)),
         }
@@ -2284,14 +2318,14 @@ fn joining_queries_the_channel_modes_and_follows_changes_without_arguments() {
     let mut logged = Vec::new();
     while Instant::now() < deadline && flags.len() < 3 {
         match connection.try_recv() {
-            Some(Event::ChannelModes { channel, label }) => {
+            Some(Event::Channel(crate::ChannelEvent::ChannelModes { channel, label })) => {
                 assert_eq!(channel, "#a");
                 flags.push(label);
             }
-            Some(Event::ChannelActivity {
+            Some(Event::Roster(crate::RosterEvent::ChannelActivity {
                 kind: ChannelActivityKind::ModeChanged { modes, .. },
                 ..
-            }) => logged.push(modes),
+            })) => logged.push(modes),
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(5)),
         }
@@ -2398,28 +2432,30 @@ fn follow_members(list: &mut Vec<String>, channel: &str, event: &Event) {
         entry.trim_start_matches(['~', '&', '@', '%', '+'])
     }
     match event {
-        Event::Names { channel: c, users } if c == channel => *list = labels(users),
-        Event::Parted { channel: c } if c == channel => list.clear(),
-        Event::MemberJoined {
+        Event::Roster(crate::RosterEvent::Names { channel: c, users }) if c == channel => {
+            *list = labels(users)
+        }
+        Event::Channel(crate::ChannelEvent::Parted { channel: c }) if c == channel => list.clear(),
+        Event::Roster(crate::RosterEvent::MemberJoined {
             channel: c,
             nickname: n,
-        } if c == channel => list.push(n.clone()),
-        Event::MemberLeft {
+        }) if c == channel => list.push(n.clone()),
+        Event::Roster(crate::RosterEvent::MemberLeft {
             channel: c,
             nickname: n,
-        } if c == channel => {
+        }) if c == channel => {
             list.retain(|entry| nickname(entry) != n);
         }
-        Event::MemberRenamed {
+        Event::Roster(crate::RosterEvent::MemberRenamed {
             channel: c,
             from,
             to,
-        } if c == channel => {
+        }) if c == channel => {
             for entry in list.iter_mut().filter(|entry| nickname(entry) == from) {
                 *entry = format!("{}{to}", &entry[..entry.len() - from.len()]);
             }
         }
-        Event::MemberRole { channel: c, member } if c == channel => {
+        Event::Roster(crate::RosterEvent::MemberRole { channel: c, member }) if c == channel => {
             for entry in list
                 .iter_mut()
                 .filter(|entry| nickname(entry) == member.nickname)
@@ -2434,11 +2470,11 @@ fn follow_members(list: &mut Vec<String>, channel: &str, event: &Event) {
 fn is_member_event(event: &Event) -> bool {
     matches!(
         event,
-        Event::Names { .. }
-            | Event::MemberJoined { .. }
-            | Event::MemberLeft { .. }
-            | Event::MemberRenamed { .. }
-            | Event::MemberRole { .. }
+        Event::Roster(crate::RosterEvent::Names { .. })
+            | Event::Roster(crate::RosterEvent::MemberJoined { .. })
+            | Event::Roster(crate::RosterEvent::MemberLeft { .. })
+            | Event::Roster(crate::RosterEvent::MemberRenamed { .. })
+            | Event::Roster(crate::RosterEvent::MemberRole { .. })
     )
 }
 
@@ -2472,10 +2508,10 @@ fn modes_after_rejoining_from_a_kick_reach_the_roster() {
                 follow_members(&mut last, "#a", &event);
                 if matches!(
                     event,
-                    Event::ChannelActivity {
+                    Event::Roster(crate::RosterEvent::ChannelActivity {
                         kind: ChannelActivityKind::ModeChanged { .. },
                         ..
-                    }
+                    })
                 ) {
                     modes += 1;
                 }
@@ -2569,17 +2605,20 @@ fn member_changes_arrive_as_deltas_and_a_kick_leaves_nothing_behind() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut seen = Vec::new();
     while Instant::now() < deadline
-        && !seen.contains(&Event::MemberLeft {
+        && !seen.contains(&Event::Roster(crate::RosterEvent::MemberLeft {
             channel: "#a".into(),
             nickname: "dave".into(),
-        })
+        }))
     {
         match connection.try_recv() {
-            Some(Event::Names { channel, mut users }) => {
+            Some(Event::Roster(crate::RosterEvent::Names { channel, mut users })) => {
                 users.sort_by_key(|user| user.label().into_owned());
-                seen.push(Event::Names { channel, users });
+                seen.push(Event::Roster(crate::RosterEvent::Names { channel, users }));
             }
-            Some(event @ (Event::Parted { .. } | Event::Joined { .. })) => seen.push(event),
+            Some(
+                event @ (Event::Channel(crate::ChannelEvent::Parted { .. })
+                | Event::Channel(crate::ChannelEvent::Joined { .. })),
+            ) => seen.push(event),
             Some(event) if is_member_event(&event) => seen.push(event),
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(5)),
@@ -2590,50 +2629,50 @@ fn member_changes_arrive_as_deltas_and_a_kick_leaves_nothing_behind() {
     assert_eq!(
         seen,
         [
-            Event::Joined { channel: channel() },
-            Event::Names {
+            Event::Channel(crate::ChannelEvent::Joined { channel: channel() }),
+            Event::Roster(crate::RosterEvent::Names {
                 channel: channel(),
                 users: ["@op", "alice", "bob", "me"].map(member).to_vec(),
-            },
-            Event::MemberJoined {
+            }),
+            Event::Roster(crate::RosterEvent::MemberJoined {
                 channel: channel(),
                 nickname: nick("carol")
-            },
-            Event::MemberRole {
+            }),
+            Event::Roster(crate::RosterEvent::MemberRole {
                 channel: channel(),
                 member: member("@bob"),
-            },
-            Event::MemberRenamed {
+            }),
+            Event::Roster(crate::RosterEvent::MemberRenamed {
                 channel: channel(),
                 from: nick("bob"),
                 to: nick("bobby")
-            },
-            Event::MemberRole {
+            }),
+            Event::Roster(crate::RosterEvent::MemberRole {
                 channel: channel(),
                 member: member("+alice"),
-            },
-            Event::MemberRole {
+            }),
+            Event::Roster(crate::RosterEvent::MemberRole {
                 channel: channel(),
                 member: member("bobby"),
-            },
-            Event::MemberLeft {
+            }),
+            Event::Roster(crate::RosterEvent::MemberLeft {
                 channel: channel(),
                 nickname: nick("alice")
-            },
-            Event::MemberLeft {
+            }),
+            Event::Roster(crate::RosterEvent::MemberLeft {
                 channel: channel(),
                 nickname: nick("carol")
-            },
-            Event::Parted { channel: channel() },
-            Event::Joined { channel: channel() },
-            Event::Names {
+            }),
+            Event::Channel(crate::ChannelEvent::Parted { channel: channel() }),
+            Event::Channel(crate::ChannelEvent::Joined { channel: channel() }),
+            Event::Roster(crate::RosterEvent::Names {
                 channel: channel(),
                 users: ["dave", "me"].map(member).to_vec()
-            },
-            Event::MemberLeft {
+            }),
+            Event::Roster(crate::RosterEvent::MemberLeft {
                 channel: channel(),
                 nickname: nick("dave")
-            },
+            }),
         ]
     );
     connection.disconnect().unwrap();
@@ -2699,10 +2738,15 @@ fn unjoined_names_are_ignored_and_a_repeated_names_rebuilds_the_roster() {
     let mut last = Vec::new();
     let mut snapshots = 0;
     while let Some(event) = connection.try_recv() {
-        if let Event::Names { channel, .. } | Event::MemberLeft { channel, .. } = &event {
+        if let Event::Roster(crate::RosterEvent::Names { channel, .. })
+        | Event::Roster(crate::RosterEvent::MemberLeft { channel, .. }) = &event
+        {
             assert_eq!(channel, "#a", "roster published for an unjoined channel");
         }
-        snapshots += usize::from(matches!(event, Event::Names { .. }));
+        snapshots += usize::from(matches!(
+            event,
+            Event::Roster(crate::RosterEvent::Names { .. })
+        ));
         follow_members(&mut last, "#a", &event);
     }
     // One snapshot per end of NAMES of the joined channel, none for #ghost1.
@@ -2749,15 +2793,17 @@ fn own_kick_with_spelling(casemapping: &str, nick: &str, kicked: &str) {
         && kicked_at.is_none_or(|at| at.elapsed() < Duration::from_millis(300))
     {
         match connection.try_recv() {
-            Some(Event::ChannelModes { label, .. }) => modes.push(label),
-            Some(Event::ChannelActivity {
+            Some(Event::Channel(crate::ChannelEvent::ChannelModes { label, .. })) => {
+                modes.push(label)
+            }
+            Some(Event::Roster(crate::RosterEvent::ChannelActivity {
                 kind: ChannelActivityKind::Kicked { own, .. },
                 ..
-            }) => {
+            })) => {
                 kicked_own = Some(own);
                 kicked_at = Some(Instant::now());
             }
-            Some(Event::Parted { .. }) => parted = true,
+            Some(Event::Channel(crate::ChannelEvent::Parted { .. })) => parted = true,
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(5)),
         }
@@ -2811,12 +2857,12 @@ fn kicks_and_refused_joins_reach_the_channel_log() {
     let mut kinds = Vec::new();
     while Instant::now() < deadline && kinds.len() < 3 {
         match connection.try_recv() {
-            Some(Event::ChannelActivity {
+            Some(Event::Roster(crate::RosterEvent::ChannelActivity {
                 actor,
                 kind,
                 channel,
                 ..
-            }) if kind.is_alert() => kinds.push((channel, actor, kind)),
+            })) if kind.is_alert() => kinds.push((channel, actor, kind)),
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(5)),
         }
@@ -2955,22 +3001,26 @@ fn local_server_registration_join_receive_and_send() {
     {
         if let Some(event) = connection.try_recv() {
             match event {
-                Event::Registered { nickname } => seen_registered = nickname == "alice",
-                Event::Joined { channel } => seen_joined |= channel == "#test",
-                Event::ChannelMessage {
+                Event::Connection(crate::ConnectionEvent::Registered { nickname }) => {
+                    seen_registered = nickname == "alice"
+                }
+                Event::Channel(crate::ChannelEvent::Joined { channel }) => {
+                    seen_joined |= channel == "#test"
+                }
+                Event::Message(crate::MessageEvent::ChannelMessage {
                     channel,
                     sender,
                     text,
                     ..
-                } => {
+                }) => {
                     seen_message = channel == "#test" && sender == "alice" && text == "hello";
                 }
-                event @ (Event::Names { .. }
-                | Event::MemberJoined { .. }
-                | Event::MemberLeft { .. }
-                | Event::MemberRenamed { .. }
-                | Event::MemberRole { .. }) => {
-                    if let Event::Names { channel, users } = &event {
+                event @ (Event::Roster(crate::RosterEvent::Names { .. })
+                | Event::Roster(crate::RosterEvent::MemberJoined { .. })
+                | Event::Roster(crate::RosterEvent::MemberLeft { .. })
+                | Event::Roster(crate::RosterEvent::MemberRenamed { .. })
+                | Event::Roster(crate::RosterEvent::MemberRole { .. })) => {
+                    if let Event::Roster(crate::RosterEvent::Names { channel, users }) = &event {
                         // Extra spaces in NAMES must not become members.
                         assert!(
                             users.iter().all(|user| !user.nickname.is_empty()),
@@ -2985,10 +3035,10 @@ fn local_server_registration_join_receive_and_send() {
                     }
                     // charlie only ever joins #test, so its NICK and QUIT
                     // must not change #other.
-                    if let Event::MemberJoined { channel, .. }
-                    | Event::MemberLeft { channel, .. }
-                    | Event::MemberRenamed { channel, .. }
-                    | Event::MemberRole { channel, .. } = &event
+                    if let Event::Roster(crate::RosterEvent::MemberJoined { channel, .. })
+                    | Event::Roster(crate::RosterEvent::MemberLeft { channel, .. })
+                    | Event::Roster(crate::RosterEvent::MemberRenamed { channel, .. })
+                    | Event::Roster(crate::RosterEvent::MemberRole { channel, .. }) = &event
                     {
                         assert_eq!(channel, "#test", "#other changed for an unrelated user");
                     }
@@ -3004,25 +3054,26 @@ fn local_server_registration_join_receive_and_send() {
                         && !users.contains(&"@charlie".to_owned());
                     seen_quit_update |= *users == ["@alice"];
                 }
-                Event::ChannelActivity {
+                Event::Roster(crate::RosterEvent::ChannelActivity {
                     channel,
                     actor,
                     kind,
                     ..
-                } if channel == "#test" => activities.push((actor, kind)),
-                Event::ChannelActivity {
+                }) if channel == "#test" => activities.push((actor, kind)),
+                Event::Roster(crate::RosterEvent::ChannelActivity {
                     channel,
                     actor,
                     kind: ChannelActivityKind::Quit { .. },
                     ..
-                } => panic!("{actor} quit shown in {channel} without being a member"),
-                Event::Wire {
+                }) => panic!("{actor} quit shown in {channel} without being a member"),
+                Event::Diagnostic(crate::DiagnosticEvent::Wire {
                     direction, line, ..
-                } => transcript.push((direction, line)),
-                Event::Disconnected(reason) => panic!("unexpected disconnect: {reason}"),
-                event @ (Event::UserNickChanged { .. } | Event::UserQuit { .. }) => {
-                    people.push(event)
+                }) => transcript.push((direction, line)),
+                Event::Connection(crate::ConnectionEvent::Disconnected(reason)) => {
+                    panic!("unexpected disconnect: {reason}")
                 }
+                event @ (Event::Roster(crate::RosterEvent::UserNickChanged { .. })
+                | Event::Roster(crate::RosterEvent::UserQuit { .. })) => people.push(event),
                 _ => {}
             }
         } else {
@@ -3034,14 +3085,14 @@ fn local_server_registration_join_receive_and_send() {
     assert_eq!(
         people,
         [
-            Event::UserNickChanged {
+            Event::Roster(crate::RosterEvent::UserNickChanged {
                 from: "charlie".into(),
                 to: "dave".into()
-            },
-            Event::UserQuit {
+            }),
+            Event::Roster(crate::RosterEvent::UserQuit {
                 nickname: "dave".into(),
                 reason: Some("bye".into())
-            },
+            }),
         ]
     );
     assert!(
@@ -3149,9 +3200,9 @@ fn local_server_registration_join_receive_and_send() {
             *direction == WireDirection::Sent && line == "NOTICE #test notice"
         })
     {
-        if let Some(Event::Wire {
+        if let Some(Event::Diagnostic(crate::DiagnosticEvent::Wire {
             direction, line, ..
-        }) = connection.try_recv()
+        })) = connection.try_recv()
         {
             transcript.push((direction, line));
         } else {
@@ -3208,8 +3259,13 @@ fn disconnect_during_tls_handshake_ends_immediately() {
     let mut reason = None;
     while Instant::now() < deadline && reason.is_none() {
         match connection.try_recv() {
-            Some(Event::Closed(detail)) => reason = Some(detail),
-            Some(Event::Disconnected(detail) | Event::Refused(detail)) => {
+            Some(Event::Connection(crate::ConnectionEvent::Closed(detail))) => {
+                reason = Some(detail)
+            }
+            Some(
+                Event::Connection(crate::ConnectionEvent::Disconnected(detail))
+                | Event::Connection(crate::ConnectionEvent::Refused(detail)),
+            ) => {
                 panic!("not a user disconnect: {detail}")
             }
             Some(_) => {}
@@ -3279,8 +3335,11 @@ fn opted_in_plaintext_connection_sends_server_password() {
     let mut registered = false;
     while Instant::now() < deadline && !registered {
         match connection.try_recv() {
-            Some(Event::Registered { .. }) => registered = true,
-            Some(Event::Disconnected(reason) | Event::Refused(reason)) => {
+            Some(Event::Connection(crate::ConnectionEvent::Registered { .. })) => registered = true,
+            Some(
+                Event::Connection(crate::ConnectionEvent::Disconnected(reason))
+                | Event::Connection(crate::ConnectionEvent::Refused(reason)),
+            ) => {
                 panic!("unexpected disconnect: {reason}")
             }
             _ => thread::sleep(Duration::from_millis(10)),
@@ -3397,7 +3456,9 @@ fn quit_line_after_flood(
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut registered = false;
     while Instant::now() < deadline {
-        if let Some(Event::Registered { .. }) = connection.try_recv() {
+        if let Some(Event::Connection(crate::ConnectionEvent::Registered { .. })) =
+            connection.try_recv()
+        {
             registered = true;
             break;
         }
@@ -3500,7 +3561,9 @@ fn disconnect_reports_the_quit_reason_that_was_sent() {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while Instant::now() < deadline && closed.is_none() {
                     match connection.try_recv() {
-                        Some(Event::Closed(detail)) => closed = Some(detail),
+                        Some(Event::Connection(crate::ConnectionEvent::Closed(detail))) => {
+                            closed = Some(detail)
+                        }
                         Some(_) => {}
                         None => thread::sleep(Duration::from_millis(10)),
                     }
@@ -3555,7 +3618,9 @@ fn a_silent_server_does_not_hold_a_sleep_quit_past_the_limit() {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         assert!(Instant::now() < deadline, "not registered");
-        if let Some(Event::Registered { .. }) = connection.try_recv() {
+        if let Some(Event::Connection(crate::ConnectionEvent::Registered { .. })) =
+            connection.try_recv()
+        {
             break;
         }
         thread::sleep(Duration::from_millis(10));
@@ -3566,7 +3631,7 @@ fn a_silent_server_does_not_hold_a_sleep_quit_past_the_limit() {
     assert!(started.elapsed() < Duration::from_millis(1800));
     let mut closed = None;
     while let Some(event) = connection.try_recv() {
-        if let Event::Closed(reason) = event {
+        if let Event::Connection(crate::ConnectionEvent::Closed(reason)) = event {
             closed = Some(reason);
         }
     }
@@ -3745,12 +3810,18 @@ fn sasl_plain_waits_for_success_before_ending_cap_negotiation() {
     let mut transcript = Vec::new();
     while Instant::now() < deadline && !(registered && joined) {
         match event_rx.try_recv() {
-            Ok(Event::Registered { nickname }) => registered = nickname == "alice",
-            Ok(Event::Joined { channel }) => joined = channel == "#test",
-            Ok(Event::Wire {
+            Ok(Event::Connection(crate::ConnectionEvent::Registered { nickname })) => {
+                registered = nickname == "alice"
+            }
+            Ok(Event::Channel(crate::ChannelEvent::Joined { channel })) => {
+                joined = channel == "#test"
+            }
+            Ok(Event::Diagnostic(crate::DiagnosticEvent::Wire {
                 direction, line, ..
-            }) => transcript.push((direction, line)),
-            Ok(Event::Disconnected(reason)) => panic!("unexpected disconnect: {reason}"),
+            })) => transcript.push((direction, line)),
+            Ok(Event::Connection(crate::ConnectionEvent::Disconnected(reason))) => {
+                panic!("unexpected disconnect: {reason}")
+            }
             _ => thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -3841,12 +3912,16 @@ fn sasl_failure_stops_registration() {
     let mut failure = None;
     while Instant::now() < deadline {
         match event_rx.try_recv() {
-            Ok(Event::Refused(reason)) => {
+            Ok(Event::Connection(crate::ConnectionEvent::Refused(reason))) => {
                 failure = Some(reason);
                 break;
             }
-            Ok(Event::Disconnected(reason)) => panic!("retryable SASL failure: {reason}"),
-            Ok(Event::Registered { .. }) => panic!("registered after SASL failure"),
+            Ok(Event::Connection(crate::ConnectionEvent::Disconnected(reason))) => {
+                panic!("retryable SASL failure: {reason}")
+            }
+            Ok(Event::Connection(crate::ConnectionEvent::Registered { .. })) => {
+                panic!("registered after SASL failure")
+            }
             _ => thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -3912,12 +3987,16 @@ fn welcome_before_sasl_success_stops_registration() {
     let mut failure = None;
     while Instant::now() < deadline {
         match event_rx.try_recv() {
-            Ok(Event::Refused(reason)) => {
+            Ok(Event::Connection(crate::ConnectionEvent::Refused(reason))) => {
                 failure = Some(reason);
                 break;
             }
-            Ok(Event::Disconnected(reason)) => panic!("retryable SASL refusal: {reason}"),
-            Ok(Event::Registered { .. }) => panic!("registered before SASL success"),
+            Ok(Event::Connection(crate::ConnectionEvent::Disconnected(reason))) => {
+                panic!("retryable SASL refusal: {reason}")
+            }
+            Ok(Event::Connection(crate::ConnectionEvent::Registered { .. })) => {
+                panic!("registered before SASL success")
+            }
             _ => thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -3966,11 +4045,13 @@ fn password_mismatch_is_refused_instead_of_retryable() {
     let mut failure = None;
     while Instant::now() < deadline {
         match event_rx.try_recv() {
-            Ok(Event::Refused(reason)) => {
+            Ok(Event::Connection(crate::ConnectionEvent::Refused(reason))) => {
                 failure = Some(reason);
                 break;
             }
-            Ok(Event::Disconnected(reason)) => panic!("retryable 464: {reason}"),
+            Ok(Event::Connection(crate::ConnectionEvent::Disconnected(reason))) => {
+                panic!("retryable 464: {reason}")
+            }
             _ => thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -4028,14 +4109,19 @@ fn nickname_in_use_waits_for_another_nickname() {
     let mut registered = None;
     while Instant::now() < deadline && registered.is_none() {
         match event_rx.try_recv() {
-            Ok(Event::NicknameRejected { nickname }) => {
+            Ok(Event::Connection(crate::ConnectionEvent::NicknameRejected { nickname })) => {
                 rejected = Some(nickname);
                 commands
                     .try_send(checked_command(IrcCommand::NICK("alice_".into())).unwrap())
                     .unwrap();
             }
-            Ok(Event::Registered { nickname }) => registered = Some(nickname),
-            Ok(Event::Disconnected(reason) | Event::Refused(reason)) => {
+            Ok(Event::Connection(crate::ConnectionEvent::Registered { nickname })) => {
+                registered = Some(nickname)
+            }
+            Ok(
+                Event::Connection(crate::ConnectionEvent::Disconnected(reason))
+                | Event::Connection(crate::ConnectionEvent::Refused(reason)),
+            ) => {
                 panic!("disconnected after 433: {reason}")
             }
             _ => thread::sleep(Duration::from_millis(10)),
@@ -4094,8 +4180,13 @@ fn known_nicklen_lets_a_rejected_nickname_be_retried_once_automatically() {
     let mut rejected = None;
     while Instant::now() < deadline && rejected.is_none() {
         match event_rx.try_recv() {
-            Ok(Event::NicknameRejected { nickname }) => rejected = Some(nickname),
-            Ok(Event::Disconnected(reason) | Event::Refused(reason)) => {
+            Ok(Event::Connection(crate::ConnectionEvent::NicknameRejected { nickname })) => {
+                rejected = Some(nickname)
+            }
+            Ok(
+                Event::Connection(crate::ConnectionEvent::Disconnected(reason))
+                | Event::Connection(crate::ConnectionEvent::Refused(reason)),
+            ) => {
                 panic!("disconnected after 433: {reason}")
             }
             _ => thread::sleep(Duration::from_millis(10)),
@@ -4215,7 +4306,9 @@ fn run_fixture(config: ConnectionConfig, done: impl Fn(&[Event]) -> bool) -> Vec
     while Instant::now() < deadline && !done(&received) {
         match event_rx.try_recv() {
             Ok(event) => {
-                if let Event::Disconnected(reason) | Event::Refused(reason) = &event {
+                if let Event::Connection(crate::ConnectionEvent::Disconnected(reason))
+                | Event::Connection(crate::ConnectionEvent::Refused(reason)) = &event
+                {
                     panic!("unexpected end: {reason}");
                 }
                 received.push(event);
@@ -4248,11 +4341,11 @@ fn streamed_history<'a>(
     events
         .iter()
         .filter_map(|event| match event {
-            Event::HistoryLine {
+            Event::History(crate::HistoryEvent::HistoryLine {
                 channel: c,
                 request: r,
                 message,
-            } if c == channel && *r == request => Some(message),
+            }) if c == channel && *r == request => Some(message),
             _ => None,
         })
         .collect()
@@ -4262,9 +4355,9 @@ fn channel_messages(events: &[Event]) -> Vec<(String, Option<SystemTime>)> {
     events
         .iter()
         .filter_map(|event| match event {
-            Event::ChannelMessage {
+            Event::Message(crate::MessageEvent::ChannelMessage {
                 text, server_time, ..
-            } => Some((text.clone(), *server_time)),
+            }) => Some((text.clone(), *server_time)),
             _ => None,
         })
         .collect()
@@ -4392,27 +4485,30 @@ fn chathistory_requests_latest_lines_and_contains_over_nested_batches() {
     });
     let events = run_fixture(plain_config(port, history_options()), |events| {
         channel_messages(events).len() == 2
-            && events
-                .iter()
-                .any(|event| matches!(event, Event::ChannelHistory { .. }))
+            && events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::History(crate::HistoryEvent::ChannelHistory { .. })
+                )
+            })
     });
     server.join().unwrap();
     let requested = events
             .iter()
-            .position(|e| matches!(e, Event::HistoryRequested { channel, resumed: false } if channel == "#test"))
+            .position(|e| matches!(e, Event::History(crate::HistoryEvent::HistoryRequested { channel, resumed: false }) if channel == "#test"))
             .expect("request reported");
     let joined = events
         .iter()
-        .position(|e| matches!(e, Event::Joined { .. }))
+        .position(|e| matches!(e, Event::Channel(crate::ChannelEvent::Joined { .. })))
         .unwrap();
     assert!(joined < requested, "the channel exists before its request");
     let history: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
-            Event::ChannelHistory {
+            Event::History(crate::HistoryEvent::ChannelHistory {
                 channel,
                 incomplete: false,
-            } => Some(channel),
+            }) => Some(channel),
             _ => None,
         })
         .collect();
@@ -4421,11 +4517,16 @@ fn chathistory_requests_latest_lines_and_contains_over_nested_batches() {
     let messages = streamed_history(&events, "#test", None);
     let end = events
         .iter()
-        .position(|e| matches!(e, Event::ChannelHistory { .. }))
+        .position(|e| {
+            matches!(
+                e,
+                Event::History(crate::HistoryEvent::ChannelHistory { .. })
+            )
+        })
         .unwrap();
     let last_line = events
         .iter()
-        .rposition(|e| matches!(e, Event::HistoryLine { .. }))
+        .rposition(|e| matches!(e, Event::History(crate::HistoryEvent::HistoryLine { .. })))
         .unwrap();
     assert!(last_line < end, "the lines come before the end");
     let lines: Vec<_> = messages
@@ -4447,7 +4548,7 @@ fn chathistory_requests_latest_lines_and_contains_over_nested_batches() {
         .collect();
     assert_eq!(live, ["alice: live during request", "after"]);
     assert!(!events.iter().any(|event| matches!(event,
-            Event::ServerLine(line) if line.contains("BATCH") || line.contains("old"))));
+            Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line)) if line.contains("BATCH") || line.contains("old"))));
 }
 
 fn sending_options() -> Ircv3Options {
@@ -4511,7 +4612,9 @@ fn labeled_messages_are_confirmed_by_their_echo_batch_and_errors() {
         let _ = read_client_line(&mut lines);
     });
     let mut connection = Connection::connect(plain_config(port, sending_options())).unwrap();
-    wait_for(&mut connection, |e| matches!(e, Event::Joined { .. }));
+    wait_for(&mut connection, |e| {
+        matches!(e, Event::Channel(crate::ChannelEvent::Joined { .. }))
+    });
     connection
         .send_message("#test", "hello  world", false)
         .unwrap();
@@ -4525,21 +4628,25 @@ fn labeled_messages_are_confirmed_by_their_echo_batch_and_errors() {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline && settled.len() < 3 {
         match connection.try_recv() {
-            Some(Event::OutgoingAccepted { local_id, .. }) => accepted.push(local_id),
-            Some(Event::OutgoingConfirmed {
+            Some(Event::Message(crate::MessageEvent::OutgoingAccepted { local_id, .. })) => {
+                accepted.push(local_id)
+            }
+            Some(Event::Message(crate::MessageEvent::OutgoingConfirmed {
                 local_id,
                 text,
                 msgid,
                 server_time,
                 ..
-            }) => {
+            })) => {
                 assert!(server_time.is_some());
                 settled.push(format!("{local_id} ok {text:?} {msgid:?}"));
             }
-            Some(Event::OutgoingFailed { local_id, reason }) => {
+            Some(Event::Message(crate::MessageEvent::OutgoingFailed { local_id, reason })) => {
                 settled.push(format!("{local_id} failed {reason}"))
             }
-            Some(Event::ChannelMessage { text, .. }) => live.push(text),
+            Some(Event::Message(crate::MessageEvent::ChannelMessage { text, .. })) => {
+                live.push(text)
+            }
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(10)),
         }
@@ -4590,7 +4697,9 @@ fn a_label_does_not_count_against_the_512_byte_message_limit() {
         let _ = read_client_line(&mut lines);
     });
     let mut connection = Connection::connect(plain_config(port, sending_options())).unwrap();
-    wait_for(&mut connection, |e| matches!(e, Event::Joined { .. }));
+    wait_for(&mut connection, |e| {
+        matches!(e, Event::Channel(crate::ChannelEvent::Joined { .. }))
+    });
     let prefix = relay::published(&connection.relay_prefix);
     let text = "x".repeat(512 - prefix - 16 - 1);
     expected_tx.send(text.clone()).unwrap();
@@ -4602,15 +4711,19 @@ fn a_label_does_not_count_against_the_512_byte_message_limit() {
     );
     connection.send_message("#test", &text, false).unwrap();
     let event = wait_for(&mut connection, |e| {
-        matches!(e, Event::OutgoingAccepted { .. } | Event::ServerLine(_))
+        matches!(
+            e,
+            Event::Message(crate::MessageEvent::OutgoingAccepted { .. })
+                | Event::Diagnostic(crate::DiagnosticEvent::ServerLine(_))
+        )
     });
     assert!(
         matches!(
             event,
-            Event::OutgoingAccepted {
+            Event::Message(crate::MessageEvent::OutgoingAccepted {
                 local_id: Some(1),
                 ..
-            }
+            })
         ),
         "a message that fits without a label is sent with one: {event:?}"
     );
@@ -4685,7 +4798,9 @@ fn withdrawing_labeled_response_keeps_echo_message_and_settles_pending_messages(
         let _ = read_client_line(&mut lines);
     });
     let mut connection = Connection::connect(plain_config(port, sending_options())).unwrap();
-    wait_for(&mut connection, |e| matches!(e, Event::Joined { .. }));
+    wait_for(&mut connection, |e| {
+        matches!(e, Event::Channel(crate::ChannelEvent::Joined { .. }))
+    });
     connection
         .send_message("#test", "still delivered", false)
         .unwrap();
@@ -4694,9 +4809,11 @@ fn withdrawing_labeled_response_keeps_echo_message_and_settles_pending_messages(
     let mut sent_second = false;
     while Instant::now() < deadline {
         match connection.try_recv() {
-            Some(Event::OutgoingConfirmed {
-                local_id, msgid, ..
-            }) => {
+            Some(Event::Message(crate::MessageEvent::OutgoingConfirmed {
+                local_id,
+                msgid,
+                ..
+            })) => {
                 seen.push(format!("confirmed {local_id} {msgid:?}"));
                 if !sent_second {
                     sent_second = true;
@@ -4705,10 +4822,12 @@ fn withdrawing_labeled_response_keeps_echo_message_and_settles_pending_messages(
                     break;
                 }
             }
-            Some(Event::OutgoingFailed { local_id, .. }) => {
+            Some(Event::Message(crate::MessageEvent::OutgoingFailed { local_id, .. })) => {
                 seen.push(format!("failed {local_id}"));
             }
-            Some(Event::ChannelMessage { text, .. }) => seen.push(format!("line {text}")),
+            Some(Event::Message(crate::MessageEvent::ChannelMessage { text, .. })) => {
+                seen.push(format!("line {text}"))
+            }
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(10)),
         }
@@ -4752,14 +4871,19 @@ fn without_labels_an_identical_echo_confirms_and_without_echo_nothing_is_tracked
         let _ = read_client_line(&mut lines);
     });
     let mut connection = Connection::connect(plain_config(port, sending_options())).unwrap();
-    wait_for(&mut connection, |e| matches!(e, Event::Joined { .. }));
+    wait_for(&mut connection, |e| {
+        matches!(e, Event::Channel(crate::ChannelEvent::Joined { .. }))
+    });
     connection.send_message("#test", "hi", false).unwrap();
     let event = wait_for(&mut connection, |e| {
-        matches!(e, Event::OutgoingConfirmed { .. })
+        matches!(
+            e,
+            Event::Message(crate::MessageEvent::OutgoingConfirmed { .. })
+        )
     });
     assert!(matches!(
         event,
-        Event::OutgoingConfirmed { local_id: 1, text: None, msgid: Some(ref id), .. } if id == "e1"
+        Event::Message(crate::MessageEvent::OutgoingConfirmed { local_id: 1, text: None, msgid: Some(ref id), .. }) if id == "e1"
     ));
     connection.disconnect().unwrap();
     server.join().unwrap();
@@ -4779,14 +4903,19 @@ fn without_labels_an_identical_echo_confirms_and_without_echo_nothing_is_tracked
         let _ = read_client_line(&mut lines);
     });
     let mut connection = Connection::connect(plain_config(port, sending_options())).unwrap();
-    wait_for(&mut connection, |e| matches!(e, Event::Joined { .. }));
+    wait_for(&mut connection, |e| {
+        matches!(e, Event::Channel(crate::ChannelEvent::Joined { .. }))
+    });
     connection.send_message("#test", "hi", false).unwrap();
     let event = wait_for(&mut connection, |e| {
-        matches!(e, Event::OutgoingAccepted { .. })
+        matches!(
+            e,
+            Event::Message(crate::MessageEvent::OutgoingAccepted { .. })
+        )
     });
     assert!(matches!(
         event,
-        Event::OutgoingAccepted { local_id: None, .. }
+        Event::Message(crate::MessageEvent::OutgoingAccepted { local_id: None, .. })
     ));
     connection.disconnect().unwrap();
     server.join().unwrap();
@@ -4832,22 +4961,24 @@ fn user_accounts_follow_joins_account_changes_and_one_whox_query() {
     let events = run_fixture(plain_config(port, options), |events| {
         events
             .iter()
-            .any(|e| matches!(e, Event::UserAccountForgotten { nickname } if nickname == "dave"))
+            .any(|e| matches!(e, Event::Roster(crate::RosterEvent::UserAccountForgotten { nickname }) if nickname == "dave"))
     });
     server.join().unwrap();
     let tracked: Vec<String> = events
         .iter()
         .filter_map(|event| match event {
-            Event::UserAccount {
+            Event::Roster(crate::RosterEvent::UserAccount {
                 nickname,
                 account,
                 realname,
-            } => Some(format!(
+            }) => Some(format!(
                 "{nickname} {} {}",
                 account.as_deref().unwrap_or("-"),
                 realname.as_deref().unwrap_or("-")
             )),
-            Event::UserAccountForgotten { nickname } => Some(format!("{nickname} gone")),
+            Event::Roster(crate::RosterEvent::UserAccountForgotten { nickname }) => {
+                Some(format!("{nickname} gone"))
+            }
             _ => None,
         })
         .collect();
@@ -4866,7 +4997,7 @@ fn user_accounts_follow_joins_account_changes_and_one_whox_query() {
     );
     // The WHOX reply and account lines are not server lines.
     assert!(!events.iter().any(|event| matches!(event,
-            Event::ServerLine(line) if line.contains("354") || line.contains("Bob Builder"))));
+            Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line)) if line.contains("354") || line.contains("Bob Builder"))));
 }
 
 #[test]
@@ -4908,10 +5039,12 @@ fn a_whox_reply_that_arrives_after_a_user_left_does_not_bring_them_back() {
     let tracked: Vec<String> = events
         .iter()
         .filter_map(|event| match event {
-            Event::UserAccount {
+            Event::Roster(crate::RosterEvent::UserAccount {
                 nickname, account, ..
-            } => Some(format!("{nickname} {}", account.as_deref().unwrap_or("-"))),
-            Event::UserAccountForgotten { nickname } => Some(format!("{nickname} gone")),
+            }) => Some(format!("{nickname} {}", account.as_deref().unwrap_or("-"))),
+            Event::Roster(crate::RosterEvent::UserAccountForgotten { nickname }) => {
+                Some(format!("{nickname} gone"))
+            }
             _ => None,
         })
         .collect();
@@ -4951,7 +5084,8 @@ fn user_accounts_are_not_tracked_unless_asked_for() {
     server.join().unwrap();
     assert!(!events.iter().any(|e| matches!(
         e,
-        Event::UserAccount { .. } | Event::UserAccountForgotten { .. }
+        Event::Roster(crate::RosterEvent::UserAccount { .. })
+            | Event::Roster(crate::RosterEvent::UserAccountForgotten { .. })
     )));
 }
 
@@ -5023,13 +5157,15 @@ fn targets_discover_direct_messages_and_their_latest_lines_follow() {
     let events = run_fixture(config, |events| {
         events
             .iter()
-            .any(|event| matches!(event, Event::ChannelHistory { channel, .. } if channel == "Bob"))
+            .any(|event| matches!(event, Event::History(crate::HistoryEvent::ChannelHistory { channel, .. }) if channel == "Bob"))
     });
     server.join().unwrap();
     let requested: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
-            Event::HistoryRequested { channel, resumed } => Some((channel.as_str(), *resumed)),
+            Event::History(crate::HistoryEvent::HistoryRequested { channel, resumed }) => {
+                Some((channel.as_str(), *resumed))
+            }
             _ => None,
         })
         .collect();
@@ -5049,10 +5185,11 @@ fn targets_discover_direct_messages_and_their_latest_lines_follow() {
     // Discovery is history, not live traffic.
     assert!(!events.iter().any(|event| matches!(
         event,
-        Event::PrivateMessage { .. } | Event::OwnPrivateMessage { .. }
+        Event::Message(crate::MessageEvent::PrivateMessage { .. })
+            | Event::Message(crate::MessageEvent::OwnPrivateMessage { .. })
     )));
     assert!(!events.iter().any(|event| matches!(event,
-            Event::ServerLine(line) if line.contains("TARGETS") || line.contains("BATCH") || line.contains("Bob"))));
+            Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line)) if line.contains("TARGETS") || line.contains("BATCH") || line.contains("Bob"))));
 }
 
 /// Like [`run_fixture`], but `step` may queue commands as events arrive;
@@ -5076,7 +5213,9 @@ fn run_fixture_driven(
     while Instant::now() < deadline && !done {
         match event_rx.try_recv() {
             Ok(event) => {
-                if let Event::Disconnected(reason) | Event::Refused(reason) = &event {
+                if let Event::Connection(crate::ConnectionEvent::Disconnected(reason))
+                | Event::Connection(crate::ConnectionEvent::Refused(reason)) = &event
+                {
                     panic!("unexpected end: {reason}");
                 }
                 received.push(event);
@@ -5148,36 +5287,47 @@ fn older_history_asks_before_the_oldest_message_and_reports_the_page_once() {
     let mut asked = false;
     let events = run_fixture_driven(plain_config(port, history_options()), |events, commands| {
         if !asked
-            && events
-                .iter()
-                .any(|e| matches!(e, Event::ChannelHistory { .. }))
+            && events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::History(crate::HistoryEvent::ChannelHistory { .. })
+                )
+            })
         {
             asked = true;
             commands.try_send(older_request(42, "m5")).unwrap();
         }
         channel_messages(events).len() == 1
-            && events
-                .iter()
-                .any(|e| matches!(e, Event::OlderChannelHistory { .. }))
+            && events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::History(crate::HistoryEvent::OlderChannelHistory { .. })
+                )
+            })
     });
     server.join().unwrap();
     let available = events
         .iter()
-        .position(|e| matches!(e, Event::HistoryAvailable(true)))
+        .position(|e| {
+            matches!(
+                e,
+                Event::History(crate::HistoryEvent::HistoryAvailable(true))
+            )
+        })
         .expect("availability reported");
     let joined = events
         .iter()
-        .position(|e| matches!(e, Event::Joined { .. }))
+        .position(|e| matches!(e, Event::Channel(crate::ChannelEvent::Joined { .. })))
         .unwrap();
     assert!(available < joined);
     let pages: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
-            Event::OlderChannelHistory {
+            Event::History(crate::HistoryEvent::OlderChannelHistory {
                 channel,
                 request,
                 status,
-            } => Some((channel, *request, *status)),
+            }) => Some((channel, *request, *status)),
             _ => None,
         })
         .collect();
@@ -5205,7 +5355,10 @@ fn older_history_asks_before_the_oldest_message_and_reports_the_page_once() {
     assert_eq!(
         events
             .iter()
-            .filter(|e| matches!(e, Event::HistoryRequested { .. }))
+            .filter(|e| matches!(
+                e,
+                Event::History(crate::HistoryEvent::HistoryRequested { .. })
+            ))
             .count(),
         1
     );
@@ -5224,27 +5377,34 @@ fn older_history_fails_at_once_without_chathistory() {
     });
     let mut asked = false;
     let events = run_fixture_driven(plain_config(port, history_options()), |events, commands| {
-        if !asked && events.iter().any(|e| matches!(e, Event::Joined { .. })) {
+        if !asked
+            && events
+                .iter()
+                .any(|e| matches!(e, Event::Channel(crate::ChannelEvent::Joined { .. })))
+        {
             asked = true;
             commands.try_send(older_request(7, "m1")).unwrap();
         }
-        events
-            .iter()
-            .any(|e| matches!(e, Event::OlderChannelHistory { .. }))
+        events.iter().any(|e| {
+            matches!(
+                e,
+                Event::History(crate::HistoryEvent::OlderChannelHistory { .. })
+            )
+        })
     });
     server.join().unwrap();
     assert!(
         !events
             .iter()
-            .any(|e| matches!(e, Event::HistoryAvailable(_)))
+            .any(|e| matches!(e, Event::History(crate::HistoryEvent::HistoryAvailable(_))))
     );
     assert!(events.iter().any(|e| matches!(
         e,
-        Event::OlderChannelHistory {
+        Event::History(crate::HistoryEvent::OlderChannelHistory {
             request: 7,
             status: OlderHistoryStatus::Failed,
             ..
-        }
+        })
     )));
     assert!(streamed_history(&events, "#test", Some(7)).is_empty());
 }
@@ -5289,16 +5449,23 @@ fn a_reconnect_asks_only_for_the_lines_after_the_cut() {
         },
     }];
     let events = run_fixture(config, |events| {
-        events
-            .iter()
-            .any(|event| matches!(event, Event::ChannelHistory { .. }))
+        events.iter().any(|event| {
+            matches!(
+                event,
+                Event::History(crate::HistoryEvent::ChannelHistory { .. })
+            )
+        })
     });
     server.join().unwrap();
     assert!(events.iter().any(|event| matches!(event,
-            Event::HistoryRequested { channel, resumed: true } if channel == "#test")));
-    let Some(Event::ChannelHistory { incomplete, .. }) = events
-        .iter()
-        .find(|event| matches!(event, Event::ChannelHistory { .. }))
+            Event::History(crate::HistoryEvent::HistoryRequested { channel, resumed: true }) if channel == "#test")));
+    let Some(Event::History(crate::HistoryEvent::ChannelHistory { incomplete, .. })) =
+        events.iter().find(|event| {
+            matches!(
+                event,
+                Event::History(crate::HistoryEvent::ChannelHistory { .. })
+            )
+        })
     else {
         unreachable!()
     };
@@ -5346,7 +5513,8 @@ fn chathistory_is_not_requested_from_servers_without_it() {
     server.join().unwrap();
     assert!(!events.iter().any(|event| matches!(
         event,
-        Event::HistoryRequested { .. } | Event::ChannelHistory { .. }
+        Event::History(crate::HistoryEvent::HistoryRequested { .. })
+            | Event::History(crate::HistoryEvent::ChannelHistory { .. })
     )));
 }
 
@@ -5384,7 +5552,10 @@ fn a_reply_cut_off_by_a_disconnect_keeps_the_lines_shown() {
     while Instant::now() < deadline {
         match event_rx.try_recv() {
             Ok(event) => {
-                let end = matches!(event, Event::Disconnected(_));
+                let end = matches!(
+                    event,
+                    Event::Connection(crate::ConnectionEvent::Disconnected(_))
+                );
                 events.push(event);
                 if end {
                     break;
@@ -5396,14 +5567,16 @@ fn a_reply_cut_off_by_a_disconnect_keeps_the_lines_shown() {
     worker.join().unwrap();
     server.join().unwrap();
     assert!(
-        matches!(events.last(), Some(Event::Disconnected(_))),
+        matches!(
+            events.last(),
+            Some(Event::Connection(crate::ConnectionEvent::Disconnected(_)))
+        ),
         "{events:?}"
     );
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, Event::HistoryRequested { .. }))
-    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::History(crate::HistoryEvent::HistoryRequested { .. })
+    )));
     // The line that arrived was shown; the reply never ended, so no end is
     // reported, and the line never became live traffic.
     let texts: Vec<_> = streamed_history(&events, "#test", None)
@@ -5413,7 +5586,8 @@ fn a_reply_cut_off_by_a_disconnect_keeps_the_lines_shown() {
     assert_eq!(texts, ["partial"]);
     assert!(!events.iter().any(|event| matches!(
         event,
-        Event::ChannelHistory { .. } | Event::ChannelMessage { .. }
+        Event::History(crate::HistoryEvent::ChannelHistory { .. })
+            | Event::Message(crate::MessageEvent::ChannelMessage { .. })
     )));
 }
 
@@ -5450,7 +5624,8 @@ fn disabled_ircv3_sends_plain_cap_end_and_ignores_tags() {
 fn assert_tagmsg_invisible(events: &[Event]) {
     for event in events {
         match event {
-            Event::Wire { .. } | Event::Diagnostic { .. } => {}
+            Event::Diagnostic(crate::DiagnosticEvent::Wire { .. })
+            | Event::Diagnostic(crate::DiagnosticEvent::Diagnostic { .. }) => {}
             other => assert!(
                 !format!("{other:?}").contains("TAGMSG")
                     && !format!("{other:?}").contains("typing"),
@@ -5459,7 +5634,7 @@ fn assert_tagmsg_invisible(events: &[Event]) {
         }
     }
     assert!(events.iter().any(|event| matches!(event,
-            Event::Wire { direction: WireDirection::Received, line, .. } if line.contains("TAGMSG"))));
+            Event::Diagnostic(crate::DiagnosticEvent::Wire { direction: WireDirection::Received, line, .. }) if line.contains("TAGMSG"))));
 }
 
 #[test]
@@ -5536,18 +5711,18 @@ fn server_time_is_negotiated_per_connection_and_reset_on_reconnect() {
     );
     // An old timestamp alone does not make a live line replayed history.
     assert!(events.iter().any(|event| matches!(event,
-            Event::ChannelMessage { text, replayed: false, server_time: Some(_), .. }
+            Event::Message(crate::MessageEvent::ChannelMessage { text, replayed: false, server_time: Some(_), .. })
                 if text == "stamped")));
     // The message ID travels with the event; an empty one is absent.
     assert!(events.iter().any(|event| matches!(event,
-            Event::ChannelMessage { text, msgid: Some(id), .. } if text == "stamped" && id == "Ab1")));
+            Event::Message(crate::MessageEvent::ChannelMessage { text, msgid: Some(id), .. }) if text == "stamped" && id == "Ab1")));
     assert!(events.iter().any(|event| matches!(event,
-            Event::ChannelMessage { text, msgid: None, .. } if text == "invalid")));
+            Event::Message(crate::MessageEvent::ChannelMessage { text, msgid: None, .. }) if text == "invalid")));
     assert!(events.iter().any(|event| matches!(event,
-            Event::ChannelActivity { kind: ChannelActivityKind::Left { .. }, server_time, .. }
+            Event::Roster(crate::RosterEvent::ChannelActivity { kind: ChannelActivityKind::Left { .. }, server_time, .. })
                 if *server_time == stamp(1_319_042_453_000))));
     assert!(events.iter().any(|event| matches!(event,
-            Event::ServerLine(line) if line == ":irc.example NOTICE alice :tagged server line")));
+            Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line)) if line == ":irc.example NOTICE alice :tagged server line")));
     assert_tagmsg_invisible(&events);
 
     let events = run_fixture(plain_config(port, options), |events| {
@@ -5628,7 +5803,7 @@ fn legacy_encoding_keeps_server_time_and_skips_message_tags() {
         )]
     );
     assert!(events.iter().any(|event| matches!(event,
-            Event::Diagnostic { message, .. } if message.contains("Message tags are not requested"))));
+            Event::Diagnostic(crate::DiagnosticEvent::Diagnostic { message, .. }) if message.contains("Message tags are not requested"))));
 }
 
 /// Channel message texts with their replayed flags, in arrival order.
@@ -5636,7 +5811,9 @@ fn replay_flags(events: &[Event]) -> Vec<(String, bool)> {
     events
         .iter()
         .filter_map(|event| match event {
-            Event::ChannelMessage { text, replayed, .. } => Some((text.clone(), *replayed)),
+            Event::Message(crate::MessageEvent::ChannelMessage { text, replayed, .. }) => {
+                Some((text.clone(), *replayed))
+            }
             _ => None,
         })
         .collect()
@@ -5646,7 +5823,11 @@ fn batch_server_lines(events: &[Event]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            Event::ServerLine(line) if line.contains("BATCH") => Some(line.clone()),
+            Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line))
+                if line.contains("BATCH") =>
+            {
+                Some(line.clone())
+            }
             _ => None,
         })
         .collect()
@@ -5775,11 +5956,11 @@ fn negotiated_batch_marks_history_until_it_is_withdrawn() {
     // Negotiated framing stays out of the server log but in the transcript.
     let before_del = events
         .iter()
-        .position(|event| matches!(event, Event::ServerLine(line) if line.contains("DEL")))
+        .position(|event| matches!(event, Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line)) if line.contains("DEL")))
         .unwrap_or(events.len());
     assert!(batch_server_lines(&events[..before_del]).is_empty());
     assert!(events.iter().any(|event| matches!(event,
-            Event::Wire { direction: WireDirection::Received, line, .. } if line.contains("BATCH +H1"))));
+            Event::Diagnostic(crate::DiagnosticEvent::Wire { direction: WireDirection::Received, line, .. }) if line.contains("BATCH +H1"))));
 
     let events = run_fixture(plain_config(port, options), |events| {
         replay_flags(events).len() == 1
@@ -5843,11 +6024,14 @@ fn avatar_events(events: &[Event]) -> Vec<String> {
     events
         .iter()
         .filter_map(|event| match event {
-            Event::UserAvatar { nickname, url } | Event::PeerAvatar { nickname, url } => {
+            Event::Metadata(crate::MetadataEvent::UserAvatar { nickname, url })
+            | Event::Metadata(crate::MetadataEvent::PeerAvatar { nickname, url }) => {
                 Some(format!("{nickname}={}", url.as_deref().unwrap_or("-")))
             }
-            Event::AvatarMoved { from, to } => Some(format!("{from}->{to}")),
-            Event::AvatarsReset => Some("reset".into()),
+            Event::Metadata(crate::MetadataEvent::AvatarMoved { from, to }) => {
+                Some(format!("{from}->{to}"))
+            }
+            Event::Metadata(crate::MetadataEvent::AvatarsReset) => Some("reset".into()),
             _ => None,
         })
         .collect()
@@ -5957,10 +6141,10 @@ fn metadata_avatars_follow_subscription_updates_and_withdrawal() {
     assert_eq!(channel_messages(&events).len(), 1);
     let reset = events
         .iter()
-        .position(|event| matches!(event, Event::AvatarsReset))
+        .position(|event| matches!(event, Event::Metadata(crate::MetadataEvent::AvatarsReset)))
         .unwrap();
     for event in &events[..reset] {
-        if let Event::ServerLine(line) = event {
+        if let Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line)) = event {
             assert!(
                 !line.contains("METADATA") && !line.contains(" 770 ") && !line.contains(" 774 "),
                 "{line}"
@@ -5969,7 +6153,7 @@ fn metadata_avatars_follow_subscription_updates_and_withdrawal() {
     }
     // After withdrawal a METADATA line is ordinary server traffic again.
     assert!(events.iter().any(|event| matches!(event,
-            Event::ServerLine(line) if line.contains("late.png"))));
+            Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line)) if line.contains("late.png"))));
 }
 
 #[test]
@@ -6056,8 +6240,11 @@ fn kvirc_peer_avatars_are_exchanged_by_url_only() {
     // Protocol traffic is neither chat nor server log.
     for event in &events {
         match event {
-            Event::PrivateMessage { text, .. } => panic!("private row: {text:?}"),
-            Event::ServerLine(line) | Event::CtcpLine(line) => assert!(
+            Event::Message(crate::MessageEvent::PrivateMessage { text, .. }) => {
+                panic!("private row: {text:?}")
+            }
+            Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line))
+            | Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(line)) => assert!(
                 !line.contains("AVATAR") && !line.contains(" 352 ") && !line.contains(" 315 "),
                 "{line}"
             ),
@@ -6488,8 +6675,10 @@ fn ctcp_requests_are_answered_privately_and_shown_readably() {
     let shown: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
-            Event::CtcpLine(line) => Some(line.as_str()),
-            Event::PrivateMessage { text, .. } => panic!("private row: {text:?}"),
+            Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(line)) => Some(line.as_str()),
+            Event::Message(crate::MessageEvent::PrivateMessage { text, .. }) => {
+                panic!("private row: {text:?}")
+            }
             _ => None,
         })
         .collect();
@@ -6538,7 +6727,7 @@ fn peer_avatars_off_leaves_ctcp_avatar_unanswered() {
     server.join().unwrap();
     assert!(avatar_events(&events).is_empty());
     assert!(events.iter().any(|event| matches!(event,
-            Event::CtcpLine(line) if line == "CTCP AVATAR request from kv (not answered)")));
+            Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(line)) if line == "CTCP AVATAR request from kv (not answered)")));
 }
 
 #[test]
@@ -6670,27 +6859,30 @@ fn setname_changes_the_realname_and_the_server_confirms_it() {
     config.shared_avatar = Some("https://example.com/a.png".into());
     let mut connection = Connection::connect(config).unwrap();
     wait_for(&mut connection, |event| {
-        matches!(event, Event::Registered { .. })
+        matches!(
+            event,
+            Event::Connection(crate::ConnectionEvent::Registered { .. })
+        )
     });
     connection.set_real_name("Bob Builder").unwrap();
     assert_eq!(
         wait_for(&mut connection, |event| matches!(
             event,
-            Event::RealNameChanged { .. }
+            Event::Connection(crate::ConnectionEvent::RealNameChanged { .. })
         )),
-        Event::RealNameChanged {
+        Event::Connection(crate::ConnectionEvent::RealNameChanged {
             realname: "Bob Builder".into()
-        }
+        })
     );
     connection.set_real_name("Again").unwrap();
     assert_eq!(
         wait_for(&mut connection, |event| matches!(
             event,
-            Event::RealNameChanged { .. }
+            Event::Connection(crate::ConnectionEvent::RealNameChanged { .. })
         )),
-        Event::RealNameChanged {
+        Event::Connection(crate::ConnectionEvent::RealNameChanged {
             realname: "Again".into()
-        }
+        })
     );
     connection.disconnect().unwrap();
     assert_eq!(server.join().unwrap(), "USER alice 0 * \u{3}4\u{f}Alice");
@@ -6748,11 +6940,17 @@ fn setname_on_iso_2022_jp_follows_the_invisible_mark_of_the_connection() {
     config.shared_avatar = Some("https://example.com/a.png".into());
     let mut connection = Connection::connect(config).unwrap();
     wait_for(&mut connection, |event| {
-        matches!(event, Event::Registered { .. })
+        matches!(
+            event,
+            Event::Connection(crate::ConnectionEvent::Registered { .. })
+        )
     });
     connection.set_real_name("Bob").unwrap();
     wait_for(&mut connection, |event| {
-        matches!(event, Event::RealNameChanged { .. })
+        matches!(
+            event,
+            Event::Connection(crate::ConnectionEvent::RealNameChanged { .. })
+        )
     });
     connection.disconnect().unwrap();
     assert_eq!(
@@ -6771,15 +6969,20 @@ fn setname_without_the_capability_is_reported_at_once() {
     config.realname = "Alice".into();
     let mut connection = Connection::connect(config).unwrap();
     wait_for(&mut connection, |event| {
-        matches!(event, Event::Registered { .. })
+        matches!(
+            event,
+            Event::Connection(crate::ConnectionEvent::Registered { .. })
+        )
     });
     connection.set_real_name("Bob").unwrap();
     assert_eq!(
         wait_for(&mut connection, |event| matches!(
             event,
-            Event::RealNameFailed(_)
+            Event::Connection(crate::ConnectionEvent::RealNameFailed(_))
         )),
-        Event::RealNameFailed(RealNameFailure::Unsupported)
+        Event::Connection(crate::ConnectionEvent::RealNameFailed(
+            RealNameFailure::Unsupported
+        ))
     );
     connection.disconnect().unwrap();
     assert_eq!(server.join().unwrap(), "USER alice 0 * Alice");
@@ -6794,16 +6997,21 @@ fn a_rejected_setname_carries_the_servers_reason() {
     });
     let mut connection = Connection::connect(plain_config(port, setname_options())).unwrap();
     wait_for(&mut connection, |event| {
-        matches!(event, Event::Registered { .. })
+        matches!(
+            event,
+            Event::Connection(crate::ConnectionEvent::Registered { .. })
+        )
     });
     assert!(connection.set_real_name("a\nb").is_err());
     connection.set_real_name("Bob").unwrap();
     assert_eq!(
         wait_for(&mut connection, |event| matches!(
             event,
-            Event::RealNameFailed(_)
+            Event::Connection(crate::ConnectionEvent::RealNameFailed(_))
         )),
-        Event::RealNameFailed(RealNameFailure::Rejected("Real name is not valid".into()))
+        Event::Connection(crate::ConnectionEvent::RealNameFailed(
+            RealNameFailure::Rejected("Real name is not valid".into())
+        ))
     );
     connection.disconnect().unwrap();
     assert_eq!(server.join().unwrap(), "USER alice 0 * CayenChat");
@@ -6887,22 +7095,24 @@ fn own_avatar_requests_and_later_joiners_follow_the_server() {
             continue;
         };
         match &event {
-            Event::MetadataReady => ready = true,
-            Event::Names { .. } if ready && !names => {
+            Event::Metadata(crate::MetadataEvent::MetadataReady) => ready = true,
+            Event::Roster(crate::RosterEvent::Names { .. }) if ready && !names => {
                 names = true;
                 connection
                     .set_own_avatar(2, Some("https://example.com/me.png"))
                     .unwrap();
             }
-            Event::UserAvatar { nickname, .. } if nickname == "dave" => {
+            Event::Metadata(crate::MetadataEvent::UserAvatar { nickname, .. })
+                if nickname == "dave" =>
+            {
                 connection.set_own_avatar(3, None).unwrap();
             }
-            Event::OwnAvatar {
+            Event::Metadata(crate::MetadataEvent::OwnAvatar {
                 request: Some(3), ..
-            } => connection
+            }) => connection
                 .set_own_avatar(4, Some("https://example.com/second.png"))
                 .unwrap(),
-            Event::ChannelMessage { .. } => {
+            Event::Message(crate::MessageEvent::ChannelMessage { .. }) => {
                 seen.push(event);
                 break;
             }
@@ -6917,7 +7127,8 @@ fn own_avatar_requests_and_later_joiners_follow_the_server() {
         .filter(|event| {
             matches!(
                 event,
-                Event::OwnAvatar { .. } | Event::OwnAvatarFailed { .. }
+                Event::Metadata(crate::MetadataEvent::OwnAvatar { .. })
+                    | Event::Metadata(crate::MetadataEvent::OwnAvatarFailed { .. })
             )
         })
         .cloned()
@@ -6925,29 +7136,29 @@ fn own_avatar_requests_and_later_joiners_follow_the_server() {
     assert_eq!(
         own,
         [
-            Event::OwnAvatarFailed {
+            Event::Metadata(crate::MetadataEvent::OwnAvatarFailed {
                 request: 1,
                 failure: AvatarRequestFailure::Unavailable
-            },
-            Event::OwnAvatar {
+            }),
+            Event::Metadata(crate::MetadataEvent::OwnAvatar {
                 url: None,
                 request: None
-            },
-            Event::OwnAvatar {
+            }),
+            Event::Metadata(crate::MetadataEvent::OwnAvatar {
                 url: Some("https://example.com/me.png".into()),
                 request: Some(2)
-            },
-            Event::OwnAvatar {
+            }),
+            Event::Metadata(crate::MetadataEvent::OwnAvatar {
                 url: None,
                 request: Some(3)
-            },
-            Event::OwnAvatarFailed {
+            }),
+            Event::Metadata(crate::MetadataEvent::OwnAvatarFailed {
                 request: 4,
                 failure: AvatarRequestFailure::Rejected {
                     code: "INVALID_VALUE".into(),
                     description: "Value is too long".into()
                 }
-            },
+            }),
         ]
     );
     assert_eq!(
@@ -6960,7 +7171,7 @@ fn own_avatar_requests_and_later_joiners_follow_the_server() {
     );
     // Metadata never becomes a chat row or a server-log line.
     assert!(!seen.iter().any(|event| matches!(event,
-            Event::ServerLine(line) if line.contains("METADATA") || line.contains(" 76"))));
+            Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line)) if line.contains("METADATA") || line.contains(" 76"))));
 }
 
 #[test]
@@ -7162,10 +7373,12 @@ fn a_replayed_line_with_an_old_mask_does_not_change_the_prefix() {
         let _ = read_client_line(&mut lines);
     });
     let mut connection = Connection::connect(plain_config(port, sending_options())).unwrap();
-    wait_for(&mut connection, |e| matches!(e, Event::Joined { .. }));
+    wait_for(&mut connection, |e| {
+        matches!(e, Event::Channel(crate::ChannelEvent::Joined { .. }))
+    });
     wait_for(
         &mut connection,
-        |e| matches!(e, Event::ChannelMessage { text, .. } if text == "live"),
+        |e| matches!(e, Event::Message(crate::MessageEvent::ChannelMessage { text, .. }) if text == "live"),
     );
     let prefix = relay::published(&connection.relay_prefix);
     assert_eq!(prefix, 4 + "alice".len() + "u".len() + long_host.len());
@@ -7275,16 +7488,16 @@ fn received_channel_keys_reach_no_event() {
     let events = run_fixture(plain_config(port, sending_options()), |events| {
         events
             .iter()
-            .any(|event| matches!(event, Event::PrivateMessage { text, .. } if text == "done"))
+            .any(|event| matches!(event, Event::Message(crate::MessageEvent::PrivateMessage { text, .. }) if text == "done"))
     });
     server.join().unwrap();
     for event in &events {
         assert!(!format!("{event:?}").contains("review-key"), "{event:?}");
     }
     assert!(events.iter().any(|event| matches!(event,
-        Event::ServerLine(line) if line == ":srv 324 alice #test +nk [redacted]")));
+        Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line)) if line == ":srv 324 alice #test +nk [redacted]")));
     assert!(events.iter().any(|event| matches!(event,
-        Event::ChannelActivity { kind: ChannelActivityKind::ModeChanged { modes, .. }, .. }
+        Event::Roster(crate::RosterEvent::ChannelActivity { kind: ChannelActivityKind::ModeChanged { modes, .. }, .. })
             if modes.contains("[redacted]"))));
 }
 
@@ -7447,13 +7660,13 @@ fn channel_mode_in_a_history_batch_is_marked_replayed() {
     let events = run_fixture(plain_config(port, sending_options()), |events| {
         events
             .iter()
-            .any(|event| matches!(event, Event::PrivateMessage { text, .. } if text == "done"))
+            .any(|event| matches!(event, Event::Message(crate::MessageEvent::PrivateMessage { text, .. }) if text == "done"))
     });
     server.join().unwrap();
     let seen: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
-            Event::ChannelActivity {
+            Event::Roster(crate::RosterEvent::ChannelActivity {
                 kind:
                     ChannelActivityKind::ModeChanged {
                         privileges,
@@ -7461,7 +7674,7 @@ fn channel_mode_in_a_history_batch_is_marked_replayed() {
                         ..
                     },
                 ..
-            } => Some((privileges[0].target.as_str(), *replayed)),
+            }) => Some((privileges[0].target.as_str(), *replayed)),
             _ => None,
         })
         .collect();
@@ -7490,14 +7703,18 @@ fn own_join_in_a_history_batch_is_marked_replayed() {
     let events = run_fixture(plain_config(port, sending_options()), |events| {
         events
             .iter()
-            .any(|event| matches!(event, Event::PrivateMessage { text, .. } if text == "done"))
+            .any(|event| matches!(event, Event::Message(crate::MessageEvent::PrivateMessage { text, .. }) if text == "done"))
     });
     server.join().unwrap();
     let seen: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
-            Event::JoinedReplayed { channel } => Some(format!("replayed {channel}")),
-            Event::Joined { channel } => Some(format!("joined {channel}")),
+            Event::Channel(crate::ChannelEvent::JoinedReplayed { channel }) => {
+                Some(format!("replayed {channel}"))
+            }
+            Event::Channel(crate::ChannelEvent::Joined { channel }) => {
+                Some(format!("joined {channel}"))
+            }
             _ => None,
         })
         .collect();
@@ -7566,11 +7783,17 @@ fn utf8_only_announced_after_acceptance_keeps_legacy_bytes_off_the_wire() {
     loop {
         assert!(Instant::now() < deadline, "events did not arrive");
         match connection.try_recv() {
-            Some(Event::Diagnostic { message, .. }) if message.contains("UTF8ONLY") => {
+            Some(Event::Diagnostic(crate::DiagnosticEvent::Diagnostic { message, .. }))
+                if message.contains("UTF8ONLY") =>
+            {
                 announced = true;
             }
-            Some(Event::OutgoingAccepted { text, .. }) if text == "end" => break,
-            Some(Event::OutgoingAccepted { .. }) => {
+            Some(Event::Message(crate::MessageEvent::OutgoingAccepted { text, .. }))
+                if text == "end" =>
+            {
+                break;
+            }
+            Some(Event::Message(crate::MessageEvent::OutgoingAccepted { .. })) => {
                 assert!(!announced, "accepted after UTF8ONLY");
                 accepted += 1;
             }
@@ -7618,18 +7841,20 @@ fn channel_keys_are_sent_with_the_join_and_475_is_told_apart() {
     let mut joined = false;
     while Instant::now() < deadline && !joined {
         match connection.try_recv() {
-            Some(Event::ChannelActivity {
+            Some(Event::Roster(crate::RosterEvent::ChannelActivity {
                 channel,
                 kind: ChannelActivityKind::JoinFailed { bad_key, .. },
                 ..
-            }) => {
+            })) => {
                 refused.push((channel, bad_key));
                 if refused.len() == 2 && !retried {
                     retried = true;
                     connection.join_channel("#secret", Some("new-key")).unwrap();
                 }
             }
-            Some(Event::Joined { channel }) => joined = channel == "#secret",
+            Some(Event::Channel(crate::ChannelEvent::Joined { channel })) => {
+                joined = channel == "#secret"
+            }
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(5)),
         }
@@ -7669,7 +7894,7 @@ fn wait_for_event<T>(
                 if let Some(value) = found(&event) {
                     return value;
                 }
-                if let Event::Disconnected(reason) = event {
+                if let Event::Connection(crate::ConnectionEvent::Disconnected(reason)) = event {
                     panic!("unexpected disconnect while waiting for {what}: {reason}");
                 }
             }
@@ -7716,12 +7941,16 @@ fn a_pong_with_the_token_in_either_argument_answers_the_alive_check() {
         });
         let mut connection = alive_check_connection(port);
         wait_for_event(&mut connection, "registration", |event| {
-            matches!(event, Event::Registered { .. }).then_some(())
+            matches!(
+                event,
+                Event::Connection(crate::ConnectionEvent::Registered { .. })
+            )
+            .then_some(())
         });
         connection.check_alive().unwrap();
         connection.send_message("#c", "held", false).unwrap();
         wait_for_event(&mut connection, "held message", |event| {
-            matches!(event, Event::OutgoingAccepted { text, .. } if text == "held").then_some(())
+            matches!(event, Event::Message(crate::MessageEvent::OutgoingAccepted { text, .. }) if text == "held").then_some(())
         });
         server.join().unwrap();
     }
@@ -7760,14 +7989,18 @@ fn an_answered_alive_check_keeps_the_connection_and_releases_held_commands() {
     });
     let mut connection = alive_check_connection(port);
     wait_for_event(&mut connection, "registration", |event| {
-        matches!(event, Event::Registered { .. }).then_some(())
+        matches!(
+            event,
+            Event::Connection(crate::ConnectionEvent::Registered { .. })
+        )
+        .then_some(())
     });
     connection.check_alive().unwrap();
     ping_seen.recv_timeout(Duration::from_secs(5)).unwrap();
     connection.send_message("#c", "held", false).unwrap();
     typed.send(()).unwrap();
     wait_for_event(&mut connection, "held message", |event| {
-        matches!(event, Event::OutgoingAccepted { text, .. } if text == "held").then_some(())
+        matches!(event, Event::Message(crate::MessageEvent::OutgoingAccepted { text, .. }) if text == "held").then_some(())
     });
     server.join().unwrap();
 }
@@ -7813,7 +8046,11 @@ fn alive_checks_do_not_overlap_and_only_the_matching_pong_answers() {
     });
     let mut connection = alive_check_connection(port);
     wait_for_event(&mut connection, "registration", |event| {
-        matches!(event, Event::Registered { .. }).then_some(())
+        matches!(
+            event,
+            Event::Connection(crate::ConnectionEvent::Registered { .. })
+        )
+        .then_some(())
     });
     connection
         .queue_alive_check(Duration::from_secs(2))
@@ -7823,7 +8060,11 @@ fn alive_checks_do_not_overlap_and_only_the_matching_pong_answers() {
         .unwrap();
     ping_seen.recv_timeout(Duration::from_secs(5)).unwrap();
     wait_for_event(&mut connection, "private message", |event| {
-        matches!(event, Event::PrivateMessage { .. }).then_some(())
+        matches!(
+            event,
+            Event::Message(crate::MessageEvent::PrivateMessage { .. })
+        )
+        .then_some(())
     });
     // The 2 s deadline has passed by the time the connection is still there.
     thread::sleep(Duration::from_millis(2200));
@@ -7835,7 +8076,13 @@ fn alive_checks_do_not_overlap_and_only_the_matching_pong_answers() {
     ping_seen.recv_timeout(Duration::from_secs(5)).unwrap();
     thread::sleep(Duration::from_millis(300));
     while let Some(event) = connection.try_recv() {
-        assert!(!matches!(event, Event::Disconnected(_)), "{event:?}");
+        assert!(
+            !matches!(
+                event,
+                Event::Connection(crate::ConnectionEvent::Disconnected(_))
+            ),
+            "{event:?}"
+        );
     }
     finished.send(()).unwrap();
     server.join().unwrap();
@@ -7869,7 +8116,11 @@ fn an_unanswered_alive_check_disconnects_and_drops_held_commands() {
     });
     let mut connection = alive_check_connection(port);
     wait_for_event(&mut connection, "registration", |event| {
-        matches!(event, Event::Registered { .. }).then_some(())
+        matches!(
+            event,
+            Event::Connection(crate::ConnectionEvent::Registered { .. })
+        )
+        .then_some(())
     });
     connection
         .queue_alive_check(Duration::from_millis(300))
@@ -7878,8 +8129,10 @@ fn an_unanswered_alive_check_disconnects_and_drops_held_commands() {
     let mut not_sent = false;
     let reason = loop {
         match connection.try_recv() {
-            Some(Event::ServerLine(line)) => not_sent |= line.contains("not sent"),
-            Some(Event::Disconnected(reason)) => break reason,
+            Some(Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line))) => {
+                not_sent |= line.contains("not sent")
+            }
+            Some(Event::Connection(crate::ConnectionEvent::Disconnected(reason))) => break reason,
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(10)),
         }
@@ -7910,7 +8163,11 @@ fn a_full_hold_still_completes_avatar_and_history_requests() {
     });
     let mut connection = alive_check_connection(port);
     wait_for_event(&mut connection, "registration", |event| {
-        matches!(event, Event::Registered { .. }).then_some(())
+        matches!(
+            event,
+            Event::Connection(crate::ConnectionEvent::Registered { .. })
+        )
+        .then_some(())
     });
     connection.check_alive().unwrap();
     for _ in 0..MAX_HELD_COMMANDS {
@@ -7937,12 +8194,12 @@ fn a_full_hold_still_completes_avatar_and_history_requests() {
     }
     while !(avatar && history) {
         match wait_for_event(&mut connection, "request outcome", |event| match event {
-            Event::OwnAvatarFailed { request: 42, .. } => Some(1),
-            Event::OlderChannelHistory {
+            Event::Metadata(crate::MetadataEvent::OwnAvatarFailed { request: 42, .. }) => Some(1),
+            Event::History(crate::HistoryEvent::OlderChannelHistory {
                 request: 43,
                 status: OlderHistoryStatus::Failed,
                 ..
-            } => Some(2),
+            }) => Some(2),
             _ => None,
         }) {
             1 => avatar = true,
@@ -8083,11 +8340,13 @@ fn an_opless_channel_with_only_us_is_rejoined_once_and_restored() {
             .any(|status| matches!(status, OpRegainStatus::Regained { .. }))
     {
         match connection.try_recv() {
-            Some(Event::OpRegain { channel, status }) => {
+            Some(Event::Channel(crate::ChannelEvent::OpRegain { channel, status })) => {
                 assert_eq!(channel, "#a");
                 statuses.push(status);
             }
-            Some(Event::Disconnected(reason)) => panic!("disconnected: {reason}"),
+            Some(Event::Connection(crate::ConnectionEvent::Disconnected(reason))) => {
+                panic!("disconnected: {reason}")
+            }
             _ => thread::sleep(Duration::from_millis(5)),
         }
     }
@@ -8105,7 +8364,7 @@ fn an_opless_channel_with_only_us_is_rejoined_once_and_restored() {
     thread::sleep(Duration::from_millis(500));
     while let Some(event) = connection.try_recv() {
         assert!(
-            !matches!(event, Event::OpRegain { .. }),
+            !matches!(event, Event::Channel(crate::ChannelEvent::OpRegain { .. })),
             "second attempt: {event:?}"
         );
     }
@@ -8228,12 +8487,12 @@ fn input_too_long_and_unknown_error_replies_are_reported_and_kept_in_the_log() {
     let mut lines = Vec::new();
     while Instant::now() < deadline && rejected.len() < 3 {
         match connection.try_recv() {
-            Some(Event::CommandRejected {
+            Some(Event::Diagnostic(crate::DiagnosticEvent::CommandRejected {
                 code,
                 command,
                 reason,
-            }) => rejected.push((code, command, reason)),
-            Some(Event::ServerLine(line)) => lines.push(line),
+            })) => rejected.push((code, command, reason)),
+            Some(Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line))) => lines.push(line),
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(5)),
         }
@@ -8316,18 +8575,20 @@ fn a_line_with_a_line_break_or_nul_never_reaches_the_socket() {
             "no transcript of the good line or notice"
         );
         match connection.try_recv() {
-            Some(Event::Wire {
+            Some(Event::Diagnostic(crate::DiagnosticEvent::Wire {
                 direction: WireDirection::Sent,
                 line,
                 ..
-            }) => {
+            })) => {
                 sent |= line.contains("fine");
                 wires.push(line);
             }
-            Some(Event::ServerLine(line)) => {
+            Some(Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line))) => {
                 refused |= line.starts_with("Send failed:") && line.contains("refused");
             }
-            Some(Event::Disconnected(reason)) => panic!("unexpected disconnect: {reason}"),
+            Some(Event::Connection(crate::ConnectionEvent::Disconnected(reason))) => {
+                panic!("unexpected disconnect: {reason}")
+            }
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(10)),
         }
@@ -8528,13 +8789,15 @@ fn scram_login(forge: bool) -> (Option<String>, String) {
     let mut reported = String::new();
     while Instant::now() < deadline {
         match event_rx.try_recv() {
-            Ok(Event::Refused(reason)) => {
+            Ok(Event::Connection(crate::ConnectionEvent::Refused(reason))) => {
                 reported.push_str(&reason);
                 refusal = Some(reason);
                 break;
             }
-            Ok(Event::Registered { .. }) => break,
-            Ok(Event::Disconnected(reason)) => panic!("unexpected disconnect: {reason}"),
+            Ok(Event::Connection(crate::ConnectionEvent::Registered { .. })) => break,
+            Ok(Event::Connection(crate::ConnectionEvent::Disconnected(reason))) => {
+                panic!("unexpected disconnect: {reason}")
+            }
             Ok(event) => reported.push_str(&format!("{event:?}\n")),
             Err(_) => thread::sleep(Duration::from_millis(10)),
         }
@@ -8724,13 +8987,13 @@ fn ecdsa_login(scenario: EcdsaServer) -> (Option<String>, String, Vec<String>) {
     let mut reported = String::new();
     while Instant::now() < deadline {
         match event_rx.try_recv() {
-            Ok(Event::Refused(reason)) => {
+            Ok(Event::Connection(crate::ConnectionEvent::Refused(reason))) => {
                 reported.push_str(&reason);
                 refusal = Some(reason);
                 break;
             }
-            Ok(Event::Registered { .. }) => break,
-            Ok(Event::Disconnected(reason)) => {
+            Ok(Event::Connection(crate::ConnectionEvent::Registered { .. })) => break,
+            Ok(Event::Connection(crate::ConnectionEvent::Disconnected(reason))) => {
                 reported.push_str(&reason);
                 break;
             }
@@ -8910,7 +9173,9 @@ async fn link_failure_keeps_the_technical_cause_in_diagnostics_only() {
     ));
     let reason = transcript.failure("Transport failed", &error).await;
     assert_eq!(reason, "The connection to the server was lost.");
-    let Some(Event::Diagnostic { message, .. }) = received.recv().await else {
+    let Some(Event::Diagnostic(crate::DiagnosticEvent::Diagnostic { message, .. })) =
+        received.recv().await
+    else {
         panic!("no diagnostic");
     };
     assert!(message.contains("close_notify"), "{message}");
@@ -8939,7 +9204,9 @@ async fn a_refused_send_keeps_the_queue_reason_and_logs_the_cause() {
         "peer closed connection without sending TLS close_notify",
     ));
     transcript.send_refused("Send failed", &error).await;
-    let Some(Event::Diagnostic { message, .. }) = received.recv().await else {
+    let Some(Event::Diagnostic(crate::DiagnosticEvent::Diagnostic { message, .. })) =
+        received.recv().await
+    else {
         panic!("no diagnostic");
     };
     assert!(
@@ -8965,7 +9232,9 @@ async fn refused_sends_get_the_same_short_reasons() {
     ));
     for (error, reason) in [(&full, REASON_QUEUE_FULL), (&broken, REASON_LOST)] {
         transcript.send_refused("Send failed", error).await;
-        let Some(Event::Diagnostic { message, .. }) = received.recv().await else {
+        let Some(Event::Diagnostic(crate::DiagnosticEvent::Diagnostic { message, .. })) =
+            received.recv().await
+        else {
             panic!("no diagnostic");
         };
         assert!(message.starts_with("Send failed:"), "{message}");
@@ -8982,7 +9251,7 @@ fn private_messages_tell_nicknames_apart_by_the_connection_casemapping() {
     let to_us = message(":bob!u@h PRIVMSG me{m} :hi");
     assert!(matches!(
         private_message(CaseMapping::Rfc1459, &to_us, "me[m]", false, None),
-        Some(Event::PrivateMessage { .. })
+        Some(Event::Message(crate::MessageEvent::PrivateMessage { .. }))
     ));
     assert!(private_message(CaseMapping::Ascii, &to_us, "me[m]", false, None).is_none());
     // A line from `me{m}` to someone else is our own relayed line only when
@@ -8990,7 +9259,9 @@ fn private_messages_tell_nicknames_apart_by_the_connection_casemapping() {
     let from_other = message(":me{m}!u@h PRIVMSG bob :hi");
     assert!(matches!(
         private_message(CaseMapping::Rfc1459, &from_other, "me[m]", false, None),
-        Some(Event::OwnPrivateMessage { .. })
+        Some(Event::Message(
+            crate::MessageEvent::OwnPrivateMessage { .. }
+        ))
     ));
     assert!(private_message(CaseMapping::Ascii, &from_other, "me[m]", false, None).is_none());
 }
@@ -9061,7 +9332,9 @@ fn an_echo_of_replaced_characters_confirms_the_message() {
     let mut config = plain_config(port, sending_options());
     config.encoding = "ISO-2022-JP".into();
     let mut connection = Connection::connect(config).unwrap();
-    wait_for(&mut connection, |e| matches!(e, Event::Joined { .. }));
+    wait_for(&mut connection, |e| {
+        matches!(e, Event::Channel(crate::ChannelEvent::Joined { .. }))
+    });
     for line in ["〜¥", "/me 〜¥", ":\u{1}PING 〜¥\u{1}"] {
         if line.starts_with('/') {
             connection.send_command(line, Some("#test")).unwrap();
@@ -9069,12 +9342,15 @@ fn an_echo_of_replaced_characters_confirms_the_message() {
             connection.send_message("#test", line, false).unwrap();
         }
         let event = wait_for(&mut connection, |e| {
-            matches!(e, Event::OutgoingConfirmed { .. })
+            matches!(
+                e,
+                Event::Message(crate::MessageEvent::OutgoingConfirmed { .. })
+            )
         });
         // Nothing replaces the line as typed.
         assert!(matches!(
             event,
-            Event::OutgoingConfirmed { text: None, action: None, msgid: Some(ref id), .. }
+            Event::Message(crate::MessageEvent::OutgoingConfirmed { text: None, action: None, msgid: Some(ref id), .. })
                 if id == "e1"
         ));
     }
@@ -9117,13 +9393,20 @@ fn iso2022jp_passwords_and_ctcp_arguments_are_not_replaced() {
     let mut config = plain_config(port, sending_options());
     config.encoding = "ISO-2022-JP".into();
     let mut connection = Connection::connect(config).unwrap();
-    wait_for(&mut connection, |e| matches!(e, Event::Joined { .. }));
-    wait_for(&mut connection, |e| matches!(e, Event::CtcpLine(_)));
+    wait_for(&mut connection, |e| {
+        matches!(e, Event::Channel(crate::ChannelEvent::Joined { .. }))
+    });
+    wait_for(&mut connection, |e| {
+        matches!(e, Event::Diagnostic(crate::DiagnosticEvent::CtcpLine(_)))
+    });
     connection
         .send_command("/msg NickServ IDENTIFY a¥‾", None)
         .unwrap();
     wait_for(&mut connection, |e| {
-        matches!(e, Event::OutgoingAccepted { .. })
+        matches!(
+            e,
+            Event::Message(crate::MessageEvent::OutgoingAccepted { .. })
+        )
     });
     connection.disconnect().unwrap();
     server.join().unwrap();
@@ -9142,21 +9425,21 @@ fn surplus_mode_argument_keeps_renamed_role() {
     feed(":irc 366 me #c :End of /NAMES list.");
     assert_eq!(
         feed(":old!u@h NICK renamed"),
-        [Event::MemberRenamed {
+        [Event::Roster(crate::RosterEvent::MemberRenamed {
             channel: "#c".into(),
             from: "old".into(),
             to: "renamed".into(),
-        }]
+        })]
     );
     // An argument the CHANMODES table does not tie to a user is no role change.
     assert!(feed(":irc MODE #c +v renamed extra").is_empty());
     // A real `-o` takes the role away.
     assert_eq!(
         feed(":irc MODE #c -o renamed"),
-        [Event::MemberRole {
+        [Event::Roster(crate::RosterEvent::MemberRole {
             channel: "#c".into(),
             member: member("renamed"),
-        }]
+        })]
     );
 }
 
@@ -9219,7 +9502,12 @@ fn isupport_ranks_and_channel_types_apply_to_one_connection() {
     let mut connection = Connection::connect(config.clone()).unwrap();
     assert!(!connection.is_channel("+plus"));
     checked.send(()).unwrap();
-    wait_for(&mut connection, |e| matches!(e, Event::Registered { .. }));
+    wait_for(&mut connection, |e| {
+        matches!(
+            e,
+            Event::Connection(crate::ConnectionEvent::Registered { .. })
+        )
+    });
     let deadline = Instant::now() + Duration::from_secs(5);
     while !connection.is_channel("+plus") {
         assert!(Instant::now() < deadline, "CHANTYPES did not apply");
@@ -9227,8 +9515,10 @@ fn isupport_ranks_and_channel_types_apply_to_one_connection() {
     }
     assert!(!connection.is_channel("&local"));
     connection.send_command("/join +plus", None).unwrap();
-    let names = wait_for(&mut connection, |e| matches!(e, Event::Names { .. }));
-    let Event::Names { channel, mut users } = names else {
+    let names = wait_for(&mut connection, |e| {
+        matches!(e, Event::Roster(crate::RosterEvent::Names { .. }))
+    });
+    let Event::Roster(crate::RosterEvent::Names { channel, mut users }) = names else {
         unreachable!();
     };
     users.sort_by_key(|user| user.label().into_owned());
@@ -9236,20 +9526,24 @@ fn isupport_ranks_and_channel_types_apply_to_one_connection() {
     assert_eq!(labels(&users), ["!boss", "+carol", "alice"]);
     wait_for(
         &mut connection,
-        |e| matches!(e, Event::ChannelMessage { channel, .. } if channel == "+plus"),
+        |e| matches!(e, Event::Message(crate::MessageEvent::ChannelMessage { channel, .. }) if channel == "+plus"),
     );
-    let role = wait_for(&mut connection, |e| matches!(e, Event::MemberRole { .. }));
+    let role = wait_for(&mut connection, |e| {
+        matches!(e, Event::Roster(crate::RosterEvent::MemberRole { .. }))
+    });
     assert_eq!(
         role,
-        Event::MemberRole {
+        Event::Roster(crate::RosterEvent::MemberRole {
             channel: "+plus".into(),
             member: member("@carol"),
-        }
+        })
     );
     // A changed PREFIX lists the members again, and so does withdrawing it.
     for expected in [["$boss", "@carol", "alice"], ["@boss", "@carol", "alice"]] {
-        let names = wait_for(&mut connection, |e| matches!(e, Event::Names { .. }));
-        let Event::Names { users, .. } = names else {
+        let names = wait_for(&mut connection, |e| {
+            matches!(e, Event::Roster(crate::RosterEvent::Names { .. }))
+        });
+        let Event::Roster(crate::RosterEvent::Names { users, .. }) = names else {
             unreachable!();
         };
         let mut users = labels(&users);
@@ -9272,7 +9566,12 @@ fn isupport_ranks_and_channel_types_apply_to_one_connection() {
     config.server_password = None;
     config.ircv3 = Ircv3Options::default();
     let mut connection = Connection::connect(config).unwrap();
-    wait_for(&mut connection, |e| matches!(e, Event::Registered { .. }));
+    wait_for(&mut connection, |e| {
+        matches!(
+            e,
+            Event::Connection(crate::ConnectionEvent::Registered { .. })
+        )
+    });
     assert!(!connection.is_channel("+plus"));
     assert!(connection.is_channel("&local"));
     connection.disconnect().unwrap();
@@ -9353,8 +9652,10 @@ fn a_prefix_change_that_promotes_us_cancels_the_pending_rejoin() {
     config.regain_ops = true;
     let mut connection = Connection::connect(config).unwrap();
     for expected in ["%me", "%me"] {
-        let names = wait_for(&mut connection, |e| matches!(e, Event::Names { .. }));
-        let Event::Names { users, .. } = names else {
+        let names = wait_for(&mut connection, |e| {
+            matches!(e, Event::Roster(crate::RosterEvent::Names { .. }))
+        });
+        let Event::Roster(crate::RosterEvent::Names { users, .. }) = names else {
             unreachable!();
         };
         assert_eq!(labels(&users), [expected]);
@@ -9447,7 +9748,12 @@ fn registered_with<T: Send + 'static>(
     config.use_tls = tls;
     config.verify_tls_certificates = false;
     let mut connection = Connection::connect(config).unwrap();
-    wait_for(&mut connection, |e| matches!(e, Event::Registered { .. }));
+    wait_for(&mut connection, |e| {
+        matches!(
+            e,
+            Event::Connection(crate::ConnectionEvent::Registered { .. })
+        )
+    });
     (connection, server)
 }
 
@@ -9482,7 +9788,9 @@ fn quit_closes_the_write_side_and_then_reads_the_server_to_its_end() {
             "tls={tls}: dropped the link before the server closed it"
         );
         go_on.send(()).unwrap();
-        wait_for(&mut connection, |e| matches!(e, Event::Closed(_)));
+        wait_for(&mut connection, |e| {
+            matches!(e, Event::Connection(crate::ConnectionEvent::Closed(_)))
+        });
         assert!(connection.wait_closed(Duration::from_secs(5)));
         let (quit, rest) = server.join().unwrap();
         assert_eq!(quit, "QUIT :Leaving CayenChat", "tls={tls}");
@@ -9494,10 +9802,17 @@ fn quit_closes_the_write_side_and_then_reads_the_server_to_its_end() {
 fn a_server_that_closes_the_link_ends_the_connection() {
     for tls in [false, true] {
         let (mut connection, server) = registered_with(tls, |mut server| server.get_mut().close());
-        let ended = wait_for(&mut connection, |e| matches!(e, Event::Disconnected(_)));
+        let ended = wait_for(&mut connection, |e| {
+            matches!(
+                e,
+                Event::Connection(crate::ConnectionEvent::Disconnected(_))
+            )
+        });
         assert_eq!(
             ended,
-            Event::Disconnected("Server closed the connection.".into()),
+            Event::Connection(crate::ConnectionEvent::Disconnected(
+                "Server closed the connection.".into()
+            )),
             "tls={tls}"
         );
         assert!(connection.wait_closed(Duration::from_secs(5)));
@@ -9518,7 +9833,17 @@ fn an_untrusted_certificate_is_refused_unless_verification_is_off() {
     let mut config = ConnectionConfig::tls("127.0.0.1".into(), "alice".into(), vec![]);
     config.port = port;
     let mut connection = Connection::connect(config).unwrap();
-    let ended = wait_for(&mut connection, |e| matches!(e, Event::Disconnected(_)));
-    assert_eq!(ended, Event::Disconnected(REASON_CERTIFICATE.into()));
+    let ended = wait_for(&mut connection, |e| {
+        matches!(
+            e,
+            Event::Connection(crate::ConnectionEvent::Disconnected(_))
+        )
+    });
+    assert_eq!(
+        ended,
+        Event::Connection(crate::ConnectionEvent::Disconnected(
+            REASON_CERTIFICATE.into()
+        ))
+    );
     server.join().unwrap();
 }

@@ -5,7 +5,7 @@ use cayenchat_model::NetworkId;
 use gpui::TestAppContext;
 
 fn message(channel: &str, sender: &str, text: &str, replayed: bool) -> Event {
-    Event::ChannelMessage {
+    Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
         channel: channel.into(),
         sender: sender.into(),
         text: text.into(),
@@ -14,7 +14,7 @@ fn message(channel: &str, sender: &str, text: &str, replayed: bool) -> Event {
         msgid: None,
         account: None,
         replayed,
-    }
+    })
 }
 
 /// A log root must be user-only; a temporary directory may not be (umask,
@@ -58,17 +58,17 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#Rust".into(),
-                },
+                }),
                 message("#rust", "alice", "\u{2}hello\u{2}\tworld", false),
                 message("#RUST", "bob", "\u{1}ACTION waves\u{1}", false),
                 message("#rust", "carol", "replayed", true),
                 message("#rust", "carol", "\u{1}VERSION\u{1}", false),
-                Event::ChannelActivity {
+                Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
                     channel: "#rust".into(),
                     actor: "dave".into(),
                     kind: ChannelActivityKind::Kicked {
@@ -77,8 +77,8 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
                         own: false,
                     },
                     server_time: None,
-                },
-                Event::ChannelActivity {
+                }),
+                Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
                     channel: "#rust".into(),
                     actor: "dave".into(),
                     kind: ChannelActivityKind::ModeChanged {
@@ -98,8 +98,8 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
                         replayed: false,
                     },
                     server_time: None,
-                },
-                Event::ChannelActivity {
+                }),
+                Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
                     channel: "#rust".into(),
                     actor: "dave".into(),
                     kind: ChannelActivityKind::ModeChanged {
@@ -112,8 +112,8 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
                         replayed: true,
                     },
                     server_time: None,
-                },
-                Event::ChannelActivity {
+                }),
+                Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
                     channel: "#rust".into(),
                     actor: "dave".into(),
                     kind: ChannelActivityKind::ModeChanged {
@@ -122,8 +122,8 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
                         replayed: false,
                     },
                     server_time: None,
-                },
-                Event::PrivateMessage {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage {
                     sender: "Alice".into(),
                     text: "psst".into(),
                     notice: false,
@@ -131,40 +131,42 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
                     msgid: None,
                     account: None,
                     replayed: false,
-                },
-                Event::OutgoingAccepted {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: None,
                     channel: "#rust".into(),
                     text: "from me".into(),
                     notice: false,
                     action: None,
-                },
-                Event::OutgoingAccepted {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: Some(7),
                     channel: "#rust".into(),
                     text: "refused".into(),
                     notice: false,
                     action: None,
-                },
-                Event::OutgoingFailed {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::OutgoingFailed {
                     local_id: 7,
                     reason: "no".into(),
-                },
-                Event::OutgoingAccepted {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: Some(8),
                     channel: "#rust".into(),
                     text: "confirmed".into(),
                     notice: false,
                     action: None,
-                },
-                Event::OutgoingConfirmed {
+                }),
+                Event::Message(cayenchat_irc_core::MessageEvent::OutgoingConfirmed {
                     local_id: 8,
                     text: None,
                     action: None,
                     msgid: None,
                     server_time: None,
-                },
-                Event::Disconnected("Ping timeout: 240 seconds".into()),
+                }),
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Disconnected(
+                    "Ping timeout: 240 seconds".into(),
+                )),
             ],
             Worker::Running,
             cx,
@@ -209,23 +211,23 @@ fn install_globals(cx: &mut TestAppContext) {
 }
 
 fn accepted(local_id: u64, channel: &str, text: &str, action: Option<&str>) -> Event {
-    Event::OutgoingAccepted {
+    Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
         local_id: Some(local_id),
         channel: channel.into(),
         text: text.into(),
         notice: false,
         action: action.map(str::to_owned),
-    }
+    })
 }
 
 fn confirmed(local_id: u64, text: Option<&str>, action: Option<&str>) -> Event {
-    Event::OutgoingConfirmed {
+    Event::Message(cayenchat_irc_core::MessageEvent::OutgoingConfirmed {
         local_id,
         text: text.map(str::to_owned),
         action: action.map(str::to_owned),
         msgid: None,
         server_time: None,
-    }
+    })
 }
 
 #[gpui::test]
@@ -242,12 +244,12 @@ fn own_actions_and_rewritten_echoes_are_saved_as_the_server_has_them(cx: &mut Te
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#rust".into(),
-                },
+                }),
                 // `/me waves` shows `* waves`; the ACTION is logged as one.
                 accepted(1, "#rust", "* waves", Some("waves")),
                 confirmed(1, None, Some("waves")),
@@ -257,13 +259,13 @@ fn own_actions_and_rewritten_echoes_are_saved_as_the_server_has_them(cx: &mut Te
                 accepted(3, "#rust", "* waves", Some("waves")),
                 confirmed(3, None, Some("dances")),
                 // Without an echo.
-                Event::OutgoingAccepted {
+                Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: None,
                     channel: "#rust".into(),
                     text: "* dances".into(),
                     notice: false,
                     action: Some("dances".into()),
-                },
+                }),
             ],
             Worker::Running,
             cx,
@@ -297,12 +299,12 @@ fn turning_a_log_off_drops_the_messages_still_waiting_for_their_echo(cx: &mut Te
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#rust".into(),
-                },
+                }),
                 accepted(1, "alice", "pending-private", None),
                 accepted(2, "#rust", "pending-channel", None),
             ],
@@ -360,7 +362,7 @@ fn a_failure_reaches_the_server_tab_without_another_event(cx: &mut TestAppContex
 }
 
 fn timed_message(text: &str, server_time: std::time::SystemTime) -> Event {
-    Event::ChannelMessage {
+    Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
         channel: "#rust".into(),
         sender: "alice".into(),
         text: text.into(),
@@ -369,7 +371,7 @@ fn timed_message(text: &str, server_time: std::time::SystemTime) -> Event {
         msgid: None,
         account: None,
         replayed: false,
-    }
+    })
 }
 
 /// Every day's file of `#rust` as (file name, lines with their time).
@@ -413,40 +415,40 @@ fn server_times_far_from_now_do_not_pick_the_day_file(cx: &mut TestAppContext) {
         chat.handle_events(
             NetworkId(1),
             vec![
-                Event::Registered {
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
                     nickname: "me".into(),
-                },
-                Event::Joined {
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                     channel: "#rust".into(),
-                },
+                }),
                 timed_message("ahead", now + 2 * day),
                 timed_message("behind", now - 2 * day),
                 timed_message("near", near),
                 // Own messages: the echo's time replaces the received one.
                 accepted(1, "#rust", "own-ahead", None),
-                Event::OutgoingConfirmed {
+                Event::Message(cayenchat_irc_core::MessageEvent::OutgoingConfirmed {
                     local_id: 1,
                     text: None,
                     action: None,
                     msgid: None,
                     server_time: Some(now + 2 * day),
-                },
+                }),
                 accepted(2, "#rust", "own-behind", None),
-                Event::OutgoingConfirmed {
+                Event::Message(cayenchat_irc_core::MessageEvent::OutgoingConfirmed {
                     local_id: 2,
                     text: None,
                     action: None,
                     msgid: None,
                     server_time: Some(now - 2 * day),
-                },
+                }),
                 accepted(3, "#rust", "own-near", None),
-                Event::OutgoingConfirmed {
+                Event::Message(cayenchat_irc_core::MessageEvent::OutgoingConfirmed {
                     local_id: 3,
                     text: None,
                     action: None,
                     msgid: None,
                     server_time: Some(near),
-                },
+                }),
             ],
             Worker::Running,
             cx,

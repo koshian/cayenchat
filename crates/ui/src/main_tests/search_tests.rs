@@ -44,13 +44,15 @@ fn open_chat_with_keys(
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
     chat.update(cx, |chat, cx| {
-        let mut events = vec![Event::Registered {
-            nickname: "me".into(),
-        }];
+        let mut events = vec![Event::Connection(
+            cayenchat_irc_core::ConnectionEvent::Registered {
+                nickname: "me".into(),
+            },
+        )];
         for channel in ["#a", "#b"] {
-            events.push(Event::Joined {
+            events.push(Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
                 channel: channel.into(),
-            });
+            }));
         }
         chat.handle_events(NetworkId(1), events, Worker::Running, cx);
         let first = chat.state.conversations()[0].id;
