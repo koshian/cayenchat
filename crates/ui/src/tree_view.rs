@@ -7,9 +7,9 @@
 //! folded is saved state and stays there too.
 //!
 //! Everything a row shows of the window's state is copied into [`TreeData`]
-//! and the rows are drawn from that copy alone. The tree observes the window
-//! and redraws only when the copy differs, so a new input of a row belongs in
-//! [`TreeData`] and needs no call where it changes.
+//! and the rows are drawn from that copy alone. The window routes state
+//! changes here only when this copy differs, so a new input of a row belongs
+//! in [`TreeData`].
 
 use super::*;
 use channel_groups::{GroupEditTarget, highlight_icon, tree_icon};
@@ -285,11 +285,10 @@ pub(crate) struct ChannelTree {
     drop_lower: bool,
     /// The group or server heading under the pointer during that drag.
     drop_heading: Option<HeadingTarget>,
-    _chat_changed: Subscription,
 }
 
 impl ChannelTree {
-    pub(crate) fn new(chat: &Entity<ChatWindow>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(chat: &Entity<ChatWindow>, _cx: &mut Context<Self>) -> Self {
         Self {
             chat: chat.downgrade(),
             list: LogList::new_top(),
@@ -302,12 +301,11 @@ impl ChannelTree {
             drop_target: None,
             drop_lower: false,
             drop_heading: None,
-            _chat_changed: cx.observe(chat, |tree, chat, cx| {
-                if tree.data != TreeData::of(chat.read(cx), tree.naming_new_group(), cx) {
-                    cx.notify();
-                }
-            }),
         }
+    }
+
+    pub(crate) fn needs_redraw(&self, chat: &ChatWindow, cx: &App) -> bool {
+        self.data != TreeData::of(chat, self.naming_new_group(), cx)
     }
 
     fn naming_new_group(&self) -> bool {

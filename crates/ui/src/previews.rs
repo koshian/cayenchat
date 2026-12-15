@@ -180,7 +180,7 @@ impl Previews {
     }
 
     pub fn release(&self, window: &mut Window) {
-        for preview in self.cache.borrow_mut().take_released() {
+        for (_, preview) in self.cache.borrow_mut().take_released() {
             let _ = window.drop_image(preview.image);
         }
     }

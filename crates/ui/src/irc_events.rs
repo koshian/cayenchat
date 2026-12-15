@@ -90,9 +90,11 @@ impl ChatWindow {
             Effect::DropOwnMessage { local_id } => self.drop_own_message(network, local_id),
             Effect::DropOwnMessages => self.drop_own_messages(network),
             Effect::MembersChanged(id) => self.retain_chosen_members(network, id, cx),
-            Effect::Parted(id) => self
-                .member_list
-                .update(cx, |list, _| list.selection.forget_conversation(id)),
+            Effect::Parted(id) => self.member_list.update(cx, |list, _| {
+                if list.selection.forget_conversation(id) {
+                    list.selection_revision = list.selection_revision.wrapping_add(1);
+                }
+            }),
             Effect::JoinSelected(id) => self.join_selected = Some(id),
         }
     }
@@ -222,8 +224,65 @@ impl ChatWindow {
         event: Event,
         cx: &mut Context<Self>,
     ) {
+        let avatar_event = matches!(
+            event,
+            Event::Metadata(
+                cayenchat_irc_core::MetadataEvent::UserAvatar { .. }
+                    | cayenchat_irc_core::MetadataEvent::PeerAvatar { .. }
+                    | cayenchat_irc_core::MetadataEvent::AvatarMoved { .. }
+                    | cayenchat_irc_core::MetadataEvent::AvatarsReset
+            )
+        );
+        let member_avatar_changed = self.member_list.read_with(cx, |list, _| {
+            list.avatar_event_affects(self, network, &event)
+        });
+        let log_avatar_changed = self.log_avatar_event_affects(network, &event);
         if let Some(event) = self.translate_event(network, event, cx) {
             self.apply_event(network, event, cx);
+            if avatar_event && self.avatars_shown(network) && log_avatar_changed {
+                self.redraw_channel_log(cx);
+            }
+            if member_avatar_changed {
+                self.member_list.update(cx, |list, _| {
+                    list.avatar_revision = list.avatar_revision.wrapping_add(1);
+                });
+            }
+            let member_list_changed = if avatar_event {
+                member_avatar_changed
+            } else {
+                self.member_list
+                    .read_with(cx, |list, _| list.needs_redraw(self))
+            };
+            if member_list_changed {
+                App::notify(cx, self.member_list.entity_id());
+            }
+        }
+    }
+
+    fn log_avatar_event_affects(&self, network: NetworkId, event: &Event) -> bool {
+        let Some(channel) = self.state.selected_channel() else {
+            return false;
+        };
+        if channel.network != network || !self.avatars_shown(network) {
+            return false;
+        }
+        let mapping = self.state.name_rule(network);
+        let matches_sender = |nickname: &str| {
+            self.avatars
+                .pane_shows_nickname(avatars::Pane::ChannelLog, mapping, nickname)
+        };
+        match event {
+            Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar { nickname, .. })
+            | Event::Metadata(cayenchat_irc_core::MetadataEvent::PeerAvatar { nickname, .. }) => {
+                matches_sender(nickname)
+            }
+            Event::Metadata(cayenchat_irc_core::MetadataEvent::AvatarMoved { from, to }) => {
+                matches_sender(from) || matches_sender(to)
+            }
+            Event::Metadata(cayenchat_irc_core::MetadataEvent::AvatarsReset) => self
+                .avatars
+                .pane_has_avatar_sources(avatars::Pane::ChannelLog),
+            _ => false,
         }
     }
 
@@ -243,16 +302,6 @@ impl ChatWindow {
             event,
             Event::Channel(cayenchat_irc_core::ChannelEvent::JoinedReplayed { .. })
         );
-        // Rows show avatars, which the logs do not compare (see `log_view`).
-        if matches!(
-            event,
-            Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar { .. })
-                | Event::Metadata(cayenchat_irc_core::MetadataEvent::PeerAvatar { .. })
-                | Event::Metadata(cayenchat_irc_core::MetadataEvent::AvatarMoved { .. })
-                | Event::Metadata(cayenchat_irc_core::MetadataEvent::AvatarsReset)
-        ) {
-            self.redraw_logs(cx);
-        }
         Some(match event {
             Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Diagnostic {
                 elapsed,
@@ -670,6 +719,17 @@ impl ChatWindow {
                     reason
                 };
                 self.apply_event(network, app::Event::SessionEnded, cx);
+                let selected_dm = self.state.selected_channel().is_some_and(|channel| {
+                    channel.network == network
+                        && channel.is_private()
+                        && self.avatars_shown(network)
+                });
+                if selected_dm {
+                    self.member_list.update(cx, |list, _| {
+                        list.avatar_revision = list.avatar_revision.wrapping_add(1);
+                    });
+                    App::notify(cx, self.member_list.entity_id());
+                }
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.filehost = None;
                 }

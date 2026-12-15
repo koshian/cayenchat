@@ -184,9 +184,12 @@ impl MemberSelection {
     /// Forgets the choice and the range start when it belongs to
     /// `conversation`, e.g. after we left that channel: whoever is listed on
     /// a rejoin is not the member who was chosen before.
-    pub fn forget_conversation(&mut self, conversation: ConversationId) {
+    pub fn forget_conversation(&mut self, conversation: ConversationId) -> bool {
         if self.conversation == Some(conversation) {
             self.clear();
+            true
+        } else {
+            false
         }
     }
 
@@ -212,12 +215,14 @@ impl MemberSelection {
         mapping: NameRule,
         conversation: ConversationId,
         members: &[Member],
-    ) {
+    ) -> bool {
         if self.conversation != Some(conversation)
             || (self.chosen.is_empty() && self.anchor.is_none())
         {
-            return;
+            return false;
         }
+        let chosen_before = self.chosen.len();
+        let had_anchor = self.anchor.is_some();
         let present: Vec<String> = members
             .iter()
             .map(|member| nickname_key(mapping, &member.nickname))
@@ -230,6 +235,7 @@ impl MemberSelection {
         {
             self.anchor = None;
         }
+        self.chosen.len() != chosen_before || self.anchor.is_some() != had_anchor
     }
 
     /// How many members of `conversation` are chosen. Chosen members who left
