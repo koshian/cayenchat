@@ -5959,10 +5959,12 @@ the original is never sent instead.
   are valid. A retained preedit is limited to 16,384 Unicode scalar values;
   an invalid or oversized update is ignored without redrawing stale state.
 - COMPOUND_TEXT decoding preserves source character positions: unsupported
-  characters are displayed as U+FFFD so later XIM deltas still address the
-  corresponding characters. An empty preedit draw or an end callback deletes
-  text only while it still has a composition mark; losing the XIM connection
-  instead keeps the visible text and collapses its clause selection to the end.
+  characters are displayed as U+FFFD, consuming one or two source bytes as
+  designated by the character set, so later XIM deltas still address the
+  corresponding characters and following characters are not lost. An empty
+  preedit draw or an end callback deletes text only while it still has a
+  composition mark; losing the XIM connection instead keeps the visible text
+  and collapses its clause selection to the end.
 - A vanished XIM server or a failing X11 connection gives XIM up, with the
   reason in the log. The composition is ended: the text shown as preedit stays
   in the field as ordinary text, its clause selection is collapsed to the end

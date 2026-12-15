@@ -20,7 +20,8 @@ enum Set {
     Jis,
     Gb,
     Ks,
-    Skip,
+    SkipOne,
+    SkipTwo,
 }
 
 pub(crate) fn decode(bytes: &[u8]) -> String {
@@ -55,14 +56,16 @@ pub(crate) fn decode(bytes: &[u8]) -> String {
                 (b"$(" | b"$", Some(b'B')) => gl = Set::Jis,
                 (b"$(" | b"$", Some(b'A')) => gl = Set::Gb,
                 (b"$(", Some(b'C')) => gl = Set::Ks,
-                (b"$(" | b"$" | b"(", _) => gl = Set::Skip,
+                (b"$(" | b"$", _) => gl = Set::SkipTwo,
+                (b"(", _) => gl = Set::SkipOne,
                 (b")", Some(b'I')) => gr = Set::Kana,
                 (b")", Some(b'B' | b'J')) => gr = Set::Ascii,
                 (b"$)", Some(b'B')) => gr = Set::Jis,
                 (b"$)", Some(b'A')) => gr = Set::Gb,
                 (b"$)", Some(b'C')) => gr = Set::Ks,
                 (b"-", Some(b'A')) => gr = Set::Latin1,
-                (b"$)" | b")" | b"-", _) => gr = Set::Skip,
+                (b"$)", _) => gr = Set::SkipTwo,
+                (b")" | b"-", _) => gr = Set::SkipOne,
                 _ => {}
             }
             continue;
@@ -116,7 +119,8 @@ pub(crate) fn decode(bytes: &[u8]) -> String {
                 }
                 _ => {}
             },
-            Set::Skip => {
+            Set::SkipOne => out.push('\u{FFFD}'),
+            Set::SkipTwo => {
                 if (0x21..=0x7E).contains(&low)
                     && bytes.get(i).is_some_and(|second| {
                         *second != ESC && (0x21..=0x7E).contains(&(*second & 0x7F))
@@ -193,6 +197,15 @@ mod tests {
         // XIM's subsequent delta still addresses all three source characters.
         let whole_replacement = decode(b"\x1b%G\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\x1b%@");
         assert_eq!(whole_replacement, "日本語");
+    }
+
+    #[test]
+    fn unsupported_single_byte_set_preserves_following_characters() {
+        // Xlib output for AąĄあ and Aąxあ. ESC - B designates an
+        // unsupported single-byte GR set (ISO-8859-2).
+        assert_eq!(decode(b"A\x1b-B\xb1\xa1\x1b$(B\x24\x22\x1b(B"), "A��あ");
+        assert_eq!(decode(b"A\x1b-B\xb1x\x1b$(B\x24\x22\x1b(B"), "A�xあ");
+        assert_eq!(decode(b"A\x1b-B\xb1x\x1b(B"), "A�x");
     }
 
     // Sent by IBus with Mozc for "tesutotesuto" (ESC $ ( A, GB2312).
