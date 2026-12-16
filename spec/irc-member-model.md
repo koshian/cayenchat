@@ -57,10 +57,12 @@ model and compares its roster observation after every event with the actual
 `MemberTable` observation. At a NAMES end, it also compares the list returned
 by `MemberTable::names_end`, which is the `Event::Names` payload consumed by the
 application. Each published member is compared as its nickname, role symbol,
-and operator-group flag, sorted by folded nickname because the table's map
-does not promise iteration order. This distinguishes members with the same
-display label but different operator grouping. The corpus includes a fixed representative
-sequence and 64 generated sequences (40 events each) from seed `0x1617_2026`.
+and operator-group flag, sorted by the original nickname string because the
+table's map does not promise iteration order and the implementations use
+different internal case-mapping representations. This distinguishes members
+with the same display label but different operator grouping. The corpus
+includes fixed representative sequences and 64 generated sequences (40 events
+each) from seed `0x1617_2026`.
 The test wire format rejects reserved delimiters in fields. On failure, the
 test prints the input event stream, observation counts, and the differing or
 missing observation so the run can be reproduced. A separate test sends both

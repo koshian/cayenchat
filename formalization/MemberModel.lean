@@ -138,13 +138,13 @@ def applyLine (state : State) (line : String) : State := step state (parse line)
 def snapshot (state : State) : String := Id.run do
   let channels := state.toArray.qsort (fun a b => a.name ≤ b.name)
   let rows := channels.map fun c =>
-    let members := c.members.toArray.qsort (fun a b => key a.nick ≤ key b.nick)
+    let members := c.members.toArray.qsort (fun a b => a.nick ≤ b.nick)
     c.name ++ "|" ++ String.intercalate "," (members.toList.map fun m => rankText m ++ ":" ++ m.nick)
   return String.intercalate ";" rows.toList
 
 def namesOutput (state : State) (channel : String) : String := Id.run do
   let some roster := state.find? (fun c => key c.name == key channel) | return "-"
-  let members := roster.members.toArray.qsort (fun a b => key a.nick ≤ key b.nick)
+  let members := roster.members.toArray.qsort (fun a b => a.nick ≤ b.nick)
   return String.intercalate "," (members.toList.map fun m =>
     m.nick ++ ":" ++ (if m.op then "@" else if m.voice then "+" else "") ++ ":" ++
       (if m.op then "1" else "0"))

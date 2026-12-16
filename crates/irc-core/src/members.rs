@@ -778,9 +778,7 @@ mod formal_model_tests {
                             .names_end(channel, &Prefixes::default())
                             .map(|members| {
                                 let mut observations = members;
-                                observations.sort_by_key(|member| {
-                                    MemberTable::default().key(&member.nickname)
-                                });
+                                observations.sort_by_key(|member| member.nickname.clone());
                                 let observations: Vec<_> = observations
                                     .iter()
                                     .map(|member| {
@@ -835,7 +833,7 @@ mod formal_model_tests {
             .into_iter()
             .map(|channel| {
                 let mut members: Vec<_> = channel.members.values().collect();
-                members.sort_by_key(|member| MemberTable::default().key(&member.nickname));
+                members.sort_by_key(|member| member.nickname.clone());
                 let members = members
                     .into_iter()
                     .map(|member| {
@@ -880,22 +878,32 @@ mod formal_model_tests {
     }
 
     fn generated_sequences() -> Vec<Vec<Event>> {
-        let mut cases = vec![vec![
-            Event::Join("#a".into()),
-            Event::Names(
-                "#a".into(),
-                vec![("alice".into(), "ov".into()), ("bob".into(), "".into())],
-            ),
-            Event::NamesEnd("#a".into()),
-            Event::Nick("alice".into(), "carol".into()),
-            Event::MemberJoin("#a".into(), "alice".into()),
-            Event::MemberJoin("#a".into(), "dave".into()),
-            Event::Mode("#a".into(), "carol".into(), "-o".into()),
-            Event::Part("#a".into(), "bob".into()),
-            Event::Kick("#a".into(), "carol".into()),
-            Event::Leave("#a".into()),
-            Event::Join("#a".into()),
-        ]];
+        let mut cases = vec![
+            vec![
+                Event::Join("#a".into()),
+                Event::Names(
+                    "#a".into(),
+                    vec![("alice".into(), "ov".into()), ("bob".into(), "".into())],
+                ),
+                Event::NamesEnd("#a".into()),
+                Event::Nick("alice".into(), "carol".into()),
+                Event::MemberJoin("#a".into(), "alice".into()),
+                Event::MemberJoin("#a".into(), "dave".into()),
+                Event::Mode("#a".into(), "carol".into(), "-o".into()),
+                Event::Part("#a".into(), "bob".into()),
+                Event::Kick("#a".into(), "carol".into()),
+                Event::Leave("#a".into()),
+                Event::Join("#a".into()),
+            ],
+            vec![
+                Event::Join("#a".into()),
+                Event::Names(
+                    "#a".into(),
+                    vec![("n^".into(), "o".into()), ("nz".into(), "v".into())],
+                ),
+                Event::NamesEnd("#a".into()),
+            ],
+        ];
         // A tiny fixed-seed generator keeps failures repeatable without an
         // additional random-number dependency.
         let mut seed = 0x1617_2026_u64;

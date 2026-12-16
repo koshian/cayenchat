@@ -1076,12 +1076,14 @@ sessions remain unverified.
 ### Lean member-model PoC (#1617, 2026-12-16)
 
 `spec/irc-member-model.md` maps the first formal model to D123 and the existing
-member behavior. Lean 4.19.0 checks the NICK role-preservation and removal
-theorems, and the Linux `irc-core` unit test compares the model with `MemberTable` after
-every event in one representative sequence and 64 fixed-seed sequences of 40
-events each. The comparison and intentional-mismatch check pass locally; the
-cached comparison test takes about 0.7 seconds. CI installs the pinned Lean
-toolchain in the Linux test job only. The hosted cache-hit setup and workspace
+member behavior. Lean 4.19.0 proves that folded nicknames are unique within
+each roster after any finite input sequence from the empty state, and that the
+NICK transition preserves a member's roles in every channel where the member
+is listed. The Linux `irc-core` unit test compares the model with `MemberTable`
+after every event in representative sequences and 64 fixed-seed sequences of
+40 generated events each. The comparison and intentional-mismatch check pass
+locally; the cached comparison test takes about 0.7 seconds. CI installs the
+pinned Lean toolchain in the Linux test job only. The hosted cache-hit setup and workspace
 test timings are recorded in `spec/irc-member-model.md`. The model omits network
 timing, resource limits and server-specific PREFIX/CASEMAPPING; see the model
 specification for the full abstraction and the proposed next steps.
