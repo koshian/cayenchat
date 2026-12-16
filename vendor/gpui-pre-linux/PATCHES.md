@@ -93,11 +93,14 @@ carry the old input-context id and are ignored; callbacks from the replacement
 are accepted immediately, including a standalone commit with no preceding
 `PreeditStart` and a commit identical to the retained text. This handles a
 focus change and a click that stays in the same field without string matching
-or a time-based guess. Keys received while the replacement is being created
-use the normal direct-input path immediately, in X11 event order. They are not
-replayed after a later click changes the focused field, and a failed context
-creation cannot discard keys that were waiting for its reply.
-Scroll events do not replace the context because they do not move input focus.
+or a time-based guess. While the replacement is being created, keyboard and
+pointer button events are kept in one bounded queue (256 events). On success
+they are replayed through XIM in X11 order, including intervening clicks; on
+queue saturation or creation failure they use normal input handling in order.
+This keeps IME keys and Enter from being treated as direct app input while
+creation is pending, and prevents a later click from redirecting an earlier
+key to another field. Scroll events do not replace the context because they do
+not move input focus.
 
 ## XIM errors by severity (CayenChat #1356, D113)
 

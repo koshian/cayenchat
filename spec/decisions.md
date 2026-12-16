@@ -6011,10 +6011,13 @@ the original is never sent instead.
   click moves its caret, then resets and destroys that context and creates a
   replacement. XIM callbacks carry their input-context ID; the old one is
   ignored after replacement, while standalone commits from the new one are
-  accepted even without `PreeditStart`. Key events received while the
-  replacement is being created go through the normal input path at once, in
-  X11 event order. They are not queued for replay, so a later click cannot
-  redirect them to another field and a failed creation cannot discard them.
+  accepted even without `PreeditStart`. While the replacement context is being
+  created, keyboard and pointer button events are held in one bounded, ordered
+  queue (256 events). Once creation succeeds they are replayed in their
+  original order through XIM, so a click cannot redirect an earlier key into
+  another field and IME composition keys retain their meaning. If the queue
+  fills, or context creation fails or times out, queued events go through
+  ordinary input handling in order rather than being dropped.
 - The same unanswered `CREATE_IC` is never sent twice on a connection. A
   connection whose handshake step or `CREATE_IC` gets no answer for 5 s,
   checked after each batch of X events is handled (so at the latest at the
