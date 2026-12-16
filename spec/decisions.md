@@ -53,6 +53,18 @@ both reading and JSON parsing succeed; malformed or unreadable candidates do
 not prevent later directories from being used. Missing product keys fall back
 only to that product's bundled catalogs.
 
+## D128 — Share the chat stream across frontends (#1239)
+
+**Status:** Accepted
+
+Extend D126 with [one event contract](chat-stream.md) for desktop and WebUI.
+Components own current values and publish them on subscription, followed by
+changes. Each frontend owns its interactions. The backend adapter assigns
+`ConversationId` and resolves protocol names. Source message IDs identify
+individual messages. Keep protocol extensions optional and host effects local.
+This lets a second frontend attach without replaying session transitions or
+maintaining a separate WebUI snapshot model.
+
 ## D003 — LimeChat as behavioral reference
 
 **Status:** Accepted
