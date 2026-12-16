@@ -5326,63 +5326,19 @@ impl ChatWindow {
                 }
                 continue;
             }
-            match &event {
-                Event::Connection(cayenchat_irc_core::ConnectionEvent::Disconnected(_)) => {
-                    disconnected = true
-                }
-                // Disconnect or /quit: the user ended it, so no reconnecting.
-                Event::Connection(cayenchat_irc_core::ConnectionEvent::Closed(_)) => {
-                    disconnected = true;
-                    // Ended for sleep is not the user's doing.
-                    if let Some(session) = self.sessions.get_mut(&network) {
-                        session.lifecycle.closed_by_us();
-                    }
-                }
-                Event::Connection(cayenchat_irc_core::ConnectionEvent::Refused(reason)) => {
+            // These side effects run before translation and preserve event
+            // order; the batch still owns its disconnect/retry summary.
+            match self.handle_connection_batch_event(network, &event, cx) {
+                irc_events::BatchConnectionEvent::Other => {}
+                irc_events::BatchConnectionEvent::Disconnected => disconnected = true,
+                irc_events::BatchConnectionEvent::Refused(refusal) => {
                     disconnected = true;
                     refused = true;
-                    let sent = self
-                        .sessions
-                        .get(&network)
-                        .is_some_and(|session| session.server_password_used);
-                    password_refusal = connect_auth::Refusal::of(reason, sent);
+                    password_refusal = refusal;
                 }
-                Event::Connection(cayenchat_irc_core::ConnectionEvent::NicknameRejected {
-                    nickname,
-                }) => self.show_nick_prompt(network, nickname.clone(), cx),
-                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered { .. }) => {
-                    if let Some(session) = self.sessions.get_mut(&network) {
-                        // Registered: no refusal can follow, so the sent
-                        // passwords are not needed again.
-                        session.sent_secrets = (None, None);
-                    }
-                    self.nick_prompts.retain(|prompt| prompt.network != network);
-                    // Connected, so a password dialog left open is stale.
-                    self.credential_prompts
-                        .retain(|prompt| prompt.network != network);
-                    self.start_key_tracking(network, cx);
-                }
-                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined { channel })
-                | Event::Channel(cayenchat_irc_core::ChannelEvent::JoinedReplayed { channel }) => {
-                    self.key_join_succeeded(network, channel, cx)
-                }
-                Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
-                    channel,
-                    kind: ChannelActivityKind::JoinFailed { bad_key, .. },
-                    ..
-                }) if self.key_join_refused(network, channel, *bad_key, cx) => {
-                    // The key dialog is the notice; the refusal is not
-                    // logged, as the JOIN usually works with the key.
-                    self.apply_event(
-                        network,
-                        cayenchat_app::events::Event::JoinRefusedQuietly {
-                            channel: channel.clone(),
-                        },
-                        cx,
-                    );
-                    continue;
-                }
-                _ => {}
+            }
+            if self.handle_join_batch_event(network, &event, cx) {
+                continue;
             }
             self.handle_event(network, event, cx);
         }
