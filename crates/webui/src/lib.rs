@@ -12,9 +12,11 @@ use cayenchat_model::{NetworkId, display};
 
 #[cfg(target_arch = "wasm32")]
 use gpui::{
-    App, Application, ApplicationHandle, IntoElement, Render, Window, WindowOptions, div,
-    prelude::*, rgb,
+    App, Application, ApplicationHandle, Entity, IntoElement, ListAlignment, ListState,
+    ParentElement, Render, Styled, Window, WindowOptions, div, list, prelude::*, px, rgb,
 };
+#[cfg(target_arch = "wasm32")]
+use gpui_base::input::{Input, InputState};
 
 #[cfg(any(target_arch = "wasm32", test))]
 const DEMO_NETWORK: NetworkId = NetworkId(1);
@@ -25,6 +27,10 @@ const DEMO_CHANNEL: &str = "#web-demo";
 #[cfg(any(target_arch = "wasm32", test))]
 pub struct BrowserChat {
     state: AppState,
+    #[cfg(target_arch = "wasm32")]
+    log: ListState,
+    #[cfg(target_arch = "wasm32")]
+    ime_input: Option<Entity<InputState>>,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -46,7 +52,13 @@ impl BrowserChat {
             MessageMeta::live(),
             Unread::Leave,
         );
-        Self { state }
+        Self {
+            state,
+            #[cfg(target_arch = "wasm32")]
+            log: ListState::new(1, ListAlignment::Top, px(400.)),
+            #[cfg(target_arch = "wasm32")]
+            ime_input: None,
+        }
     }
 
     fn add_demo_message(&mut self) {
@@ -65,6 +77,11 @@ impl BrowserChat {
                 keyword: false,
             },
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.log.splice(1..1, 1);
+            self.log.scroll_to_end();
+        }
     }
 
     fn apply_event(&mut self, event: Event) {
@@ -82,7 +99,12 @@ impl BrowserChat {
 
 #[cfg(target_arch = "wasm32")]
 impl Render for BrowserChat {
-    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let ime_input = self
+            .ime_input
+            .get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx)))
+            .clone();
+        let compact = window.viewport_size().height < px(360.);
         let status = match self.state.status(DEMO_NETWORK) {
             Some(ConnectionStatus::Connecting) => "Connecting",
             Some(ConnectionStatus::SigningIn) => "Signing in",
@@ -108,7 +130,10 @@ impl Render for BrowserChat {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-
+        let log = self.log.clone();
+        let viewport = window.viewport_size();
+        let horizontal_padding = if compact { px(16.) } else { px(48.) };
+        let line_width = viewport.width - horizontal_padding;
         div()
             .flex()
             .flex_col()
@@ -117,10 +142,51 @@ impl Render for BrowserChat {
             .size_full()
             .bg(rgb(0x17191f))
             .text_color(rgb(0xe5e7eb))
-            .child(div().text_2xl().child("CayenChat WebUI"))
-            .child(div().text_color(rgb(0x9ca3af)).child(DEMO_CHANNEL))
-            .child(div().text_color(rgb(0x9ca3af)).child(status))
-            .children(lines.into_iter().map(|line| div().child(line)))
+            .when(compact, |view| view.gap_1().p_2())
+            .child(div().flex_none().text_2xl().child("CayenChat WebUI"))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(0x9ca3af))
+                    .child(DEMO_CHANNEL),
+            )
+            .child(div().flex_none().text_color(rgb(0x9ca3af)).child(status))
+            .child(
+                list(log, move |index, _, _| {
+                    div()
+                        .w(line_width)
+                        .whitespace_normal()
+                        .child(lines.get(index).cloned().unwrap_or_default())
+                        .into_any_element()
+                })
+                .w_full()
+                .flex_1()
+                .min_h_0(),
+            )
+            .when(!compact, |view| {
+                view.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(0x9ca3af))
+                                .child("IME 確認欄（入力後に Enter を押して確定）"),
+                        )
+                        .child(
+                            div()
+                                .h(px(36.))
+                                .border_1()
+                                .border_color(rgb(0x4b5563))
+                                .rounded_md()
+                                .px_2()
+                                .child(Input::new(&ime_input)),
+                        ),
+                )
+            })
     }
 }
 
@@ -144,6 +210,7 @@ pub fn start() {
     ));
     let app = Application::with_platform(platform).with_assets(());
     let handle = app.run_embedded(|cx: &mut App| {
+        gpui_base::init(cx);
         cx.text_system()
             .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
                 "../assets/IBMPlexSans.ttf"
@@ -155,7 +222,7 @@ pub fn start() {
             .expect("open browser chat window");
         cx.spawn(async move |cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
-            let _ = timer_chat.update(cx, |chat, cx| {
+            timer_chat.update(cx, |chat, cx| {
                 chat.add_demo_message();
                 cx.notify();
             });

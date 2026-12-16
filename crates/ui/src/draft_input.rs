@@ -70,7 +70,11 @@ impl DraftInput {
     ) {
         for key in keys {
             if let std::collections::hash_map::Entry::Vacant(slot) = self.inputs.entry(key) {
-                let input = cx.new(|cx| TextInput::new_live(placeholder, cx));
+                let input = cx.new(|cx| {
+                    let mut input = TextInput::new_live(placeholder, cx);
+                    input.enable_upload_action();
+                    input
+                });
                 cx.subscribe(&input, |_, input, paste: &input::MultilinePaste, cx| {
                     cx.emit(DraftInputEvent::MultilinePaste(
                         input.clone(),
