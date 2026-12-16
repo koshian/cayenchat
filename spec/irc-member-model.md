@@ -5,8 +5,10 @@
 The executable reference model in `formalization/MemberModel.lean` covers one
 connection's channel membership and the `o`/`v` ranks used by the default
 `PREFIX`. Its starting point is the `irc-core` responsibility in
-`spec/architecture.md`, D123 in `spec/decisions.md`, and the existing roster
-behavior recorded in `spec/feature-parity.md` and `spec/development.md`:
+`spec/architecture.md` (especially the roster and published `Event::Names`
+behavior in the member-management section), D123 in `spec/decisions.md`, and
+the existing roster behavior recorded in `spec/feature-parity.md` and
+`spec/development.md`:
 
 - an own JOIN creates a fresh empty channel roster;
 - another member's JOIN adds an unranked member and leaves an already listed
@@ -57,8 +59,16 @@ Lean toolchain itself is pinned to 4.19.0. The Rust production crates and
 product build do not depend on Lean. The comparison test is Linux-only; all
 existing workspace tests remain enabled on every configured platform. In the
 local cached environment, the Lean/Rust comparison took 0.9 seconds; first-time
-elan and Lean downloads took about 14 seconds. CI timing for this revision is
-recorded after its workflow completes.
+elan and Lean downloads took about 14 seconds.
+
+For commit `db2e118f693df88a1b748d5e923257ec656bef61`, the successful Linux CI
+job on [workflow run 49729133783](https://github.com/koshian/cayenchat/actions/runs/49729133783)
+restored the Lean toolchain cache and completed the Lean setup step in about 1
+second. The workspace `Test` step, which includes the Lean/Rust comparison,
+took 4 minutes 46 seconds; CI does not report the comparison test separately,
+so that is an upper bound for its hosted-run time, not a measurement of the
+comparison alone. These timings describe a cache-hit CI run, not a first-time
+Lean installation.
 
 ## First-stage result and next scope
 
