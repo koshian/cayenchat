@@ -1006,8 +1006,50 @@ fn i18n_error(language: Language, key: Key) -> String {
     Localizer::new(language).text(key)
 }
 
+fn start_webui_server(
+    settings: &cayenchat_storage::Experimental,
+    snapshot: cayenchat_webui_server::SnapshotStore,
+) -> Result<cayenchat_webui_server::Server, String> {
+    if settings.webui_port == 0 {
+        return Err("HTTP port must be between 1 and 65535".into());
+    }
+    let allowed_origins =
+        cayenchat_webui_server::parse_proxy_origins(&settings.webui_proxy_origins)?;
+    cayenchat_webui_server::Server::bind(settings.webui_port, snapshot, allowed_origins)
+        .map_err(|error| error.to_string())
+}
+
+fn serve_webui_snapshot_requests(
+    mut requests: cayenchat_webui_server::SnapshotRequests,
+    cx: &mut Context<ChatWindow>,
+) -> Task<()> {
+    cx.spawn(async move |chat, cx| {
+        while let Some(reply) = requests.recv().await {
+            let encoding = chat.update(cx, |chat, cx| {
+                let snapshot = cayenchat_webui_server::Snapshot::from_state(&chat.state);
+                cx.background_spawn(async move { snapshot.encode() })
+            });
+            let snapshot = match encoding {
+                Ok(encoding) => match encoding.await {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(error) => {
+                        log::warn!("WebUI snapshot could not be encoded: {error}");
+                        None
+                    }
+                },
+                Err(_) => None,
+            };
+            let _ = reply.send(snapshot.ok_or(()));
+        }
+    })
+}
+
 struct ChatWindow {
     state: AppState,
+    webui_snapshot: cayenchat_webui_server::SnapshotStore,
+    webui_server: Option<cayenchat_webui_server::Server>,
+    webui_config: Option<(bool, u16, String)>,
+    webui_snapshot_task: Option<Task<()>>,
     /// The logs, views of their own that keep their scroll positions,
     /// selection and rows.
     channel_log: Entity<ChannelLog>,
@@ -1566,6 +1608,46 @@ impl ChatWindow {
         window.os_set_title(&self.window_title());
     }
 
+    pub(crate) fn apply_webui_settings(
+        &mut self,
+        settings: &cayenchat_storage::Experimental,
+        cx: &mut Context<Self>,
+    ) {
+        let config = (
+            settings.webui_enabled,
+            settings.webui_port,
+            settings.webui_proxy_origins.clone(),
+        );
+        if self.webui_config.as_ref() == Some(&config) {
+            return;
+        }
+        self.webui_server = None;
+        self.webui_snapshot_task = None;
+        self.webui_config = Some(config);
+        if settings.webui_enabled {
+            let (snapshot, requests) = cayenchat_webui_server::SnapshotStore::requesting();
+            self.webui_snapshot = snapshot.clone();
+            match start_webui_server(settings, snapshot) {
+                Ok(server) => {
+                    self.webui_server = Some(server);
+                    self.webui_snapshot_task = Some(serve_webui_snapshot_requests(requests, cx));
+                }
+                Err(error) => {
+                    log::warn!("WebUI HTTP service could not start: {error}");
+                    self.webui_snapshot = cayenchat_webui_server::SnapshotStore::default();
+                }
+            }
+        } else {
+            self.webui_snapshot = cayenchat_webui_server::SnapshotStore::default();
+        }
+    }
+
+    pub(crate) fn webui_url(&self) -> Option<String> {
+        self.webui_server
+            .as_ref()
+            .map(|server| format!("http://{}/api/snapshot", server.address()))
+    }
+
     fn with_settings(
         saved: Settings,
         feedback: Option<String>,
@@ -1602,6 +1684,28 @@ impl ChatWindow {
             .filter_map(|profile| network_of(&profile))
             .collect();
         let state = AppState::with_networks(networks);
+        let (webui_snapshot, webui_snapshot_requests) = if saved.experimental.webui_enabled {
+            let (snapshot, requests) = cayenchat_webui_server::SnapshotStore::requesting();
+            (snapshot, Some(requests))
+        } else {
+            (cayenchat_webui_server::SnapshotStore::default(), None)
+        };
+        let webui_config = Some((
+            saved.experimental.webui_enabled,
+            saved.experimental.webui_port,
+            saved.experimental.webui_proxy_origins.clone(),
+        ));
+        let webui_server = if saved.experimental.webui_enabled {
+            match start_webui_server(&saved.experimental, webui_snapshot.clone()) {
+                Ok(server) => Some(server),
+                Err(error) => {
+                    log::warn!("WebUI HTTP service could not start: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut inputs = HashMap::new();
         let placeholder = draft_placeholder(&i18n, saved.send_key);
         for key in std::iter::once(Selection::None)
@@ -1646,8 +1750,17 @@ impl ChatWindow {
         });
         let chat = cx.entity();
         let log_focus = cx.focus_handle();
+        let webui_snapshot_task = if webui_server.is_some() {
+            webui_snapshot_requests.map(|requests| serve_webui_snapshot_requests(requests, cx))
+        } else {
+            None
+        };
         let mut this = Self {
             state,
+            webui_snapshot,
+            webui_server,
+            webui_config,
+            webui_snapshot_task,
             channel_log: cx.new(|cx| ChannelLog::new(&chat, log_focus.clone(), cx)),
             combined_log: cx.new(|cx| CombinedLog::new(&chat, cx)),
             member_list: cx.new(|cx| member_list::MemberList::new(&chat, cx)),

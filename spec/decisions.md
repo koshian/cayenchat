@@ -6569,3 +6569,16 @@ window state、attachment bytes、IRC parser / wire type を含めない。ネ�
 `spec/webui-wasm-research-2026-12-11.md` に記す。共有型の利用に projection は
 必須ではない。現行 GPUI pin では wasm renderer の成立を仮定せず、制約と未検証項目は
 `spec/webui-wasm-research-2026-12-11.md` に従う。
+
+# D127 — ローカル専用 WebUI HTTP 境界 (#1570)
+
+HTTP API は独立した `webui-server` transport crate に置き、既定では停止する。
+有効時も `127.0.0.1` のみで待ち受け、`GET /api/snapshot` だけを提供する。
+認証は設けず、設定画面で同じコンピューター上の他プロセスが会話ログを読める
+ことを知らせる。reverse proxy は利用者が設定した厳密な `http://` または
+`https://` Origin だけを許可する。Host と Origin は同じ endpoint に一致させ、CORS grant
+を返さず、すべての応答に `Cache-Control: no-store` を付ける。
+
+wire projection は `AppState` の表示項目を明示して作り、ホスト設定、credential、
+パス、account metadata、attachment bytes、IRC wire 型を含めない。ネットワーク数、
+会話数、メッセージ数、member 数、文字列長、応答 bytes に上限を設ける。

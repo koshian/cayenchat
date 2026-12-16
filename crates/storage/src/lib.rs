@@ -2289,6 +2289,12 @@ impl ConversationLog {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Experimental {
+    /// Serve the local read-only WebUI API on IPv4 loopback. Off by default.
+    pub webui_enabled: bool,
+    /// Nonzero local HTTP port used by the WebUI API.
+    pub webui_port: u16,
+    /// Exact HTTP origins of explicitly configured reverse proxies, one per line.
+    pub webui_proxy_origins: String,
     pub debug_logging: bool,
     pub stderr_file: Option<PathBuf>,
     /// Wrap Japanese chat text at BudouX phrase boundaries where it fits
@@ -2410,6 +2416,9 @@ impl Experimental {
 impl Default for Experimental {
     fn default() -> Self {
         Self {
+            webui_enabled: false,
+            webui_port: 8080,
+            webui_proxy_origins: String::new(),
             debug_logging: false,
             stderr_file: None,
             auto_phrase: false,
@@ -4276,6 +4285,9 @@ mod tests {
         let mut settings = load_from(&path).unwrap().unwrap();
         assert_eq!(settings.experimental, Experimental::default());
         settings.experimental = Experimental {
+            webui_enabled: true,
+            webui_port: 9001,
+            webui_proxy_origins: "http://proxy.example:8080".into(),
             debug_logging: true,
             stderr_file: Some(directory.path().join("日本語 debug.log")),
             auto_phrase: true,

@@ -70,6 +70,25 @@ it does not depend on a UI or browser transport. Host-specific operations
 (network connection, persistence, credentials, file selection, notifications
 and window/runtime integration) stay in the host layer.
 
+### Local read-only WebUI HTTP service (#1570)
+
+`webui-server` is the GPUI-free transport boundary. It is disabled by default
+and, when enabled, binds only to IPv4 loopback. `GET /api/snapshot` returns an
+explicit projection of display data from `AppState`; it never serializes
+`AppState`, configuration, credentials, paths, account metadata or protocol
+types. The projection is capped at 128 networks, 512 conversations, 2,000
+messages, 2,048 members and 1,024 UTF-8 bytes per display string, and the JSON
+response is capped at 8 MiB. The response uses `Cache-Control: no-store` and
+does not grant CORS access.
+
+Every request must have exactly one `Host` matching the loopback endpoint, or
+an explicitly configured reverse-proxy origin. When `Origin` is present, it
+must match the same endpoint/origin as `Host`; arbitrary values, duplicate
+headers and mismatched pairs are refused. The proxy setting accepts exact
+`http://` or `https://` origins. It does not make the service listen on a non-loopback
+address or provide authentication. Enabling the service warns that other
+processes on the same computer can read the conversation snapshot.
+
 Implementation follows the issue plan: (1) #1597 refines the smallest
 protocol-independent display values as needed and applies them in the desktop
 renderer; (2) #1598 uses those same values and display logic in WebUI. Both
