@@ -414,7 +414,6 @@ impl ChatWindow {
                                 actions: actions.into_any_element(),
                                 error: dialog.pair.error.clone(),
                                 warning: theme.warning.into(),
-                                width: box_width,
                             },
                         )),
                 )

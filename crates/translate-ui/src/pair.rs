@@ -244,11 +244,11 @@ impl TranslatePair {
     pub fn status(&self) -> Option<(TextKey, StatusKind)> {
         match &self.progress {
             Progress::Waiting | Progress::Running(_) => {
-                Some((TextKey("translation_dialog_pending"), StatusKind::Quiet))
+                Some((TextKey("translate_dialog_pending"), StatusKind::Quiet))
             }
             Progress::Failed(failure) => Some((failure.text_key(), StatusKind::Warning)),
             Progress::Idle if self.manual => {
-                Some((TextKey("translation_dialog_manual"), StatusKind::Quiet))
+                Some((TextKey("translate_dialog_manual"), StatusKind::Quiet))
             }
             Progress::Idle => None,
         }
@@ -705,7 +705,7 @@ pub fn system_language() -> Language {
 pub fn choice_text(i18n: &impl TextCatalog, side: Side, choice: Option<Language>) -> String {
     i18n.text(match (choice, side) {
         (Some(language), _) => language_key(language),
-        (None, Side::From) => TextKey("translation_lang_auto"),
+        (None, Side::From) => TextKey("translation_lang_auto_detect"),
         (None, Side::Into) => TextKey("translation_lang_auto_ja_en"),
     })
 }

@@ -48,7 +48,6 @@ pub struct View {
 pub fn render(view: View) -> AnyElement {
     div()
         .id("translate-panel")
-        .id("translate-panel")
         .size_full()
         .flex()
         .flex_col()

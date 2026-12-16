@@ -20,14 +20,12 @@ pub struct View {
     pub actions: AnyElement,
     pub error: Option<String>,
     pub warning: Hsla,
-    pub width: Pixels,
 }
 
 /// Draws the dialog box. The host owns the overlay, focus behavior and
 /// callbacks, including the chat send operation.
 pub fn render(view: View) -> AnyElement {
     div()
-        .w(view.width)
         .flex()
         .flex_col()
         .gap_2()
