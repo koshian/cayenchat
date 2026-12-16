@@ -155,7 +155,81 @@ python3 -m http.server 8765 --directory target/tmp/webui-site
 
 Chromium headless の WebGL2 / SwiftShader で canvas に初期行と2秒後の追加行が描かれる。
 WebGPU が使えない環境では WebGL2 fallback を選ぶ。スクロール、resize、日本語 IME 等の
-ブラウザ固有動作は #1592 で検証する。
+ブラウザ固有動作は次の #1592 の確認結果を参照する。
+
+## 5. #1592 のブラウザ検証 (2026-12-16)
+
+### 確認した表示と修正
+
+- `BrowserChat` は初期行と更新行の両方を `AppState` の同じ conversation から読み、
+  `model::Message` の安全化・整形を通して GPUI に渡す。2 秒後の更新は引き続き
+  `AppState::apply` を使う。#1598 の `cargo test -p cayenchat-webui --locked` はこの
+  初期状態・更新状態の共有を確認する。
+- 高さ 165 px では見出しとログを単純に縦積みすると追加行が領域外に隠れ、スクロールも
+  できなかった。ログを GPUI の可変行高 `List` / `ListState` に置き、残りの高さを使う
+  ようにした。高さ 220 px 未満では余白を縮める。Chrome の狭い viewport では行を折り返し、
+  ログの既定位置は上端、新しいイベントを追加した後は末尾へ移動する。手動スクロールで他の
+  行を読める。
+- フォント初期化は既存の IBM Plex Sans asset 登録を使い続ける。テストした Chrome と
+  Firefox の画面で初期行・更新行の日本語が表示された。これは両ブラウザ・同環境での
+  描画確認であり、他の OS におけるフォント fallback の保証ではない。
+
+### 確認済みの環境と範囲
+
+- Chrome for Testing `155.0.8059.84`、Playwright Core `1.66.0`、Xvfb、SwiftShader。
+  GPUI は WebGPU を使用できないとき WebGL2 に fallback し、初期行と更新行を描画する。
+- Chrome で 800×450 から 380×165 に変更し、行の折り返しとホイールスクロールを確認した。
+  更新行が小さい viewport で表示され、ホイールを上へ動かすと初期行、下へ戻すと更新行を
+  読めた。800×450 に戻したとき両方の行が見える。
+- Firefox ESR `153.6.0` では、Xvfb 上のブラウザを 15 秒待って撮影し、WebGL canvas の
+  接続状態、初期行、更新行と日本語を確認した。Firefox の自動 screenshot オプションは
+  WASM 描画前に撮影して空画面になるため、この確認には通常起動後の Xvfb screenshot を使う。
+  kiosk と 380×165 の Xvfb screen で追加確認したところ、最新行は見えるが行末が右端で切れ、
+  ホイール上移動でも初期行に戻れなかった。この narrow viewport の Firefox 動作は未解決。
+  800×450 からの Firefox 内 viewport resize と IME も未検証。
+
+### 再現手順
+
+`wasm-bindgen-cli` は lockfile と同じ 0.2.128 を使う。ビルド出力は共有
+`$CARGO_TARGET_DIR`、site と一時的な Playwright install は worktree の `target/tmp/` に置く。
+
+```sh
+npm install --prefix target/tmp/pw --offline --no-audit --no-fund --ignore-scripts \
+  https://registry.npmjs.org/playwright-core/-/playwright-core-1.66.0.tgz
+cargo test -p cayenchat-webui --locked
+cargo build --target wasm32-unknown-unknown -p cayenchat-webui --lib --locked
+mkdir -p target/tmp/webui-site/pkg
+cp crates/webui/web/index.html target/tmp/webui-site/index.html
+wasm-bindgen --target web --out-dir target/tmp/webui-site/pkg \
+  "$CARGO_TARGET_DIR/wasm32-unknown-unknown/debug/cayenchat_webui.wasm"
+python3 -m http.server 8765 --directory target/tmp/webui-site
+```
+
+Playwright は次の Chrome を `executablePath` に指定し、以下の起動引数で Xvfb 下に起動する。
+`HOME` をテスト用に切り替える場合も、実行前に Chrome の絶対パスを取得しておく。
+
+```text
+~/.cache/puppeteer/chrome/linux-155.0.8059.84/chrome-linux64/chrome
+--ozone-platform=x11 --use-gl=angle --use-angle=swiftshader
+--enable-unsafe-swiftshader --disable-features=Vulkan
+```
+
+Playwright の page viewport を 800×450 にしてページを開き、4 秒以上待つ。次に
+`page.setViewportSize({width: 380, height: 165})` を呼び、ログ上で
+`page.mouse.wheel(0, -80)` と `page.mouse.wheel(0, 80)` を行う。画面では接続状態、折り返した
+日本語の更新行、スクロールで切り替わる初期行と更新行を確認する。最後に 800×450 に戻し、
+両方の行が表示されることを確認する。
+
+### 未検証と制約
+
+- 現行 BrowserChat にテキスト入力欄はない。maintainer は独立した IBus/Mozc 環境の通常
+  textarea で「にほんご」の変換・確定を確認したが、これは WebUI の IME 動作の証拠ではない。
+  GPUI の Web 入力処理を使う入力欄も既存 WebUI にないため、この issue では WebUI 専用の
+  入力実装を追加せず、日本語 IME composition・確定・focus は未検証とする。既存共通入力部品を
+  WebUI が使う設計になった時点で改めて確認する。
+- Firefox の日本語初期行・更新行の描画は確認済み。正確な viewport resize、wheel 後も固定
+  header が保たれること、Firefox 上の IME は未検証。380×165 では行末 clipping と wheel
+  での上方向移動不可を確認したため、Firefox の narrow viewport は既知の未対応範囲とする。
 
 各実装のレビューでは、該当段階のUIにおける共通型・表示ロジックの使用箇所、初期表示と更新の一致を確認する。WebUIに通信境界を設ける場合はAppState/host専用型を境界へ露出しないこと、公開項目・サイズ上限・無効時に余分な複製がないこと、protocol adapterがIRC型を表示層へ漏らさないことも確認する。配信・Host/Origin検証・認証は親Issueの通信基盤の範囲であり、#1597/#1598 の前提工程にはしない。性能影響があるログ・イベント経路は `spec/performance.md` の比較基準に従う。
 
