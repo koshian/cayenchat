@@ -3408,9 +3408,11 @@ them.
 In Japanese a row is also found by its English wording ("アバター" and
 "avatar" give the same rows). `settings_kit::EnglishSearch::english` puts the
 English counterparts of the shown name and description into the row's keywords;
-`localization::english_of` finds them by reading the bundled `ja.json` and
-`en.json` (Japanese text to English text of the same key, built once), so no
-second list of names exists. English mode adds nothing. Texts that are not a
+`localization::english_of` finds them from the bundled `ja.json` and `en.json`
+(Japanese text to English text of the same key). Settings search shares one
+bundled Japanese localizer across row and page/group keyword generation, so the
+catalogs and reverse lookup are built once. No second list of names exists.
+English mode adds nothing. Texts that are not a
 bundled Japanese catalog text have no counterpart: a formatted text (the font
 size row, which holds a font name) and a catalog edited on disk. Rows drawn by
 `element_item` (no name of their own) are not searchable by what they show,
