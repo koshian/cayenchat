@@ -268,8 +268,9 @@ Firefox の全画面 screenshot や kiosk の画面寸法だけでは page viewp
 - Firefox の実 viewport で resize、wheel、行末を確認済み。確認欄の境界 359 / 360 / 361 px でも
   上下 wheel で初期行と更新行を読めることを確認した。Firefox の IME composition と確定、
   他のブラウザ・OS・IME、他 OS の日本語 font fallback は未検証。高さ 360 px 未満では IME
-  確認欄を隠し、ログ一覧が利用可能な高さを優先する。高さ 110 px では固定見出しの下にログを
-  読める高さが残らず、base と同じ制約がある。
+  確認欄を隠し、ログ一覧が利用可能な高さを優先する。高さ 140 px 未満では見出し、チャンネル名、
+  接続状態を一行に並べる。Chrome for Testing 155.0.8059.84 では実 viewport 380×110 px で
+  初期行を表示し、wheel 操作で更新行を読めることを確認した。
 
 各実装のレビューでは、該当段階のUIにおける共通型・表示ロジックの使用箇所、初期表示と更新の一致を確認する。WebUIに通信境界を設ける場合はAppState/host専用型を境界へ露出しないこと、公開項目・サイズ上限・無効時に余分な複製がないこと、protocol adapterがIRC型を表示層へ漏らさないことも確認する。配信・Host/Origin検証・認証は親Issueの通信基盤の範囲であり、#1597/#1598 の前提工程にはしない。性能影響があるログ・イベント経路は `spec/performance.md` の比較基準に従う。
 
