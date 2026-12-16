@@ -649,3 +649,389 @@ mod tests {
         assert!(summary(&table, "#a", "me").unwrap().truncated);
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod formal_model_tests {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    #[derive(Clone)]
+    enum Event {
+        Join(String),
+        MemberJoin(String, String),
+        Names(String, Vec<(String, String)>),
+        NamesEnd(String),
+        Part(String, String),
+        Kick(String, String),
+        Leave(String),
+        Quit(String),
+        Nick(String, String),
+        Mode(String, String, String),
+    }
+
+    impl Event {
+        fn assert_wire_field(field: &str) {
+            assert!(
+                !field
+                    .chars()
+                    .any(|ch| matches!(ch, '|' | ',' | ':' | ' ' | '\r' | '\n' | '\0')),
+                "formal model test field contains a reserved delimiter"
+            );
+        }
+
+        fn line(&self) -> String {
+            match self {
+                Self::Join(channel) => {
+                    Self::assert_wire_field(channel);
+                    format!("join|{channel}")
+                }
+                Self::MemberJoin(channel, nick) => {
+                    Self::assert_wire_field(channel);
+                    Self::assert_wire_field(nick);
+                    format!("member-join|{channel}|{nick}")
+                }
+                Self::Names(channel, members) => {
+                    Self::assert_wire_field(channel);
+                    for (nick, ranks) in members {
+                        Self::assert_wire_field(nick);
+                        assert!(ranks.chars().all(|ch| matches!(ch, 'o' | 'v')));
+                    }
+                    format!(
+                        "names|{channel}|{}",
+                        members
+                            .iter()
+                            .map(|(nick, ranks)| format!("{nick}:{ranks}"))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )
+                }
+                Self::NamesEnd(channel) | Self::Leave(channel) => {
+                    Self::assert_wire_field(channel);
+                    format!(
+                        "{}|{channel}",
+                        if matches!(self, Self::Leave(_)) {
+                            "leave"
+                        } else {
+                            "names-end"
+                        }
+                    )
+                }
+                Self::Part(channel, nick) | Self::Kick(channel, nick) => {
+                    Self::assert_wire_field(channel);
+                    Self::assert_wire_field(nick);
+                    format!(
+                        "{}|{channel}|{nick}",
+                        if matches!(self, Self::Part(_, _)) {
+                            "part"
+                        } else {
+                            "kick"
+                        }
+                    )
+                }
+                Self::Quit(nick) => {
+                    Self::assert_wire_field(nick);
+                    format!("quit|{nick}")
+                }
+                Self::Nick(old, new) => {
+                    Self::assert_wire_field(old);
+                    Self::assert_wire_field(new);
+                    format!("nick|{old}|{new}")
+                }
+                Self::Mode(channel, nick, mode) => {
+                    Self::assert_wire_field(channel);
+                    Self::assert_wire_field(nick);
+                    assert!(matches!(mode.as_str(), "+o" | "-o" | "+v" | "-v"));
+                    format!("mode|{channel}|{nick}|{mode}")
+                }
+            }
+        }
+
+        fn apply(&self, table: &mut MemberTable) -> Option<String> {
+            let mut public_observation = None;
+            match self {
+                Self::Join(channel) => table.own_join(channel),
+                Self::MemberJoin(channel, nick) => {
+                    table.join(channel, nick);
+                }
+                Self::Names(channel, members) => {
+                    let prefixes = Prefixes::default();
+                    let entries = members
+                        .iter()
+                        .map(|(nick, ranks)| {
+                            let op = ranks.contains('o');
+                            let voice = ranks.contains('v');
+                            match (op, voice) {
+                                (true, true) => format!("@+{nick}"),
+                                (true, false) => format!("@{nick}"),
+                                (false, true) => format!("+{nick}"),
+                                (false, false) => nick.clone(),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    table.names_reply(channel, &entries, &prefixes);
+                }
+                Self::NamesEnd(channel) => {
+                    public_observation =
+                        table
+                            .names_end(channel, &Prefixes::default())
+                            .map(|members| {
+                                let mut observations = members;
+                                observations.sort_by_key(|member| member.nickname.clone());
+                                let observations: Vec<_> = observations
+                                    .iter()
+                                    .map(|member| {
+                                        format!(
+                                            "{}:{}:{}",
+                                            member.nickname,
+                                            member
+                                                .symbol
+                                                .map(|symbol| symbol.to_string())
+                                                .unwrap_or_default(),
+                                            u8::from(member.operator)
+                                        )
+                                    })
+                                    .collect();
+                                observations.join(",")
+                            });
+                }
+                Self::Part(channel, nick) => {
+                    table.part(channel, nick);
+                }
+                Self::Kick(channel, nick) => {
+                    table.part(channel, nick);
+                }
+                Self::Leave(channel) => table.forget_channel(channel),
+                Self::Quit(nick) => {
+                    table.quit(nick);
+                }
+                Self::Nick(old, new) => {
+                    table.rename(old, new);
+                }
+                Self::Mode(channel, nick, mode) => {
+                    let (granted, letter) = (mode.starts_with('+'), mode.chars().nth(1).unwrap());
+                    table.mode(
+                        channel,
+                        &[ModeChange {
+                            granted,
+                            letter,
+                            argument: Some(nick.clone()),
+                        }],
+                        &Prefixes::default(),
+                    );
+                }
+            }
+            public_observation
+        }
+    }
+
+    fn actual_snapshot(table: &MemberTable) -> String {
+        let mut channels: Vec<_> = table.channels.values().collect();
+        channels.sort_by_key(|channel| channel.name.clone());
+        channels
+            .into_iter()
+            .map(|channel| {
+                let mut members: Vec<_> = channel.members.values().collect();
+                members.sort_by_key(|member| member.nickname.clone());
+                let members = members
+                    .into_iter()
+                    .map(|member| {
+                        let mut ranks = String::new();
+                        if member.ranks.test_holds('o') {
+                            ranks.push('o');
+                        }
+                        if member.ranks.test_holds('v') {
+                            ranks.push('v');
+                        }
+                        format!("{ranks}:{}", member.nickname)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("{}|{members}", channel.name)
+            })
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    fn observations_match(expected: &str, actual: &str) -> bool {
+        expected == actual
+    }
+
+    fn observation_diagnostic(expected: &str, actual: &str, case: usize, event: usize) -> String {
+        let expected_lines: Vec<_> = expected.lines().collect();
+        let actual_lines: Vec<_> = actual.lines().collect();
+        let first_line = event * 4;
+        let expected_event = (first_line..first_line + 4)
+            .map(|line| expected_lines.get(line).copied().unwrap_or("<missing>"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let actual_event = (first_line..first_line + 4)
+            .map(|line| actual_lines.get(line).copied().unwrap_or("<missing>"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "member model mismatch in case {case}, event {event} (expected {} observations, actual {} observations)\nexpected observation:\n{expected_event}\nactual observation:\n{actual_event}",
+            expected_lines.len() / 4,
+            actual_lines.len() / 4
+        )
+    }
+
+    fn generated_sequences() -> Vec<Vec<Event>> {
+        let mut cases = vec![
+            vec![
+                Event::Join("#a".into()),
+                Event::Names(
+                    "#a".into(),
+                    vec![("alice".into(), "ov".into()), ("bob".into(), "".into())],
+                ),
+                Event::NamesEnd("#a".into()),
+                Event::Nick("alice".into(), "carol".into()),
+                Event::MemberJoin("#a".into(), "alice".into()),
+                Event::MemberJoin("#a".into(), "dave".into()),
+                Event::Mode("#a".into(), "carol".into(), "-o".into()),
+                Event::Part("#a".into(), "bob".into()),
+                Event::Kick("#a".into(), "carol".into()),
+                Event::Leave("#a".into()),
+                Event::Join("#a".into()),
+            ],
+            vec![
+                Event::Join("#a".into()),
+                Event::Names(
+                    "#a".into(),
+                    vec![("n^".into(), "o".into()), ("nz".into(), "v".into())],
+                ),
+                Event::NamesEnd("#a".into()),
+            ],
+        ];
+        // A tiny fixed-seed generator keeps failures repeatable without an
+        // additional random-number dependency.
+        let mut seed = 0x1617_2026_u64;
+        for _ in 0..64 {
+            let mut sequence = vec![Event::Join("#a".into()), Event::Join("#b".into())];
+            for _ in 0..40 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let nick = ["alice", "bob", "carol"][(seed as usize >> 8) % 3];
+                let other = ["alice", "bob", "carol"][(seed as usize >> 16) % 3];
+                let channel = ["#a", "#b"][(seed as usize >> 24) % 2];
+                sequence.push(match seed % 10 {
+                    0 => Event::Join(channel.into()),
+                    1 => Event::MemberJoin(channel.into(), nick.into()),
+                    2 => Event::Names(
+                        channel.into(),
+                        vec![(
+                            nick.into(),
+                            ["", "o", "v", "ov"][(seed as usize >> 32) % 4].into(),
+                        )],
+                    ),
+                    3 => Event::NamesEnd(channel.into()),
+                    4 => Event::Part(channel.into(), nick.into()),
+                    5 => Event::Kick(channel.into(), nick.into()),
+                    6 => Event::Leave(channel.into()),
+                    7 => Event::Quit(nick.into()),
+                    8 => Event::Nick(nick.into(), other.into()),
+                    _ => Event::Mode(
+                        channel.into(),
+                        nick.into(),
+                        ["+o", "-o", "+v", "-v"][(seed as usize >> 40) % 4].into(),
+                    ),
+                });
+            }
+            cases.push(sequence);
+        }
+        cases
+    }
+
+    #[test]
+    fn lean_reference_model_matches_member_table_for_fixed_seed_sequences() {
+        let mut input = String::new();
+        let mut actual = String::new();
+        let mut checked_events = Vec::new();
+        let mut case_ranges = Vec::new();
+        for sequence in generated_sequences() {
+            let case_start = checked_events.len();
+            input.push_str("reset\n");
+            let mut table = MemberTable::default();
+            for event in sequence {
+                input.push_str(&event.line());
+                input.push('\n');
+                checked_events.push(event.line());
+                let public = event.apply(&mut table).unwrap_or_else(|| "-".into());
+                input.push_str("check\n");
+                actual.push_str("--snapshot--\n");
+                actual.push_str(&actual_snapshot(&table));
+                actual.push_str("\n--public--\n");
+                actual.push_str(&public);
+                actual.push('\n');
+            }
+            case_ranges.push((case_start, checked_events.len()));
+        }
+        let mut child = Command::new("lean")
+            .args(["--run", "MemberModel.lean"])
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../formalization"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Lean 4 must be installed from formalization/lean-toolchain");
+        let mut stdin = child.stdin.take().unwrap();
+        let input_bytes = input.into_bytes();
+        let writer = std::thread::spawn(move || stdin.write_all(&input_bytes));
+        let output = child.wait_with_output().unwrap();
+        let write_result = writer.join().expect("Lean stdin writer thread panicked");
+        assert!(
+            output.status.success() && write_result.is_ok(),
+            "Lean model failed (status: {}, stdin write: {:?})\ninput events:\n{}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            write_result,
+            checked_events.join("\n"),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected = String::from_utf8_lossy(&output.stdout).into_owned();
+        if !observations_match(&expected, &actual) {
+            let expected_lines: Vec<_> = expected.lines().collect();
+            let actual_lines: Vec<_> = actual.lines().collect();
+            let mismatch = expected_lines
+                .iter()
+                .zip(&actual_lines)
+                .enumerate()
+                .find(|(_, (expected, actual))| expected != actual)
+                .map(|(line, _)| line / 4)
+                .unwrap_or_else(|| expected_lines.len().min(actual_lines.len()) / 4);
+            let (case_index, (start, end)) = case_ranges
+                .iter()
+                .enumerate()
+                .find(|(_, (start, end))| (*start..*end).contains(&mismatch))
+                .unwrap_or_else(|| (case_ranges.len() - 1, case_ranges.last().unwrap()));
+            let commands = checked_events[*start..*end].join("\n");
+            panic!(
+                "{} (seed 0x1617_2026)\ninput events:\n{commands}",
+                observation_diagnostic(&expected, &actual, case_index, mismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn comparison_rejects_an_intentional_difference() {
+        let expected = "--snapshot--\n#a|o:alice\n--public--\nalice:@:1\n";
+        let actual = "--snapshot--\n#a|o:alice\n--public--\nalice:@:0\n";
+        assert!(!observations_match(expected, actual));
+        let diagnostic = observation_diagnostic(expected, actual, 0, 0);
+        assert!(diagnostic.contains("case 0, event 0"));
+        assert!(diagnostic.contains("alice:@:1"));
+        assert!(diagnostic.contains("alice:@:0"));
+
+        let missing = observation_diagnostic(expected, "", 0, 0);
+        assert!(missing.contains("expected 1 observations, actual 0 observations"));
+        assert!(missing.contains("<missing>"));
+    }
+
+    #[test]
+    #[should_panic(expected = "formal model test field contains a reserved delimiter")]
+    fn event_codec_rejects_reserved_delimiters() {
+        Event::MemberJoin("#a".into(), "x|y".into()).line();
+    }
+}

@@ -944,7 +944,9 @@ The worker keeps who is in each joined channel itself (#1463): a
 roles (`Ranks`, one bit per mode letter, so a NICK carries it over). Every line that changes a list is reported as a delta event
 (`MemberJoined`, `MemberLeft` for PART, KICK and QUIT, `MemberRenamed`,
 `MemberRole`); the whole list is published only at the end of a NAMES reply
-(`Event::Names`). Our own JOIN starts an empty table and our own PART or KICK
+(`Event::Names`, from `MemberTable::names_end`); the reply contains the members
+that the application receives, not merely the table's completion flag. Our own
+JOIN starts an empty table and our own PART or KICK
 drops it with everything the stay had left in the presence index, so a rejoin
 mixes in nothing old. The table holds at most 2,000 channels, 50,000 members
 per channel and 100,000 in all, and charges 128 bytes plus the nickname twice
