@@ -189,6 +189,8 @@ pub fn set_localizer(i18n: &Localizer, cx: &mut App) {
 pub struct AboutWindow {
     info: BuildInfo,
     i18n: Localizer,
+    /// The OS information shown in the details box and used by "Copy Info".
+    system_os: Option<String>,
     focus: FocusHandle,
     /// One selection participant for each row's value, with its redraw
     /// subscription.
@@ -196,12 +198,14 @@ pub struct AboutWindow {
     /// The press of "Copy Info" being handled: reading the system, then the
     /// "Copied" time. A new press drops (cancels) the one before.
     copying: Option<Task<()>>,
+    /// Loads the OS information shown in the details box off the UI thread.
+    loading_os: Option<Task<()>>,
     /// Whether the button reads "Copied".
     copied: bool,
 }
 
 impl AboutWindow {
-    fn new(info: BuildInfo, i18n: Localizer, window: &mut Window, cx: &mut App) -> Self {
+    fn new(info: BuildInfo, i18n: Localizer, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         // Moving the mouse alone redraws nothing, so the window asks for it to
@@ -215,14 +219,26 @@ impl AboutWindow {
                 (selection, redraw)
             })
             .collect();
-        Self {
+        let mut this = Self {
             info,
             i18n,
+            system_os: None,
             focus,
             selections,
             copying: None,
+            loading_os: None,
             copied: false,
-        }
+        };
+        let os = cx.background_spawn(async { system_info::os_version() });
+        this.loading_os = Some(cx.spawn(async move |this, cx| {
+            let os = os.await;
+            let _ = this.update(cx, |this, cx| {
+                this.system_os = Some(os);
+                this.loading_os = None;
+                cx.notify();
+            });
+        }));
+        this
     }
 
     /// "Copy Info": the rows and the system details on the clipboard, then
@@ -236,12 +252,14 @@ impl AboutWindow {
             let os = os.await;
             let copied = this.update(cx, |this, cx| {
                 let system = SystemDetails {
-                    os,
+                    os: os.clone(),
                     architecture: std::env::consts::ARCH,
                     display,
                 };
                 let text = report(&rows(&this.info, &this.i18n), &system, &this.i18n);
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
+                this.system_os = Some(os);
+                this.loading_os = None;
                 this.copied = true;
                 cx.notify();
             });
@@ -284,7 +302,7 @@ impl Render for AboutWindow {
         // a word of it. The selection is the window's one, so a drag can
         // still go on into the next value.
         let rows = rows(&self.info, &self.i18n);
-        let details = div().flex().flex_col().gap_1().children(
+        let mut details = div().flex().flex_col().gap_1().children(
             rows.into_iter().zip(&self.selections).enumerate().map(
                 |(index, ((label, value), (selection, _)))| {
                     // `min_w_0` lets a value too long for a narrow window
@@ -314,6 +332,22 @@ impl Render for AboutWindow {
                 },
             ),
         );
+        if let Some(os) = &self.system_os {
+            let os_row = div()
+                .flex()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(90.))
+                        .flex_shrink_0()
+                        .text_color(theme.text_secondary)
+                        .child(self.i18n.text(Key::AboutOs)),
+                )
+                .child(div().flex_1().min_w_0().child(os.clone()));
+            #[cfg(test)]
+            let os_row = os_row.debug_selector(|| "about-os-version".into());
+            details = details.child(os_row);
+        }
         let copy_label = self.i18n.text(if self.copied {
             Key::AboutCopied
         } else {
@@ -455,6 +489,13 @@ mod tests {
                 !label.starts_with("about_") && !value.starts_with("about_")
             }));
         }
+    }
+
+    #[gpui::test]
+    fn the_os_version_is_shown_in_the_details(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = open_window(info(None, BuildKind::Release), cx);
+        assert!(cx.debug_bounds("about-os-version").is_some());
+        assert!(!crate::system_info::os_version().is_empty());
     }
 
     #[test]

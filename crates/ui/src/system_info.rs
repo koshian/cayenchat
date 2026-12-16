@@ -79,11 +79,7 @@ mod platform {
             .find_map(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| super::os_release_name(&text));
         let kernel = kernel();
-        match (distribution, kernel) {
-            (Some(distribution), Some(kernel)) => format!("{distribution}, {kernel}"),
-            (Some(only), None) | (None, Some(only)) => only,
-            (None, None) => std::env::consts::OS.to_owned(),
-        }
+        super::join_os_kernel(distribution, kernel)
     }
 
     fn kernel() -> Option<String> {
@@ -229,6 +225,15 @@ mod platform {
     }
 }
 
+fn join_os_kernel(distribution: Option<String>, kernel: Option<String>) -> String {
+    match (distribution, kernel) {
+        (Some(distribution), Some(kernel)) if distribution == kernel => distribution,
+        (Some(distribution), Some(kernel)) => format!("{distribution}, {kernel}"),
+        (Some(only), None) | (None, Some(only)) => only,
+        (None, None) => std::env::consts::OS.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::os_release_name;
@@ -259,5 +264,21 @@ mod tests {
         );
         let long = format!("PRETTY_NAME={}", "a".repeat(500));
         assert_eq!(os_release_name(&long).unwrap().chars().count(), 100);
+    }
+
+    #[test]
+    fn equal_os_and_kernel_versions_are_not_repeated() {
+        let os = "FreeBSD 15.1-RELEASE-p8";
+        assert_eq!(
+            super::join_os_kernel(Some(os.to_owned()), Some(os.to_owned())),
+            os
+        );
+        assert_eq!(
+            super::join_os_kernel(
+                Some("FreeBSD 15.1-RELEASE-p8".to_owned()),
+                Some("FreeBSD 15.1-RELEASE".to_owned()),
+            ),
+            "FreeBSD 15.1-RELEASE-p8, FreeBSD 15.1-RELEASE"
+        );
     }
 }
