@@ -32,11 +32,20 @@ Reusable GPUI components used by CayenChat and Cayenslate live in
 `cayenchat-ui-common` (`crates/ui-common`), separate from the chat application
 crate. The crate is GPL-3.0-only, like `ui`, and must not depend on chat, IRC,
 upload, storage, or credential code. It owns generic dialog components, theme
-tokens, locale catalogs, input selection and wrapping algorithms, list
-navigation, and pane splitters. Product adapters provide settings-backed
-language choices, locale paths, native theme integration, and input host
-behavior. CayenChat uses these shared types and algorithms while retaining its
-typed message keys and chat-specific editor hooks.
+tokens, locale catalogs, the reusable `TextInput` and its editing, selection,
+wrapping and IME behavior, list navigation, and pane splitters. Product adapters
+provide settings-backed language choices, locale paths, native theme
+integration, and product-specific `TextInput` hooks. The host supplies paste
+policy callbacks, nickname-completion ranges, explicit per-input upload-menu
+availability, menu labels and native settings-field appearance at render time.
+CayenChat retains its typed message keys and chat-specific editor behavior,
+including nickname completion, attachment handling, multiline-paste
+confirmation and URL shortening. The shared editor only cycles host-provided
+completion candidates and runs an upload action when the host enables it for
+that input. Completion ranges are UTF-8 byte ranges into the current input and
+must end at its caret; the shared editor validates them before editing. It
+normalizes supplied candidates using the input's line-break rules and cycles
+the normalized candidates over the range actually inserted.
 
 Each product supplies its own bundled English and Japanese catalogs to the
 shared loader and reverse lookup. Locale directories are tried in order until
@@ -331,14 +340,15 @@ bar, which only reacts to Alt pressed alone.
 
 The same keys apply to the Kit's `Input` (key context `Input`: the settings
 window's fields, the dropdowns' search boxes), on macOS always and on Linux and
-FreeBSD under the Emacs theme only (#622). The tables live once in `input.rs`
-(`MACOS_KEYS`, `GTK_EMACS_KEYS`) and are mapped to `TextInput`'s actions and to
-the Kit's, so they cannot drift apart. They are bound after the Kit's own keys,
-which `settings_theme::sync_kit` records and `rebind_kit_keys` restores when the
-shortcuts are rebound (that clears the keymap). The Kit has no counterpart for
-Ctrl+Shift+B/F (select one character, not exported by `gpui-component`), Ctrl+U
-(delete the whole line) and Alt+\\ / Alt+Space (whitespace); those stay unbound
-in the Kit's input.
+FreeBSD under the Emacs theme only (#622). The tables live once in
+`ui-common/src/input/text_input.rs` (`MACOS_KEYS`, `GTK_EMACS_KEYS`) and are
+mapped to `TextInput`'s actions and to the Kit's through the shared
+`bind_edit_table`, so they cannot drift apart. They are bound after the Kit's
+own keys, which `settings_theme::sync_kit` records and `rebind_kit_keys`
+restores when the shortcuts are rebound (that clears the keymap). The Kit has
+no counterpart for Ctrl+Shift+B/F (select one character, not exported by
+`gpui-component`), Ctrl+U (delete the whole line) and Alt+\\ / Alt+Space
+(whitespace); those stay unbound in the Kit's input.
 
 Source: [GTK 3 Emacs key theme](https://gitlab.gnome.org/GNOME/gtk/-/blob/gtk-3-24/gtk/gtk-keys.css.emacs).
 

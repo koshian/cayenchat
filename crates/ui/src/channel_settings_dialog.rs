@@ -324,7 +324,7 @@ impl LookFields {
     fn new(look: Option<&ChannelLook>, i18n: &Localizer, cx: &mut App) -> Self {
         let unset = i18n.text(Key::ChannelLookUnset);
         let field = |value: String, cx: &mut App| {
-            cx.new(|cx| TextInput::new_settings_field(&unset, &value, false, cx))
+            cx.new(|cx| crate::input::settings_field(&unset, &value, false, cx))
         };
         let look = look.cloned().unwrap_or_default();
         let color = |value: Option<String>| value.unwrap_or_default();

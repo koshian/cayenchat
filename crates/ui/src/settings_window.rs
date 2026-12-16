@@ -154,7 +154,7 @@ impl SettingsForm {
         let empty = ServerProfile::default();
         let profile = values.selected_profile().unwrap_or(&empty);
         let field = |placeholder: &str, value: &str, secret: bool, cx: &mut App| {
-            cx.new(|cx| TextInput::new_settings_field(placeholder, value, secret, cx))
+            cx.new(|cx| crate::input::settings_field(placeholder, value, secret, cx))
         };
         let form = Self {
             custom_host: field(
@@ -1623,10 +1623,10 @@ impl SettingsWindow {
         settings_theme::refresh(cx);
         let settings = SettingsForm::new(values, &i18n, cx);
         let upload_token = cx.new(|cx| {
-            TextInput::new_settings_field(&i18n.text(Key::ImageTokenPlaceholder), "", true, cx)
+            crate::input::settings_field(&i18n.text(Key::ImageTokenPlaceholder), "", true, cx)
         });
         let translation_key = cx.new(|cx| {
-            TextInput::new_settings_field(
+            crate::input::settings_field(
                 &i18n.text(Key::TranslationServerKeyPlaceholder),
                 "",
                 true,
@@ -3674,7 +3674,7 @@ impl SettingsWindow {
     }
 
     fn auto_join_row(&self, name: &str, enabled: bool, cx: &mut Context<Self>) -> AutoJoinRow {
-        let input = cx.new(|cx| TextInput::new_settings_field("#channel", name, false, cx));
+        let input = cx.new(|cx| crate::input::settings_field("#channel", name, false, cx));
         let _subscription = cx.observe(&input, |this, _, cx| this.sync_auto_join(cx));
         AutoJoinRow {
             name: input,
