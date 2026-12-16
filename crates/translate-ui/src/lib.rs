@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Shared translation presentation and interaction state for GPUI front ends.
 
+pub mod dialog;
 pub mod effect;
 pub mod pair;
+pub mod panel;
 pub mod state;
 
 pub use pair::{

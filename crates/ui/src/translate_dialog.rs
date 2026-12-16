@@ -312,8 +312,8 @@ impl ChatWindow {
             (
                 i18n.text_named(key.0),
                 match kind {
-                    StatusKind::Quiet => theme.time,
-                    StatusKind::Warning => theme.warning,
+                    StatusKind::Quiet => theme.time.into(),
+                    StatusKind::Warning => theme.warning.into(),
                 },
             )
         });
@@ -360,6 +360,11 @@ impl ChatWindow {
             |this: &mut Self, window, cx| this.cancel_translate_dialog(window, cx),
             cx,
         );
+        let actions = div().flex().justify_end().child(
+            button_order::row(div().flex().gap_2())
+                .child(confirm.into_any_element())
+                .child(cancel.into_any_element()),
+        );
         Some(
             dialog::overlay("translate-dialog", &theme)
                 .key_context("TranslateDialog")
@@ -393,60 +398,25 @@ impl ChatWindow {
                     dialog::dialog_box(&theme)
                         .debug_selector(|| "translate-dialog-box".into())
                         .w(box_width)
-                        .child(
-                            div()
-                                .font_weight(FontWeight::BOLD)
-                                .child(i18n.text(Key::TranslateDialogTitle)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(i18n.text(Key::TranslateDialogFrom))
-                                .child(from_button)
-                                .child(i18n.text(Key::TranslateDialogTo))
-                                .child(into_button),
-                        )
-                        .child(i18n.text(Key::TranslateDialogOriginal))
-                        .child(dialog.pair.source.clone())
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap_2()
-                                        .child(i18n.text(Key::TranslateDialogTranslation))
-                                        .when_some(status, |d, (status, color)| {
-                                            d.child(
-                                                div()
-                                                    .id("translate-dialog-status")
-                                                    .text_color(color)
-                                                    .child(status),
-                                            )
-                                        }),
-                                )
-                                .child(again),
-                        )
-                        .child(dialog.pair.translated.clone())
-                        .when_some(dialog.pair.error.clone(), |d, error| {
-                            d.child(div().text_color(theme.warning).child(error))
-                        })
-                        // The pair sits at the right edge; the OS decides
-                        // the order inside it (#1167).
-                        .child(
-                            div().flex().justify_end().child(
-                                button_order::row(div().flex().gap_2())
-                                    .child(confirm)
-                                    .child(cancel),
-                            ),
-                        ),
+                        .child(cayenchat_translate_ui::dialog::render(
+                            cayenchat_translate_ui::dialog::View {
+                                title: i18n.text(Key::TranslateDialogTitle),
+                                from_label: i18n.text(Key::TranslateDialogFrom),
+                                to_label: i18n.text(Key::TranslateDialogTo),
+                                original_label: i18n.text(Key::TranslateDialogOriginal),
+                                translation_label: i18n.text(Key::TranslateDialogTranslation),
+                                from_button: from_button.into_any_element(),
+                                into_button: into_button.into_any_element(),
+                                source: dialog.pair.source.clone().into_any_element(),
+                                translated: dialog.pair.translated.clone().into_any_element(),
+                                status,
+                                again: again.into_any_element(),
+                                actions: actions.into_any_element(),
+                                error: dialog.pair.error.clone(),
+                                warning: theme.warning.into(),
+                                width: box_width,
+                            },
+                        )),
                 )
                 .into_any_element(),
         )

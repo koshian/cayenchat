@@ -284,8 +284,8 @@ impl Render for TranslatePanel {
             (
                 i18n.text_named(key.0),
                 match kind {
-                    StatusKind::Quiet => theme.time,
-                    StatusKind::Warning => theme.warning,
+                    StatusKind::Quiet => theme.time.into(),
+                    StatusKind::Warning => theme.warning.into(),
                 },
             )
         });
@@ -364,8 +364,23 @@ impl Render for TranslatePanel {
             cx,
         )
         .when(!self.can_copy_and_close(cx), |button| button.opacity(0.5));
+        let missing = missing.map(|key| {
+            (
+                i18n.text(key),
+                (key == Key::TranslationErrorNoModel)
+                    .then(|| i18n.text(Key::TranslatePanelNoModelHint)),
+            )
+        });
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            .gap_2()
+            .child(again)
+            .child(copy)
+            .child(copy_close)
+            .into_any_element();
         let content = div()
-            .id("translate-panel")
             .key_context("TranslatePanel")
             .on_action(cx.listener(|this, _: &FocusNextField, window, cx| {
                 this.step_focus(true, window, cx);
@@ -375,8 +390,6 @@ impl Render for TranslatePanel {
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let key = event.keystroke.key.as_str();
-                // An open language list takes the arrow keys, and Escape
-                // closes it.
                 if translate_pair::picker_key(this, key, cx)
                     || (key == "escape" && translate_pair::close_picker(this, cx))
                 {
@@ -386,82 +399,25 @@ impl Render for TranslatePanel {
                     cx.stop_propagation();
                 }
             }))
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .bg(theme.window)
-            .text_color(theme.text)
-            .when_some(missing, |d, key| {
-                d.child(
-                    div()
-                        .id("translate-panel-missing")
-                        .text_color(theme.warning)
-                        .child(i18n.text(key))
-                        .when(key == Key::TranslationErrorNoModel, |d| {
-                            d.child(format!(" {}", i18n.text(Key::TranslatePanelNoModelHint)))
-                        }),
-                )
-            })
-            // Each heading carries the language choice of its side, so the
-            // fields need no "from" / "into" labels.
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(i18n.text(Key::TranslateDialogOriginal))
-                    .child(from_button),
-            )
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h(px(80.))
-                    .child(self.pair.source.clone())
-                    .children(highlight),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(i18n.text(Key::TranslateDialogTranslation))
-                    .child(into_button)
-                    .children(model_button)
-                    .when_some(status, |d, (status, color)| {
-                        d.child(
-                            div()
-                                .id("translate-panel-status")
-                                .min_w_0()
-                                .max_w_full()
-                                .text_color(color)
-                                .child(status),
-                        )
-                    })
-                    // At the right end of the translation heading.
-                    .child(div().ml_auto().child(swap)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(80.))
-                    .child(self.pair.translated.clone()),
-            )
-            // The actions are one row under the translation, at the right.
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap_2()
-                    .child(again)
-                    .child(copy)
-                    .child(copy_close),
-            );
+            .child(cayenchat_translate_ui::panel::render(
+                cayenchat_translate_ui::panel::View {
+                    original_label: i18n.text(Key::TranslateDialogOriginal),
+                    translation_label: i18n.text(Key::TranslateDialogTranslation),
+                    missing,
+                    source: self.pair.source.clone().into_any_element(),
+                    source_overlay: highlight.map(IntoElement::into_any_element),
+                    translated: self.pair.translated.clone().into_any_element(),
+                    from_button: from_button.into_any_element(),
+                    into_button: into_button.into_any_element(),
+                    model_button: model_button.map(IntoElement::into_any_element),
+                    status,
+                    swap: swap.into_any_element(),
+                    actions,
+                    window: theme.window.into(),
+                    text: theme.text.into(),
+                    warning: theme.warning.into(),
+                },
+            ));
         crate::decorations::window_frame(window, cx, i18n.text(Key::TranslatePanelTitle), content)
     }
 }
