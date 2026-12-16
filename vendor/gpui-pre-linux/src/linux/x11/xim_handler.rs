@@ -542,6 +542,7 @@ impl XimHandler {
             .input_contexts
             .get(&self.ic_id)
             .is_none_or(|state| state.field.is_none())
+            && !self.field_contexts.contains_key(&field)
         {
             let state = self.input_contexts.entry(self.ic_id).or_default();
             state.field = Some(field);
@@ -596,6 +597,18 @@ impl XimHandler {
                 return Err(restart_connection_error());
             };
             if next_ic != self.ic_id {
+                if self
+                    .input_contexts
+                    .get(&self.ic_id)
+                    .is_none_or(|state| state.field.is_none())
+                    && self.spare_ic_id.is_none()
+                {
+                    // The active context is an unassigned spare left by a
+                    // reset. Keep it available while returning to a field
+                    // that already has its own context.
+                    self.spare_ic_id = Some(self.ic_id);
+                    self.spare_focus_window = self.window;
+                }
                 client.unset_focus(self.im_id, self.ic_id)?;
                 self.ic_id = next_ic;
                 client.set_ic_values(
@@ -1864,6 +1877,65 @@ mod tests {
             .select_input_context(&mut client, target(42, 3))
             .unwrap();
         assert_eq!(handler.ic_id, 12);
+        assert!(!client.sent.borrow().contains(&"CreateIc"));
+    }
+
+    #[test]
+    fn returning_to_a_registered_field_reuses_it_and_keeps_the_unassigned_spare() {
+        let mut client = Recording::default();
+        let mut handler = ready_handler(&mut client);
+        handler.connected = true;
+        handler.ic_id = 12;
+        handler.window = 42;
+        handler.focused = true;
+        let search = InputField {
+            window: 42,
+            focus_id: gpui::FocusId::default(),
+        };
+        let draft = InputField {
+            window: 43,
+            focus_id: gpui::FocusId::default(),
+        };
+        handler.input_contexts.insert(
+            12,
+            InputContextState {
+                field: Some(search),
+                ..InputContextState::default()
+            },
+        );
+        handler.field_contexts.insert(search, 12);
+        handler.input_contexts.insert(
+            13,
+            InputContextState {
+                field: Some(draft),
+                preedit_text: "active".into(),
+                ..InputContextState::default()
+            },
+        );
+        handler.field_contexts.insert(draft, 13);
+        handler.ic_id = 13;
+        handler.prepare_spare_input_context(&mut client).unwrap();
+        ClientHandler::<Recording>::handle_create_ic(&mut handler, &mut client, 1, 14).unwrap();
+        handler.restart_input_context(&mut client).unwrap();
+        assert_eq!(handler.ic_id, 14);
+        assert!(handler.input_contexts[&14].field.is_none());
+        assert_eq!(handler.field_contexts.get(&search), Some(&12));
+
+        client.sent.borrow_mut().clear();
+        handler
+            .select_input_context(
+                &mut client,
+                XimInputTarget {
+                    window: search.window,
+                    focus_id: search.focus_id,
+                    selection: Some(0..0),
+                },
+            )
+            .unwrap();
+
+        assert_eq!(handler.ic_id, 12);
+        assert_eq!(handler.field_contexts.get(&search), Some(&12));
+        assert_eq!(handler.spare_ic_id, Some(14));
         assert!(!client.sent.borrow().contains(&"CreateIc"));
     }
 

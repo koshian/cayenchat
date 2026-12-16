@@ -6028,7 +6028,12 @@ the original is never sent instead.
   composition. Later keys refresh the field snapshot for the next composition,
   while callbacks for a finished composition retain its captured target. A
   context's field remains the fallback destination after its selection
-  snapshot has been consumed.
+  snapshot has been consumed. When returning to a registered field while the
+  active context is an unassigned spare, the registered context is selected
+  first and the unassigned context remains available as the spare. Forwarded
+  keys for the currently focused field use normal key handling even when an
+  earlier key has already moved that field's selection; a stale selection is
+  used only when a forwarded key must be applied to a different field.
   XIM has no per-key or caret-position callback ID, so the selection snapshot
   is the narrowest position the client can preserve. A button click during a
   visible composition unmarks the focused input before the click moves its

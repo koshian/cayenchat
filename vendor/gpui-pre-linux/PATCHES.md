@@ -100,6 +100,11 @@ unmarks the focused platform input handler, preserving the visible preedit
 before the click moves the caret, then resets and replaces that context with
 the prepared spare. The spare remains unassigned until the next key identifies
 the focused field, avoiding a second context creation for that first key.
+When returning to an already registered field while the active context is an
+unassigned spare, the existing field context is selected first and the spare
+is retained. Forwarded keys for the currently focused field use normal key
+handling even if an earlier key has moved its selection; stale selection
+snapshots are used only to apply callbacks to another field.
 Callbacks from the replaced context are ignored; commits
 from the replacement are accepted immediately, including standalone commits
 without `PreeditStart`. If a click arrives before the first delayed

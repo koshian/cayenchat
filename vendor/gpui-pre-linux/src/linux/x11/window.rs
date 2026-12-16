@@ -314,6 +314,12 @@ pub(crate) struct XimInputTarget {
     pub(crate) selection: Option<Range<usize>>,
 }
 
+impl XimInputTarget {
+    pub(crate) fn same_field(&self, other: &Self) -> bool {
+        self.window == other.window && self.focus_id == other.focus_id
+    }
+}
+
 impl X11WindowState {
     fn is_transparent(&self) -> bool {
         self.background_appearance != WindowBackgroundAppearance::Opaque
@@ -1635,6 +1641,14 @@ mod delayed_ime_range_tests {
             focus_id: gpui::FocusId::default(),
             selection: Some(selection),
         }
+    }
+
+    #[test]
+    fn field_identity_does_not_depend_on_a_selection_that_moves_after_each_key() {
+        let original = target(0..0);
+        let after_typing = target(1..1);
+
+        assert!(original.same_field(&after_typing));
     }
 
     #[test]

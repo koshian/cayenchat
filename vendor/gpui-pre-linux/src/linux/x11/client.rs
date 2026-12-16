@@ -1656,11 +1656,7 @@ impl X11Client {
                 let target_is_focused = target.as_ref().is_none_or(|target| {
                     self.get_window(target.window)
                         .and_then(|window| window.ime_input_target(target.window))
-                        .is_some_and(|focused| {
-                            focused.focus_id == target.focus_id
-                                && (target.selection.is_none()
-                                    || focused.selection == target.selection)
-                        })
+                        .is_some_and(|focused| target.same_field(&focused))
                 });
                 if target_is_focused && (is_current || target.is_some()) {
                     self.handle_event(event);
