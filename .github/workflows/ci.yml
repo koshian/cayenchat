@@ -325,6 +325,7 @@ jobs:
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             mesa-vulkan-drivers \
+            openbox \
             x11-apps \
             xclip \
             xdotool \
