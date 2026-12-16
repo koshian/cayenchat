@@ -282,6 +282,31 @@ pub fn input_palette(cx: &App) -> crate::theme::Theme {
     palette
 }
 
+/// Shared editor adapter: keep the retained field's palette and native
+/// metrics tied to the current settings theme rather than its creation time.
+pub fn input_palette_shared(cx: &App) -> cayenchat_ui_common::theme::UiTheme {
+    *input_palette(cx)
+}
+
+pub fn input_appearance(cx: &App) -> Option<cayenchat_ui_common::input::SettingsInputAppearance> {
+    let native = current(cx)?;
+    Some(cayenchat_ui_common::input::SettingsInputAppearance {
+        font_family: native.input.font.family.clone().into(),
+        font_size: native.input.font.size,
+        min_height: native.input.min_height,
+        corner_radius: native.input.border.corner_radius,
+        border_width: native.input.border.line_width,
+        border_color: color(native.input.border.color),
+        focus_border_color: color(
+            native
+                .input
+                .focus_border_color
+                .unwrap_or(native.defaults.focus_ring_color),
+        ),
+        caret_color: color(native.input.caret_color).into(),
+    })
+}
+
 /// The fill of a primary button, for controls that should look as active.
 pub fn primary_color(cx: &App) -> Hsla {
     match current(cx) {

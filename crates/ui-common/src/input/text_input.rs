@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla,
     KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    Pixels, Point, ShapedLine, SharedString, Style, Task, TextRun, UTF16Selection, UnderlineStyle,
-    Window, actions, div, fill, point, prelude::*, px, relative, size,
+    Pixels, Point, Rgba, ShapedLine, SharedString, Style, Task, TextRun, UTF16Selection,
+    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::*;
 
@@ -140,34 +140,35 @@ enum MenuChoice {
     Clear,
 }
 
-/// Whether pasting one long Amazon product link into a message draft inserts
-/// its short form (`shorten_amazon_urls`, #315).
-pub struct ShortenPastedAmazon(pub bool);
-
-impl gpui::Global for ShortenPastedAmazon {}
-
-/// What the owner of the inputs decides about pasting, given as plain
-/// functions so the input depends on no attachment or app code. Without it
-/// an input pastes text only, shortens nothing and inserts a link as it is.
+/// Host decisions for paste behavior, supplied as callbacks so the shared
+/// input does not know product settings, shortening rules, or attachments.
 #[derive(Clone, Copy)]
 pub struct PasteHooks {
-    /// The short form of a pasted link (see [`ShortenPastedAmazon`]).
-    pub shorten_link: fn(&str) -> Option<String>,
+    /// A host-approved replacement for a pasted draft link, when applicable.
+    pub shorten_link: fn(&App, &str) -> Option<String>,
+    /// Whether the host asks before inserting a multiline draft paste.
+    pub confirm_multiline: fn(&App, &str) -> bool,
     /// The text to insert for a link between two characters of a draft.
     pub link_insertion: fn(Option<char>, Option<char>, &str) -> String,
-    /// Whether an image-capable input hands this clipboard over as an image.
-    pub takes_image: fn(&ClipboardItem) -> bool,
-    /// Whether a draft also hands this clipboard over as a file.
-    pub takes_file: fn(&ClipboardItem) -> bool,
+    /// Whether the host takes this clipboard item as an attachment for this
+    /// input; the shared editor does not inspect file or image entries.
+    pub takes_attachment: fn(&App, bool, bool, &ClipboardItem) -> bool,
 }
 
 impl gpui::Global for PasteHooks {}
 
-/// Whether pasting several lines into a message draft asks first
-/// (`confirm_multiline_paste`, #605).
-pub struct ConfirmMultilinePaste(pub bool);
-
-impl gpui::Global for ConfirmMultilinePaste {}
+/// Native settings-input metrics resolved by the host at render time.
+#[derive(Clone)]
+pub struct SettingsInputAppearance {
+    pub font_family: SharedString,
+    pub font_size: f32,
+    pub min_height: f32,
+    pub corner_radius: f32,
+    pub border_width: f32,
+    pub border_color: Rgba,
+    pub focus_border_color: Rgba,
+    pub caret_color: Hsla,
+}
 
 /// A multi-line text pasted into a draft that confirms such pastes. Nothing
 /// was inserted; the enclosing window asks, or calls
@@ -230,6 +231,8 @@ pub struct TextInput {
     prefers_direct_input: bool,
     native_settings_style: bool,
     palette: Option<crate::theme::UiTheme>,
+    palette_resolver: Option<fn(&App) -> crate::theme::UiTheme>,
+    settings_appearance: Option<fn(&App) -> Option<SettingsInputAppearance>>,
     /// Draws a frame around the field (the dialog's fields).
     bordered: bool,
     /// The text size the pane asks for (px); `None` keeps the standard 13.
@@ -499,6 +502,21 @@ impl TextInput {
 
     pub fn set_palette(&mut self, palette: crate::theme::UiTheme) {
         self.palette = Some(palette);
+    }
+
+    /// Resolves a product palette on every render, so appearance changes
+    /// reach retained inputs that were created before the change.
+    pub fn set_palette_resolver(&mut self, resolve: fn(&App) -> crate::theme::UiTheme) {
+        self.palette_resolver = Some(resolve);
+    }
+
+    /// Supplies native settings metrics without making the shared input
+    /// depend on a product's settings-theme crate.
+    pub fn set_settings_appearance(
+        &mut self,
+        resolve: fn(&App) -> Option<SettingsInputAppearance>,
+    ) {
+        self.settings_appearance = Some(resolve);
     }
 
     pub fn clear_after_send(&mut self, cx: &mut Context<Self>) {
@@ -1161,13 +1179,14 @@ impl TextInput {
         window.show_character_palette();
     }
 
-    /// Inserts pasted text at the caret as one line (shortening a lone long
-    /// Amazon link in a draft when that is on).
+    /// Inserts pasted text at the caret as one line, applying a host-provided
+    /// draft-link replacement when one is configured.
     pub fn insert_pasted(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let short = (self.draft && cx.try_global::<ShortenPastedAmazon>().is_some_and(|g| g.0))
+        let short = self
+            .draft
             .then(|| cx.try_global::<PasteHooks>())
             .flatten()
-            .and_then(|hooks| (hooks.shorten_link)(text));
+            .and_then(|hooks| (hooks.shorten_link)(cx, text));
         let start = self.selected_range.start;
         if self.multiline {
             self.replace_text_in_range(None, text, window, cx);
@@ -1198,12 +1217,10 @@ impl TextInput {
                 // A draft also hands over any other single file: the chat
                 // window sends it to FILEHOST where there is one, and pastes
                 // its text otherwise.
-                let hooks = cx.try_global::<PasteHooks>();
-                if this.attachments
-                    && hooks.is_some_and(|hooks| {
-                        (hooks.takes_image)(&item) || (this.draft && (hooks.takes_file)(&item))
-                    })
-                {
+                let attachment = cx.try_global::<PasteHooks>().is_some_and(|hooks| {
+                    (hooks.takes_attachment)(cx, this.attachments, this.draft, &item)
+                });
+                if attachment {
                     cx.emit(ClipboardImagePaste(item));
                 } else if let Some(text) = item.text() {
                     this.paste_text(text, window, cx);
@@ -1213,13 +1230,13 @@ impl TextInput {
     }
 
     /// Pastes `text`, first asking about several lines in a draft when
-    /// [`ConfirmMultilinePaste`] is on.
+    /// the host's paste policy requests confirmation.
     pub fn paste_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.draft
             && text.trim().contains(['\r', '\n'])
             && cx
-                .try_global::<ConfirmMultilinePaste>()
-                .is_some_and(|g| g.0)
+                .try_global::<PasteHooks>()
+                .is_some_and(|hooks| (hooks.confirm_multiline)(cx, &text))
         {
             cx.emit(MultilinePaste(text));
         } else {
@@ -1698,7 +1715,7 @@ impl TextElement {
         let (caret, rects) = if input.selected_range.is_empty() {
             let quad = fill(
                 Bounds::new(origin + caret, size(caret_width, line_height)),
-                caret_color(input.palette(cx).dark, None, window.text_style().color),
+                input.caret_color(cx, window.text_style().color),
             );
             (Some(quad), Vec::new())
         } else {
@@ -1932,7 +1949,7 @@ impl Element for TextElement {
                         point(origin_x + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    caret_color(input.palette(cx).dark, None, style.color),
+                    input.caret_color(cx, style.color),
                 )),
             )
         } else {
@@ -2104,7 +2121,10 @@ impl Render for TextInput {
         }
         let menu = self.menu.as_ref().map(|menu| self.render_menu(menu, cx));
         let theme = self.palette(cx);
-        let font_size = self.font_size.unwrap_or(13.);
+        let native = self.settings_appearance.and_then(|resolve| resolve(cx));
+        let font_size = native
+            .as_ref()
+            .map_or(self.font_size.unwrap_or(13.), |style| style.font_size);
         let line_height = (font_size * 1.4).max(20.);
         // The menu is outside the field, which clips what it draws.
         let fill = self.multiline && self.fill;
@@ -2181,13 +2201,20 @@ impl Render for TextInput {
                     .line_height(px(line_height))
                     .text_size(px(font_size))
                     .when(self.native_settings_style, |d| d.text_color(theme.text))
+                    .when_some(native.as_ref(), |d, style| {
+                        d.font_family(style.font_family.clone())
+                    })
                     .child(
                         div()
                             .when(!fill, |d| {
                                 d.h(px(if self.multiline {
                                     line_height * self.rows as f32 + 10.
                                 } else {
-                                    28. + extra_line_height(font_size)
+                                    native
+                                        .as_ref()
+                                        .map_or(28. + extra_line_height(font_size), |style| {
+                                            style.min_height.max(line_height + 10.)
+                                        })
                                 }))
                             })
                             .when(fill, |d| {
@@ -2197,6 +2224,15 @@ impl Render for TextInput {
                             .p(px(4.))
                             .bg(theme.surface)
                             .when(self.bordered, |d| d.border_1().border_color(theme.border))
+                            .when_some(native.as_ref(), |d, style| {
+                                d.rounded(px(style.corner_radius))
+                                    .border(px(style.border_width.max(1.)))
+                                    .border_color(if self.focus_handle.is_focused(window) {
+                                        style.focus_border_color
+                                    } else {
+                                        style.border_color
+                                    })
+                            })
                             .child(TextElement { input: cx.entity() }),
                     ),
             )
@@ -2234,6 +2270,8 @@ impl TextInput {
             prefers_direct_input: false,
             native_settings_style: false,
             palette: None,
+            palette_resolver: None,
+            settings_appearance: None,
             bordered: false,
             font_size: None,
             multiline: false,
@@ -2262,7 +2300,17 @@ impl TextInput {
     }
 
     fn palette(&self, cx: &App) -> crate::theme::UiTheme {
-        self.palette.unwrap_or_else(|| crate::theme::current(cx))
+        self.palette_resolver
+            .map(|resolve| resolve(cx))
+            .or(self.palette)
+            .unwrap_or_else(|| crate::theme::current(cx))
+    }
+
+    fn caret_color(&self, cx: &App, text: Hsla) -> Hsla {
+        let native = self
+            .settings_appearance
+            .and_then(|resolve| resolve(cx).map(|style| style.caret_color));
+        caret_color(self.palette(cx).dark, native, text)
     }
 
     pub fn new_settings_field(
@@ -2621,5 +2669,54 @@ mod shared_input_tests {
                 input.content.len()..input.content.len()
             );
         });
+    }
+
+    #[gpui::test]
+    fn secret_fields_mask_ime_reads_and_reject_clipboard_copy_and_cut(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler as _;
+
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new_field("", "pä55", true, cx));
+        cx.write_to_clipboard(ClipboardItem::new_string("keep".into()));
+        input.update_in(cx, |input, window, cx| {
+            input.selected_range = 0..input.content.len();
+            assert_eq!(
+                input.text_for_range(0..4, &mut None, window, cx),
+                Some("****".into())
+            );
+            input.copy(&Copy, window, cx);
+            input.cut(&Cut, window, cx);
+            assert_eq!(input.text(), "pä55");
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("keep".into())
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn wrapped_rows_keep_vertical_cursor_movement(cx: &mut gpui::TestAppContext) {
+        struct Host(Entity<TextInput>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(200.)).child(self.0.clone())
+            }
+        }
+
+        let input = cx.new(|cx| TextInput::new_multiline(&"word ".repeat(30), 4, cx));
+        let (host, cx) = cx.add_window_view(|_, _| Host(input.clone()));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        input.update_in(cx, |input, window, cx| {
+            assert!(input.wrapped.as_ref().unwrap().height() > px(60.));
+            input.move_to(0, cx);
+            input.down(&Down, window, cx);
+            let second = input.selection().start;
+            assert!(second > 0 && second < input.text().len());
+            input.up(&Up, window, cx);
+            assert_eq!(input.selection(), 0..0);
+        });
+        drop(host);
     }
 }
