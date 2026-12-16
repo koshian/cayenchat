@@ -11,6 +11,12 @@ use cayenchat_app::events::{
 
 use super::*;
 
+pub(crate) enum BatchConnectionEvent {
+    Other,
+    Disconnected,
+    Refused(Option<connect_auth::Refusal>),
+}
+
 /// What a conversation log records for channel activity: joins, parts, nick
 /// changes, kicks and operator or voice (`+o`, `-v`) changes. Other modes,
 /// replayed ones and refused joins are not logged.
@@ -58,6 +64,84 @@ fn activity_log(actor: &str, kind: &ChannelActivityKind) -> Vec<ActivityLog> {
 }
 
 impl ChatWindow {
+    /// Handles connection side effects that must happen before the event is
+    /// translated and applied, while returning what the batch aggregates.
+    pub(crate) fn handle_connection_batch_event(
+        &mut self,
+        network: NetworkId,
+        event: &Event,
+        cx: &mut Context<Self>,
+    ) -> BatchConnectionEvent {
+        use cayenchat_irc_core::ConnectionEvent as E;
+
+        match event {
+            Event::Connection(E::Disconnected(_)) => BatchConnectionEvent::Disconnected,
+            Event::Connection(E::Closed(_)) => {
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    session.lifecycle.closed_by_us();
+                }
+                BatchConnectionEvent::Disconnected
+            }
+            Event::Connection(E::Refused(reason)) => {
+                let sent = self
+                    .sessions
+                    .get(&network)
+                    .is_some_and(|session| session.server_password_used);
+                BatchConnectionEvent::Refused(connect_auth::Refusal::of(reason, sent))
+            }
+            Event::Connection(E::NicknameRejected { nickname }) => {
+                self.show_nick_prompt(network, nickname.clone(), cx);
+                BatchConnectionEvent::Other
+            }
+            Event::Connection(E::Registered { .. }) => {
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    // Registered: no refusal can follow, so sent passwords
+                    // are not needed again.
+                    session.sent_secrets = (None, None);
+                }
+                self.nick_prompts.retain(|prompt| prompt.network != network);
+                // Connected, so a password dialog left open is stale.
+                self.credential_prompts
+                    .retain(|prompt| prompt.network != network);
+                self.start_key_tracking(network, cx);
+                BatchConnectionEvent::Other
+            }
+            _ => BatchConnectionEvent::Other,
+        }
+    }
+
+    /// Handles JOIN key bookkeeping before normal translation. A key prompt
+    /// consumes the refusal notice, which must not also enter the channel log.
+    pub(crate) fn handle_join_batch_event(
+        &mut self,
+        network: NetworkId,
+        event: &Event,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match event {
+            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined { channel })
+            | Event::Channel(cayenchat_irc_core::ChannelEvent::JoinedReplayed { channel }) => {
+                self.key_join_succeeded(network, channel, cx);
+            }
+            Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
+                channel,
+                kind: ChannelActivityKind::JoinFailed { bad_key, .. },
+                ..
+            }) if self.key_join_refused(network, channel, *bad_key, cx) => {
+                self.apply_event(
+                    network,
+                    app::Event::JoinRefusedQuietly {
+                        channel: channel.clone(),
+                    },
+                    cx,
+                );
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
     /// Applies an event to the application state and does what it asks for.
     pub(crate) fn apply_event(&mut self, network: NetworkId, event: app::Event, cx: &mut App) {
         let context = EventContext {
@@ -294,41 +378,79 @@ impl ChatWindow {
         event: Event,
         cx: &mut Context<Self>,
     ) -> Option<app::Event> {
-        let refused = matches!(
-            event,
-            Event::Connection(cayenchat_irc_core::ConnectionEvent::Refused(_))
-        );
-        let replayed_join = matches!(
-            event,
-            Event::Channel(cayenchat_irc_core::ChannelEvent::JoinedReplayed { .. })
-        );
+        match event {
+            Event::Connection(event) => self.connection_event(network, event, cx),
+            Event::Channel(event) => self.channel_event(network, event),
+            Event::Roster(event) => self.roster_event(event),
+            Event::Message(event) => self.message_event(network, event),
+            Event::History(event) => self.history_event(network, event),
+            Event::Metadata(event) => self.metadata_event(network, event),
+            Event::Diagnostic(event) => self.diagnostic_event(network, event, cx),
+            Event::Whois(cayenchat_irc_core::WhoisEvent::Whois(info)) => {
+                self.whois_event(network, info, cx);
+                None
+            }
+        }
+    }
+
+    fn diagnostic_event(
+        &mut self,
+        network: NetworkId,
+        event: cayenchat_irc_core::DiagnosticEvent,
+        cx: &mut Context<Self>,
+    ) -> Option<app::Event> {
         Some(match event {
-            Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Diagnostic {
-                elapsed,
-                message,
-                ..
-            }) => app::Event::Diagnostic(session::stage_line(Some(elapsed), &message)),
-            Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::Wire {
-                direction,
-                line,
-                ..
-            }) => {
+            cayenchat_irc_core::DiagnosticEvent::Diagnostic {
+                elapsed, message, ..
+            } => app::Event::Diagnostic(session::stage_line(Some(elapsed), &message)),
+            cayenchat_irc_core::DiagnosticEvent::Wire {
+                direction, line, ..
+            } => {
                 let arrow = match direction {
                     WireDirection::Sent => "→",
                     WireDirection::Received => "←",
                 };
                 app::Event::Diagnostic(format!("{arrow} {line}"))
             }
-            Event::Connection(cayenchat_irc_core::ConnectionEvent::NameRule(rule)) => {
-                app::Event::NameRule(rule)
+            cayenchat_irc_core::DiagnosticEvent::ServerLine(line) => app::Event::ServerNotice(line),
+            cayenchat_irc_core::DiagnosticEvent::SendFailed { command, reason } => {
+                let key = if command {
+                    Key::EventCommandFailed
+                } else {
+                    Key::EventSendFailed
+                };
+                let reason = failure_reason::localized(&self.i18n, reason);
+                app::Event::ServerNotice(self.i18n.format(key, &[("reason", &reason)]))
             }
-            Event::Connection(cayenchat_irc_core::ConnectionEvent::FileHost(endpoint)) => {
+            cayenchat_irc_core::DiagnosticEvent::CommandRejected {
+                code,
+                command,
+                reason,
+            } => {
+                self.server_rejected(network, code, command, reason, cx);
+                return None;
+            }
+            cayenchat_irc_core::DiagnosticEvent::CtcpLine(line) => app::Event::SystemNotice(line),
+        })
+    }
+
+    fn connection_event(
+        &mut self,
+        network: NetworkId,
+        event: cayenchat_irc_core::ConnectionEvent,
+        cx: &mut Context<Self>,
+    ) -> Option<app::Event> {
+        use cayenchat_irc_core::ConnectionEvent as E;
+
+        Some(match event {
+            E::NameRule(rule) => app::Event::NameRule(rule),
+            E::FileHost(endpoint) => {
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.filehost = endpoint;
                 }
                 return None;
             }
-            Event::Connection(cayenchat_irc_core::ConnectionEvent::TransportConnected) => {
+            E::TransportConnected => {
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.lifecycle.transport_up();
                     session.filehost = None;
@@ -340,7 +462,7 @@ impl ChatWindow {
                     line: self.i18n.text(Key::EventTransportConnected),
                 }
             }
-            Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered { nickname }) => {
+            E::Registered { nickname } => {
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.lifecycle.registered();
                     session.disconnected_at = None;
@@ -350,18 +472,89 @@ impl ChatWindow {
                     nickname,
                 }
             }
-            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined { channel })
-            | Event::Channel(cayenchat_irc_core::ChannelEvent::JoinedReplayed { channel }) => {
-                app::Event::Joined {
-                    line: self.i18n.event_joined(&channel),
-                    channel,
-                    replayed: replayed_join,
+            E::NickChanged { nickname } => app::Event::NickChanged {
+                line: self.i18n.event_nick_changed(&nickname),
+                nickname,
+            },
+            E::RealNameChanged { realname } => {
+                app::Event::ServerNotice(self.i18n.event_realname_changed(&realname))
+            }
+            E::RealNameFailed(failure) => app::Event::ServerNotice(match failure {
+                RealNameFailure::Unsupported => self.i18n.text(Key::EventRealnameUnsupported),
+                RealNameFailure::Busy => self.i18n.text(Key::EventRealnameBusy),
+                RealNameFailure::Rejected(reason) => {
+                    let reason = failure_reason::localized(&self.i18n, reason);
+                    self.i18n.event_realname_rejected(&reason)
                 }
+            }),
+            E::NicknameRejected { nickname } => {
+                app::Event::ServerNotice(self.i18n.event_nick_rejected(&nickname))
             }
-            Event::Channel(cayenchat_irc_core::ChannelEvent::ChannelModes { channel, label }) => {
-                app::Event::ChannelModes { channel, label }
+            E::Disconnected(reason) | E::Closed(reason) => {
+                self.connection_ended(network, reason, false, cx);
+                return None;
             }
-            Event::Channel(cayenchat_irc_core::ChannelEvent::OpRegain { channel, status }) => {
+            E::Refused(reason) => {
+                self.connection_ended(network, reason, true, cx);
+                return None;
+            }
+        })
+    }
+
+    fn connection_ended(
+        &mut self,
+        network: NetworkId,
+        reason: String,
+        refused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // Only a refusal (no automatic reconnect) needs the user; a
+        // connection that ended by itself is reconnected and logged.
+        // A refused password is answered by its dialog instead.
+        let announce = refused && connect_auth::Refusal::of(&reason, false).is_none();
+        // A refused key has no dialog to ask again; the error says what to check.
+        let reason = if reason == cayenchat_irc_core::SASL_KEY_REFUSED {
+            self.i18n.text(Key::SaslKeyRefused)
+        } else {
+            reason
+        };
+        self.apply_event(network, app::Event::SessionEnded, cx);
+        let selected_dm = self.state.selected_channel().is_some_and(|channel| {
+            channel.network == network && channel.is_private() && self.avatars_shown(network)
+        });
+        if selected_dm {
+            self.member_list.update(cx, |list, _| {
+                list.avatar_revision = list.avatar_revision.wrapping_add(1);
+            });
+            App::notify(cx, self.member_list.entity_id());
+        }
+        if let Some(session) = self.sessions.get_mut(&network) {
+            session.filehost = None;
+        }
+        self.update_own_avatar(network, OwnAvatar::connection_ended);
+        self.record_disconnect(network, reason, announce, cx);
+    }
+
+    fn channel_event(
+        &mut self,
+        network: NetworkId,
+        event: cayenchat_irc_core::ChannelEvent,
+    ) -> Option<app::Event> {
+        use cayenchat_irc_core::ChannelEvent as E;
+
+        Some(match event {
+            E::Joined { channel } => app::Event::Joined {
+                line: self.i18n.event_joined(&channel),
+                channel,
+                replayed: false,
+            },
+            E::JoinedReplayed { channel } => app::Event::Joined {
+                line: self.i18n.event_joined(&channel),
+                channel,
+                replayed: true,
+            },
+            E::ChannelModes { channel, label } => app::Event::ChannelModes { channel, label },
+            E::OpRegain { channel, status } => {
                 let key = match status {
                     OpRegainStatus::Rejoining => Key::EventOpRegainRejoining,
                     OpRegainStatus::Regained { modes, topic } => match (modes, topic) {
@@ -381,7 +574,7 @@ impl ChatWindow {
                 };
                 app::Event::ServerNotice(self.i18n.format(key, &[("channel", &channel)]))
             }
-            Event::Channel(cayenchat_irc_core::ChannelEvent::Parted { channel }) => {
+            E::Parted { channel } => {
                 let folded = self.state.name_rule(network).fold(&channel);
                 if let Some(session) = self.sessions.get_mut(&network) {
                     session.pending_parts.remove(&folded);
@@ -391,40 +584,30 @@ impl ChatWindow {
                     channel,
                 }
             }
-            Event::Connection(cayenchat_irc_core::ConnectionEvent::NickChanged { nickname }) => {
-                app::Event::NickChanged {
-                    line: self.i18n.event_nick_changed(&nickname),
-                    nickname,
-                }
-            }
-            Event::Message(cayenchat_irc_core::MessageEvent::ChannelMessage {
+            E::Topic {
                 channel,
-                sender,
-                text,
-                notice,
+                topic,
+                changed_by,
                 server_time,
-                msgid,
-                account,
-                replayed,
-            }) => app::Event::ChannelMessage {
+            } => app::Event::Topic {
                 channel,
-                message: self.incoming(
-                    network,
-                    sender,
-                    text,
-                    notice,
-                    server_time,
-                    msgid.as_deref(),
-                    account.as_deref(),
-                    replayed,
-                ),
+                topic,
+                changed_by,
+                server_time,
             },
-            Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
+        })
+    }
+
+    fn roster_event(&self, event: cayenchat_irc_core::RosterEvent) -> Option<app::Event> {
+        use cayenchat_irc_core::RosterEvent as E;
+
+        Some(match event {
+            E::ChannelActivity {
                 channel,
                 actor,
                 kind,
                 server_time,
-            }) => {
+            } => {
                 let log = if self.conversation_logs.wants(Scope::Channel) {
                     activity_log(&actor, &kind)
                 } else {
@@ -445,7 +628,49 @@ impl ChatWindow {
                     log,
                 }
             }
-            Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage {
+            E::UserNickChanged { from, to } => app::Event::UserNickChanged {
+                line: format!("{from} is now known as {to}"),
+                from,
+                to,
+            },
+            E::UserQuit { nickname, reason } => app::Event::UserQuit {
+                reason: reason.clone().unwrap_or_default(),
+                line: channel_activity_text(&nickname, ChannelActivityKind::Quit { reason }),
+                nickname,
+            },
+            E::Names { channel, users } => app::Event::Members {
+                channel,
+                members: users,
+            },
+            E::MemberJoined { channel, nickname } => app::Event::MemberJoined { channel, nickname },
+            E::MemberLeft { channel, nickname } => app::Event::MemberLeft { channel, nickname },
+            E::MemberRenamed { channel, from, to } => {
+                app::Event::MemberRenamed { channel, from, to }
+            }
+            E::MemberRole { channel, member } => app::Event::MemberRole { channel, member },
+            E::UserAccount {
+                nickname,
+                account,
+                realname,
+            } => app::Event::UserAccount {
+                nickname,
+                account,
+                realname,
+            },
+            E::UserAccountForgotten { nickname } => app::Event::UserAccountForgotten { nickname },
+        })
+    }
+
+    fn message_event(
+        &self,
+        network: NetworkId,
+        event: cayenchat_irc_core::MessageEvent,
+    ) -> Option<app::Event> {
+        use cayenchat_irc_core::MessageEvent as E;
+
+        Some(match event {
+            E::ChannelMessage {
+                channel,
                 sender,
                 text,
                 notice,
@@ -453,7 +678,28 @@ impl ChatWindow {
                 msgid,
                 account,
                 replayed,
-            }) => app::Event::PrivateMessage(self.incoming(
+            } => app::Event::ChannelMessage {
+                channel,
+                message: self.incoming(
+                    network,
+                    sender,
+                    text,
+                    notice,
+                    server_time,
+                    msgid.as_deref(),
+                    account.as_deref(),
+                    replayed,
+                ),
+            },
+            E::PrivateMessage {
+                sender,
+                text,
+                notice,
+                server_time,
+                msgid,
+                account,
+                replayed,
+            } => app::Event::PrivateMessage(self.incoming(
                 network,
                 sender,
                 text,
@@ -463,14 +709,14 @@ impl ChatWindow {
                 account.as_deref(),
                 replayed,
             )),
-            Event::Message(cayenchat_irc_core::MessageEvent::OwnPrivateMessage {
+            E::OwnPrivateMessage {
                 target,
                 text,
                 notice,
                 server_time,
                 msgid,
                 replayed,
-            }) => {
+            } => {
                 let (kind, text) = received_kind(&text, notice);
                 app::Event::OwnPrivateMessage {
                     target,
@@ -484,183 +730,13 @@ impl ChatWindow {
                     ),
                 }
             }
-            Event::Roster(cayenchat_irc_core::RosterEvent::UserNickChanged { from, to }) => {
-                app::Event::UserNickChanged {
-                    line: format!("{from} is now known as {to}"),
-                    from,
-                    to,
-                }
-            }
-            Event::Roster(cayenchat_irc_core::RosterEvent::UserQuit { nickname, reason }) => {
-                app::Event::UserQuit {
-                    reason: reason.clone().unwrap_or_default(),
-                    line: channel_activity_text(&nickname, ChannelActivityKind::Quit { reason }),
-                    nickname,
-                }
-            }
-            Event::History(cayenchat_irc_core::HistoryEvent::HistoryRequested {
-                channel,
-                resumed,
-            }) => app::Event::HistoryRequested {
-                channel: self.is_channel(network, &channel),
-                name: channel,
-                resumed,
-            },
-            Event::History(cayenchat_irc_core::HistoryEvent::HistoryLine {
-                channel,
-                request,
-                message,
-            }) => {
-                let is_channel = self.is_channel(network, &channel);
-                let line = self
-                    .history_lines(network, is_channel, vec![message])
-                    .pop()?;
-                app::Event::HistoryLine {
-                    name: channel,
-                    channel: is_channel,
-                    request,
-                    line: Box::new(line),
-                }
-            }
-            Event::History(cayenchat_irc_core::HistoryEvent::ChannelHistory {
-                channel,
-                incomplete,
-            }) => app::Event::HistoryEnded {
-                channel: self.is_channel(network, &channel),
-                name: channel,
-                gap_note: incomplete.then(|| HISTORY_GAP_NOTE.to_owned()),
-            },
-            Event::History(cayenchat_irc_core::HistoryEvent::HistoryAvailable(available)) => {
-                app::Event::HistoryAvailable(available)
-            }
-            // Older pages go above everything the log holds; the channel log
-            // keeps its top row in place (`LogList::sync`).
-            Event::History(cayenchat_irc_core::HistoryEvent::OlderChannelHistory {
-                channel,
-                request,
-                status,
-            }) => app::Event::OlderHistoryEnded {
-                channel,
-                request,
-                outcome: match status {
-                    OlderHistoryStatus::Failed => OlderHistory::Failed,
-                    OlderHistoryStatus::Beginning => OlderHistory::Beginning,
-                    OlderHistoryStatus::More => OlderHistory::More,
-                },
-            },
-            Event::Roster(cayenchat_irc_core::RosterEvent::Names { channel, users }) => {
-                app::Event::Members {
-                    channel,
-                    members: users,
-                }
-            }
-            Event::Roster(cayenchat_irc_core::RosterEvent::MemberJoined { channel, nickname }) => {
-                app::Event::MemberJoined { channel, nickname }
-            }
-            Event::Roster(cayenchat_irc_core::RosterEvent::MemberLeft { channel, nickname }) => {
-                app::Event::MemberLeft { channel, nickname }
-            }
-            Event::Roster(cayenchat_irc_core::RosterEvent::MemberRenamed { channel, from, to }) => {
-                app::Event::MemberRenamed { channel, from, to }
-            }
-            Event::Roster(cayenchat_irc_core::RosterEvent::MemberRole { channel, member }) => {
-                app::Event::MemberRole { channel, member }
-            }
-            Event::Channel(cayenchat_irc_core::ChannelEvent::Topic {
-                channel,
-                topic,
-                changed_by,
-                server_time,
-            }) => app::Event::Topic {
-                channel,
-                topic,
-                changed_by,
-                server_time,
-            },
-            Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::ServerLine(line)) => {
-                app::Event::ServerNotice(line)
-            }
-            Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::SendFailed {
-                command,
-                reason,
-            }) => {
-                let key = if command {
-                    Key::EventCommandFailed
-                } else {
-                    Key::EventSendFailed
-                };
-                let reason = failure_reason::localized(&self.i18n, reason);
-                app::Event::ServerNotice(self.i18n.format(key, &[("reason", &reason)]))
-            }
-            Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::CommandRejected {
-                code,
-                command,
-                reason,
-            }) => {
-                self.server_rejected(network, code, command, reason, cx);
-                return None;
-            }
-            Event::Diagnostic(cayenchat_irc_core::DiagnosticEvent::CtcpLine(line)) => {
-                app::Event::SystemNotice(line)
-            }
-            Event::Roster(cayenchat_irc_core::RosterEvent::UserAccount {
-                nickname,
-                account,
-                realname,
-            }) => app::Event::UserAccount {
-                nickname,
-                account,
-                realname,
-            },
-            Event::Roster(cayenchat_irc_core::RosterEvent::UserAccountForgotten { nickname }) => {
-                app::Event::UserAccountForgotten { nickname }
-            }
-            Event::Connection(cayenchat_irc_core::ConnectionEvent::RealNameChanged {
-                realname,
-            }) => app::Event::ServerNotice(self.i18n.event_realname_changed(&realname)),
-            Event::Connection(cayenchat_irc_core::ConnectionEvent::RealNameFailed(failure)) => {
-                app::Event::ServerNotice(match failure {
-                    RealNameFailure::Unsupported => self.i18n.text(Key::EventRealnameUnsupported),
-                    RealNameFailure::Busy => self.i18n.text(Key::EventRealnameBusy),
-                    RealNameFailure::Rejected(reason) => {
-                        let reason = failure_reason::localized(&self.i18n, reason);
-                        self.i18n.event_realname_rejected(&reason)
-                    }
-                })
-            }
-            Event::Whois(cayenchat_irc_core::WhoisEvent::Whois(info)) => {
-                let mut info = *info;
-                // Live tracking fills what WHOIS did not report.
-                if let Some(session) = self.state.session(network) {
-                    complete_whois(
-                        self.state.name_rule(network),
-                        &mut info,
-                        &session.user_accounts,
-                    );
-                }
-                let key = (network, self.state.name_rule(network).fold(&info.nickname));
-                let requested = self
-                    .sessions
-                    .get_mut(&network)
-                    .is_some_and(|session| session.pending_whois.remove(&key.1));
-                if requested && !info.found() && !self.whois_windows.contains_key(&key) {
-                    let message = self
-                        .i18n
-                        .format_nickname(Key::WhoisNotFound, &info.nickname);
-                    self.raise_error(Some(network), message, notices::Origin::User, cx);
-                }
-                if requested || self.whois_windows.contains_key(&key) {
-                    self.whois_replies.push((network, info, requested));
-                }
-                return None;
-            }
-            Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
+            E::OutgoingAccepted {
                 local_id,
                 channel,
                 text,
                 notice,
                 action,
-            }) => {
+            } => {
                 let place = if self.is_channel(network, &channel) {
                     Place::Channel
                 } else if cayenchat_irc_core::valid_nickname(&channel) {
@@ -679,96 +755,139 @@ impl ChatWindow {
                     action,
                 }
             }
-            Event::Message(cayenchat_irc_core::MessageEvent::OutgoingConfirmed {
+            E::OutgoingConfirmed {
                 local_id,
                 text,
                 action,
                 msgid,
                 server_time,
-            }) => app::Event::OutgoingConfirmed {
+            } => app::Event::OutgoingConfirmed {
                 local_id,
                 text,
                 action,
                 meta: irc_message_meta(server_time, msgid.as_deref(), None, Provenance::Live),
             },
-            Event::Message(cayenchat_irc_core::MessageEvent::OutgoingFailed {
-                local_id,
-                reason,
-            }) => {
+            E::OutgoingFailed { local_id, reason } => {
                 let reason = failure_reason::localized(&self.i18n, reason);
                 app::Event::OutgoingFailed {
                     local_id,
                     line: self.i18n.event_message_failed(&reason),
                 }
             }
-            Event::Connection(cayenchat_irc_core::ConnectionEvent::NicknameRejected {
-                nickname,
-            }) => app::Event::ServerNotice(self.i18n.event_nick_rejected(&nickname)),
-            Event::Connection(cayenchat_irc_core::ConnectionEvent::Disconnected(reason))
-            | Event::Connection(cayenchat_irc_core::ConnectionEvent::Closed(reason))
-            | Event::Connection(cayenchat_irc_core::ConnectionEvent::Refused(reason)) => {
-                // Only a refusal (no automatic reconnect) needs the user; a
-                // connection that ended by itself is reconnected and logged.
-                // A refused password is answered by its dialog instead.
-                let announce = refused && connect_auth::Refusal::of(&reason, false).is_none();
-                // A refused key has no dialog to ask again; the error says
-                // what to check.
-                let reason = if reason == cayenchat_irc_core::SASL_KEY_REFUSED {
-                    self.i18n.text(Key::SaslKeyRefused)
-                } else {
-                    reason
-                };
-                self.apply_event(network, app::Event::SessionEnded, cx);
-                let selected_dm = self.state.selected_channel().is_some_and(|channel| {
-                    channel.network == network
-                        && channel.is_private()
-                        && self.avatars_shown(network)
-                });
-                if selected_dm {
-                    self.member_list.update(cx, |list, _| {
-                        list.avatar_revision = list.avatar_revision.wrapping_add(1);
-                    });
-                    App::notify(cx, self.member_list.entity_id());
+        })
+    }
+
+    fn history_event(
+        &self,
+        network: NetworkId,
+        event: cayenchat_irc_core::HistoryEvent,
+    ) -> Option<app::Event> {
+        use cayenchat_irc_core::HistoryEvent as E;
+
+        Some(match event {
+            E::HistoryRequested { channel, resumed } => app::Event::HistoryRequested {
+                channel: self.is_channel(network, &channel),
+                name: channel,
+                resumed,
+            },
+            E::HistoryLine {
+                channel,
+                request,
+                message,
+            } => {
+                let is_channel = self.is_channel(network, &channel);
+                let line = self
+                    .history_lines(network, is_channel, vec![message])
+                    .pop()?;
+                app::Event::HistoryLine {
+                    name: channel,
+                    channel: is_channel,
+                    request,
+                    line: Box::new(line),
                 }
-                if let Some(session) = self.sessions.get_mut(&network) {
-                    session.filehost = None;
-                }
-                self.update_own_avatar(network, OwnAvatar::connection_ended);
-                self.record_disconnect(network, reason, announce, cx);
-                return None;
             }
-            // Showing avatars (and downloading images) is the Appearance
-            // setting.
-            Event::Metadata(cayenchat_irc_core::MetadataEvent::UserAvatar { nickname, url }) => {
-                app::Event::Avatar { nickname, url }
-            }
-            Event::Metadata(cayenchat_irc_core::MetadataEvent::PeerAvatar { nickname, url }) => {
-                app::Event::PeerAvatar { nickname, url }
-            }
-            Event::Metadata(cayenchat_irc_core::MetadataEvent::AvatarMoved { from, to }) => {
-                app::Event::AvatarMoved { from, to }
-            }
-            Event::Metadata(cayenchat_irc_core::MetadataEvent::AvatarsReset) => {
+            E::ChannelHistory {
+                channel,
+                incomplete,
+            } => app::Event::HistoryEnded {
+                channel: self.is_channel(network, &channel),
+                name: channel,
+                gap_note: incomplete.then(|| HISTORY_GAP_NOTE.to_owned()),
+            },
+            E::HistoryAvailable(available) => app::Event::HistoryAvailable(available),
+            // Older pages go above everything the log holds; the channel log
+            // keeps its top row in place (`LogList::sync`).
+            E::OlderChannelHistory {
+                channel,
+                request,
+                status,
+            } => app::Event::OlderHistoryEnded {
+                channel,
+                request,
+                outcome: match status {
+                    OlderHistoryStatus::Failed => OlderHistory::Failed,
+                    OlderHistoryStatus::Beginning => OlderHistory::Beginning,
+                    OlderHistoryStatus::More => OlderHistory::More,
+                },
+            },
+        })
+    }
+
+    fn metadata_event(
+        &mut self,
+        network: NetworkId,
+        event: cayenchat_irc_core::MetadataEvent,
+    ) -> Option<app::Event> {
+        use cayenchat_irc_core::MetadataEvent as E;
+
+        Some(match event {
+            E::UserAvatar { nickname, url } => app::Event::Avatar { nickname, url },
+            E::PeerAvatar { nickname, url } => app::Event::PeerAvatar { nickname, url },
+            E::AvatarMoved { from, to } => app::Event::AvatarMoved { from, to },
+            E::AvatarsReset => {
                 self.update_own_avatar(network, OwnAvatar::capability_lost);
                 app::Event::AvatarsReset
             }
             // Our own avatar: shown on the IRCv3 settings tab only.
-            Event::Metadata(cayenchat_irc_core::MetadataEvent::MetadataReady) => {
+            E::MetadataReady => {
                 self.update_own_avatar(network, OwnAvatar::set_ready);
                 return None;
             }
-            Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatar { url, request }) => {
+            E::OwnAvatar { url, request } => {
                 self.update_own_avatar(network, |own| own.reported(url, request));
                 return None;
             }
-            Event::Metadata(cayenchat_irc_core::MetadataEvent::OwnAvatarFailed {
-                request,
-                failure,
-            }) => {
+            E::OwnAvatarFailed { request, failure } => {
                 let failure = own_avatar_failure(failure);
                 self.update_own_avatar(network, |own| own.failed(request, failure));
                 return None;
             }
         })
+    }
+
+    fn whois_event(&mut self, network: NetworkId, info: Box<WhoisInfo>, cx: &mut Context<Self>) {
+        let mut info = *info;
+        // Live tracking fills what WHOIS did not report.
+        if let Some(session) = self.state.session(network) {
+            complete_whois(
+                self.state.name_rule(network),
+                &mut info,
+                &session.user_accounts,
+            );
+        }
+        let key = (network, self.state.name_rule(network).fold(&info.nickname));
+        let requested = self
+            .sessions
+            .get_mut(&network)
+            .is_some_and(|session| session.pending_whois.remove(&key.1));
+        if requested && !info.found() && !self.whois_windows.contains_key(&key) {
+            let message = self
+                .i18n
+                .format_nickname(Key::WhoisNotFound, &info.nickname);
+            self.raise_error(Some(network), message, notices::Origin::User, cx);
+        }
+        if requested || self.whois_windows.contains_key(&key) {
+            self.whois_replies.push((network, info, requested));
+        }
     }
 }
