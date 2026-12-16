@@ -381,8 +381,7 @@ async fn accept_loop(
     mut stop: oneshot::Receiver<()>,
 ) -> io::Result<()> {
     let endpoint = listener.local_addr()?;
-    let endpoint_host = endpoint.to_string();
-    let endpoint_origin = format!("http://{endpoint_host}");
+    let endpoint_origin = format!("http://{endpoint}");
     let connections = Arc::new(Semaphore::new(16));
     loop {
         tokio::select! {
@@ -394,14 +393,12 @@ async fn accept_loop(
                     continue;
                 };
                 let store = store.clone();
-                let endpoint_host = endpoint_host.clone();
                 let endpoint_origin = endpoint_origin.clone();
                 let allowed_origins = allowed_origins.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let service = service_fn(move |request| {
                         let store = store.clone();
-                        let endpoint_host = endpoint_host.clone();
                         let endpoint_origin = endpoint_origin.clone();
                         let allowed_origins = allowed_origins.clone();
                         async move {
@@ -409,7 +406,6 @@ async fn accept_loop(
                                 handle_request(
                                     request,
                                     &store,
-                                    &endpoint_host,
                                     &endpoint_origin,
                                     &allowed_origins,
                                 )
@@ -433,7 +429,6 @@ async fn accept_loop(
 async fn handle_request<B>(
     request: Request<B>,
     store: &SnapshotStore,
-    endpoint_host: &str,
     endpoint_origin: &str,
     allowed_origins: &[String],
 ) -> Response<http_body_util::Full<hyper::body::Bytes>> {
@@ -441,51 +436,40 @@ async fn handle_request<B>(
     let host = exact_single_header(headers, header::HOST);
     let origin_headers = headers.get_all(header::ORIGIN);
     let origin_values: Vec<_> = origin_headers.iter().collect();
-    let request_authority_ok = request
-        .uri()
-        .authority()
-        .map(|authority| {
-            request.uri().scheme_str().is_some_and(|scheme| {
-                host.is_some_and(|host| authority_matches(host, authority.as_str(), scheme))
-            })
-        })
-        .unwrap_or(true);
-    let host_origin_ok = request_authority_ok
-        && host.is_some_and(|host| {
-            if origin_values.len() > 1 {
-                return false;
-            }
-            let origin = match origin_values.first() {
-                Some(value) => match value.to_str() {
-                    Ok(origin) => origin,
-                    Err(_) => return false,
-                },
-                None => {
-                    return host_matches_origin(host, endpoint_origin)
-                        || allowed_origins.iter().any(|origin| {
-                            origin_authority(origin).is_some_and(|authority| {
-                                authority_matches(
-                                    host,
-                                    authority,
-                                    origin_scheme(origin).unwrap_or(""),
-                                )
-                            })
-                        });
-                }
-            };
-            let Some((scheme, authority)) = parsed_origin(origin) else {
-                return false;
-            };
-            (origin_matches(origin, endpoint_origin)
-                && authority_matches(host, endpoint_host, "http"))
-                || allowed_origins.iter().any(|allowed| {
-                    origin_matches(allowed, origin)
-                        && origin_authority(allowed).is_some_and(|allowed_authority| {
-                            authority_matches(host, allowed_authority, scheme)
-                                && authority_matches(authority, allowed_authority, scheme)
-                        })
-                })
-        });
+    let origin = match origin_values.as_slice() {
+        [] => None,
+        [value] => value.to_str().ok(),
+        _ => None,
+    };
+    let origin_header_valid = origin_values.len() <= 1
+        && (origin_values.is_empty() || origin.is_some_and(|value| parsed_origin(value).is_some()));
+    let uri_origin = match (request.uri().scheme_str(), request.uri().authority()) {
+        (None, None) => None,
+        (Some(scheme), Some(authority)) => Some((scheme, authority.as_str())),
+        _ => Some(("", "")),
+    };
+    let host_origin_ok = origin_header_valid
+        && host.is_some_and(valid_authority)
+        && [endpoint_origin]
+            .into_iter()
+            .chain(allowed_origins.iter().map(String::as_str))
+            .any(|allowed| {
+                let Some((allowed_scheme, allowed_authority)) = parsed_origin(allowed) else {
+                    return false;
+                };
+                let host_matches =
+                    authority_matches(host.unwrap(), allowed_authority, allowed_scheme);
+                let origin_matches = origin.is_none_or(|origin| {
+                    let (scheme, authority) = parsed_origin(origin).unwrap();
+                    scheme.eq_ignore_ascii_case(allowed_scheme)
+                        && authority_matches(authority, allowed_authority, allowed_scheme)
+                });
+                let uri_matches = uri_origin.is_none_or(|(scheme, authority)| {
+                    scheme.eq_ignore_ascii_case(allowed_scheme)
+                        && authority_matches(authority, allowed_authority, allowed_scheme)
+                });
+                host_matches && origin_matches && uri_matches
+            });
 
     let (status, body) = if !host_origin_ok {
         (StatusCode::FORBIDDEN, "forbidden".as_bytes().to_vec())
@@ -558,25 +542,8 @@ fn parsed_origin(origin: &str) -> Option<(&str, &str)> {
     Some((scheme, origin_authority(origin)?))
 }
 
-fn origin_matches(left: &str, right: &str) -> bool {
-    let (Some((left_scheme, left_authority)), Some((right_scheme, right_authority))) =
-        (parsed_origin(left), parsed_origin(right))
-    else {
-        return false;
-    };
-    left_scheme == right_scheme && authority_matches(left_authority, right_authority, left_scheme)
-}
-
-fn host_matches_origin(host: &str, origin: &str) -> bool {
-    parsed_origin(origin)
-        .is_some_and(|(scheme, authority)| authority_matches(host, authority, scheme))
-}
-
 fn authority_matches(left: &str, right: &str, scheme: &str) -> bool {
-    let (Ok(left), Ok(right)) = (
-        left.parse::<http::uri::Authority>(),
-        right.parse::<http::uri::Authority>(),
-    ) else {
+    let (Some(left), Some(right)) = (parse_authority(left), parse_authority(right)) else {
         return false;
     };
     let default_port = match scheme {
@@ -585,8 +552,24 @@ fn authority_matches(left: &str, right: &str, scheme: &str) -> bool {
         _ => return false,
     };
     left.host().eq_ignore_ascii_case(right.host())
-        && authority_port(&left, default_port).is_some()
         && authority_port(&left, default_port) == authority_port(&right, default_port)
+}
+
+fn parse_authority(value: &str) -> Option<http::uri::Authority> {
+    if value.contains('@') {
+        return None;
+    }
+    let authority = value.parse::<http::uri::Authority>().ok()?;
+    if authority.host().is_empty()
+        || (authority.port().is_none() && authority.as_str() != authority.host())
+    {
+        return None;
+    }
+    Some(authority)
+}
+
+fn valid_authority(value: &str) -> bool {
+    parse_authority(value).is_some()
 }
 
 fn authority_port(authority: &http::uri::Authority, default_port: u16) -> Option<u16> {
@@ -599,7 +582,7 @@ fn authority_port(authority: &http::uri::Authority, default_port: u16) -> Option
 
 fn origin_key(origin: &str) -> Option<(String, String, u16)> {
     let (scheme, authority) = parsed_origin(origin)?;
-    let authority = authority.parse::<http::uri::Authority>().ok()?;
+    let authority = parse_authority(authority)?;
     let default_port = match scheme {
         "http" => 80,
         "https" => 443,
@@ -619,12 +602,10 @@ pub fn valid_proxy_origin(origin: &str) -> bool {
     let Some(authority) = origin_authority(origin) else {
         return false;
     };
-    let Ok(authority) = authority.parse::<http::uri::Authority>() else {
+    let Some(authority) = parse_authority(authority) else {
         return false;
     };
-    !authority.host().is_empty()
-        && !authority.as_str().ends_with(':')
-        && (authority.port().is_some() || authority.as_str().len() == authority.host().len())
+    authority.port().is_some() || authority.as_str() == authority.host()
 }
 
 /// Parses and bounds the comma-separated reverse-proxy origin preference.
@@ -707,7 +688,7 @@ mod tests {
     fn run_request<B>(
         request: Request<B>,
         store: &SnapshotStore,
-        endpoint_host: &str,
+        _endpoint_host: &str,
         endpoint_origin: &str,
         allowed_origins: &[String],
     ) -> Response<http_body_util::Full<hyper::body::Bytes>> {
@@ -718,7 +699,6 @@ mod tests {
             .block_on(handle_request(
                 request,
                 store,
-                endpoint_host,
                 endpoint_origin,
                 allowed_origins,
             ))
@@ -943,6 +923,76 @@ mod tests {
                 "http://other.example/api/snapshot",
             ))
             .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn absolute_target_host_and_origin_must_match_one_allowlisted_origin() {
+        let store = store();
+        let allowlist = vec!["https://proxy.example.test".to_owned()];
+        let call = |host, origin, uri| {
+            run_request(
+                request_with_uri(Method::GET, host, origin, uri),
+                &store,
+                "127.0.0.1:1234",
+                "http://127.0.0.1:1234",
+                &allowlist,
+            )
+        };
+
+        assert_eq!(
+            call(
+                "proxy.example.test",
+                None,
+                "http://proxy.example.test/api/snapshot"
+            )
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                "proxy.example.test",
+                Some("https://proxy.example.test"),
+                "http://proxy.example.test/api/snapshot"
+            )
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                "proxy.example.test",
+                Some("https://proxy.example.test"),
+                "https://proxy.example.test/api/snapshot"
+            )
+            .status(),
+            StatusCode::OK
+        );
+    }
+
+    #[test]
+    fn rejects_userinfo_and_malformed_authorities_in_host_and_absolute_target() {
+        let store = store();
+        let call = |host, uri| {
+            run_request(
+                request_with_uri(Method::GET, host, None, uri),
+                &store,
+                "127.0.0.1:1234",
+                "http://127.0.0.1:1234",
+                &[],
+            )
+        };
+
+        assert_eq!(
+            call("user@127.0.0.1:1234", SNAPSHOT_PATH).status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call("127.0.0.1:1234", "http://user@127.0.0.1:1234/api/snapshot").status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call("127.0.0.1:bad", SNAPSHOT_PATH).status(),
             StatusCode::FORBIDDEN
         );
     }
