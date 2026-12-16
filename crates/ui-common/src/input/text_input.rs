@@ -2577,7 +2577,7 @@ fn text_input_action(edit: Edit) -> Option<Box<dyn gpui::Action>> {
     })
 }
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(any(target_os = "macos", unix_desktop))]
 fn bind_edit_table(
     table: &[(&'static str, Edit)],
     context: &str,
