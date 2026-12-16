@@ -248,7 +248,6 @@ pub enum XimCallbackEvent {
         bool,
     ),
     XimCommitEvent(u16, xproto::Window, String),
-    XimContextReady,
 }
 
 pub struct XimHandler {
@@ -512,7 +511,6 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
             }
             client.set_focus(self.im_id, input_context_id)?;
         }
-        self.last_callback_event = Some(XimCallbackEvent::XimContextReady);
         Ok(())
     }
 
@@ -945,10 +943,7 @@ mod tests {
         ClientHandler::<Recording>::handle_create_ic(&mut handler, &mut client, 1, 13).unwrap();
         assert!(handler.connected);
         assert_eq!(handler.ic_id, 13);
-        assert!(matches!(
-            handler.last_callback_event.take(),
-            Some(XimCallbackEvent::XimContextReady)
-        ));
+        assert!(handler.last_callback_event.is_none());
         let mut draft = String::from("same");
         ClientHandler::<Recording>::handle_commit(&mut handler, &mut client, 1, 12, "same")
             .unwrap();

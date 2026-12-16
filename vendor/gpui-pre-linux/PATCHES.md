@@ -94,9 +94,9 @@ are accepted immediately, including a standalone commit with no preceding
 `PreeditStart` and a commit identical to the retained text. This handles a
 focus change and a click that stays in the same field without string matching
 or a time-based guess. Keys received while the replacement is being created
-are held in a bounded queue and forwarded when its `CreateIcReply` arrives;
-if the queue fills, queued and subsequent keys use the normal direct-input path
-until that reply, rather than growing memory or dropping input.
+use the normal direct-input path immediately, in X11 event order. They are not
+replayed after a later click changes the focused field, and a failed context
+creation cannot discard keys that were waiting for its reply.
 Scroll events do not replace the context because they do not move input focus.
 
 ## XIM errors by severity (CayenChat #1356, D113)

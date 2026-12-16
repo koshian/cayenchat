@@ -11,7 +11,7 @@ use gpui_util::ResultExt as _;
 use log::Level;
 use std::{
     cell::{RefCell, RefMut},
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet},
     ops::Deref,
     path::PathBuf,
     rc::{Rc, Weak},
@@ -212,10 +212,6 @@ pub struct X11ClientState {
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
     pub(crate) xim_handler: Option<XimHandler>,
-    /// Keys received while a replacement XIM context is being created.
-    pending_xim_events: VecDeque<Event>,
-    /// Once that bounded queue fills, use the normal key path until XIM is ready.
-    bypass_xim_while_creating: bool,
     /// Paces the attempts to connect to XIM again after it was given up.
     xim_reconnect: XimReconnect,
     pub modifiers: Modifiers,
@@ -533,8 +529,6 @@ impl X11Connection {
                 keyboard_layout,
                 ximc,
                 xim_handler,
-                pending_xim_events: VecDeque::new(),
-                bypass_xim_while_creating: false,
                 xim_reconnect,
 
                 compose_state,
@@ -754,29 +748,26 @@ impl X11Client {
                     continue;
                 }
 
+                if state
+                    .xim_handler
+                    .as_ref()
+                    .is_some_and(|handler| handler.creating)
+                    && matches!(event, Event::KeyPress(_) | Event::KeyRelease(_))
+                {
+                    // Keep native input order while the replacement context is
+                    // pending. Replaying these keys after a later click would
+                    // send them to whichever field has focus then; direct
+                    // dispatch preserves their original target and cannot be
+                    // lost if context creation fails.
+                    drop(state);
+                    self.handle_event(event);
+                    continue;
+                }
+
                 let Some((mut ximc, mut xim_handler)) = state.take_xim() else {
                     continue;
                 };
                 let xim_connected = xim_handler.connected;
-                if xim_handler.creating
-                    && matches!(event, Event::KeyPress(_) | Event::KeyRelease(_))
-                {
-                    if !state.bypass_xim_while_creating
-                        && state.pending_xim_events.len() < 64
-                    {
-                        state.pending_xim_events.push_back(event);
-                        state.restore_xim(ximc, xim_handler);
-                    } else {
-                        state.bypass_xim_while_creating = true;
-                        let queued = std::mem::take(&mut state.pending_xim_events);
-                        state.restore_xim(ximc, xim_handler);
-                        drop(state);
-                        for queued_event in queued.into_iter().chain(std::iter::once(event)) {
-                            self.handle_event(queued_event);
-                        }
-                    }
-                    continue;
-                }
                 drop(state);
 
                 let xim_filtered = ximc.filter_event(&event, &mut xim_handler);
@@ -887,8 +878,6 @@ impl X11Client {
 
     fn xim_given_up(&self) {
         let mut state = self.0.borrow_mut();
-        state.pending_xim_events.clear();
-        state.bypass_xim_while_creating = false;
         // The next `FocusIn` connects again, once this wait is over (#1358).
         let wait = state.xim_reconnect.failed(Instant::now());
         log::info!(
@@ -1636,16 +1625,6 @@ impl X11Client {
                     return;
                 }
                 self.xim_handle_preedit(window, text, selected, ended);
-            }
-            XimCallbackEvent::XimContextReady => {
-                let queued = {
-                    let mut state = self.0.borrow_mut();
-                    state.bypass_xim_while_creating = false;
-                    std::mem::take(&mut state.pending_xim_events)
-                };
-                for event in queued {
-                    self.xim_handle_event(event);
-                }
             }
         };
     }
