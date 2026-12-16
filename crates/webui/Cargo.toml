@@ -1,0 +1,20 @@
+[package]
+name = "cayenchat-webui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license = "GPL-3.0-only"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cayenchat-app.workspace = true
+cayenchat-model.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+gpui.workspace = true
+gpui_platform = { workspace = true, default-features = false }
+gpui-pre-web = { version = "=0.3.12", default-features = false, package = "gpui-pre-web" }
+wasm-bindgen = "0.2"

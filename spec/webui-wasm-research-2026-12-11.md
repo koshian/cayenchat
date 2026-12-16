@@ -29,12 +29,12 @@ lockfile に関わる変更で選択される。これは UI やネットワー�
 0.9.1 (D094)。`gpui-pre` には wasm 向けの executor、UUID / randomness 依存などが
 含まれる。wasm target の dependency graph では `gpui-pre-platform` と `gpui-kit` の両方から
 `gpui-pre-web 0.3.12` に到達する。ただし、アプリの4-pane browser entry point
-はない。現行 pin で
-`cargo check --target wasm32-unknown-unknown -p gpui-pre --locked` を試すと、
-依存 `wasm_thread 0.3.3` が stable では使えない nightly feature
-`stdarch_wasm_atomic_wait` を要求して失敗する。したがって `model` / `app` の
-成功から GPUI 描画可能とは結論できず、現行版で描画、スクロール、リサイズ、
-日本語、IME を動かす検証コードは残さない。
+はない。既存 desktop UI の依存グラフは GPUI Kit が multithreaded Web feature を有効にし、
+`wasm_thread 0.3.3` が stable では使えない nightly feature
+`stdarch_wasm_atomic_wait` を要求する。一方、`gpui-pre-platform` の default feature を無効にし、
+GPUI Kit/native-theme を含めず `gpui-pre-web` の default feature も無効にした専用 browser
+entry crate では `wasm_thread` を依存させず single-threaded Web backend を使える。
+したがって desktop UI crate 全体の wasm 化や GPUI pin 更新は必要条件ではない。
 
 上流の現行 WebAssembly ガイドは `wasm32-unknown-unknown` と `gpui-pre-web`
 0.3.16 を使い、`wasm-bindgen` の browser entry point と WebGPU / WebGL2 canvas
@@ -43,8 +43,8 @@ backend を説明している。GPUI Kit のガイドは Web 対応を component
 現行 pin 0.3.12 / 0.9.1 にそのまま当てはまらない。
 
 同一 Rust view を利用する方向は維持する。必要なのは少なくとも、対応する GPUI
-web backend と Kit の組み合わせ、ブラウザ用 `cdylib` entry / loader / asset 初期化、
-描画 backend の確認である。日本語文字はブラウザに system font database があると
+web backend、ブラウザ用 `cdylib` entry / loader / asset 初期化、描画 backend の確認である。
+GPUI Kit は browser entry の必須依存ではない。日本語文字はブラウザに system font database があると
 仮定できず、必要なフォントを bundle またはロードする必要がある。IMEs の composition
 input、フォーカス、選択とアクセシビリティもブラウザで別途確かめる。上流の
 WebAssembly showcase はこれらの CayenChat での動作保証ではない。
@@ -123,7 +123,39 @@ WebAssembly showcase はこれらの CayenChat での動作保証ではない。
 
 1. #1596: 既存型、desktop利用箇所、wasm制約と責務境界を調査し、この節と decisions に記録する。旧 `web_snapshot` wire DTO / serde依存およびsnapshot専用ログ分類は採用しない。
 2. #1597: model/app表示モデルと表示ロジックを必要最小限に整理し、Desktop UIで共通型を実際に使う。初期化は `AppState::with_networks`、更新は adapter event から `AppState::apply` と desktop描画箇所まで追い、型のlayout / messageサイズと desktop の再描画・ログ経路を既存基準と比較する。
-3. #1598: WebUIをdesktopと同じ表示型および共有表示ロジックで描画し、その初期表示とイベント更新の利用箇所をコードとテストで示す。wasm/browser entry・renderer確認では現行GPUI pinの既知制約を区別し、model/appのwasm checkだけをWebUI実装完了の証拠としない。
+3. #1598: WebUIをdesktopと同じ表示型および共有表示ロジックで描画し、その初期表示とイベント更新の利用箇所をコードとテストで示す。GPUI の single-threaded browser entry は wasm 向けに別 crate に置き、Web backend の描画も確認する。model/app の wasm check だけを WebUI 実装完了の証拠としない。
+
+### #1598 の browser entry
+
+`crates/webui` は共有 `AppState` を初期化し、`Conversation.messages` の `Message` と
+`app::ConnectionStatus` を GPUI view で表示する。2 秒後の `Online` / message サンプル
+イベントは同じ `AppState::apply` 経路で適用され、状態表示を更新して同じ conversation
+log に行を追加する。sender と本文は desktop log と同じ
+`model::display::neutralize_bidi` gate を描画時に通す。browser entry は host connection、
+profile、credentials を持たず、初期値や `AppState` を serialize しない。
+
+desktop の Kit/native-theme 依存は使わず、GPUI 0.3.12 の single-threaded Web backend を
+選ぶ。`gpui-pre-web` multithreaded feature を無効にして stable wasm target で build する。
+標準の UI family `.SystemUIFont` に対応する IBM Plex Sans をアセットとして登録する。
+loader は静的な開発用 HTML で、HTTP server / transport はこの issue の対象外。
+初期状態と event update の一致は `cayenchat-webui` のテストで確認する。
+
+開発時の描画確認は次で再現できる。`wasm-bindgen-cli` は lockfile の `wasm-bindgen`
+と同じ 0.2.128 を使う。生成物は worktree の一時領域に置き、静的ページを配信する。
+
+```sh
+cargo test -p cayenchat-webui --locked
+cargo build --target wasm32-unknown-unknown -p cayenchat-webui --lib --locked
+mkdir -p target/tmp/webui-site/pkg
+cp crates/webui/web/index.html target/tmp/webui-site/index.html
+wasm-bindgen --target web --out-dir target/tmp/webui-site/pkg \
+  "$CARGO_TARGET_DIR/wasm32-unknown-unknown/debug/cayenchat_webui.wasm"
+python3 -m http.server 8765 --directory target/tmp/webui-site
+```
+
+Chromium headless の WebGL2 / SwiftShader で canvas に初期行と2秒後の追加行が描かれる。
+WebGPU が使えない環境では WebGL2 fallback を選ぶ。スクロール、resize、日本語 IME 等の
+ブラウザ固有動作は #1592 で検証する。
 
 各実装のレビューでは、該当段階のUIにおける共通型・表示ロジックの使用箇所、初期表示と更新の一致を確認する。WebUIに通信境界を設ける場合はAppState/host専用型を境界へ露出しないこと、公開項目・サイズ上限・無効時に余分な複製がないこと、protocol adapterがIRC型を表示層へ漏らさないことも確認する。配信・Host/Origin検証・認証は親Issueの通信基盤の範囲であり、#1597/#1598 の前提工程にはしない。性能影響があるログ・イベント経路は `spec/performance.md` の比較基準に従う。
 

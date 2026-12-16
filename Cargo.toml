@@ -9,6 +9,7 @@ members = [
   "crates/cayenslated",
   "crates/app",
   "crates/ui-common",
+  "crates/webui",
   "crates/ui",
 ]
 default-members = ["crates/ui"]
