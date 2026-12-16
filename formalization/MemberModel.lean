@@ -33,6 +33,9 @@ def findMember (members : List Member) (nick : String) : Option Member :=
 def setMember (members : List Member) (member : Member) : List Member :=
   member :: members.filter (fun m => key m.nick != key member.nick)
 
+def renamedMember (member : Member) (new : String) : Member :=
+  { member with nick := new }
+
 def removeMember (members : List Member) (nick : String) : List Member :=
   members.filter (fun m => key m.nick != key nick)
 
@@ -62,10 +65,13 @@ def renameNick (state : State) (old new : String) : State :=
   state.map fun c =>
     match findMember c.members old with
     | none => c
-    | some m => { c with members := setMember (removeMember c.members old) { m with nick := new } }
+    | some m => { c with members := setMember (removeMember c.members old) (renamedMember m new) }
 
 def rankText (m : Member) : String :=
   (if m.op then "o" else "") ++ (if m.voice then "v" else "")
+
+def memberLabel (m : Member) : String :=
+  if m.op then "@" ++ m.nick else if m.voice then "+" ++ m.nick else m.nick
 
 def applyLine (state : State) (line : String) : State := Id.run do
   let fields := line.splitOn "|"
@@ -113,11 +119,20 @@ def snapshot (state : State) : String := Id.run do
     c.name ++ "|" ++ String.intercalate "," (members.toList.map fun m => rankText m ++ ":" ++ m.nick)
   return String.intercalate ";" rows.toList
 
--- Every rename changes only the nickname field; all role facts are retained.
-theorem rename_preserves_roles (m : Member) (old new : String) :
-    (if key m.nick == key old then { m with nick := new } else m).op = m.op ∧
-    (if key m.nick == key old then { m with nick := new } else m).voice = m.voice := by
-  cases h : key m.nick == key old <;> simp [h]
+def namesOutput (state : State) (channel : String) : String := Id.run do
+  let some roster := state.find? (fun c => key c.name == key channel) | return "-"
+  let labels := roster.members.toArray.map memberLabel |>.qsort (fun a b => a ≤ b)
+  return String.intercalate "," labels.toList
+
+-- renameNick inserts this value, so roles survive the executable NICK transition.
+theorem rename_preserves_roles (m : Member) (new : String) :
+    (renamedMember m new).op = m.op ∧ (renamedMember m new).voice = m.voice := by
+  simp [renamedMember]
+
+theorem renameNick_preserves_single_member_roles (m : Member) (new : String) :
+    (renameNick [{ name := "#a", members := [m] }] m.nick new).map
+      (fun c => c.members.map (fun moved => (moved.op, moved.voice))) = [[(m.op, m.voice)]] := by
+  simp [renameNick, findMember, setMember, removeMember, renamedMember, key]
 
 theorem removal_excludes_nickname (members : List Member) (nick : String)
     (member : Member) (listed : member ∈ removeMember members nick) :
@@ -129,6 +144,7 @@ def main : IO Unit := do
   let stdin ← IO.getStdin
   let stdout ← IO.getStdout
   let mut state : State := []
+  let mut publicOutput := "-"
   repeat
     let line ← stdin.getLine
     if line.isEmpty then break
@@ -136,10 +152,17 @@ def main : IO Unit := do
     if command == "check" then
       stdout.putStrLn "--snapshot--"
       stdout.putStrLn (snapshot state)
+      stdout.putStrLn "--public--"
+      stdout.putStrLn publicOutput
+      publicOutput := "-"
     else if command == "reset" then
       state := []
+      publicOutput := "-"
     else
       state := applyLine state command
+      publicOutput := match command.splitOn "|" with
+        | ["names-end", channel] => namesOutput state channel
+        | _ => "-"
 
 end MemberModel
 
