@@ -105,6 +105,7 @@ impl Render for BrowserChat {
             .get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx)))
             .clone();
         let compact = window.viewport_size().height < px(360.);
+        let very_compact = window.viewport_size().height < px(140.);
         let status = match self.state.status(DEMO_NETWORK) {
             Some(ConnectionStatus::Connecting) => "Connecting",
             Some(ConnectionStatus::SigningIn) => "Signing in",
@@ -134,6 +135,33 @@ impl Render for BrowserChat {
         let viewport = window.viewport_size();
         let horizontal_padding = if compact { px(16.) } else { px(48.) };
         let line_width = viewport.width - horizontal_padding;
+        let heading = div()
+            .flex_none()
+            .when(very_compact, |view| {
+                view.flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_lg().child("CayenChat WebUI"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(0x9ca3af))
+                                    .child(DEMO_CHANNEL),
+                            )
+                            .child(div().text_sm().text_color(rgb(0x9ca3af)).child(status)),
+                    )
+            })
+            .when(!very_compact, |view| {
+                view.child(div().text_2xl().child("CayenChat WebUI"))
+                    .child(div().text_color(rgb(0x9ca3af)).child(DEMO_CHANNEL))
+                    .child(div().text_color(rgb(0x9ca3af)).child(status))
+            });
         div()
             .flex()
             .flex_col()
@@ -143,14 +171,7 @@ impl Render for BrowserChat {
             .bg(rgb(0x17191f))
             .text_color(rgb(0xe5e7eb))
             .when(compact, |view| view.gap_1().p_2())
-            .child(div().flex_none().text_2xl().child("CayenChat WebUI"))
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(rgb(0x9ca3af))
-                    .child(DEMO_CHANNEL),
-            )
-            .child(div().flex_none().text_color(rgb(0x9ca3af)).child(status))
+            .child(heading)
             .child(
                 list(log, move |index, _, _| {
                     div()
