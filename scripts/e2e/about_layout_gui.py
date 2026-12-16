@@ -17,12 +17,16 @@ def main():
     parser.add_argument("--session", default="target/tmp/about-layout")
     args = parser.parse_args()
     session = os.path.abspath(args.session)
-    os.environ["CAYENCHAT_GUI_SESSION"] = session
     command = os.path.join(HERE, "gui_session.py")
 
     def run(*parts):
-        result = subprocess.run([sys.executable, command, *parts], check=True,
-                                capture_output=True, text=True)
+        invocation = [sys.executable, command, "--session", session, *parts]
+        result = subprocess.run(invocation, capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError(
+                f"{invocation!r} exited with {result.returncode}\n"
+                f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+            )
         return result.stdout.strip()
 
     run("start", "--app", args.app, "--window-size", "1000x700", "--screen", "1400x1000",

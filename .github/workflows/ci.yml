@@ -353,7 +353,10 @@ jobs:
         run: python3 scripts/e2e/url_bubble_gui.py --app target/debug/cayenchat --session "$RUNNER_TEMP/e2e/url-bubble"
 
       - name: Run About layout GUI test
-        run: python3 scripts/e2e/about_layout_gui.py --app target/debug/cayenchat
+        run: >-
+          python3 scripts/e2e/about_layout_gui.py
+          --app target/debug/cayenchat
+          --session "$RUNNER_TEMP/e2e/about-layout"
 
       - name: Run log colors pixel test
         run: python3 scripts/e2e/log_colors_gui.py --app target/debug/cayenchat
