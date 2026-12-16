@@ -1248,14 +1248,26 @@ impl X11WindowStatePtr {
     }
 
     pub(crate) fn ime_input_target(&self, window: xproto::Window) -> Option<XimInputTarget> {
+        self.ime_input_target_with_selection(window, true)
+    }
+
+    pub(crate) fn ime_input_focus(&self, window: xproto::Window) -> Option<XimInputTarget> {
+        self.ime_input_target_with_selection(window, false)
+    }
+
+    fn ime_input_target_with_selection(
+        &self,
+        window: xproto::Window,
+        with_selection: bool,
+    ) -> Option<XimInputTarget> {
         let mut target = None;
         self.with_ime_input_handler(None, |input_handler| {
             let Some(focus_id) = input_handler.focus_id() else {
                 return;
             };
-            let selection = input_handler
-                .selected_text_range(true)
-                .map(|selection| selection.range);
+            let selection = with_selection
+                .then(|| input_handler.selected_text_range(true).map(|selection| selection.range))
+                .flatten();
             target = Some(XimInputTarget {
                 window,
                 focus_id,
@@ -1303,8 +1315,12 @@ impl X11WindowStatePtr {
         self.state.borrow_mut().last_ime_ranges.clear();
     }
 
+    pub(crate) fn clear_last_ime_range_for(&self, target: &XimInputTarget) {
+        self.clear_ime_range_for(target);
+    }
+
     pub fn handle_ime_preedit(&self, text: String, selected: Option<std::ops::Range<usize>>) {
-        self.handle_ime_preedit_for(None, text, selected);
+        self.handle_ime_preedit_for(None, text, selected, false);
     }
 
     pub(crate) fn handle_ime_preedit_for(
@@ -1312,6 +1328,7 @@ impl X11WindowStatePtr {
         target: Option<XimInputTarget>,
         text: String,
         selected: Option<std::ops::Range<usize>>,
+        cancelled: bool,
     ) {
         if self.is_blocked() {
             return;
@@ -1344,6 +1361,11 @@ impl X11WindowStatePtr {
             input_handler.replace_and_mark_text_in_range(replacement_range, &text, selected);
             resulting_marked_range = input_handler.marked_text_range();
         });
+        if cancelled
+            && let Some(target) = target.as_ref()
+        {
+            self.clear_ime_range_for(target);
+        }
         if let (Some(target), Some(from), Some(to)) =
             (target, original_selection, resulting_marked_range)
         {
@@ -1380,6 +1402,13 @@ impl X11WindowStatePtr {
             range,
             committed,
         });
+    }
+
+    fn clear_ime_range_for(&self, target: &XimInputTarget) {
+        clear_ime_range(
+            &mut self.state.borrow_mut().last_ime_ranges,
+            target.focus_id,
+        );
     }
 
     fn with_ime_input_handler(
@@ -1576,9 +1605,13 @@ fn replacement_range_for_target(
     })
 }
 
+fn clear_ime_range(ranges: &mut VecDeque<LastImeRange>, focus_id: FocusId) {
+    ranges.retain(|previous| previous.focus_id != focus_id);
+}
+
 #[cfg(test)]
 mod delayed_ime_range_tests {
-    use super::{LastImeRange, XimInputTarget, replacement_range_for_target};
+    use super::{LastImeRange, XimInputTarget, clear_ime_range, replacement_range_for_target};
 
     fn target(selection: std::ops::Range<usize>) -> XimInputTarget {
         XimInputTarget {
@@ -1626,6 +1659,29 @@ mod delayed_ime_range_tests {
         };
 
         assert_eq!(replacement_range_for_target(&previous, &other_field), None);
+    }
+
+    #[test]
+    fn cancelled_preedit_does_not_leave_a_replacement_range() {
+        let focus_id = gpui::FocusId::default();
+        let previous = LastImeRange {
+            focus_id,
+            selection: 0..0,
+            range: 0..1,
+            committed: false,
+        };
+        let target = XimInputTarget {
+            window: 42,
+            focus_id,
+            selection: Some(0..0),
+        };
+        let mut ranges = std::collections::VecDeque::from([previous]);
+
+        assert_eq!(replacement_range_for_target(&ranges[0], &target), Some(0..1));
+
+        clear_ime_range(&mut ranges, focus_id);
+
+        assert!(ranges.is_empty());
     }
 }
 

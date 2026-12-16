@@ -1647,27 +1647,48 @@ impl X11Client {
     fn handle_xim_callback_event(&self, event: XimCallbackEvent) {
         match event {
             XimCallbackEvent::XimXEvent(ic_id, event) => {
-                if !self.is_active_xim_context(ic_id) {
+                if !self
+                    .0
+                    .borrow()
+                    .xim_handler
+                    .as_ref()
+                    .is_some_and(|handler| handler.is_current_input_context(ic_id))
+                {
                     return;
                 }
                 self.handle_event(event);
             }
-            XimCallbackEvent::XimPreeditStart(ic_id) => {
+            XimCallbackEvent::XimPreeditStart(ic_id, cancelled_target) => {
                 if !self.is_active_xim_context(ic_id) {
                     return;
+                }
+                if let Some(target) = cancelled_target
+                    && let Some(window) = self.get_window(target.window)
+                {
+                    window.clear_last_ime_range_for(&target);
                 }
             }
             XimCallbackEvent::XimCommitEvent(ic_id, window, target, text) => {
                 if !self.is_active_xim_context(ic_id) {
                     return;
                 }
-                self.xim_handle_commit(window, target, text);
+                self.xim_handle_commit(ic_id, window, target, text);
             }
-            XimCallbackEvent::XimPreeditEvent(ic_id, window, target, text, selected, ended) => {
+            XimCallbackEvent::XimPreeditEvent(
+                ic_id,
+                window,
+                target,
+                text,
+                selected,
+                ended,
+                clear_range,
+            ) => {
                 if !self.is_active_xim_context(ic_id) {
                     return;
                 }
-                self.xim_handle_preedit(window, target, text, selected, ended);
+                self.xim_handle_preedit(
+                    ic_id, window, target, text, selected, ended, clear_range,
+                );
             }
         };
     }
@@ -1677,9 +1698,7 @@ impl X11Client {
             .borrow()
             .xim_handler
             .as_ref()
-            .is_some_and(|handler| {
-                handler.connected && callback_matches_input_context(Some(handler.ic_id), ic_id)
-            })
+            .is_some_and(|handler| handler.connected && handler.has_input_context(ic_id))
     }
 
     fn xim_handle_event(&self, event: Event) -> Option<()> {
@@ -1696,6 +1715,20 @@ impl X11Client {
                 let (mut ximc, mut xim_handler) = state.take_xim()?;
                 drop(state);
                 xim_handler.window = key.event;
+                let field_target = self
+                    .get_window(key.event)
+                    .and_then(|window| window.ime_input_focus(key.event));
+                if let Some(target) = field_target
+                    && let Err(error) = xim_handler.select_input_context(&mut ximc, target.clone())
+                {
+                    let mut state = self.0.borrow_mut();
+                    state.restore_xim(ximc, xim_handler);
+                    drop(state);
+                    if self.handle_xim_error(&error) {
+                        self.handle_event(event);
+                    }
+                    return Some(());
+                }
                 if key.response_type == xproto::KEY_PRESS_EVENT && !is_modifier {
                     let caret_navigation = matches!(
                         keystroke.key.as_str(),
@@ -1725,6 +1758,7 @@ impl X11Client {
                     &key,
                 );
                 let mut state = self.0.borrow_mut();
+                state.composing = xim_handler.is_composing();
                 state.restore_xim(ximc, xim_handler);
                 drop(state);
                 if let Err(error) = forwarded
@@ -1742,6 +1776,7 @@ impl X11Client {
 
     fn xim_handle_commit(
         &self,
+        input_context_id: u16,
         window: xproto::Window,
         target: Option<super::XimInputTarget>,
         text: String,
@@ -1752,7 +1787,16 @@ impl X11Client {
             return None;
         };
         let mut state = self.0.borrow_mut();
-        state.composing = false;
+        if state
+            .xim_handler
+            .as_ref()
+            .is_some_and(|handler| handler.is_current_input_context(input_context_id))
+        {
+            state.composing = state
+                .xim_handler
+                .as_ref()
+                .is_some_and(|handler| handler.is_composing());
+        }
         drop(state);
         window.handle_ime_commit_for(target, text);
         Some(())
@@ -1760,11 +1804,13 @@ impl X11Client {
 
     fn xim_handle_preedit(
         &self,
+        input_context_id: u16,
         window: xproto::Window,
         target: Option<super::XimInputTarget>,
         text: String,
         selected: Option<std::ops::Range<usize>>,
         ended: bool,
+        clear_range: bool,
     ) -> Option<()> {
         let Some(window) = self.get_window(window) else {
             log::error!("bug: Failed to get window for XIM preedit");
@@ -1773,10 +1819,12 @@ impl X11Client {
 
         let mut state = self.0.borrow_mut();
         let (mut ximc, xim_handler) = state.take_xim()?;
-        state.composing = !ended && !text.is_empty();
+        if xim_handler.is_current_input_context(input_context_id) {
+            state.composing = xim_handler.is_composing();
+        }
         drop(state);
         let text = if ended { String::new() } else { text };
-        window.handle_ime_preedit_for(target, text, selected);
+        window.handle_ime_preedit_for(target, text, selected, clear_range);
 
         if let Some(scaled_area) = window.get_ime_area() {
             let ic_attributes = xim_handler.spot_ic_attributes(
@@ -3117,10 +3165,6 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
     key_event_state
 }
 
-fn callback_matches_input_context(active: Option<u16>, callback: u16) -> bool {
-    active == Some(callback)
-}
-
 fn should_suppress_ime_enter(replacement_pending: bool, key: &str) -> bool {
     replacement_pending && key.eq_ignore_ascii_case("enter")
 }
@@ -3132,13 +3176,6 @@ fn should_preserve_enter_guard(composing: bool, creating: bool, creating_spare: 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn callbacks_are_accepted_only_for_the_active_input_context() {
-        assert!(!callback_matches_input_context(None, 7));
-        assert!(!callback_matches_input_context(Some(8), 7));
-        assert!(callback_matches_input_context(Some(8), 8));
-    }
 
     #[test]
     fn only_enter_is_suppressed_while_a_replacement_context_is_pending() {

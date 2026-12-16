@@ -6017,44 +6017,48 @@ the original is never sent instead.
   `UNSET_IC_FOCUS` (after `RESET_IC` during a composition), and move
   `FocusWindow` when the window changed. Upstream created a new context on
   every `FocusIn` and never destroyed it.
-- A button click during a composition unmarks the focused input before the
-  click moves its caret, then resets and destroys that context and switches to
-  a prepared replacement. XIM callbacks carry their input-context ID; callbacks
-  from the old context are ignored, while standalone commits from the new one
-  are accepted even without `PreeditStart`. The latest key before a composition
-  starts captures the active platform input field and UTF-16 selection; once
-  `PreeditStart` arrives, that composition keeps its target through preedit,
-  cancellation and delayed commit callbacks. A later key updates one snapshot
-  for the next composition instead of adding a per-key entry to a shared FIFO.
-  Delayed callbacks use the composition snapshot rather than the field focused
-  when they arrive. A bounded per-field range record replaces preedit text that
-  was unmarked by a focus-changing render, and appends later commits at the same
-  stale caret after the earlier range. Caret-
-  navigation keys and clicks clear saved ranges, including when navigation
-  returns to the same numeric offset. The X11 window keeps a bounded history
-  of eight previous input handlers and
-  eight per-field edit ranges for these delayed callbacks. Once the first
-  context is ready, the X11 client creates one spare asynchronously; after a
-  switch it destroys the old context
-  and replenishes the spare asynchronously. No keyboard or
-  pointer event queue is needed, so this backend does not replay an earlier
-  key after a later click. If a spare is still being
-  created when another composition is clicked, XIM is given up and retried on
-  a later focus rather than reusing a context with ambiguous reset callbacks.
-  During that fallback, ordinary key input is preserved and Enter is consumed
-  until a replacement context is ready, preventing an IME confirmation key
-  from submitting the draft. Losing a spare during its asynchronous refill
-  also preserves this Enter guard through the connection teardown and retry.
-  A refused or stalled creation follows the same connection teardown path
-  (D113, D115).
+- Each focused text field has its own XIM input context, keyed by the native
+  window and `PlatformInputHandler::focus_id()`. Contexts are reused when
+  focus returns to a field and the least recently used context is destroyed
+  after the eight-field bound is reached. Per-context callback state keeps a
+  key's field and UTF-16 selection separate from input sent to another field;
+  delayed callbacks use that context's target rather than the field focused
+  when they arrive. Before the first `PreeditStart`, each field keeps only its
+  latest selection snapshot; after start, the snapshot belongs to that
+  composition through preedit, cancellation and delayed commit callbacks.
+  XIM has no per-key or caret-position callback ID, so the selection snapshot
+  is the narrowest position the client can preserve. A button click during a
+  visible composition unmarks the focused input before the click moves its
+  caret, then resets and replaces that context with a prepared spare. Callbacks
+  from the replaced context are ignored, while standalone commits from the new
+  one are accepted even without `PreeditStart`. A click before a delayed
+  `PreeditStart` leaves the field's context alive so its pending callbacks can
+  still be delivered to that field. A bounded per-field range record replaces
+  preedit text that a focus-changing render has already unmarked and appends
+  later commits at the same stale caret. A `PreeditDone` keeps its target
+  available for a valid following `Commit`; if the next `PreeditStart` arrives
+  first, it confirms cancellation and clears that range. Caret navigation and
+  clicks also clear saved ranges, even when navigation returns to the same
+  numeric offset. The X11 window keeps a
+  bounded history of eight previous input handlers and eight per-field edit
+  ranges for delayed callbacks. The X11 client creates one spare context
+  asynchronously and replenishes it after assigning the spare to a new field.
+  No keyboard or pointer event queue is needed. If a new field needs a context
+  while the spare is still being created, XIM is given up and retried on a
+  later focus. During that fallback, ordinary key input is preserved and Enter
+  is consumed until a replacement context is ready, preventing an IME
+  confirmation key from submitting the draft. Losing a spare during its
+  asynchronous refill also preserves this Enter guard through the connection
+  teardown and retry. A refused or stalled creation follows the same
+  connection teardown path (D113, D115).
 - A small client using the same `zed-xim` and IBus/Mozc confirmed that two input
   contexts receive distinct IDs (`1`, `2`): after moving input to the second
   context, delayed `ResetIcReply`, `PreeditDraw`, `PreeditDone`, and `Commit`
   still named the first ID, while the next composition named the second. This
-  supports rejecting callbacks from the replaced context without a per-field
-  context map. XIM still has no per-key or caret-position callback ID, so the
-  active composition's captured field and selection are the finest target the
-  client can preserve; navigation clears saved replacement ranges.
+  supports routing delayed callbacks through per-field contexts. XIM still has
+  no per-key or caret-position callback ID, so the active composition's
+  captured field and selection are the finest target the client can preserve;
+  navigation clears saved replacement ranges.
 - The same unanswered `CREATE_IC` is never sent twice on a connection. A
   connection whose handshake step or `CREATE_IC` gets no answer for 5 s,
   checked after each batch of X events is handled (so at the latest at the
