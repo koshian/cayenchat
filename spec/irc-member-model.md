@@ -31,21 +31,28 @@ limits and protocol fixtures.
 
 ## Proof and Rust comparison
 
-`renameNick_preserves_single_member_roles` executes the same `renameNick`
-transition used by `applyLine` and proves that an arbitrary single member's
-operator and voice facts remain in the resulting roster under a new nickname.
+`renameNick_preserves_member_roles` proves that when a nickname resolves to a
+member in an arbitrary (possibly multi-member) roster, the `renameNick`
+transition used by `applyLine` leaves that member discoverable under the new
+nickname with its operator and voice facts unchanged. The proof delegates the
+member-list step to `renameMember_preserves_roles`, so it covers the same
+multi-member transition used by the executable model. This is a transition
+property for the renamed member; it does not claim that every possible roster
+or the Rust implementation has been formally verified.
 `removal_excludes_nickname` proves that `removeMember`, used by PART, KICK and
 QUIT, cannot leave a member under the removed nickname (using the model's IRC
 name key). These proofs use no axioms or `sorry`; they prove properties of the
-reference model, not the Rust implementation. The rename theorem's input is a
-one-member roster, so it does not cover collisions with another listed nick.
+reference model, not the Rust implementation. If a rename collides with an
+already listed nickname, the model follows `setMember` and replaces that entry.
 
 The Linux `irc-core` unit test runs `lean --run` on the pinned Lean 4.19.0
 model and compares its roster observation after every event with the actual
 `MemberTable` observation. At a NAMES end, it also compares the list returned
 by `MemberTable::names_end`, which is the `Event::Names` payload consumed by the
-application. Member labels are sorted for comparison because the table's map
-does not promise iteration order. The corpus includes a fixed representative
+application. Each published member is compared as its nickname, role symbol,
+and operator-group flag, sorted by folded nickname because the table's map
+does not promise iteration order. This distinguishes members with the same
+display label but different operator grouping. The corpus includes a fixed representative
 sequence and 64 generated sequences (40 events each) from seed `0x1617_2026`.
 The test wire format rejects reserved delimiters in fields. On failure, the
 test prints the input event stream, observation counts, and the differing or

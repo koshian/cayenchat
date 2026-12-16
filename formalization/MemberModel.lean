@@ -58,14 +58,17 @@ def updateChannel (state : State) (name : String) (f : Channel → Channel) : St
 def ensureEmpty (state : State) (name : String) : State :=
   (state.filter (fun c => key c.name != key name)) ++ [{ name := name }]
 
+def renameMember (members : List Member) (old new : String) : List Member :=
+  match findMember members old with
+  | none => members
+  | some member => setMember (removeMember members old) (renamedMember member new)
+
 def quitNick (state : State) (nick : String) : State :=
   state.map (fun c => { c with members := removeMember c.members nick })
 
 def renameNick (state : State) (old new : String) : State :=
   state.map fun c =>
-    match findMember c.members old with
-    | none => c
-    | some m => { c with members := setMember (removeMember c.members old) (renamedMember m new) }
+    { c with members := renameMember c.members old new }
 
 def rankText (m : Member) : String :=
   (if m.op then "o" else "") ++ (if m.voice then "v" else "")
@@ -121,18 +124,31 @@ def snapshot (state : State) : String := Id.run do
 
 def namesOutput (state : State) (channel : String) : String := Id.run do
   let some roster := state.find? (fun c => key c.name == key channel) | return "-"
-  let labels := roster.members.toArray.map memberLabel |>.qsort (fun a b => a ≤ b)
-  return String.intercalate "," labels.toList
+  let members := roster.members.toArray.qsort (fun a b => key a.nick ≤ key b.nick)
+  return String.intercalate "," (members.toList.map fun m =>
+    m.nick ++ ":" ++ (if m.op then "@" else if m.voice then "+" else "") ++ ":" ++
+      (if m.op then "1" else "0"))
 
 -- renameNick inserts this value, so roles survive the executable NICK transition.
 theorem rename_preserves_roles (m : Member) (new : String) :
     (renamedMember m new).op = m.op ∧ (renamedMember m new).voice = m.voice := by
   simp [renamedMember]
 
-theorem renameNick_preserves_single_member_roles (m : Member) (new : String) :
-    (renameNick [{ name := "#a", members := [m] }] m.nick new).map
-      (fun c => c.members.map (fun moved => (moved.op, moved.voice))) = [[(m.op, m.voice)]] := by
-  simp [renameNick, findMember, setMember, removeMember, renamedMember, key]
+theorem renameMember_preserves_roles (members : List Member) (m : Member) (new : String)
+    (found : findMember members m.nick = some m) :
+    (findMember (renameMember members m.nick new) new).map
+      (fun moved => (moved.op, moved.voice)) = some (m.op, m.voice) := by
+  simp only [renameMember, found]
+  simp [findMember, setMember, renamedMember, key, foldChar]
+
+theorem renameNick_preserves_member_roles (members : List Member) (m : Member) (new : String)
+    (found : findMember members m.nick = some m) :
+    (renameNick [{ name := "#a", members := members }] m.nick new).map
+      (fun channel => (findMember channel.members new).map
+        (fun moved => (moved.op, moved.voice))) = [some (m.op, m.voice)] := by
+  simp only [renameNick, List.map_cons, List.map_nil]
+  simpa using congrArg (fun observation => [observation])
+    (renameMember_preserves_roles members m new found)
 
 theorem removal_excludes_nickname (members : List Member) (nick : String)
     (member : Member) (listed : member ∈ removeMember members nick) :

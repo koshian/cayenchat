@@ -777,12 +777,25 @@ mod formal_model_tests {
                         table
                             .names_end(channel, &Prefixes::default())
                             .map(|members| {
-                                let mut labels: Vec<_> = members
+                                let mut observations = members;
+                                observations.sort_by_key(|member| {
+                                    MemberTable::default().key(&member.nickname)
+                                });
+                                let observations: Vec<_> = observations
                                     .iter()
-                                    .map(|member| member.label().into_owned())
+                                    .map(|member| {
+                                        format!(
+                                            "{}:{}:{}",
+                                            member.nickname,
+                                            member
+                                                .symbol
+                                                .map(|symbol| symbol.to_string())
+                                                .unwrap_or_default(),
+                                            u8::from(member.operator)
+                                        )
+                                    })
                                     .collect();
-                                labels.sort();
-                                labels.join(",")
+                                observations.join(",")
                             });
                 }
                 Self::Part(channel, nick) => {
@@ -995,13 +1008,13 @@ mod formal_model_tests {
 
     #[test]
     fn comparison_rejects_an_intentional_difference() {
-        let expected = "--snapshot--\n#a|o:alice\n--public--\n@alice\n";
-        let actual = "--snapshot--\n#a|:alice\n--public--\n@alice\n";
+        let expected = "--snapshot--\n#a|o:alice\n--public--\nalice:@:1\n";
+        let actual = "--snapshot--\n#a|o:alice\n--public--\nalice:@:0\n";
         assert!(!observations_match(expected, actual));
         let diagnostic = observation_diagnostic(expected, actual, 0, 0);
         assert!(diagnostic.contains("case 0, event 0"));
-        assert!(diagnostic.contains("#a|o:alice"));
-        assert!(diagnostic.contains("#a|:alice"));
+        assert!(diagnostic.contains("alice:@:1"));
+        assert!(diagnostic.contains("alice:@:0"));
 
         let missing = observation_diagnostic(expected, "", 0, 0);
         assert!(missing.contains("expected 1 observations, actual 0 observations"));
