@@ -167,17 +167,18 @@ WebGPU が使えない環境では WebGL2 fallback を選ぶ。スクロール�
   初期状態・更新状態の共有を確認する。
 - 高さ 165 px では見出しとログを単純に縦積みすると追加行が領域外に隠れ、スクロールも
   できなかった。ログを GPUI の可変行高 `List` / `ListState` に置き、残りの高さを使う
-  ようにした。高さ 220 px 未満では余白を縮める。Chrome の狭い viewport では行を折り返し、
+  ようにした。高さ 360 px 未満では余白を縮める。Chrome の狭い viewport では行を折り返し、
   ログの既定位置は上端、新しいイベントを追加した後は末尾へ移動する。手動スクロールで他の
   行を読める。
 - フォント初期化は既存の IBM Plex Sans asset 登録を使い続ける。テストした Chrome と
   Firefox の画面で初期行・更新行の日本語が表示された。これは両ブラウザ・同環境での
   描画確認であり、他の OS におけるフォント fallback の保証ではない。
-- IME 確認欄は高さ 300 px 以上で表示する。以前の 220 px 境界では 380×220〜240 で欄が
-  ログ領域を押し出し、ホイールでも読めなかった。Chrome for Testing と Firefox ESR の
-  実 viewport で 380×299 / 300 / 301 を確認した。299 px では欄を隠して両行を表示し、
-  300 px と 301 px では欄を表示しても折り返したログ行が読め、ホイール下で更新行、上で
-  初期行を読めた。800×450 に戻した後も両行と IME 確認欄が表示される。
+- IME 確認欄は高さ 360 px 以上で表示する。以前の 220 px 境界では 380×220〜240 で欄が
+  ログ領域を押し出し、ホイールでも読めなかった。高さ 360 px 未満では欄を隠して余白を縮め、
+  220 / 240 / 299 / 359 px で両行が読めることを Chrome for Testing と Firefox ESR で確認した。
+  実 viewport で 380×359 / 360 / 361 も確認し、359 px では欄を隠して両行を表示、360 px と
+  361 px では欄と両行を表示した。境界の上下で wheel を操作しても両行を読めた。800×450 に
+  戻した後も両行と IME 確認欄が表示される。
 
 ### 確認済みの環境と範囲
 
@@ -225,9 +226,10 @@ Playwright は次の Chrome を `executablePath` に指定し、以下の起動�
 Playwright の page viewport を 800×450 にしてページを開き、4 秒以上待つ。次に
 `page.setViewportSize({width: 380, height: 165})` を呼び、ログ上で
 `page.mouse.wheel(0, -80)` と `page.mouse.wheel(0, 80)` を行う。画面では接続状態、折り返した
-日本語の更新行、スクロールで切り替わる初期行と更新行を確認する。IME 確認欄の境界は
-高さ 299 / 300 / 301 px の順に確認する。299 px では欄が隠れて両行が表示されること、300 px と
-301 px では欄が表示され、ログ領域上で wheel 下・上を行い更新行・初期行を読めることを確認する。
+日本語の更新行、スクロールで切り替わる初期行と更新行を確認する。確認欄の境界は高さ 220 / 240 /
+359 / 360 / 361 px の順に確認する。359 px では欄が隠れて両行が表示されること、360 px と
+361 px では欄と両行が表示されることを確認する。各段階で wheel 下・上を試し、両行を読めることを
+確かめる。220 / 240 px では確認欄が隠れ、狭い画面のログ表示を優先する。
 最後に 800×450 に戻し、両方の行と IME 確認欄が表示されることを確認する。続けて 380×165 に
 戻して `page.reload()` し、WASM の初期化と 2 秒後の更新が終わるまで 5 秒待つ。更新行が末尾に
 表示され、wheel 上下で初期行と更新行を切り替えられることを繰り返し確認する。再拡大で両行が
@@ -245,7 +247,7 @@ Firefox の全画面 screenshot や kiosk の画面寸法だけでは page viewp
 
 ### 未検証と制約
 
-- WebUI の IME 確認欄は高さ 300 px 以上のときに表示する。GPUI Kit の desktop UI crate には
+- WebUI の IME 確認欄は高さ 360 px 以上のときに表示する。GPUI Kit の desktop UI crate には
   依存せず、既存 `gpui-base` の `InputState` / `Input` を使い、送信処理や独自 composition
   実装は加えない。Chrome for Testing `155.0.8059.84`、Xvfb、独立 D-Bus session、IBus
   `mozc-on` で欄に focus し、`xdotool type nihongo`、Space、Return を行った。composition
@@ -260,9 +262,9 @@ Firefox の全画面 screenshot や kiosk の画面寸法だけでは page viewp
   IME 確認欄をクリックして `xdotool type --clearmodifiers --delay 110 nihongo`、
   `xdotool key space`、`xdotool key Return` を実行する。欄の preedit・候補・確定結果を撮影し、
   確定後は 2 秒待って「日本語」が一度だけ表示されることを確認する。
-- Firefox の実 viewport で resize、wheel、行末を確認済み。確認欄の境界 299 / 300 / 301 px でも
+- Firefox の実 viewport で resize、wheel、行末を確認済み。確認欄の境界 359 / 360 / 361 px でも
   上下 wheel で初期行と更新行を読めることを確認した。Firefox の IME composition と確定、
-  他のブラウザ・OS・IME、他 OS の日本語 font fallback は未検証。高さ 300 px 未満では IME
+  他のブラウザ・OS・IME、他 OS の日本語 font fallback は未検証。高さ 360 px 未満では IME
   確認欄を隠し、ログ一覧が利用可能な高さを優先する。高さ 110 px では固定見出しの下にログを
   読める高さが残らず、base と同じ制約がある。
 

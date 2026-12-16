@@ -104,7 +104,7 @@ impl Render for BrowserChat {
             .ime_input
             .get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx)))
             .clone();
-        let compact = window.viewport_size().height < px(300.);
+        let compact = window.viewport_size().height < px(360.);
         let status = match self.state.status(DEMO_NETWORK) {
             Some(ConnectionStatus::Connecting) => "Connecting",
             Some(ConnectionStatus::SigningIn) => "Signing in",
