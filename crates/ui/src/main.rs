@@ -1438,7 +1438,7 @@ impl ChatWindow {
 
     fn apply_language(&mut self, language: Language, window: &mut Window, cx: &mut Context<Self>) {
         self.i18n = Localizer::new(language);
-        cx.set_global(input::MenuLabels::new(&self.i18n));
+        cx.set_global(input::menu_labels(&self.i18n));
         let placeholder = draft_placeholder(&self.i18n, self.send_key);
         self.draft_input
             .update(cx, |draft, cx| draft.set_placeholder(&placeholder, cx));
@@ -1576,7 +1576,7 @@ impl ChatWindow {
         cx.set_global(input::ShortenPastedAmazon(saved.shorten_amazon_urls));
         cx.set_global(input::ConfirmMultilinePaste(saved.confirm_multiline_paste));
         let i18n = Localizer::new(saved.language);
-        cx.set_global(input::MenuLabels::new(&i18n));
+        cx.set_global(input::menu_labels(&i18n));
         // Every configured server is a network in the tree, connected or not.
         let mut sessions = HashMap::new();
         let mut networks = Vec::new();
@@ -5272,8 +5272,22 @@ impl ChatWindow {
         if input.read(cx).is_composing() {
             return;
         }
+        let text = input.read(cx).text().to_owned();
+        let cursor = input.read(cx).selection().end;
+        let start = input::completion_start(&text, cursor);
+        let prefix = text[start..cursor].to_lowercase();
+        let candidates = if prefix.is_empty() {
+            Vec::new()
+        } else {
+            members
+                .iter()
+                .map(|member| member.nickname.as_str())
+                .filter(|nickname| nickname.to_lowercase().starts_with(&prefix))
+                .map(str::to_owned)
+                .collect()
+        };
         input.update(cx, |input, cx| {
-            input.complete_nickname(&members, window, cx)
+            input.complete_candidates(candidates, window, cx)
         });
     }
 

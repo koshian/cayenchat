@@ -256,6 +256,10 @@ pub fn apply(mode: ThemeMode, appearance: &Appearance, cx: &mut App) {
         }
         cx.refresh_windows();
     }
+    let ui_theme = cx.global::<Theme>().ui;
+    if cx.try_global::<UiTheme>() != Some(&ui_theme) {
+        cx.set_global(ui_theme);
+    }
 }
 
 #[cfg(test)]

@@ -990,7 +990,7 @@ impl SettingsForm {
                 let placeholder = i18n.text(*placeholder_key);
                 Some((
                     item.id,
-                    cx.new(|cx| TextInput::new_settings_field(&placeholder, &text, false, cx)),
+                    cx.new(|cx| crate::input::settings_field(&placeholder, &text, false, cx)),
                 ))
             })
             .collect()

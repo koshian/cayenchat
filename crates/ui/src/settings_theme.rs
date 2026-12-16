@@ -637,7 +637,7 @@ pub(crate) mod tests {
             crate::input::bind_keys(false, cx);
         });
         let (view, cx) = cx.add_window_view(|window, cx| {
-            let input = cx.new(|cx| TextInput::new_settings_field("Host", "", false, cx));
+            let input = cx.new(|cx| crate::input::settings_field("Host", "", false, cx));
             window.focus(&input.focus_handle(cx), cx);
             Controls { input, clicks: 0 }
         });

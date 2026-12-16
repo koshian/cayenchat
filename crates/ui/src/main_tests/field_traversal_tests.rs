@@ -61,9 +61,7 @@ fn tab_moves_between_settings_fields_without_chat_commands(cx: &mut TestAppConte
     let (view, cx) = cx.add_window_view(|window, cx| {
         let fields: Vec<_> = ["Host", "Port", "Password"]
             .into_iter()
-            .map(|name| {
-                cx.new(|cx| TextInput::new_settings_field(name, "", name == "Password", cx))
-            })
+            .map(|name| cx.new(|cx| crate::input::settings_field(name, "", name == "Password", cx)))
             .collect();
         window.focus(&fields[0].focus_handle(cx), cx);
         Settings { fields }
