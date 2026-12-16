@@ -149,7 +149,7 @@ pub fn open(i18n: &Localizer, cx: &mut App) {
     }
     let i18n = i18n.clone();
     settings_theme::ensure_kit(cx);
-    let bounds = Bounds::centered(None, frame_size(size(px(420.), px(400.))), cx);
+    let bounds = Bounds::centered(None, frame_size(size(px(420.), px(480.))), cx);
     let title = i18n.text(Key::AboutTitle);
     let opened = cx.open_window(
         WindowOptions {
@@ -371,6 +371,62 @@ impl Render for AboutWindow {
         let copy_info = copy_info.debug_selector(|| "about-copy-info".into());
         #[cfg(test)]
         let details = details.debug_selector(|| "about-details".into());
+        let copyright = div()
+            .text_sm()
+            .text_color(theme.text_secondary)
+            .child(self.i18n.text(Key::AboutCopyright));
+        #[cfg(test)]
+        let copyright = copyright.debug_selector(|| "about-copyright".into());
+        let repository = div()
+            .id("about-repository")
+            .text_color(theme.link)
+            .cursor_pointer()
+            .child(REPOSITORY_URL)
+            .on_click(|_, _, cx| cx.open_url(REPOSITORY_URL));
+        #[cfg(test)]
+        let repository = repository.debug_selector(|| "about-repository".into());
+        let body = div()
+            .id("about-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div().flex().flex_col().items_center().child(
+                    div()
+                        .text_2xl()
+                        .font_weight(FontWeight::BOLD)
+                        .child("CayenChat"),
+                ),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.surface)
+                    .child(details),
+            )
+            .child(copy_info)
+            .child(copyright)
+            .child(repository);
+        #[cfg(test)]
+        let body = body.debug_selector(|| "about-body".into());
+        let close = div()
+            .id("about-close")
+            .px_3()
+            .py_1()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface)
+            .cursor_pointer()
+            .hover(|d| d.bg(theme.hover_strong))
+            .child(self.i18n.text(Key::AboutClose))
+            .on_click(|_, window, _| window.remove_window());
+        #[cfg(test)]
+        let close = close.debug_selector(|| "about-close".into());
         let content = div()
             .id("about-screen")
             .key_context("AboutWindow")
@@ -393,62 +449,8 @@ impl Render for AboutWindow {
             .text_color(theme.text)
             // The content scrolls when the window is small, so the close
             // button below stays reachable.
-            .child(
-                div()
-                    .id("about-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div().flex().flex_col().items_center().child(
-                            div()
-                                .text_2xl()
-                                .font_weight(FontWeight::BOLD)
-                                .child("CayenChat"),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .p_3()
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.surface)
-                            .child(details),
-                    )
-                    .child(copy_info)
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.text_secondary)
-                            .child(self.i18n.text(Key::AboutCopyright)),
-                    )
-                    .child(
-                        div()
-                            .id("about-repository")
-                            .text_color(theme.link)
-                            .cursor_pointer()
-                            .child(REPOSITORY_URL)
-                            .on_click(|_, _, cx| cx.open_url(REPOSITORY_URL)),
-                    ),
-            )
-            .child(
-                div().flex().justify_end().child(
-                    div()
-                        .id("about-close")
-                        .px_3()
-                        .py_1()
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.surface)
-                        .cursor_pointer()
-                        .hover(|d| d.bg(theme.hover_strong))
-                        .child(self.i18n.text(Key::AboutClose))
-                        .on_click(|_, window, _| window.remove_window()),
-                ),
-            );
+            .child(body)
+            .child(div().flex().justify_end().child(close));
         crate::decorations::window_frame(window, cx, self.i18n.text(Key::AboutTitle), content)
     }
 }
@@ -496,6 +498,68 @@ mod tests {
         let (_, cx) = open_window(info(None, BuildKind::Release), cx);
         assert!(cx.debug_bounds("about-os-version").is_some());
         assert!(!crate::system_info::os_version().is_empty());
+    }
+
+    #[gpui::test]
+    fn the_default_window_keeps_the_wrapped_os_details_visible(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = open_window(info(None, BuildKind::Release), cx);
+        view.update(cx, |view, cx| {
+            view.system_os = Some("Debian GNU/Linux 13 (trixie), Linux 6.12.0-amd64".into());
+            cx.notify();
+        });
+        cx.simulate_resize(gpui::size(px(420.), px(480.)));
+        cx.run_until_parked();
+
+        let body = cx.debug_bounds("about-body").unwrap();
+        let os = cx.debug_bounds("about-os-version").unwrap();
+        assert!(os.size.height > px(20.), "OS row did not wrap: {os:?}");
+        for id in [
+            "about-os-version",
+            "about-copy-info",
+            "about-copyright",
+            "about-repository",
+        ] {
+            let bounds = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("{id} is outside the initial viewport"));
+            assert!(
+                bounds.origin.y >= body.origin.y && bounds.bottom() <= body.bottom(),
+                "{id} is outside the initial viewport: {bounds:?}, {body:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn the_minimum_window_keeps_close_fixed_and_can_scroll_to_the_repository(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = open_window(info(None, BuildKind::Release), cx);
+        view.update(cx, |view, cx| {
+            view.system_os = Some("Debian GNU/Linux 13 (trixie), Linux 6.12.0-amd64".into());
+            cx.notify();
+        });
+        cx.simulate_resize(gpui::size(px(360.), px(280.)));
+        cx.run_until_parked();
+
+        let close = cx.debug_bounds("about-close").unwrap();
+        let body = cx.debug_bounds("about-body").unwrap();
+        assert!(close.origin.y >= body.bottom(), "{close:?} {body:?}");
+        let repository = cx.debug_bounds("about-repository").unwrap();
+        assert!(
+            repository.bottom() > body.bottom(),
+            "{repository:?} {body:?}"
+        );
+
+        cx.simulate_event(gpui::ScrollEvent {
+            position: body.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-1000.))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("about-repository").unwrap().bottom() <= body.bottom());
+        assert_eq!(cx.debug_bounds("about-close").unwrap(), close);
     }
 
     #[test]
