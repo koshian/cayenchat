@@ -12,7 +12,7 @@
 //! still waits for that very request (its [`CancelToken`]), so a result of a
 //! translation that was cancelled, pressed again or removed is dropped.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +35,8 @@ use crate::localization::Key as TextKey;
 use crate::theme::Theme;
 use crate::tooltip::TextTooltip;
 use crate::translate_daemon;
+use cayenchat_translate_ui::ReceivedTranslations;
+pub(crate) use cayenchat_translate_ui::{Key, Pressed, View};
 
 /// The group of a message row: its button shows while the row is hovered.
 pub(crate) const ROW_GROUP: &str = "message-row";
@@ -48,61 +50,13 @@ const BUTTON_WIDTH: f32 = 30.;
 /// The button stays this far from the row's right end, clear of the strip.
 const SCROLLBAR_OVERLAP: f32 = crate::scrollbar::TRACK_WIDTH - crate::channel_look::FRAME_X;
 
-/// Translations kept at once. A bounded log drops old messages; this bounds
-/// what is kept for them.
-pub(crate) const MAX_ENTRIES: usize = 200;
-
-/// The message a translation belongs to.
-pub(crate) type Key = (ConversationId, u64);
+/// Translations kept at once, bounded independently of the message log.
+#[cfg(test)]
+pub(crate) const MAX_ENTRIES: usize = ReceivedTranslations::MAX_ENTRIES;
 
 /// Why there is no translation, in the terms the window shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Failure {
-    /// Too many translations are waiting.
-    Busy,
-    /// The message is too long to translate.
-    TooLong,
-    /// The model file is missing.
-    NoModel,
-    /// This build has no engine.
-    Unavailable,
-    /// Loading the model or generating failed.
-    Engine,
-    /// The model file does not match its official SHA-256 (#1205).
-    ModelDamaged,
-    /// The external server is not set up, cannot be reached, refused the
-    /// request or answered for another model (#1390).
-    Server,
-}
-
-impl Failure {
-    pub(crate) fn of(error: &Error) -> Option<Self> {
-        match error {
-            Error::Cancelled => None,
-            Error::Busy => Some(Self::Busy),
-            Error::BadInput => Some(Self::TooLong),
-            Error::NoModel => Some(Self::NoModel),
-            Error::Unavailable => Some(Self::Unavailable),
-            Error::Engine(_) => Some(Self::Engine),
-            Error::GpuContextInit(_) => Some(Self::Engine),
-            Error::ModelMismatch | Error::Server => Some(Self::Server),
-            Error::ModelDamaged => Some(Self::ModelDamaged),
-        }
-    }
-
-    /// The localization key of the text shown in the row.
-    pub(crate) fn text_key(self) -> TextKey {
-        match self {
-            Self::Busy => TextKey::TranslationErrorBusy,
-            Self::TooLong => TextKey::TranslationErrorTooLong,
-            Self::NoModel => TextKey::TranslationErrorNoModel,
-            Self::Unavailable => TextKey::TranslationErrorUnavailable,
-            Self::Engine => TextKey::TranslationErrorEngine,
-            Self::ModelDamaged => TextKey::TranslationErrorModelDamaged,
-            Self::Server => TextKey::TranslationErrorServer,
-        }
-    }
-}
+#[cfg(test)]
+pub(crate) use cayenchat_translate_ui::Failure;
 
 /// The external server the settings name (#1390). The API key is not here:
 /// it is read from the credential store when a translator is made.
@@ -149,36 +103,6 @@ impl Server {
     fn sends_key(&self) -> bool {
         self.key_url.as_deref() == Some(self.url.as_str())
     }
-}
-
-enum State {
-    Pending(CancelToken),
-    Done(String),
-    Failed(Failure),
-}
-
-struct Entry {
-    state: State,
-    /// Done translations toggle; the others are always shown.
-    shown: bool,
-}
-
-/// What a row shows under its message.
-pub(crate) enum View<'a> {
-    Pending,
-    Text(&'a str),
-    Failed(Failure),
-}
-
-/// What pressing the button did.
-#[derive(Debug)]
-pub(crate) enum Pressed {
-    /// Translate: the caller submits the request with this token.
-    Start(CancelToken),
-    /// A running translation was cancelled and removed.
-    Cancelled,
-    /// A finished translation was shown or hidden.
-    Toggled,
 }
 
 /// What a translation is for. Each use has its model in the settings (#1189).
@@ -309,9 +233,7 @@ pub(crate) struct Translations {
     translator: Option<Arc<Translator>>,
     /// The longest the translation window's update effects take (#1188).
     animation_ms: u32,
-    entries: HashMap<Key, Entry>,
-    /// Oldest first, for the bound.
-    order: VecDeque<Key>,
+    received: ReceivedTranslations,
 }
 
 impl Translations {
@@ -329,8 +251,7 @@ impl Translations {
             device: TranslationDevice::default(),
             translator: None,
             animation_ms: cayenchat_storage::TRANSLATE_ANIMATION_DEFAULT_MS,
-            entries: HashMap::new(),
-            order: VecDeque::new(),
+            received: ReceivedTranslations::new(),
         }
     }
 
@@ -541,15 +462,7 @@ impl Translations {
         // Dropping the translator tells what still waits in it and ends the
         // thread, which frees the model once the running request stops.
         self.translator = None;
-        self.order.clear();
-        let mut changed = Vec::new();
-        for (key, entry) in self.entries.drain() {
-            if let State::Pending(token) = &entry.state {
-                token.cancel();
-            }
-            changed.push(key);
-        }
-        changed
+        self.received.clear()
     }
 
     /// The translator, made on first use by `make` for the backend of the
@@ -574,74 +487,20 @@ impl Translations {
 
     /// What the row of `key` shows, if anything.
     pub(crate) fn view(&self, key: Key) -> Option<View<'_>> {
-        let entry = self.entries.get(&key)?;
-        match &entry.state {
-            State::Pending(_) => Some(View::Pending),
-            State::Done(_) if !entry.shown => None,
-            State::Done(text) => Some(View::Text(text)),
-            State::Failed(failure) => Some(View::Failed(*failure)),
-        }
+        self.received.view(key)
     }
 
     /// The button or menu item of the message `key`. The messages whose rows
     /// changed (the entry, and the oldest one when the bound was reached) are
     /// added to `changed`.
     pub(crate) fn press(&mut self, key: Key, changed: &mut Vec<Key>) -> Pressed {
-        changed.push(key);
-        match self.entries.get_mut(&key).map(|entry| &mut entry.state) {
-            Some(State::Pending(token)) => {
-                token.cancel();
-                self.forget(key);
-                Pressed::Cancelled
-            }
-            Some(State::Done(_)) => {
-                let entry = self.entries.get_mut(&key).expect("looked up above");
-                entry.shown = !entry.shown;
-                Pressed::Toggled
-            }
-            // A failure is retried.
-            Some(State::Failed(_)) => Pressed::Start(self.start(key)),
-            None => {
-                while self.entries.len() >= MAX_ENTRIES {
-                    let Some(oldest) = self.order.front().copied() else {
-                        break;
-                    };
-                    self.remove(oldest);
-                    changed.push(oldest);
-                }
-                Pressed::Start(self.start(key))
-            }
-        }
-    }
-
-    fn start(&mut self, key: Key) -> CancelToken {
-        let token = CancelToken::new();
-        let entry = Entry {
-            state: State::Pending(token.clone()),
-            shown: true,
-        };
-        if self.entries.insert(key, entry).is_none() {
-            self.order.push_back(key);
-        }
-        token
-    }
-
-    fn forget(&mut self, key: Key) {
-        self.entries.remove(&key);
-        self.order.retain(|kept| *kept != key);
+        self.received.press(key, changed)
     }
 
     /// Removes the translation of `key` (the × of the row), cancelling it if
     /// it runs. Returns whether there was one.
     pub(crate) fn remove(&mut self, key: Key) -> bool {
-        let Some(entry) = self.entries.get(&key) else {
-            return false;
-        };
-        if let State::Pending(token) = &entry.state {
-            token.cancel();
-        }
-        self.forget(key);
-        true
+        self.received.remove(key)
     }
 
     /// Applies the result of the request made with `token`. Only the entry
@@ -653,45 +512,18 @@ impl Translations {
         token: &CancelToken,
         result: Result<String, Error>,
     ) -> bool {
-        let Some(entry) = self.entries.get_mut(&key) else {
-            return false;
-        };
-        let State::Pending(waiting) = &entry.state else {
-            return false;
-        };
-        if !waiting.same(token) {
-            return false;
-        }
-        match result {
-            Ok(text) => {
-                entry.state = State::Done(text);
-                entry.shown = true;
-            }
-            Err(error) => match Failure::of(&error) {
-                Some(failure) => entry.state = State::Failed(failure),
-                None => self.forget(key),
-            },
-        }
-        true
+        self.received.finish(key, token, result)
     }
 
     /// Ends the translations of conversations that are gone. Returns nothing
     /// to redraw: their rows are gone with them.
     pub(crate) fn forget_conversations(&mut self, removed: &[ConversationId]) {
-        let keys: Vec<Key> = self
-            .entries
-            .keys()
-            .filter(|(id, _)| removed.contains(id))
-            .copied()
-            .collect();
-        for key in keys {
-            self.remove(key);
-        }
+        self.received.forget_conversations(removed);
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.received.len()
     }
 }
 
@@ -1138,7 +970,7 @@ impl ChatWindow {
                 display::shown_line(&display::strip_formatting(text), Some(SHOWN_LIMIT)),
                 theme.time,
             ),
-            View::Failed(failure) => (self.i18n.text(failure.text_key()), theme.warning),
+            View::Failed(failure) => (self.i18n.text_named(failure.text_key().0), theme.warning),
         };
         Some(
             div()

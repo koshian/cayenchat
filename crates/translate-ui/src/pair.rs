@@ -25,19 +25,18 @@ use cayenchat_translate::{
 };
 use gpui::{prelude::*, *};
 
-use crate::dialog;
-use crate::input::{Pasted, TextInput};
-use crate::localization::{Key, Localizer};
-use crate::theme::Theme;
-use crate::translate_effect;
-use crate::translation::Failure;
+use crate::Failure;
+use crate::effect as translate_effect;
+use cayenchat_ui_common::dialog;
+use cayenchat_ui_common::input::{Pasted, TextInput};
+use cayenchat_ui_common::theme::UiTheme;
 
 /// How long the original must stay unchanged before it is translated again.
-pub(crate) const AUTO_UPDATE_DELAY: Duration = Duration::from_millis(500);
+pub const AUTO_UPDATE_DELAY: Duration = Duration::from_millis(500);
 
 /// What the translation field shows the state of.
 #[derive(Clone, Debug)]
-pub(crate) enum Progress {
+pub enum Progress {
     /// The translation is what it was asked to be (or was edited by hand).
     Idle,
     /// The original changed; the translation starts after the delay.
@@ -50,13 +49,13 @@ pub(crate) enum Progress {
 
 /// Which of the two language choices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Side {
+pub enum Side {
     From,
     Into,
 }
 
 /// A view that owns a [`TranslatePair`].
-pub(crate) trait Host: Sized + 'static {
+pub trait Host: Sized + 'static {
     /// The pair, while the view has one.
     fn pair(&mut self) -> Option<&mut TranslatePair>;
     /// The translator that runs the requests (the app's one, with its limits).
@@ -67,12 +66,31 @@ pub(crate) trait Host: Sized + 'static {
     fn animation_ms(&mut self, _cx: &mut Context<Self>) -> u32 {
         0
     }
+
+    /// Accent color used for highlights in the standalone panel.
+    fn highlight_color(&self, cx: &App) -> Hsla {
+        cayenchat_ui_common::theme::current(cx).selected.into()
+    }
+
+    /// Language used as the initial target of a standalone translation view.
+    fn initial_language() -> Language {
+        system_language()
+    }
+}
+
+/// A product locale key. The host resolves it through its own catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextKey(pub &'static str);
+
+/// Localizer implemented by the host application.
+pub trait TextCatalog {
+    fn text(&self, key: TextKey) -> String;
 }
 
 /// The original's highlight after a text from outside (#1188). Drawn by the
 /// view that owns the pair, while [`Highlight::active`].
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Highlight {
+pub struct Highlight {
     /// A new one for each highlight, so the view restarts its fade.
     pub serial: usize,
     pub duration: Duration,
@@ -83,17 +101,13 @@ pub(crate) struct Highlight {
 }
 
 /// The color a highlight starting now takes (#1202).
-fn highlight_color(cx: &App) -> Hsla {
-    crate::settings_theme::accent(cx).unwrap_or_else(|| crate::theme::current(cx).selected.into())
-}
-
 impl Highlight {
-    pub(crate) fn active(&self) -> bool {
+    pub fn active(&self) -> bool {
         self.started.elapsed() < self.duration
     }
 }
 
-pub(crate) struct TranslatePair {
+pub struct TranslatePair {
     /// `None`: the model detects the language of the original.
     pub from: Option<Language>,
     /// `None`: Japanese and English switch (Japanese into English and the
@@ -106,8 +120,8 @@ pub(crate) struct TranslatePair {
     pub translated: Entity<TextInput>,
     /// The texts last seen in the fields, to tell a change of text from a
     /// caret move (both notify the field).
-    seen_source: String,
-    seen_translated: String,
+    pub seen_source: String,
+    pub seen_translated: String,
     pub progress: Progress,
     /// The translation was edited by hand: it is not replaced until asked.
     pub manual: bool,
@@ -131,19 +145,13 @@ pub(crate) struct TranslatePair {
     _subscriptions: [Subscription; 3],
 }
 
-#[cfg(test)]
-pub(crate) fn press_picker_for_test<H: Host>(host: &mut H, side: Side, cx: &mut Context<H>) {
-    press_picker(host, side, cx);
-}
-
 impl TranslatePair {
-    #[cfg(test)]
-    pub(crate) fn picker_open(&self) -> bool {
+    pub fn picker_open(&self) -> bool {
         self.picker.is_some()
     }
 
     /// A pair over the two fields. `source` holds the original already.
-    pub(crate) fn new<H: Host>(
+    pub fn new<H: Host>(
         source: Entity<TextInput>,
         translated: Entity<TextInput>,
         (from, into): (Option<Language>, Option<Language>),
@@ -181,12 +189,12 @@ impl TranslatePair {
     }
 
     /// Every input, for the composition check.
-    pub(crate) fn inputs(&self) -> impl Iterator<Item = &Entity<TextInput>> {
+    pub fn inputs(&self) -> impl Iterator<Item = &Entity<TextInput>> {
         [&self.source, &self.translated].into_iter()
     }
 
     /// Cancels the running translation, if any.
-    pub(crate) fn cancel_running(&mut self) {
+    pub fn cancel_running(&mut self) {
         if let Progress::Running(token) = &self.progress {
             token.cancel();
         }
@@ -195,7 +203,7 @@ impl TranslatePair {
     /// Sets the progress and, in the translation window, with it whether the
     /// translation field may be copied from: not while it holds the answer to
     /// an older original (awaited or failed), whether or not a mask is drawn.
-    pub(crate) fn set_progress(&mut self, progress: Progress, cx: &mut App) {
+    pub fn set_progress(&mut self, progress: Progress, cx: &mut App) {
         let locked = self.standalone && !matches!(progress, Progress::Idle);
         self.progress = progress;
         self.translated
@@ -204,7 +212,7 @@ impl TranslatePair {
 
     /// Cancels everything that is on its way (the running translation and the
     /// wait before one), leaving the fields as they are.
-    pub(crate) fn stop(&mut self, cx: &mut App) {
+    pub fn stop(&mut self, cx: &mut App) {
         self.cancel_running();
         self.delay = None;
         if matches!(self.progress, Progress::Running(_) | Progress::Waiting) {
@@ -233,13 +241,15 @@ impl TranslatePair {
     }
 
     /// The text of the status line, if there is something to say.
-    pub(crate) fn status(&self) -> Option<(Key, StatusKind)> {
+    pub fn status(&self) -> Option<(TextKey, StatusKind)> {
         match &self.progress {
             Progress::Waiting | Progress::Running(_) => {
-                Some((Key::TranslateDialogPending, StatusKind::Quiet))
+                Some((TextKey("translation_dialog_pending"), StatusKind::Quiet))
             }
             Progress::Failed(failure) => Some((failure.text_key(), StatusKind::Warning)),
-            Progress::Idle if self.manual => Some((Key::TranslateDialogManual, StatusKind::Quiet)),
+            Progress::Idle if self.manual => {
+                Some((TextKey("translation_dialog_manual"), StatusKind::Quiet))
+            }
             Progress::Idle => None,
         }
     }
@@ -253,14 +263,14 @@ impl Drop for TranslatePair {
 
 /// How the status line is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StatusKind {
+pub enum StatusKind {
     Quiet,
     Warning,
 }
 
 /// A model's answer or an original as one line of plain text: no formatting
 /// codes and no line breaks (an IRC message is one line).
-pub(crate) fn one_plain_line(text: &str) -> String {
+pub fn one_plain_line(text: &str) -> String {
     display::strip_formatting(text)
         .split(['\r', '\n'])
         .map(str::trim)
@@ -380,7 +390,7 @@ fn auto_update_due<H: Host>(host: &mut H, cx: &mut Context<H>) -> bool {
 }
 
 /// Translates the original now: cancels what runs, then asks again.
-pub(crate) fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
+pub fn run<H: Host>(host: &mut H, cx: &mut Context<H>) {
     let animation_ms = effect_ms(host, cx);
     let Some(pair) = host.pair() else {
         return;
@@ -461,7 +471,7 @@ fn clear_effect<H: 'static>(pair: &TranslatePair, cx: &mut Context<H>) {
 /// Highlights the original (#1188): a text came from outside.
 fn flash_source<H: Host>(host: &mut H, cx: &mut Context<H>) {
     let duration = translate_effect::highlight_duration(effect_ms(host, cx));
-    let color = highlight_color(cx);
+    let color = host.highlight_color(cx);
     let Some(pair) = host.pair() else {
         return;
     };
@@ -538,7 +548,7 @@ fn finished<H: Host>(
 /// Puts a text that came from outside (#1179, `cayenslate --panel`) into the
 /// original with its languages and model and translates it now, replacing
 /// whatever the fields held.
-pub(crate) fn load<H: Host>(
+pub fn load<H: Host>(
     host: &mut H,
     text: &str,
     from: Option<Language>,
@@ -570,7 +580,7 @@ pub(crate) fn load<H: Host>(
 
 /// Ends the wait of an automatic update and translates now (Enter in the
 /// original).
-pub(crate) fn bring_forward<H: Host>(host: &mut H, cx: &mut Context<H>) {
+pub fn bring_forward<H: Host>(host: &mut H, cx: &mut Context<H>) {
     if let Some(pair) = host.pair() {
         pair.delay = None;
     }
@@ -578,7 +588,7 @@ pub(crate) fn bring_forward<H: Host>(host: &mut H, cx: &mut Context<H>) {
 }
 
 /// "Translate again": now, replacing a translation edited by hand.
-pub(crate) fn again<H: Host>(host: &mut H, cx: &mut Context<H>) {
+pub fn again<H: Host>(host: &mut H, cx: &mut Context<H>) {
     let Some(pair) = host.pair() else {
         return;
     };
@@ -589,7 +599,7 @@ pub(crate) fn again<H: Host>(host: &mut H, cx: &mut Context<H>) {
 
 /// A new language for `side`: the translation is made again (this is an
 /// explicit request, so a hand-edited one is replaced).
-pub(crate) fn set_language<H: Host>(
+pub fn set_language<H: Host>(
     host: &mut H,
     side: Side,
     language: Option<Language>,
@@ -615,7 +625,7 @@ pub(crate) fn set_language<H: Host>(
 /// A new model: the translation is made again with it, like a change of
 /// language (an explicit request, so a hand-edited translation is replaced).
 /// Nothing but this pair changes.
-pub(crate) fn set_model<H: Host>(host: &mut H, model: ModelId, cx: &mut Context<H>) {
+pub fn set_model<H: Host>(host: &mut H, model: ModelId, cx: &mut Context<H>) {
     let Some(pair) = host.pair() else {
         return;
     };
@@ -630,7 +640,7 @@ pub(crate) fn set_model<H: Host>(host: &mut H, model: ModelId, cx: &mut Context<
 /// The two languages after "swap", or `None` when swapping would mean
 /// guessing one: an automatic side has no language to move to the other
 /// side, and the automatic target takes no source language.
-pub(crate) fn swapped(
+pub fn swapped(
     from: Option<Language>,
     into: Option<Language>,
 ) -> Option<(Option<Language>, Option<Language>)> {
@@ -640,7 +650,7 @@ pub(crate) fn swapped(
 /// Swaps the languages only. The original is kept as the user wrote it (a
 /// translation, edited by hand or not, never replaces it) and is translated
 /// with the swapped languages.
-pub(crate) fn swap<H: Host>(host: &mut H, cx: &mut Context<H>) {
+pub fn swap<H: Host>(host: &mut H, cx: &mut Context<H>) {
     let Some(pair) = host.pair() else {
         return;
     };
@@ -681,7 +691,7 @@ fn index_of(side: Side, into: Option<Language>, choice: Option<Language>) -> usi
 /// The language of the user's OS locale, which a translation window starts
 /// with as its target; English when the locale is unknown or not one the
 /// model has.
-pub(crate) fn system_language() -> Language {
+pub fn system_language() -> Language {
     // Tests do not depend on the machine they run on.
     #[cfg(test)]
     return Language::English;
@@ -692,82 +702,82 @@ pub(crate) fn system_language() -> Language {
 }
 
 /// The text of a language, or of the automatic entry of `side`.
-pub(crate) fn choice_text(i18n: &Localizer, side: Side, choice: Option<Language>) -> String {
+pub fn choice_text(i18n: &impl TextCatalog, side: Side, choice: Option<Language>) -> String {
     i18n.text(match (choice, side) {
         (Some(language), _) => language_key(language),
-        (None, Side::From) => Key::TranslationLangAutoDetect,
-        (None, Side::Into) => Key::TranslationLangAutoJaEn,
+        (None, Side::From) => TextKey("translation_lang_auto"),
+        (None, Side::Into) => TextKey("translation_lang_auto_ja_en"),
     })
 }
 
-pub(crate) fn language_key(language: Language) -> Key {
+pub fn language_key(language: Language) -> TextKey {
     use Language as L;
     match language {
-        L::Japanese => Key::TranslationLangJa,
-        L::English => Key::TranslationLangEn,
-        L::ChineseSimplified => Key::TranslationLangZhHans,
-        L::ChineseTraditional => Key::TranslationLangZhHant,
-        L::Korean => Key::TranslationLangKo,
-        L::Arabic => Key::TranslationLangAr,
-        L::Azerbaijani => Key::TranslationLangAz,
-        L::Belarusian => Key::TranslationLangBe,
-        L::Bulgarian => Key::TranslationLangBg,
-        L::Bengali => Key::TranslationLangBn,
-        L::Catalan => Key::TranslationLangCa,
-        L::Cebuano => Key::TranslationLangCeb,
-        L::German => Key::TranslationLangDe,
-        L::Spanish => Key::TranslationLangEs,
-        L::Estonian => Key::TranslationLangEt,
-        L::Basque => Key::TranslationLangEu,
-        L::Persian => Key::TranslationLangFa,
-        L::French => Key::TranslationLangFr,
-        L::Gujarati => Key::TranslationLangGu,
-        L::Hebrew => Key::TranslationLangHe,
-        L::Hindi => Key::TranslationLangHi,
-        L::Croatian => Key::TranslationLangHr,
-        L::Hungarian => Key::TranslationLangHu,
-        L::Armenian => Key::TranslationLangHy,
-        L::Indonesian => Key::TranslationLangId,
-        L::Italian => Key::TranslationLangIt,
-        L::Javanese => Key::TranslationLangJv,
-        L::Georgian => Key::TranslationLangKa,
-        L::Kazakh => Key::TranslationLangKk,
-        L::Khmer => Key::TranslationLangKm,
-        L::Lithuanian => Key::TranslationLangLt,
-        L::Latvian => Key::TranslationLangLv,
-        L::Malayalam => Key::TranslationLangMl,
-        L::Marathi => Key::TranslationLangMr,
-        L::Malay => Key::TranslationLangMs,
-        L::Burmese => Key::TranslationLangMy,
-        L::Nepali => Key::TranslationLangNe,
-        L::Dutch => Key::TranslationLangNl,
-        L::Punjabi => Key::TranslationLangPa,
-        L::Polish => Key::TranslationLangPl,
-        L::Russian => Key::TranslationLangRu,
-        L::Sinhala => Key::TranslationLangSi,
-        L::Slovak => Key::TranslationLangSk,
-        L::Slovenian => Key::TranslationLangSl,
-        L::Serbian => Key::TranslationLangSr,
-        L::Swahili => Key::TranslationLangSw,
-        L::Tamil => Key::TranslationLangTa,
-        L::Telugu => Key::TranslationLangTe,
-        L::Thai => Key::TranslationLangTh,
-        L::Tagalog => Key::TranslationLangTl,
-        L::Urdu => Key::TranslationLangUr,
-        L::Uzbek => Key::TranslationLangUz,
-        L::Vietnamese => Key::TranslationLangVi,
+        L::Japanese => TextKey("translation_lang_ja"),
+        L::English => TextKey("translation_lang_en"),
+        L::ChineseSimplified => TextKey("translation_lang_zh_hans"),
+        L::ChineseTraditional => TextKey("translation_lang_zh_hant"),
+        L::Korean => TextKey("translation_lang_ko"),
+        L::Arabic => TextKey("translation_lang_ar"),
+        L::Azerbaijani => TextKey("translation_lang_az"),
+        L::Belarusian => TextKey("translation_lang_be"),
+        L::Bulgarian => TextKey("translation_lang_bg"),
+        L::Bengali => TextKey("translation_lang_bn"),
+        L::Catalan => TextKey("translation_lang_ca"),
+        L::Cebuano => TextKey("translation_lang_ceb"),
+        L::German => TextKey("translation_lang_de"),
+        L::Spanish => TextKey("translation_lang_es"),
+        L::Estonian => TextKey("translation_lang_et"),
+        L::Basque => TextKey("translation_lang_eu"),
+        L::Persian => TextKey("translation_lang_fa"),
+        L::French => TextKey("translation_lang_fr"),
+        L::Gujarati => TextKey("translation_lang_gu"),
+        L::Hebrew => TextKey("translation_lang_he"),
+        L::Hindi => TextKey("translation_lang_hi"),
+        L::Croatian => TextKey("translation_lang_hr"),
+        L::Hungarian => TextKey("translation_lang_hu"),
+        L::Armenian => TextKey("translation_lang_hy"),
+        L::Indonesian => TextKey("translation_lang_id"),
+        L::Italian => TextKey("translation_lang_it"),
+        L::Javanese => TextKey("translation_lang_jv"),
+        L::Georgian => TextKey("translation_lang_ka"),
+        L::Kazakh => TextKey("translation_lang_kk"),
+        L::Khmer => TextKey("translation_lang_km"),
+        L::Lithuanian => TextKey("translation_lang_lt"),
+        L::Latvian => TextKey("translation_lang_lv"),
+        L::Malayalam => TextKey("translation_lang_ml"),
+        L::Marathi => TextKey("translation_lang_mr"),
+        L::Malay => TextKey("translation_lang_ms"),
+        L::Burmese => TextKey("translation_lang_my"),
+        L::Nepali => TextKey("translation_lang_ne"),
+        L::Dutch => TextKey("translation_lang_nl"),
+        L::Punjabi => TextKey("translation_lang_pa"),
+        L::Polish => TextKey("translation_lang_pl"),
+        L::Russian => TextKey("translation_lang_ru"),
+        L::Sinhala => TextKey("translation_lang_si"),
+        L::Slovak => TextKey("translation_lang_sk"),
+        L::Slovenian => TextKey("translation_lang_sl"),
+        L::Serbian => TextKey("translation_lang_sr"),
+        L::Swahili => TextKey("translation_lang_sw"),
+        L::Tamil => TextKey("translation_lang_ta"),
+        L::Telugu => TextKey("translation_lang_te"),
+        L::Thai => TextKey("translation_lang_th"),
+        L::Tagalog => TextKey("translation_lang_tl"),
+        L::Urdu => TextKey("translation_lang_ur"),
+        L::Uzbek => TextKey("translation_lang_uz"),
+        L::Vietnamese => TextKey("translation_lang_vi"),
     }
 }
 
 /// The button of a language list: pressing it opens the list, or takes the
 /// entry the list points at.
-pub(crate) fn language_button<H: Host>(
+pub fn language_button<H: Host>(
     id: &'static str,
     side: Side,
     pair: &TranslatePair,
     focus: &FocusHandle,
-    i18n: &Localizer,
-    theme: &Theme,
+    i18n: &impl TextCatalog,
+    theme: &UiTheme,
     cx: &mut Context<H>,
 ) -> Div {
     let choice = match side {
@@ -824,7 +834,7 @@ pub(crate) fn language_button<H: Host>(
 
 /// A press of a language button: it opens its list at the current language,
 /// and pressed again it takes the entry the list points at.
-fn press_picker<H: Host>(host: &mut H, side: Side, cx: &mut Context<H>) {
+pub fn press_picker<H: Host>(host: &mut H, side: Side, cx: &mut Context<H>) {
     let Some(pair) = host.pair() else {
         return;
     };
@@ -845,7 +855,7 @@ fn press_picker<H: Host>(host: &mut H, side: Side, cx: &mut Context<H>) {
 }
 
 /// Closes an open language list. Returns whether there was one.
-pub(crate) fn close_picker<H: Host>(host: &mut H, cx: &mut Context<H>) -> bool {
+pub fn close_picker<H: Host>(host: &mut H, cx: &mut Context<H>) -> bool {
     let Some(pair) = host.pair() else {
         return false;
     };
@@ -858,7 +868,7 @@ pub(crate) fn close_picker<H: Host>(host: &mut H, cx: &mut Context<H>) -> bool {
 
 /// Up and Down move through an open language list. Returns whether the key
 /// was taken.
-pub(crate) fn picker_key<H: Host>(host: &mut H, key: &str, cx: &mut Context<H>) -> bool {
+pub fn picker_key<H: Host>(host: &mut H, key: &str, cx: &mut Context<H>) -> bool {
     let Some(pair) = host.pair() else {
         return false;
     };
@@ -899,10 +909,7 @@ mod tests {
                 include_str!("../../../locales/en.json"),
                 include_str!("../../../locales/ja.json"),
             ] {
-                assert!(
-                    catalog.contains(&format!("\"{}\":", key.as_str())),
-                    "{key:?}"
-                );
+                assert!(catalog.contains(&format!("\"{}\":", key.0)), "{key:?}");
             }
         }
     }
