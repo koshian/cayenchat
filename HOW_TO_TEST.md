@@ -226,6 +226,7 @@ the `gui-e2e-linux` job of `.github/workflows/ci.yml`; change both together.
 | Building the app | `libxcb1-dev` `libxkbcommon-dev` `libxkbcommon-x11-dev` |
 | Rendering without a GPU (lavapipe, software Vulkan) | `mesa-vulkan-drivers` (pulls in `libvulkan1`) |
 | Virtual display | `xvfb` |
+| Window management for the About layout check | `openbox` |
 | Mouse and keyboard input | `xdotool` |
 | Screen grabs (`xwd`) | `x11-apps` |
 | Reading the clipboard | `xclip` |
@@ -235,7 +236,7 @@ Python 3 with its standard library only.
 
 ```sh
 sudo apt-get install libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
-  mesa-vulkan-drivers xvfb xdotool x11-apps xclip
+  mesa-vulkan-drivers openbox xvfb xdotool x11-apps xclip
 ```
 
 ### Run

@@ -35,8 +35,8 @@ MPL-2.0 as well.
 Every `.rs` file under `crates/` (including `tests/` and `benches/`) starts
 with an SPDX identifier on line 1, before any `//!` module doc:
 `// SPDX-License-Identifier: MPL-2.0` in the core crates and
-`GPL-3.0-only` in `ui` and `ui-common`. `crates/ui/src/input.rs`, adapted from GPUI, is
-`Apache-2.0` and keeps its provenance comment. `vendor/` keeps its upstream
+`GPL-3.0-only` in `ui` and `ui-common`. `crates/ui-common/src/input/text_input.rs`,
+adapted from GPUI, keeps its Apache-2.0 provenance and license notice. `vendor/` keeps its upstream
 licenses and gets no identifier. `ui-common` contains reusable GPUI components
 and must not depend on chat, IRC, upload, storage, or credential code.
 `scripts/check-spdx.sh` enforces this in CI
@@ -487,7 +487,8 @@ Making connections, their configuration and credentials, and dialogs stay in
 Reusable GPUI presentation primitives shared by CayenChat and Cayenslate.
 It owns generic dialog frames and buttons, common theme tokens, locale catalog
 loading and placeholder formatting, list navigation, pane splitters, and the
-input selection and wrapping algorithms. Product adapters provide their own
+reusable `TextInput`, including text editing, selection, wrapping and GPUI IME
+handling. Product adapters provide their own
 bundled English and Japanese catalogs, locale directories, and mapping from
 saved language preferences to `UiLanguage`. Locale directories are tried in
 order until both reading and JSON parsing succeed; missing keys fall back only
@@ -503,13 +504,19 @@ Consumes application state and emits application commands. Protocol details shou
 
 `ui` maps storage language settings and CayenChat's locale search paths to
 `ui-common::localization::Catalog`, while retaining the generated typed message
-keys. The chat's `TextInput` uses the shared input algorithms and owns its
-nickname completion, translation animation, and host paste behavior; those
-pieces must be passed through a host API before the editor itself is shared.
-The failed-link wording comes from `failure_reason::localized`; clipboard rules
-for attachments, Amazon link shortening and inserted-link spacing are supplied
-by the `input::PasteHooks` host adapter. Native checkbox rows remain a thin
-adapter around the shared dialog buttons and frames.
+keys. The chat uses `ui_common::TextInput` directly. Nickname completion
+supplies its IRC token range and candidates from the host; the shared editor
+only cycles and replaces them. Attachment handling, Amazon link shortening,
+multiline-paste confirmation and inserted-link spacing remain chat behavior
+supplied through focused editor hooks such as `input::PasteHooks`. The host
+explicitly enables the upload menu for message drafts. Settings fields resolve
+the current host palette and native input metrics at render time, so retained
+fields follow appearance changes. `ui::input` supplies localized context-menu
+labels and maps the shared key table to the settings Kit's actions; there is no host wrapper
+around the whole input component. The failed-link wording comes from
+`failure_reason::localized`.
+Native checkbox rows remain a thin adapter around the shared dialog buttons and
+frames.
 
 Choosing files, folders and save destinations goes through one entry, `file_dialog` (D112). It handles a system chooser that could not be opened (on Linux and FreeBSD by asking for the path, `path_entry`), so callers only learn whether something was chosen. `clippy.toml` disallows GPUI's own path prompts elsewhere. A chosen save destination that is written in place (theme export, the debug log) is opened through `file_dialog::open_regular`, which refuses anything but a regular file from the opened handle and never waits on a FIFO; the path entry's own check is only early feedback (#1350). An attachment (image or file) is opened through it too, so a file swapped for a FIFO after the reader's own check is refused instead of leaving the read waiting for a writer (#1450). So is a theme file being imported and a wallpaper read into an exported theme (#1454).
 
@@ -937,7 +944,9 @@ The worker keeps who is in each joined channel itself (#1463): a
 roles (`Ranks`, one bit per mode letter, so a NICK carries it over). Every line that changes a list is reported as a delta event
 (`MemberJoined`, `MemberLeft` for PART, KICK and QUIT, `MemberRenamed`,
 `MemberRole`); the whole list is published only at the end of a NAMES reply
-(`Event::Names`). Our own JOIN starts an empty table and our own PART or KICK
+(`Event::Names`, from `MemberTable::names_end`); the reply contains the members
+that the application receives, not merely the table's completion flag. Our own
+JOIN starts an empty table and our own PART or KICK
 drops it with everything the stay had left in the presence index, so a rejoin
 mixes in nothing old. The table holds at most 2,000 channels, 50,000 members
 per channel and 100,000 in all, and charges 128 bytes plus the nickname twice

@@ -6,7 +6,7 @@ dependencies, Copyright Zed Industries, licensed under Apache License 2.0).
 CayenChat's patches to GPUI 0.3.12 are in `vendor/gpui-pre*` (see each
 `PATCHES.md`); the older GPUI 0.2.2 copy was removed (#1144) and remains in
 Git history. In addition,
-`crates/ui/src/input.rs` adapts its
+`crates/ui-common/src/input/text_input.rs` adapts its
 [text input example](https://docs.rs/crate/gpui/0.2.2/source/examples/input.rs)
 and remains under Apache License 2.0. The license is retained in
 `licenses/GPUI-APACHE-2.0.txt`.

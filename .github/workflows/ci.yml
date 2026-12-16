@@ -129,6 +129,26 @@ jobs:
             libxkbcommon-x11-dev \
             xvfb
 
+      # The Pure Lean member reference model is compared with irc-core's
+      # member table by a Linux unit test. Lean is not part of product builds.
+      - name: Cache Lean toolchain (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.elan/toolchains
+          key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('formalization/lean-toolchain') }}
+
+      - name: Install Lean 4 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p target/tmp
+          curl --proto '=https' --tlsv1.2 -fsSL https://github.com/leanprover/elan/releases/download/v4.1.2/elan-x86_64-unknown-linux-gnu.tar.gz -o target/tmp/elan.tar.gz
+          echo 'f81c2e48c1588d4612cd2c8851947898a45ac8d72748a07dff3a5694f1cf589b  target/tmp/elan.tar.gz' | sha256sum --check
+          mkdir -p target/tmp/elan
+          tar -xzf target/tmp/elan.tar.gz -C target/tmp/elan
+          target/tmp/elan/elan-init -y --no-modify-path --default-toolchain "$(cat formalization/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
       - name: Build
         run: cargo build --workspace --locked --verbose
 
@@ -325,6 +345,7 @@ jobs:
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             mesa-vulkan-drivers \
+            openbox \
             x11-apps \
             xclip \
             xdotool \
@@ -351,6 +372,12 @@ jobs:
 
       - name: Run URL bubble GUI test
         run: python3 scripts/e2e/url_bubble_gui.py --app target/debug/cayenchat --session "$RUNNER_TEMP/e2e/url-bubble"
+
+      - name: Run About layout GUI test
+        run: >-
+          python3 scripts/e2e/about_layout_gui.py
+          --app target/debug/cayenchat
+          --session "$RUNNER_TEMP/e2e/about-layout"
 
       - name: Run log colors pixel test
         run: python3 scripts/e2e/log_colors_gui.py --app target/debug/cayenchat

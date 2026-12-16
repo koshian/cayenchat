@@ -155,7 +155,122 @@ python3 -m http.server 8765 --directory target/tmp/webui-site
 
 Chromium headless の WebGL2 / SwiftShader で canvas に初期行と2秒後の追加行が描かれる。
 WebGPU が使えない環境では WebGL2 fallback を選ぶ。スクロール、resize、日本語 IME 等の
-ブラウザ固有動作は #1592 で検証する。
+ブラウザ固有動作は次の #1592 の確認結果を参照する。
+
+## 5. #1592 のブラウザ検証 (2026-12-16)
+
+### 確認した表示と修正
+
+- `BrowserChat` は初期行と更新行の両方を `AppState` の同じ conversation から読み、
+  `model::Message` の安全化・整形を通して GPUI に渡す。2 秒後の更新は引き続き
+  `AppState::apply` を使う。#1598 の `cargo test -p cayenchat-webui --locked` はこの
+  初期状態・更新状態の共有を確認する。
+- 高さ 165 px では見出しとログを単純に縦積みすると追加行が領域外に隠れ、スクロールも
+  できなかった。ログを GPUI の可変行高 `List` / `ListState` に置き、残りの高さを使う
+  ようにした。高さ 360 px 未満では余白を縮める。Chrome の狭い viewport では行を折り返し、
+  ログの既定位置は上端、新しいイベントを追加した後は末尾へ移動する。手動スクロールで他の
+  行を読める。
+- 高さ 140 px 未満では見出し、チャンネル名、接続状態を一行に並べ、ログの高さを確保する。
+  Chrome for Testing 155.0.8059.84 で実 viewport を 380×110 px にして、初期行を表示し、
+  ログ上の wheel 操作で折り返した更新行も読めることを確認した。
+- フォント初期化は既存の IBM Plex Sans asset 登録を使い続ける。テストした Chrome と
+  Firefox の画面で初期行・更新行の日本語が表示された。これは両ブラウザ・同環境での
+  描画確認であり、他の OS におけるフォント fallback の保証ではない。
+- IME 確認欄は高さ 360 px 以上で表示する。以前の 220 px 境界では 380×220〜240 で欄が
+  ログ領域を押し出し、ホイールでも読めなかった。高さ 360 px 未満では欄を隠して余白を縮め、
+  220 / 240 / 299 / 359 px で両行が読めることを Chrome for Testing と Firefox ESR で確認した。
+  実 viewport で 380×359 / 360 / 361 も確認し、359 px では欄を隠して両行を表示、360 px と
+  361 px では欄と両行を表示した。境界の上下で wheel を操作しても両行を読めた。800×450 に
+  戻した後も両行と IME 確認欄が表示される。
+
+### 確認済みの環境と範囲
+
+- Chrome for Testing `155.0.8059.84`、Playwright Core `1.66.0`、Xvfb、SwiftShader。
+  GPUI は WebGPU を使用できないとき WebGL2 に fallback し、初期行と更新行を描画する。
+- Chrome で 800×450 から 380×165 に変更し、行の折り返しとホイールスクロールを確認した。
+  更新行が小さい viewport で表示され、ホイールを上へ動かすと初期行、下へ戻すと更新行を
+  読めた。800×450 に戻したとき両方の行が見える。
+- Firefox ESR `153.6.0` では WebDriver BiDi の実 viewport を使い、800×450 → 380×165 →
+  800×450 の resize、更新後の末尾表示、ホイール上下、行末の表示を確認した。各段階で
+  `innerWidth` / `innerHeight` と canvas backing size が指定した寸法に一致した。380×165
+  でも初期行と更新行を上下スクロールで切り替えられ、日本語の行末まで読めた。
+  以前の kiosk 確認は Firefox の viewport が 500×148 で、380×165 の画面全体キャプチャが
+  右端で切れていた。ページの viewport screenshot では行末まで表示され、ホイールで両行を
+  切り替えられたため、そこで見えた切れとスクロール不能は WebUI の不具合ではなかった。
+  Firefox の自動 screenshot は WASM 描画前に撮影して空画面になるため、BiDi screenshot
+  は描画後に取得する。
+
+### 再現手順
+
+`wasm-bindgen-cli` は lockfile と同じ 0.2.128 を使う。ビルド出力は共有
+`$CARGO_TARGET_DIR`、site と一時的な Playwright install は worktree の `target/tmp/` に置く。
+
+```sh
+npm install --prefix target/tmp/pw --offline --no-audit --no-fund --ignore-scripts \
+  https://registry.npmjs.org/playwright-core/-/playwright-core-1.66.0.tgz
+cargo test -p cayenchat-webui --locked
+cargo build --target wasm32-unknown-unknown -p cayenchat-webui --lib --locked
+mkdir -p target/tmp/webui-site/pkg
+cp crates/webui/web/index.html target/tmp/webui-site/index.html
+wasm-bindgen --target web --out-dir target/tmp/webui-site/pkg \
+  "$CARGO_TARGET_DIR/wasm32-unknown-unknown/debug/cayenchat_webui.wasm"
+python3 -m http.server 8765 --directory target/tmp/webui-site
+```
+
+Playwright は次の Chrome を `executablePath` に指定し、以下の起動引数で Xvfb 下に起動する。
+`HOME` をテスト用に切り替える場合も、実行前に Chrome の絶対パスを取得しておく。
+
+```text
+~/.cache/puppeteer/chrome/linux-155.0.8059.84/chrome-linux64/chrome
+--ozone-platform=x11 --use-gl=angle --use-angle=swiftshader
+--enable-unsafe-swiftshader --disable-features=Vulkan
+```
+
+Playwright の page viewport を 800×450 にしてページを開き、4 秒以上待つ。次に
+`page.setViewportSize({width: 380, height: 165})` を呼び、ログ上で
+`page.mouse.wheel(0, -80)` と `page.mouse.wheel(0, 80)` を行う。画面では接続状態、折り返した
+日本語の更新行、スクロールで切り替わる初期行と更新行を確認する。確認欄の境界は高さ 220 / 240 /
+359 / 360 / 361 px の順に確認する。359 px では欄が隠れて両行が表示されること、360 px と
+361 px では欄と両行が表示されることを確認する。各段階で wheel 下・上を試し、両行を読めることを
+確かめる。220 / 240 px では確認欄が隠れ、狭い画面のログ表示を優先する。
+最後に 800×450 に戻し、両方の行と IME 確認欄が表示されることを確認する。続けて 380×165 に
+戻して `page.reload()` し、WASM の初期化と 2 秒後の更新が終わるまで 5 秒待つ。更新行が末尾に
+表示され、wheel 上下で初期行と更新行を切り替えられることを繰り返し確認する。再拡大で両行が
+同時に見えることも確認する。
+
+Firefox ESR の確認では profile directory を先に作り、`--remote-debugging-port` を指定して
+起動し、WebDriver BiDi で `browsingContext.setViewport` を 800×450、380×165、800×450 の
+順に呼ぶ。各寸法で `innerWidth` / `innerHeight` と canvas の `width` / `height` を記録し、
+要求寸法と一致することを先に確認してから撮影する。380×165 で `input.performActions` の
+wheel を上下に行い、スクリーンショットで初期行・更新行と折り返した日本語の行末を確認する。
+続けて viewport を 380×165 にしたまま `browsingContext.reload` し、2 秒後の更新行が表示された
+ことを確認した後に上下 wheel と 800×450 への再拡大を行う。
+Firefox の全画面 screenshot や kiosk の画面寸法だけでは page viewport を示せないため、
+それらの切り取りを viewport の表示欠けと判定しない。
+
+### 未検証と制約
+
+- WebUI の IME 確認欄は高さ 360 px 以上のときに表示する。GPUI Kit の desktop UI crate には
+  依存せず、既存 `gpui-base` の `InputState` / `Input` を使い、送信処理や独自 composition
+  実装は加えない。Chrome for Testing `155.0.8059.84`、Xvfb、独立 D-Bus session、IBus
+  `mozc-on` で欄に focus し、`xdotool type nihongo`、Space、Return を行った。composition
+  中の「にほんご」と変換候補「日本語」を描画し、確定後に欄に「日本語」が一度だけ残ることを
+  確認した。確定の再描画には最大 2 秒待った。イベントログに `compositionstart`、複数の
+  `compositionupdate`、`compositionend` があった。
+- Chrome の IME 確認は次のように再現する。Chrome for Testing は
+  `~/.cache/puppeteer/chrome/linux-155.0.8059.84/chrome-linux64/chrome` を Playwright の
+  `executablePath` に渡す。Xvfb と独立 D-Bus session 内で `GTK_IM_MODULE=ibus`
+  `QT_IM_MODULE=ibus` `XMODIFIERS=@im=ibus` を設定し、`ibus-daemon --daemonize --replace
+  --xim --panel disable` の後 `ibus engine mozc-on` を選択する。WebUI を 800×450 で開き、
+  IME 確認欄をクリックして `xdotool type --clearmodifiers --delay 110 nihongo`、
+  `xdotool key space`、`xdotool key Return` を実行する。欄の preedit・候補・確定結果を撮影し、
+  確定後は 2 秒待って「日本語」が一度だけ表示されることを確認する。
+- Firefox の実 viewport で resize、wheel、行末を確認済み。確認欄の境界 359 / 360 / 361 px でも
+  上下 wheel で初期行と更新行を読めることを確認した。Firefox の IME composition と確定、
+  他のブラウザ・OS・IME、他 OS の日本語 font fallback は未検証。高さ 360 px 未満では IME
+  確認欄を隠し、ログ一覧が利用可能な高さを優先する。高さ 140 px 未満では見出し、チャンネル名、
+  接続状態を一行に並べる。Chrome for Testing 155.0.8059.84 では実 viewport 380×110 px で
+  初期行を表示し、wheel 操作で更新行を読めることを確認した。
 
 各実装のレビューでは、該当段階のUIにおける共通型・表示ロジックの使用箇所、初期表示と更新の一致を確認する。WebUIに通信境界を設ける場合はAppState/host専用型を境界へ露出しないこと、公開項目・サイズ上限・無効時に余分な複製がないこと、protocol adapterがIRC型を表示層へ漏らさないことも確認する。配信・Host/Origin検証・認証は親Issueの通信基盤の範囲であり、#1597/#1598 の前提工程にはしない。性能影響があるログ・イベント経路は `spec/performance.md` の比較基準に従う。
 

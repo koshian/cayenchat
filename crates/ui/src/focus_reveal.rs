@@ -31,6 +31,7 @@ pub(crate) fn note(handle: &FocusHandle, bounds: Bounds<Pixels>, window: &Window
 /// can be used. A field the focus left and came back to would otherwise
 /// still report where it was painted before.
 pub(crate) fn clear(window: &mut Window, cx: &mut App) {
+    cayenchat_ui_common::focus_reveal::clear(window, cx);
     window.clear_focused_bounds();
     if cx
         .try_global::<FocusedBounds>()
@@ -42,6 +43,9 @@ pub(crate) fn clear(window: &mut Window, cx: &mut App) {
 
 /// The painted bounds of the focused field, when it is the one with the focus.
 pub(crate) fn focused_bounds(window: &Window, cx: &App) -> Option<Bounds<Pixels>> {
+    if let Some(bounds) = cayenchat_ui_common::focus_reveal::focused_bounds(window, cx) {
+        return Some(bounds);
+    }
     let focused = window.focused(cx)?;
     if let Some((handle, bounds)) = cx
         .try_global::<FocusedBounds>()

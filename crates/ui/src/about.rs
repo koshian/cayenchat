@@ -149,7 +149,7 @@ pub fn open(i18n: &Localizer, cx: &mut App) {
     }
     let i18n = i18n.clone();
     settings_theme::ensure_kit(cx);
-    let bounds = Bounds::centered(None, frame_size(size(px(420.), px(400.))), cx);
+    let bounds = Bounds::centered(None, frame_size(size(px(420.), px(480.))), cx);
     let title = i18n.text(Key::AboutTitle);
     let opened = cx.open_window(
         WindowOptions {
@@ -189,6 +189,8 @@ pub fn set_localizer(i18n: &Localizer, cx: &mut App) {
 pub struct AboutWindow {
     info: BuildInfo,
     i18n: Localizer,
+    /// The OS information shown in the details box and used by "Copy Info".
+    system_os: Option<String>,
     focus: FocusHandle,
     /// One selection participant for each row's value, with its redraw
     /// subscription.
@@ -196,12 +198,14 @@ pub struct AboutWindow {
     /// The press of "Copy Info" being handled: reading the system, then the
     /// "Copied" time. A new press drops (cancels) the one before.
     copying: Option<Task<()>>,
+    /// Loads the OS information shown in the details box off the UI thread.
+    loading_os: Option<Task<()>>,
     /// Whether the button reads "Copied".
     copied: bool,
 }
 
 impl AboutWindow {
-    fn new(info: BuildInfo, i18n: Localizer, window: &mut Window, cx: &mut App) -> Self {
+    fn new(info: BuildInfo, i18n: Localizer, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         // Moving the mouse alone redraws nothing, so the window asks for it to
@@ -215,14 +219,26 @@ impl AboutWindow {
                 (selection, redraw)
             })
             .collect();
-        Self {
+        let mut this = Self {
             info,
             i18n,
+            system_os: None,
             focus,
             selections,
             copying: None,
+            loading_os: None,
             copied: false,
-        }
+        };
+        let os = cx.background_spawn(async { system_info::os_version() });
+        this.loading_os = Some(cx.spawn(async move |this, cx| {
+            let os = os.await;
+            let _ = this.update(cx, |this, cx| {
+                this.system_os = Some(os);
+                this.loading_os = None;
+                cx.notify();
+            });
+        }));
+        this
     }
 
     /// "Copy Info": the rows and the system details on the clipboard, then
@@ -236,12 +252,14 @@ impl AboutWindow {
             let os = os.await;
             let copied = this.update(cx, |this, cx| {
                 let system = SystemDetails {
-                    os,
+                    os: os.clone(),
                     architecture: std::env::consts::ARCH,
                     display,
                 };
                 let text = report(&rows(&this.info, &this.i18n), &system, &this.i18n);
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
+                this.system_os = Some(os);
+                this.loading_os = None;
                 this.copied = true;
                 cx.notify();
             });
@@ -284,7 +302,7 @@ impl Render for AboutWindow {
         // a word of it. The selection is the window's one, so a drag can
         // still go on into the next value.
         let rows = rows(&self.info, &self.i18n);
-        let details = div().flex().flex_col().gap_1().children(
+        let mut details = div().flex().flex_col().gap_1().children(
             rows.into_iter().zip(&self.selections).enumerate().map(
                 |(index, ((label, value), (selection, _)))| {
                     // `min_w_0` lets a value too long for a narrow window
@@ -314,6 +332,22 @@ impl Render for AboutWindow {
                 },
             ),
         );
+        if let Some(os) = &self.system_os {
+            let os_row = div()
+                .flex()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(90.))
+                        .flex_shrink_0()
+                        .text_color(theme.text_secondary)
+                        .child(self.i18n.text(Key::AboutOs)),
+                )
+                .child(div().flex_1().min_w_0().child(os.clone()));
+            #[cfg(test)]
+            let os_row = os_row.debug_selector(|| "about-os-version".into());
+            details = details.child(os_row);
+        }
         let copy_label = self.i18n.text(if self.copied {
             Key::AboutCopied
         } else {
@@ -337,6 +371,70 @@ impl Render for AboutWindow {
         let copy_info = copy_info.debug_selector(|| "about-copy-info".into());
         #[cfg(test)]
         let details = details.debug_selector(|| "about-details".into());
+        let copyright = div()
+            .text_sm()
+            .text_color(theme.text_secondary)
+            .child(self.i18n.text(Key::AboutCopyright));
+        #[cfg(test)]
+        let copyright = copyright.debug_selector(|| "about-copyright".into());
+        let repository = div()
+            .id("about-repository")
+            .text_color(theme.link)
+            .cursor_pointer()
+            .child(REPOSITORY_URL)
+            .on_click(|_, _, cx| cx.open_url(REPOSITORY_URL));
+        #[cfg(test)]
+        let repository = repository.debug_selector(|| "about-repository".into());
+        let body = div()
+            .id("about-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div().flex().flex_col().items_center().child(
+                    div()
+                        .text_2xl()
+                        .font_weight(FontWeight::BOLD)
+                        .child("CayenChat"),
+                ),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.surface)
+                    .child(details),
+            )
+            .child(copy_info)
+            .child(copyright)
+            .child(repository);
+        #[cfg(test)]
+        let body = body.debug_selector(|| "about-body".into());
+        let close = div()
+            .id("about-close")
+            .px_3()
+            .py_1()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.surface)
+            .cursor_pointer()
+            .hover(|d| d.bg(theme.hover_strong))
+            .child(self.i18n.text(Key::AboutClose))
+            .on_click(|_, window, _| window.remove_window());
+        #[cfg(test)]
+        let close = close.debug_selector(|| "about-close".into());
+        let footer = div()
+            .flex()
+            .flex_shrink_0()
+            .justify_end()
+            // Paint an opaque footer after the scrolling body so its content
+            // cannot visually cover the fixed Close button.
+            .bg(theme.window)
+            .child(close);
         let content = div()
             .id("about-screen")
             .key_context("AboutWindow")
@@ -357,64 +455,10 @@ impl Render for AboutWindow {
             .p_4()
             .bg(theme.window)
             .text_color(theme.text)
-            // The content scrolls when the window is small, so the close
-            // button below stays reachable.
-            .child(
-                div()
-                    .id("about-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div().flex().flex_col().items_center().child(
-                            div()
-                                .text_2xl()
-                                .font_weight(FontWeight::BOLD)
-                                .child("CayenChat"),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .p_3()
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.surface)
-                            .child(details),
-                    )
-                    .child(copy_info)
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.text_secondary)
-                            .child(self.i18n.text(Key::AboutCopyright)),
-                    )
-                    .child(
-                        div()
-                            .id("about-repository")
-                            .text_color(theme.link)
-                            .cursor_pointer()
-                            .child(REPOSITORY_URL)
-                            .on_click(|_, _, cx| cx.open_url(REPOSITORY_URL)),
-                    ),
-            )
-            .child(
-                div().flex().justify_end().child(
-                    div()
-                        .id("about-close")
-                        .px_3()
-                        .py_1()
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.surface)
-                        .cursor_pointer()
-                        .hover(|d| d.bg(theme.hover_strong))
-                        .child(self.i18n.text(Key::AboutClose))
-                        .on_click(|_, window, _| window.remove_window()),
-                ),
-            );
+            // Only the body scrolls when the window is small; the footer
+            // remains visible and fixed below it.
+            .child(body)
+            .child(footer);
         crate::decorations::window_frame(window, cx, self.i18n.text(Key::AboutTitle), content)
     }
 }
@@ -455,6 +499,75 @@ mod tests {
                 !label.starts_with("about_") && !value.starts_with("about_")
             }));
         }
+    }
+
+    #[gpui::test]
+    fn the_os_version_is_shown_in_the_details(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = open_window(info(None, BuildKind::Release), cx);
+        assert!(cx.debug_bounds("about-os-version").is_some());
+        assert!(!crate::system_info::os_version().is_empty());
+    }
+
+    #[gpui::test]
+    fn the_default_window_keeps_the_wrapped_os_details_visible(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = open_window(info(None, BuildKind::Release), cx);
+        view.update(cx, |view, cx| {
+            view.system_os = Some("Debian GNU/Linux 13 (trixie), Linux 6.12.0-amd64".into());
+            cx.notify();
+        });
+        cx.simulate_resize(gpui::size(px(420.), px(480.)));
+        cx.run_until_parked();
+
+        let body = cx.debug_bounds("about-body").unwrap();
+        let os = cx.debug_bounds("about-os-version").unwrap();
+        assert!(os.size.height > px(20.), "OS row did not wrap: {os:?}");
+        for id in [
+            "about-os-version",
+            "about-copy-info",
+            "about-copyright",
+            "about-repository",
+        ] {
+            let bounds = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("{id} is outside the initial viewport"));
+            assert!(
+                bounds.origin.y >= body.origin.y && bounds.bottom() <= body.bottom(),
+                "{id} is outside the initial viewport: {bounds:?}, {body:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn the_minimum_window_keeps_close_fixed_and_can_scroll_to_the_repository(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = open_window(info(None, BuildKind::Release), cx);
+        view.update(cx, |view, cx| {
+            view.system_os = Some("Debian GNU/Linux 13 (trixie), Linux 6.12.0-amd64".into());
+            cx.notify();
+        });
+        cx.simulate_resize(gpui::size(px(360.), px(280.)));
+        cx.run_until_parked();
+
+        let close = cx.debug_bounds("about-close").unwrap();
+        let body = cx.debug_bounds("about-body").unwrap();
+        assert!(close.origin.y >= body.bottom(), "{close:?} {body:?}");
+        let repository = cx.debug_bounds("about-repository").unwrap();
+        assert!(
+            repository.bottom() > body.bottom(),
+            "{repository:?} {body:?}"
+        );
+
+        cx.simulate_event(gpui::ScrollEvent {
+            position: body.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-1000.))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("about-repository").unwrap().bottom() <= body.bottom());
+        assert_eq!(cx.debug_bounds("about-close").unwrap(), close);
     }
 
     #[test]

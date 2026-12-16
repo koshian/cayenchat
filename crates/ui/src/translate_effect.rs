@@ -17,10 +17,6 @@ use unicode_segmentation::UnicodeSegmentation;
 const HIGHLIGHT_HOLD_MS: u32 = 500;
 /// How long it then takes to fade out.
 const HIGHLIGHT_FADE_MS: u32 = 500;
-/// The shortest the replacement lasts (before the setting caps it).
-const REPLACE_MIN_MS: u32 = 200;
-/// Milliseconds the replacement takes for each grapheme.
-const REPLACE_MS_PER_GRAPHEME: u32 = 4;
 
 /// `text` with every grapheme but white space turned into `*`. A grapheme that
 /// is white space only (a space, a tab, a line break) stays, so the mask has
@@ -39,12 +35,9 @@ pub(crate) fn mask(text: &str) -> String {
 
 /// How long the replacement of `graphemes` graphemes takes, at most
 /// `max_ms` (the setting).
-pub(crate) fn replace_duration(max_ms: u32, graphemes: usize) -> Duration {
-    let wanted = u32::try_from(graphemes)
-        .unwrap_or(u32::MAX)
-        .saturating_mul(REPLACE_MS_PER_GRAPHEME)
-        .max(REPLACE_MIN_MS);
-    Duration::from_millis(u64::from(wanted.min(max_ms)))
+#[cfg(test)]
+fn replace_duration(max_ms: u32, graphemes: usize) -> Duration {
+    cayenchat_ui_common::input::text_reveal::replace_duration(max_ms, graphemes)
 }
 
 /// How long the original's highlight lasts: held, then faded out. The setting
@@ -69,29 +62,24 @@ pub(crate) fn highlight_strength(delta: f32) -> f32 {
 /// How many graphemes are replaced after `elapsed` of `duration`, of `total`.
 /// Linear, from the real elapsed time of the frame, so a long text may take
 /// several graphemes in one frame.
-pub(crate) fn steps(elapsed: Duration, duration: Duration, total: usize) -> usize {
-    if duration.is_zero() || elapsed >= duration {
-        return total;
-    }
-    let done = elapsed.as_secs_f64() / duration.as_secs_f64();
-    ((done * total as f64) as usize).min(total)
+#[cfg(test)]
+fn steps(elapsed: Duration, duration: Duration, total: usize) -> usize {
+    cayenchat_ui_common::input::text_reveal::steps(elapsed, duration, total)
 }
 
 /// The frame after `steps` replacements: the first `steps` graphemes of the
 /// translation, then what is left of the mask. Past the end of either the
 /// other one stands alone, so the last frame is exactly the translation.
-pub(crate) fn frame(mask: &str, translation: &str, steps: usize) -> String {
-    let mut shown: String = translation.graphemes(true).take(steps).collect();
-    shown.extend(mask.graphemes(true).skip(steps));
-    shown
+#[cfg(test)]
+fn frame(mask: &str, translation: &str, steps: usize) -> String {
+    cayenchat_ui_common::input::text_reveal::frame(mask, translation, steps)
 }
 
 /// The number of graphemes the replacement of `mask` by `translation` goes
 /// through.
-pub(crate) fn total(mask: &str, translation: &str) -> usize {
-    mask.graphemes(true)
-        .count()
-        .max(translation.graphemes(true).count())
+#[cfg(test)]
+fn total(mask: &str, translation: &str) -> usize {
+    cayenchat_ui_common::input::text_reveal::total(mask, translation)
 }
 
 #[cfg(test)]

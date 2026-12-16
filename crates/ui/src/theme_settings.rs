@@ -387,7 +387,7 @@ impl SettingsWindow {
     pub(crate) fn theme_begin_export(&mut self, dark: bool, cx: &mut Context<Self>) {
         let (name, _) = self.shown_appearance(cx).theme_status(dark);
         let placeholder = self.i18n.text(Key::ThemeExportName);
-        let field = cx.new(|cx| TextInput::new_settings_field(&placeholder, &name, false, cx));
+        let field = cx.new(|cx| crate::input::settings_field(&placeholder, &name, false, cx));
         self.themes.export = Some(ExportPrompt { dark, name: field });
         self.themes.message = None;
         cx.notify();

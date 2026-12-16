@@ -315,6 +315,10 @@ def start(args):
         wm = subprocess.Popen([args.wm], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, start_new_session=True)
         state["pids"]["wm"] = wm.pid
+        # Let the window manager claim the display before the app maps its
+        # first window. Starting both at once can leave the app without a
+        # visible window on a freshly created Xvfb display.
+        time.sleep(1)
     launch_app(state)
     save_state(state)
     print(f"session {directory} on {display}")
