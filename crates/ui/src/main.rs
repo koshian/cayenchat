@@ -1026,7 +1026,26 @@ fn serve_webui_snapshot_requests(
     cx.spawn(async move |chat, cx| {
         while let Some(reply) = requests.recv().await {
             let encoding = chat.update(cx, |chat, cx| {
-                let snapshot = cayenchat_webui_server::Snapshot::from_state(&chat.state);
+                let network_labels = chat
+                    .state
+                    .networks()
+                    .iter()
+                    .map(|network| {
+                        let label = chat
+                            .sessions
+                            .get(&network.id)
+                            .and_then(|session| chat.saved.profile(&session.profile_id))
+                            .map(|profile| profile.display_name.trim())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or("Network")
+                            .to_owned();
+                        (network.id.0, label)
+                    })
+                    .collect::<Vec<_>>();
+                let snapshot = cayenchat_webui_server::Snapshot::from_state_with_labels(
+                    &chat.state,
+                    &network_labels,
+                );
                 cx.background_spawn(async move { snapshot.encode() })
             });
             let snapshot = match encoding {
@@ -1044,12 +1063,34 @@ fn serve_webui_snapshot_requests(
     })
 }
 
+fn watch_webui_server_failure(
+    failure: cayenchat_webui_server::ServerFailure,
+    generation: u64,
+    cx: &mut Context<ChatWindow>,
+) -> Task<()> {
+    cx.spawn(async move |chat, cx| {
+        if let Ok(error) = failure.await {
+            let _ = chat.update(cx, |chat, cx| {
+                if chat.webui_generation == generation && chat.webui_server.is_some() {
+                    chat.webui_server = None;
+                    chat.webui_snapshot_task = None;
+                    chat.webui_error = Some(error);
+                    cx.notify();
+                }
+            });
+        }
+    })
+}
+
 struct ChatWindow {
     state: AppState,
     webui_snapshot: cayenchat_webui_server::SnapshotStore,
     webui_server: Option<cayenchat_webui_server::Server>,
     webui_config: Option<(bool, u16, String)>,
+    webui_error: Option<String>,
     webui_snapshot_task: Option<Task<()>>,
+    webui_status_task: Option<Task<()>>,
+    webui_generation: u64,
     /// The logs, views of their own that keep their scroll positions,
     /// selection and rows.
     channel_log: Entity<ChannelLog>,
@@ -1621,31 +1662,49 @@ impl ChatWindow {
         if self.webui_config.as_ref() == Some(&config) {
             return;
         }
+        self.webui_generation = self.webui_generation.wrapping_add(1);
+        let generation = self.webui_generation;
         self.webui_server = None;
         self.webui_snapshot_task = None;
+        self.webui_status_task = None;
         self.webui_config = Some(config);
+        self.webui_error = None;
         if settings.webui_enabled {
             let (snapshot, requests) = cayenchat_webui_server::SnapshotStore::requesting();
             self.webui_snapshot = snapshot.clone();
             match start_webui_server(settings, snapshot) {
-                Ok(server) => {
+                Ok(mut server) => {
+                    let failure = server.take_failure_receiver();
                     self.webui_server = Some(server);
                     self.webui_snapshot_task = Some(serve_webui_snapshot_requests(requests, cx));
+                    self.webui_status_task =
+                        failure.map(|failure| watch_webui_server_failure(failure, generation, cx));
                 }
                 Err(error) => {
                     log::warn!("WebUI HTTP service could not start: {error}");
+                    self.webui_error = Some(error);
                     self.webui_snapshot = cayenchat_webui_server::SnapshotStore::default();
                 }
             }
         } else {
             self.webui_snapshot = cayenchat_webui_server::SnapshotStore::default();
         }
+        cx.notify();
     }
 
-    pub(crate) fn webui_url(&self) -> Option<String> {
-        self.webui_server
+    pub(crate) fn webui_status(&self) -> Option<Result<String, String>> {
+        if !self
+            .webui_config
             .as_ref()
-            .map(|server| format!("http://{}/api/snapshot", server.address()))
+            .is_some_and(|(enabled, _, _)| *enabled)
+        {
+            return None;
+        }
+        match (&self.webui_server, &self.webui_error) {
+            (Some(server), _) => Some(Ok(format!("http://{}/api/snapshot", server.address()))),
+            (_, Some(error)) => Some(Err(error.clone())),
+            _ => Some(Err("HTTP listener is unavailable".into())),
+        }
     }
 
     fn with_settings(
@@ -1695,16 +1754,16 @@ impl ChatWindow {
             saved.experimental.webui_port,
             saved.experimental.webui_proxy_origins.clone(),
         ));
-        let webui_server = if saved.experimental.webui_enabled {
+        let (mut webui_server, webui_error) = if saved.experimental.webui_enabled {
             match start_webui_server(&saved.experimental, webui_snapshot.clone()) {
-                Ok(server) => Some(server),
+                Ok(server) => (Some(server), None),
                 Err(error) => {
                     log::warn!("WebUI HTTP service could not start: {error}");
-                    None
+                    (None, Some(error))
                 }
             }
         } else {
-            None
+            (None, None)
         };
         let mut inputs = HashMap::new();
         let placeholder = draft_placeholder(&i18n, saved.send_key);
@@ -1755,12 +1814,19 @@ impl ChatWindow {
         } else {
             None
         };
+        let webui_status_task = webui_server
+            .as_mut()
+            .and_then(cayenchat_webui_server::Server::take_failure_receiver)
+            .map(|failure| watch_webui_server_failure(failure, 0, cx));
         let mut this = Self {
             state,
             webui_snapshot,
             webui_server,
             webui_config,
+            webui_error,
             webui_snapshot_task,
+            webui_status_task,
+            webui_generation: 0,
             channel_log: cx.new(|cx| ChannelLog::new(&chat, log_focus.clone(), cx)),
             combined_log: cx.new(|cx| CombinedLog::new(&chat, cx)),
             member_list: cx.new(|cx| member_list::MemberList::new(&chat, cx)),

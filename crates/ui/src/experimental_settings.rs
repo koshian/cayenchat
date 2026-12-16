@@ -124,16 +124,15 @@ impl SettingsWindow {
                 .child(status.clone())
                 .into_any_element()
         });
-        let webui_enabled = settings.webui_enabled;
         let webui_status = element_item(this, move |this, _, cx| {
-            let url = this
+            let status = this
                 .owner
-                .read_with(cx, |chat, _| chat.webui_url())
+                .read_with(cx, |chat, _| chat.webui_status())
                 .ok()
                 .flatten();
-            let (text, warning) = if !webui_enabled {
+            let (text, warning) = if status.is_none() {
                 (this.i18n.text(Key::WebuiStatusDisabled), false)
-            } else if let Some(url) = url {
+            } else if let Some(Ok(url)) = status {
                 (
                     this.i18n
                         .format(Key::WebuiStatusListening, &[("url", &url)]),
