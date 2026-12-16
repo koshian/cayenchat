@@ -276,6 +276,7 @@ pub struct X11WindowState {
     display: Rc<dyn PlatformDisplay>,
     input_handler: Option<PlatformInputHandler>,
     previous_input_handlers: VecDeque<PlatformInputHandler>,
+    last_ime_ranges: VecDeque<LastImeRange>,
     appearance: WindowAppearance,
     background_appearance: WindowBackgroundAppearance,
     maximized_vertical: bool,
@@ -297,11 +298,22 @@ pub struct X11WindowState {
 }
 
 const MAX_PREVIOUS_IME_INPUT_HANDLERS: usize = 8;
+const MAX_LAST_IME_RANGES: usize = 8;
+
+struct LastImeRange {
+    focus_id: FocusId,
+    sequence: u64,
+    selection: Range<usize>,
+    range: Range<usize>,
+    committed: bool,
+}
 
 #[derive(Clone)]
 pub(crate) struct XimInputTarget {
-    focus_id: FocusId,
-    selection: Option<Range<usize>>,
+    pub(crate) window: xproto::Window,
+    pub(crate) focus_id: FocusId,
+    pub(crate) selection: Option<Range<usize>>,
+    pub(crate) sequence: u64,
 }
 
 impl X11WindowState {
@@ -850,6 +862,7 @@ impl X11WindowState {
                 atoms: *atoms,
                 input_handler: None,
                 previous_input_handlers: VecDeque::new(),
+                last_ime_ranges: VecDeque::new(),
                 active: false,
                 // The window is not mapped until the client sees `MapNotify`.
                 visibility: WindowVisibility::Hidden,
@@ -1236,7 +1249,7 @@ impl X11WindowStatePtr {
         self.handle_ime_commit_for(None, text);
     }
 
-    pub(crate) fn ime_input_target(&self) -> Option<XimInputTarget> {
+    pub(crate) fn ime_input_target(&self, window: xproto::Window) -> Option<XimInputTarget> {
         let mut target = None;
         self.with_ime_input_handler(None, |input_handler| {
             let Some(focus_id) = input_handler.focus_id() else {
@@ -1246,8 +1259,10 @@ impl X11WindowStatePtr {
                 .selected_text_range(true)
                 .map(|selection| selection.range);
             target = Some(XimInputTarget {
+                window,
                 focus_id,
                 selection,
+                sequence: 0,
             });
         });
         target
@@ -1261,16 +1276,34 @@ impl X11WindowStatePtr {
         if self.is_blocked() {
             return;
         }
+        let original_selection = target.as_ref().and_then(|target| target.selection.clone());
+        let replacement_range = target.as_ref().and_then(|target| {
+            self.ime_replacement_range(target)
+                .or_else(|| target.selection.clone())
+        });
+        let mut resulting_selection = None;
         self.with_ime_input_handler(target.as_ref(), |input_handler| {
-            let replacement_range = target.as_ref().and_then(|target| {
+            let replacement_range = target.as_ref().and_then(|_| {
                 input_handler
                     .marked_text_range()
                     .is_none()
-                    .then(|| target.selection.clone())
+                    .then(|| replacement_range.clone())
                     .flatten()
             });
             input_handler.replace_text_in_range(replacement_range, &text);
+            resulting_selection = input_handler
+                .selected_text_range(true)
+                .map(|selection| selection.range);
         });
+        if let (Some(target), Some(from), Some(to)) =
+            (target, original_selection, resulting_selection)
+        {
+            self.remember_ime_range(target, from, to, true);
+        }
+    }
+
+    pub(crate) fn clear_last_ime_range(&self) {
+        self.state.borrow_mut().last_ime_ranges.clear();
     }
 
     pub fn handle_ime_preedit(&self, text: String, selected: Option<std::ops::Range<usize>>) {
@@ -1286,6 +1319,11 @@ impl X11WindowStatePtr {
         if self.is_blocked() {
             return;
         }
+        let original_selection = target.as_ref().and_then(|target| target.selection.clone());
+        let replacement_range = target
+            .as_ref()
+            .and_then(|target| self.ime_replacement_range(target));
+        let mut resulting_marked_range = None;
         self.with_ime_input_handler(target.as_ref(), |input_handler| {
             let selected = selected.map(|range| {
                 let to_utf16 = |count: usize| text.chars().take(count).map(char::len_utf16).sum();
@@ -1297,14 +1335,54 @@ impl X11WindowStatePtr {
                 }
                 return;
             }
-            let replacement_range = target.as_ref().and_then(|target| {
-                input_handler
-                    .marked_text_range()
-                    .is_none()
-                    .then(|| target.selection.clone())
-                    .flatten()
-            });
+            let replacement_range = input_handler
+                .marked_text_range()
+                .is_none()
+                .then(|| {
+                    replacement_range
+                        .clone()
+                        .or_else(|| target.as_ref().and_then(|target| target.selection.clone()))
+                })
+                .flatten();
             input_handler.replace_and_mark_text_in_range(replacement_range, &text, selected);
+            resulting_marked_range = input_handler.marked_text_range();
+        });
+        if let (Some(target), Some(from), Some(to)) =
+            (target, original_selection, resulting_marked_range)
+        {
+            self.remember_ime_range(target, from, to, false);
+        }
+    }
+
+    fn ime_replacement_range(&self, target: &XimInputTarget) -> Option<Range<usize>> {
+        let state = self.state.borrow();
+        let previous = state
+            .last_ime_ranges
+            .iter()
+            .find(|previous| previous.focus_id == target.focus_id)?;
+        replacement_range_for_target(previous, target)
+    }
+
+    fn remember_ime_range(
+        &self,
+        target: XimInputTarget,
+        selection: Range<usize>,
+        range: Range<usize>,
+        committed: bool,
+    ) {
+        let mut state = self.state.borrow_mut();
+        state
+            .last_ime_ranges
+            .retain(|previous| previous.focus_id != target.focus_id);
+        if state.last_ime_ranges.len() == MAX_LAST_IME_RANGES {
+            state.last_ime_ranges.pop_front();
+        }
+        state.last_ime_ranges.push_back(LastImeRange {
+            focus_id: target.focus_id,
+            sequence: target.sequence,
+            selection,
+            range,
+            committed,
         });
     }
 
@@ -1488,6 +1566,77 @@ impl X11WindowStatePtr {
     }
 }
 
+fn replacement_range_for_target(
+    previous: &LastImeRange,
+    target: &XimInputTarget,
+) -> Option<Range<usize>> {
+    if target.selection.as_ref() != Some(&previous.selection) {
+        return None;
+    }
+    if target.sequence == previous.sequence {
+        return Some(previous.range.clone());
+    }
+    (target.sequence > previous.sequence && previous.committed)
+        .then(|| previous.range.end..previous.range.end)
+}
+
+#[cfg(test)]
+mod delayed_ime_range_tests {
+    use super::{LastImeRange, XimInputTarget, replacement_range_for_target};
+
+    fn target(sequence: u64, selection: std::ops::Range<usize>) -> XimInputTarget {
+        XimInputTarget {
+            window: 1,
+            focus_id: gpui::FocusId::default(),
+            selection: Some(selection),
+            sequence,
+        }
+    }
+
+    #[test]
+    fn preedit_updates_replace_the_same_key_range() {
+        let previous = LastImeRange {
+            focus_id: gpui::FocusId::default(),
+            sequence: 3,
+            selection: 4..4,
+            range: 4..7,
+            committed: false,
+        };
+
+        assert_eq!(replacement_range_for_target(&previous, &target(3, 4..4)), Some(4..7));
+    }
+
+    #[test]
+    fn later_keys_append_after_an_already_committed_key() {
+        let previous = LastImeRange {
+            focus_id: gpui::FocusId::default(),
+            sequence: 3,
+            selection: 4..4,
+            range: 4..7,
+            committed: true,
+        };
+
+        assert_eq!(replacement_range_for_target(&previous, &target(4, 4..4)), Some(7..7));
+    }
+
+    #[test]
+    fn unrelated_target_does_not_reuse_a_saved_range() {
+        let previous = LastImeRange {
+            focus_id: gpui::FocusId::default(),
+            sequence: 3,
+            selection: 4..4,
+            range: 4..7,
+            committed: true,
+        };
+        let other_field = XimInputTarget {
+            focus_id: gpui::FocusId::default(),
+            ..target(4, 5..5)
+        };
+
+        assert_eq!(replacement_range_for_target(&previous, &other_field), None);
+    }
+}
+
 impl PlatformWindow for X11Window {
     fn bounds(&self) -> Bounds<Pixels> {
         self.0.state.borrow().bounds
@@ -1615,6 +1764,12 @@ impl PlatformWindow for X11Window {
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
         let mut state = self.0.state.borrow_mut();
+        let new_focus_id = input_handler.focus_id();
+        if let Some(focus_id) = new_focus_id {
+            state
+                .previous_input_handlers
+                .retain(|handler| handler.focus_id() != Some(focus_id));
+        }
         if let Some(previous) = state.input_handler.replace(input_handler) {
             let new_focus_id = state
                 .input_handler
@@ -1633,7 +1788,20 @@ impl PlatformWindow for X11Window {
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.0.state.borrow_mut().input_handler.take()
+        let mut state = self.0.state.borrow_mut();
+        if let Some(previous) = state.input_handler.as_ref()
+            && let Some(clone) = previous.clone_for_delayed_input()
+            && let Some(focus_id) = clone.focus_id()
+        {
+            state
+                .previous_input_handlers
+                .retain(|handler| handler.focus_id() != Some(focus_id));
+            if state.previous_input_handlers.len() == MAX_PREVIOUS_IME_INPUT_HANDLERS {
+                state.previous_input_handlers.pop_front();
+            }
+            state.previous_input_handlers.push_back(clone);
+        }
+        state.input_handler.take()
     }
 
     fn prompt(

@@ -95,16 +95,21 @@ accepted immediately, including a standalone commit with no preceding
 `PreeditStart` and a commit identical to the retained text. This handles a
 focus change and a click that stays in the same field without string matching
 or a time-based guess. Each forwarded key captures the active platform input
-field and its UTF-16 selection; delayed preedit and commit callbacks use that
-snapshot. The X11 window retains up to eight previous input handlers so a
-callback still targets its original field after a focus change. Keyboard and
+field and its UTF-16 selection, plus a connection-local sequence number;
+delayed preedit and commit callbacks use that snapshot. A bounded per-field
+edit range lets a commit replace preedit text that a focus-changing render has
+already unmarked, and rebases commits from later keys when their captured caret
+is stale. The X11 window retains up to eight previous input handlers and eight
+per-field edit ranges so callbacks still target their original field and keep
+their order after a focus change. Keyboard and
 pointer events are never held for context creation, avoiding a local replay
 queue that could move an earlier key behind a later click. If another
 composition is clicked before a spare is ready, or
 creation is refused or times out, XIM is given up and retried on a later focus;
 ordinary key input continues and Enter is consumed until a context is ready so
-an IME confirmation does not submit the draft. Scroll events do not replace
-the context because they do not move input focus.
+an IME confirmation does not submit the draft. A timeout during asynchronous
+spare refill also keeps the Enter guard set through reconnection. Scroll events
+do not replace the context because they do not move input focus.
 
 ## XIM errors by severity (CayenChat #1356, D113)
 

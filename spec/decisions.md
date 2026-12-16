@@ -6012,11 +6012,15 @@ the original is never sent instead.
   a prepared replacement. XIM callbacks carry their input-context ID; callbacks
   from the old context are ignored, while standalone commits from the new one
   are accepted even without `PreeditStart`. Each forwarded key captures the
-  active platform input field and UTF-16 selection; delayed preedit and commit
-  callbacks use that snapshot rather than the field focused when they arrive.
-  The X11 window keeps a bounded history of eight previous input handlers for
-  these delayed callbacks. Once the first context is ready, the X11 client
-  creates one spare asynchronously; after a switch it destroys the old context
+  active platform input field and UTF-16 selection with a connection-local
+  sequence number; delayed preedit and commit callbacks use that snapshot rather
+  than the field focused when they arrive. A bounded per-field range record
+  replaces preedit text that was unmarked by a focus-changing render, and
+  rebases later commits sent at the same stale caret so their text stays in key
+  order. The X11 window keeps a bounded history of eight previous input handlers
+  and eight per-field edit ranges for these delayed callbacks. Once the first
+  context is ready, the X11 client creates one spare asynchronously; after a
+  switch it destroys the old context
   and replenishes the spare asynchronously. No keyboard or
   pointer event queue is needed, so this backend does not replay an earlier
   key after a later click. If a spare is still being
@@ -6024,8 +6028,10 @@ the original is never sent instead.
   a later focus rather than reusing a context with ambiguous reset callbacks.
   During that fallback, ordinary key input is preserved and Enter is consumed
   until a replacement context is ready, preventing an IME confirmation key
-  from submitting the draft. A refused or stalled creation follows the same
-  connection teardown path (D113, D115).
+  from submitting the draft. Losing a spare during its asynchronous refill
+  also preserves this Enter guard through the connection teardown and retry.
+  A refused or stalled creation follows the same connection teardown path
+  (D113, D115).
 - The same unanswered `CREATE_IC` is never sent twice on a connection. A
   connection whose handshake step or `CREATE_IC` gets no answer for 5 s,
   checked after each batch of X events is handled (so at the latest at the

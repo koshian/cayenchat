@@ -2119,6 +2119,18 @@ impl PlatformInputHandler {
         self.focus_id
     }
 
+    /// Clones this handler when its input implementation supports applying
+    /// delayed platform text-input callbacks to the same field.
+    #[cfg(target_os = "linux")]
+    pub fn clone_for_delayed_input(&self) -> Option<Self> {
+        Some(Self {
+            cx: self.cx.clone(),
+            handler: self.handler.clone_for_delayed_input()?,
+            focus_id: self.focus_id,
+            prefers_direct_input: self.prefers_direct_input,
+        })
+    }
+
     pub fn selected_text_range(&mut self, ignore_disabled_input: bool) -> Option<UTF16Selection> {
         self.cx
             .update(|window, cx| {
@@ -2395,6 +2407,13 @@ pub struct UTF16Selection {
 ///
 /// Text offsets and ranges use UTF-16 code units unless stated otherwise.
 pub trait InputHandler: 'static {
+    /// Clones a handler for a platform that must finish delayed text-input
+    /// callbacks against the field that received the original key.
+    #[cfg(target_os = "linux")]
+    fn clone_for_delayed_input(&self) -> Option<Box<dyn InputHandler>> {
+        None
+    }
+
     /// Get the range of the user's currently selected text, if any
     /// Corresponds to [selectedRange()](https://developer.apple.com/documentation/appkit/nstextinputclient/1438242-selectedrange)
     ///

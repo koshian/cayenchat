@@ -159,6 +159,15 @@ pub struct ElementInputHandler<V> {
     element_bounds: Bounds<Pixels>,
 }
 
+impl<V> Clone for ElementInputHandler<V> {
+    fn clone(&self) -> Self {
+        Self {
+            view: self.view.clone(),
+            element_bounds: self.element_bounds,
+        }
+    }
+}
+
 impl<V: 'static> ElementInputHandler<V> {
     /// Used in [`Element::paint`][element_paint] with the element's bounds, a `Window`, and a `App` context.
     ///
@@ -172,6 +181,11 @@ impl<V: 'static> ElementInputHandler<V> {
 }
 
 impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
+    #[cfg(target_os = "linux")]
+    fn clone_for_delayed_input(&self) -> Option<Box<dyn InputHandler>> {
+        Some(Box::new(self.clone()))
+    }
+
     fn selected_text_range(
         &mut self,
         ignore_disabled_input: bool,

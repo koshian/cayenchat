@@ -832,11 +832,17 @@ impl X11Client {
     /// Returns whether it was given up.
     fn handle_xim_error(&self, error: &ClientError) -> bool {
         let mut state = self.0.borrow_mut();
-        let preserve_enter_guard = state.composing
-            || state
+        let preserve_enter_guard = should_preserve_enter_guard(
+            state.composing,
+            state
                 .xim_handler
                 .as_ref()
-                .is_some_and(|handler| handler.creating_spare);
+                .is_some_and(|handler| handler.creating),
+            state
+                .xim_handler
+                .as_ref()
+                .is_some_and(|handler| handler.creating_spare),
+        );
         let state_fields = &mut *state;
         let gave_up = handle_xim_error(
             error,
@@ -863,6 +869,17 @@ impl X11Client {
     /// connection took restarts the limit (`XimHandler::heard_from_server`).
     fn give_up_stalled_xim(&self) {
         let mut state = self.0.borrow_mut();
+        let preserve_enter_guard = should_preserve_enter_guard(
+            state.composing,
+            state
+                .xim_handler
+                .as_ref()
+                .is_some_and(|handler| handler.creating),
+            state
+                .xim_handler
+                .as_ref()
+                .is_some_and(|handler| handler.creating_spare),
+        );
         let state_fields = &mut *state;
         let gave_up = give_up_stalled_xim(
             Instant::now,
@@ -871,6 +888,9 @@ impl X11Client {
             &mut state_fields.composing,
             &mut state_fields.pre_edit_text,
         );
+        if gave_up && preserve_enter_guard {
+            state.xim_replacement_pending = true;
+        }
         drop(state);
         if gave_up {
             self.xim_given_up();
@@ -1339,6 +1359,7 @@ impl X11Client {
             }
             Event::XinputButtonPress(event) => {
                 let window = self.get_window(event.event)?;
+                window.clear_last_ime_range();
                 let mut state = self.0.borrow_mut();
 
                 let modifiers = modifiers_from_xinput_info(event.mods);
@@ -1665,6 +1686,7 @@ impl X11Client {
         match event {
             Event::KeyPress(key) | Event::KeyRelease(key) => {
                 let mut state = self.0.borrow_mut();
+                let is_modifier = state.xkb.key_get_one_sym(key.detail.into()).is_modifier_key();
                 state.pre_key_char_down = Some(keystroke_from_xkb(
                     &state.xkb,
                     state.modifiers,
@@ -1673,8 +1695,11 @@ impl X11Client {
                 let (mut ximc, mut xim_handler) = state.take_xim()?;
                 drop(state);
                 xim_handler.window = key.event;
-                if key.response_type == xproto::KEY_PRESS_EVENT {
-                    xim_handler.input_target = self.get_window(key.event)?.ime_input_target();
+                if key.response_type == xproto::KEY_PRESS_EVENT && !is_modifier {
+                    let target = self
+                        .get_window(key.event)
+                        .and_then(|window| window.ime_input_target(key.event));
+                    xim_handler.record_input_target(target);
                 }
                 let forwarded = ximc.forward_event(
                     xim_handler.im_id,
@@ -3083,6 +3108,10 @@ fn should_suppress_ime_enter(replacement_pending: bool, key: &str) -> bool {
     replacement_pending && key.eq_ignore_ascii_case("enter")
 }
 
+fn should_preserve_enter_guard(composing: bool, creating: bool, creating_spare: bool) -> bool {
+    composing || creating || creating_spare
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3100,6 +3129,14 @@ mod tests {
         assert!(should_suppress_ime_enter(true, "ENTER"));
         assert!(!should_suppress_ime_enter(true, "a"));
         assert!(!should_suppress_ime_enter(false, "enter"));
+    }
+
+    #[test]
+    fn replacement_guard_survives_a_spare_creation_timeout() {
+        assert!(should_preserve_enter_guard(false, false, true));
+        assert!(should_preserve_enter_guard(false, true, false));
+        assert!(should_preserve_enter_guard(true, false, false));
+        assert!(!should_preserve_enter_guard(false, false, false));
     }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {
