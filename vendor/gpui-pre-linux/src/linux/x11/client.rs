@@ -1646,17 +1646,34 @@ impl X11Client {
 
     fn handle_xim_callback_event(&self, event: XimCallbackEvent) {
         match event {
-            XimCallbackEvent::XimXEvent(ic_id, event) => {
-                if !self
+            XimCallbackEvent::XimXEvent(ic_id, target, event) => {
+                let is_current = self
                     .0
                     .borrow()
                     .xim_handler
                     .as_ref()
-                    .is_some_and(|handler| handler.is_current_input_context(ic_id))
+                    .is_some_and(|handler| handler.is_current_input_context(ic_id));
+                let target_is_focused = target.as_ref().is_none_or(|target| {
+                    self.get_window(target.window)
+                        .and_then(|window| window.ime_input_target(target.window))
+                        .is_some_and(|focused| {
+                            focused.focus_id == target.focus_id
+                                && (target.selection.is_none()
+                                    || focused.selection == target.selection)
+                        })
+                });
+                if target_is_focused && (is_current || target.is_some()) {
+                    self.handle_event(event);
+                } else if let (Some(target), Event::KeyPress(key)) = (target, event)
+                    && let Some(window) = self.get_window(target.window)
                 {
-                    return;
+                    let state = self.0.borrow();
+                    let modifiers = modifiers_from_state(key.state);
+                    let xkb = xkb_state_for_key_event(&state.xkb, key.state);
+                    let keystroke = keystroke_from_xkb(&xkb, modifiers, key.detail.into());
+                    drop(state);
+                    window.handle_ime_forwarded_key(&target, keystroke);
                 }
-                self.handle_event(event);
             }
             XimCallbackEvent::XimPreeditStart(ic_id, cancelled_target) => {
                 if !self.is_active_xim_context(ic_id) {

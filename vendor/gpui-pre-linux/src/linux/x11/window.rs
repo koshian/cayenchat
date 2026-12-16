@@ -1311,6 +1311,22 @@ impl X11WindowStatePtr {
         }
     }
 
+    pub(crate) fn handle_ime_forwarded_key(
+        &self,
+        target: &XimInputTarget,
+        keystroke: gpui::Keystroke,
+    ) {
+        if self.is_blocked()
+            || !keystroke.modifiers.is_subset_of(&gpui::Modifiers::shift())
+        {
+            return;
+        }
+        let Some(text) = keystroke.key_char else {
+            return;
+        };
+        self.handle_ime_commit_for(Some(target.clone()), text);
+    }
+
     pub(crate) fn clear_last_ime_range(&self) {
         self.state.borrow_mut().last_ime_ranges.clear();
     }
@@ -1328,7 +1344,7 @@ impl X11WindowStatePtr {
         target: Option<XimInputTarget>,
         text: String,
         selected: Option<std::ops::Range<usize>>,
-        cancelled: bool,
+        clear_saved_range: bool,
     ) {
         if self.is_blocked() {
             return;
@@ -1361,7 +1377,7 @@ impl X11WindowStatePtr {
             input_handler.replace_and_mark_text_in_range(replacement_range, &text, selected);
             resulting_marked_range = input_handler.marked_text_range();
         });
-        if cancelled
+        if clear_saved_range
             && let Some(target) = target.as_ref()
         {
             self.clear_ime_range_for(target);

@@ -281,7 +281,7 @@ pub fn reconnect<C>(
 }
 
 pub(crate) enum XimCallbackEvent {
-    XimXEvent(u16, x11rb::protocol::Event),
+    XimXEvent(u16, Option<XimInputTarget>, x11rb::protocol::Event),
     XimPreeditStart(u16, Option<XimInputTarget>),
     XimPreeditEvent(
         u16,
@@ -438,16 +438,13 @@ impl XimHandler {
             self.field_context_lru.retain(|candidate| *candidate != field);
         }
         if let Some(spare_ic_id) = self.spare_ic_id.take() {
+            // Leave the prepared context unassigned. The click's destination
+            // is not known until the next key identifies its focused field.
+            // Assigning it to the old field here would require a second spare
+            // for the first key in the newly focused field.
             self.ic_id = spare_ic_id;
-            let new_state = InputContextState {
-                field: old_state.field,
-                ..InputContextState::default()
-            };
-            if let Some(field) = new_state.field {
-                self.field_contexts.insert(field, spare_ic_id);
-                self.touch_field(field);
-            }
-            self.input_contexts.insert(spare_ic_id, new_state);
+            self.input_contexts
+                .insert(spare_ic_id, InputContextState::default());
             if self.spare_focus_window != self.window {
                 client.set_ic_values(
                     self.im_id,
@@ -462,8 +459,6 @@ impl XimHandler {
             }
             client
                 .set_focus(self.im_id, self.ic_id)
-                .map_err(|_| restart_connection_error())?;
-            self.create_spare_ic(client)
                 .map_err(|_| restart_connection_error())
         } else {
             self.connected = false;
@@ -502,14 +497,6 @@ impl XimHandler {
     /// with later notifications reliably.
     pub(crate) fn record_input_target(&mut self, target: Option<XimInputTarget>) {
         if let Some(target) = target {
-            if self
-                .input_contexts
-                .get(&self.ic_id)
-                .and_then(|state| state.composition_target.as_ref())
-                .is_some_and(|composition| same_input_field(composition, &target))
-            {
-                return;
-            }
             self.input_contexts
                 .entry(self.ic_id)
                 .or_default()
@@ -529,10 +516,20 @@ impl XimHandler {
         }
     }
 
-    fn take_input_target_for(&mut self, input_context_id: u16) -> Option<XimInputTarget> {
-        self.input_contexts
-            .get_mut(&input_context_id)
-            .and_then(|state| state.latest_input_target.take())
+    fn field_target(state: &InputContextState) -> Option<XimInputTarget> {
+        state.field.map(|field| XimInputTarget {
+            window: field.window,
+            focus_id: field.focus_id,
+            selection: None,
+        })
+    }
+
+    fn callback_target(state: &InputContextState) -> Option<XimInputTarget> {
+        state
+            .composition_target
+            .clone()
+            .or_else(|| state.latest_input_target.clone())
+            .or_else(|| Self::field_target(state))
     }
 
     pub(crate) fn select_input_context<C: Client>(
@@ -550,6 +547,19 @@ impl XimHandler {
             state.field = Some(field);
             self.field_contexts.insert(field, self.ic_id);
             self.touch_field(field);
+            if self.window != target.window {
+                client.set_ic_values(
+                    self.im_id,
+                    self.ic_id,
+                    client
+                        .build_ic_attributes()
+                        .push(AttributeName::FocusWindow, target.window)
+                        .build(),
+                )?;
+                self.window = target.window;
+                self.focus_window = target.window;
+            }
+            self.create_spare_ic(client)?;
         } else if self
             .input_contexts
             .get(&self.ic_id)
@@ -817,7 +827,8 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         let composition_target = state.composition_target.take();
         let target = composition_target
             .or_else(|| state.completed_target.take())
-            .or_else(|| state.latest_input_target.take());
+            .or_else(|| state.latest_input_target.take())
+            .or_else(|| Self::field_target(state));
         state.completed_target = None;
         state.post_commit_target = target.clone();
         let window = target.as_ref().map_or(self.window, |target| target.window);
@@ -843,14 +854,24 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         }
         match xev.response_type {
             x11rb::protocol::xproto::KEY_PRESS_EVENT => {
+                let target = self
+                    .input_contexts
+                    .get(&input_context_id)
+                    .and_then(Self::callback_target);
                 self.last_callback_event = Some(XimCallbackEvent::XimXEvent(
                     input_context_id,
+                    target,
                     Event::KeyPress(xev),
                 ));
             }
             x11rb::protocol::xproto::KEY_RELEASE_EVENT => {
+                let target = self
+                    .input_contexts
+                    .get(&input_context_id)
+                    .and_then(Self::callback_target);
                 self.last_callback_event = Some(XimCallbackEvent::XimXEvent(
                     input_context_id,
+                    target,
                     Event::KeyRelease(xev),
                 ));
             }
@@ -883,10 +904,13 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
             .get(&input_context_id)
             .is_some_and(|state| state.composition_target.is_none())
         {
-            self.input_contexts
-                .get(&input_context_id)
-                .and_then(|state| state.post_commit_target.clone())
-                .or_else(|| self.take_input_target_for(input_context_id))
+            self.input_contexts.get_mut(&input_context_id).and_then(|state| {
+                state
+                    .post_commit_target
+                    .clone()
+                .or_else(|| state.latest_input_target.take())
+                .or_else(|| Self::field_target(state))
+            })
         } else {
             None
         };
@@ -943,7 +967,10 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         state.completed_target = None;
         state.post_commit_target = None;
         state.awaiting_commit_after_done = false;
-        state.composition_target = state.latest_input_target.take();
+        state.composition_target = state
+            .latest_input_target
+            .take()
+            .or_else(|| Self::field_target(state));
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditStart(
             input_context_id,
             cancelled_target,
@@ -966,18 +993,24 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         let (target, clear_range) = if let Some(target) = state.post_commit_target.take() {
             state.completed_target = None;
             state.awaiting_commit_after_done = false;
-            (Some(target), false)
+            (Some(target), true)
         } else if let Some(target) = state.composition_target.take() {
             state.completed_target = Some(target.clone());
             state.awaiting_commit_after_done = true;
-            (Some(target), false)
+            (Some(target), true)
         } else if let Some(target) = state.completed_target.take() {
             state.completed_target = Some(target.clone());
             state.awaiting_commit_after_done = true;
-            (Some(target), false)
+            (Some(target), true)
         } else {
             state.awaiting_commit_after_done = false;
-            (self.take_input_target_for(input_context_id), false)
+            (
+                state
+                    .latest_input_target
+                    .take()
+                    .or_else(|| Self::field_target(state)),
+                true,
+            )
         };
         let window = target.as_ref().map_or(self.window, |target| target.window);
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
@@ -1121,10 +1154,6 @@ fn apply_preedit_draw(
         feedbacks.resize(text.chars().count(), xim::Feedback::empty());
     }
     true
-}
-
-fn same_input_field(first: &XimInputTarget, second: &XimInputTarget) -> bool {
-    first.window == second.window && first.focus_id == second.focus_id
 }
 
 fn selected_feedback_range(feedbacks: &[xim::Feedback]) -> Option<std::ops::Range<usize>> {
@@ -1342,7 +1371,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             handler.last_callback_event.take(),
-            Some(XimCallbackEvent::XimPreeditEvent(2, 51, Some(_), text, None, true, false)) if text.is_empty()
+            Some(XimCallbackEvent::XimPreeditEvent(2, 51, Some(_), text, None, true, true)) if text.is_empty()
         ));
         ClientHandler::<Recording>::handle_commit(
             &mut handler,
@@ -1380,6 +1409,24 @@ mod tests {
             handler.last_callback_event.take(),
             Some(XimCallbackEvent::XimCommitEvent(2, 52, Some(_), text)) if text == "second"
         ));
+    }
+
+    #[test]
+    fn callback_after_consuming_a_snapshot_keeps_the_registered_field() {
+        let field_id = gpui::FocusId::default();
+        let state = InputContextState {
+            field: Some(InputField {
+                window: 42,
+                focus_id: field_id,
+            }),
+            ..InputContextState::default()
+        };
+
+        let target = XimHandler::callback_target(&state).unwrap();
+
+        assert_eq!(target.window, 42);
+        assert_eq!(target.focus_id, field_id);
+        assert_eq!(target.selection, None);
     }
 
     #[test]
@@ -1624,7 +1671,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             handler.last_callback_event.take(),
-            Some(XimCallbackEvent::XimPreeditEvent(2, 51, Some(_), text, _, true, false)) if text.is_empty()
+            Some(XimCallbackEvent::XimPreeditEvent(2, 51, Some(_), text, _, true, true)) if text.is_empty()
         ));
         assert!(handler
             .input_contexts
@@ -1645,9 +1692,20 @@ mod tests {
         handler.input_contexts.insert(
             12,
             InputContextState {
+                field: Some(InputField {
+                    window: 42,
+                    focus_id: gpui::FocusId::default(),
+                }),
                 preedit_text: "active".into(),
                 ..InputContextState::default()
             },
+        );
+        handler.field_contexts.insert(
+            InputField {
+                window: 42,
+                focus_id: gpui::FocusId::default(),
+            },
+            12,
         );
         handler.prepare_spare_input_context(&mut client).unwrap();
         ClientHandler::<Recording>::handle_create_ic(&mut handler, &mut client, 1, 13).unwrap();
@@ -1657,11 +1715,33 @@ mod tests {
 
         assert_eq!(
             *client.sent.borrow(),
-            ["ResetIc", "DestroyIc", "SetIcFocus", "CreateIc"]
+            ["ResetIc", "DestroyIc", "SetIcFocus"]
         );
         assert!(handler.connected);
-        assert!(handler.creating_spare);
+        assert!(!handler.creating_spare);
         assert_eq!(handler.ic_id, 13);
+        assert!(!handler
+            .field_contexts
+            .contains_key(&InputField {
+                window: 42,
+                focus_id: gpui::FocusId::default(),
+            }));
+        assert!(handler.input_contexts[&13].field.is_none());
+        handler
+            .select_input_context(
+                &mut client,
+                XimInputTarget {
+                    window: 42,
+                    focus_id: gpui::FocusId::default(),
+                    selection: Some(0..0),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            *client.sent.borrow(),
+            ["ResetIc", "DestroyIc", "SetIcFocus", "CreateIc"]
+        );
+        assert!(handler.creating_spare);
 
         ClientHandler::<Recording>::handle_preedit_start(&mut handler, &mut client, 1, 12)
             .unwrap();
@@ -1672,7 +1752,7 @@ mod tests {
         assert!(handler.last_callback_event.is_none());
         ClientHandler::<Recording>::handle_commit(&mut handler, &mut client, 1, 13, "same")
             .unwrap();
-        if let Some(XimCallbackEvent::XimCommitEvent(13, 42, None, text)) =
+        if let Some(XimCallbackEvent::XimCommitEvent(13, 42, Some(_), text)) =
             handler.last_callback_event.take()
         {
             draft.push_str(&text);
@@ -1742,7 +1822,7 @@ mod tests {
         ClientHandler::<Recording>::handle_preedit_done(&mut handler, &mut client, 1, 12).unwrap();
         assert!(matches!(
             handler.last_callback_event.take(),
-            Some(XimCallbackEvent::XimPreeditEvent(12, 42, Some(target), text, _, true, false))
+            Some(XimCallbackEvent::XimPreeditEvent(12, 42, Some(target), text, _, true, true))
                 if target.window == 42 && text.is_empty()
         ));
         ClientHandler::<Recording>::handle_commit(&mut handler, &mut client, 1, 12, "あ")
@@ -1762,7 +1842,7 @@ mod tests {
         ClientHandler::<Recording>::handle_preedit_done(&mut handler, &mut client, 1, 13).unwrap();
         assert!(matches!(
             handler.last_callback_event.take(),
-            Some(XimCallbackEvent::XimPreeditEvent(13, 43, Some(target), text, _, true, false))
+            Some(XimCallbackEvent::XimPreeditEvent(13, 43, Some(target), text, _, true, true))
                 if target.window == 43 && text.is_empty()
         ));
         ClientHandler::<Recording>::handle_commit(&mut handler, &mut client, 1, 13, "う")
