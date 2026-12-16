@@ -1618,7 +1618,14 @@ impl ChatWindow {
                     .map(|channel| Selection::Channel(channel.id)),
             )
         {
-            inputs.insert(key, cx.new(|cx| TextInput::new_live(&placeholder, cx)));
+            inputs.insert(
+                key,
+                cx.new(|cx| {
+                    let mut input = TextInput::new_live(&placeholder, cx);
+                    input.enable_upload_action();
+                    input
+                }),
+            );
         }
         let selection = state.selection();
         let draft_input = cx.new(|cx| draft_input::DraftInput::new(selection, inputs, cx));
@@ -5264,14 +5271,20 @@ impl ChatWindow {
         {
             return;
         }
-        let Some(channel) = self.state.selected_channel() else {
-            return;
-        };
-        let members = channel.members.clone();
         let input = self.draft_for(self.state.selection(), cx);
         if input.read(cx).is_composing() {
             return;
         }
+        if input.read(cx).is_cycling_completion() {
+            input.update(cx, |input, cx| {
+                input.complete_candidates(Vec::new(), 0..0, window, cx)
+            });
+            return;
+        }
+        let Some(channel) = self.state.selected_channel() else {
+            return;
+        };
+        let members = channel.members.clone();
         let text = input.read(cx).text().to_owned();
         let cursor = input.read(cx).selection().end;
         let start = input::completion_start(&text, cursor);
@@ -5287,7 +5300,7 @@ impl ChatWindow {
                 .collect()
         };
         input.update(cx, |input, cx| {
-            input.complete_candidates(candidates, window, cx)
+            input.complete_candidates(candidates, start..cursor, window, cx)
         });
     }
 

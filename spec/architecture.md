@@ -504,13 +504,15 @@ Consumes application state and emits application commands. Protocol details shou
 
 `ui` maps storage language settings and CayenChat's locale search paths to
 `ui-common::localization::Catalog`, while retaining the generated typed message
-keys. The chat uses `ui_common::TextInput` directly. Nickname completion,
-attachment handling, Amazon link shortening, multiline-paste confirmation and
-inserted-link spacing remain chat behavior supplied through focused editor
-hooks such as `input::PasteHooks`. Settings fields resolve the current host
-palette and native input metrics at render time, so retained fields follow
-appearance changes. `ui::input` supplies localized context-menu labels and maps
-the shared key table to the settings Kit's actions; there is no host wrapper
+keys. The chat uses `ui_common::TextInput` directly. Nickname completion
+supplies its IRC token range and candidates from the host; the shared editor
+only cycles and replaces them. Attachment handling, Amazon link shortening,
+multiline-paste confirmation and inserted-link spacing remain chat behavior
+supplied through focused editor hooks such as `input::PasteHooks`. The host
+explicitly enables the upload menu for message drafts. Settings fields resolve
+the current host palette and native input metrics at render time, so retained
+fields follow appearance changes. `ui::input` supplies localized context-menu
+labels and maps the shared key table to the settings Kit's actions; there is no host wrapper
 around the whole input component. The failed-link wording comes from
 `failure_reason::localized`.
 Native checkbox rows remain a thin adapter around the shared dialog buttons and

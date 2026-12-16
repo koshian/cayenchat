@@ -225,6 +225,8 @@ pub struct TextInput {
     /// Draft inputs let an image-only paste bubble up to the chat window's
     /// attachment flow instead of ignoring it.
     attachments: bool,
+    /// The host has an upload action for this input and handles `UploadImage`.
+    upload_action: bool,
     /// A message draft, the only input that shortens pasted Amazon links.
     draft: bool,
     double_click_selects_all: bool,
@@ -418,6 +420,7 @@ impl TextInput {
     pub fn complete_candidates(
         &mut self,
         matches: Vec<String>,
+        replacement_range: Range<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -445,9 +448,9 @@ impl TextInput {
         if matches.is_empty() {
             return;
         }
-        let start = completion_start(&self.content, cursor);
+        let start = replacement_range.start;
         let replacement = matches[0].clone();
-        self.selected_range = start..cursor;
+        self.selected_range = start..replacement_range.end;
         self.replace_text_in_range(None, &replacement, window, cx);
         self.completion = Some(Completion {
             start,
@@ -455,6 +458,16 @@ impl TextInput {
             matches,
             index: 0,
         });
+    }
+
+    /// Whether the host can cycle the current completion without looking up
+    /// candidates again.
+    pub fn is_cycling_completion(&self) -> bool {
+        let cursor = self.cursor_offset();
+        self.completion.as_ref().is_some_and(|previous| {
+            cursor == previous.end
+                && self.content[previous.start..previous.end] == previous.matches[previous.index]
+        })
     }
 
     pub fn text(&self) -> &str {
@@ -1068,7 +1081,7 @@ impl TextInput {
                 !self.content.is_empty(),
             )],
         ];
-        if self.draft {
+        if self.upload_action {
             groups.push(vec![
                 (MenuChoice::Upload, labels.upload.clone(), true),
                 (
@@ -1419,15 +1432,6 @@ fn whitespace_around(text: &str, offset: usize) -> Range<usize> {
     let start = text[..offset].trim_end_matches(char::is_whitespace).len();
     let end = text.len() - text[offset..].trim_start_matches(char::is_whitespace).len();
     start..end
-}
-
-pub fn completion_start(text: &str, cursor: usize) -> usize {
-    text[..cursor]
-        .char_indices()
-        .rev()
-        .find(|(_, ch)| !ch.is_alphanumeric() && !"_-[]\\`^{}|".contains(*ch))
-        .map(|(index, ch)| index + ch.len_utf8())
-        .unwrap_or(0)
 }
 
 impl EntityInputHandler for TextInput {
@@ -2265,6 +2269,7 @@ impl TextInput {
             completion: None,
             secret: false,
             attachments: false,
+            upload_action: false,
             draft: false,
             double_click_selects_all: false,
             prefers_direct_input: false,
@@ -2297,6 +2302,11 @@ impl TextInput {
         input.attachments = true;
         input.draft = true;
         input
+    }
+
+    /// Adds the host's upload action to this input's context menu.
+    pub fn enable_upload_action(&mut self) {
+        self.upload_action = true;
     }
 
     fn palette(&self, cx: &App) -> crate::theme::UiTheme {
@@ -2638,10 +2648,19 @@ mod shared_input_tests {
         );
     }
 
-    #[test]
-    fn completion_starts_at_the_current_word() {
-        assert_eq!(completion_start("hi, alice", 9), 4);
-        assert_eq!(completion_start("日本語 alice", 14), 10);
+    #[gpui::test]
+    fn completion_replaces_the_host_range_and_cycles_without_new_candidates(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new(cx));
+        input.update_in(cx, |input, window, cx| {
+            input.set_text("hi, al", cx);
+            input.complete_candidates(vec!["alice".into(), "alex".into()], 4..6, window, cx);
+            assert_eq!(input.text(), "hi, alice");
+            assert!(input.is_cycling_completion());
+            input.complete_candidates(Vec::new(), 0..0, window, cx);
+            assert_eq!(input.text(), "hi, alex");
+        });
     }
 
     #[test]
@@ -2672,6 +2691,36 @@ mod shared_input_tests {
     }
 
     #[gpui::test]
+    fn focus_loss_clears_the_ime_clause_selection(cx: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler as _;
+
+        struct Host(Entity<TextInput>, Entity<TextInput>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(300.)).children([self.0.clone(), self.1.clone()])
+            }
+        }
+        let input = cx.new(TextInput::new);
+        let next = cx.new(TextInput::new);
+        let (_, cx) = cx.add_window_view(|_, _| Host(input.clone(), next.clone()));
+        input.update_in(cx, |input, window, cx| {
+            window.focus(&input.focus_handle, cx);
+            input.replace_and_mark_text_in_range(None, "𠮷かな", Some(2..4), window, cx);
+            assert!(input.is_composing());
+            assert_eq!(&input.content[input.selected_range.clone()], "かな");
+        });
+        next.update_in(cx, |next, window, cx| window.focus(&next.focus_handle, cx));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        input.read_with(cx, |input, _| {
+            assert!(!input.is_composing());
+            assert_eq!(input.content.as_ref(), "𠮷かな");
+            let end = input.content.len();
+            assert_eq!(input.selected_range, end..end);
+        });
+    }
+
+    #[gpui::test]
     fn secret_fields_mask_ime_reads_and_reject_clipboard_copy_and_cut(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -2691,6 +2740,91 @@ mod shared_input_tests {
             assert_eq!(
                 cx.read_from_clipboard().and_then(|item| item.text()),
                 Some("keep".into())
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn secret_menu_disables_copy_and_cut_and_dispatch_keeps_clipboard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new_field("", "secret", true, cx));
+        cx.write_to_clipboard(ClipboardItem::new_string("keep".into()));
+        input.update(cx, |input, _| input.selected_range = 0..input.content.len());
+        let labels = MenuLabels::new([
+            "Undo".into(),
+            "Redo".into(),
+            "Cut".into(),
+            "Copy".into(),
+            "Paste".into(),
+            "Delete".into(),
+            "Select All".into(),
+            "Upload".into(),
+            "Clear".into(),
+        ]);
+        input.read_with(cx, |input, _| {
+            let entries = input
+                .menu_entries(&labels)
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            assert!(
+                !entries
+                    .iter()
+                    .find(|(choice, _, _)| matches!(choice, MenuChoice::Copy))
+                    .unwrap()
+                    .2
+            );
+            assert!(
+                !entries
+                    .iter()
+                    .find(|(choice, _, _)| matches!(choice, MenuChoice::Cut))
+                    .unwrap()
+                    .2
+            );
+        });
+        input.update_in(cx, |input, window, cx| {
+            input.choose(MenuChoice::Copy, window, cx);
+            input.choose(MenuChoice::Cut, window, cx);
+            assert_eq!(input.text(), "secret");
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("keep".into())
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn upload_menu_requires_an_explicit_host_capability(cx: &mut gpui::TestAppContext) {
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new_live("", cx));
+        let labels = MenuLabels::new([
+            "Undo".into(),
+            "Redo".into(),
+            "Cut".into(),
+            "Copy".into(),
+            "Paste".into(),
+            "Delete".into(),
+            "Select All".into(),
+            "Upload".into(),
+            "Clear".into(),
+        ]);
+        input.read_with(cx, |input, _| {
+            assert!(
+                !input
+                    .menu_entries(&labels)
+                    .into_iter()
+                    .flatten()
+                    .any(|(choice, _, _)| matches!(choice, MenuChoice::Upload))
+            );
+        });
+        input.update(cx, |input, _| input.enable_upload_action());
+        input.read_with(cx, |input, _| {
+            assert!(
+                input
+                    .menu_entries(&labels)
+                    .into_iter()
+                    .flatten()
+                    .any(|(choice, _, _)| matches!(choice, MenuChoice::Upload))
             );
         });
     }

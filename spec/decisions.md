@@ -36,10 +36,13 @@ tokens, locale catalogs, the reusable `TextInput` and its editing, selection,
 wrapping and IME behavior, list navigation, and pane splitters. Product adapters
 provide settings-backed language choices, locale paths, native theme
 integration, and product-specific `TextInput` hooks. The host supplies paste
-policy callbacks, menu labels and native settings-field appearance at render
-time. CayenChat retains its typed message keys and chat-specific editor
-behavior, including nickname completion, attachment handling, multiline-paste
-confirmation and URL shortening.
+policy callbacks, nickname-completion ranges, explicit per-input upload-menu
+availability, menu labels and native settings-field appearance at render time.
+CayenChat retains its typed message keys and chat-specific editor behavior,
+including nickname completion, attachment handling, multiline-paste
+confirmation and URL shortening. The shared editor only cycles host-provided
+completion candidates and runs an upload action when the host enables it for
+that input.
 
 Each product supplies its own bundled English and Japanese catalogs to the
 shared loader and reverse lookup. Locale directories are tried in order until

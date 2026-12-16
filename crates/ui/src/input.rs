@@ -5,6 +5,16 @@ pub use cayenchat_ui_common::input::*;
 use cayenchat_ui_common::input::{Edit, platform_edit_keys};
 use gpui::{App, KeyBinding};
 
+/// Start of the IRC nickname token before the caret.
+pub fn completion_start(text: &str, cursor: usize) -> usize {
+    text[..cursor]
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| !ch.is_alphanumeric() && !"_-[]\\`^{}|".contains(*ch))
+        .map(|(index, ch)| index + ch.len_utf8())
+        .unwrap_or(0)
+}
+
 /// CayenChat's preference for shortening pasted Amazon links.
 pub struct ShortenPastedAmazon(pub bool);
 impl gpui::Global for ShortenPastedAmazon {}
@@ -88,6 +98,57 @@ fn kit_action(edit: Edit) -> Option<Box<dyn gpui::Action>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{AppContext as _, ClipboardItem, Focusable as _, prelude::*};
+
+    #[cfg(any(target_os = "macos", unix_desktop))]
+    fn focused_kit_input(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        gpui::Entity<gpui_component::input::InputState>,
+        &mut gpui::VisualTestContext,
+    ) {
+        use gpui_component::input::{Input, InputState};
+
+        struct Host(gpui::Entity<InputState>);
+        impl gpui::Render for Host {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                gpui::div().w(gpui::px(300.)).child(Input::new(&self.0))
+            }
+        }
+
+        cx.update(|cx| {
+            cx.set_global(crate::theme::Theme::new(
+                cayenchat_storage::ThemeMode::Light,
+                gpui::WindowAppearance::Light,
+                &cayenchat_storage::Appearance::default(),
+            ));
+            cx.set_global(crate::ShortcutPrefs {
+                text_keys: crate::TextKeyTheme::Emacs,
+                ..Default::default()
+            });
+            crate::settings_theme::sync_kit(cx);
+            crate::rebind_shortcuts(cx);
+        });
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let state = cx.new(|cx| InputState::new(window, cx));
+            state.update(cx, |state, cx| state.set_value("abcdef", window, cx));
+            Host(state)
+        });
+        let state = host.read_with(cx, |host, _| host.0.clone());
+        state.update_in(cx, |state, window, cx| state.focus(window, cx));
+        cx.run_until_parked();
+        (state, cx)
+    }
+
+    #[test]
+    fn nickname_completion_starts_at_the_current_irc_token() {
+        assert_eq!(completion_start("hi, alice", 9), 4);
+        assert_eq!(completion_start("日本語 alice", 14), 10);
+    }
 
     #[test]
     fn kit_key_table_has_an_action_or_an_explicit_gap() {
@@ -104,5 +165,54 @@ mod tests {
                 | Edit::DeleteWhitespace
                 | Edit::CollapseWhitespace
         )));
+    }
+
+    #[cfg(any(target_os = "macos", unix_desktop))]
+    #[gpui::test]
+    fn kit_editing_keys_survive_a_full_shortcut_rebind(cx: &mut gpui::TestAppContext) {
+        let (state, cx) = focused_kit_input(cx);
+        cx.update(|_, cx| crate::rebind_shortcuts(cx));
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(
+            state.read_with(cx, |state, _| state.value().to_string()),
+            "abcde"
+        );
+        cx.simulate_keystrokes("ctrl-a ctrl-d");
+        assert_eq!(
+            state.read_with(cx, |state, _| state.value().to_string()),
+            "bcde"
+        );
+    }
+
+    const LONG_AMAZON: &str = "https://www.amazon.co.jp/SomeProduct/dp/B012345678/ref=sr_1_1?keywords=example&qid=1234567890123&sr=8-1";
+    const SHORT_AMAZON: &str = "https://www.amazon.co.jp/dp/B012345678";
+
+    #[gpui::test]
+    fn shortening_a_pasted_amazon_link_takes_one_undo_to_restore_it(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(crate::theme::Theme::new(
+                cayenchat_storage::ThemeMode::Light,
+                gpui::WindowAppearance::Light,
+                &cayenchat_storage::Appearance::default(),
+            ));
+            cx.set_global(crate::paste_hooks::hooks());
+            cx.set_global(ShortenPastedAmazon(true));
+            crate::input::bind_keys(false, cx);
+        });
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new_live("", cx));
+        cx.write_to_clipboard(ClipboardItem::new_string(LONG_AMAZON.into()));
+        input.update_in(cx, |input, window, cx| {
+            window.focus(&input.focus_handle(cx), cx);
+            input.paste_clipboard(window, cx);
+        });
+        cx.run_until_parked();
+        input.update_in(cx, |input, window, cx| {
+            assert_eq!(input.text(), SHORT_AMAZON);
+            assert!(input.can_undo());
+            window.focus(&input.focus_handle(cx), cx);
+            window.dispatch_action(Box::new(Undo), cx);
+        });
+        cx.run_until_parked();
+        input.read_with(cx, |input, _| assert_eq!(input.text(), LONG_AMAZON));
     }
 }
