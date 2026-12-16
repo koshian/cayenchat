@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, default::Default};
+use std::default::Default;
 
 use x11rb::errors::{ReplyError, ReplyOrIdError};
 use x11rb::protocol::{Event, xproto};
@@ -274,8 +274,7 @@ pub struct XimHandler {
     waiting_since: Option<std::time::Instant>,
     pub window: xproto::Window,
     pub last_callback_event: Option<XimCallbackEvent>,
-    pending_input_targets: VecDeque<XimInputTarget>,
-    next_input_sequence: u64,
+    latest_input_target: Option<XimInputTarget>,
     composition_target: Option<XimInputTarget>,
     completed_target: Option<XimInputTarget>,
     post_commit_target: Option<XimInputTarget>,
@@ -313,8 +312,7 @@ impl XimHandler {
             waiting_since: Some(std::time::Instant::now()),
             window: Default::default(),
             last_callback_event: None,
-            pending_input_targets: VecDeque::new(),
-            next_input_sequence: 0,
+            latest_input_target: None,
             composition_target: None,
             completed_target: None,
             post_commit_target: None,
@@ -393,8 +391,7 @@ impl XimHandler {
             .map_err(|_| restart_connection_error())?;
         self.preedit_text.clear();
         self.preedit_feedbacks.clear();
-        self.pending_input_targets.clear();
-        self.next_input_sequence = 0;
+        self.latest_input_target = None;
         self.composition_target = None;
         self.completed_target = None;
         self.post_commit_target = None;
@@ -444,31 +441,32 @@ impl XimHandler {
         self.create_spare_ic(client)
     }
 
-    /// Associates callbacks with the field that received each forwarded key.
-    /// XIM has no per-key callback identifier, so callbacks consume these
-    /// snapshots in protocol order. Modifier keys do not enter this queue.
+    /// Keeps only the current field snapshot until XIM starts a composition.
+    /// XIM has no per-key callback id, so individual keys cannot be paired
+    /// with later notifications reliably.
     pub(crate) fn record_input_target(&mut self, target: Option<XimInputTarget>) {
-        const MAX_PENDING_INPUT_TARGETS: usize = 256;
-        if let Some(mut target) = target {
+        if let Some(target) = target {
             if self
                 .composition_target
                 .as_ref()
-                .or(self.completed_target.as_ref())
                 .is_some_and(|composition| same_input_field(composition, &target))
             {
                 return;
             }
-            target.sequence = self.next_input_sequence;
-            self.next_input_sequence = self.next_input_sequence.wrapping_add(1);
-            if self.pending_input_targets.len() == MAX_PENDING_INPUT_TARGETS {
-                self.pending_input_targets.pop_front();
-            }
-            self.pending_input_targets.push_back(target);
+            self.latest_input_target = Some(target);
         }
     }
 
+    pub(crate) fn needs_input_target(&self) -> bool {
+        self.composition_target.is_none()
+    }
+
+    pub(crate) fn clear_input_target_for_navigation(&mut self) {
+        self.latest_input_target = None;
+    }
+
     fn take_input_target(&mut self) -> Option<XimInputTarget> {
-        self.pending_input_targets.pop_front()
+        self.latest_input_target.take()
     }
 
     /// Sends the one `CREATE_IC` of this connection and waits for its reply.
@@ -649,23 +647,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         }
         self.preedit_text.clear();
         self.preedit_feedbacks.clear();
-        let ending_target = self
-            .composition_target
-            .as_ref()
-            .or(self.completed_target.as_ref());
-        let confirming_key_is_pending = ending_target.is_some_and(|composition| {
-            self.pending_input_targets
-                .front()
-                .is_some_and(|target| same_input_field(composition, target))
-        });
         let composition_target = self.composition_target.take();
-        // A commit ends the current composition, but the key that confirmed
-        // it is still at the head of the per-key target queue. Consume that
-        // key as well so the next PreeditStart is paired with the next key,
-        // rather than with the old Enter target.
-        if confirming_key_is_pending {
-            self.take_input_target();
-        }
         let target = composition_target
             .or_else(|| self.completed_target.take())
             .or_else(|| self.take_input_target());
@@ -694,7 +676,6 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         }
         match xev.response_type {
             x11rb::protocol::xproto::KEY_PRESS_EVENT => {
-                self.take_input_target();
                 self.last_callback_event = Some(XimCallbackEvent::XimXEvent(
                     input_context_id,
                     Event::KeyPress(xev),
@@ -742,11 +723,16 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
             return Ok(());
         }
         let selected = selected_feedback_range(&self.preedit_feedbacks);
-        let target = self.composition_target.clone().or_else(|| {
-            self.post_commit_target
+        if self.composition_target.is_none() {
+            self.composition_target = self
+                .post_commit_target
                 .clone()
-                .or_else(|| self.take_input_target())
-        });
+                .or_else(|| self.take_input_target());
+        }
+        let target = self
+            .composition_target
+            .clone()
+            .or_else(|| self.post_commit_target.clone());
         let window = target.as_ref().map_or(self.window, |target| target.window);
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
             input_context_id,
@@ -1093,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_commits_keep_the_target_of_each_forwarded_key() {
+    fn standalone_commit_uses_only_the_latest_field_snapshot() {
         let mut handler = XimHandler::new();
         handler.connected = true;
         handler.ic_id = 2;
@@ -1102,26 +1088,24 @@ mod tests {
             window: 51,
             focus_id: gpui::FocusId::default(),
             selection: Some(4..4),
-            sequence: 0,
         }));
         handler.record_input_target(Some(XimInputTarget {
             window: 52,
             focus_id: gpui::FocusId::default(),
             selection: Some(0..0),
-            sequence: 0,
         }));
 
-        ClientHandler::<Recording>::handle_commit(&mut handler, &mut Recording::default(), 1, 2, "a")
-            .unwrap();
-        assert!(matches!(
-            handler.last_callback_event.take(),
-            Some(XimCallbackEvent::XimCommitEvent(2, 51, Some(_), text)) if text == "a"
-        ));
         ClientHandler::<Recording>::handle_commit(&mut handler, &mut Recording::default(), 1, 2, "b")
             .unwrap();
         assert!(matches!(
             handler.last_callback_event.take(),
             Some(XimCallbackEvent::XimCommitEvent(2, 52, Some(_), text)) if text == "b"
+        ));
+        ClientHandler::<Recording>::handle_commit(&mut handler, &mut Recording::default(), 1, 2, "c")
+            .unwrap();
+        assert!(matches!(
+            handler.last_callback_event.take(),
+            Some(XimCallbackEvent::XimCommitEvent(2, 42, None, text)) if text == "c"
         ));
     }
 
@@ -1135,7 +1119,6 @@ mod tests {
             window: 51,
             focus_id: gpui::FocusId::default(),
             selection: Some(4..4),
-            sequence: 0,
         }));
         ClientHandler::<Recording>::handle_preedit_start(
             &mut handler,
@@ -1144,13 +1127,6 @@ mod tests {
             2,
         )
         .unwrap();
-        handler.record_input_target(Some(XimInputTarget {
-            window: 52,
-            focus_id: gpui::FocusId::default(),
-            selection: Some(0..0),
-            sequence: 0,
-        }));
-
         ClientHandler::<Recording>::handle_preedit_done(
             &mut handler,
             &mut Recording::default(),
@@ -1174,6 +1150,18 @@ mod tests {
             handler.last_callback_event.take(),
             Some(XimCallbackEvent::XimCommitEvent(2, 51, Some(_), text)) if text == "first"
         ));
+        handler.record_input_target(Some(XimInputTarget {
+            window: 52,
+            focus_id: gpui::FocusId::default(),
+            selection: Some(0..0),
+        }));
+        ClientHandler::<Recording>::handle_preedit_start(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            2,
+        )
+        .unwrap();
         ClientHandler::<Recording>::handle_commit(
             &mut handler,
             &mut Recording::default(),
@@ -1189,7 +1177,103 @@ mod tests {
     }
 
     #[test]
-    fn confirming_key_does_not_shift_the_next_composition_target() {
+    fn a_new_composition_replaces_the_target_of_a_cancelled_one() {
+        let mut handler = XimHandler::new();
+        handler.connected = true;
+        handler.ic_id = 2;
+        handler.window = 42;
+        let target = |selection| XimInputTarget {
+            window: 51,
+            focus_id: gpui::FocusId::default(),
+            selection: Some(selection),
+        };
+
+        handler.record_input_target(Some(target(4..4)));
+        ClientHandler::<Recording>::handle_preedit_start(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            2,
+        )
+        .unwrap();
+        ClientHandler::<Recording>::handle_preedit_done(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            2,
+        )
+        .unwrap();
+        handler.record_input_target(Some(target(7..7)));
+        ClientHandler::<Recording>::handle_preedit_start(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            2,
+        )
+        .unwrap();
+        ClientHandler::<Recording>::handle_commit(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            2,
+            "next",
+        )
+        .unwrap();
+
+        assert!(matches!(
+            handler.last_callback_event.take(),
+            Some(XimCallbackEvent::XimCommitEvent(2, 51, Some(target), text))
+                if target.selection == Some(7..7) && text == "next"
+        ));
+        assert!(handler.completed_target.is_none());
+        assert!(handler.latest_input_target.is_none());
+    }
+
+    #[test]
+    fn navigation_does_not_drop_a_delayed_commit_from_a_finished_preedit() {
+        let mut handler = XimHandler::new();
+        handler.connected = true;
+        handler.ic_id = 2;
+        handler.window = 42;
+        handler.record_input_target(Some(XimInputTarget {
+            window: 51,
+            focus_id: gpui::FocusId::default(),
+            selection: Some(4..4),
+        }));
+        ClientHandler::<Recording>::handle_preedit_start(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            2,
+        )
+        .unwrap();
+        ClientHandler::<Recording>::handle_preedit_done(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            2,
+        )
+        .unwrap();
+
+        handler.clear_input_target_for_navigation();
+        ClientHandler::<Recording>::handle_commit(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            2,
+            "late",
+        )
+        .unwrap();
+
+        assert!(matches!(
+            handler.last_callback_event.take(),
+            Some(XimCallbackEvent::XimCommitEvent(2, 51, Some(target), text))
+                if target.selection == Some(4..4) && text == "late"
+        ));
+    }
+
+    #[test]
+    fn consumed_keys_leave_no_old_target_for_the_next_composition() {
         let mut handler = XimHandler::new();
         handler.connected = true;
         handler.ic_id = 2;
@@ -1198,14 +1282,13 @@ mod tests {
             window,
             focus_id: gpui::FocusId::default(),
             selection: Some(0..0),
-            sequence: 0,
         };
 
-        // `a` starts the first composition; Enter confirms it. The next
-        // composition starts in another field after the first commit arrives.
-        handler.record_input_target(Some(target(51)));
-        handler.record_input_target(Some(target(51)));
-        handler.record_input_target(Some(target(52)));
+        // Several keys can arrive before the first composition callback. They
+        // update one field snapshot rather than adding one queue entry each.
+        for _ in 0..9 {
+            handler.record_input_target(Some(target(51)));
+        }
         ClientHandler::<Recording>::handle_preedit_start(
             &mut handler,
             &mut Recording::default(),
@@ -1233,6 +1316,8 @@ mod tests {
             Some(XimCallbackEvent::XimCommitEvent(2, 51, Some(_), text)) if text == "first"
         ));
 
+        // No old key records remain to become the next composition's target.
+        handler.record_input_target(Some(target(52)));
         ClientHandler::<Recording>::handle_preedit_start(
             &mut handler,
             &mut Recording::default(),
@@ -1264,7 +1349,6 @@ mod tests {
             window: 51,
             focus_id: gpui::FocusId::default(),
             selection: Some(4..4),
-            sequence: 0,
         }));
         ClientHandler::<Recording>::handle_preedit_start(
             &mut handler,

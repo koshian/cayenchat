@@ -94,18 +94,18 @@ old input-context id and are ignored; callbacks from the replacement are
 accepted immediately, including a standalone commit with no preceding
 `PreeditStart` and a commit identical to the retained text. This handles a
 focus change and a click that stays in the same field without string matching
-or a time-based guess. Keys awaiting composition callbacks capture the active
-platform input field and its UTF-16 selection, plus a connection-local sequence
-number; while a composition is active, further keys in its field reuse that
-target. Delayed callbacks use their snapshot. A bounded per-field
-edit range lets a commit replace preedit text that a focus-changing render has
-already unmarked, and rebases commits from later keys when their captured caret
-is stale. A composition commit also consumes a still-pending confirming key
-from that same field, so it cannot shift the next composition to a stale field.
-Caret-navigation keys and clicks clear saved ranges, even when navigation
-returns to the same numeric offset. The X11 window retains up to eight previous input handlers and
-eight per-field edit ranges so callbacks still target their original field and
-keep their order after a focus change. Keyboard and
+or a time-based guess. Before `PreeditStart`, each key replaces one current
+field-and-selection snapshot; once a composition starts, its target stays
+attached to that composition through preedit, cancellation and delayed commit
+callbacks. This avoids inferring callback destinations from the number of
+forwarded keys, for which XIM provides no matching callback IDs. A bounded
+per-field edit range lets a commit replace preedit text that a focus-changing
+render has already unmarked, and appends later commits that still carry the
+same stale caret after the earlier range. Caret-navigation keys and clicks
+clear saved ranges, even when navigation returns to the same numeric offset.
+The X11 window retains up to eight previous input handlers and eight per-field
+edit ranges so callbacks still target their original field and keep their order
+after a focus change. Keyboard and
 pointer events are never held for context creation, avoiding a local replay
 queue that could move an earlier key behind a later click. If another
 composition is clicked before a spare is ready, or
@@ -114,6 +114,13 @@ ordinary key input continues and Enter is consumed until a context is ready so
 an IME confirmation does not submit the draft. A timeout during asynchronous
 spare refill also keeps the Enter guard set through reconnection. Scroll events
 do not replace the context because they do not move input focus.
+
+A small XIM client using the same `zed-xim` with IBus/Mozc observed separate
+IDs (`1`, `2`) for two input contexts. After switching to the second, delayed
+reset and composition callbacks still carried the old ID; a new composition
+carried the second ID. This supports dropping callbacks from a replaced
+context. XIM has no per-key or caret-position callback ID, so the active
+composition's saved field and selection remain the narrowest reliable target.
 
 ## XIM errors by severity (CayenChat #1356, D113)
 

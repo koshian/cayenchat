@@ -302,7 +302,6 @@ const MAX_LAST_IME_RANGES: usize = 8;
 
 struct LastImeRange {
     focus_id: FocusId,
-    sequence: u64,
     selection: Range<usize>,
     range: Range<usize>,
     committed: bool,
@@ -313,7 +312,6 @@ pub(crate) struct XimInputTarget {
     pub(crate) window: xproto::Window,
     pub(crate) focus_id: FocusId,
     pub(crate) selection: Option<Range<usize>>,
-    pub(crate) sequence: u64,
 }
 
 impl X11WindowState {
@@ -1262,7 +1260,6 @@ impl X11WindowStatePtr {
                 window,
                 focus_id,
                 selection,
-                sequence: 0,
             });
         });
         target
@@ -1379,7 +1376,6 @@ impl X11WindowStatePtr {
         }
         state.last_ime_ranges.push_back(LastImeRange {
             focus_id: target.focus_id,
-            sequence: target.sequence,
             selection,
             range,
             committed,
@@ -1573,23 +1569,22 @@ fn replacement_range_for_target(
     if target.selection.as_ref() != Some(&previous.selection) {
         return None;
     }
-    if target.sequence == previous.sequence {
-        return Some(previous.range.clone());
-    }
-    (target.sequence > previous.sequence && previous.committed)
-        .then(|| previous.range.end..previous.range.end)
+    Some(if previous.committed {
+        previous.range.end..previous.range.end
+    } else {
+        previous.range.clone()
+    })
 }
 
 #[cfg(test)]
 mod delayed_ime_range_tests {
     use super::{LastImeRange, XimInputTarget, replacement_range_for_target};
 
-    fn target(sequence: u64, selection: std::ops::Range<usize>) -> XimInputTarget {
+    fn target(selection: std::ops::Range<usize>) -> XimInputTarget {
         XimInputTarget {
             window: 1,
             focus_id: gpui::FocusId::default(),
             selection: Some(selection),
-            sequence,
         }
     }
 
@@ -1597,40 +1592,37 @@ mod delayed_ime_range_tests {
     fn preedit_updates_replace_the_same_key_range() {
         let previous = LastImeRange {
             focus_id: gpui::FocusId::default(),
-            sequence: 3,
             selection: 4..4,
             range: 4..7,
             committed: false,
         };
 
-        assert_eq!(replacement_range_for_target(&previous, &target(3, 4..4)), Some(4..7));
+        assert_eq!(replacement_range_for_target(&previous, &target(4..4)), Some(4..7));
     }
 
     #[test]
-    fn later_keys_append_after_an_already_committed_key() {
+    fn later_commits_append_after_an_already_committed_range() {
         let previous = LastImeRange {
             focus_id: gpui::FocusId::default(),
-            sequence: 3,
             selection: 4..4,
             range: 4..7,
             committed: true,
         };
 
-        assert_eq!(replacement_range_for_target(&previous, &target(4, 4..4)), Some(7..7));
+        assert_eq!(replacement_range_for_target(&previous, &target(4..4)), Some(7..7));
     }
 
     #[test]
     fn unrelated_target_does_not_reuse_a_saved_range() {
         let previous = LastImeRange {
             focus_id: gpui::FocusId::default(),
-            sequence: 3,
             selection: 4..4,
             range: 4..7,
             committed: true,
         };
         let other_field = XimInputTarget {
             focus_id: gpui::FocusId::default(),
-            ..target(4, 5..5)
+            ..target(5..5)
         };
 
         assert_eq!(replacement_range_for_target(&previous, &other_field), None);

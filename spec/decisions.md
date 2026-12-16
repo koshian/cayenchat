@@ -6011,15 +6011,15 @@ the original is never sent instead.
   click moves its caret, then resets and destroys that context and switches to
   a prepared replacement. XIM callbacks carry their input-context ID; callbacks
   from the old context are ignored, while standalone commits from the new one
-  are accepted even without `PreeditStart`. Keys awaiting composition callbacks
-  capture the active platform input field and UTF-16 selection with a
-  connection-local sequence number; while a composition is active, further
-  keys in its field reuse that target. Delayed callbacks use their snapshot
-  rather than the field focused when they arrive. A bounded per-field range
-  record replaces preedit text that was unmarked by a focus-changing render, and
-  rebases later commits sent at the same stale caret so their text stays in key
-  order. A composition commit consumes a still-pending confirming key from
-  that same field so it cannot shift the next composition's target. Caret-
+  are accepted even without `PreeditStart`. The latest key before a composition
+  starts captures the active platform input field and UTF-16 selection; once
+  `PreeditStart` arrives, that composition keeps its target through preedit,
+  cancellation and delayed commit callbacks. A later key updates one snapshot
+  for the next composition instead of adding a per-key entry to a shared FIFO.
+  Delayed callbacks use the composition snapshot rather than the field focused
+  when they arrive. A bounded per-field range record replaces preedit text that
+  was unmarked by a focus-changing render, and appends later commits at the same
+  stale caret after the earlier range. Caret-
   navigation keys and clicks clear saved ranges, including when navigation
   returns to the same numeric offset. The X11 window keeps a bounded history
   of eight previous input handlers and
@@ -6037,6 +6037,14 @@ the original is never sent instead.
   also preserves this Enter guard through the connection teardown and retry.
   A refused or stalled creation follows the same connection teardown path
   (D113, D115).
+- A small client using the same `zed-xim` and IBus/Mozc confirmed that two input
+  contexts receive distinct IDs (`1`, `2`): after moving input to the second
+  context, delayed `ResetIcReply`, `PreeditDraw`, `PreeditDone`, and `Commit`
+  still named the first ID, while the next composition named the second. This
+  supports rejecting callbacks from the replaced context without a per-field
+  context map. XIM still has no per-key or caret-position callback ID, so the
+  active composition's captured field and selection are the finest target the
+  client can preserve; navigation clears saved replacement ranges.
 - The same unanswered `CREATE_IC` is never sent twice on a connection. A
   connection whose handshake step or `CREATE_IC` gets no answer for 5 s,
   checked after each batch of X events is handled (so at the latest at the

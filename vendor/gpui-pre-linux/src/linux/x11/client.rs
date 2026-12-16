@@ -1697,21 +1697,26 @@ impl X11Client {
                 drop(state);
                 xim_handler.window = key.event;
                 if key.response_type == xproto::KEY_PRESS_EVENT && !is_modifier {
-                    if matches!(
+                    let caret_navigation = matches!(
                         keystroke.key.as_str(),
                         "home" | "end" | "left" | "right" | "up" | "down"
-                    ) && let Some(window) = self.get_window(key.event)
-                    {
+                    );
+                    if caret_navigation {
+                        xim_handler.clear_input_target_for_navigation();
+                    }
+                    if caret_navigation && let Some(window) = self.get_window(key.event) {
                         // A navigation key can intentionally move the caret
                         // back to the same numeric offset as an older IME
                         // snapshot. Do not let that old range rebase a later
                         // commit past the user's new caret position.
                         window.clear_last_ime_range();
                     }
-                    let target = self
-                        .get_window(key.event)
-                        .and_then(|window| window.ime_input_target(key.event));
-                    xim_handler.record_input_target(target);
+                    if !caret_navigation && xim_handler.needs_input_target() {
+                        let target = self
+                            .get_window(key.event)
+                            .and_then(|window| window.ime_input_target(key.event));
+                        xim_handler.record_input_target(target);
+                    }
                 }
                 let forwarded = ximc.forward_event(
                     xim_handler.im_id,
