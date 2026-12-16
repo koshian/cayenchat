@@ -5285,10 +5285,13 @@ impl ChatWindow {
             return;
         };
         let members = channel.members.clone();
-        let text = input.read(cx).text().to_owned();
-        let cursor = input.read(cx).selection().end;
-        let start = input::completion_start(&text, cursor);
-        let prefix = text[start..cursor].to_lowercase();
+        let (start, cursor, prefix) = {
+            let input = input.read(cx);
+            let text = input.text();
+            let cursor = input.selection().end;
+            let start = input::completion_start(text, cursor);
+            (start, cursor, text[start..cursor].to_lowercase())
+        };
         let candidates = if prefix.is_empty() {
             Vec::new()
         } else {

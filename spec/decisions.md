@@ -42,7 +42,10 @@ CayenChat retains its typed message keys and chat-specific editor behavior,
 including nickname completion, attachment handling, multiline-paste
 confirmation and URL shortening. The shared editor only cycles host-provided
 completion candidates and runs an upload action when the host enables it for
-that input.
+that input. Completion ranges are UTF-8 byte ranges into the current input and
+must end at its caret; the shared editor validates them before editing. It
+normalizes supplied candidates using the input's line-break rules and cycles
+the normalized candidates over the range actually inserted.
 
 Each product supplies its own bundled English and Japanese catalogs to the
 shared loader and reverse lookup. Locale directories are tried in order until

@@ -416,7 +416,8 @@ impl TextInput {
 
     /// Completes the word before the caret from host-provided candidates.
     /// Candidate lookup belongs to the product; cycling and replacement are
-    /// generic editor behavior.
+    /// generic editor behavior. `replacement_range` uses UTF-8 byte offsets
+    /// into this input's current text.
     pub fn complete_candidates(
         &mut self,
         matches: Vec<String>,
@@ -430,7 +431,11 @@ impl TextInput {
         let cursor = self.cursor_offset();
         if let Some(previous) = self.completion.clone()
             && cursor == previous.end
-            && self.content[previous.start..previous.end] == previous.matches[previous.index]
+            && self
+                .content
+                .get(previous.start..previous.end)
+                .zip(previous.matches.get(previous.index))
+                .is_some_and(|(text, candidate)| text == candidate)
         {
             let index = (previous.index + 1) % previous.matches.len();
             let replacement = previous.matches[index].clone();
@@ -448,13 +453,27 @@ impl TextInput {
         if matches.is_empty() {
             return;
         }
+        // Validate the host boundary before changing selection or editor
+        // state. The host may have converted an offset from another encoding.
+        if self.content.get(replacement_range.clone()).is_none() {
+            return;
+        }
+        if replacement_range.end != cursor {
+            return;
+        }
         let start = replacement_range.start;
+        let replacement_range_end = replacement_range.end;
+        let matches: Vec<String> = matches
+            .into_iter()
+            .map(|candidate| self.single_line_or_normalized(&candidate))
+            .collect();
         let replacement = matches[0].clone();
-        self.selected_range = start..replacement_range.end;
+        self.selected_range = start..replacement_range_end;
         self.replace_text_in_range(None, &replacement, window, cx);
+        let end = start + replacement.len();
         self.completion = Some(Completion {
             start,
-            end: start + replacement.len(),
+            end,
             matches,
             index: 0,
         });
@@ -466,7 +485,11 @@ impl TextInput {
         let cursor = self.cursor_offset();
         self.completion.as_ref().is_some_and(|previous| {
             cursor == previous.end
-                && self.content[previous.start..previous.end] == previous.matches[previous.index]
+                && self
+                    .content
+                    .get(previous.start..previous.end)
+                    .zip(previous.matches.get(previous.index))
+                    .is_some_and(|(text, candidate)| text == candidate)
         })
     }
 
@@ -2660,6 +2683,50 @@ mod shared_input_tests {
             assert!(input.is_cycling_completion());
             input.complete_candidates(Vec::new(), 0..0, window, cx);
             assert_eq!(input.text(), "hi, alex");
+        });
+    }
+
+    #[gpui::test]
+    fn completion_ignores_invalid_utf8_ranges_without_changing_the_input(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new(cx));
+        input.update_in(cx, |input, window, cx| {
+            input.set_text("あa", cx);
+            input.complete_candidates(vec!["candidate".into()], 0..1, window, cx);
+            assert_eq!(input.text(), "あa");
+            assert_eq!(input.selection(), 4..4);
+            assert!(!input.is_cycling_completion());
+
+            input.complete_candidates(
+                vec!["candidate".into()],
+                Range { start: 4, end: 3 },
+                window,
+                cx,
+            );
+            assert_eq!(input.text(), "あa");
+            assert_eq!(input.selection(), 4..4);
+
+            input.complete_candidates(vec!["candidate".into()], 0..8, window, cx);
+            assert_eq!(input.text(), "あa");
+            assert_eq!(input.selection(), 4..4);
+        });
+    }
+
+    #[gpui::test]
+    fn completion_cycles_with_the_normalized_candidate_and_range(cx: &mut gpui::TestAppContext) {
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new_multiline("", 3, cx));
+        input.update_in(cx, |input, window, cx| {
+            input.set_text("prefix", cx);
+            input.complete_candidates(vec!["A\r\nB".into(), "C\r\nD".into()], 0..6, window, cx);
+            assert_eq!(input.text(), "A\nB");
+            assert_eq!(input.selection(), 3..3);
+            assert!(input.is_cycling_completion());
+
+            input.complete_candidates(Vec::new(), 0..0, window, cx);
+            assert_eq!(input.text(), "C\nD");
+            assert_eq!(input.selection(), 3..3);
+            assert!(input.is_cycling_completion());
         });
     }
 
