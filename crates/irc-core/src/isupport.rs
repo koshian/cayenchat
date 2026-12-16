@@ -116,6 +116,11 @@ impl Ranks {
     fn holds(self, letter: char) -> bool {
         self.0 & Self::bit(letter) != 0
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_holds(self, letter: char) -> bool {
+        self.holds(letter)
+    }
 }
 
 /// The member ranks of `PREFIX`.
