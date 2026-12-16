@@ -225,6 +225,7 @@ mod platform {
     }
 }
 
+#[cfg_attr(not(unix_desktop), allow(dead_code))]
 fn join_os_kernel(distribution: Option<String>, kernel: Option<String>) -> String {
     match (distribution, kernel) {
         (Some(distribution), Some(kernel)) if distribution == kernel => distribution,
