@@ -1771,12 +1771,12 @@ mod tests {
         // once" is checked here; the timer rounds below check retrying.
         assert!(count(FLAKY) >= 1, "fetched on first sight");
         chat.read_with(cx, |chat, _| {
-            // `None` after the failure, or `Pending` when the 40ms retry
-            // has already started on a loaded machine; never an image.
-            assert!(matches!(
-                chat.avatars.lookup(FLAKY, 32),
-                super::Shown::None | super::Shown::Pending
-            ));
+            // Inspect without requesting the avatar: after 40ms, `lookup`
+            // would queue a retry and remove this failure from the timer's
+            // retry set. The request has failed, and no image is ready.
+            let stats = chat.avatars.cache().stats();
+            assert!(stats.failed >= 1, "the first request failed");
+            assert_eq!(stats.ready, 0, "no image has been fetched yet");
         });
         // Failures with no redraw or input in between: the timer alone
         // brings the shown row back, with no attempt limit. (The test
