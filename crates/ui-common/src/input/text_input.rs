@@ -2577,8 +2577,7 @@ fn text_input_action(edit: Edit) -> Option<Box<dyn gpui::Action>> {
     })
 }
 
-#[cfg(any(target_os = "macos", unix_desktop))]
-fn bind_edit_table(
+pub fn bind_edit_table(
     table: &[(&'static str, Edit)],
     context: &str,
     action: fn(Edit) -> Option<Box<dyn gpui::Action>>,

@@ -3,7 +3,7 @@
 
 pub use cayenchat_ui_common::input::*;
 use cayenchat_ui_common::input::{Edit, platform_edit_keys};
-use gpui::{App, KeyBinding};
+use gpui::App;
 
 /// Start of the IRC nickname token before the caret.
 pub fn completion_start(text: &str, cursor: usize) -> usize {
@@ -52,17 +52,7 @@ pub fn settings_field(
 
 /// Adds the platform's Emacs editing bindings to the settings Kit input.
 pub fn bind_kit_keys(emacs: bool, cx: &mut App) {
-    let predicate = std::rc::Rc::new(
-        gpui::KeyBindingContextPredicate::parse("Input").expect("a valid key context"),
-    );
-    let bindings: Vec<KeyBinding> = platform_edit_keys(emacs)
-        .iter()
-        .filter_map(|&(keys, edit)| {
-            let action = kit_action(edit)?;
-            KeyBinding::load(keys, action, Some(predicate.clone()), false, None, cx).ok()
-        })
-        .collect();
-    cx.bind_keys(bindings);
+    bind_edit_table(platform_edit_keys(emacs), "Input", kit_action, cx);
 }
 
 fn kit_action(edit: Edit) -> Option<Box<dyn gpui::Action>> {
