@@ -181,12 +181,15 @@ WebGPU が使えない環境では WebGL2 fallback を選ぶ。スクロール�
 - Chrome で 800×450 から 380×165 に変更し、行の折り返しとホイールスクロールを確認した。
   更新行が小さい viewport で表示され、ホイールを上へ動かすと初期行、下へ戻すと更新行を
   読めた。800×450 に戻したとき両方の行が見える。
-- Firefox ESR `153.6.0` では、Xvfb 上のブラウザを 15 秒待って撮影し、WebGL canvas の
-  接続状態、初期行、更新行と日本語を確認した。Firefox の自動 screenshot オプションは
-  WASM 描画前に撮影して空画面になるため、この確認には通常起動後の Xvfb screenshot を使う。
-  kiosk と 380×165 の Xvfb screen で追加確認したところ、最新行は見えるが行末が右端で切れ、
-  ホイール上移動でも初期行に戻れなかった。この narrow viewport の Firefox 動作は未解決。
-  800×450 からの Firefox 内 viewport resize と IME も未検証。
+- Firefox ESR `153.6.0` では WebDriver BiDi の実 viewport を使い、800×450 → 380×165 →
+  800×450 の resize、更新後の末尾表示、ホイール上下、行末の表示を確認した。各段階で
+  `innerWidth` / `innerHeight` と canvas backing size が指定した寸法に一致した。380×165
+  でも初期行と更新行を上下スクロールで切り替えられ、日本語の行末まで読めた。
+  以前の kiosk 確認は Firefox の viewport が 500×148 で、380×165 の画面全体キャプチャが
+  右端で切れていた。ページの viewport screenshot では行末まで表示され、ホイールで両行を
+  切り替えられたため、そこで見えた切れとスクロール不能は WebUI の不具合ではなかった。
+  Firefox の自動 screenshot は WASM 描画前に撮影して空画面になるため、BiDi screenshot
+  は描画後に取得する。
 
 ### 再現手順
 
@@ -218,18 +221,41 @@ Playwright の page viewport を 800×450 にしてページを開き、4 秒以
 `page.setViewportSize({width: 380, height: 165})` を呼び、ログ上で
 `page.mouse.wheel(0, -80)` と `page.mouse.wheel(0, 80)` を行う。画面では接続状態、折り返した
 日本語の更新行、スクロールで切り替わる初期行と更新行を確認する。最後に 800×450 に戻し、
-両方の行が表示されることを確認する。
+両方の行が表示されることを確認する。続けて 380×165 に戻して `page.reload()` し、WASM の
+初期化と 2 秒後の更新が終わるまで 5 秒待つ。更新行が末尾に表示され、wheel 上下で初期行と
+更新行を切り替えられることを繰り返し確認する。再拡大で両行が同時に見えることも確認する。
+
+Firefox ESR の確認では profile directory を先に作り、`--remote-debugging-port` を指定して
+起動し、WebDriver BiDi で `browsingContext.setViewport` を 800×450、380×165、800×450 の
+順に呼ぶ。各寸法で `innerWidth` / `innerHeight` と canvas の `width` / `height` を記録し、
+要求寸法と一致することを先に確認してから撮影する。380×165 で `input.performActions` の
+wheel を上下に行い、スクリーンショットで初期行・更新行と折り返した日本語の行末を確認する。
+続けて viewport を 380×165 にしたまま `browsingContext.reload` し、2 秒後の更新行が表示された
+ことを確認した後に上下 wheel と 800×450 への再拡大を行う。
+Firefox の全画面 screenshot や kiosk の画面寸法だけでは page viewport を示せないため、
+それらの切り取りを viewport の表示欠けと判定しない。
 
 ### 未検証と制約
 
-- 現行 BrowserChat にテキスト入力欄はない。maintainer は独立した IBus/Mozc 環境の通常
-  textarea で「にほんご」の変換・確定を確認したが、これは WebUI の IME 動作の証拠ではない。
-  GPUI の Web 入力処理を使う入力欄も既存 WebUI にないため、この issue では WebUI 専用の
-  入力実装を追加せず、日本語 IME composition・確定・focus は未検証とする。既存共通入力部品を
-  WebUI が使う設計になった時点で改めて確認する。
-- Firefox の日本語初期行・更新行の描画は確認済み。正確な viewport resize、wheel 後も固定
-  header が保たれること、Firefox 上の IME は未検証。380×165 では行末 clipping と wheel
-  での上方向移動不可を確認したため、Firefox の narrow viewport は既知の未対応範囲とする。
+- WebUI の IME 確認欄は高さ 220 px 以上のときに表示する。GPUI Kit の desktop UI crate には
+  依存せず、既存 `gpui-base` の `InputState` / `Input` を使い、送信処理や独自 composition
+  実装は加えない。Chrome for Testing `155.0.8059.84`、Xvfb、独立 D-Bus session、IBus
+  `mozc-on` で欄に focus し、`xdotool type nihongo`、Space、Return を行った。composition
+  中の「にほんご」と変換候補「日本語」を描画し、確定後に欄に「日本語」が一度だけ残ることを
+  確認した。確定の再描画には最大 2 秒待った。イベントログに `compositionstart`、複数の
+  `compositionupdate`、`compositionend` があった。
+- Chrome の IME 確認は次のように再現する。Chrome for Testing は
+  `~/.cache/puppeteer/chrome/linux-155.0.8059.84/chrome-linux64/chrome` を Playwright の
+  `executablePath` に渡す。Xvfb と独立 D-Bus session 内で `GTK_IM_MODULE=ibus`
+  `QT_IM_MODULE=ibus` `XMODIFIERS=@im=ibus` を設定し、`ibus-daemon --daemonize --replace
+  --xim --panel disable` の後 `ibus engine mozc-on` を選択する。WebUI を 800×450 で開き、
+  IME 確認欄をクリックして `xdotool type --clearmodifiers --delay 110 nihongo`、
+  `xdotool key space`、`xdotool key Return` を実行する。欄の preedit・候補・確定結果を撮影し、
+  確定後は 2 秒待って「日本語」が一度だけ表示されることを確認する。
+- Firefox の実 viewport で resize、wheel、行末を確認済み。Firefox の IME composition と確定、
+  他のブラウザ・OS・IME、他 OS の日本語 font fallback は未検証。高さ 220 px 未満では IME
+  確認欄を隠し、ログ一覧が利用可能な高さを優先する。高さ 110 px では固定見出しの下にログを
+  読める高さが残らず、base と同じ制約がある。
 
 各実装のレビューでは、該当段階のUIにおける共通型・表示ロジックの使用箇所、初期表示と更新の一致を確認する。WebUIに通信境界を設ける場合はAppState/host専用型を境界へ露出しないこと、公開項目・サイズ上限・無効時に余分な複製がないこと、protocol adapterがIRC型を表示層へ漏らさないことも確認する。配信・Host/Origin検証・認証は親Issueの通信基盤の範囲であり、#1597/#1598 の前提工程にはしない。性能影響があるログ・イベント経路は `spec/performance.md` の比較基準に従う。
 
