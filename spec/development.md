@@ -1073,6 +1073,18 @@ directions. The SASL fixture bypasses the production TLS requirement by calling 
 private worker directly; external TLS/SASL interoperability and long-running
 sessions remain unverified.
 
+### Lean member-model PoC (#1617, 2026-12-16)
+
+`spec/irc-member-model.md` maps the first formal model to D123 and the existing
+member behavior. Lean 4.19.0 checks the role-preservation and removal theorems,
+and the Linux `irc-core` unit test compares the model with `MemberTable` after
+every event in one representative sequence and 64 fixed-seed sequences of 40
+events each. The comparison and intentional-mismatch check pass locally; the
+cached comparison test takes about 0.7 seconds. CI installs the pinned Lean toolchain in the Linux
+test job only. A hosted CI duration is not recorded yet. The model omits network
+timing, resource limits and server-specific PREFIX/CASEMAPPING; see the model
+specification for the full abstraction and the proposed next steps.
+
 ### Bootstrap verification (2026-09-24)
 
 On Apple Silicon macOS 26.6.2 with Homebrew Rust/Cargo 1.95.0 and Xcode 26.6:
