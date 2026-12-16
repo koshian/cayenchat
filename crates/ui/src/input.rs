@@ -88,7 +88,10 @@ fn kit_action(edit: Edit) -> Option<Box<dyn gpui::Action>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{AppContext as _, ClipboardItem, Focusable as _, prelude::*};
+    use gpui::{ClipboardItem, Focusable as _};
+
+    #[cfg(any(target_os = "macos", unix_desktop))]
+    use gpui::{AppContext as _, prelude::*};
 
     #[cfg(any(target_os = "macos", unix_desktop))]
     fn focused_kit_input(
