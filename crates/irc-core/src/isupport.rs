@@ -117,7 +117,7 @@ impl Ranks {
         self.0 & Self::bit(letter) != 0
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn test_holds(self, letter: char) -> bool {
         self.holds(letter)
     }
