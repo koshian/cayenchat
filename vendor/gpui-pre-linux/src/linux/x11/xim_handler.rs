@@ -1735,6 +1735,8 @@ mod tests {
             .unwrap();
         handler.record_input_target(Some(target(43, 0)));
 
+        let mut search = String::new();
+        let mut draft = String::new();
         ClientHandler::<Recording>::handle_preedit_start(&mut handler, &mut client, 1, 12)
             .unwrap();
         ClientHandler::<Recording>::handle_preedit_done(&mut handler, &mut client, 1, 12).unwrap();
@@ -1745,11 +1747,15 @@ mod tests {
         ));
         ClientHandler::<Recording>::handle_commit(&mut handler, &mut client, 1, 12, "あ")
             .unwrap();
-        assert!(matches!(
-            handler.last_callback_event.take(),
+        let search_commit = match handler.last_callback_event.take() {
             Some(XimCallbackEvent::XimCommitEvent(12, 42, Some(target), text))
-                if target.window == 42 && text == "あ"
-        ));
+                if target.window == 42 =>
+            {
+                text
+            }
+            _ => panic!("search Commit must retain its original field target"),
+        };
+        search.insert_str(0, &search_commit);
 
         ClientHandler::<Recording>::handle_preedit_start(&mut handler, &mut client, 1, 13)
             .unwrap();
@@ -1761,11 +1767,17 @@ mod tests {
         ));
         ClientHandler::<Recording>::handle_commit(&mut handler, &mut client, 1, 13, "う")
             .unwrap();
-        assert!(matches!(
-            handler.last_callback_event.take(),
+        let draft_commit = match handler.last_callback_event.take() {
             Some(XimCallbackEvent::XimCommitEvent(13, 43, Some(target), text))
-                if target.window == 43 && text == "う"
-        ));
+                if target.window == 43 =>
+            {
+                text
+            }
+            _ => panic!("draft Commit must retain its original field target"),
+        };
+        draft.insert_str(0, &draft_commit);
+        assert_eq!(search, "あ");
+        assert_eq!(draft, "う");
 
         client.sent.borrow_mut().clear();
         handler

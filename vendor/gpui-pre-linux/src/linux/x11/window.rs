@@ -1679,9 +1679,17 @@ mod delayed_ime_range_tests {
 
         assert_eq!(replacement_range_for_target(&ranges[0], &target), Some(0..1));
 
+        let mut text = String::from("TAIL");
         clear_ime_range(&mut ranges, focus_id);
 
         assert!(ranges.is_empty());
+        let selection = target.selection.clone().unwrap();
+        let replacement = ranges
+            .back()
+            .and_then(|previous| replacement_range_for_target(previous, &target))
+            .unwrap_or(selection);
+        text.replace_range(replacement, "い");
+        assert_eq!(text, "いTAIL");
     }
 }
 
