@@ -726,7 +726,7 @@ fn moving_focus_closes_an_open_language_list(cx: &mut TestAppContext) {
     let (_chat, cx, _, panel) = open_panel(cx);
     panel
         .update(cx, |panel, _, cx| {
-            translate_pair::press_picker_for_test(panel, Side::Into, cx)
+            translate_pair::press_picker(panel, Side::Into, cx)
         })
         .unwrap();
     assert!(

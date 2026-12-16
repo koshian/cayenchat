@@ -109,9 +109,7 @@ mod toolbar;
 mod tooltip;
 mod translate_daemon;
 mod translate_dialog;
-mod translate_effect;
 mod translate_ipc;
-mod translate_pair;
 mod translate_panel;
 mod translation;
 mod translation_settings;
@@ -148,6 +146,7 @@ use cayenchat_storage::{
     ServerProfile, Settings, TextKeyTheme, ThemeMode, TranslateSendKey, UnreadLogPosition,
     WallpaperRegion,
 };
+use cayenchat_translate_ui::{effect as translate_effect, pair as translate_pair};
 use cayenchat_ui_common::input::select_unit;
 use cayenchat_ui_common::{list_keys, splitter};
 use channel_groups::GroupMenu;

@@ -104,6 +104,11 @@ impl Host for ChatWindow {
     fn translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>> {
         self.shared_translator(cx)
     }
+
+    fn highlight_color(&self, cx: &App) -> Hsla {
+        crate::settings_theme::accent(cx)
+            .unwrap_or_else(|| crate::theme::current(cx).selected.into())
+    }
 }
 
 impl ChatWindow {
@@ -305,7 +310,7 @@ impl ChatWindow {
         let can_send = matches!(dialog.pair.progress, Progress::Idle);
         let status = dialog.pair.status().map(|(key, kind)| {
             (
-                i18n.text(key),
+                i18n.text_named(key.0),
                 match kind {
                     StatusKind::Quiet => theme.time,
                     StatusKind::Warning => theme.warning,

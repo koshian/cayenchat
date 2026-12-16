@@ -66,6 +66,18 @@ impl Host for TranslatePanel {
             .read_with(cx, |chat, _| chat.translation.animation_ms())
             .unwrap_or(0)
     }
+
+    fn highlight_color(&self, cx: &App) -> Hsla {
+        crate::settings_theme::accent(cx)
+            .unwrap_or_else(|| crate::theme::current(cx).selected.into())
+    }
+
+    fn initial_language() -> cayenchat_translate::Language {
+        #[cfg(test)]
+        return cayenchat_translate::Language::English;
+        #[cfg(not(test))]
+        cayenchat_translate_ui::pair::system_language()
+    }
 }
 
 impl TranslatePanel {
@@ -270,7 +282,7 @@ impl Render for TranslatePanel {
         let missing = self.missing(cx);
         let status = self.pair.status().map(|(key, kind)| {
             (
-                i18n.text(key),
+                i18n.text_named(key.0),
                 match kind {
                     StatusKind::Quiet => theme.time,
                     StatusKind::Warning => theme.warning,
@@ -595,7 +607,7 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, text: Option<Reque
                     let pair = TranslatePair::new(
                         source,
                         translated,
-                        (None, Some(translate_pair::system_language())),
+                        (None, Some(<TranslatePanel as Host>::initial_language())),
                         model,
                         true,
                         true,

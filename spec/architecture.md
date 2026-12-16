@@ -23,7 +23,8 @@ The exact crate boundaries may evolve as implementation experience accumulates.
 ### License boundary (D042)
 
 The GPUI-free crates (`model`, `irc-core`, `storage`, `media`, `upload`, `translate`,
-`cayenslated`, `app`) are MPL-2.0; `ui` and `ui-common` are GPL-3.0-only. Each
+`cayenslated`, `app`) are MPL-2.0; `ui`, `ui-common`, `translate-ui` and
+`webui` are GPL-3.0-only. Each
 crate states its own
 `license` in `Cargo.toml` and core crates carry a `LICENSE` notice in their
 directory. A core crate must not depend on `ui` or on GPL-only code, and
@@ -35,7 +36,8 @@ MPL-2.0 as well.
 Every `.rs` file under `crates/` (including `tests/` and `benches/`) starts
 with an SPDX identifier on line 1, before any `//!` module doc:
 `// SPDX-License-Identifier: MPL-2.0` in the core crates and
-`GPL-3.0-only` in `ui` and `ui-common`. `crates/ui-common/src/input/text_input.rs`,
+`GPL-3.0-only` in `ui`, `ui-common`, `translate-ui` and `webui`.
+`crates/ui-common/src/input/text_input.rs`,
 adapted from GPUI, keeps its Apache-2.0 provenance and license notice. `vendor/` keeps its upstream
 licenses and gets no identifier. `ui-common` contains reusable GPUI components
 and must not depend on chat, IRC, upload, storage, or credential code.
@@ -375,12 +377,13 @@ the `llama` feature (`cayenslated`'s feature of that name); without it
 `Error::Unavailable`, as the daemon then answers. Requests name source
 and target (each `Option<Language>`; `None` is the model's own omission:
 detect, and Japanese/English switching, D100) among the 53 languages of the
-model card, and carry a `CancelToken`. The `ui` crate keeps what is shown
-(`translation.rs`: per message state; `translation_settings.rs`: the
-Experimental tab rows; `translate_pair.rs`: the original/translation fields
-and language lists that "translate and send" and the translation window share;
-`translate_dialog.rs`; `translate_panel.rs`: View > Translation Panel, #1171;
-`translate_effect.rs`: the mask and frames of its update effects, #1188, D104).
+model card, and carry a `CancelToken`. The GPL-3.0-only `translate-ui` crate
+owns bounded received-message translation state and the original/translation
+pair with its host trait. Its dependencies
+are `model`, `translate`, `ui-common` and GPUI; it has no IRC, upload or
+credential dependency. CayenChat's `ui` keeps settings, credential access,
+IRC message lookup and window integration; `translation_settings.rs` remains
+the Experimental tab rows.
 The `ipc` module is the local door for other programs of the same user (#1179,
 D102): a Unix socket or Windows named pipe reachable by the owner only, one
 request and one answer per connection, a `Handler` trait that the `ui` crate
