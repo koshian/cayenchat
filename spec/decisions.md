@@ -5998,26 +5998,32 @@ the original is never sent instead.
   (#1358). Between giving XIM up and a reconnect, input goes on without the
   input method.
 
-## D114 — One XIM input context per connection (#1357)
+## D114 — Reuse XIM input contexts across focus changes (#1357, #1605)
 
 **Status:** Accepted
 
-- On X11 the XIM input context is created once per connection, when the first
-  window has the focus, and reused: a focus change sends `SET_IC_FOCUS` or
-  `UNSET_IC_FOCUS` (after `RESET_IC` during a composition), and moves
+- On X11 the XIM input context is created when the first window has the focus
+  and reused across ordinary focus changes: these send `SET_IC_FOCUS` or
+  `UNSET_IC_FOCUS` (after `RESET_IC` during a composition), and move
   `FocusWindow` when the window changed. Upstream created a new context on
   every `FocusIn` and never destroyed it.
-- The same connection never sends `CREATE_IC` twice. A connection whose
-  handshake step or `CREATE_IC` gets no answer for 5 s, checked after
-  each batch of X events is handled (so at the latest at the next focus
-  change or key, and never before an answer already received; during the
-  handshake any message from the server restarts the 5 s), is given up like a
-  lost one (D113) and made again after the wait of D115, with its own new input
-  context (#1369). An `XIM_ERROR` received while waiting for `CREATE_IC` that
-  names this input method and no input context is its refusal: the log says
-  so with the error code, and the connection is given up at once the same way.
-  Any other `XIM_ERROR` is dropped as in D113, its log now with the IM and IC
-  ids and the flag that marks them valid; zed-xim keeps them in
+- A button click during a composition unmarks the focused input before the
+  click moves its caret, then resets and destroys that context and creates a
+  replacement. XIM callbacks carry their input-context ID; the old one is
+  ignored after replacement, while standalone commits from the new one are
+  accepted even without `PreeditStart`. Keys arriving during creation are
+  queued up to a fixed bound and use the normal key path if that bound fills.
+- The same unanswered `CREATE_IC` is never sent twice on a connection. A
+  connection whose handshake step or `CREATE_IC` gets no answer for 5 s,
+  checked after each batch of X events is handled (so at the latest at the
+  next focus change or key, and never before an answer already received;
+  during the handshake any message from the server restarts the 5 s), is
+  given up like a lost one (D113) and made again after the wait of D115, with
+  its own new input context (#1369). An `XIM_ERROR` received while waiting for
+  `CREATE_IC` that names this input method and no input context is its refusal:
+  the log says so with the error code, and the connection is given up at once
+  the same way. Any other `XIM_ERROR` is dropped as in D113, its log now with
+  the IM and IC ids and the flag that marks them valid; zed-xim keeps them in
   `ClientError::XimError`.
 
 ## D115 — XIM reconnects at the next focus, with growing waits (#1358)

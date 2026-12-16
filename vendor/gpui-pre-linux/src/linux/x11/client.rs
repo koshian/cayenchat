@@ -11,7 +11,7 @@ use gpui_util::ResultExt as _;
 use log::Level;
 use std::{
     cell::{RefCell, RefMut},
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     ops::Deref,
     path::PathBuf,
     rc::{Rc, Weak},
@@ -212,9 +212,10 @@ pub struct X11ClientState {
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
     pub(crate) xim_handler: Option<XimHandler>,
-    /// A reset callback can arrive after focus moves to another text input.
-    /// Keep reset callbacks out of it until new input starts.
-    ignore_reset_callbacks: bool,
+    /// Keys received while a replacement XIM context is being created.
+    pending_xim_events: VecDeque<Event>,
+    /// Once that bounded queue fills, use the normal key path until XIM is ready.
+    bypass_xim_while_creating: bool,
     /// Paces the attempts to connect to XIM again after it was given up.
     xim_reconnect: XimReconnect,
     pub modifiers: Modifiers,
@@ -532,7 +533,8 @@ impl X11Connection {
                 keyboard_layout,
                 ximc,
                 xim_handler,
-                ignore_reset_callbacks: false,
+                pending_xim_events: VecDeque::new(),
+                bypass_xim_while_creating: false,
                 xim_reconnect,
 
                 compose_state,
@@ -756,6 +758,25 @@ impl X11Client {
                     continue;
                 };
                 let xim_connected = xim_handler.connected;
+                if xim_handler.creating
+                    && matches!(event, Event::KeyPress(_) | Event::KeyRelease(_))
+                {
+                    if !state.bypass_xim_while_creating
+                        && state.pending_xim_events.len() < 64
+                    {
+                        state.pending_xim_events.push_back(event);
+                        state.restore_xim(ximc, xim_handler);
+                    } else {
+                        state.bypass_xim_while_creating = true;
+                        let queued = std::mem::take(&mut state.pending_xim_events);
+                        state.restore_xim(ximc, xim_handler);
+                        drop(state);
+                        for queued_event in queued.into_iter().chain(std::iter::once(event)) {
+                            self.handle_event(queued_event);
+                        }
+                    }
+                    continue;
+                }
                 drop(state);
 
                 let xim_filtered = ximc.filter_event(&event, &mut xim_handler);
@@ -866,7 +887,8 @@ impl X11Client {
 
     fn xim_given_up(&self) {
         let mut state = self.0.borrow_mut();
-        state.ignore_reset_callbacks = false;
+        state.pending_xim_events.clear();
+        state.bypass_xim_while_creating = false;
         // The next `FocusIn` connects again, once this wait is over (#1358).
         let wait = state.xim_reconnect.failed(Instant::now());
         log::info!(
@@ -916,16 +938,27 @@ impl X11Client {
     }
 
     pub fn reset_ime(&self) {
+        let focused_window = self.0.borrow().keyboard_focused_window;
+        if let Some(window) = focused_window.and_then(|window| self.get_window(window)) {
+            // Keep the visible preedit in the field before the click moves its
+            // caret, including clicks that stay in this same field.
+            window.handle_ime_unmark();
+        }
         let mut state = self.0.borrow_mut();
         state.composing = false;
-        state.ignore_reset_callbacks = true;
         if let Some(mut ximc) = state.ximc.take() {
-            if let Some(xim_handler) = state.xim_handler.as_ref() {
-                ximc.reset_ic(xim_handler.im_id, xim_handler.ic_id).ok();
+            let restart = if let Some(xim_handler) = state.xim_handler.as_mut() {
+                xim_handler.restart_input_context(&mut ximc)
             } else {
                 log::error!("bug: xim handler not set in reset_ime");
-            }
+                Ok(())
+            };
             state.ximc = Some(ximc);
+            drop(state);
+            if let Err(error) = restart {
+                self.handle_xim_error(&error);
+            }
+            return;
         }
     }
 
@@ -1580,24 +1613,51 @@ impl X11Client {
     }
 
     fn handle_xim_callback_event(&self, event: XimCallbackEvent) {
-        if should_ignore_reset_callback(
-            &mut self.0.borrow_mut().ignore_reset_callbacks,
-            &event,
-        ) {
-            return;
-        }
         match event {
-            XimCallbackEvent::XimXEvent(event) => {
+            XimCallbackEvent::XimXEvent(ic_id, event) => {
+                if !self.is_active_xim_context(ic_id) {
+                    return;
+                }
                 self.handle_event(event);
             }
-            XimCallbackEvent::XimPreeditStart => {}
-            XimCallbackEvent::XimCommitEvent(window, text) => {
+            XimCallbackEvent::XimPreeditStart(ic_id) => {
+                if !self.is_active_xim_context(ic_id) {
+                    return;
+                }
+            }
+            XimCallbackEvent::XimCommitEvent(ic_id, window, text) => {
+                if !self.is_active_xim_context(ic_id) {
+                    return;
+                }
                 self.xim_handle_commit(window, text);
             }
-            XimCallbackEvent::XimPreeditEvent(window, text, selected, ended) => {
+            XimCallbackEvent::XimPreeditEvent(ic_id, window, text, selected, ended) => {
+                if !self.is_active_xim_context(ic_id) {
+                    return;
+                }
                 self.xim_handle_preedit(window, text, selected, ended);
             }
+            XimCallbackEvent::XimContextReady => {
+                let queued = {
+                    let mut state = self.0.borrow_mut();
+                    state.bypass_xim_while_creating = false;
+                    std::mem::take(&mut state.pending_xim_events)
+                };
+                for event in queued {
+                    self.xim_handle_event(event);
+                }
+            }
         };
+    }
+
+    fn is_active_xim_context(&self, ic_id: u16) -> bool {
+        self.0
+            .borrow()
+            .xim_handler
+            .as_ref()
+            .is_some_and(|handler| {
+                handler.connected && callback_matches_input_context(Some(handler.ic_id), ic_id)
+            })
     }
 
     fn xim_handle_event(&self, event: Event) -> Option<()> {
@@ -1642,9 +1702,6 @@ impl X11Client {
         };
         let mut state = self.0.borrow_mut();
         state.composing = false;
-        if state.ignore_reset_callbacks {
-            return Some(());
-        }
         drop(state);
         window.handle_ime_commit(text);
         Some(())
@@ -1663,9 +1720,6 @@ impl X11Client {
         };
 
         let mut state = self.0.borrow_mut();
-        if state.ignore_reset_callbacks {
-            return Some(());
-        }
         let (mut ximc, xim_handler) = state.take_xim()?;
         state.composing = !ended && !text.is_empty();
         drop(state);
@@ -3014,15 +3068,8 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
     key_event_state
 }
 
-fn should_ignore_reset_callback(pending: &mut bool, event: &XimCallbackEvent) -> bool {
-    match event {
-        XimCallbackEvent::XimPreeditStart => {
-            *pending = false;
-            false
-        }
-        XimCallbackEvent::XimPreeditEvent(..) | XimCallbackEvent::XimCommitEvent(..) => *pending,
-        XimCallbackEvent::XimXEvent(_) => false,
-    }
+fn callback_matches_input_context(active: Option<u16>, callback: u16) -> bool {
+    active == Some(callback)
 }
 
 #[cfg(test)]
@@ -3030,63 +3077,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reset_callback_filter_keeps_delayed_commit_out_and_new_composition_in() {
-        let mut pending = true;
-        let mut draft = "same".to_owned();
-
-        // Forwarded key events do not end suppression. The reset's
-        // PreeditDraw, PreeditDone and Commit still belong to the old input.
-        assert!(!should_ignore_reset_callback(
-            &mut pending,
-            &XimCallbackEvent::XimXEvent(Event::KeyPress(xproto::KeyPressEvent::default()))
-        ));
-        assert!(should_ignore_reset_callback(
-            &mut pending,
-            &XimCallbackEvent::XimPreeditEvent(1, "same".into(), None, false)
-        ));
-        assert!(should_ignore_reset_callback(
-            &mut pending,
-            &XimCallbackEvent::XimPreeditEvent(1, String::new(), None, true)
-        ));
-        if !should_ignore_reset_callback(
-            &mut pending,
-            &XimCallbackEvent::XimCommitEvent(1, "same".into()),
-        ) {
-            draft.push_str("same");
-        }
-        assert_eq!(draft, "same");
-
-        // A fresh composition, including one begun after a reset with no
-        // commit, is a new input even when it later commits identical text.
-        assert!(!should_ignore_reset_callback(
-            &mut pending,
-            &XimCallbackEvent::XimPreeditStart
-        ));
-        if !should_ignore_reset_callback(
-            &mut pending,
-            &XimCallbackEvent::XimCommitEvent(1, "same".into()),
-        ) {
-            draft.push_str("same");
-        }
-        assert_eq!(draft, "samesame");
-    }
-
-    #[test]
-    fn same_text_commit_after_reset_without_commit_is_kept() {
-        let mut pending = true;
-        let mut draft = "same".to_owned();
-
-        assert!(!should_ignore_reset_callback(
-            &mut pending,
-            &XimCallbackEvent::XimPreeditStart
-        ));
-        assert!(!should_ignore_reset_callback(
-            &mut pending,
-            &XimCallbackEvent::XimCommitEvent(1, "same".into()),
-        ));
-        draft.push_str("same");
-
-        assert_eq!(draft, "samesame");
+    fn callbacks_are_accepted_only_for_the_active_input_context() {
+        assert!(!callback_matches_input_context(None, 7));
+        assert!(!callback_matches_input_context(Some(8), 7));
+        assert!(callback_matches_input_context(Some(8), 8));
     }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {

@@ -85,21 +85,19 @@ primary selection) are unchanged.
 
 ## X11 click during XIM composition (CayenChat #1605)
 
-Clicking another control while an XIM composition is active resets the input
-context before dispatching the click. Without reset, the same context keeps the
-composition active in the newly focused search field. The text field's
-focus-loss rendering unmarks and retains its visible preedit, so an explicit
-`handle_ime_unmark` is unnecessary. Reset callbacks can arrive after the search
-field takes focus, so the X11 client ignores reset preedit and commit callbacks
-until XIM reports a new `PreeditStart`. A physical key is not enough to end
-suppression: IBus can forward Shift or a new key before replying to ResetIC and
-then send the reset callbacks. A later same-text commit after a reset that sent
-no commit is kept when the new composition starts. Scroll events do not reset
-the context because they do not move input focus. The state contains no copy of
-the typed text and is cleared when the XIM connection is given up. A server
-that sends a standalone commit without first starting a new preedit remains
-ambiguous with a delayed reset commit and is ignored while reset callbacks are
-pending.
+Clicking a control while an XIM composition is active first unmarks the
+currently focused platform input handler, preserving the visible preedit before
+the click can move the caret or focus. Then the X11 client resets and destroys
+the old XIM input context and creates a replacement. Delayed reset callbacks
+carry the old input-context id and are ignored; callbacks from the replacement
+are accepted immediately, including a standalone commit with no preceding
+`PreeditStart` and a commit identical to the retained text. This handles a
+focus change and a click that stays in the same field without string matching
+or a time-based guess. Keys received while the replacement is being created
+are held in a bounded queue and forwarded when its `CreateIcReply` arrives;
+if the queue fills, queued and subsequent keys use the normal direct-input path
+until that reply, rather than growing memory or dropping input.
+Scroll events do not replace the context because they do not move input focus.
 
 ## XIM errors by severity (CayenChat #1356, D113)
 
@@ -114,20 +112,23 @@ and `DISCONNECT` without waiting for replies, and clears `composing` and
 text. Log lines carry no text from the server's message. The tests in
 `xim_handler.rs` check both kinds with a client that records its requests.
 
-## One XIM input context per connection (CayenChat #1357)
+## Reuse XIM input contexts between resets (CayenChat #1357, #1605)
 
 Upstream creates a new input context on every `FocusIn` and never destroys the
-old one. Now `XimHandler` creates one per connection, when the first window has
-the focus (`ClientWindow` needs a window), and reuses it: `focus_in` sends
+old one. `XimHandler` creates one when the first window has the focus
+(`ClientWindow` needs a window), and normally reuses it: `focus_in` sends
 `SET_IC_FOCUS` (after `SET_IC_VALUES` of `FocusWindow` and the spot when the
 window changed or the spot is known), `focus_out` sends `UNSET_IC_FOCUS`, and
 `RESET_IC` before it when a composition is going on. A focus that arrives
 before the `CREATE_IC` reply is applied by `handle_create_ic` if the window
 still has it, with `SET_IC_VALUES` of `FocusWindow` first when the focus moved
-to another window meanwhile. A `CREATE_IC` that could not be sent does not
+to another window meanwhile. During an active composition, a button click
+replaces the context (#1605), keeping its old callback id available to reject
+delayed reset notifications. A `CREATE_IC` that could not be sent does not
 wait for a reply: the next `FocusIn` asks again on the same connection. The
-wait never sends a second `CREATE_IC` on the same connection; it ends with the
-success reply, or by giving the connection up (CayenChat #1369, below).
+same `CREATE_IC` is not sent again while one is still awaiting a reply; that
+wait ends with the success reply, or by giving the connection up (CayenChat
+#1369, below).
 `ClientWindow` stays the first window. Tests in `xim_handler.rs` check the
 request sequences with a recording client.
 
