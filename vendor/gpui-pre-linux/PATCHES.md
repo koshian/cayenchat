@@ -94,14 +94,18 @@ old input-context id and are ignored; callbacks from the replacement are
 accepted immediately, including a standalone commit with no preceding
 `PreeditStart` and a commit identical to the retained text. This handles a
 focus change and a click that stays in the same field without string matching
-or a time-based guess. Each forwarded key captures the active platform input
-field and its UTF-16 selection, plus a connection-local sequence number;
-delayed preedit and commit callbacks use that snapshot. A bounded per-field
+or a time-based guess. Keys awaiting composition callbacks capture the active
+platform input field and its UTF-16 selection, plus a connection-local sequence
+number; while a composition is active, further keys in its field reuse that
+target. Delayed callbacks use their snapshot. A bounded per-field
 edit range lets a commit replace preedit text that a focus-changing render has
 already unmarked, and rebases commits from later keys when their captured caret
-is stale. The X11 window retains up to eight previous input handlers and eight
-per-field edit ranges so callbacks still target their original field and keep
-their order after a focus change. Keyboard and
+is stale. A composition commit also consumes a still-pending confirming key
+from that same field, so it cannot shift the next composition to a stale field.
+Caret-navigation keys and clicks clear saved ranges, even when navigation
+returns to the same numeric offset. The X11 window retains up to eight previous input handlers and
+eight per-field edit ranges so callbacks still target their original field and
+keep their order after a focus change. Keyboard and
 pointer events are never held for context creation, avoiding a local replay
 queue that could move an earlier key behind a later click. If another
 composition is clicked before a spare is ready, or

@@ -1687,15 +1687,27 @@ impl X11Client {
             Event::KeyPress(key) | Event::KeyRelease(key) => {
                 let mut state = self.0.borrow_mut();
                 let is_modifier = state.xkb.key_get_one_sym(key.detail.into()).is_modifier_key();
-                state.pre_key_char_down = Some(keystroke_from_xkb(
+                let keystroke = keystroke_from_xkb(
                     &state.xkb,
                     state.modifiers,
                     key.detail.into(),
-                ));
+                );
+                state.pre_key_char_down = Some(keystroke.clone());
                 let (mut ximc, mut xim_handler) = state.take_xim()?;
                 drop(state);
                 xim_handler.window = key.event;
                 if key.response_type == xproto::KEY_PRESS_EVENT && !is_modifier {
+                    if matches!(
+                        keystroke.key.as_str(),
+                        "home" | "end" | "left" | "right" | "up" | "down"
+                    ) && let Some(window) = self.get_window(key.event)
+                    {
+                        // A navigation key can intentionally move the caret
+                        // back to the same numeric offset as an older IME
+                        // snapshot. Do not let that old range rebase a later
+                        // commit past the user's new caret position.
+                        window.clear_last_ime_range();
+                    }
                     let target = self
                         .get_window(key.event)
                         .and_then(|window| window.ime_input_target(key.event));

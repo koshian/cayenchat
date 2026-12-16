@@ -181,7 +181,6 @@ impl<V: 'static> ElementInputHandler<V> {
 }
 
 impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
-    #[cfg(target_os = "linux")]
     fn clone_for_delayed_input(&self) -> Option<Box<dyn InputHandler>> {
         Some(Box::new(self.clone()))
     }

@@ -2121,7 +2121,6 @@ impl PlatformInputHandler {
 
     /// Clones this handler when its input implementation supports applying
     /// delayed platform text-input callbacks to the same field.
-    #[cfg(target_os = "linux")]
     pub fn clone_for_delayed_input(&self) -> Option<Self> {
         Some(Self {
             cx: self.cx.clone(),
@@ -2409,7 +2408,6 @@ pub struct UTF16Selection {
 pub trait InputHandler: 'static {
     /// Clones a handler for a platform that must finish delayed text-input
     /// callbacks against the field that received the original key.
-    #[cfg(target_os = "linux")]
     fn clone_for_delayed_input(&self) -> Option<Box<dyn InputHandler>> {
         None
     }
