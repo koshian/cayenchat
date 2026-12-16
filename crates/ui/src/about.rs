@@ -427,6 +427,14 @@ impl Render for AboutWindow {
             .on_click(|_, window, _| window.remove_window());
         #[cfg(test)]
         let close = close.debug_selector(|| "about-close".into());
+        let footer = div()
+            .flex()
+            .flex_shrink_0()
+            .justify_end()
+            // Paint an opaque footer after the scrolling body so its content
+            // cannot visually cover the fixed Close button.
+            .bg(theme.window)
+            .child(close);
         let content = div()
             .id("about-screen")
             .key_context("AboutWindow")
@@ -447,10 +455,10 @@ impl Render for AboutWindow {
             .p_4()
             .bg(theme.window)
             .text_color(theme.text)
-            // The content scrolls when the window is small, so the close
-            // button below stays reachable.
+            // Only the body scrolls when the window is small; the footer
+            // remains visible and fixed below it.
             .child(body)
-            .child(div().flex().justify_end().child(close));
+            .child(footer);
         crate::decorations::window_frame(window, cx, self.i18n.text(Key::AboutTitle), content)
     }
 }
