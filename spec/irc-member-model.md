@@ -31,19 +31,26 @@ limits and protocol fixtures.
 
 ## Proof and Rust comparison
 
-`renameNick_preserves_member_roles` proves that when a nickname resolves to a
-member in an arbitrary (possibly multi-member) roster, the `renameNick`
-transition used by `applyLine` leaves that member discoverable under the new
-nickname with its operator and voice facts unchanged. The proof delegates the
-member-list step to `renameMember_preserves_roles`, so it covers the same
-multi-member transition used by the executable model. This is a transition
-property for the renamed member; it does not claim that every possible roster
-or the Rust implementation has been formally verified.
-`removal_excludes_nickname` proves that `removeMember`, used by PART, KICK and
-QUIT, cannot leave a member under the removed nickname (using the model's IRC
-name key). These proofs use no axioms or `sorry`; they prove properties of the
-reference model, not the Rust implementation. If a rename collides with an
-already listed nickname, the model follows `setMember` and replaces that entry.
+The primary invariant is `good`: in every channel roster, no two members have
+nicknames equal under the model's IRC `key`. `all_input_lines_preserve_good`
+proves it for the empty initial state after any finite list of input lines.
+Input parsing is separated into `parse`, the event transition is `step`, and
+`applyLine`—the function used by the executable comparison harness—is exactly
+`step state (parse line)`. The preservation proof covers each event branch,
+including JOIN, folded NAMES accumulation, PART, KICK, own-channel removal,
+QUIT, NICK, MODE and ignored input. In particular, `setMember` replaces an
+existing folded nickname, so NAMES and MODE updates preserve uniqueness.
+
+`renameNick_preserves_member_roles` additionally applies the actual `renameNick`
+transition to an arbitrary connection state and any listed channel, proving
+that a found member remains discoverable by its new nickname with operator and
+voice unchanged. `removal_excludes_nickname` is a helper about `removeMember`;
+it is not presented as a proof that the event transitions remove members.
+These proofs have no `sorry` or project-defined axioms; Lean's `#print axioms`
+reports only the standard `propext` and `Quot.sound` dependencies. They prove
+properties of the reference model, not the Rust implementation. If a rename
+collides with an already listed nickname, the model follows `setMember` and
+replaces that entry.
 
 The Linux `irc-core` unit test runs `lean --run` on the pinned Lean 4.19.0
 model and compares its roster observation after every event with the actual
