@@ -27,6 +27,7 @@ use crate::translate_effect;
 use crate::translate_pair::{self, Host, Side, StatusKind, TranslatePair};
 use crate::translation::{self, Use};
 use crate::{ChatWindow, FocusNextField, FocusPreviousField};
+use cayenchat_translate_ui::panel::PanelHost;
 
 /// How much of the selection color the original's highlight starts with.
 const HIGHLIGHT_MIX: f32 = 0.3;
@@ -34,8 +35,8 @@ const HIGHLIGHT_MIX: f32 = 0.3;
 /// Lines of text the two fields keep at the least.
 const MIN_ROWS: usize = 3;
 
-pub(crate) struct TranslatePanel {
-    chat: WeakEntity<ChatWindow>,
+pub(crate) struct TranslatePanel<H: PanelHost = ChatWindow> {
+    host: WeakEntity<H>,
     pair: TranslatePair,
     i18n: Localizer,
     from_button: FocusHandle,
@@ -49,38 +50,36 @@ pub(crate) struct TranslatePanel {
     copy_close: FocusHandle,
 }
 
-impl Host for TranslatePanel {
+impl<H: PanelHost> Host for TranslatePanel<H> {
     fn pair(&mut self) -> Option<&mut TranslatePair> {
         Some(&mut self.pair)
     }
 
     fn translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>> {
-        self.chat
-            .update(cx, |chat, cx| chat.shared_translator(cx))
+        self.host
+            .update(cx, |host, cx| host.translator(cx))
             .ok()
             .flatten()
     }
 
     fn animation_ms(&mut self, cx: &mut Context<Self>) -> u32 {
-        self.chat
-            .read_with(cx, |chat, _| chat.translation.animation_ms())
+        self.host
+            .read_with(cx, |host, _| host.animation_ms())
             .unwrap_or(0)
     }
 
     fn highlight_color(&self, cx: &App) -> Hsla {
-        crate::settings_theme::accent(cx)
-            .unwrap_or_else(|| crate::theme::current(cx).selected.into())
+        self.host
+            .read_with(cx, |host, _| host.highlight_color(cx))
+            .unwrap_or_else(|_| crate::theme::current(cx).selected.into())
     }
 
     fn initial_language() -> cayenchat_translate::Language {
-        #[cfg(test)]
-        return cayenchat_translate::Language::English;
-        #[cfg(not(test))]
-        cayenchat_translate_ui::pair::system_language()
+        H::initial_language()
     }
 }
 
-impl TranslatePanel {
+impl<H: PanelHost> TranslatePanel<H> {
     /// Cancels what is on its way (the model went away).
     pub(crate) fn stop(&mut self, lost: &[ModelId], cx: &mut Context<Self>) {
         // Only a window that uses a model that went (it may have been changed
@@ -114,8 +113,8 @@ impl TranslatePanel {
     /// Tab / Shift+Tab: the controls in the order they are drawn.
     /// Whether an external server translates, so there is no model to pick.
     fn uses_server(&self, cx: &App) -> bool {
-        self.chat
-            .read_with(cx, |chat, _| chat.translation.server().is_some())
+        self.host
+            .read_with(cx, |host, _| host.server_active())
             .unwrap_or(false)
     }
 
@@ -181,19 +180,16 @@ impl TranslatePanel {
     fn missing(&self, cx: &App) -> Option<Key> {
         let model = self.pair.model;
         let (ready, server) = self
-            .chat
-            .read_with(cx, |chat, _| {
-                (
-                    chat.translation.usable(model),
-                    chat.translation.server().is_some(),
-                )
+            .host
+            .read_with(cx, |host, _| {
+                (host.model_usable(model), host.server_active())
             })
             .unwrap_or((false, false));
         if ready {
             None
         } else if server {
             Some(Key::TranslationServerNotSetUp)
-        } else if translate_daemon::available() {
+        } else if H::engine_available() {
             Some(Key::TranslationErrorNoModel)
         } else {
             Some(Key::TranslationErrorUnavailable)
@@ -201,7 +197,7 @@ impl TranslatePanel {
     }
 }
 
-impl TranslatePanel {
+impl<H: PanelHost> TranslatePanel<H> {
     /// The model of this window's translations (#1189): the button names it,
     /// and its list changes it for this window only (the settings are not
     /// written) and translates again. A model that is not downloaded is
@@ -240,8 +236,8 @@ impl TranslatePanel {
                 .flex_col();
             for (index, model) in ModelId::ALL.into_iter().enumerate() {
                 let installed = self
-                    .chat
-                    .read_with(cx, |chat, _| chat.translation.is_installed(model))
+                    .host
+                    .read_with(cx, |host, _| host.model_installed(model))
                     .unwrap_or(false);
                 let hover = theme.hover_strong;
                 let mut text = format!(
@@ -275,7 +271,7 @@ impl TranslatePanel {
     }
 }
 
-impl Render for TranslatePanel {
+impl<H: PanelHost> Render for TranslatePanel<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = crate::theme::current(cx);
         let i18n = self.i18n.clone();
@@ -472,6 +468,48 @@ impl ChatWindow {
     }
 }
 
+impl PanelHost for ChatWindow {
+    fn translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>> {
+        self.shared_translator(cx)
+    }
+
+    fn animation_ms(&self) -> u32 {
+        self.translation.animation_ms()
+    }
+
+    fn highlight_color(&self, cx: &App) -> Hsla {
+        crate::settings_theme::accent(cx)
+            .unwrap_or_else(|| crate::theme::current(cx).selected.into())
+    }
+
+    fn model_usable(&self, model: ModelId) -> bool {
+        self.translation.usable(model)
+    }
+
+    fn server_active(&self) -> bool {
+        self.translation.server().is_some()
+    }
+
+    fn model_installed(&self, model: ModelId) -> bool {
+        self.translation.is_installed(model)
+    }
+
+    fn initial_model(&self) -> ModelId {
+        self.translation.model_for(Use::Panel)
+    }
+
+    fn engine_available() -> bool {
+        translate_daemon::available()
+    }
+
+    fn initial_language() -> cayenchat_translate::Language {
+        #[cfg(test)]
+        return cayenchat_translate::Language::English;
+        #[cfg(not(test))]
+        cayenchat_translate_ui::pair::system_language()
+    }
+}
+
 /// Raises the open window, with `text` in it when there is one. False when
 /// the window is gone, or when it holds work of the user's that a text from
 /// outside must not replace (the caller opens another window then).
@@ -558,19 +596,22 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, text: Option<Reque
                     // own defaults, apart from the other translations'
                     // settings).
                     let model = chat
-                        .read_with(cx, |chat, _| chat.translation.model_for(Use::Panel))
+                        .read_with(cx, |host, _| host.initial_model())
                         .unwrap_or_default();
                     let pair = TranslatePair::new(
                         source,
                         translated,
-                        (None, Some(<TranslatePanel as Host>::initial_language())),
+                        (
+                            None,
+                            Some(<TranslatePanel<ChatWindow> as Host>::initial_language()),
+                        ),
                         model,
                         true,
                         true,
                         cx,
                     );
                     let mut panel = TranslatePanel {
-                        chat,
+                        host: chat,
                         pair,
                         i18n,
                         from_button: cx.focus_handle().tab_stop(true),

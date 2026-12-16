@@ -3,6 +3,26 @@
 //! and colors; window creation and decoration stay with each application.
 
 use gpui::{prelude::*, *};
+use std::sync::Arc;
+
+use cayenchat_translate::{Language, ModelId, Translator};
+
+/// Minimal services the panel needs from its application. A host remains the
+/// owner of translator setup, model storage and server configuration.
+pub trait PanelHost: Sized + 'static {
+    fn translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>>;
+    fn animation_ms(&self) -> u32;
+    fn highlight_color(&self, cx: &App) -> Hsla;
+    fn model_usable(&self, model: ModelId) -> bool;
+    fn server_active(&self) -> bool;
+    fn model_installed(&self, model: ModelId) -> bool;
+    fn initial_model(&self) -> ModelId;
+    fn engine_available() -> bool;
+
+    fn initial_language() -> Language {
+        crate::pair::system_language()
+    }
+}
 
 /// Values needed to draw the translation panel without depending on a host's
 /// theme or localization types.

@@ -380,12 +380,14 @@ detect, and Japanese/English switching, D100) among the 53 languages of the
 model card, and carry a `CancelToken`. The GPL-3.0-only `translate-ui` crate
 owns bounded received-message translation state and the original/translation
 pair with its host trait, along with shared translation-panel and dialog
-layouts (`translate-ui::panel` and `translate-ui::dialog`). The layouts take
-localized strings, colors and ready-to-draw host controls; window creation,
-decoration, focus routing, draft restoration and chat sending stay in the
-host. Its dependencies are `model`, `translate`, `ui-common` and GPUI; it has
-no IRC, chat-specific UI, upload or credential dependency. CayenChat's `ui`
-keeps settings, credential access, IRC message lookup and window integration;
+layouts (`translate-ui::panel` and `translate-ui::dialog`). The panel's
+`PanelHost` API supplies the translator, animation setting, server/model
+availability and highlight color; localized strings, colors and ready-to-draw
+controls are passed to the layouts. Window creation, decoration, focus
+routing, draft restoration and chat sending stay in the host. Its dependencies
+are `model`, `translate`, `ui-common` and GPUI; it has no IRC, chat-specific
+UI, upload or credential dependency. CayenChat's `ui` keeps settings,
+credential access, IRC message lookup and window integration;
 `translation_settings.rs` remains the Experimental tab rows.
 The `ipc` module is the local door for other programs of the same user (#1179,
 D102): a Unix socket or Windows named pipe reachable by the owner only, one
