@@ -3,7 +3,7 @@ use x11rb::connection::RequestConnection;
 
 use crate::linux::X11ClientStatePtr;
 use gpui::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, ForegroundExecutor, GpuSpecs, Modifiers,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, FocusId, ForegroundExecutor, GpuSpecs, Modifiers,
     Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
     Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size,
     Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
@@ -30,7 +30,8 @@ use x11rb::{
 };
 
 use std::{
-    cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
+    cell::RefCell, collections::VecDeque, ffi::c_void, fmt::Display, num::NonZeroU32, ops::Range,
+    ptr::NonNull, rc::Rc, sync::Arc,
 };
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
@@ -274,6 +275,7 @@ pub struct X11WindowState {
     renderer: Option<WgpuRenderer>,
     display: Rc<dyn PlatformDisplay>,
     input_handler: Option<PlatformInputHandler>,
+    previous_input_handlers: VecDeque<PlatformInputHandler>,
     appearance: WindowAppearance,
     background_appearance: WindowBackgroundAppearance,
     maximized_vertical: bool,
@@ -292,6 +294,14 @@ pub struct X11WindowState {
     pub handle: AnyWindowHandle,
     last_insets: [u32; 4],
     accesskit_adapter: Option<accesskit_unix::Adapter>,
+}
+
+const MAX_PREVIOUS_IME_INPUT_HANDLERS: usize = 8;
+
+#[derive(Clone)]
+pub(crate) struct XimInputTarget {
+    focus_id: FocusId,
+    selection: Option<Range<usize>>,
 }
 
 impl X11WindowState {
@@ -839,6 +849,7 @@ impl X11WindowState {
                 renderer: Some(renderer),
                 atoms: *atoms,
                 input_handler: None,
+                previous_input_handlers: VecDeque::new(),
                 active: false,
                 // The window is not mapped until the client sees `MapNotify`.
                 visibility: WindowVisibility::Hidden,
@@ -1222,25 +1233,60 @@ impl X11WindowStatePtr {
     }
 
     pub fn handle_ime_commit(&self, text: String) {
+        self.handle_ime_commit_for(None, text);
+    }
+
+    pub(crate) fn ime_input_target(&self) -> Option<XimInputTarget> {
+        let mut target = None;
+        self.with_ime_input_handler(None, |input_handler| {
+            let Some(focus_id) = input_handler.focus_id() else {
+                return;
+            };
+            let selection = input_handler
+                .selected_text_range(true)
+                .map(|selection| selection.range);
+            target = Some(XimInputTarget {
+                focus_id,
+                selection,
+            });
+        });
+        target
+    }
+
+    pub(crate) fn handle_ime_commit_for(
+        &self,
+        target: Option<XimInputTarget>,
+        text: String,
+    ) {
         if self.is_blocked() {
             return;
         }
-        let mut state = self.state.borrow_mut();
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            input_handler.replace_text_in_range(None, &text);
-            let mut state = self.state.borrow_mut();
-            state.input_handler = Some(input_handler);
-        }
+        self.with_ime_input_handler(target.as_ref(), |input_handler| {
+            let replacement_range = target.as_ref().and_then(|target| {
+                input_handler
+                    .marked_text_range()
+                    .is_none()
+                    .then(|| target.selection.clone())
+                    .flatten()
+            });
+            input_handler.replace_text_in_range(replacement_range, &text);
+        });
     }
 
     pub fn handle_ime_preedit(&self, text: String, selected: Option<std::ops::Range<usize>>) {
+        self.handle_ime_preedit_for(None, text, selected);
+    }
+
+    pub(crate) fn handle_ime_preedit_for(
+        &self,
+        target: Option<XimInputTarget>,
+        text: String,
+        selected: Option<std::ops::Range<usize>>,
+    ) {
         if self.is_blocked() {
             return;
         }
-        let mut state = self.state.borrow_mut();
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
+        self.with_ime_input_handler(target.as_ref(), |input_handler| {
             let selected = selected.map(|range| {
                 let to_utf16 = |count: usize| text.chars().take(count).map(char::len_utf16).sum();
                 to_utf16(range.start)..to_utf16(range.end)
@@ -1249,12 +1295,58 @@ impl X11WindowStatePtr {
                 if let Some(marked) = input_handler.marked_text_range() {
                     input_handler.replace_text_in_range(Some(marked), "");
                 }
-                let mut state = self.state.borrow_mut();
-                state.input_handler = Some(input_handler);
                 return;
             }
-            input_handler.replace_and_mark_text_in_range(None, &text, selected);
-            let mut state = self.state.borrow_mut();
+            let replacement_range = target.as_ref().and_then(|target| {
+                input_handler
+                    .marked_text_range()
+                    .is_none()
+                    .then(|| target.selection.clone())
+                    .flatten()
+            });
+            input_handler.replace_and_mark_text_in_range(replacement_range, &text, selected);
+        });
+    }
+
+    fn with_ime_input_handler(
+        &self,
+        target: Option<&XimInputTarget>,
+        update: impl FnOnce(&mut PlatformInputHandler),
+    ) {
+        let mut state = self.state.borrow_mut();
+        let target_focus_id = target.map(|target| target.focus_id);
+        let (mut input_handler, previous_index) = match target_focus_id {
+            None => (state.input_handler.take(), None),
+            Some(focus_id)
+                if state
+                    .input_handler
+                    .as_ref()
+                    .is_some_and(|handler| handler.focus_id() == Some(focus_id)) =>
+            {
+                (state.input_handler.take(), None)
+            }
+            Some(focus_id) => {
+                let previous_index = state
+                    .previous_input_handlers
+                    .iter()
+                    .position(|handler| handler.focus_id() == Some(focus_id));
+                let Some(index) = previous_index else {
+                    return;
+                };
+                (state.previous_input_handlers.remove(index), Some(index))
+            }
+        };
+        let Some(mut input_handler) = input_handler.take() else {
+            return;
+        };
+        drop(state);
+        update(&mut input_handler);
+        let mut state = self.state.borrow_mut();
+        if let Some(index) = previous_index {
+            state
+                .previous_input_handlers
+                .insert(index, input_handler);
+        } else {
             state.input_handler = Some(input_handler);
         }
     }
@@ -1522,7 +1614,22 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        self.0.state.borrow_mut().input_handler = Some(input_handler);
+        let mut state = self.0.state.borrow_mut();
+        if let Some(previous) = state.input_handler.replace(input_handler) {
+            let new_focus_id = state
+                .input_handler
+                .as_ref()
+                .and_then(PlatformInputHandler::focus_id);
+            if previous.focus_id().is_some() && previous.focus_id() != new_focus_id {
+                state.previous_input_handlers.retain(|handler| {
+                    handler.focus_id() != previous.focus_id()
+                });
+                if state.previous_input_handlers.len() == MAX_PREVIOUS_IME_INPUT_HANDLERS {
+                    state.previous_input_handlers.pop_front();
+                }
+                state.previous_input_handlers.push_back(previous);
+            }
+        }
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {

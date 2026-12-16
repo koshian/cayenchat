@@ -6008,23 +6008,31 @@ the original is never sent instead.
   `FocusWindow` when the window changed. Upstream created a new context on
   every `FocusIn` and never destroyed it.
 - A button click during a composition unmarks the focused input before the
-  click moves its caret, then resets and destroys that context and creates a
-  replacement. XIM callbacks carry their input-context ID; the old one is
-  ignored after replacement, while standalone commits from the new one are
-  accepted even without `PreeditStart`. While the replacement context is being
-  created, keyboard and pointer button events are held in one bounded, ordered
-  queue (256 events). Once creation succeeds they are replayed in their
-  original order through XIM, so a click cannot redirect an earlier key into
-  another field and IME composition keys retain their meaning. If the queue
-  fills, or context creation fails or times out, queued events go through
-  ordinary input handling in order rather than being dropped.
+  click moves its caret, then resets and destroys that context and switches to
+  a prepared replacement. XIM callbacks carry their input-context ID; callbacks
+  from the old context are ignored, while standalone commits from the new one
+  are accepted even without `PreeditStart`. Each forwarded key captures the
+  active platform input field and UTF-16 selection; delayed preedit and commit
+  callbacks use that snapshot rather than the field focused when they arrive.
+  The X11 window keeps a bounded history of eight previous input handlers for
+  these delayed callbacks. Once the first context is ready, the X11 client
+  creates one spare asynchronously; after a switch it destroys the old context
+  and replenishes the spare asynchronously. No keyboard or
+  pointer event queue is needed, so this backend does not replay an earlier
+  key after a later click. If a spare is still being
+  created when another composition is clicked, XIM is given up and retried on
+  a later focus rather than reusing a context with ambiguous reset callbacks.
+  During that fallback, ordinary key input is preserved and Enter is consumed
+  until a replacement context is ready, preventing an IME confirmation key
+  from submitting the draft. A refused or stalled creation follows the same
+  connection teardown path (D113, D115).
 - The same unanswered `CREATE_IC` is never sent twice on a connection. A
   connection whose handshake step or `CREATE_IC` gets no answer for 5 s,
   checked after each batch of X events is handled (so at the latest at the
   next focus change or key, and never before an answer already received;
   during the handshake any message from the server restarts the 5 s), is
   given up like a lost one (D113) and made again after the wait of D115, with
-  its own new input context (#1369). An `XIM_ERROR` received while waiting for
+  its own active input context and prepares a spare (#1369). An `XIM_ERROR` received while waiting for
   `CREATE_IC` that names this input method and no input context is its refusal:
   the log says so with the error code, and the connection is given up at once
   the same way. Any other `XIM_ERROR` is dropped as in D113, its log now with

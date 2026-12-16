@@ -87,20 +87,24 @@ primary selection) are unchanged.
 
 Clicking a control while an XIM composition is active first unmarks the
 currently focused platform input handler, preserving the visible preedit before
-the click can move the caret or focus. Then the X11 client resets and destroys
-the old XIM input context and creates a replacement. Delayed reset callbacks
-carry the old input-context id and are ignored; callbacks from the replacement
-are accepted immediately, including a standalone commit with no preceding
+the click can move the caret or focus. The X11 client keeps one prepared spare
+input context. It resets and destroys the old context, switches to the spare,
+then creates the next spare asynchronously. Delayed reset callbacks carry the
+old input-context id and are ignored; callbacks from the replacement are
+accepted immediately, including a standalone commit with no preceding
 `PreeditStart` and a commit identical to the retained text. This handles a
 focus change and a click that stays in the same field without string matching
-or a time-based guess. While the replacement is being created, keyboard and
-pointer button events are kept in one bounded queue (256 events). On success
-they are replayed through XIM in X11 order, including intervening clicks; on
-queue saturation or creation failure they use normal input handling in order.
-This keeps IME keys and Enter from being treated as direct app input while
-creation is pending, and prevents a later click from redirecting an earlier
-key to another field. Scroll events do not replace the context because they do
-not move input focus.
+or a time-based guess. Each forwarded key captures the active platform input
+field and its UTF-16 selection; delayed preedit and commit callbacks use that
+snapshot. The X11 window retains up to eight previous input handlers so a
+callback still targets its original field after a focus change. Keyboard and
+pointer events are never held for context creation, avoiding a local replay
+queue that could move an earlier key behind a later click. If another
+composition is clicked before a spare is ready, or
+creation is refused or times out, XIM is given up and retried on a later focus;
+ordinary key input continues and Enter is consumed until a context is ready so
+an IME confirmation does not submit the draft. Scroll events do not replace
+the context because they do not move input focus.
 
 ## XIM errors by severity (CayenChat #1356, D113)
 

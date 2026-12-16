@@ -4,6 +4,8 @@ use x11rb::errors::{ReplyError, ReplyOrIdError};
 use x11rb::protocol::{Event, xproto};
 use xim::{AHashMap, Attribute, AttributeName, Client, ClientError, ClientHandler, InputStyle};
 
+use super::window::XimInputTarget;
+
 /// What an error of the XIM client means for the connection (CayenChat #1356).
 #[derive(Debug, PartialEq)]
 pub enum XimFailure {
@@ -152,6 +154,9 @@ fn give_up<C: Client>(
     if server_alive && handler.connected {
         client.reset_ic(handler.im_id, handler.ic_id).ok();
         client.destroy_ic(handler.im_id, handler.ic_id).ok();
+        if let Some(spare_ic_id) = handler.spare_ic_id {
+            client.destroy_ic(handler.im_id, spare_ic_id).ok();
+        }
     }
     // Before `XIM_CONNECT_REPLY` the client may not know the server's window.
     if server_alive && handler.server_connected {
@@ -237,26 +242,29 @@ pub fn reconnect<C>(
     }
 }
 
-pub enum XimCallbackEvent {
+pub(crate) enum XimCallbackEvent {
     XimXEvent(u16, x11rb::protocol::Event),
     XimPreeditStart(u16),
     XimPreeditEvent(
         u16,
         xproto::Window,
+        Option<XimInputTarget>,
         String,
         Option<std::ops::Range<usize>>,
         bool,
     ),
-    XimCommitEvent(u16, xproto::Window, String),
+    XimCommitEvent(u16, xproto::Window, Option<XimInputTarget>, String),
 }
 
 pub struct XimHandler {
     pub im_id: u16,
     pub ic_id: u16,
+    spare_ic_id: Option<u16>,
+    spare_focus_window: xproto::Window,
     /// The style the input context is created with; chosen from the server's
     /// `XNQueryInputStyle` reply and kept for re-creating the context.
     pub input_style: InputStyle,
-    /// The input context exists (the one of this connection, created once).
+    /// The active input context exists.
     pub connected: bool,
     /// `XIM_CONNECT_REPLY` came, so the server is told `DISCONNECT` when the
     /// connection is given up.
@@ -266,6 +274,7 @@ pub struct XimHandler {
     waiting_since: Option<std::time::Instant>,
     pub window: xproto::Window,
     pub last_callback_event: Option<XimCallbackEvent>,
+    pub(crate) input_target: Option<XimInputTarget>,
     preedit_text: String,
     preedit_feedbacks: Vec<xim::Feedback>,
     /// The input method is open and the style is chosen, so the input context
@@ -273,6 +282,7 @@ pub struct XimHandler {
     ready: bool,
     /// `create_ic` was sent and its reply has not come yet.
     pub(crate) creating: bool,
+    pub(crate) creating_spare: bool,
     /// A window of ours has the keyboard focus.
     focused: bool,
     /// The window the server has as `FocusWindow` of the input context.
@@ -291,16 +301,20 @@ impl XimHandler {
         Self {
             im_id: Default::default(),
             ic_id: Default::default(),
+            spare_ic_id: None,
+            spare_focus_window: Default::default(),
             input_style: InputStyle::PREEDIT_CALLBACKS,
             connected: false,
             server_connected: false,
             waiting_since: Some(std::time::Instant::now()),
             window: Default::default(),
             last_callback_event: None,
+            input_target: None,
             preedit_text: String::new(),
             preedit_feedbacks: Vec::new(),
             ready: false,
             creating: false,
+            creating_spare: false,
             focused: false,
             focus_window: Default::default(),
         }
@@ -317,7 +331,7 @@ impl XimHandler {
     }
 
     /// A window got the keyboard focus (`self.window` is already that window).
-    /// The input context is created on the first one and reused after that:
+    /// The active input context is created on the first one and reused after that:
     /// later focus changes move `FocusWindow` and send `SET_IC_FOCUS`.
     pub fn focus_in<C: Client>(
         &mut self,
@@ -360,14 +374,62 @@ impl XimHandler {
         if !self.connected || self.creating {
             return Ok(());
         }
-        client.reset_ic(self.im_id, self.ic_id)?;
-        client.destroy_ic(self.im_id, self.ic_id)?;
-        self.connected = false;
-        self.ic_id = 0;
+        if self.creating_spare {
+            return Err(restart_connection_error());
+        }
+        client
+            .reset_ic(self.im_id, self.ic_id)
+            .map_err(|_| restart_connection_error())?;
+        client
+            .destroy_ic(self.im_id, self.ic_id)
+            .map_err(|_| restart_connection_error())?;
         self.preedit_text.clear();
         self.preedit_feedbacks.clear();
+        self.input_target = None;
+        if let Some(spare_ic_id) = self.spare_ic_id.take() {
+            self.ic_id = spare_ic_id;
+            if self.spare_focus_window != self.window {
+                client.set_ic_values(
+                    self.im_id,
+                    self.ic_id,
+                    client
+                        .build_ic_attributes()
+                        .push(AttributeName::FocusWindow, self.window)
+                        .build(),
+                )
+                .map_err(|_| restart_connection_error())?;
+                self.spare_focus_window = self.window;
+            }
+            client
+                .set_focus(self.im_id, self.ic_id)
+                .map_err(|_| restart_connection_error())?;
+            self.create_spare_ic(client)
+                .map_err(|_| restart_connection_error())
+        } else {
+            self.connected = false;
+            self.ic_id = 0;
+            let attributes = self.create_ic_attributes(client, None);
+            self.create_ic(client, attributes)
+        }
+    }
+
+    fn create_spare_ic<C: Client>(&mut self, client: &mut C) -> Result<(), ClientError> {
+        if self.creating_spare || self.spare_ic_id.is_some() || !self.connected {
+            return Ok(());
+        }
         let attributes = self.create_ic_attributes(client, None);
-        self.create_ic(client, attributes)
+        client.create_ic(self.im_id, attributes)?;
+        self.creating_spare = true;
+        self.waiting_since = Some(std::time::Instant::now());
+        self.spare_focus_window = self.window;
+        Ok(())
+    }
+
+    pub fn prepare_spare_input_context<C: Client>(
+        &mut self,
+        client: &mut C,
+    ) -> Result<(), ClientError> {
+        self.create_spare_ic(client)
     }
 
     /// Sends the one `CREATE_IC` of this connection and waits for its reply.
@@ -392,7 +454,7 @@ impl XimHandler {
                 flag,
                 code,
                 ..
-            } if self.creating
+            } if (self.creating || self.creating_spare)
                 && flag.contains(xim::ErrorFlag::INPUT_METHOD_ID_VALID)
                 && !flag.contains(xim::ErrorFlag::INPUT_CONTEXT_ID_VALID)
                 && *input_method_id == self.im_id =>
@@ -453,6 +515,12 @@ impl XimHandler {
     }
 }
 
+fn restart_connection_error() -> ClientError {
+    ClientError::Other(Box::new(std::io::Error::other(
+        "failed to replace the XIM input context",
+    )))
+}
+
 impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler {
     fn handle_connect(&mut self, client: &mut C) -> Result<(), ClientError> {
         self.server_connected = true;
@@ -477,8 +545,9 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
                 .get(&AttributeName::QueryInputStyle)
                 .map(Vec::as_slice),
         );
-        // The one input context of this connection is created when a window
-        // has the focus (`focus_in`), or now if one already has.
+        // The active input context is created when a window has the focus
+        // (`focus_in`), or now if one already has. The X11 client prepares a
+        // spare after this reply.
         self.ready = true;
         self.waiting_since = None;
         if self.focused {
@@ -494,6 +563,12 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         _input_method_id: u16,
         input_context_id: u16,
     ) -> Result<(), ClientError> {
+        if self.creating_spare {
+            self.creating_spare = false;
+            self.waiting_since = None;
+            self.spare_ic_id = Some(input_context_id);
+            return Ok(());
+        }
         self.connected = true;
         self.creating = false;
         self.waiting_since = None;
@@ -538,6 +613,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         self.last_callback_event = Some(XimCallbackEvent::XimCommitEvent(
             input_context_id,
             self.window,
+            self.input_target.clone(),
             String::from(text),
         ));
         Ok(())
@@ -606,6 +682,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
             input_context_id,
             self.window,
+            self.input_target.clone(),
             self.preedit_text.clone(),
             selected,
             false,
@@ -642,6 +719,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
             input_context_id,
             self.window,
+            self.input_target.clone(),
             String::new(),
             None,
             true,
@@ -664,6 +742,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
             input_context_id,
             self.window,
+            self.input_target.clone(),
             String::new(),
             None,
             true,
@@ -928,6 +1007,47 @@ mod tests {
         handler.ic_id = 12;
         handler.focused = true;
         handler.window = 42;
+        handler.prepare_spare_input_context(&mut client).unwrap();
+        ClientHandler::<Recording>::handle_create_ic(&mut handler, &mut client, 1, 13).unwrap();
+        client.sent.borrow_mut().clear();
+
+        handler.restart_input_context(&mut client).unwrap();
+
+        assert_eq!(
+            *client.sent.borrow(),
+            ["ResetIc", "DestroyIc", "SetIcFocus", "CreateIc"]
+        );
+        assert!(handler.connected);
+        assert!(handler.creating_spare);
+        assert_eq!(handler.ic_id, 13);
+
+        ClientHandler::<Recording>::handle_preedit_start(&mut handler, &mut client, 1, 12)
+            .unwrap();
+        assert!(handler.last_callback_event.is_none());
+        let mut draft = String::from("same");
+        ClientHandler::<Recording>::handle_commit(&mut handler, &mut client, 1, 12, "same")
+            .unwrap();
+        assert!(handler.last_callback_event.is_none());
+        ClientHandler::<Recording>::handle_commit(&mut handler, &mut client, 1, 13, "same")
+            .unwrap();
+        if let Some(XimCallbackEvent::XimCommitEvent(13, 42, None, text)) =
+            handler.last_callback_event.take()
+        {
+            draft.push_str(&text);
+        } else {
+            panic!("new input context did not emit its standalone commit");
+        }
+        assert_eq!(draft, "samesame");
+    }
+
+    #[test]
+    fn reset_without_a_ready_spare_creates_a_replacement_before_falling_back() {
+        let mut client = Recording::default();
+        let mut handler = ready_handler(&mut client);
+        handler.connected = true;
+        handler.ic_id = 12;
+        handler.focused = true;
+        handler.window = 42;
         client.sent.borrow_mut().clear();
 
         handler.restart_input_context(&mut client).unwrap();
@@ -936,28 +1056,6 @@ mod tests {
         assert!(!handler.connected);
         assert!(handler.creating);
         assert_eq!(handler.ic_id, 0);
-
-        ClientHandler::<Recording>::handle_preedit_start(&mut handler, &mut client, 1, 12)
-            .unwrap();
-        assert!(handler.last_callback_event.is_none());
-        ClientHandler::<Recording>::handle_create_ic(&mut handler, &mut client, 1, 13).unwrap();
-        assert!(handler.connected);
-        assert_eq!(handler.ic_id, 13);
-        assert!(handler.last_callback_event.is_none());
-        let mut draft = String::from("same");
-        ClientHandler::<Recording>::handle_commit(&mut handler, &mut client, 1, 12, "same")
-            .unwrap();
-        assert!(handler.last_callback_event.is_none());
-        ClientHandler::<Recording>::handle_commit(&mut handler, &mut client, 1, 13, "same")
-            .unwrap();
-        if let Some(XimCallbackEvent::XimCommitEvent(13, 42, text)) =
-            handler.last_callback_event.take()
-        {
-            draft.push_str(&text);
-        } else {
-            panic!("new input context did not emit its standalone commit");
-        }
-        assert_eq!(draft, "samesame");
     }
 
     /// A client that only knows the input context attribute ids; the tests

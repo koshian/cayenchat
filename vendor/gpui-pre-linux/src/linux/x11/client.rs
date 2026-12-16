@@ -11,7 +11,7 @@ use gpui_util::ResultExt as _;
 use log::Level;
 use std::{
     cell::{RefCell, RefMut},
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashSet},
     ops::Deref,
     path::PathBuf,
     rc::{Rc, Weak},
@@ -76,24 +76,6 @@ pub(crate) const XINPUT_ALL_DEVICES: xinput::DeviceId = 0;
 pub(crate) const XINPUT_ALL_DEVICE_GROUPS: xinput::DeviceId = 1;
 
 const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
-const MAX_PENDING_XIM_INPUT_EVENTS: usize = 256;
-
-fn is_xim_input_event(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::KeyPress(_)
-            | Event::KeyRelease(_)
-            | Event::XinputButtonPress(_)
-            | Event::XinputButtonRelease(_)
-    )
-}
-
-fn prepend_pending_xim_input_events(events: &mut VecDeque<Event>, pending: &mut VecDeque<Event>) {
-    while let Some(event) = pending.pop_back() {
-        events.push_front(event);
-    }
-}
-
 pub(crate) struct WindowRef {
     window: X11WindowStatePtr,
     refresh_state: Option<RefreshState>,
@@ -229,11 +211,9 @@ pub struct X11ClientState {
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
     pub(crate) xim_handler: Option<XimHandler>,
-    /// Ordered keyboard and pointer input held while a replacement XIM
-    /// context is being created. Keeping clicks with keys prevents replaying
-    /// an earlier key into a field focused by a later click.
-    pending_xim_input_events: VecDeque<Event>,
-    xim_input_overflowed: bool,
+    /// A reset had no prepared replacement context. While one is being
+    /// created, do not let its IME confirmation Enter submit the draft.
+    xim_replacement_pending: bool,
     /// Paces the attempts to connect to XIM again after it was given up.
     xim_reconnect: XimReconnect,
     pub modifiers: Modifiers,
@@ -551,8 +531,7 @@ impl X11Connection {
                 keyboard_layout,
                 ximc,
                 xim_handler,
-                pending_xim_input_events: VecDeque::new(),
-                xim_input_overflowed: false,
+                xim_replacement_pending: false,
                 xim_reconnect,
 
                 compose_state,
@@ -764,47 +743,9 @@ impl X11Client {
                 break;
             }
 
-            let mut events = VecDeque::from(events);
-            while let Some(event) = events.pop_front() {
+            for event in events {
                 let mut state = self.0.borrow_mut();
                 if !state.has_xim() {
-                    if !state.pending_xim_input_events.is_empty() {
-                        events.push_front(event);
-                        prepend_pending_xim_input_events(
-                            &mut events,
-                            &mut state.pending_xim_input_events,
-                        );
-                        drop(state);
-                        continue;
-                    }
-                    drop(state);
-                    self.handle_event(event);
-                    continue;
-                }
-
-                let creating = state
-                    .xim_handler
-                    .as_ref()
-                    .is_some_and(|handler| handler.creating);
-                if creating && is_xim_input_event(&event) && !state.xim_input_overflowed {
-                    if state.pending_xim_input_events.len() < MAX_PENDING_XIM_INPUT_EVENTS {
-                        state.pending_xim_input_events.push_back(event);
-                        continue;
-                    }
-                    // Never grow without bound. Once saturated, keep the
-                    // already queued input and the rest of this creation wait
-                    // on the normal path, in order, instead of dropping it.
-                    state.xim_input_overflowed = true;
-                    let pending = state.pending_xim_input_events.drain(..).collect::<Vec<_>>();
-                    drop(state);
-                    for pending in pending {
-                        self.handle_event(pending);
-                    }
-                    self.handle_event(event);
-                    continue;
-                }
-
-                if creating && is_xim_input_event(&event) && state.xim_input_overflowed {
                     drop(state);
                     self.handle_event(event);
                     continue;
@@ -826,24 +767,19 @@ impl X11Client {
                 state.restore_xim(ximc, xim_handler);
                 // The connection works once its input context exists; the wait
                 // starts over then, once.
-                if !xim_connected
+                let created_context = !xim_connected
                     && state.xim_handler.as_ref().is_some_and(|handler| handler.connected)
-                {
+                ;
+                if created_context {
                     log::info!("XIM input context created");
                     state.xim_reconnect.succeeded();
-                }
-                let context_ready = state
-                    .xim_handler
-                    .as_ref()
-                    .is_some_and(|handler| handler.connected && !handler.creating);
-                if context_ready {
-                    state.xim_input_overflowed = false;
-                    prepend_pending_xim_input_events(
-                        &mut events,
-                        &mut state.pending_xim_input_events,
-                    );
+                    state.xim_replacement_pending = false;
                 }
                 drop(state);
+
+                if created_context {
+                    self.prepare_spare_xim_context();
+                }
 
                 if let Some(event) = xim_callback_event {
                     self.handle_xim_callback_event(event);
@@ -872,21 +808,6 @@ impl X11Client {
             }
             self.give_up_stalled_xim();
 
-            // A refused or stalled replacement context falls back to regular
-            // input. Preserve every queued event and its order in that path.
-            let pending = {
-                let mut state = self.0.borrow_mut();
-                if state.has_xim() {
-                    Vec::new()
-                } else {
-                    state.xim_input_overflowed = false;
-                    state.pending_xim_input_events.drain(..).collect::<Vec<_>>()
-                }
-            };
-            for event in pending {
-                self.handle_event(event);
-            }
-
             for x_window in windows_to_refresh {
                 let window = self
                     .0
@@ -911,6 +832,11 @@ impl X11Client {
     /// Returns whether it was given up.
     fn handle_xim_error(&self, error: &ClientError) -> bool {
         let mut state = self.0.borrow_mut();
+        let preserve_enter_guard = state.composing
+            || state
+                .xim_handler
+                .as_ref()
+                .is_some_and(|handler| handler.creating_spare);
         let state_fields = &mut *state;
         let gave_up = handle_xim_error(
             error,
@@ -919,6 +845,9 @@ impl X11Client {
             &mut state_fields.composing,
             &mut state_fields.pre_edit_text,
         );
+        if gave_up && preserve_enter_guard {
+            state.xim_replacement_pending = true;
+        }
         drop(state);
         if gave_up {
             self.xim_given_up();
@@ -945,6 +874,19 @@ impl X11Client {
         drop(state);
         if gave_up {
             self.xim_given_up();
+        }
+    }
+
+    fn prepare_spare_xim_context(&self) {
+        let Some((mut ximc, mut handler)) = self.0.borrow_mut().take_xim() else {
+            return;
+        };
+        let result = handler.prepare_spare_input_context(&mut ximc);
+        let mut state = self.0.borrow_mut();
+        state.restore_xim(ximc, handler);
+        drop(state);
+        if let Err(error) = result {
+            self.handle_xim_error(&error);
         }
     }
 
@@ -1019,6 +961,11 @@ impl X11Client {
             if let Err(error) = restart {
                 self.handle_xim_error(&error);
             }
+            let mut state = self.0.borrow_mut();
+            state.xim_replacement_pending = !state
+                .xim_handler
+                .as_ref()
+                .is_some_and(|handler| handler.connected);
             return;
         }
     }
@@ -1358,6 +1305,9 @@ impl X11Client {
                     }
                     keystroke
                 };
+                if should_suppress_ime_enter(state.xim_replacement_pending, &keystroke.key) {
+                    return Some(());
+                }
                 drop(state);
                 window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
                     keystroke,
@@ -1686,17 +1636,17 @@ impl X11Client {
                     return;
                 }
             }
-            XimCallbackEvent::XimCommitEvent(ic_id, window, text) => {
+            XimCallbackEvent::XimCommitEvent(ic_id, window, target, text) => {
                 if !self.is_active_xim_context(ic_id) {
                     return;
                 }
-                self.xim_handle_commit(window, text);
+                self.xim_handle_commit(window, target, text);
             }
-            XimCallbackEvent::XimPreeditEvent(ic_id, window, text, selected, ended) => {
+            XimCallbackEvent::XimPreeditEvent(ic_id, window, target, text, selected, ended) => {
                 if !self.is_active_xim_context(ic_id) {
                     return;
                 }
-                self.xim_handle_preedit(window, text, selected, ended);
+                self.xim_handle_preedit(window, target, text, selected, ended);
             }
         };
     }
@@ -1723,6 +1673,9 @@ impl X11Client {
                 let (mut ximc, mut xim_handler) = state.take_xim()?;
                 drop(state);
                 xim_handler.window = key.event;
+                if key.response_type == xproto::KEY_PRESS_EVENT {
+                    xim_handler.input_target = self.get_window(key.event)?.ime_input_target();
+                }
                 let forwarded = ximc.forward_event(
                     xim_handler.im_id,
                     xim_handler.ic_id,
@@ -1745,7 +1698,12 @@ impl X11Client {
         Some(())
     }
 
-    fn xim_handle_commit(&self, window: xproto::Window, text: String) -> Option<()> {
+    fn xim_handle_commit(
+        &self,
+        window: xproto::Window,
+        target: Option<super::XimInputTarget>,
+        text: String,
+    ) -> Option<()> {
         let window_id = window;
         let Some(window) = self.get_window(window_id) else {
             log::error!("bug: Failed to get window for XIM commit");
@@ -1754,13 +1712,14 @@ impl X11Client {
         let mut state = self.0.borrow_mut();
         state.composing = false;
         drop(state);
-        window.handle_ime_commit(text);
+        window.handle_ime_commit_for(target, text);
         Some(())
     }
 
     fn xim_handle_preedit(
         &self,
         window: xproto::Window,
+        target: Option<super::XimInputTarget>,
         text: String,
         selected: Option<std::ops::Range<usize>>,
         ended: bool,
@@ -1774,11 +1733,8 @@ impl X11Client {
         let (mut ximc, xim_handler) = state.take_xim()?;
         state.composing = !ended && !text.is_empty();
         drop(state);
-        if ended {
-            window.handle_ime_delete();
-        } else {
-            window.handle_ime_preedit(text, selected);
-        }
+        let text = if ended { String::new() } else { text };
+        window.handle_ime_preedit_for(target, text, selected);
 
         if let Some(scaled_area) = window.get_ime_area() {
             let ic_attributes = xim_handler.spot_ic_attributes(
@@ -3123,6 +3079,10 @@ fn callback_matches_input_context(active: Option<u16>, callback: u16) -> bool {
     active == Some(callback)
 }
 
+fn should_suppress_ime_enter(replacement_pending: bool, key: &str) -> bool {
+    replacement_pending && key.eq_ignore_ascii_case("enter")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3135,20 +3095,11 @@ mod tests {
     }
 
     #[test]
-    fn queued_xim_input_is_replayed_before_later_native_events_in_order() {
-        let mut events = VecDeque::from([Event::KeyRelease(xproto::KeyReleaseEvent::default())]);
-        let mut pending = VecDeque::from([
-            Event::KeyPress(xproto::KeyPressEvent::default()),
-            Event::XinputButtonPress(xinput::ButtonPressEvent::default()),
-        ]);
-
-        prepend_pending_xim_input_events(&mut events, &mut pending);
-
-        assert!(matches!(events.pop_front(), Some(Event::KeyPress(_))));
-        assert!(matches!(events.pop_front(), Some(Event::XinputButtonPress(_))));
-        assert!(matches!(events.pop_front(), Some(Event::KeyRelease(_))));
-        assert!(events.is_empty());
-        assert!(pending.is_empty());
+    fn only_enter_is_suppressed_while_a_replacement_context_is_pending() {
+        assert!(should_suppress_ime_enter(true, "enter"));
+        assert!(should_suppress_ime_enter(true, "ENTER"));
+        assert!(!should_suppress_ime_enter(true, "a"));
+        assert!(!should_suppress_ime_enter(false, "enter"));
     }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {
