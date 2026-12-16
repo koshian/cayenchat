@@ -12,9 +12,11 @@ use cayenchat_model::{NetworkId, display};
 
 #[cfg(target_arch = "wasm32")]
 use gpui::{
-    App, Application, ApplicationHandle, IntoElement, ListAlignment, ListState, Render, Window,
-    WindowOptions, div, list, prelude::*, px, rgb,
+    App, Application, ApplicationHandle, Entity, IntoElement, ListAlignment, ListState,
+    ParentElement, Render, Styled, Window, WindowOptions, div, list, prelude::*, px, rgb,
 };
+#[cfg(target_arch = "wasm32")]
+use gpui_base::input::{Input, InputState};
 
 #[cfg(any(target_arch = "wasm32", test))]
 const DEMO_NETWORK: NetworkId = NetworkId(1);
@@ -27,6 +29,8 @@ pub struct BrowserChat {
     state: AppState,
     #[cfg(target_arch = "wasm32")]
     log: ListState,
+    #[cfg(target_arch = "wasm32")]
+    ime_input: Option<Entity<InputState>>,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -52,6 +56,8 @@ impl BrowserChat {
             state,
             #[cfg(target_arch = "wasm32")]
             log: ListState::new(1, ListAlignment::Top, px(400.)),
+            #[cfg(target_arch = "wasm32")]
+            ime_input: None,
         }
     }
 
@@ -93,7 +99,11 @@ impl BrowserChat {
 
 #[cfg(target_arch = "wasm32")]
 impl Render for BrowserChat {
-    fn render(&mut self, window: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let ime_input = self
+            .ime_input
+            .get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx)))
+            .clone();
         let compact = window.viewport_size().height < px(220.);
         let status = match self.state.status(DEMO_NETWORK) {
             Some(ConnectionStatus::Connecting) => "Connecting",
@@ -153,6 +163,30 @@ impl Render for BrowserChat {
                 .flex_1()
                 .min_h_0(),
             )
+            .when(!compact, |view| {
+                view.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(0x9ca3af))
+                                .child("IME 確認欄（入力後に Enter を押して確定）"),
+                        )
+                        .child(
+                            div()
+                                .h(px(36.))
+                                .border_1()
+                                .border_color(rgb(0x4b5563))
+                                .rounded_md()
+                                .px_2()
+                                .child(Input::new(&ime_input)),
+                        ),
+                )
+            })
     }
 }
 
@@ -176,6 +210,7 @@ pub fn start() {
     ));
     let app = Application::with_platform(platform).with_assets(());
     let handle = app.run_embedded(|cx: &mut App| {
+        gpui_base::init(cx);
         cx.text_system()
             .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
                 "../assets/IBMPlexSans.ttf"
