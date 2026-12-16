@@ -239,6 +239,7 @@ pub fn reconnect<C>(
 
 pub enum XimCallbackEvent {
     XimXEvent(x11rb::protocol::Event),
+    XimPreeditStart,
     XimPreeditEvent(xproto::Window, String, Option<std::ops::Range<usize>>, bool),
     XimCommitEvent(xproto::Window, String),
 }
@@ -569,6 +570,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
     ) -> Result<(), ClientError> {
         self.preedit_text.clear();
         self.preedit_feedbacks.clear();
+        self.last_callback_event = Some(XimCallbackEvent::XimPreeditStart);
         Ok(())
     }
 
@@ -833,6 +835,20 @@ mod preedit_tests {
 mod tests {
     use super::*;
     use xim::ClientCore;
+
+    #[test]
+    fn preedit_start_is_reported_to_the_x11_client() {
+        let mut handler = XimHandler::new();
+        handler.window = 42;
+        handler
+            .handle_preedit_start(&mut Recording::default(), 1, 2)
+            .unwrap();
+
+        assert!(matches!(
+            handler.last_callback_event.take(),
+            Some(XimCallbackEvent::XimPreeditStart)
+        ));
+    }
 
     /// A client that only knows the input context attribute ids; the tests
     /// look at which attributes the handler asks for.

@@ -1305,19 +1305,25 @@ impl X11Client {
                     px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
                 );
 
-                if state.composing && state.ximc.is_some() {
-                    drop(state);
-                    self.reset_ime();
-                    state = self.0.borrow_mut();
-                } else if let Some(text) = state.pre_edit_text.take() {
-                    if let Some(compose_state) = state.compose_state.as_mut() {
-                        compose_state.reset();
+                let button_or_scroll = button_or_scroll_from_event_detail(event.detail);
+                if matches!(&button_or_scroll, Some(ButtonOrScroll::Button(_))) {
+                    if state.composing && state.ximc.is_some() {
+                        // Reset before dispatching the click: controls in this
+                        // window share one XIM context, so an active preedit
+                        // would otherwise follow focus into the next field.
+                        drop(state);
+                        self.reset_ime();
+                        state = self.0.borrow_mut();
+                    } else if let Some(text) = state.pre_edit_text.take() {
+                        if let Some(compose_state) = state.compose_state.as_mut() {
+                            compose_state.reset();
+                        }
+                        drop(state);
+                        window.handle_ime_commit(text);
+                        state = self.0.borrow_mut();
                     }
-                    drop(state);
-                    window.handle_ime_commit(text);
-                    state = self.0.borrow_mut();
                 }
-                match button_or_scroll_from_event_detail(event.detail) {
+                match button_or_scroll {
                     Some(ButtonOrScroll::Button(button)) => {
                         let click_elapsed = state.last_click.elapsed();
                         if click_elapsed < DOUBLE_CLICK_INTERVAL
@@ -1574,10 +1580,17 @@ impl X11Client {
     }
 
     fn handle_xim_callback_event(&self, event: XimCallbackEvent) {
+        if should_ignore_reset_callback(
+            &mut self.0.borrow_mut().ignore_reset_callbacks,
+            &event,
+        ) {
+            return;
+        }
         match event {
             XimCallbackEvent::XimXEvent(event) => {
                 self.handle_event(event);
             }
+            XimCallbackEvent::XimPreeditStart => {}
             XimCallbackEvent::XimCommitEvent(window, text) => {
                 self.xim_handle_commit(window, text);
             }
@@ -1588,17 +1601,9 @@ impl X11Client {
     }
 
     fn xim_handle_event(&self, event: Event) -> Option<()> {
-        let is_key_press = matches!(&event, Event::KeyPress(_));
         match event {
             Event::KeyPress(key) | Event::KeyRelease(key) => {
                 let mut state = self.0.borrow_mut();
-                if is_key_press {
-                    let keysym = state.xkb.key_get_one_sym(key.detail.into());
-                    keep_reset_callbacks_pending(
-                        &mut state.ignore_reset_callbacks,
-                        keysym.is_modifier_key(),
-                    );
-                }
                 state.pre_key_char_down = Some(keystroke_from_xkb(
                     &state.xkb,
                     state.modifiers,
@@ -3009,11 +3014,15 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
     key_event_state
 }
 
-fn keep_reset_callbacks_pending(pending: &mut bool, modifier_key: bool) -> bool {
-    if !modifier_key {
-        *pending = false;
+fn should_ignore_reset_callback(pending: &mut bool, event: &XimCallbackEvent) -> bool {
+    match event {
+        XimCallbackEvent::XimPreeditStart => {
+            *pending = false;
+            false
+        }
+        XimCallbackEvent::XimPreeditEvent(..) | XimCallbackEvent::XimCommitEvent(..) => *pending,
+        XimCallbackEvent::XimXEvent(_) => false,
     }
-    *pending
 }
 
 #[cfg(test)]
@@ -3021,21 +3030,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reset_callbacks_stay_ignored_after_modifier_and_resume_for_new_input() {
+    fn reset_callback_filter_keeps_delayed_commit_out_and_new_composition_in() {
         let mut pending = true;
         let mut draft = "same".to_owned();
-        assert!(keep_reset_callbacks_pending(&mut pending, true));
 
-        // A delayed reset commit after Shift must not duplicate the draft.
-        if !pending {
+        // Forwarded key events do not end suppression. The reset's
+        // PreeditDraw, PreeditDone and Commit still belong to the old input.
+        assert!(!should_ignore_reset_callback(
+            &mut pending,
+            &XimCallbackEvent::XimXEvent(Event::KeyPress(xproto::KeyPressEvent::default()))
+        ));
+        assert!(should_ignore_reset_callback(
+            &mut pending,
+            &XimCallbackEvent::XimPreeditEvent(1, "same".into(), None, false)
+        ));
+        assert!(should_ignore_reset_callback(
+            &mut pending,
+            &XimCallbackEvent::XimPreeditEvent(1, String::new(), None, true)
+        ));
+        if !should_ignore_reset_callback(
+            &mut pending,
+            &XimCallbackEvent::XimCommitEvent(1, "same".into()),
+        ) {
             draft.push_str("same");
         }
         assert_eq!(draft, "same");
 
-        // A fresh physical key starts a new input; its commit must be kept
-        // even when it has the same text as the preedit reset by the click.
-        assert!(!keep_reset_callbacks_pending(&mut pending, false));
+        // A fresh composition, including one begun after a reset with no
+        // commit, is a new input even when it later commits identical text.
+        assert!(!should_ignore_reset_callback(
+            &mut pending,
+            &XimCallbackEvent::XimPreeditStart
+        ));
+        if !should_ignore_reset_callback(
+            &mut pending,
+            &XimCallbackEvent::XimCommitEvent(1, "same".into()),
+        ) {
+            draft.push_str("same");
+        }
+        assert_eq!(draft, "samesame");
+    }
+
+    #[test]
+    fn same_text_commit_after_reset_without_commit_is_kept() {
+        let mut pending = true;
+        let mut draft = "same".to_owned();
+
+        assert!(!should_ignore_reset_callback(
+            &mut pending,
+            &XimCallbackEvent::XimPreeditStart
+        ));
+        assert!(!should_ignore_reset_callback(
+            &mut pending,
+            &XimCallbackEvent::XimCommitEvent(1, "same".into()),
+        ));
         draft.push_str("same");
+
         assert_eq!(draft, "samesame");
     }
 
