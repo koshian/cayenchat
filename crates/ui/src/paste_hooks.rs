@@ -8,11 +8,25 @@ use gpui::ClipboardItem;
 /// The hooks of the chat window, installed once at start-up.
 pub fn hooks() -> crate::input::PasteHooks {
     crate::input::PasteHooks {
-        shorten_link: cayenchat_app::amazon::shorten_pasted,
+        shorten_link,
+        confirm_multiline,
         link_insertion: cayenchat_app::attachments::link_insertion,
-        takes_image: pastes_as_image,
-        takes_file: |item| clipboard_file(item).is_some(),
+        takes_attachment: |_, attachments, draft, item| {
+            attachments && (pastes_as_image(item) || (draft && clipboard_file(item).is_some()))
+        },
     }
+}
+
+fn shorten_link(cx: &gpui::App, text: &str) -> Option<String> {
+    cx.try_global::<crate::input::ShortenPastedAmazon>()
+        .is_some_and(|setting| setting.0)
+        .then(|| cayenchat_app::amazon::shorten_pasted(text))
+        .flatten()
+}
+
+fn confirm_multiline(cx: &gpui::App, _: &str) -> bool {
+    cx.try_global::<crate::input::ConfirmMultilinePaste>()
+        .is_some_and(|setting| setting.0)
 }
 
 /// The first image in a clipboard item, if any.

@@ -2,6 +2,8 @@
 //! Reusable GPUI components shared by CayenChat and Cayenslate.
 
 pub mod dialog;
+#[path = "input/focus_reveal.rs"]
+pub mod focus_reveal;
 pub mod input;
 pub mod list_keys;
 pub mod localization;
