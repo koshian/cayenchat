@@ -76,7 +76,9 @@ and window/runtime integration) stay in the host layer.
 and, when enabled, binds only to IPv4 loopback. `GET /api/snapshot` returns an
 explicit projection of display data from `AppState`; it never serializes
 `AppState`, configuration, credentials, paths, account metadata or protocol
-types. The projection is capped at 128 networks, 512 conversations, 2,000
+types. A network's public name comes from its configured display name; when no
+display name is set, the projection uses the generic label `Network`, never the
+connection host. The projection is capped at 128 networks, 512 conversations, 2,000
 messages, 2,048 members and 1,024 UTF-8 bytes per display string, and the JSON
 response is capped at 8 MiB. The response uses `Cache-Control: no-store` and
 does not grant CORS access.
@@ -84,10 +86,16 @@ does not grant CORS access.
 Every request must have exactly one `Host` matching the loopback endpoint, or
 an explicitly configured reverse-proxy origin. When `Origin` is present, it
 must match the same endpoint/origin as `Host`; arbitrary values, duplicate
-headers and mismatched pairs are refused. The proxy setting accepts exact
+headers, malformed values, absolute-form request targets with a different
+authority and mismatched pairs are refused. Hostnames are compared without
+case sensitivity, and an omitted default port is equivalent to its explicit
+HTTP or HTTPS port. The proxy setting accepts exact
 `http://` or `https://` origins. It does not make the service listen on a non-loopback
 address or provide authentication. Enabling the service warns that other
-processes on the same computer can read the conversation snapshot.
+processes on the same computer can read the conversation snapshot. The settings
+page reflects the listener's applied address or startup/runtime failure. Header
+reads are limited to five seconds and every connection ends within thirty
+seconds, freeing its bounded connection slot even when a peer stalls.
 
 Implementation follows the issue plan: (1) #1597 refines the smallest
 protocol-independent display values as needed and applies them in the desktop

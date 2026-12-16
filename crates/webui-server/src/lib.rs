@@ -2,6 +2,7 @@
 //! Local-only read API for the browser frontend.
 
 use std::{
+    collections::HashSet,
     io::{self, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, RwLock, mpsc as std_mpsc},
@@ -31,6 +32,8 @@ const MAX_PROXY_ORIGINS: usize = 32;
 const MAX_PROXY_ORIGINS_BYTES: usize = 8 * 1024;
 const MAX_PROXY_ORIGIN_BYTES: usize = 256;
 const SNAPSHOT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A deliberately small projection of the shared application state.
 #[derive(Clone, Debug, Serialize)]
@@ -80,13 +83,23 @@ impl Snapshot {
     /// Copies display data only; credentials, paths, account metadata, native
     /// state, and protocol types have no representation in this projection.
     pub fn from_state(state: &AppState) -> Self {
+        Self::from_state_with_labels(state, &[])
+    }
+
+    pub fn from_state_with_labels(state: &AppState, network_labels: &[(u32, String)]) -> Self {
         let networks = state
             .networks()
             .iter()
             .take(MAX_NETWORKS)
             .map(|network| NetworkView {
                 id: network.id.0,
-                name: bounded(&network.name),
+                name: bounded(
+                    network_labels
+                        .iter()
+                        .find(|(id, _)| *id == network.id.0)
+                        .map(|(_, label)| label.as_str())
+                        .unwrap_or("Network"),
+                ),
                 status: state.status(network.id).map(|status| match status {
                     ConnectionStatus::Connecting => StatusView::Connecting,
                     ConnectionStatus::SigningIn => StatusView::SigningIn,
@@ -97,18 +110,25 @@ impl Snapshot {
                 }),
             })
             .collect();
-        let mut remaining_messages = MAX_MESSAGES_TOTAL;
-        let mut remaining_members = MAX_MEMBERS_TOTAL;
-        let conversations = state
+        let selected_conversations = state
             .conversations()
             .iter()
             .take(MAX_CONVERSATIONS)
-            .map(|conversation| {
+            .collect::<Vec<_>>();
+        let conversation_count = selected_conversations.len();
+        let mut remaining_messages = MAX_MESSAGES_TOTAL;
+        let mut remaining_members = MAX_MEMBERS_TOTAL;
+        let conversations = selected_conversations
+            .iter()
+            .enumerate()
+            .map(|(index, conversation)| {
+                let remaining_conversations = conversation_count - index;
+                let message_limit = remaining_messages.div_ceil(remaining_conversations);
                 let messages = conversation
                     .messages
                     .iter()
                     .rev()
-                    .take(remaining_messages)
+                    .take(message_limit)
                     .collect::<Vec<_>>();
                 remaining_messages -= messages.len();
                 let messages = messages
@@ -123,8 +143,14 @@ impl Snapshot {
                         action: message.action,
                     })
                     .collect::<Vec<_>>();
-                let member_count = MAX_MEMBERS_PER_CONVERSATION.min(remaining_members);
-                remaining_members -= member_count;
+                let member_limit = MAX_MEMBERS_PER_CONVERSATION.min(remaining_members);
+                let members = conversation
+                    .members
+                    .iter()
+                    .take(member_limit)
+                    .map(|member| bounded(&member.label()))
+                    .collect::<Vec<_>>();
+                remaining_members -= members.len();
                 ConversationView {
                     id: conversation.id.0,
                     network: conversation.network.0,
@@ -134,12 +160,7 @@ impl Snapshot {
                     },
                     name: bounded(&conversation.name),
                     topic: bounded(&conversation.topic),
-                    members: conversation
-                        .members
-                        .iter()
-                        .take(member_count)
-                        .map(|member| bounded(&member.label()))
-                        .collect(),
+                    members,
                     messages,
                 }
             })
@@ -179,6 +200,7 @@ impl SnapshotRequests {
 }
 
 pub type SnapshotReply = oneshot::Sender<Result<Arc<[u8]>, ()>>;
+pub type ServerFailure = oneshot::Receiver<String>;
 
 /// A source for snapshots. Production asks the UI for each HTTP GET, while
 /// tests can use a fixed snapshot without a GPUI executor.
@@ -260,6 +282,7 @@ impl Write for BoundedWriter {
 pub struct Server {
     address: SocketAddr,
     stop: Option<oneshot::Sender<()>>,
+    failure: Option<oneshot::Receiver<String>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -277,6 +300,7 @@ impl Server {
         }
         let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
         let (stop_tx, stop_rx) = oneshot::channel();
+        let (failure_tx, failure_rx) = oneshot::channel();
         let thread = thread::Builder::new()
             .name("cayenchat-webui-http".into())
             .spawn(move || {
@@ -304,7 +328,11 @@ impl Server {
                             }
                         };
                         let _ = ready_tx.send(Ok(address));
-                        let _ = accept_loop(listener, store, allowed_origins, stop_rx).await;
+                        if let Err(error) =
+                            accept_loop(listener, store, allowed_origins, stop_rx).await
+                        {
+                            let _ = failure_tx.send(error.to_string());
+                        }
                     }),
                 }
             })?;
@@ -312,6 +340,7 @@ impl Server {
             Ok(Ok(address)) => Ok(Self {
                 address,
                 stop: Some(stop_tx),
+                failure: Some(failure_rx),
                 thread: Some(thread),
             }),
             Ok(Err(error)) => {
@@ -327,6 +356,10 @@ impl Server {
 
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    pub fn take_failure_receiver(&mut self) -> Option<ServerFailure> {
+        self.failure.take()
     }
 }
 
@@ -384,9 +417,13 @@ async fn accept_loop(
                             )
                         }
                     });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
+                    let mut builder = hyper::server::conn::http1::Builder::new();
+                    builder
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(HEADER_READ_TIMEOUT);
+                    let connection =
+                        builder.serve_connection(TokioIo::new(stream), service);
+                    let _ = tokio::time::timeout(CONNECTION_TIMEOUT, connection).await;
                 });
             }
         }
@@ -404,24 +441,51 @@ async fn handle_request<B>(
     let host = exact_single_header(headers, header::HOST);
     let origin_headers = headers.get_all(header::ORIGIN);
     let origin_values: Vec<_> = origin_headers.iter().collect();
-    let host_origin_ok = if origin_values.len() > 1 {
-        false
-    } else if let Some(origin) = origin_values.first().and_then(|value| value.to_str().ok()) {
-        if origin == endpoint_origin {
-            host == Some(endpoint_host)
-        } else {
-            allowed_origins
-                .iter()
-                .any(|allowed| allowed == origin && origin_authority(allowed) == host)
-        }
-    } else {
-        host.is_some_and(|host| {
-            host == endpoint_host
-                || allowed_origins
-                    .iter()
-                    .any(|origin| origin_authority(origin) == Some(host))
+    let request_authority_ok = request
+        .uri()
+        .authority()
+        .map(|authority| {
+            request.uri().scheme_str().is_some_and(|scheme| {
+                host.is_some_and(|host| authority_matches(host, authority.as_str(), scheme))
+            })
         })
-    };
+        .unwrap_or(true);
+    let host_origin_ok = request_authority_ok
+        && host.is_some_and(|host| {
+            if origin_values.len() > 1 {
+                return false;
+            }
+            let origin = match origin_values.first() {
+                Some(value) => match value.to_str() {
+                    Ok(origin) => origin,
+                    Err(_) => return false,
+                },
+                None => {
+                    return host_matches_origin(host, endpoint_origin)
+                        || allowed_origins.iter().any(|origin| {
+                            origin_authority(origin).is_some_and(|authority| {
+                                authority_matches(
+                                    host,
+                                    authority,
+                                    origin_scheme(origin).unwrap_or(""),
+                                )
+                            })
+                        });
+                }
+            };
+            let Some((scheme, authority)) = parsed_origin(origin) else {
+                return false;
+            };
+            (origin_matches(origin, endpoint_origin)
+                && authority_matches(host, endpoint_host, "http"))
+                || allowed_origins.iter().any(|allowed| {
+                    origin_matches(allowed, origin)
+                        && origin_authority(allowed).is_some_and(|allowed_authority| {
+                            authority_matches(host, allowed_authority, scheme)
+                                && authority_matches(authority, allowed_authority, scheme)
+                        })
+                })
+        });
 
     let (status, body) = if !host_origin_ok {
         (StatusCode::FORBIDDEN, "forbidden".as_bytes().to_vec())
@@ -482,6 +546,73 @@ fn origin_authority(origin: &str) -> Option<&str> {
     Some(authority)
 }
 
+fn origin_scheme(origin: &str) -> Option<&str> {
+    origin
+        .strip_prefix("http://")
+        .map(|_| "http")
+        .or_else(|| origin.strip_prefix("https://").map(|_| "https"))
+}
+
+fn parsed_origin(origin: &str) -> Option<(&str, &str)> {
+    let scheme = origin_scheme(origin)?;
+    Some((scheme, origin_authority(origin)?))
+}
+
+fn origin_matches(left: &str, right: &str) -> bool {
+    let (Some((left_scheme, left_authority)), Some((right_scheme, right_authority))) =
+        (parsed_origin(left), parsed_origin(right))
+    else {
+        return false;
+    };
+    left_scheme == right_scheme && authority_matches(left_authority, right_authority, left_scheme)
+}
+
+fn host_matches_origin(host: &str, origin: &str) -> bool {
+    parsed_origin(origin)
+        .is_some_and(|(scheme, authority)| authority_matches(host, authority, scheme))
+}
+
+fn authority_matches(left: &str, right: &str, scheme: &str) -> bool {
+    let (Ok(left), Ok(right)) = (
+        left.parse::<http::uri::Authority>(),
+        right.parse::<http::uri::Authority>(),
+    ) else {
+        return false;
+    };
+    let default_port = match scheme {
+        "http" => 80,
+        "https" => 443,
+        _ => return false,
+    };
+    left.host().eq_ignore_ascii_case(right.host())
+        && authority_port(&left, default_port).is_some()
+        && authority_port(&left, default_port) == authority_port(&right, default_port)
+}
+
+fn authority_port(authority: &http::uri::Authority, default_port: u16) -> Option<u16> {
+    match authority.port() {
+        Some(port) => Some(port.as_u16()),
+        None if authority.as_str().len() == authority.host().len() => Some(default_port),
+        None => None,
+    }
+}
+
+fn origin_key(origin: &str) -> Option<(String, String, u16)> {
+    let (scheme, authority) = parsed_origin(origin)?;
+    let authority = authority.parse::<http::uri::Authority>().ok()?;
+    let default_port = match scheme {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let port = authority_port(&authority, default_port)?;
+    Some((
+        scheme.to_owned(),
+        authority.host().to_ascii_lowercase(),
+        port,
+    ))
+}
+
 /// Whether `origin` is an exact HTTP(S) origin with a host and no path,
 /// query, fragment, or user information.
 pub fn valid_proxy_origin(origin: &str) -> bool {
@@ -491,7 +622,9 @@ pub fn valid_proxy_origin(origin: &str) -> bool {
     let Ok(authority) = authority.parse::<http::uri::Authority>() else {
         return false;
     };
-    !authority.host().is_empty() && !authority.as_str().ends_with(':')
+    !authority.host().is_empty()
+        && !authority.as_str().ends_with(':')
+        && (authority.port().is_some() || authority.as_str().len() == authority.host().len())
 }
 
 /// Parses and bounds the comma-separated reverse-proxy origin preference.
@@ -505,10 +638,13 @@ pub fn parse_proxy_origins(value: &str) -> Result<Vec<String>, String> {
         .filter(|origin| !origin.is_empty())
         .map(str::to_owned)
         .collect::<Vec<_>>();
+    let mut unique = HashSet::new();
     if origins.len() > MAX_PROXY_ORIGINS
-        || origins
-            .iter()
-            .any(|origin| origin.len() > MAX_PROXY_ORIGIN_BYTES || !valid_proxy_origin(origin))
+        || origins.iter().any(|origin| {
+            origin.len() > MAX_PROXY_ORIGIN_BYTES
+                || !valid_proxy_origin(origin)
+                || !origin_key(origin).is_some_and(|key| unique.insert(key))
+        })
     {
         return Err("reverse proxy origins must be at most 32 exact HTTP(S) origins".into());
     }
@@ -545,6 +681,22 @@ mod tests {
         let mut builder = Request::builder()
             .method(method)
             .uri(path)
+            .header(header::HOST, host);
+        if let Some(origin) = origin {
+            builder = builder.header(header::ORIGIN, origin);
+        }
+        builder.body(()).unwrap()
+    }
+
+    fn request_with_uri(
+        method: Method,
+        host: &str,
+        origin: Option<&str>,
+        uri: &str,
+    ) -> Request<()> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
             .header(header::HOST, host);
         if let Some(origin) = origin {
             builder = builder.header(header::ORIGIN, origin);
@@ -701,6 +853,98 @@ mod tests {
             call("chat.example.test", "https://chat.example.test").status(),
             StatusCode::OK
         );
+        assert_eq!(
+            call("chat.example.test:443", "https://chat.example.test:443").status(),
+            StatusCode::OK
+        );
+    }
+
+    #[test]
+    fn accepts_default_ports_and_rejects_invalid_or_duplicate_origins() {
+        let store = store();
+        let call =
+            |request| run_request(request, &store, "127.0.0.1:80", "http://127.0.0.1:80", &[]);
+        assert_eq!(
+            call(request(
+                Method::GET,
+                "127.0.0.1",
+                Some("http://127.0.0.1"),
+                SNAPSHOT_PATH
+            ))
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(request(
+                Method::GET,
+                "127.0.0.1:80",
+                Some("http://127.0.0.1:80"),
+                SNAPSHOT_PATH
+            ))
+            .status(),
+            StatusCode::OK
+        );
+
+        let malformed = Request::builder()
+            .method(Method::GET)
+            .uri(SNAPSHOT_PATH)
+            .header(header::HOST, "127.0.0.1:80")
+            .body(())
+            .unwrap();
+        let mut malformed = malformed;
+        malformed.headers_mut().append(
+            header::ORIGIN,
+            http::HeaderValue::from_bytes(b"http://bad\xff").unwrap(),
+        );
+        assert_eq!(call(malformed).status(), StatusCode::FORBIDDEN);
+
+        let duplicate = Request::builder()
+            .method(Method::GET)
+            .uri(SNAPSHOT_PATH)
+            .header(header::HOST, "127.0.0.1:80")
+            .header(header::ORIGIN, "http://127.0.0.1")
+            .body(())
+            .unwrap();
+        let mut duplicate = duplicate;
+        duplicate.headers_mut().append(
+            header::ORIGIN,
+            http::HeaderValue::from_static("http://127.0.0.1:80"),
+        );
+        assert_eq!(call(duplicate).status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn absolute_form_authority_must_match_host_and_origin() {
+        let store = store();
+        let call = |request| {
+            run_request(
+                request,
+                &store,
+                "127.0.0.1:1234",
+                "http://127.0.0.1:1234",
+                &[],
+            )
+        };
+        assert_eq!(
+            call(request_with_uri(
+                Method::GET,
+                "127.0.0.1:1234",
+                Some("http://127.0.0.1:1234"),
+                "http://127.0.0.1:1234/api/snapshot",
+            ))
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(request_with_uri(
+                Method::GET,
+                "127.0.0.1:1234",
+                Some("http://127.0.0.1:1234"),
+                "http://other.example/api/snapshot",
+            ))
+            .status(),
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[test]
@@ -709,6 +953,7 @@ mod tests {
         assert!(valid_proxy_origin("https://proxy.example"));
         assert!(!valid_proxy_origin("http://user@proxy.example:8080"));
         assert!(!valid_proxy_origin("http://proxy.example:"));
+        assert!(!valid_proxy_origin("http://proxy.example:99999"));
         assert!(!valid_proxy_origin("http://proxy.example:8080/path"));
         assert_eq!(
             parse_proxy_origins(" http://one.example:8080, https://two.example ").unwrap(),
@@ -720,6 +965,8 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         assert!(parse_proxy_origins(&too_many).is_err());
+        assert!(parse_proxy_origins("http://same.example,http://same.example").is_err());
+        assert!(parse_proxy_origins("http://same.example,http://same.example:80").is_err());
     }
 
     #[test]
@@ -758,6 +1005,28 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_headers_release_the_connection_slot_after_the_read_deadline() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        let server = Server::bind(0, store(), vec![]).unwrap();
+        let mut stream = TcpStream::connect(server.address()).unwrap();
+        stream
+            .set_read_timeout(Some(HEADER_READ_TIMEOUT + Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            stream,
+            "GET {SNAPSHOT_PATH} HTTP/1.1\r\nHost: {}\r\nX-Incomplete: ",
+            server.address()
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        assert!(!response.starts_with(b"HTTP/1.1 200 OK"));
+    }
+
+    #[test]
     fn projection_does_not_serialize_server_configuration_or_credentials() {
         let json =
             String::from_utf8(store().latest.read().unwrap().clone().unwrap().to_vec()).unwrap();
@@ -765,5 +1034,55 @@ mod tests {
         assert!(!json.contains("password"));
         assert!(!json.contains("credential"));
         assert!(!json.contains("path"));
+        assert!(json.contains("\"name\":\"Network\""));
+        assert!(!json.contains("local test"));
+    }
+
+    #[test]
+    fn snapshot_budgets_are_used_only_for_data_that_exists_and_keep_recent_rows() {
+        let channels = (0..22).map(|index| format!("#{index}")).collect::<Vec<_>>();
+        let mut state = AppState::with_networks(vec![NetworkConfig {
+            id: NetworkId(1),
+            name: "private.server.invalid".into(),
+            channels,
+            name_rule: Default::default(),
+        }]);
+        for channel in ["#0", "#1"] {
+            for message in 0..1_000 {
+                state.append_channel_message(
+                    NetworkId(1),
+                    channel,
+                    "sender",
+                    &format!("row-{message}"),
+                    Kind::Message,
+                    cayenchat_model::Provenance::Live,
+                );
+            }
+        }
+        state.append_channel_message(
+            NetworkId(1),
+            "#21",
+            "sender",
+            "last-channel-row",
+            Kind::Message,
+            cayenchat_model::Provenance::Live,
+        );
+        state.set_members(
+            NetworkId(1),
+            "#21",
+            vec![cayenchat_model::Member::plain("visible")],
+        );
+        let snapshot = Snapshot::from_state_with_labels(&state, &[(1, "Public label".into())]);
+        let last = snapshot
+            .conversations
+            .iter()
+            .find(|item| item.name == "#21")
+            .unwrap();
+        assert_eq!(last.members, ["visible"]);
+        assert_eq!(last.messages.len(), 1);
+        assert_eq!(last.messages.last().unwrap().text, "last-channel-row");
+        assert_eq!(snapshot.networks[0].name, "Public label");
+        let json = String::from_utf8(snapshot.encode().unwrap().to_vec()).unwrap();
+        assert!(!json.contains("private.server.invalid"));
     }
 }
