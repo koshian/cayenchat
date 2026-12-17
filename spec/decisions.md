@@ -5095,10 +5095,11 @@ the app (D098); the command and any helper only hand text over.
 - **Command.** `cayenchat translate` and `cayenslate` (argument 0, extension
   and case ignored, like `vi` and `view`) use the shared
   `cayenchat-translate-cli` crate for parsing and standard I/O. The host
-  adapter supplies settings defaults, translation, and the panel socket; it
-  owns persistence and credential lookup; the shared CLI crate receives no
-  credential value. The command runs before logging and the GUI start and
-  loads neither the model nor credentials itself. STDIN to the end
+  adapter supplies settings defaults, translation, help text and the panel
+  operation; it owns persistence, IPC setup and credential lookup; the shared
+  CLI crate receives no credential value. The command runs before logging and
+  the GUI start and loads neither the model nor credentials itself. STDIN to
+  the end
   (at most 2000 bytes, UTF-8, one
   trailing line break dropped), the translation and a line break to STDOUT;
   `--from`, `--to` (codes of `Language`, `auto` for the model's detection),

@@ -405,20 +405,20 @@ settings section. Shared settings presentation state and views must not depend
 on `storage`, IRC, chat UI, upload or credentials. A host supplies settings
 snapshots and handles model file operations, persistence and API-key access.
 `translate-cli` contains only argument parsing, bounded standard input/output,
-terminal-safe output and the translation panel IPC client. It depends on
-`model` and `translate`; each host supplies language defaults, translation,
-settings and credentials. In particular it does not depend on `storage`, IRC,
-chat UI or upload.
+and terminal-safe output. It depends on `model` and `translate`; each host
+supplies language defaults, translation, help text and panel behavior, as well
+as settings and credentials. In particular it does not depend on `storage`,
+IRC, chat UI or upload.
 The `ipc` module is the local door for other programs of the same user (#1179,
 D102): a Unix socket or Windows named pipe reachable by the owner only, one
 request and one answer per connection, a `Handler` trait that the `ui` crate
 implements (`translate_ipc.rs`, which hands each command to the chat window
 and answers from the same `Translator`). `translate-cli` is the shared
 `cayenchat translate` / `cayenslate` command library. CayenChat's `cli.rs`
-adapter supplies its settings, credential lookup, translator and panel socket;
-the library starts no GUI and depends on neither chat UI nor storage. It
-translates through the daemon or external server and uses that door for
-`--panel`; `cli_link.rs` makes the
+adapter supplies its help, settings, credential lookup, translator and panel
+IPC operation; the library starts no GUI and depends on neither chat UI nor
+storage. It translates through the daemon or external server and delegates
+`--panel` to the host; `cli_link.rs` makes the
 macOS `cayenslate` link. `copy_helper.rs` (with `copy_helper/macos.rs` and
 `copy_helper/windows.rs`) is `cayenchat copy-helper`, the clipboard watcher the
 app starts as a child process (#1179, D102): the clipboard of each system is a

@@ -8,13 +8,43 @@
 use std::ffi::OsString;
 
 use cayenchat_storage::{CredentialStore, Experimental, SecretKey, Settings, TranslationTarget};
+use cayenchat_translate::ipc;
 use cayenchat_translate::{CancelToken, Error, Language, Request};
 
 use crate::translate_daemon;
 use crate::translation::{self, Server};
 
-use cayenchat_translate_cli::{self as command, Defaults};
+use cayenchat_translate_cli::{self as command, Defaults, Host};
 pub use cayenchat_translate_cli::{COMMAND_NAME, translate_arguments};
+
+const HELP: &str = "\
+Usage: cayenslate [--from LANG] [--to LANG] [--model MODEL] [--panel]
+       cayenchat translate [--from LANG] [--to LANG] [--model MODEL] [--panel]
+
+Translates the text read from standard input and writes the translation to
+standard output. CayenChat's experimental translation must be switched on in
+its settings, with the model downloaded or an external server set up.
+CayenChat itself need not be running, except for --panel.
+
+Options:
+  -f, --from LANG   language of the text: a code such as ja, en, zh-hans, or
+                    auto to let the model detect it
+  -t, --to LANG     language to translate into
+  -m, --model MODEL model to translate with: 0.8b, 2b, 8b or 31b (PLaMo 3
+                    Translate, Q4_K_M); it must be downloaded in CayenChat,
+                    or the command fails instead of using another one
+  -p, --panel       open the text in CayenChat's translation window instead
+                    of printing the translation
+  -h, --help        show this help
+
+A language left out is the one of the experimental \"translate and send\"
+setting (Japanese into English by default). Use --from auto to have the
+language of the text detected.
+
+Without --model the translation uses the default model of CayenChat's
+settings. With --panel it uses the model selected in the open translation
+window; a new window starts with the window's model of the settings.
+";
 
 /// The saved settings, or why they cannot be read.
 fn saved_settings() -> Result<Settings, String> {
@@ -89,7 +119,13 @@ pub fn main(args: &[OsString]) -> i32 {
         args,
         || defaults(settings.as_ref().ok()),
         |request| translate_by(settings.as_ref()?, request),
-        &cayenchat_storage::translation_ipc_path(),
+        Host {
+            help: HELP,
+            open_panel: |request| {
+                let path = cayenchat_storage::translation_ipc_path()?;
+                ipc::open_panel(&path, &request).map_err(|error| error.to_string())
+            },
+        },
         &mut std::io::stdin().lock(),
         &mut std::io::stdout().lock(),
         &mut std::io::stderr().lock(),

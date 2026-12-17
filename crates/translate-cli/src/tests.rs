@@ -5,6 +5,7 @@ const DEFAULTS: Defaults = Defaults {
     from: Language::Japanese,
     to: Language::English,
 };
+const HELP: &str = "Alternate host translation help.\n";
 
 #[test]
 fn translates_bounded_utf8_input_and_writes_one_line() {
@@ -18,7 +19,10 @@ fn translates_bounded_utf8_input_and_writes_one_line() {
             assert_eq!(request.target, Some(Language::English));
             Ok("Hello".into())
         },
-        &Err("unused".into()),
+        Host {
+            help: HELP,
+            open_panel: |_| Err("Alternate host panel is unavailable".into()),
+        },
         &mut &"こんにちは\r\n".as_bytes()[..],
         &mut out,
         &mut err,
@@ -41,7 +45,10 @@ fn same_language_is_a_usage_error_without_translation() {
             called = true;
             Ok(String::new())
         },
-        &Err("unused".into()),
+        Host {
+            help: HELP,
+            open_panel: |_| Err("Alternate host panel is unavailable".into()),
+        },
         &mut &b"text"[..],
         &mut out,
         &mut err,
@@ -60,7 +67,10 @@ fn terminal_output_is_sanitized() {
         &[],
         || DEFAULTS,
         |_| Ok("\u{1b}[31mred\u{202e}x".into()),
-        &Err("unused".into()),
+        Host {
+            help: HELP,
+            open_panel: |_| Err("Alternate host panel is unavailable".into()),
+        },
         &mut &b"text"[..],
         &mut out,
         &mut err,
@@ -69,4 +79,44 @@ fn terminal_output_is_sanitized() {
     assert_eq!(status, 0);
     assert_eq!(String::from_utf8(out).unwrap(), "[31mred\u{200b}x\n");
     assert!(err.is_empty());
+}
+
+#[test]
+fn alternate_host_supplies_its_help_and_panel_error() {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let status = run(
+        &["--help".into()],
+        || DEFAULTS,
+        |_| unreachable!(),
+        Host {
+            help: HELP,
+            open_panel: |_| unreachable!(),
+        },
+        &mut &b""[..],
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(status, 0);
+    assert_eq!(out, HELP.as_bytes());
+    assert!(err.is_empty());
+
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let status = run(
+        &["--panel".into()],
+        || DEFAULTS,
+        |_| unreachable!(),
+        Host {
+            help: HELP,
+            open_panel: |_| Err("AltHost panel socket is not available".into()),
+        },
+        &mut &b"text"[..],
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(status, EXIT_FAILURE);
+    assert!(out.is_empty());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "cayenslate: AltHost panel socket is not available\n"
+    );
 }
