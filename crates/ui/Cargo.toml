@@ -146,6 +146,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 # Linux only (not `unix_desktop`): logind does not exist on FreeBSD.
 [target.'cfg(target_os = "linux")'.dependencies]
+# About's X11 position is applied after the window manager maps the transient.
+raw-window-handle = "0.6.2"
+x11rb = { version = "0.13.2", default-features = false }
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 # Wake from sleep: logind's PrepareForSleep signal. Already in the tree
 # (ashpd, notify-rust), with the same features.

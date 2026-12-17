@@ -158,6 +158,8 @@ pub fn open(i18n: &Localizer, owner_bounds: Option<Bounds<Pixels>>, cx: &mut App
     } else {
         Bounds::centered(None, window_size, cx)
     };
+    #[cfg(target_os = "linux")]
+    let enforce_x11_position = cx.compositor_name() == "X11" && owner_bounds.is_some();
     let title = i18n.text(Key::AboutTitle);
     let opened = cx.open_window(
         WindowOptions {
@@ -180,7 +182,11 @@ pub fn open(i18n: &Localizer, owner_bounds: Option<Bounds<Pixels>>, cx: &mut App
         move |window, cx| {
             // Gives X11 the UTF-8 title too (issue #143).
             window.os_set_title(&title);
-            cx.new(|cx| AboutWindow::new(BuildInfo::current(), i18n, window, cx))
+            #[cfg(target_os = "linux")]
+            let positioning = enforce_x11_position.then(|| place_x11_after_map(window, bounds, cx));
+            #[cfg(not(target_os = "linux"))]
+            let positioning = None;
+            cx.new(|cx| AboutWindow::new(BuildInfo::current(), i18n, positioning, window, cx))
         },
     );
     match opened {
@@ -200,6 +206,63 @@ fn centered_on(owner: Bounds<Pixels>, size: Size<Pixels>) -> Bounds<Pixels> {
         ),
         size,
     )
+}
+
+/// Mutter can replace a transient's requested position while mapping it. Apply
+/// the owner-relative position once the X11 window manager has finished that
+/// initial placement.
+#[cfg(target_os = "linux")]
+fn place_x11_after_map(window: &gpui::Window, bounds: Bounds<Pixels>, cx: &mut App) -> Task<()> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use x11rb::protocol::xproto::ConnectionExt;
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return Task::ready(());
+    };
+    let RawWindowHandle::Xcb(handle) = handle.as_raw() else {
+        return Task::ready(());
+    };
+    let window_id = handle.window.get();
+    let scale = window.scale_factor();
+    let x = (f32::from(bounds.origin.x) * scale)
+        .round()
+        .clamp(i16::MIN as f32, i16::MAX as f32) as i32;
+    let y = (f32::from(bounds.origin.y) * scale)
+        .round()
+        .clamp(i16::MIN as f32, i16::MAX as f32) as i32;
+    let executor = cx.background_executor().clone();
+
+    cx.background_spawn(async move {
+        let Ok((connection, _)) = x11rb::connect(None) else {
+            return;
+        };
+        for _ in 0..100 {
+            if connection
+                .get_window_attributes(window_id)
+                .ok()
+                .and_then(|reply| reply.reply().ok())
+                .is_some_and(|attributes| {
+                    attributes.map_state == x11rb::protocol::xproto::MapState::VIEWABLE
+                })
+            {
+                // Let the window manager finish handling the MapRequest before
+                // sending the final position request.
+                executor.timer(Duration::from_millis(100)).await;
+                let result = match connection.configure_window(
+                    window_id,
+                    &x11rb::protocol::xproto::ConfigureWindowAux::new().x(x).y(y),
+                ) {
+                    Ok(request) => request.check().map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                if let Err(error) = result {
+                    log::warn!("Could not position the About window on X11: {error}");
+                }
+                return;
+            }
+            executor.timer(Duration::from_millis(20)).await;
+        }
+    })
 }
 
 /// Re-reads the language of an open About window.
@@ -230,10 +293,18 @@ pub struct AboutWindow {
     loading_os: Option<Task<()>>,
     /// Whether the button reads "Copied".
     copied: bool,
+    /// Applies the requested X11 position after the window manager maps About.
+    _positioning: Option<Task<()>>,
 }
 
 impl AboutWindow {
-    fn new(info: BuildInfo, i18n: Localizer, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        info: BuildInfo,
+        i18n: Localizer,
+        positioning: Option<Task<()>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         // Moving the mouse alone redraws nothing, so the window asks for it to
@@ -256,6 +327,7 @@ impl AboutWindow {
             copying: None,
             loading_os: None,
             copied: false,
+            _positioning: positioning,
         };
         let os = cx.background_spawn(async { system_info::os_version() });
         this.loading_os = Some(cx.spawn(async move |this, cx| {
@@ -634,7 +706,8 @@ mod tests {
             crate::rebind_shortcuts(cx);
         });
         let i18n = Localizer::new(Language::Japanese);
-        let (view, cx) = cx.add_window_view(|window, cx| AboutWindow::new(build, i18n, window, cx));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| AboutWindow::new(build, i18n, None, window, cx));
         cx.run_until_parked();
         (view, cx)
     }
