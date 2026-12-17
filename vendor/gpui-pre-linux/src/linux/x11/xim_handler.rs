@@ -322,6 +322,8 @@ pub struct XimHandler {
     /// `create_ic` was sent and its reply has not come yet.
     pub(crate) creating: bool,
     pub(crate) creating_spare: bool,
+    spare_creation_failed: bool,
+    late_spare_reply: bool,
     /// A window of ours has the keyboard focus.
     focused: bool,
     /// The window the server has as `FocusWindow` of the input context.
@@ -354,6 +356,8 @@ impl XimHandler {
             ready: false,
             creating: false,
             creating_spare: false,
+            spare_creation_failed: false,
+            late_spare_reply: false,
             focused: false,
             focus_window: Default::default(),
         }
@@ -474,7 +478,11 @@ impl XimHandler {
     }
 
     fn create_spare_ic<C: Client>(&mut self, client: &mut C) -> Result<(), ClientError> {
-        if self.creating_spare || self.spare_ic_id.is_some() || !self.connected {
+        if self.creating_spare
+            || self.spare_creation_failed
+            || self.spare_ic_id.is_some()
+            || !self.connected
+        {
             return Ok(());
         }
         let attributes = self.create_ic_attributes(client, None);
@@ -490,6 +498,30 @@ impl XimHandler {
         client: &mut C,
     ) -> Result<(), ClientError> {
         self.create_spare_ic(client)
+    }
+
+    pub(crate) fn expire_stalled_spare(&mut self, now: std::time::Instant) -> bool {
+        let Some(since) = self.waiting_since else {
+            return false;
+        };
+        if !self.creating_spare
+            || now.saturating_duration_since(since) < Self::ANSWER_TIMEOUT
+        {
+            return false;
+        }
+        self.creating_spare = false;
+        self.spare_creation_failed = true;
+        self.late_spare_reply = true;
+        self.waiting_since = None;
+        true
+    }
+
+    pub(crate) fn spare_creation_failed(&self) -> bool {
+        self.spare_creation_failed
+    }
+
+    pub(crate) fn has_spare_input_context(&self) -> bool {
+        self.spare_ic_id.is_some()
     }
 
     /// Keeps only the current field snapshot until XIM starts a composition.
@@ -627,6 +659,15 @@ impl XimHandler {
         Ok(())
     }
 
+    pub(crate) fn has_context_for_target(&self, target: &XimInputTarget) -> bool {
+        let field = InputField::from(target);
+        self.input_contexts
+            .get(&self.ic_id)
+            .is_some_and(|state| state.field == Some(field) || state.field.is_none())
+            || self.field_contexts.contains_key(&field)
+            || self.spare_ic_id.is_some()
+    }
+
     fn evict_old_field_contexts<C: Client>(
         &mut self,
         client: &mut C,
@@ -681,6 +722,21 @@ impl XimHandler {
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn refuse_spare_creation(
+        &mut self,
+        error: &ClientError,
+    ) -> Option<xim::ErrorCode> {
+        if !self.creating_spare {
+            return None;
+        }
+        let code = self.refused_creation(error)?;
+        self.creating_spare = false;
+        self.spare_creation_failed = true;
+        self.late_spare_reply = false;
+        self.waiting_since = None;
+        Some(code)
     }
 
     /// The keyboard focus left our windows: `RESET_IC` when a composition is
@@ -781,6 +837,15 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         _input_method_id: u16,
         input_context_id: u16,
     ) -> Result<(), ClientError> {
+        if self.late_spare_reply {
+            self.late_spare_reply = false;
+            self.spare_creation_failed = false;
+            self.spare_ic_id = Some(input_context_id);
+            self.input_contexts
+                .insert(input_context_id, InputContextState::default());
+            self.waiting_since = None;
+            return Ok(());
+        }
         if self.creating_spare {
             self.creating_spare = false;
             self.waiting_since = None;
@@ -1962,6 +2027,37 @@ mod tests {
         assert!(!handler.connected);
         assert!(handler.creating);
         assert_eq!(handler.ic_id, 0);
+    }
+
+    #[test]
+    fn spare_creation_timeout_keeps_registered_contexts_alive() {
+        let mut handler = XimHandler::new();
+        handler.connected = true;
+        handler.ic_id = 12;
+        handler.creating_spare = true;
+        handler.waiting_since = Some(
+            std::time::Instant::now() - XimHandler::ANSWER_TIMEOUT,
+        );
+        handler.input_contexts.insert(12, InputContextState::default());
+        let now = std::time::Instant::now();
+
+        assert!(handler.expire_stalled_spare(now));
+        assert!(handler.connected);
+        assert_eq!(handler.ic_id, 12);
+        assert!(handler.has_input_context(12));
+        assert!(handler.spare_creation_failed());
+        assert!(!handler.creating_spare);
+
+        ClientHandler::<Recording>::handle_create_ic(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            13,
+        )
+        .unwrap();
+        assert_eq!(handler.spare_ic_id, Some(13));
+        assert_eq!(handler.ic_id, 12);
+        assert!(!handler.spare_creation_failed());
     }
 
     /// A client that only knows the input context attribute ids; the tests

@@ -11,7 +11,7 @@ use gpui_util::ResultExt as _;
 use log::Level;
 use std::{
     cell::{RefCell, RefMut},
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     ops::Deref,
     path::PathBuf,
     rc::{Rc, Weak},
@@ -156,6 +156,13 @@ pub struct Xdnd {
     position: Point<Pixels>,
 }
 
+struct PendingXimEvent {
+    target: super::XimInputTarget,
+    event: Event,
+}
+
+const MAX_PENDING_XIM_EVENTS: usize = 16;
+
 #[derive(Debug)]
 struct PointerDeviceState {
     horizontal: ScrollAxisState,
@@ -214,6 +221,10 @@ pub struct X11ClientState {
     /// A reset had no prepared replacement context. While one is being
     /// created, do not let its IME confirmation Enter submit the draft.
     xim_replacement_pending: bool,
+    /// A small, field-scoped backlog for keys whose field context is being
+    /// created. These are unsent X events, not a key-to-commit correlation
+    /// queue; the context ID routes all later callbacks.
+    pending_xim_events: VecDeque<PendingXimEvent>,
     /// Paces the attempts to connect to XIM again after it was given up.
     xim_reconnect: XimReconnect,
     pub modifiers: Modifiers,
@@ -532,6 +543,7 @@ impl X11Connection {
                 ximc,
                 xim_handler,
                 xim_replacement_pending: false,
+                pending_xim_events: VecDeque::new(),
                 xim_reconnect,
 
                 compose_state,
@@ -775,6 +787,13 @@ impl X11Client {
                     state.xim_reconnect.succeeded();
                     state.xim_replacement_pending = false;
                 }
+                if state
+                    .xim_handler
+                    .as_ref()
+                    .is_some_and(XimHandler::has_spare_input_context)
+                {
+                    state.xim_replacement_pending = false;
+                }
                 drop(state);
 
                 if created_context {
@@ -788,10 +807,11 @@ impl X11Client {
                 match xim_filtered {
                     Ok(handled) => {
                         if handled {
+                            self.flush_pending_xim_events();
                             continue;
                         }
                         if xim_connected {
-                            self.xim_handle_event(event);
+                            self.xim_handle_event(event, None);
                         } else {
                             self.handle_event(event);
                         }
@@ -805,6 +825,7 @@ impl X11Client {
                         }
                     }
                 }
+                self.flush_pending_xim_events();
             }
             self.give_up_stalled_xim();
 
@@ -832,6 +853,20 @@ impl X11Client {
     /// Returns whether it was given up.
     fn handle_xim_error(&self, error: &ClientError) -> bool {
         let mut state = self.0.borrow_mut();
+        let refused_spare = state
+            .xim_handler
+            .as_mut()
+            .and_then(|handler| handler.refuse_spare_creation(error));
+        if let Some(code) = refused_spare {
+            log::warn!("The XIM server refused to replenish an input context: {code:?}");
+            state.xim_replacement_pending = true;
+            let pending = std::mem::take(&mut state.pending_xim_events);
+            drop(state);
+            for pending in pending {
+                self.apply_pending_xim_event_without_ime(pending.target, pending.event);
+            }
+            return false;
+        }
         let preserve_enter_guard = should_preserve_enter_guard(
             state.composing,
             state
@@ -869,6 +904,19 @@ impl X11Client {
     /// connection took restarts the limit (`XimHandler::heard_from_server`).
     fn give_up_stalled_xim(&self) {
         let mut state = self.0.borrow_mut();
+        let spare_timed_out = state
+            .xim_handler
+            .as_mut()
+            .is_some_and(|handler| handler.expire_stalled_spare(Instant::now()));
+        if spare_timed_out {
+            state.xim_replacement_pending = true;
+            let pending = std::mem::take(&mut state.pending_xim_events);
+            drop(state);
+            for pending in pending {
+                self.apply_pending_xim_event_without_ime(pending.target, pending.event);
+            }
+            return;
+        }
         let preserve_enter_guard = should_preserve_enter_guard(
             state.composing,
             state
@@ -910,6 +958,80 @@ impl X11Client {
         }
     }
 
+    fn queue_pending_xim_event(&self, target: super::XimInputTarget, event: Event) {
+        let should_prepare = {
+            let mut state = self.0.borrow_mut();
+            if state
+                .xim_handler
+                .as_ref()
+                .is_some_and(XimHandler::spare_creation_failed)
+            {
+                drop(state);
+                self.apply_pending_xim_event_without_ime(target, event);
+                return;
+            }
+            if state.pending_xim_events.len() == MAX_PENDING_XIM_EVENTS {
+                drop(state);
+                self.apply_pending_xim_event_without_ime(target, event);
+                return;
+            }
+            state
+                .pending_xim_events
+                .push_back(PendingXimEvent { target, event });
+            state
+                .xim_handler
+                .as_ref()
+                .is_some_and(|handler| !handler.creating_spare)
+        };
+        if should_prepare {
+            self.prepare_spare_xim_context();
+        }
+    }
+
+    fn flush_pending_xim_events(&self) {
+        loop {
+            let next_target = {
+                let state = self.0.borrow();
+                let Some(pending) = state.pending_xim_events.front() else {
+                    return;
+                };
+                let Some(handler) = state.xim_handler.as_ref() else {
+                    return;
+                };
+                if !handler.has_context_for_target(&pending.target) {
+                    return;
+                }
+                pending.target.clone()
+            };
+            let pending = self.0.borrow_mut().pending_xim_events.pop_front();
+            let Some(pending) = pending else {
+                return;
+            };
+            self.xim_handle_event(pending.event, Some(next_target));
+        }
+    }
+
+    fn apply_pending_xim_event_without_ime(
+        &self,
+        target: super::XimInputTarget,
+        event: Event,
+    ) {
+        let Event::KeyPress(key) = event else {
+            return;
+        };
+        let state = self.0.borrow();
+        let modifiers = modifiers_from_state(key.state);
+        let xkb = xkb_state_for_key_event(&state.xkb, key.state);
+        let keystroke = keystroke_from_xkb(&xkb, modifiers, key.detail.into());
+        drop(state);
+        if keystroke.key.eq_ignore_ascii_case("enter") {
+            return;
+        }
+        if let Some(window) = self.get_window(target.window) {
+            window.handle_ime_forwarded_key(&target, keystroke);
+        }
+    }
+
     fn xim_given_up(&self) {
         let mut state = self.0.borrow_mut();
         // The next `FocusIn` connects again, once this wait is over (#1358).
@@ -919,9 +1041,13 @@ impl X11Client {
             wait.as_secs()
         );
         let focused_window = state.keyboard_focused_window;
+        let pending = std::mem::take(&mut state.pending_xim_events);
         drop(state);
         if let Some(window) = focused_window.and_then(|window| self.get_window(window)) {
             window.handle_ime_unmark();
+        }
+        for pending in pending {
+            self.apply_pending_xim_event_without_ime(pending.target, pending.event);
         }
     }
 
@@ -1653,13 +1779,30 @@ impl X11Client {
                     .xim_handler
                     .as_ref()
                     .is_some_and(|handler| handler.is_current_input_context(ic_id));
+                let target_window = target
+                    .as_ref()
+                    .and_then(|target| self.get_window(target.window));
                 let target_is_focused = target.as_ref().is_none_or(|target| {
-                    self.get_window(target.window)
+                    target_window
+                        .as_ref()
                         .and_then(|window| window.ime_input_target(target.window))
-                        .is_some_and(|focused| target.same_field(&focused))
+                        .is_some_and(|focused| {
+                            target.same_field(&focused)
+                                && target_window.as_ref().is_some_and(|window| {
+                                    window.ime_target_selection_is_current(target, &focused)
+                                })
+                        })
                 });
                 if target_is_focused && (is_current || target.is_some()) {
+                    let forwarded_target = target.clone();
+                    let records_key = matches!(event, Event::KeyPress(_));
                     self.handle_event(event);
+                    if records_key
+                        && let (Some(target), Some(window)) =
+                            (forwarded_target.as_ref(), target_window.as_ref())
+                    {
+                        window.record_forwarded_key_selection(target);
+                    }
                 } else if let (Some(target), Event::KeyPress(key)) = (target, event)
                     && let Some(window) = self.get_window(target.window)
                 {
@@ -1714,7 +1857,11 @@ impl X11Client {
             .is_some_and(|handler| handler.connected && handler.has_input_context(ic_id))
     }
 
-    fn xim_handle_event(&self, event: Event) -> Option<()> {
+    fn xim_handle_event(
+        &self,
+        event: Event,
+        target_override: Option<super::XimInputTarget>,
+    ) -> Option<()> {
         match event {
             Event::KeyPress(key) | Event::KeyRelease(key) => {
                 let mut state = self.0.borrow_mut();
@@ -1728,9 +1875,23 @@ impl X11Client {
                 let (mut ximc, mut xim_handler) = state.take_xim()?;
                 drop(state);
                 xim_handler.window = key.event;
-                let field_target = self
-                    .get_window(key.event)
-                    .and_then(|window| window.ime_input_focus(key.event));
+                let field_target = target_override.clone().or_else(|| {
+                    self.get_window(key.event)
+                        .and_then(|window| window.ime_input_focus(key.event))
+                });
+                if let Some(target) = field_target.as_ref()
+                    && !xim_handler.has_context_for_target(target)
+                {
+                    let pending_target = self
+                        .get_window(target.window)
+                        .and_then(|window| window.ime_input_target(target.window))
+                        .unwrap_or_else(|| target.clone());
+                    let mut state = self.0.borrow_mut();
+                    state.restore_xim(ximc, xim_handler);
+                    drop(state);
+                    self.queue_pending_xim_event(pending_target, event);
+                    return Some(());
+                }
                 if let Some(target) = field_target
                     && let Err(error) = xim_handler.select_input_context(&mut ximc, target.clone())
                 {
@@ -1758,9 +1919,10 @@ impl X11Client {
                         window.clear_last_ime_range();
                     }
                     if !caret_navigation && xim_handler.needs_input_target() {
-                        let target = self
-                            .get_window(key.event)
-                            .and_then(|window| window.ime_input_target(key.event));
+                        let target = target_override.or_else(|| {
+                            self.get_window(key.event)
+                                .and_then(|window| window.ime_input_target(key.event))
+                        });
                         xim_handler.record_input_target(target);
                     }
                 }

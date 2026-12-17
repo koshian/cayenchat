@@ -1341,6 +1341,42 @@ impl X11WindowStatePtr {
         self.clear_ime_range_for(target);
     }
 
+    pub(crate) fn ime_target_selection_is_current(
+        &self,
+        target: &XimInputTarget,
+        current: &XimInputTarget,
+    ) -> bool {
+        if target.selection == current.selection {
+            return true;
+        }
+        self.state
+            .borrow()
+            .last_ime_ranges
+            .iter()
+            .find(|previous| previous.focus_id == target.focus_id)
+            .is_some_and(|previous| forwarded_selection_matches(previous, target, current))
+    }
+
+    pub(crate) fn record_forwarded_key_selection(&self, target: &XimInputTarget) {
+        let Some(original_selection) = target.selection.clone() else {
+            return;
+        };
+        let mut resulting_selection = None;
+        self.with_ime_input_handler(Some(target), |input_handler| {
+            resulting_selection = input_handler
+                .selected_text_range(true)
+                .map(|selection| selection.range);
+        });
+        if let Some(resulting_selection) = resulting_selection {
+            self.remember_ime_range(
+                target.clone(),
+                original_selection,
+                resulting_selection,
+                true,
+            );
+        }
+    }
+
     pub fn handle_ime_preedit(&self, text: String, selected: Option<std::ops::Range<usize>>) {
         self.handle_ime_preedit_for(None, text, selected, false);
     }
@@ -1627,13 +1663,31 @@ fn replacement_range_for_target(
     })
 }
 
+fn forwarded_selection_matches(
+    previous: &LastImeRange,
+    target: &XimInputTarget,
+    current: &XimInputTarget,
+) -> bool {
+    if !previous.committed
+        || previous.focus_id != target.focus_id
+        || target.selection.as_ref() != Some(&previous.selection)
+    {
+        return false;
+    }
+    let expected = previous.range.end..previous.range.end;
+    current.selection.as_ref() == Some(&expected)
+}
+
 fn clear_ime_range(ranges: &mut VecDeque<LastImeRange>, focus_id: FocusId) {
     ranges.retain(|previous| previous.focus_id != focus_id);
 }
 
 #[cfg(test)]
 mod delayed_ime_range_tests {
-    use super::{LastImeRange, XimInputTarget, clear_ime_range, replacement_range_for_target};
+    use super::{
+        LastImeRange, XimInputTarget, clear_ime_range, forwarded_selection_matches,
+        replacement_range_for_target,
+    };
 
     fn target(selection: std::ops::Range<usize>) -> XimInputTarget {
         XimInputTarget {
@@ -1720,6 +1774,34 @@ mod delayed_ime_range_tests {
             .unwrap_or(selection);
         text.replace_range(replacement, "い");
         assert_eq!(text, "いTAIL");
+    }
+
+    #[test]
+    fn returned_keys_follow_the_caret_the_previous_key_moved_to() {
+        let captured = target(4..4);
+        let current = target(5..5);
+        let previous = LastImeRange {
+            focus_id: captured.focus_id,
+            selection: 4..4,
+            range: 4..5,
+            committed: true,
+        };
+
+        assert!(forwarded_selection_matches(&previous, &captured, &current));
+    }
+
+    #[test]
+    fn returned_keys_do_not_replace_a_later_explicit_selection() {
+        let captured = target(4..4);
+        let selected = target(0..4);
+        let previous = LastImeRange {
+            focus_id: captured.focus_id,
+            selection: 4..4,
+            range: 4..5,
+            committed: true,
+        };
+
+        assert!(!forwarded_selection_matches(&previous, &captured, &selected));
     }
 }
 
