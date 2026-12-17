@@ -132,7 +132,14 @@ anything and are never merged then (only an identical name is the same
 conversation); `set_name_rule` decides which one the index reaches. Channels
 the mapping keeps apart stay separate conversations with their own logs,
 rosters and send target; where names fold alike, the first conversation keeps
-the index entry. The saved tree order and rank are still ASCII-folded (earlier
+the folded index entry. Channel activity uses that folded index for the screen
+line, and its file-log effect keeps the channel spelling received from the
+server. When our own PART clears a joined row, `parted_channel` chooses the
+joined conversation (an exact announced spelling wins; otherwise only a
+unique folded match is used). The app receives the departure and its activity
+as one event, so the activity is appended to that row before other server
+events can interleave.
+The saved tree order and rank are still ASCII-folded (earlier
 behaviour, unchanged). `irc-core`'s `text::same_nickname`, `nickname_key` and `mention_ranges`
 take a `NameRule` (or a `CaseMapping`, which converts into one).
 
@@ -1503,7 +1510,9 @@ selected one, and only on a registered server: a channel not joined is joined
 at once (with its saved key), a joined one opens the "Leave #channel?" question
 (`part_dialog`), and a private conversation, an unregistered server, a JOIN
 still unanswered, a PART still unanswered (up to 10 s) or the question already
-open does nothing. The question names the server and channel, starts with
+open does nothing. A PART response clears its wait immediately, including our
+own PART response, so the row can be double-clicked to rejoin at once. The
+question names the server and channel, starts with
 focus on Cancel, and has a reason field that starts empty and shows the
 connection's part message (or "No reason") as its placeholder. Cancel, Escape
 or closing sends nothing. Leaving calls `Connection::part_channel(channel,

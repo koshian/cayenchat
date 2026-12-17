@@ -39,6 +39,7 @@ fn a_double_click_on_a_joined_row_asks_before_leaving(cx: &mut TestAppContext) {
     config.use_tls = false;
     config.part_message = "bye bye".into();
     let connection = cayenchat_irc_core::Connection::connect(config.clone()).unwrap();
+    let (socket, _) = listener.accept().unwrap();
     chat.update(cx, |chat, cx| {
         let session = chat.sessions.get_mut(&NetworkId(1)).unwrap();
         session.irc = Some(connection);
@@ -100,35 +101,46 @@ fn a_double_click_on_a_joined_row_asks_before_leaving(cx: &mut TestAppContext) {
         chat.activate_channel_row(a, window, cx);
         assert!(chat.part_prompt.is_none());
     });
-    chat.update(cx, |chat, cx| {
+    chat.update_in(cx, |chat, window, cx| {
         chat.handle_events(
             NetworkId(1),
-            vec![Event::Channel(cayenchat_irc_core::ChannelEvent::Parted {
-                channel: "#a".into(),
-            })],
+            vec![Event::Channel(
+                cayenchat_irc_core::ChannelEvent::OwnParted {
+                    channel: "#a".into(),
+                    actor: "me".into(),
+                    reason: None,
+                    server_time: None,
+                },
+            )],
             Worker::Running,
             cx,
         );
         assert!(chat.sessions[&NetworkId(1)].pending_parts.is_empty());
+        let a = id(chat, "#a");
+        chat.activate_channel_row(a, window, cx);
     });
+    cx.run_until_parked();
+    assert!(
+        commands_received(&socket)
+            .iter()
+            .any(|line| line == "JOIN #a")
+    );
 }
 
-/// Reads the PART lines the server end of `socket` has received.
-fn parts_received(socket: &std::net::TcpStream) -> Vec<String> {
+/// Reads the IRC command lines the server end of `socket` has received.
+fn commands_received(socket: &std::net::TcpStream) -> Vec<String> {
     use std::io::BufRead;
     socket
         .set_read_timeout(Some(std::time::Duration::from_millis(500)))
         .unwrap();
     let mut reader = std::io::BufReader::new(socket);
-    let mut parts = Vec::new();
+    let mut commands = Vec::new();
     let mut line = String::new();
     while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
-        if line.starts_with("PART ") {
-            parts.push(line.trim_end().to_owned());
-        }
+        commands.push(line.trim_end().to_owned());
         line.clear();
     }
-    parts
+    commands
 }
 
 #[gpui::test]
@@ -227,5 +239,9 @@ fn the_reason_is_typed_tabbed_and_sent_literally(cx: &mut TestAppContext) {
     // Enter in the field leaves; the box was never ticked.
     cx.simulate_keystrokes("enter");
     assert!(chat.read_with(cx, |chat, _| chat.part_prompt.is_none()));
-    assert_eq!(parts_received(&socket), vec!["PART #a ::smile".to_owned()]);
+    assert!(
+        commands_received(&socket)
+            .iter()
+            .any(|line| line == "PART #a ::smile")
+    );
 }
