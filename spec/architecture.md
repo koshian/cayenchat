@@ -132,7 +132,10 @@ anything and are never merged then (only an identical name is the same
 conversation); `set_name_rule` decides which one the index reaches. Channels
 the mapping keeps apart stay separate conversations with their own logs,
 rosters and send target; where names fold alike, the first conversation keeps
-the index entry. The saved tree order and rank are still ASCII-folded (earlier
+the folded index entry. Channel activity uses an exact spelling when that
+conversation exists, so a PART or other activity after a case-mapping change
+is shown in the row named by the server; otherwise it uses the folded index.
+The saved tree order and rank are still ASCII-folded (earlier
 behaviour, unchanged). `irc-core`'s `text::same_nickname`, `nickname_key` and `mention_ranges`
 take a `NameRule` (or a `CaseMapping`, which converts into one).
 

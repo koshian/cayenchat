@@ -142,6 +142,8 @@ pub struct AppState {
     /// an incoming line finds its channel under the network's name rule without
     /// comparing it with every conversation.
     channel_ids: HashMap<(NetworkId, String), ConversationId>,
+    /// Exact channel spellings resolve activity lines after folded keys merge.
+    exact_channel_ids: HashMap<(NetworkId, String), ConversationId>,
     name_rules: HashMap<NetworkId, NameRule>,
     selected: Selection,
     previous_channel: Option<ConversationId>,
@@ -332,6 +334,7 @@ impl AppState {
             networks: Vec::new(),
             conversations: Vec::new(),
             channel_ids: HashMap::new(),
+            exact_channel_ids: HashMap::new(),
             name_rules: HashMap::new(),
             selected: networks
                 .first()
@@ -483,6 +486,8 @@ impl AppState {
         self.conversations
             .retain(|channel| channel.network != network);
         self.channel_ids.retain(|(owner, _), _| *owner != network);
+        self.exact_channel_ids
+            .retain(|(owner, _), _| *owner != network);
         self.attention.retain(|(id, _)| !removed.contains(id));
         for id in &removed {
             self.duplicates.remove(id);
@@ -877,6 +882,15 @@ impl AppState {
         self.channel_ids.get(&key).copied()
     }
 
+    /// Resolves a channel activity to the exact row named by the server when
+    /// that row exists, falling back to the network's current name rule.
+    pub fn channel_activity_id(&self, network: NetworkId, name: &str) -> Option<ConversationId> {
+        self.exact_channel_ids
+            .get(&(network, name.to_owned()))
+            .copied()
+            .or_else(|| self.channel_id(network, name))
+    }
+
     /// The private conversation with `peer_key` on `network`.
     pub fn private_id(&self, network: NetworkId, peer_key: &str) -> Option<ConversationId> {
         self.conversations
@@ -979,6 +993,7 @@ impl AppState {
         // Another channel of the same folded name (configured before the
         // server's case mapping was known) takes the index over.
         self.channel_ids.retain(|_, channel| *channel != id);
+        self.exact_channel_ids.retain(|_, channel| *channel != id);
         let mapping = self.name_rule(network);
         for channel in &self.conversations {
             if channel.network == network && channel.kind == ConversationKind::Channel {
@@ -1120,6 +1135,9 @@ impl AppState {
         if !private {
             let key = (network, self.name_rule(network).fold(name));
             self.channel_ids.entry(key).or_insert(id);
+            self.exact_channel_ids
+                .entry((network, name.to_owned()))
+                .or_insert(id);
         }
         let index = self
             .conversations
@@ -1396,7 +1414,7 @@ impl AppState {
         text: String,
         meta: MessageMeta,
     ) {
-        if let Some(id) = self.channel_id(network, name) {
+        if let Some(id) = self.channel_activity_id(network, name) {
             self.append_to_conversation(id, new_message(String::new(), text, Line::Activity, meta));
         }
     }
@@ -1410,7 +1428,7 @@ impl AppState {
         text: String,
         meta: MessageMeta,
     ) {
-        if let Some(id) = self.channel_id(network, name) {
+        if let Some(id) = self.channel_activity_id(network, name) {
             self.append_to_conversation(id, new_message(String::new(), text, Line::Alert, meta));
         }
     }

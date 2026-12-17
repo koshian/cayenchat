@@ -581,7 +581,7 @@ impl AppState {
                 meta,
                 log,
             } => {
-                if self.channel_id(network, &channel).is_some() {
+                if self.channel_activity_id(network, &channel).is_some() {
                     let time = meta.server_time;
                     effects.extend(log.into_iter().map(|entry| {
                         Effect::Log(LogLine {

@@ -132,6 +132,54 @@ fn part_after_casemapping_change_clears_the_exact_channel_row() {
 }
 
 #[test]
+fn channel_activity_after_casemapping_change_uses_the_exact_channel_row() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::ASCII,
+    }]);
+    let square = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "#room[")
+        .unwrap()
+        .id;
+    let curly = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "#room{")
+        .unwrap()
+        .id;
+    state.set_name_rule(NET, test_rules::BRACKETS);
+
+    let effects = apply(
+        &mut state,
+        Event::ChannelActivity {
+            channel: "#room{".into(),
+            text: "bob left #room{".into(),
+            level: ActivityLevel::Note,
+            meta: MessageMeta::live(),
+            log: vec![ActivityLog {
+                kind: LogKind::Part,
+                nick: "bob".into(),
+                body: String::new(),
+            }],
+        },
+    );
+
+    assert!(state.conversation(square).unwrap().messages.is_empty());
+    assert_eq!(
+        state.conversation(curly).unwrap().messages[0].text,
+        "bob left #room{"
+    );
+    assert!(matches!(
+        &effects[..],
+        [Effect::Log(line)] if line.conversation == "#room{"
+    ));
+}
+
+#[test]
 fn part_clears_the_only_joined_folded_channel_when_exact_row_is_unjoined() {
     let mut state = AppState::with_networks(vec![NetworkConfig {
         id: NET,
