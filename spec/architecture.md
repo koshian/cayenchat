@@ -72,18 +72,17 @@ it does not depend on a UI or browser transport. Host-specific operations
 (network connection, persistence, credentials, file selection, notifications
 and window/runtime integration) stay in the host layer.
 
-Implementation follows the issue plan: (1) #1597 refines the smallest
-protocol-independent display values as needed and applies them in the desktop
-renderer; (2) #1598 uses those same values and display logic in WebUI. Both
-stages check concrete call sites for initial display and live updates. The
-desktop stage checks the existing `AppState::with_networks` startup and
-`Event`/`AppState::apply` path with focused model/app/UI checks. The WebUI stage
-checks its browser entry and renderer against the current wasm constraints and
-verifies initial and updated display from the same values. A projection is
-not a prerequisite for sharing these types; if the transport needs one, its
-allowlist, bounds, and omission of host/protocol data are specified and
-verified at that transport boundary. Serving, Host/Origin validation and
-authentication are separate work outside #1597 and #1598. The desktop UI
+The desktop and browser work in #1597 and #1598 established the shared
+presentation types. The [chat stream contract](chat-stream.md) (D128)
+defines the next step for #1239. Both frontends consume the same current
+values and changes. The backend adapter assigns conversation IDs. The
+host supplies initial values on subscription and handles resynchronization
+on that same stream. The existing backend events and `AppState::apply`
+describe the current implementation. D128 specifies the migration target.
+
+Verify the transport allowlist, bounds and exclusion of host and protocol
+data at the boundary. Serving, Host/Origin validation and authentication
+remain separate from the presentation model. The desktop UI
 dependency graph enables the multithreaded web feature through GPUI Kit, which
 requires an unavailable stable-wasm atomic-wait feature. The minimal WebUI
 uses a separate, single-threaded browser entry without the Kit dependency; see
