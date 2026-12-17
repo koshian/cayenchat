@@ -2999,10 +2999,12 @@ moves focus to the draft and types the character there (#289), so input is never
 accepted by a pane that cannot hold it. Keys with Ctrl/Alt/Super keep their
 meaning (Ctrl+C copies the selection). The log has no key handler for text:
 plain characters and IME composition both reach the window as input-method
-calls, so each of these panes registers an input handler (`EntityInputHandler` on
-`ChatWindow`) that stands in for the selected draft. It forwards every call
-(queries, replace, mark, unmark, candidate position) to the draft, so ranges and
-the composition state are the draft's, and moves focus there when text changes.
+calls. When a pane has focus, `DraftInput` registers a `PaneInput` bound to
+the selected editor at paint time. It holds a weak reference to the draft
+owner and checks the editor's identity. A late commit can reach the original
+draft after a selection change, but cannot edit a replacement with the same
+selection key. Only an edit from the still-focused pane to the still-selected draft
+moves focus. The editor owns selection, marked text and composition.
 The candidate window position is computed from the draft's own painted bounds,
 not the forwarding pane's.
 Handling characters in a key-down listener is avoided because the platform

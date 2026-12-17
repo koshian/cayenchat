@@ -2,6 +2,7 @@
 //! Editing state for the chat draft inputs.
 
 use super::*;
+use std::ops::Range;
 
 pub(crate) enum DraftInputEvent {
     MultilinePaste(Entity<TextInput>, String),
@@ -16,32 +17,41 @@ pub(crate) struct DraftInput {
 }
 
 impl DraftInput {
+    /// Register the draft as the pane's input method, so the first key still
+    /// goes through the platform IME even when a log selection has focus.
+    pub(crate) fn forward_from(
+        drafts: &Entity<Self>,
+        pane: &FocusHandle,
+    ) -> impl IntoElement + use<> {
+        let drafts = drafts.clone();
+        let pane = pane.clone();
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                if pane.is_focused(window)
+                    && let Some(handler) = PaneInput::new(&drafts, &pane, bounds, cx)
+                {
+                    window.handle_input(&pane, handler, cx);
+                }
+            },
+        )
+        .absolute()
+        .size_full()
+    }
+
     pub(crate) fn new(
         selection: Selection,
-        inputs: HashMap<Selection, Entity<TextInput>>,
+        keys: impl IntoIterator<Item = Selection>,
+        placeholder: &str,
         cx: &mut Context<Self>,
     ) -> Self {
-        for input in inputs.values() {
-            cx.subscribe(input, |_, input, paste: &input::MultilinePaste, cx| {
-                cx.emit(DraftInputEvent::MultilinePaste(
-                    input.clone(),
-                    paste.0.clone(),
-                ));
-            })
-            .detach();
-            cx.subscribe(input, |_, input, paste: &input::ClipboardImagePaste, cx| {
-                cx.emit(DraftInputEvent::ClipboardImagePaste(
-                    input.clone(),
-                    paste.0.clone(),
-                ));
-            })
-            .detach();
-        }
-        Self {
+        let mut draft = Self {
             selection,
-            inputs,
+            inputs: HashMap::new(),
             history: Default::default(),
-        }
+        };
+        draft.ensure_inputs(keys, placeholder, cx);
+        draft
     }
 
     pub(crate) fn input(&self, selection: Selection) -> Option<Entity<TextInput>> {
@@ -166,6 +176,145 @@ impl DraftInput {
 }
 
 impl EventEmitter<DraftInputEvent> for DraftInput {}
+
+/// A pane can outlive the conversation it was displaying. Bind its input
+/// handler to the actual editor at paint time, without keeping a closed draft alive.
+pub(crate) struct PaneInput {
+    drafts: WeakEntity<DraftInput>,
+    selection: Selection,
+    editor_id: EntityId,
+    pane: WeakFocusHandle,
+    bounds: Bounds<Pixels>,
+}
+
+impl PaneInput {
+    pub(crate) fn new(
+        drafts: &Entity<DraftInput>,
+        pane: &FocusHandle,
+        bounds: Bounds<Pixels>,
+        cx: &App,
+    ) -> Option<Self> {
+        let draft = drafts.read(cx);
+        Some(Self {
+            drafts: drafts.downgrade(),
+            selection: draft.selection,
+            editor_id: draft.inputs.get(&draft.selection)?.entity_id(),
+            pane: pane.downgrade(),
+            bounds,
+        })
+    }
+
+    fn editor(
+        &self,
+        cx: &mut App,
+        focus_on_edit: Option<&mut Window>,
+    ) -> Option<ElementInputHandler<TextInput>> {
+        let drafts = self.drafts.upgrade()?;
+        let draft = drafts.read(cx);
+        let input = draft.input(self.selection)?;
+        // A replaced editor can still be alive in the previous frame.
+        if input.entity_id() != self.editor_id {
+            return None;
+        }
+        // A late commit still belongs to its original draft, but must not
+        // move focus back from another field or a different conversation.
+        if let Some(window) = focus_on_edit
+            && draft.selection == self.selection
+            && self
+                .pane
+                .upgrade()
+                .is_some_and(|pane| pane.is_focused(window))
+        {
+            window.focus(&input.focus_handle(cx), cx);
+        }
+        Some(ElementInputHandler::new(self.bounds, input))
+    }
+}
+
+impl InputHandler for PaneInput {
+    fn selected_text_range(
+        &mut self,
+        ignore_disabled: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<UTF16Selection> {
+        self.editor(cx, None)?
+            .selected_text_range(ignore_disabled, window, cx)
+    }
+
+    fn marked_text_range(&mut self, window: &mut Window, cx: &mut App) -> Option<Range<usize>> {
+        self.editor(cx, None)?.marked_text_range(window, cx)
+    }
+
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        actual: &mut Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<String> {
+        self.editor(cx, None)?
+            .text_for_range(range, actual, window, cx)
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some(mut editor) = self.editor(cx, None) {
+            editor.unmark_text(window, cx);
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(mut editor) = self.editor(cx, Some(window)) {
+            editor.replace_text_in_range(range, text, window, cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(mut editor) = self.editor(cx, Some(window)) {
+            editor.replace_and_mark_text_in_range(range, text, selected, window, cx);
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        self.editor(cx, None)?.bounds_for_range(range, window, cx)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<usize> {
+        self.editor(cx, None)?
+            .character_index_for_point(point, window, cx)
+    }
+
+    fn element_bounds(&mut self, _window: &mut Window, _cx: &mut App) -> Option<Bounds<Pixels>> {
+        Some(self.bounds)
+    }
+
+    fn prefers_ime_for_printable_keys(&mut self, _window: &mut Window, _cx: &mut App) -> bool {
+        true
+    }
+}
 
 impl Render for DraftInput {
     fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {

@@ -741,6 +741,10 @@ window drops it if that selection is no longer current, then routes it through
 `app::Command::SendText`. Local and slash commands keep their existing handling
 in the window. Target selection remains an `app::Command` handled by the parent
 state. The input entity has no IRC or network dependency.
+`DraftInput` creates and subscribes to all draft editors through the same
+path at startup and when conversations are added. It also binds input from
+the log, member list and channel tree to the draft shown when the handler
+was registered (D040). The window chooses the panes and the selection.
 The two logs are views with their own state (#1507, `ui` `log_view.rs`):
 `ChannelLog` keeps the scroll positions, the text selection, the URL hover, the
 jump emphasis and the row caches, `CombinedLog` its list and rows. A change of
