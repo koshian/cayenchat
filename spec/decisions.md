@@ -6031,9 +6031,12 @@ the original is never sent instead.
   snapshot has been consumed. When returning to a registered field while the
   active context is an unassigned spare, the registered context is selected
   first and the unassigned context remains available as the spare. Forwarded
-  keys for the currently focused field use normal key handling even when an
-  earlier key has already moved that field's selection; a stale selection is
-  used only when a forwarded key must be applied to a different field.
+  keys for the currently focused field use normal key handling when the
+  current selection is the one advanced by the preceding returned key. If a
+  selection changed explicitly while a key was in flight, that key is applied
+  at its saved selection. The expected selection is derived from the bounded
+  range record written after the returned key is handled; no second caret
+  position is kept.
   XIM has no per-key or caret-position callback ID, so the selection snapshot
   is the narrowest position the client can preserve. A button click during a
   visible composition unmarks the focused input before the click moves its
@@ -6056,14 +6059,14 @@ the original is never sent instead.
   bounded history of eight previous input handlers and eight per-field edit
   ranges for delayed callbacks. The X11 client creates one spare context
   asynchronously and replenishes it after assigning the spare to a new field.
-  No keyboard or pointer event queue is needed. If a new field needs a context
-  while the spare is still being created, XIM is given up and retried on a
-  later focus. During that fallback, ordinary key input is preserved and Enter
-  is consumed until a replacement context is ready, preventing an IME
-  confirmation key from submitting the draft. Losing a spare during its
-  asynchronous refill also preserves this Enter guard through the connection
-  teardown and retry. A refused or stalled creation follows the same
-  connection teardown path (D113, D115).
+  If a field needs a context while that spare is being created, up to 16
+  unsent key events retain their field and selection and are forwarded in
+  order when the context is ready. This is an X event backlog, not a mapping
+  between individual keys and callbacks. If the backlog fills, or spare
+  creation is refused or times out, printable input is applied to its saved
+  field and Enter is consumed. A spare creation failure leaves already
+  registered contexts connected, so delayed input in another field can still
+  complete; a lost connection follows D113 and D115.
 - A small client using the same `zed-xim` and IBus/Mozc confirmed that two input
   contexts receive distinct IDs (`1`, `2`): after moving input to the second
   context, delayed `ResetIcReply`, `PreeditDraw`, `PreeditDone`, and `Commit`

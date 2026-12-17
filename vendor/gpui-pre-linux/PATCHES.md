@@ -103,8 +103,10 @@ the focused field, avoiding a second context creation for that first key.
 When returning to an already registered field while the active context is an
 unassigned spare, the existing field context is selected first and the spare
 is retained. Forwarded keys for the currently focused field use normal key
-handling even if an earlier key has moved its selection; stale selection
-snapshots are used only to apply callbacks to another field.
+handling when the current selection reflects the preceding returned key. If a
+selection changed explicitly while a key was in flight, that key is applied at
+its saved selection. The expected selection comes from the bounded edit range
+record written after a returned key; the window does not keep a second caret.
 Callbacks from the replaced context are ignored; commits
 from the replacement are accepted immediately, including standalone commits
 without `PreeditStart`. If a click arrives before the first delayed
@@ -119,14 +121,15 @@ empty draw; if the next `PreeditStart` arrives first, it confirms
 keys and clicks clear saved ranges, even when navigation returns to the same
 numeric offset. Forwarded text keys from a non-current context are applied to
 that context's input handler. The X11 window retains up to eight previous input handlers and
-eight per-field edit ranges. Keyboard and pointer events are never held for
-context creation, avoiding a local replay queue. If another field needs a
-context before the spare is ready, or creation is refused or times out, XIM is
-given up and retried on a later focus; ordinary key input continues and Enter
-is consumed until a context is ready so an IME confirmation does not submit the
-draft. A timeout during asynchronous spare refill also keeps the Enter guard
-set through reconnection. Scroll events do not switch contexts because they
-do not move input focus.
+eight per-field edit ranges. If another field needs a context before the spare
+is ready, up to 16 unsent key events keep their field and selection and are
+forwarded in order when a context becomes available. This bounded X event
+backlog does not pair keys with callbacks. If it fills, or spare creation is
+refused or times out, printable input is applied to the saved field and Enter
+is consumed. A spare creation failure leaves registered field contexts alive
+so their delayed callbacks can complete; a lost connection follows D113 and
+D115. Scroll events do not switch contexts because they do not move input
+focus.
 
 A small XIM client using the same `zed-xim` with IBus/Mozc observed separate
 IDs (`1`, `2`) for two input contexts. After switching to the second, delayed
