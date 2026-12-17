@@ -5016,8 +5016,11 @@ the app (D098); the command and any helper only hand text over.
   than 100 bytes, which does not fit a socket address (`SUN_LEN`),
   `/tmp/CayenChat-<uid>/translate-<hash>.sock`, or `translate-test.sock` in a
   test build so that the two stay apart, #1533; the normal-build hash keeps
-  different long runtime paths apart, a directory held to the same owner
-  checks, #1196), and
+  different long runtime paths apart. Before choosing the socket name, the
+  existing part of the runtime or data directory is resolved, so symlinks and
+  `.` spellings of one directory share a name; a not-yet-created data directory
+  resolves from its existing ancestor and keeps the same name when created.
+  The socket directory is held to the same owner checks, #1196), and
   `\\.\pipe\CayenChat-translate` on Windows, to which the transport appends
   `-<the user's SID>`. Never TCP, never the network.
 - **Owner only.** The socket's directory is made mode 0700 and must belong to

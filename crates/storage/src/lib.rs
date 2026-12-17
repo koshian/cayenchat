@@ -2875,15 +2875,14 @@ pub fn translation_ipc_path() -> Result<PathBuf, String> {
     #[cfg(not(windows))]
     {
         #[cfg(feature = "test-build")]
-        let path = test_build_directory()?.join("ipc").join("translate.sock");
+        let base = test_build_directory()?;
         #[cfg(not(feature = "test-build"))]
-        let path = {
-            let base = dirs::runtime_dir()
+        let base = {
+            dirs::runtime_dir()
                 .or_else(dirs::data_dir)
-                .ok_or("Could not find the user runtime or data directory.")?;
-            base.join("CayenChat").join("ipc").join("translate.sock")
+                .ok_or("Could not find the user runtime or data directory.")?
         };
-        Ok(short_socket_path(path))
+        translation_socket_path(base)
     }
 }
 
@@ -2915,9 +2914,56 @@ fn short_socket_path(path: PathBuf) -> PathBuf {
     PathBuf::from(format!("/tmp/CayenChat-{uid}")).join(name)
 }
 
+#[cfg(not(windows))]
+fn translation_socket_path(base: PathBuf) -> Result<PathBuf, String> {
+    let base = canonicalize_directory(base)?;
+    #[cfg(feature = "test-build")]
+    let path = base.join("ipc").join("translate.sock");
+    #[cfg(not(feature = "test-build"))]
+    let path = base.join("CayenChat").join("ipc").join("translate.sock");
+    Ok(short_socket_path(path))
+}
+
+/// Resolve symlinks in the existing part of `path` while keeping a stable
+/// result when the final data directory has not been created yet.
+#[cfg(not(windows))]
+fn canonicalize_directory(mut path: PathBuf) -> Result<PathBuf, String> {
+    let mut missing = Vec::new();
+    loop {
+        match std::fs::canonicalize(&path) {
+            Ok(mut resolved) => {
+                for component in missing.iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = path.file_name() else {
+                    return Err(format!(
+                        "Could not resolve translation socket directory: {error}"
+                    ));
+                };
+                missing.push(name.to_os_string());
+                if !path.pop() {
+                    return Err(format!(
+                        "Could not resolve translation socket directory: {error}"
+                    ));
+                }
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Could not resolve translation socket directory: {error}"
+                ));
+            }
+        }
+    }
+}
+
 #[cfg(all(test, not(windows)))]
 mod short_socket_path_tests {
     use super::*;
+    #[cfg(not(feature = "test-build"))]
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn a_path_that_fits_is_kept() {
@@ -2958,6 +3004,38 @@ mod short_socket_path_tests {
         };
         assert_ne!(socket("a"), socket("b"));
         assert_eq!(socket("a"), socket("a"));
+    }
+
+    #[cfg(not(feature = "test-build"))]
+    #[test]
+    fn long_paths_for_the_same_directory_spelling_resolve_to_one_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("runtime").join("r".repeat(80));
+        std::fs::create_dir_all(&directory).unwrap();
+        let alias = root.path().join("runtime-link");
+        symlink(root.path().join("runtime"), &alias).unwrap();
+
+        let real = translation_socket_path(directory.clone()).unwrap();
+        let symlinked = translation_socket_path(alias.join("./").join("r".repeat(80))).unwrap();
+        let dotted =
+            translation_socket_path(root.path().join("runtime").join(".").join("r".repeat(80)))
+                .unwrap();
+
+        assert_eq!(real, symlinked);
+        assert_eq!(real, dotted);
+    }
+
+    #[cfg(not(feature = "test-build"))]
+    #[test]
+    fn an_uncreated_data_directory_keeps_its_socket_path_after_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("d".repeat(80)).join("new").join("data");
+        let before = translation_socket_path(directory.clone()).unwrap();
+
+        std::fs::create_dir_all(&directory).unwrap();
+        let after = translation_socket_path(directory).unwrap();
+
+        assert_eq!(before, after);
     }
 
     /// Run with and without `test-build`, this keeps the two apart.
