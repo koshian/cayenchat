@@ -1741,6 +1741,14 @@ medians of 1,729, 252 and 1,648 µs respectively, the event-batch change is
 1.3%; its run range overlaps the previous runs. This channel-focused test does
 not exercise private-message routing.
 
+After applying JOIN state and outgoing acceptance by the resolved ID, and
+keeping unrouteable messages in the server log, three more runs measured
+event-batch medians of 1,722, 1,762 and 1,725 µs (median 1,725 µs). The range
+overlaps the preceding 1,734–1,779 µs runs. Typing measured 255, 277 and 244 µs;
+channel switching measured 1,740, 1,697 and 1,711 µs. These remain within the
+variation of the earlier runs. The benchmark is channel focused and does not
+measure DM routing or the paste confirmation dialog.
+
 ## GPUI 0.3 migration, PR 1 (2026-11-19, #1081)
 
 Release build, headless `perf_baseline_short_urls` (`cargo test --release
