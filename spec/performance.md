@@ -1749,6 +1749,14 @@ channel switching measured 1,740, 1,697 and 1,711 µs. These remain within the
 variation of the earlier runs. The benchmark is channel focused and does not
 measure DM routing or the paste confirmation dialog.
 
+After routing JOIN-selected channel state updates and alternate-spelling send
+acceptance through the adapter ID, three release runs measured event-batch
+medians of 1,878, 1,865 and 1,775 µs (median 1,865 µs). The range is above the
+previous three-run range; this benchmark exercises AppState message batches,
+not the new adapter channel-state routing itself, so it does not attribute that
+difference to this change. Typing medians were 257, 245 and 274 µs and channel
+switch medians were 1,859, 1,832 and 1,745 µs; these show run-to-run variation.
+
 ## GPUI 0.3 migration, PR 1 (2026-11-19, #1081)
 
 Release build, headless `perf_baseline_short_urls` (`cargo test --release

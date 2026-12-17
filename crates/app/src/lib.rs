@@ -933,6 +933,12 @@ impl AppState {
         self.channel_ids.get(&key).copied()
     }
 
+    fn channel_is(&self, network: NetworkId, id: ConversationId) -> bool {
+        self.conversation(id).is_some_and(|conversation| {
+            conversation.network == network && conversation.kind == ConversationKind::Channel
+        })
+    }
+
     /// The private conversation with `peer_key` on `network`.
     pub fn private_id(&self, network: NetworkId, peer_key: &str) -> Option<ConversationId> {
         self.conversations
@@ -1408,7 +1414,18 @@ impl AppState {
     /// [`Conversation::mode_label`]). Ignored for channels that are not
     /// joined, so a late reply cannot revive a left channel's modes.
     pub fn set_channel_mode_label(&mut self, network: NetworkId, name: &str, label: &str) {
-        if let Some(id) = self.channel_id(network, name)
+        if let Some(id) = self.channel_id(network, name) {
+            self.set_channel_mode_label_for(network, id, label);
+        }
+    }
+
+    pub fn set_channel_mode_label_for(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        label: &str,
+    ) {
+        if self.channel_is(network, id)
             && self.active_channels.contains(&id)
             && let Some(channel) = self.conversation_mut(id)
         {
@@ -1436,24 +1453,43 @@ impl AppState {
             joined.next().is_none().then_some(first.id)
         });
         if let Some(id) = id {
-            self.active_channels.remove(&id);
-            // A page asked for while joined is not accepted after leaving,
-            // and a channel left on purpose has nothing to recover.
-            self.remove_older_history(network, id);
-            self.resume_points.remove(&id);
-            if let Some(channel) = self.conversation_mut(id) {
-                if !channel.members.is_empty() {
-                    channel.members.clear();
-                    channel.members_revision = channel.members_revision.wrapping_add(1);
-                }
-                channel.mode_label = None;
-            }
+            self.parted_channel_for(network, id);
         }
         id
     }
 
+    pub fn parted_channel_for(&mut self, network: NetworkId, id: ConversationId) -> bool {
+        if !self.channel_is(network, id) || !self.active_channels.contains(&id) {
+            return false;
+        }
+        self.active_channels.remove(&id);
+        // A page asked for while joined is not accepted after leaving,
+        // and a channel left on purpose has nothing to recover.
+        self.remove_older_history(network, id);
+        self.resume_points.remove(&id);
+        if let Some(channel) = self.conversation_mut(id) {
+            if !channel.members.is_empty() {
+                channel.members.clear();
+                channel.members_revision = channel.members_revision.wrapping_add(1);
+            }
+            channel.mode_label = None;
+        }
+        true
+    }
+
     pub fn set_members(&mut self, network: NetworkId, name: &str, members: Vec<Member>) {
-        if let Some(id) = self.channel_id(network, name)
+        if let Some(id) = self.channel_id(network, name) {
+            self.set_members_for(network, id, members);
+        }
+    }
+
+    pub fn set_members_for(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        members: Vec<Member>,
+    ) {
+        if self.channel_is(network, id)
             && let Some(channel) = self.conversation_mut(id)
         {
             let members = sorted_members(members);
@@ -1464,10 +1500,8 @@ impl AppState {
         }
     }
 
-    /// Another user joined the channel with no role. A member already listed
-    /// stays as it is.
-    pub fn member_joined(&mut self, network: NetworkId, name: &str, nickname: &str) {
-        self.change_members(network, name, |members| {
+    pub fn member_joined_for(&mut self, network: NetworkId, id: ConversationId, nickname: &str) {
+        self.change_members_for(network, id, |members| {
             if member_position(members, nickname).is_none() {
                 insert_member(members, Member::plain(nickname));
                 true
@@ -1477,9 +1511,8 @@ impl AppState {
         });
     }
 
-    /// A member left the channel (PART, KICK or QUIT).
-    pub fn member_left(&mut self, network: NetworkId, name: &str, nickname: &str) {
-        self.change_members(network, name, |members| {
+    pub fn member_left_for(&mut self, network: NetworkId, id: ConversationId, nickname: &str) {
+        self.change_members_for(network, id, |members| {
             if let Some(position) = member_position(members, nickname) {
                 members.remove(position);
                 true
@@ -1489,12 +1522,16 @@ impl AppState {
         });
     }
 
-    /// A member changed nickname; the role is kept.
-    pub fn member_renamed(&mut self, network: NetworkId, name: &str, from: &str, to: &str) {
-        self.change_members(network, name, |members| {
+    pub fn member_renamed_for(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        from: &str,
+        to: &str,
+    ) {
+        self.change_members_for(network, id, |members| {
             if let Some(position) = member_position(members, from) {
                 let mut member = members.remove(position);
-                // A stale entry already called `to` is replaced.
                 if let Some(stale) = member_position(members, to) {
                     members.remove(stale);
                 }
@@ -1507,9 +1544,8 @@ impl AppState {
         });
     }
 
-    /// A listed member's role is now that of `member`.
-    pub fn member_role(&mut self, network: NetworkId, name: &str, member: Member) {
-        self.change_members(network, name, |members| {
+    pub fn member_role_for(&mut self, network: NetworkId, id: ConversationId, member: Member) {
+        self.change_members_for(network, id, |members| {
             if let Some(position) = member_position(members, &member.nickname) {
                 if members[position] == member {
                     return false;
@@ -1523,13 +1559,13 @@ impl AppState {
         });
     }
 
-    fn change_members(
+    fn change_members_for(
         &mut self,
         network: NetworkId,
-        name: &str,
+        id: ConversationId,
         change: impl FnOnce(&mut Vec<Member>) -> bool,
     ) {
-        if let Some(id) = self.channel_id(network, name)
+        if self.channel_is(network, id)
             && let Some(channel) = self.conversation_mut(id)
             && change(&mut channel.members)
         {
@@ -1537,10 +1573,47 @@ impl AppState {
         }
     }
 
+    /// Another user joined the channel with no role. A member already listed
+    /// stays as it is.
+    pub fn member_joined(&mut self, network: NetworkId, name: &str, nickname: &str) {
+        if let Some(id) = self.channel_id(network, name) {
+            self.member_joined_for(network, id, nickname);
+        }
+    }
+
+    /// A member left the channel (PART, KICK or QUIT).
+    pub fn member_left(&mut self, network: NetworkId, name: &str, nickname: &str) {
+        if let Some(id) = self.channel_id(network, name) {
+            self.member_left_for(network, id, nickname);
+        }
+    }
+
+    /// A member changed nickname; the role is kept.
+    pub fn member_renamed(&mut self, network: NetworkId, name: &str, from: &str, to: &str) {
+        if let Some(id) = self.channel_id(network, name) {
+            self.member_renamed_for(network, id, from, to);
+        }
+    }
+
+    /// A listed member's role is now that of `member`.
+    pub fn member_role(&mut self, network: NetworkId, name: &str, member: Member) {
+        if let Some(id) = self.channel_id(network, name) {
+            self.member_role_for(network, id, member);
+        }
+    }
+
     /// Sets the topic of a joined channel (empty clears it). Topics of
     /// channels not in the tree are ignored.
     pub fn set_topic(&mut self, network: NetworkId, name: &str, topic: &str) {
         if let Some(id) = self.channel_id(network, name)
+            && let Some(channel) = self.conversation_mut(id)
+        {
+            channel.topic = display::neutralize_bidi(topic).into_owned();
+        }
+    }
+
+    pub fn set_topic_for(&mut self, network: NetworkId, id: ConversationId, topic: &str) {
+        if self.channel_is(network, id)
             && let Some(channel) = self.conversation_mut(id)
         {
             channel.topic = display::neutralize_bidi(topic).into_owned();

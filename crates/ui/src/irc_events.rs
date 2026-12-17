@@ -19,6 +19,10 @@ use std::collections::{HashMap, HashSet};
 pub(crate) struct ConversationIds {
     next: u32,
     channels: HashMap<(NetworkId, String), Vec<ConversationId>>,
+    /// The channel ID accepted by JOIN for each current IRC destination.
+    /// Unlike the folded conversation index, this tracks which row is active
+    /// when previously distinct configured spellings now compare equal.
+    channel_routes: HashMap<(NetworkId, String), ConversationId>,
     channel_names: HashMap<(NetworkId, ConversationId), String>,
     configured: HashMap<(NetworkId, String), ConversationId>,
     peers: HashMap<(NetworkId, String), Vec<ConversationId>>,
@@ -36,6 +40,7 @@ impl ConversationIds {
         Self {
             next: 1,
             channels: HashMap::new(),
+            channel_routes: HashMap::new(),
             channel_names: HashMap::new(),
             configured: HashMap::new(),
             peers: HashMap::new(),
@@ -50,6 +55,7 @@ impl ConversationIds {
         let mut ids = Self {
             next: state.next_conversation_id_hint(),
             channels: HashMap::new(),
+            channel_routes: HashMap::new(),
             channel_names: HashMap::new(),
             configured: HashMap::new(),
             peers: HashMap::new(),
@@ -129,18 +135,45 @@ impl ConversationIds {
         network: NetworkId,
         name: &str,
     ) -> Option<ConversationId> {
-        let candidates = self
-            .channels
-            .get(&(network, state.name_rule(network).fold(name)))?;
-        candidates
-            .iter()
-            .copied()
-            .find(|id| {
+        let key = state.name_rule(network).fold(name);
+        let candidates = self.channels.get(&(network, key.clone()));
+        if let Some(id) = candidates.and_then(|candidates| {
+            candidates.iter().copied().find(|id| {
                 self.channel_names
                     .get(&(network, *id))
                     .is_some_and(|channel| channel == name)
             })
-            .or_else(|| candidates.iter().copied().min_by_key(|id| id.0))
+        }) {
+            return Some(id);
+        }
+        if let Some(id) = self.channel_routes.get(&(network, key.clone()))
+            && state.conversation(*id).is_some_and(|conversation| {
+                conversation.network == network && conversation.kind == ConversationKind::Channel
+            })
+        {
+            return Some(*id);
+        }
+        let candidates = self.channels.get(&(network, key))?;
+        candidates.iter().copied().min_by_key(|id| id.0)
+    }
+
+    fn channel_destination_id(
+        &self,
+        state: &AppState,
+        network: NetworkId,
+        name: &str,
+    ) -> Option<ConversationId> {
+        let key = state.name_rule(network).fold(name);
+        self.channel_routes
+            .get(&(network, key))
+            .copied()
+            .filter(|id| {
+                state.conversation(*id).is_some_and(|conversation| {
+                    conversation.network == network
+                        && conversation.kind == ConversationKind::Channel
+                })
+            })
+            .or_else(|| self.channel_id(state, network, name))
     }
 
     fn channel_message_event(
@@ -285,13 +318,17 @@ impl ConversationIds {
     }
 
     fn joined_event(
-        &self,
+        &mut self,
         state: &AppState,
         network: NetworkId,
         channel: String,
         replayed: bool,
         line: String,
     ) -> app::Event {
+        if let Some(id) = self.channel_id(state, network, &channel) {
+            self.channel_routes
+                .insert((network, state.name_rule(network).fold(&channel)), id);
+        }
         app::Event::ConversationJoined {
             conversation: self.channel_id(state, network, &channel),
             channel,
@@ -319,7 +356,7 @@ impl ConversationIds {
         };
         let conversation = match place {
             Place::Private => self.peer_id(state, network, &target),
-            Place::Channel => self.channel_id(state, network, &target),
+            Place::Channel => self.channel_destination_id(state, network, &target),
             Place::Elsewhere { .. } => unreachable!(),
         };
         app::Event::ConversationOutgoingAccepted {
@@ -330,6 +367,35 @@ impl ConversationIds {
             text,
             notice,
             action,
+        }
+    }
+
+    fn channel_update_event(
+        &mut self,
+        state: &AppState,
+        network: NetworkId,
+        event: app::Event,
+    ) -> app::Event {
+        let channel = match &event {
+            app::Event::Parted { channel, .. }
+            | app::Event::ChannelModes { channel, .. }
+            | app::Event::Members { channel, .. }
+            | app::Event::MemberJoined { channel, .. }
+            | app::Event::MemberLeft { channel, .. }
+            | app::Event::MemberRenamed { channel, .. }
+            | app::Event::MemberRole { channel, .. }
+            | app::Event::Topic { channel, .. } => channel.clone(),
+            _ => return event,
+        };
+        let conversation = self.channel_id(state, network, &channel);
+        if matches!(event, app::Event::Parted { .. }) {
+            self.channel_routes
+                .remove(&(network, state.name_rule(network).fold(&channel)));
+        }
+        app::Event::ConversationChannelUpdate {
+            conversation,
+            channel,
+            update: Box::new(event),
         }
     }
 
@@ -404,6 +470,7 @@ impl ConversationIds {
             !ids.is_empty()
         });
         self.channel_names.retain(|(_, id), _| !forget(id));
+        self.channel_routes.retain(|_, id| !forget(id));
         self.configured.retain(|_, id| !forget(id));
         self.peers.retain(|_, ids| {
             ids.retain(|id| !forget(id));
@@ -420,6 +487,27 @@ impl ConversationIds {
         network: NetworkId,
         rule: cayenchat_model::names::NameRule,
     ) {
+        let mut routes: Vec<_> = self
+            .channel_routes
+            .iter()
+            .filter_map(|((owner, _), id)| {
+                (*owner == network)
+                    .then(|| {
+                        self.channel_names
+                            .get(&(network, *id))
+                            .map(|name| (name.clone(), *id))
+                    })
+                    .flatten()
+            })
+            .collect();
+        routes.sort_by_key(|(_, id)| id.0);
+        self.channel_routes
+            .retain(|(owner, _), _| *owner != network);
+        for (name, id) in routes {
+            self.channel_routes
+                .entry((network, rule.fold(&name)))
+                .or_insert(id);
+        }
         self.channels.retain(|(owner, _), _| *owner != network);
         for conversation in state.conversations() {
             if conversation.network == network && conversation.kind == ConversationKind::Channel {
@@ -519,6 +607,8 @@ impl ConversationIds {
         match event {
             app::Event::SessionEnded => {
                 self.pending_history.remove(&network);
+                self.channel_routes
+                    .retain(|(owner, _), _| *owner != network);
             }
             app::Event::Joined { channel, .. } => {
                 self.channel(state, network, channel);
@@ -890,6 +980,17 @@ impl ChatWindow {
                     return;
                 };
                 event
+            }
+            event @ (app::Event::Parted { .. }
+            | app::Event::ChannelModes { .. }
+            | app::Event::Members { .. }
+            | app::Event::MemberJoined { .. }
+            | app::Event::MemberLeft { .. }
+            | app::Event::MemberRenamed { .. }
+            | app::Event::MemberRole { .. }
+            | app::Event::Topic { .. }) => {
+                self.conversation_ids
+                    .channel_update_event(&self.state, network, event)
             }
             event => event,
         };
@@ -2201,7 +2302,7 @@ mod conversation_id_tests {
 
         let accepted = app::Event::OutgoingAccepted {
             local_id: Some(9),
-            target: "#room{".into(),
+            target: "#room[".into(),
             place: Place::Channel,
             text: "sent on curly".into(),
             notice: false,
@@ -2240,6 +2341,37 @@ mod conversation_id_tests {
                     .conversation(square)
                     .is_none_or(|channel| channel.messages.is_empty())
             );
+        }
+
+        for update in [
+            app::Event::Members {
+                channel: "#room{".into(),
+                members: vec![cayenchat_model::Member::plain("alice")],
+            },
+            app::Event::Topic {
+                channel: "#room{".into(),
+                topic: "same row".into(),
+                changed_by: None,
+                server_time: None,
+            },
+            app::Event::ChannelModes {
+                channel: "#room{".into(),
+                label: "+nt".into(),
+            },
+        ] {
+            let routed = ids.channel_update_event(&desktop, network, update);
+            desktop.apply(network, routed.clone(), &context);
+            second.apply(network, routed, &context);
+        }
+        for subscriber in [&desktop, &second] {
+            let joined = subscriber.conversation(curly).unwrap();
+            assert_eq!(joined.members[0].nickname, "alice");
+            assert_eq!(joined.topic, "same row");
+            assert_eq!(joined.mode_label.as_deref(), Some("+nt"));
+            if let Some(old) = subscriber.conversation(square) {
+                assert!(old.members.is_empty());
+                assert!(old.topic.is_empty());
+            }
         }
     }
 

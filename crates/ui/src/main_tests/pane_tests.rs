@@ -104,16 +104,16 @@ fn rosters_around_a_case_mapping_change_update_both_conversations(cx: &mut TestA
     };
     let events = || {
         vec![
-            names("#foo{1}", "before"),
+            names("#foo[1]", "before"),
             Event::Connection(cayenchat_irc_core::ConnectionEvent::NameRule(
                 CaseMapping::Rfc1459.rule(),
             )),
             names("#foo{1}", "after"),
         ]
     };
-    // As ASCII the two names are different conversations, so the first
-    // roster must not be dropped in favour of the last. Applying the
-    // events one batch at a time is the reference.
+    // The first roster is for the exact square spelling before folding, and
+    // the second is for the curly channel after the server changes folding.
+    // Applying the events one batch at a time is the reference.
     let (separate, cx) = cx.add_window_view(|window, cx| {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });

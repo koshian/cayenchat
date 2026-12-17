@@ -83,6 +83,13 @@ pub enum Event {
         replayed: bool,
         line: String,
     },
+    /// A channel update resolved by the adapter. The state update is applied
+    /// to this conversation ID without consulting its folded name index.
+    ConversationChannelUpdate {
+        conversation: Option<ConversationId>,
+        channel: String,
+        update: Box<Event>,
+    },
     /// A join was refused and the host answers it itself: nothing is logged.
     JoinRefusedQuietly {
         channel: String,
@@ -641,6 +648,66 @@ impl AppState {
                     self.join_confirmed_for(network, &channel, Some(id), &mut effects);
                 }
                 self.append_server_message(network, line);
+            }
+            Event::ConversationChannelUpdate {
+                conversation,
+                channel,
+                update,
+            } => {
+                let conversation = conversation.filter(|id| self.channel_is(network, *id));
+                match (*update, conversation) {
+                    (Event::Parted { line, .. }, Some(id)) => {
+                        if self.parted_channel_for(network, id) {
+                            effects.push(Effect::Parted(id));
+                        }
+                        self.append_server_message(network, line);
+                    }
+                    (Event::ChannelModes { label, .. }, Some(id)) => {
+                        self.set_channel_mode_label_for(network, id, &label);
+                    }
+                    (Event::Members { members, .. }, Some(id)) => {
+                        self.set_members_for(network, id, members);
+                        effects.push(Effect::MembersChanged(id));
+                    }
+                    (Event::MemberJoined { nickname, .. }, Some(id)) => {
+                        self.member_joined_for(network, id, &nickname);
+                    }
+                    (Event::MemberLeft { nickname, .. }, Some(id)) => {
+                        self.member_left_for(network, id, &nickname);
+                        effects.push(Effect::MembersChanged(id));
+                    }
+                    (Event::MemberRenamed { from, to, .. }, Some(id)) => {
+                        self.member_renamed_for(network, id, &from, &to);
+                        effects.push(Effect::MembersChanged(id));
+                    }
+                    (Event::MemberRole { member, .. }, Some(id)) => {
+                        self.member_role_for(network, id, member);
+                    }
+                    (
+                        Event::Topic {
+                            topic,
+                            changed_by,
+                            server_time,
+                            ..
+                        },
+                        Some(id),
+                    ) => {
+                        self.set_topic_for(network, id, &topic);
+                        if let Some(nick) = changed_by {
+                            effects.push(Effect::Log(LogLine {
+                                private: false,
+                                conversation: channel,
+                                kind: LogKind::Topic,
+                                nick,
+                                body: topic,
+                                time: server_time,
+                            }));
+                        }
+                    }
+                    (Event::Topic { .. }, None) | (Event::ChannelModes { .. }, None) => {}
+                    (Event::Parted { line, .. }, None) => self.append_server_message(network, line),
+                    _ => {}
+                }
             }
             Event::JoinRefusedQuietly { channel } => {
                 self.join_refused(network, &channel);
