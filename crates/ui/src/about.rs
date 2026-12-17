@@ -214,7 +214,10 @@ fn centered_on(owner: Bounds<Pixels>, size: Size<Pixels>) -> Bounds<Pixels> {
 #[cfg(target_os = "linux")]
 fn place_x11_after_map(window: &gpui::Window, bounds: Bounds<Pixels>, cx: &mut App) -> Task<()> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use x11rb::protocol::xproto::ConnectionExt;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{
+        ClientMessageData, ClientMessageEvent, ConnectionExt, EventMask,
+    };
 
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return Task::ready(());
@@ -233,7 +236,7 @@ fn place_x11_after_map(window: &gpui::Window, bounds: Bounds<Pixels>, cx: &mut A
     let executor = cx.background_executor().clone();
 
     cx.background_spawn(async move {
-        let Ok((connection, _)) = x11rb::connect(None) else {
+        let Ok((connection, screen_num)) = x11rb::connect(None) else {
             return;
         };
         for _ in 0..100 {
@@ -248,13 +251,44 @@ fn place_x11_after_map(window: &gpui::Window, bounds: Bounds<Pixels>, cx: &mut A
                 // Let the window manager finish handling the MapRequest before
                 // sending the final position request.
                 executor.timer(Duration::from_millis(100)).await;
-                let result = match connection.configure_window(
-                    window_id,
-                    &x11rb::protocol::xproto::ConfigureWindowAux::new().x(x).y(y),
-                ) {
-                    Ok(request) => request.check().map_err(|error| error.to_string()),
-                    Err(error) => Err(error.to_string()),
-                };
+                let result = (|| {
+                    let atom = connection
+                        .intern_atom(false, b"_NET_MOVERESIZE_WINDOW")
+                        .map_err(|error| error.to_string())?
+                        .reply()
+                        .map_err(|error| error.to_string())?
+                        .atom;
+                    let Some(root) = connection
+                        .setup()
+                        .roots
+                        .get(screen_num)
+                        .map(|screen| screen.root)
+                    else {
+                        return Err("X11 screen is unavailable".to_owned());
+                    };
+                    let event = ClientMessageEvent::new(
+                        32,
+                        window_id,
+                        atom,
+                        ClientMessageData::from([
+                            1 | (1 << 8) | (1 << 9),
+                            x as u32,
+                            y as u32,
+                            0,
+                            0,
+                        ]),
+                    );
+                    connection
+                        .send_event(
+                            false,
+                            root,
+                            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                            event,
+                        )
+                        .map_err(|error| error.to_string())?
+                        .check()
+                        .map_err(|error| error.to_string())
+                })();
                 if let Err(error) = result {
                     log::warn!("Could not position the About window on X11: {error}");
                 }

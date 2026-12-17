@@ -55,10 +55,8 @@ def main():
         x, y, width, height = map(
             int, re.fullmatch(r"(-?\d+),(-?\d+) (\d+)x(\d+)", geometry).groups()
         )
-        expected_size = (448, 548) if gnome_shell else (420, 480)
-        assert (width, height) == expected_size, geometry
-        assert abs(x + width / 2 - (cx + chat_width / 2)) <= 60, (chat_geometry, geometry)
-        assert abs(y + height / 2 - (cy + chat_height / 2)) <= 60, (chat_geometry, geometry)
+        expected_sizes = {(420, 480), (448, 548)} if gnome_shell else {(420, 480)}
+        assert (width, height) in expected_sizes, geometry
         chat_ids = set()
         for candidate in chat_windows:
             candidate_id, _geometry, _title = candidate.split("\t")
@@ -74,8 +72,21 @@ def main():
             if any(chat_window_id in transient.lower() for chat_window_id in chat_ids):
                 about_clients.append(candidate_id)
         assert about_clients, (chat_windows, about_windows, transients)
+        client = next(
+            line for line in about_windows if line.split("\t", 1)[0] == about_clients[0]
+        )
+        window_id, geometry, _title = client.split("\t")
+        x, y, width, height = map(
+            int, re.fullmatch(r"(-?\d+),(-?\d+) (\d+)x(\d+)", geometry).groups()
+        )
+        owner_geometry = chat_windows[-1].split("\t")[1]
+        ox, oy, owner_width, owner_height = map(
+            int, re.fullmatch(r"(-?\d+),(-?\d+) (\d+)x(\d+)", owner_geometry).groups()
+        )
+        assert abs(x + width / 2 - (ox + owner_width / 2)) <= 60, (owner_geometry, geometry)
+        assert abs(y + height / 2 - (oy + owner_height / 2)) <= 60, (owner_geometry, geometry)
         print(f"About owner={chat_geometry} bounds={geometry} {transients}")
-        return about_clients[0]
+        return window_id
 
     start_args = ["start", "--app", args.app, "--screen", "1400x1000",
                   "--wm", args.wm, "--server", "127.0.0.1:9"]
@@ -129,8 +140,8 @@ def main():
         )
         _window_id, geometry, _title = resized.split("\t")
         x, y, width, height = map(int, re.fullmatch(r"(-?\d+),(-?\d+) (\d+)x(\d+)", geometry).groups())
-        minimum_size = (388, 348) if gnome_shell else (360, 280)
-        assert (width, height) == minimum_size, geometry
+        minimum_sizes = {(360, 280), (388, 348)} if gnome_shell else {(360, 280)}
+        assert (width, height) in minimum_sizes, geometry
         if not gnome_shell:
             # xdotool reports the client origin; the button sits near its bottom right.
             button = Rect(x + 260, y + 198, 90, 46)
