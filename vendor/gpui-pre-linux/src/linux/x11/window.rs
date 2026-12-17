@@ -1194,6 +1194,10 @@ impl X11WindowStatePtr {
     }
 
     pub fn handle_input(&self, input: PlatformInput) {
+        self.handle_input_for(input, None);
+    }
+
+    pub(super) fn handle_input_for(&self, input: PlatformInput, target: Option<gpui::InputTarget>) {
         if self.is_blocked() {
             return;
         }
@@ -1208,6 +1212,12 @@ impl X11WindowStatePtr {
         if let PlatformInput::KeyDown(event) = input {
             // only allow shift modifier when inserting text
             if event.keystroke.modifiers.is_subset_of(&Modifiers::shift()) {
+                if let Some(target) = target {
+                    if let Some(text) = event.keystroke.key_char {
+                        target.apply(gpui::InputEdit::Commit(text));
+                    }
+                    return;
+                }
                 let mut state = self.state.borrow_mut();
                 if let Some(mut input_handler) = state.input_handler.take() {
                     if let Some(key_char) = &event.keystroke.key_char {
@@ -1219,6 +1229,11 @@ impl X11WindowStatePtr {
                 }
             }
         }
+    }
+
+    pub fn input_target(&self) -> Option<gpui::InputTarget> {
+        let handler = self.state.borrow_mut().input_handler.take()?;
+        handler.capture_input_target()
     }
 
     pub fn handle_ime_commit(&self, text: String) {
@@ -1241,10 +1256,6 @@ impl X11WindowStatePtr {
         let mut state = self.state.borrow_mut();
         if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
-            let selected = selected.map(|range| {
-                let to_utf16 = |count: usize| text.chars().take(count).map(char::len_utf16).sum();
-                to_utf16(range.start)..to_utf16(range.end)
-            });
             if text.is_empty() {
                 if let Some(marked) = input_handler.marked_text_range() {
                     input_handler.replace_text_in_range(Some(marked), "");

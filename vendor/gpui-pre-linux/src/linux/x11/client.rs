@@ -279,7 +279,13 @@ impl X11ClientStatePtr {
             return;
         };
         let mut state = client.0.borrow_mut();
-        if state.composing || state.ximc.is_none() {
+        if state.composing
+            || state.ximc.is_none()
+            || !state
+                .xim_handler
+                .as_ref()
+                .is_some_and(|handler| handler.connected)
+        {
             return;
         }
 
@@ -752,17 +758,7 @@ impl X11Client {
                     continue;
                 };
                 let xim_connected = xim_handler.connected;
-                if let Some(keys) = &mut xim_handler.pending_keys
-                    && matches!(event, Event::KeyPress(_) | Event::KeyRelease(_))
-                {
-                    if keys.len() < 256 {
-                        keys.push(event);
-                    } else {
-                        log::warn!("XIM replacement key buffer full");
-                    }
-                    state.restore_xim(ximc, xim_handler);
-                    continue;
-                }
+                let replacing = xim_handler.pending_keys.is_some();
                 drop(state);
 
                 let xim_filtered = ximc.filter_event(&event, &mut xim_handler);
@@ -792,8 +788,8 @@ impl X11Client {
                     self.handle_xim_callback_event(event);
                 }
                 if let Some(keys) = pending {
-                    for key in keys {
-                        self.xim_handle_event(key);
+                    for (key, target) in keys {
+                        self.forward_xim_key(key, target);
                     }
                 }
 
@@ -802,8 +798,11 @@ impl X11Client {
                         if handled {
                             continue;
                         }
-                        if xim_connected {
-                            self.xim_handle_event(event);
+                        if (xim_connected || replacing)
+                            && let Event::KeyPress(key) | Event::KeyRelease(key) = &event
+                        {
+                            let target = self.get_window(key.event).and_then(|w| w.input_target());
+                            self.forward_xim_key(event, target);
                         } else {
                             self.handle_event(event);
                         }
@@ -954,6 +953,10 @@ impl X11Client {
     }
 
     fn handle_event(&self, event: Event) -> Option<()> {
+        self.handle_event_for(event, None)
+    }
+
+    fn handle_event_for(&self, event: Event, target: Option<gpui::InputTarget>) -> Option<()> {
         match event {
             Event::UnmapNotify(event) => {
                 let mut state = self.0.borrow_mut();
@@ -1282,11 +1285,14 @@ impl X11Client {
                     keystroke
                 };
                 drop(state);
-                window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
-                    keystroke,
-                    is_held: false,
-                    prefer_character_input: false,
-                }));
+                window.handle_input_for(
+                    PlatformInput::KeyDown(gpui::KeyDownEvent {
+                        keystroke,
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    target,
+                );
             }
             Event::KeyRelease(event) => {
                 let window = self.get_window(event.event)?;
@@ -1324,7 +1330,17 @@ impl X11Client {
 
                 if state.composing && state.ximc.is_some() {
                     drop(state);
-                    window.handle_ime_unmark();
+                    let target = self
+                        .0
+                        .borrow()
+                        .xim_handler
+                        .as_ref()
+                        .and_then(XimHandler::target);
+                    if let Some(target) = target {
+                        target.apply(gpui::InputEdit::Unmark);
+                    } else {
+                        window.handle_ime_unmark();
+                    }
                     self.recreate_ime_context();
                     state = self.0.borrow_mut();
                 } else if let Some(text) = state.pre_edit_text.take() {
@@ -1593,101 +1609,155 @@ impl X11Client {
 
     fn handle_xim_callback_event(&self, event: XimCallbackEvent) {
         match event {
-            XimCallbackEvent::XimXEvent(event) => {
-                self.handle_event(event);
+            XimCallbackEvent::XimXEvent(event, target) => self.return_xim_key(event, target),
+            XimCallbackEvent::XimCommitEvent(window, text, target) => {
+                self.xim_edit(window, target, gpui::InputEdit::Commit(text));
             }
-            XimCallbackEvent::XimCommitEvent(window, text) => {
-                self.xim_handle_commit(window, text);
-            }
-            XimCallbackEvent::XimPreeditEvent(window, text, selected, ended) => {
-                self.xim_handle_preedit(window, text, selected, ended);
-            }
-        };
-    }
-
-    fn xim_handle_event(&self, event: Event) -> Option<()> {
-        match event {
-            Event::KeyPress(key) | Event::KeyRelease(key) => {
-                let mut state = self.0.borrow_mut();
-                state.pre_key_char_down = Some(keystroke_from_xkb(
-                    &state.xkb,
-                    state.modifiers,
-                    key.detail.into(),
-                ));
-                let (mut ximc, mut xim_handler) = state.take_xim()?;
-                drop(state);
-                xim_handler.window = key.event;
-                let forwarded = ximc.forward_event(
-                    xim_handler.im_id,
-                    xim_handler.ic_id,
-                    xim::ForwardEventFlag::empty(),
-                    &key,
-                );
-                let mut state = self.0.borrow_mut();
-                state.restore_xim(ximc, xim_handler);
-                drop(state);
-                if let Err(error) = forwarded
-                    && self.handle_xim_error(&error)
-                {
-                    self.handle_event(event);
-                }
-            }
-            event => {
-                self.handle_event(event);
+            XimCallbackEvent::XimPreeditEvent(window, text, selected, target) => {
+                let selected = selected.map(|range| {
+                    let utf16 = |n| text.chars().take(n).map(char::len_utf16).sum();
+                    utf16(range.start)..utf16(range.end)
+                });
+                self.xim_edit(window, target, gpui::InputEdit::Preedit(text, selected));
             }
         }
-        Some(())
     }
 
-    fn xim_handle_commit(&self, window: xproto::Window, text: String) -> Option<()> {
-        let Some(window) = self.get_window(window) else {
-            log::error!("bug: Failed to get window for XIM commit");
-            return None;
+    fn forward_xim_key(&self, event: Event, target: Option<gpui::InputTarget>) {
+        let (Event::KeyPress(key) | Event::KeyRelease(key)) = &event else {
+            return;
         };
         let mut state = self.0.borrow_mut();
-        state.composing = false;
-        drop(state);
-        window.handle_ime_commit(text);
-        Some(())
-    }
-
-    fn xim_handle_preedit(
-        &self,
-        window: xproto::Window,
-        text: String,
-        selected: Option<std::ops::Range<usize>>,
-        ended: bool,
-    ) -> Option<()> {
-        let Some(window) = self.get_window(window) else {
-            log::error!("bug: Failed to get window for XIM preedit");
-            return None;
+        let Some((mut ximc, mut handler)) = state.take_xim() else {
+            return;
         };
-
-        let mut state = self.0.borrow_mut();
-        let (mut ximc, xim_handler) = state.take_xim()?;
-        state.composing = !ended && !text.is_empty();
-        drop(state);
-        if ended {
-            window.handle_ime_delete();
+        handler.window = key.event;
+        // A key release must not replace the destination of the press.
+        let prepared = if matches!(event, Event::KeyPress(_)) {
+            handler.prepare_key(&mut ximc, target.as_ref())
         } else {
-            window.handle_ime_preedit(text, selected);
+            Ok(())
+        };
+        if let Some(keys) = &mut handler.pending_keys {
+            if keys.len() < 256 {
+                keys.push((event, target));
+            } else {
+                log::warn!("XIM replacement key buffer full");
+            }
+            state.restore_xim(ximc, handler);
+            return;
         }
+        state.pre_key_char_down = Some(keystroke_from_xkb(
+            &state.xkb,
+            state.modifiers,
+            key.detail.into(),
+        ));
+        let forwarded = prepared.and_then(|()| {
+            ximc.forward_event(
+                handler.im_id,
+                handler.ic_id,
+                xim::ForwardEventFlag::empty(),
+                key,
+            )
+        });
+        state.restore_xim(ximc, handler);
+        drop(state);
+        if let Err(error) = forwarded
+            && self.handle_xim_error(&error)
+        {
+            self.return_xim_key(event, target);
+        }
+    }
 
-        if let Some(scaled_area) = window.get_ime_area() {
-            let ic_attributes = xim_handler.spot_ic_attributes(
+    // An IME can return a key long after it was forwarded. Only the original
+    // focus can run its bindings. Plain text can still go to the old editor.
+    fn return_xim_key(&self, event: Event, target: Option<gpui::InputTarget>) {
+        let (Event::KeyPress(key) | Event::KeyRelease(key)) = &event else {
+            return;
+        };
+        let Some(window) = self.get_window(key.event) else {
+            return;
+        };
+        if window.is_blocked() {
+            return;
+        }
+        let current = window.input_target();
+        if let Some(origin) = target.as_ref() {
+            if !current.as_ref().is_some_and(|t| origin.same_focus(t))
+                || self.0.borrow().keyboard_focused_window != Some(key.event)
+            {
+                let mods = modifiers_from_state(key.state);
+                if matches!(event, Event::KeyPress(_))
+                    && mods.is_subset_of(&gpui::Modifiers::shift())
+                {
+                    let xkb = xkb_state_for_key_event(&self.0.borrow().xkb, key.state);
+                    if let Some(text) = keystroke_from_xkb(&xkb, mods, key.detail.into()).key_char
+                        && !text.chars().any(char::is_control)
+                    {
+                        origin.clone().apply(gpui::InputEdit::Commit(text));
+                    }
+                }
+                return;
+            }
+        } else if current.is_some() {
+            return;
+        }
+        self.handle_event_for(event, target);
+    }
+
+    fn xim_edit(
+        &self,
+        id: xproto::Window,
+        target: Option<gpui::InputTarget>,
+        edit: gpui::InputEdit,
+    ) {
+        let Some(window) = self.get_window(id) else {
+            return;
+        };
+        if window.is_blocked() {
+            return;
+        }
+        let composing = matches!(&edit, gpui::InputEdit::Preedit(text, _) if !text.is_empty());
+        if let Some(target) = target {
+            let active = self
+                .0
+                .borrow()
+                .xim_handler
+                .as_ref()
+                .and_then(XimHandler::target)
+                .is_some_and(|current| current.same_focus(&target));
+            target.apply(edit);
+            if !active {
+                return;
+            }
+        } else {
+            match edit {
+                gpui::InputEdit::Commit(text) => window.handle_ime_commit(text),
+                gpui::InputEdit::Preedit(text, selected) => {
+                    window.handle_ime_preedit(text, selected)
+                }
+                gpui::InputEdit::Unmark => window.handle_ime_unmark(),
+            }
+        }
+        self.0.borrow_mut().composing = composing;
+        if !composing {
+            return;
+        }
+        if let Some(area) = window.get_ime_area() {
+            let mut state = self.0.borrow_mut();
+            let Some((mut ximc, handler)) = state.take_xim() else {
+                return;
+            };
+            let attrs = handler.spot_ic_attributes(
                 &ximc,
                 xim::Point {
-                    x: u32::from(scaled_area.origin.x + scaled_area.size.width) as i16,
-                    y: u32::from(scaled_area.origin.y + scaled_area.size.height) as i16,
+                    x: u32::from(area.origin.x + area.size.width) as i16,
+                    y: u32::from(area.origin.y + area.size.height) as i16,
                 },
             );
-            ximc.set_ic_values(xim_handler.im_id, xim_handler.ic_id, ic_attributes)
-                .ok();
+            ximc.set_ic_values(handler.im_id, handler.ic_id, attrs).ok();
+            state.restore_xim(ximc, handler);
         }
-        let mut state = self.0.borrow_mut();
-        state.restore_xim(ximc, xim_handler);
-        drop(state);
-        Some(())
     }
 
     fn handle_keyboard_layout_change(&self) {
