@@ -2894,12 +2894,11 @@ pub fn translation_ipc_path() -> Result<PathBuf, String> {
 const MAX_SOCKET_PATH: usize = 100;
 
 /// `path` when it fits a socket address, else a socket in a directory of the
-/// user's own under `/tmp` (`/tmp/CayenChat-<uid>/translate.sock`,
+/// user's own under `/tmp` (`/tmp/CayenChat-<uid>/translate-<hash>.sock`,
 /// `translate-test.sock` in a test build, so that the two stay apart, #1533).
-/// The name does not depend on `path`: the app and its command line may spell
-/// one directory differently. The transport makes that directory mode 0700 and
-/// refuses one that belongs to another user, so a name taken by someone else is
-/// an error, not a door.
+/// The hash keeps long paths for different runtime directories apart. The
+/// transport makes that directory mode 0700 and refuses one that belongs to
+/// another user, so a name taken by someone else is an error, not a door.
 #[cfg(not(windows))]
 fn short_socket_path(path: PathBuf) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
@@ -2909,9 +2908,9 @@ fn short_socket_path(path: PathBuf) -> PathBuf {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let name = if cfg!(feature = "test-build") {
-        "translate-test.sock"
+        "translate-test.sock".to_owned()
     } else {
-        "translate.sock"
+        format!("translate-{}.sock", short_hash(path.as_os_str().as_bytes()))
     };
     PathBuf::from(format!("/tmp/CayenChat-{uid}")).join(name)
 }
@@ -2947,16 +2946,43 @@ mod short_socket_path_tests {
         assert!(short.as_os_str().len() <= MAX_SOCKET_PATH);
     }
 
+    #[cfg(not(feature = "test-build"))]
+    #[test]
+    fn long_paths_for_different_runtime_directories_stay_apart() {
+        let socket = |directory: &str| {
+            let long = PathBuf::from(format!(
+                "/{}/CayenChat/ipc/translate.sock",
+                directory.repeat(MAX_SOCKET_PATH)
+            ));
+            short_socket_path(long)
+        };
+        assert_ne!(socket("a"), socket("b"));
+        assert_eq!(socket("a"), socket("a"));
+    }
+
     /// Run with and without `test-build`, this keeps the two apart.
     #[test]
     fn a_test_build_has_its_own_short_name() {
         let long = PathBuf::from(format!("/{}/translate.sock", "d".repeat(MAX_SOCKET_PATH)));
-        let expected = if cfg!(feature = "test-build") {
-            "translate-test.sock"
+        let short = short_socket_path(long);
+        if cfg!(feature = "test-build") {
+            assert_eq!(short.file_name().unwrap(), "translate-test.sock");
         } else {
-            "translate.sock"
-        };
-        assert_eq!(short_socket_path(long).file_name().unwrap(), expected);
+            assert!(
+                short
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("translate-")
+            );
+            assert!(
+                short
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with(".sock")
+            );
+        }
     }
 }
 
