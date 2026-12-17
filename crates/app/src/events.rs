@@ -708,15 +708,12 @@ impl AppState {
                 request,
                 line,
             } => {
-                if let Some(id) = self.history_target(network, &name, channel) {
-                    match request {
-                        Some(request) => {
-                            self.push_older_history_line(id, request, *line);
-                        }
-                        None => {
-                            self.push_history_line(id, *line);
-                        }
+                if let Some(request) = request {
+                    if let Some(id) = self.older_history_target(network, request) {
+                        self.push_older_history_line(id, request, *line);
                     }
+                } else if let Some(id) = self.history_target(network, &name, channel) {
+                    self.push_history_line(id, *line);
                 }
             }
             Event::HistoryEnded {
@@ -730,11 +727,11 @@ impl AppState {
             }
             Event::HistoryAvailable(available) => self.set_history_paging(network, available),
             Event::OlderHistoryEnded {
-                channel,
+                channel: _,
                 request,
                 outcome,
             } => {
-                if let Some(id) = self.channel_id(network, &channel) {
+                if let Some(id) = self.older_history_target(network, request) {
                     if outcome == OlderHistory::Failed {
                         self.older_history_failed(id, request);
                     } else {
