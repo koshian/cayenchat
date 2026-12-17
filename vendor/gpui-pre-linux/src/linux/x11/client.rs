@@ -910,16 +910,17 @@ impl X11Client {
         state.restore_xim(ximc, xim_handler);
     }
 
-    pub fn reset_ime(&self) {
+    fn recreate_ime_context(&self) {
         let mut state = self.0.borrow_mut();
         state.composing = false;
-        if let Some(mut ximc) = state.ximc.take() {
-            if let Some(xim_handler) = state.xim_handler.as_ref() {
-                ximc.reset_ic(xim_handler.im_id, xim_handler.ic_id).ok();
-            } else {
-                log::error!("bug: xim handler not set in reset_ime");
-            }
-            state.ximc = Some(ximc);
+        let Some((mut ximc, mut handler)) = state.take_xim() else {
+            return;
+        };
+        let result = handler.recreate_input_context(&mut ximc, None);
+        state.restore_xim(ximc, handler);
+        drop(state);
+        if let Err(error) = result {
+            self.handle_xim_error(&error);
         }
     }
 
@@ -1302,8 +1303,8 @@ impl X11Client {
 
                 if state.composing && state.ximc.is_some() {
                     drop(state);
-                    self.reset_ime();
                     window.handle_ime_unmark();
+                    self.recreate_ime_context();
                     state = self.0.borrow_mut();
                 } else if let Some(text) = state.pre_edit_text.take() {
                     if let Some(compose_state) = state.compose_state.as_mut() {

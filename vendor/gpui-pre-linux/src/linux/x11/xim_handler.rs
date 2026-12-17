@@ -249,7 +249,7 @@ pub struct XimHandler {
     /// The style the input context is created with; chosen from the server's
     /// `XNQueryInputStyle` reply and kept for re-creating the context.
     pub input_style: InputStyle,
-    /// The input context exists (the one of this connection, created once).
+    /// The current input context exists on this connection.
     pub connected: bool,
     /// `XIM_CONNECT_REPLY` came, so the server is told `DISCONNECT` when the
     /// connection is given up.
@@ -394,6 +394,25 @@ impl XimHandler {
         client.unset_focus(self.im_id, self.ic_id)
     }
 
+    /// Replace the input context after preserving a visible composition in
+    /// its text field. Destroying the old context prevents its delayed commit
+    /// from reaching the next edit in that field; the XIM connection stays up.
+    pub fn recreate_input_context<C: Client>(
+        &mut self,
+        client: &mut C,
+        spot: Option<xim::Point>,
+    ) -> Result<(), ClientError> {
+        if !self.connected {
+            return Ok(());
+        }
+        client.destroy_ic(self.im_id, self.ic_id)?;
+        self.connected = false;
+        self.preedit_text.clear();
+        self.preedit_feedbacks.clear();
+        let attributes = self.create_ic_attributes(client, spot);
+        self.create_ic(client, attributes)
+    }
+
     /// Attributes for `create_ic`, optionally with the preedit spot.
     pub fn create_ic_attributes<C: Client>(
         &self,
@@ -491,9 +510,12 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         &mut self,
         _client: &mut C,
         _input_method_id: u16,
-        _input_context_id: u16,
+        input_context_id: u16,
         text: &str,
     ) -> Result<(), ClientError> {
+        if !self.connected || input_context_id != self.ic_id {
+            return Ok(());
+        }
         self.preedit_text.clear();
         self.preedit_feedbacks.clear();
         self.last_callback_event = Some(XimCallbackEvent::XimCommitEvent(
@@ -507,10 +529,13 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         &mut self,
         _client: &mut C,
         _input_method_id: u16,
-        _input_context_id: u16,
+        input_context_id: u16,
         _flag: xim::ForwardEventFlag,
         xev: C::XEvent,
     ) -> Result<(), ClientError> {
+        if !self.connected || input_context_id != self.ic_id {
+            return Ok(());
+        }
         match xev.response_type {
             x11rb::protocol::xproto::KEY_PRESS_EVENT => {
                 self.last_callback_event = Some(XimCallbackEvent::XimXEvent(Event::KeyPress(xev)));
@@ -532,7 +557,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         &mut self,
         _client: &mut C,
         _input_method_id: u16,
-        _input_context_id: u16,
+        input_context_id: u16,
         _caret: i32,
         chg_first: i32,
         chg_len: i32,
@@ -540,6 +565,9 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         preedit_string: &str,
         feedbacks: Vec<xim::Feedback>,
     ) -> Result<(), ClientError> {
+        if !self.connected || input_context_id != self.ic_id {
+            return Ok(());
+        }
         if !apply_preedit_draw(
             &mut self.preedit_text,
             &mut self.preedit_feedbacks,
@@ -565,8 +593,11 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         &mut self,
         _client: &mut C,
         _input_method_id: u16,
-        _input_context_id: u16,
+        input_context_id: u16,
     ) -> Result<(), ClientError> {
+        if !self.connected || input_context_id != self.ic_id {
+            return Ok(());
+        }
         self.preedit_text.clear();
         self.preedit_feedbacks.clear();
         Ok(())
@@ -576,8 +607,11 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         &mut self,
         _client: &mut C,
         _input_method_id: u16,
-        _input_context_id: u16,
+        input_context_id: u16,
     ) -> Result<(), ClientError> {
+        if !self.connected || input_context_id != self.ic_id {
+            return Ok(());
+        }
         self.preedit_text.clear();
         self.preedit_feedbacks.clear();
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
@@ -593,9 +627,12 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         &mut self,
         _client: &mut C,
         _input_method_id: u16,
-        _input_context_id: u16,
+        input_context_id: u16,
         _preedit_text: &str,
     ) -> Result<(), ClientError> {
+        if !self.connected || input_context_id != self.ic_id {
+            return Ok(());
+        }
         self.preedit_text.clear();
         self.preedit_feedbacks.clear();
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
@@ -1138,6 +1175,32 @@ mod tests {
             assert_eq!(*sent.borrow(), ["UnsetIcFocus", "SetIcFocus"]);
             assert_eq!(handler.ic_id, 7);
         }
+    }
+
+    #[test]
+    fn replacing_a_composing_context_ignores_callbacks_from_the_old_context() {
+        let mut client = Recording::default();
+        let sent = client.sent.clone();
+        let mut handler = ready_handler(&mut client);
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+        created(&mut handler, &mut client, 7);
+        sent.borrow_mut().clear();
+
+        handler.recreate_input_context(&mut client, None).unwrap();
+        assert!(!handler.connected);
+        assert_eq!(*sent.borrow(), ["DestroyIc", "CreateIc"]);
+
+        created(&mut handler, &mut client, 8);
+        ClientHandler::<Recording>::handle_commit(&mut handler, &mut client, 1, 7, "stale")
+            .unwrap();
+        assert!(handler.last_callback_event.is_none());
+        ClientHandler::<Recording>::handle_commit(&mut handler, &mut client, 1, 8, "fresh")
+            .unwrap();
+        assert!(matches!(
+            handler.last_callback_event,
+            Some(XimCallbackEvent::XimCommitEvent(10, ref text)) if text == "fresh"
+        ));
     }
 
     #[test]
