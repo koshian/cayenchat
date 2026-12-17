@@ -416,12 +416,17 @@ impl ChatWindow {
                                 .child(
                                     div()
                                         .flex()
+                                        .min_w_0()
                                         .gap_2()
                                         .child(i18n.text(Key::TranslateDialogTranslation))
                                         .when_some(status, |d, (status, color)| {
                                             d.child(
                                                 div()
                                                     .id("translate-dialog-status")
+                                                    .debug_selector(|| {
+                                                        "translate-dialog-status".into()
+                                                    })
+                                                    .min_w_0()
                                                     .text_color(color)
                                                     .child(status),
                                             )
