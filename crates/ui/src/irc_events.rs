@@ -132,16 +132,76 @@ impl ConversationIds {
             .into_iter()
             .map(|name| {
                 let key = state.name_rule(network).fold(&name);
+                let exact = (network, name.clone());
                 let id = self
                     .configured
-                    .get(&(network, name.clone()))
+                    .get(&exact)
                     .copied()
-                    .or_else(|| state.channel_id(network, &name))
+                    .or_else(|| {
+                        state.conversations().iter().find_map(|conversation| {
+                            (conversation.network == network
+                                && conversation.kind == ConversationKind::Channel
+                                && conversation.name == name)
+                                .then_some(conversation.id)
+                        })
+                    })
                     .unwrap_or_else(|| self.allocate(state));
-                self.channels.insert((network, key), id);
+                self.configured.insert(exact, id);
+                self.channels.entry((network, key)).or_insert(id);
                 (name, Some(id))
             })
             .collect()
+    }
+
+    fn peer_id(&self, state: &AppState, network: NetworkId, name: &str) -> Option<ConversationId> {
+        let key = state.name_rule(network).fold(name);
+        self.peers
+            .get(&(network, key.clone()))
+            .copied()
+            .or_else(|| state.private_id(network, &key))
+    }
+
+    fn renamed_events(
+        &self,
+        state: &AppState,
+        network: NetworkId,
+        id: ConversationId,
+        name: &str,
+        line: &str,
+    ) -> Option<[app::Event; 2]> {
+        let conversation = state.conversation(id)?;
+        if conversation.network != network || !conversation.is_private() {
+            return None;
+        }
+        let peer_key = state.name_rule(network).fold(name);
+        Some([
+            app::Event::ConversationIdentified {
+                id,
+                name: name.to_owned(),
+                kind: ConversationKind::Private { peer_key },
+                routable: true,
+            },
+            app::Event::ConversationNickChanged {
+                conversation: id,
+                to: name.to_owned(),
+                line: line.to_owned(),
+            },
+        ])
+    }
+
+    fn private_message_event(
+        &self,
+        state: &AppState,
+        network: NetworkId,
+        message: Incoming,
+    ) -> app::Event {
+        match self.peer_id(state, network, &message.sender) {
+            Some(conversation) => app::Event::ConversationPrivateMessage {
+                conversation,
+                message,
+            },
+            None => app::Event::PrivateMessage(message),
+        }
     }
 
     pub(crate) fn peer(
@@ -340,10 +400,6 @@ impl ConversationIds {
                 }
             }
             app::Event::UserNickChanged { from, to, .. } => {
-                let key = state.name_rule(network).fold(from);
-                if let Some(id) = self.peers.get(&(network, key.clone())).copied() {
-                    state.private_conversation_with_id(network, &key, from, id);
-                }
                 self.renamed_peer(state, network, from, to);
             }
             app::Event::UserQuit { nickname, .. } => {
@@ -407,9 +463,7 @@ impl ConversationIds {
         let (channel, name) = match event {
             app::Event::Joined { channel, .. } => (true, channel.as_str()),
             app::Event::HistoryRequested { name, channel, .. } => (*channel, name.as_str()),
-            app::Event::PrivateMessage(message) if !message.kind.is_notice() => {
-                (false, message.sender.as_str())
-            }
+            app::Event::PrivateMessage(message) => (false, message.sender.as_str()),
             app::Event::OwnPrivateMessage { target, .. } => (false, target.as_str()),
             app::Event::OutgoingAccepted {
                 target,
@@ -421,7 +475,7 @@ impl ConversationIds {
         let id = if channel {
             state.channel_id(network, name)?
         } else {
-            state.private_id(network, &state.name_rule(network).fold(name))?
+            self.peer_id(state, network, name)?
         };
         if !self.announced.insert(id) {
             return None;
@@ -588,6 +642,13 @@ impl ChatWindow {
     }
 
     fn apply_prepared_event(&mut self, network: NetworkId, event: app::Event, cx: &mut App) {
+        let renamed = match &event {
+            app::Event::UserNickChanged { from, to, .. } => self
+                .conversation_ids
+                .peer_id(&self.state, network, from)
+                .map(|id| (id, to.clone())),
+            _ => None,
+        };
         if !self
             .conversation_ids
             .prepare_event(&mut self.state, network, &event)
@@ -603,6 +664,16 @@ impl ChatWindow {
                 .identified_event(&self.state, network, &event)
         {
             self.state.apply(network, identified, &context);
+        }
+        let rename_events = renamed.as_ref().and_then(|(id, name)| match &event {
+            app::Event::UserNickChanged { line, .. } => {
+                self.conversation_ids
+                    .renamed_events(&self.state, network, *id, name, line)
+            }
+            _ => None,
+        });
+        if let Some([identity, _]) = &rename_events {
+            self.state.apply(network, identity.clone(), &context);
         }
         let history_key = match &event {
             app::Event::HistoryEnded { name, channel, .. } => self
@@ -655,6 +726,16 @@ impl ChatWindow {
                     conversation,
                     gap_note,
                 }
+            }
+            app::Event::PrivateMessage(message) => {
+                self.conversation_ids
+                    .private_message_event(&self.state, network, message)
+            }
+            app::Event::UserNickChanged { .. } => {
+                let Some([_, event]) = rename_events else {
+                    return;
+                };
+                event
             }
             event => event,
         };
@@ -1664,6 +1745,138 @@ mod conversation_id_tests {
             state.channel_id(network, "#Room{"),
             Some(ConversationId(21))
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn settings_reset_preserves_exact_channel_ids_before_ascii_mapping() {
+        let network = NetworkId(13);
+        let mut state = AppState::with_networks(vec![NetworkConfig {
+            id: network,
+            name: "configured-exact".into(),
+            channels: Vec::new(),
+            name_rule: NameRule::ascii_caseless(&[('[', '{'), (']', '}'), ('\\', '|')]),
+        }]);
+        let mut ids = ConversationIds::empty();
+        let channels =
+            ids.configured_channels(&state, network, vec!["#Room[".into(), "#Room{".into()]);
+        let square = channels[0].1.unwrap();
+        let curly = channels[1].1.unwrap();
+        assert_ne!(square, curly);
+
+        state.reset_network_with_ids(network, channels);
+        state.set_name_rule(network, NameRule::ascii_caseless(&[]));
+
+        assert_eq!(state.channel_id(network, "#Room["), Some(square));
+        assert_eq!(state.channel_id(network, "#Room{"), Some(curly));
+        assert!(state.conversation(square).is_some());
+        assert!(state.conversation(curly).is_some());
+    }
+
+    #[::core::prelude::v1::test]
+    fn adapter_renames_and_delivers_dm_to_the_same_id_on_both_subscribers() {
+        let network = NetworkId(14);
+        let config = NetworkConfig {
+            id: network,
+            name: "dm-identity".into(),
+            channels: Vec::new(),
+            name_rule: NameRule::EXACT,
+        };
+        let mut desktop = AppState::with_networks(vec![config.clone()]);
+        let mut other = AppState::with_networks(vec![config]);
+        let mut ids = ConversationIds::empty();
+        let notifications = cayenchat_app::notifications::NotificationRules::default();
+        let context = EventContext {
+            notifications: &notifications,
+            window_active: false,
+        };
+
+        let old_bob = ids.peer(&mut desktop, network, "bob").unwrap();
+        let bob = app::Event::ConversationIdentified {
+            id: old_bob,
+            name: "bob".into(),
+            kind: ConversationKind::Private {
+                peer_key: "bob".into(),
+            },
+            routable: true,
+        };
+        desktop.apply(network, bob.clone(), &context);
+        other.apply(network, bob, &context);
+        let prior_message = app::Event::ConversationPrivateMessage {
+            conversation: old_bob,
+            message: Incoming {
+                sender: "bob".into(),
+                text: "old history".into(),
+                kind: cayenchat_app::Kind::Message,
+                meta: cayenchat_app::MessageMeta::live(),
+                mentioned: false,
+                keyword: false,
+            },
+        };
+        desktop.apply(network, prior_message.clone(), &context);
+        other.apply(network, prior_message, &context);
+
+        let carol = ids.peer(&mut desktop, network, "carol").unwrap();
+        desktop.apply(
+            network,
+            app::Event::ConversationIdentified {
+                id: carol,
+                name: "carol".into(),
+                kind: ConversationKind::Private {
+                    peer_key: "carol".into(),
+                },
+                routable: true,
+            },
+            &context,
+        );
+        let rename = app::Event::UserNickChanged {
+            from: "carol".into(),
+            to: "bob".into(),
+            line: "carol is now known as bob".into(),
+        };
+        assert!(ids.prepare_event(&mut desktop, network, &rename));
+        let rename_events = ids
+            .renamed_events(&desktop, network, carol, "bob", "carol is now known as bob")
+            .unwrap();
+        for event in rename_events {
+            desktop.apply(network, event.clone(), &context);
+            other.apply(network, event, &context);
+        }
+
+        let received = app::Event::PrivateMessage(Incoming {
+            sender: "bob".into(),
+            text: "new message".into(),
+            kind: cayenchat_app::Kind::Message,
+            meta: cayenchat_app::MessageMeta::live(),
+            mentioned: false,
+            keyword: false,
+        });
+        assert!(ids.prepare_event(&mut desktop, network, &received));
+        let message = match received {
+            app::Event::PrivateMessage(message) => {
+                ids.private_message_event(&desktop, network, message)
+            }
+            _ => unreachable!(),
+        };
+        desktop.apply(network, message.clone(), &context);
+        other.apply(network, message, &context);
+
+        for subscriber in [&desktop, &other] {
+            assert_eq!(subscriber.private_id(network, "bob"), Some(carol));
+            assert_eq!(subscriber.conversation(carol).unwrap().name, "bob");
+            assert_eq!(
+                subscriber
+                    .conversation(carol)
+                    .unwrap()
+                    .messages
+                    .last()
+                    .unwrap()
+                    .text,
+                "new message"
+            );
+            let old_messages = &subscriber.conversation(old_bob).unwrap().messages;
+            assert_eq!(old_messages.len(), 1);
+            assert_eq!(old_messages[0].text, "old history");
+        }
     }
 
     #[::core::prelude::v1::test]

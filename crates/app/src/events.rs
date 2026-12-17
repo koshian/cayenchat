@@ -102,6 +102,12 @@ pub enum Event {
     },
     /// A message another user sent to us.
     PrivateMessage(Incoming),
+    /// A private message whose conversation was resolved by the backend
+    /// adapter. Subscribers apply it to this ID without resolving the name.
+    ConversationPrivateMessage {
+        conversation: ConversationId,
+        message: Incoming,
+    },
     /// A message of ours to `target`, sent from somewhere else.
     OwnPrivateMessage {
         target: String,
@@ -122,6 +128,13 @@ pub enum Event {
     /// conversation with them.
     UserNickChanged {
         from: String,
+        to: String,
+        line: String,
+    },
+    /// A nickname change resolved to its existing conversation by the
+    /// backend adapter.
+    ConversationNickChanged {
+        conversation: ConversationId,
         to: String,
         line: String,
     },
@@ -595,6 +608,18 @@ impl AppState {
             Event::PrivateMessage(message) => {
                 self.apply_private_message(network, message, context, &mut effects);
             }
+            Event::ConversationPrivateMessage {
+                conversation,
+                message,
+            } => {
+                self.apply_private_message_to(
+                    network,
+                    Some(conversation),
+                    message,
+                    context,
+                    &mut effects,
+                );
+            }
             Event::OwnPrivateMessage {
                 target,
                 text,
@@ -658,6 +683,14 @@ impl AppState {
                         time: None,
                     }));
                 }
+            }
+            Event::ConversationNickChanged {
+                conversation,
+                to,
+                line,
+            } => {
+                self.rename_private_id(network, conversation, &to);
+                self.append_conversation_activity(conversation, line);
             }
             Event::UserQuit {
                 nickname,
@@ -1054,19 +1087,30 @@ impl AppState {
         context: &EventContext,
         effects: &mut Vec<Effect>,
     ) {
+        let key = self.name_rule(network).fold(&message.sender);
+        let missing = if message.kind.is_notice() {
+            Missing::Ignore
+        } else {
+            Missing::Create
+        };
+        let conversation = self.private_conversation(network, &key, &message.sender, missing);
+        self.apply_private_message_to(network, conversation, message, context, effects);
+    }
+
+    fn apply_private_message_to(
+        &mut self,
+        network: NetworkId,
+        conversation: Option<ConversationId>,
+        message: Incoming,
+        context: &EventContext,
+        effects: &mut Vec<Effect>,
+    ) {
         let server_time = message.meta.server_time;
         let replayed = message.meta.provenance == Provenance::Replayed;
         let notice = message.kind.is_notice();
         // A message opens a private conversation; a notice (usually services
         // and bots) joins one only if it already exists, and otherwise stays
         // in the server log.
-        let key = self.name_rule(network).fold(&message.sender);
-        let missing = if notice {
-            Missing::Ignore
-        } else {
-            Missing::Create
-        };
-        let conversation = self.private_conversation(network, &key, &message.sender, missing);
         match conversation {
             Some(id) => {
                 if !self.append_conversation_message(

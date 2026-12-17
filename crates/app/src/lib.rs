@@ -1150,6 +1150,35 @@ impl AppState {
         Some(id)
     }
 
+    /// Renames the private conversation selected by the backend adapter.
+    /// The adapter has already resolved nickname collisions, so subscribers
+    /// update this ID directly instead of choosing a route by name.
+    pub fn rename_private_id(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        to_name: &str,
+    ) -> bool {
+        let Some(position) = self.conversation_position(id) else {
+            return false;
+        };
+        if self.conversations[position].network != network
+            || !self.conversations[position].is_private()
+        {
+            return false;
+        }
+        let to_key = self.name_rule(network).fold(to_name);
+        if let Some(routes) = self.private_routes.get_mut(&network) {
+            routes.retain(|_, route| *route != id);
+            routes.insert(to_key.clone(), id);
+        }
+        self.private_route_names.insert(id, to_name.to_owned());
+        let conversation = self.changed_conversation(position);
+        conversation.kind = ConversationKind::Private { peer_key: to_key };
+        conversation.name = to_name.to_owned();
+        true
+    }
+
     /// Closes a private conversation (channels are removed with
     /// [`Self::remove_channel`]). Returns whether it was removed; the caller
     /// drops its UI state.
@@ -1347,15 +1376,10 @@ impl AppState {
                 *channel = id;
             }
         } else if private_route && let ConversationKind::Private { peer_key } = &kind {
-            let route = self
-                .private_routes
+            self.private_routes
                 .entry(network)
                 .or_default()
-                .entry(peer_key.clone())
-                .or_insert(id);
-            if id.0 < route.0 {
-                *route = id;
-            }
+                .insert(peer_key.clone(), id);
         }
         let index = self
             .conversations
