@@ -97,6 +97,84 @@ fn joined(channel: &str) -> Event {
     }
 }
 
+#[test]
+fn part_after_casemapping_change_clears_the_exact_channel_row() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::ASCII,
+    }]);
+    let square = id(&state, "#room[");
+    let curly = id(&state, "#room{");
+    state.joined_channel(NET, "#room[");
+    state.joined_channel(NET, "#room{");
+    state.set_members(NET, "#room[", vec![Member::plain("square-member")]);
+    state.set_members(NET, "#room{", vec![Member::plain("curly-member")]);
+    state.set_name_rule(NET, test_rules::BRACKETS);
+
+    let effects = apply(
+        &mut state,
+        Event::Parted {
+            channel: "#room{".into(),
+            line: "me left #room{".into(),
+        },
+    );
+
+    assert_eq!(effects, [Effect::Parted(curly)]);
+    assert!(state.is_active_channel(square));
+    assert!(!state.is_active_channel(curly));
+    assert_eq!(
+        state.conversation(square).unwrap().members[0].nickname,
+        "square-member"
+    );
+    assert!(state.conversation(curly).unwrap().members.is_empty());
+}
+
+#[test]
+fn part_clears_the_only_joined_folded_channel_when_exact_row_is_unjoined() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::BRACKETS,
+    }]);
+    let square = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "#room[")
+        .unwrap()
+        .id;
+    let curly = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "#room{")
+        .unwrap()
+        .id;
+
+    // With the RFC 1459 rule active, the server confirms JOIN using the
+    // spelling of the still-unjoined row, while the folded index selects #room[.
+    state.joined_channel(NET, "#room{");
+    assert!(state.is_active_channel(square));
+    assert!(!state.is_active_channel(curly));
+    state.set_members(NET, "#room{", vec![Member::plain("square-member")]);
+    state.set_channel_mode_label(NET, "#room{", "+nt");
+
+    let effects = apply(
+        &mut state,
+        Event::Parted {
+            channel: "#room{".into(),
+            line: "me left #room{".into(),
+        },
+    );
+
+    assert_eq!(effects, [Effect::Parted(square)]);
+    assert!(!state.is_active_channel(square));
+    let square = state.conversation(square).unwrap();
+    assert!(square.members.is_empty());
+    assert_eq!(square.mode_label, None);
+}
+
 fn said(channel: &str, message: Incoming) -> Event {
     Event::ChannelMessage {
         channel: channel.into(),
@@ -199,6 +277,351 @@ fn replayed_and_repeated_messages() {
     // The same message again is dropped with its effects.
     assert!(apply(&mut state, said("#b", message)).is_empty());
     assert_eq!(texts(&state, "#b"), ["me: old"]);
+}
+
+#[test]
+fn older_history_stays_with_its_conversation_when_name_rules_change() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::ASCII,
+    }]);
+    online(&mut state);
+    state.joined_channel(NET, "#room[");
+    state.joined_channel(NET, "#room{");
+    state.set_history_paging(NET, true);
+    let second = state.channel_id(NET, "#room{").unwrap();
+    state.append_channel_message_at(
+        NET,
+        "#room{",
+        "bob",
+        "existing",
+        Kind::Message,
+        MessageMeta {
+            native_id: cayenchat_model::NativeMessageId::new("m500"),
+            ..MessageMeta::with_provenance(Provenance::Live)
+        },
+    );
+    let request = state.request_older_history(second).unwrap().request;
+
+    apply(&mut state, Event::NameRule(test_rules::BRACKETS));
+    apply(
+        &mut state,
+        Event::HistoryLine {
+            name: "#room{".into(),
+            channel: true,
+            request: Some(request),
+            line: Box::new(TimelineLine {
+                sender: "alice".into(),
+                text: "older".into(),
+                notice: false,
+                action: false,
+                attention: false,
+                meta: MessageMeta {
+                    native_id: cayenchat_model::NativeMessageId::new("m100"),
+                    provenance: Provenance::Requested,
+                    ..MessageMeta::default()
+                },
+            }),
+        },
+    );
+    apply(
+        &mut state,
+        Event::OlderHistoryEnded {
+            channel: "#room{".into(),
+            request,
+            outcome: OlderHistory::More,
+        },
+    );
+
+    assert_eq!(
+        state.conversation(second).unwrap().messages[0].text,
+        "older"
+    );
+    assert_eq!(state.older_history_in_flight(second), None);
+    let first = state.channel_id(NET, "#room[").unwrap();
+    assert!(state.conversation(first).unwrap().messages.is_empty());
+
+    assert!(state.request_older_history(second).is_some());
+    let delayed_request = state.older_history_in_flight(second).unwrap();
+    let effects = apply(
+        &mut state,
+        Event::Parted {
+            channel: "#room{".into(),
+            line: "parted #room{".into(),
+        },
+    );
+    assert_eq!(effects, [Effect::Parted(second)]);
+    assert_eq!(state.older_history_target(NET, delayed_request), None);
+
+    let line_count = state.conversation(second).unwrap().messages.len();
+    apply(
+        &mut state,
+        Event::HistoryLine {
+            name: "#room{".into(),
+            channel: true,
+            request: Some(delayed_request),
+            line: Box::new(TimelineLine {
+                sender: "alice".into(),
+                text: "delayed".into(),
+                notice: false,
+                action: false,
+                attention: false,
+                meta: MessageMeta {
+                    native_id: cayenchat_model::NativeMessageId::new("m50"),
+                    provenance: Provenance::Requested,
+                    ..MessageMeta::default()
+                },
+            }),
+        },
+    );
+    apply(
+        &mut state,
+        Event::OlderHistoryEnded {
+            channel: "#room{".into(),
+            request: delayed_request,
+            outcome: OlderHistory::More,
+        },
+    );
+    assert_eq!(
+        state.conversation(second).unwrap().messages.len(),
+        line_count
+    );
+    assert_eq!(state.older_history_in_flight(second), None);
+    assert!(state.request_older_history(second).is_none());
+}
+
+#[test]
+fn part_after_older_history_completion_targets_the_named_conversation() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::ASCII,
+    }]);
+    online(&mut state);
+    state.joined_channel(NET, "#room[");
+    state.joined_channel(NET, "#room{");
+    state.set_history_paging(NET, true);
+    let second = state.channel_id(NET, "#room{").unwrap();
+    state.append_channel_message_at(
+        NET,
+        "#room{",
+        "bob",
+        "existing",
+        Kind::Message,
+        MessageMeta {
+            native_id: cayenchat_model::NativeMessageId::new("m500"),
+            ..MessageMeta::with_provenance(Provenance::Live)
+        },
+    );
+    let request = state.request_older_history(second).unwrap().request;
+
+    apply(&mut state, Event::NameRule(test_rules::BRACKETS));
+    apply(
+        &mut state,
+        Event::HistoryLine {
+            name: "#room{".into(),
+            channel: true,
+            request: Some(request),
+            line: Box::new(TimelineLine {
+                sender: "alice".into(),
+                text: "older".into(),
+                notice: false,
+                action: false,
+                attention: false,
+                meta: MessageMeta {
+                    native_id: cayenchat_model::NativeMessageId::new("m100"),
+                    provenance: Provenance::Requested,
+                    ..MessageMeta::default()
+                },
+            }),
+        },
+    );
+    apply(
+        &mut state,
+        Event::OlderHistoryEnded {
+            channel: "#room{".into(),
+            request,
+            outcome: OlderHistory::More,
+        },
+    );
+
+    let effects = apply(
+        &mut state,
+        Event::Parted {
+            channel: "#room{".into(),
+            line: "parted #room{".into(),
+        },
+    );
+    assert_eq!(effects, [Effect::Parted(second)]);
+    assert!(!state.is_active_channel(second));
+    assert!(state.is_active_channel(state.channel_id(NET, "#room[").unwrap()));
+    assert!(state.request_older_history(second).is_none());
+}
+
+#[test]
+fn part_with_an_equivalent_spelling_cancels_the_unique_joined_history_request() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::ASCII,
+    }]);
+    online(&mut state);
+    let square = id(&state, "#room[");
+    state.joined_channel(NET, "#room[");
+    state.set_history_paging(NET, true);
+    state.append_channel_message_at(
+        NET,
+        "#room[",
+        "bob",
+        "existing",
+        Kind::Message,
+        MessageMeta {
+            native_id: cayenchat_model::NativeMessageId::new("m500"),
+            ..MessageMeta::with_provenance(Provenance::Live)
+        },
+    );
+    let request = state.request_older_history(square).unwrap().request;
+    apply(&mut state, Event::NameRule(test_rules::BRACKETS));
+
+    let effects = apply(
+        &mut state,
+        Event::Parted {
+            channel: "#room{".into(),
+            line: "parted #room{".into(),
+        },
+    );
+    assert_eq!(effects, [Effect::Parted(square)]);
+    assert_eq!(state.older_history_target(NET, request), None);
+    assert!(!state.is_active_channel(square));
+
+    apply(
+        &mut state,
+        Event::HistoryLine {
+            name: "#room{".into(),
+            channel: true,
+            request: Some(request),
+            line: Box::new(TimelineLine {
+                sender: "alice".into(),
+                text: "delayed".into(),
+                notice: false,
+                action: false,
+                attention: false,
+                meta: MessageMeta {
+                    native_id: cayenchat_model::NativeMessageId::new("m100"),
+                    provenance: Provenance::Requested,
+                    ..MessageMeta::default()
+                },
+            }),
+        },
+    );
+    apply(
+        &mut state,
+        Event::OlderHistoryEnded {
+            channel: "#room{".into(),
+            request,
+            outcome: OlderHistory::More,
+        },
+    );
+
+    assert_eq!(texts(&state, "#room["), ["existing"]);
+    assert!(state.request_older_history(square).is_none());
+}
+
+#[test]
+fn part_after_history_completion_with_an_equivalent_spelling_stops_the_next_page() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::ASCII,
+    }]);
+    online(&mut state);
+    let square = id(&state, "#room[");
+    state.joined_channel(NET, "#room[");
+    state.set_history_paging(NET, true);
+    state.append_channel_message_at(
+        NET,
+        "#room[",
+        "bob",
+        "existing",
+        Kind::Message,
+        MessageMeta {
+            native_id: cayenchat_model::NativeMessageId::new("m500"),
+            ..MessageMeta::with_provenance(Provenance::Live)
+        },
+    );
+    let request = state.request_older_history(square).unwrap().request;
+    apply(&mut state, Event::NameRule(test_rules::BRACKETS));
+    apply(
+        &mut state,
+        Event::HistoryLine {
+            name: "#room[".into(),
+            channel: true,
+            request: Some(request),
+            line: Box::new(TimelineLine {
+                sender: "alice".into(),
+                text: "older".into(),
+                notice: false,
+                action: false,
+                attention: false,
+                meta: MessageMeta {
+                    native_id: cayenchat_model::NativeMessageId::new("m100"),
+                    provenance: Provenance::Requested,
+                    ..MessageMeta::default()
+                },
+            }),
+        },
+    );
+    apply(
+        &mut state,
+        Event::OlderHistoryEnded {
+            channel: "#room[".into(),
+            request,
+            outcome: OlderHistory::More,
+        },
+    );
+    assert_eq!(state.older_history_in_flight(square), None);
+
+    let effects = apply(
+        &mut state,
+        Event::Parted {
+            channel: "#room{".into(),
+            line: "parted #room{".into(),
+        },
+    );
+    assert_eq!(effects, [Effect::Parted(square)]);
+    assert!(state.request_older_history(square).is_none());
+}
+
+#[test]
+fn replacing_conversations_removes_older_history_routes() {
+    let mut state = state();
+    online(&mut state);
+    state.joined_channel(NET, "#a");
+    state.set_history_paging(NET, true);
+    let id = state.channel_id(NET, "#a").unwrap();
+    state.append_channel_message_at(
+        NET,
+        "#a",
+        "bob",
+        "existing",
+        Kind::Message,
+        MessageMeta {
+            native_id: cayenchat_model::NativeMessageId::new("m500"),
+            ..MessageMeta::with_provenance(Provenance::Live)
+        },
+    );
+    let request = state.request_older_history(id).unwrap().request;
+    assert_eq!(state.older_history_target(NET, request), Some(id));
+
+    state.reset_network(NET, Vec::new());
+
+    assert_eq!(state.older_history_target(NET, request), None);
+    assert_eq!(state.older_history_in_flight(id), None);
 }
 
 #[test]

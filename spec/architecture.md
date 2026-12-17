@@ -23,7 +23,8 @@ The exact crate boundaries may evolve as implementation experience accumulates.
 ### License boundary (D042)
 
 The GPUI-free crates (`model`, `irc-core`, `storage`, `media`, `upload`, `translate`,
-`cayenslated`, `app`) are MPL-2.0; `ui` and `ui-common` are GPL-3.0-only. Each
+`cayenslated`, `app`) are MPL-2.0; `ui`, `ui-common`, `translate-ui` and
+`webui` are GPL-3.0-only. Each
 crate states its own
 `license` in `Cargo.toml` and core crates carry a `LICENSE` notice in their
 directory. A core crate must not depend on `ui` or on GPL-only code, and
@@ -35,7 +36,8 @@ MPL-2.0 as well.
 Every `.rs` file under `crates/` (including `tests/` and `benches/`) starts
 with an SPDX identifier on line 1, before any `//!` module doc:
 `// SPDX-License-Identifier: MPL-2.0` in the core crates and
-`GPL-3.0-only` in `ui` and `ui-common`. `crates/ui-common/src/input/text_input.rs`,
+`GPL-3.0-only` in `ui`, `ui-common`, `translate-ui` and `webui`.
+`crates/ui-common/src/input/text_input.rs`,
 adapted from GPUI, keeps its Apache-2.0 provenance and license notice. `vendor/` keeps its upstream
 licenses and gets no identifier. `ui-common` contains reusable GPUI components
 and must not depend on chat, IRC, upload, storage, or credential code.
@@ -106,9 +108,14 @@ with it, `NetworkConfig::name_rule`), and again on each new connection. The
 worker sends `Event::NameRule` when the mapping changes;
 `AppState::set_name_rule` re-keys the network's channel index (behind `AppState::channel_id`, a hash lookup
 rather than a scan of every conversation) and its private conversations (from
-the peer's name), and drops its avatar keys. The worker decides "is this
-nickname ours" in one place (`Worker::is_own_nick`, or the `CaseMapping`
-passed to the free functions that cannot reach it), and the UI asks
+the peer's name), and drops its avatar keys. If a mapping change makes two
+existing channel rows share an index key, a PART or own KICK resolves among
+currently joined rows matching the current `NameRule`: an exact spelling wins;
+without one, the row is cleared only when there is a single matching joined
+row. This keeps an exact but unjoined row from shadowing the row a JOIN
+actually activated. The worker
+decides "is this nickname ours" in one place (`Worker::is_own_nick`, or the
+`CaseMapping` passed to the free functions that cannot reach it), and the UI asks
 `AppState::name_rule` (`is_own_nickname`, avatar, member-selection and log
 keys). In `irc-core` the worker alone owns the value and passes it as an
 argument on each call to CTCP and history (channel names only); only the
@@ -374,12 +381,23 @@ the `llama` feature (`cayenslated`'s feature of that name); without it
 `Error::Unavailable`, as the daemon then answers. Requests name source
 and target (each `Option<Language>`; `None` is the model's own omission:
 detect, and Japanese/English switching, D100) among the 53 languages of the
-model card, and carry a `CancelToken`. The `ui` crate keeps what is shown
-(`translation.rs`: per message state; `translation_settings.rs`: the
-Experimental tab rows; `translate_pair.rs`: the original/translation fields
-and language lists that "translate and send" and the translation window share;
-`translate_dialog.rs`; `translate_panel.rs`: View > Translation Panel, #1171;
-`translate_effect.rs`: the mask and frames of its update effects, #1188, D104).
+model card, and carry a `CancelToken`. The GPL-3.0-only `translate-ui` crate
+owns bounded received-message translation state, the original/translation
+pair, the translation panel's input fields, state, controls and rendering, and
+the translate-and-send dialog's input fields, pair initialization, language
+controls, focus movement and content rendering (`translate-ui::panel` and
+`translate-ui::dialog`). Their constructors create the `ui-common::TextInput`
+fields directly; the panel focuses its original field when first rendered. The
+dialog host keeps its overlay, draft restoration,
+send/cancel actions and platform button ordering.
+The panel's `PanelHost` API supplies the translator, animation setting,
+server/model availability, localized text, theme colors and app-specific
+window frame. Window creation and management, draft restoration and chat
+sending stay in the host. Its dependencies
+are `model`, `translate`, `ui-common` and GPUI; it has no IRC, chat-specific
+UI, upload or credential dependency. CayenChat's `ui` keeps settings,
+credential access, IRC message lookup and window integration;
+`translation_settings.rs` remains the Experimental tab rows.
 The `ipc` module is the local door for other programs of the same user (#1179,
 D102): a Unix socket or Windows named pipe reachable by the owner only, one
 request and one answer per connection, a `Handler` trait that the `ui` crate
@@ -494,6 +512,27 @@ order until both reading and JSON parsing succeed; missing keys fall back only
 to that product's bundled catalogs. The reverse lookup uses the same catalogs.
 crate depends on `model` only for protocol-independent Japanese phrase
 selection and has no dependency on `app`, `storage`, IRC, or upload.
+
+#### IME key handling (#1430, #1635)
+
+For ordinary editing, follow the platform's text navigation and selection
+bindings. During composition, let the platform input system interpret keys
+according to the user's IME settings. For example, Mozc's MS-IME and ATOK
+keymaps swap the roles of Left/Right and Shift+Left/Right for moving between
+segments and changing their length. Preserve the modifiers and never swap
+these actions in the application.
+
+A key consumed by the input method must not also move the editor selection,
+trigger a shortcut or send a message. Handle keys the input system passes
+back through normal dispatch. Render the preedit text and highlight the target
+segment reported by the input system. When there is no target segment, show
+the reported caret position when available. Do not infer the segment or
+caret from the key pressed.
+
+When checking a conversion regression, compare the same input sequence in
+another editor using the same IME and keymap. Check both segment movement
+and resizing, then confirm that accepting the conversion commits the text
+once and leaves it in the draft.
 
 ### ui
 
@@ -2462,10 +2501,19 @@ of queued LATEST requests; one per channel. Every accepted request ends in
 exactly one `OlderChannelHistory` (`More`, `Beginning`, `Failed`); PART,
 KICK or losing the capability ends queued ones as failures.
 
-Insertion (`insert_older_history`): the answer is matched by its request
-number, so a page for a left channel, a closed or replaced conversation, or
-an ended session is ignored (the UI also drops events of an old connection
-generation). Lines already near the top of the log (a repeated page,
+Insertion (`insert_older_history`): the app records each in-flight request's
+network and conversation when it starts. Its lines and end are routed by that
+request record, so a later `CASEMAPPING` change cannot send them to a different
+conversation with the same folded name. On PART/KICK, `AppState::parted_channel`
+chooses the joined conversation once: an exact announced spelling wins; if
+there is no exact spelling, a unique joined conversation matching the current
+`NameRule` is used. An ambiguous match is left untouched. The same conversation
+ID clears its joined state and older-history state, including the in-flight
+request route. A response already in flight is ignored, so it cannot add lines
+or request another page after leaving. A late page for a left channel, a closed
+or replaced conversation, or an ended session is ignored (the UI also drops
+events of an old connection generation). Lines
+already near the top of the log (a repeated page,
 recent history, playback) are skipped with a temporary duplicate filter
 seeded from the oldest 256 lines, and lines received recently with the
 conversation's own filter (checked, not recorded, so paging does not push
