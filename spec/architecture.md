@@ -543,6 +543,14 @@ segment reported by the input system. When there is no target segment, show
 the reported caret position when available. Do not infer the segment or
 caret from the key pressed.
 
+On X11, XIM supplies both feedback ranges and a caret in `PreeditDraw`. Keep
+the feedback range when it identifies a target; otherwise pass a nonnegative
+caret within the preedit's character count as a collapsed selection through
+the existing UTF-16 input-handler path. An XIM provider may report a synthetic
+caret: IBus 1.5.32's XIM bridge reports the preedit length rather than its
+internal caret, so consuming that value does not fix caret movement for that
+provider. Do not infer movement from key events or apply a second editor move.
+
 When checking a conversion regression, compare the same input sequence in
 another editor using the same IME and keymap. Check both segment movement
 and resizing, then confirm that accepting the conversion commits the text
