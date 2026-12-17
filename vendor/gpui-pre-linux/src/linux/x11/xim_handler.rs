@@ -251,6 +251,8 @@ pub struct XimHandler {
     pub input_style: InputStyle,
     /// The current input context exists on this connection.
     pub connected: bool,
+    /// Only a replacement IC holds back keys. Dropping the handler discards them.
+    pub(super) pending_keys: Option<Vec<Event>>,
     /// `XIM_CONNECT_REPLY` came, so the server is told `DISCONNECT` when the
     /// connection is given up.
     server_connected: bool,
@@ -286,6 +288,7 @@ impl XimHandler {
             ic_id: Default::default(),
             input_style: InputStyle::PREEDIT_CALLBACKS,
             connected: false,
+            pending_keys: None,
             server_connected: false,
             waiting_since: Some(std::time::Instant::now()),
             window: Default::default(),
@@ -410,7 +413,9 @@ impl XimHandler {
         self.preedit_text.clear();
         self.preedit_feedbacks.clear();
         let attributes = self.create_ic_attributes(client, spot);
-        self.create_ic(client, attributes)
+        self.create_ic(client, attributes)?;
+        self.pending_keys = Some(Vec::new());
+        Ok(())
     }
 
     /// Attributes for `create_ic`, optionally with the preedit spot.
@@ -1175,6 +1180,27 @@ mod tests {
             assert_eq!(*sent.borrow(), ["UnsetIcFocus", "SetIcFocus"]);
             assert_eq!(handler.ic_id, 7);
         }
+    }
+
+    #[test]
+    fn only_replacement_waits_hold_keys_and_timeout_drops_them() {
+        let mut client = Recording::default();
+        let mut handler = ready_handler(&mut client);
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+        assert!(handler.pending_keys.is_none());
+        created(&mut handler, &mut client, 7);
+        handler.recreate_input_context(&mut client, None).unwrap();
+        let keys = handler.pending_keys.as_mut().unwrap();
+        keys.push(Event::KeyPress(xproto::KeyPressEvent::default()));
+        let (mut client, mut handler) = (Some(client), Some(handler));
+        assert!(!stalled_after(BEFORE, &mut client, &mut handler));
+        assert!(stalled_after(
+            XimHandler::ANSWER_TIMEOUT,
+            &mut client,
+            &mut handler
+        ));
+        assert!(handler.is_none());
     }
 
     #[test]

@@ -752,6 +752,17 @@ impl X11Client {
                     continue;
                 };
                 let xim_connected = xim_handler.connected;
+                if let Some(keys) = &mut xim_handler.pending_keys
+                    && matches!(event, Event::KeyPress(_) | Event::KeyRelease(_))
+                {
+                    if keys.len() < 256 {
+                        keys.push(event);
+                    } else {
+                        log::warn!("XIM replacement key buffer full");
+                    }
+                    state.restore_xim(ximc, xim_handler);
+                    continue;
+                }
                 drop(state);
 
                 let xim_filtered = ximc.filter_event(&event, &mut xim_handler);
@@ -759,6 +770,11 @@ impl X11Client {
                     xim_handler.heard_from_server();
                 }
                 let xim_callback_event = xim_handler.last_callback_event.take();
+                let pending = if !xim_connected && xim_handler.connected {
+                    xim_handler.pending_keys.take()
+                } else {
+                    None
+                };
 
                 let mut state = self.0.borrow_mut();
                 state.restore_xim(ximc, xim_handler);
@@ -774,6 +790,11 @@ impl X11Client {
 
                 if let Some(event) = xim_callback_event {
                     self.handle_xim_callback_event(event);
+                }
+                if let Some(keys) = pending {
+                    for key in keys {
+                        self.xim_handle_event(key);
+                    }
                 }
 
                 match xim_filtered {
