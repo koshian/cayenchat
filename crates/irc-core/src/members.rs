@@ -97,6 +97,7 @@ pub(crate) struct Summary {
 pub(crate) struct MemberTable {
     mapping: CaseMapping,
     channels: HashMap<String, Channel>,
+    folded_channels: HashMap<String, Vec<String>>,
     total: usize,
     total_bytes: usize,
 }
@@ -154,12 +155,8 @@ impl MemberTable {
             return Some(exact);
         }
         let folded = self.mapping.fold(channel);
-        let mut matches = self
-            .channels
-            .iter()
-            .filter(|(_, table)| self.mapping.fold(&table.name) == folded);
-        let (key, _) = matches.next()?;
-        matches.next().is_none().then(|| key.clone())
+        let matches = self.folded_channels.get(&folded)?;
+        (matches.len() == 1).then(|| matches[0].clone())
     }
 
     fn key(&self, nickname: &str) -> String {
@@ -187,6 +184,13 @@ impl MemberTable {
             .map(|channel| channel.members.len())
             .sum();
         self.total_bytes = self.channels.values().map(|channel| channel.bytes).sum();
+        self.folded_channels.clear();
+        for (key, channel) in &self.channels {
+            self.folded_channels
+                .entry(mapping.fold(&channel.name))
+                .or_default()
+                .push(key.clone());
+        }
     }
 
     /// Our own JOIN: a new, empty table for `channel`, whatever an earlier
@@ -198,12 +202,16 @@ impl MemberTable {
             return false;
         }
         self.channels.insert(
-            key,
+            key.clone(),
             Channel {
                 name: channel.to_owned(),
                 ..Channel::default()
             },
         );
+        self.folded_channels
+            .entry(self.mapping.fold(channel))
+            .or_default()
+            .push(key);
         true
     }
 
@@ -216,6 +224,13 @@ impl MemberTable {
 
     fn forget_key(&mut self, key: &str) {
         if let Some(old) = self.channels.remove(key) {
+            let folded = self.mapping.fold(&old.name);
+            if let Some(keys) = self.folded_channels.get_mut(&folded) {
+                keys.retain(|candidate| candidate != key);
+                if keys.is_empty() {
+                    self.folded_channels.remove(&folded);
+                }
+            }
             self.total = self.total.saturating_sub(old.members.len());
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
         }

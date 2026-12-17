@@ -48,6 +48,7 @@ pub(crate) struct PresenceIndex {
     by_nick: HashMap<String, UserId>,
     users: HashMap<UserId, Presence>,
     channels: HashMap<String, Members>,
+    folded_channels: HashMap<String, Vec<String>>,
     /// How the server compares names (`CASEMAPPING`), nicknames included.
     casemapping: CaseMapping,
 }
@@ -65,31 +66,42 @@ impl PresenceIndex {
             return Some(exact);
         }
         let folded = self.casemapping.fold(channel);
-        let mut matches = self
-            .channels
-            .iter()
-            .filter(|(_, entry)| self.casemapping.fold(&entry.name) == folded);
-        let (key, _) = matches.next()?;
-        matches.next().is_none().then(|| key.clone())
+        let matches = self.folded_channels.get(&folded)?;
+        (matches.len() == 1).then(|| matches[0].clone())
     }
 
     /// Starts a fresh presence bucket for one own JOIN spelling.
     pub(crate) fn own_join(&mut self, channel: &str) {
         let key = self.channel_key(channel);
         if let Some(old) = self.channels.remove(&key) {
+            self.remove_folded_key(&key, &old.name);
             for id in old.users {
                 self.leave(id, &key);
             }
         }
         let arc_key: Arc<str> = Arc::from(key.as_str());
         self.channels.insert(
-            key,
+            key.clone(),
             Members {
                 key: arc_key,
                 name: channel.to_owned(),
                 ..Members::default()
             },
         );
+        self.folded_channels
+            .entry(self.casemapping.fold(channel))
+            .or_default()
+            .push(key);
+    }
+
+    fn remove_folded_key(&mut self, key: &str, channel: &str) {
+        let folded = self.casemapping.fold(channel);
+        if let Some(keys) = self.folded_channels.get_mut(&folded) {
+            keys.retain(|candidate| candidate != key);
+            if keys.is_empty() {
+                self.folded_channels.remove(&folded);
+            }
+        }
     }
 
     /// Compares channel names with `casemapping` from now on, re-keying the
@@ -99,6 +111,13 @@ impl PresenceIndex {
             return;
         }
         self.casemapping = casemapping;
+        self.folded_channels.clear();
+        for (key, channel) in &self.channels {
+            self.folded_channels
+                .entry(casemapping.fold(&channel.name))
+                .or_default()
+                .push(key.clone());
+        }
         // Nicknames are keyed the same way. Two users the new mapping folds
         // alike keep one entry (the lowest id); the server announces its
         // mapping before anyone is seen, so this is empty in practice.
@@ -137,7 +156,7 @@ impl PresenceIndex {
             .and_then(|id| self.users.get(&id))
             .into_iter()
             .flat_map(|presence| &presence.channels)
-            .map(|key| key.to_string())
+            .map(|key| self.casemapping.fold(key))
             .collect()
     }
 
@@ -319,6 +338,7 @@ impl PresenceIndex {
             return;
         };
         if let Some(members) = self.channels.remove(&channel_key) {
+            self.remove_folded_key(&channel_key, &members.name);
             for id in members.users {
                 self.leave(id, &channel_key);
             }
@@ -777,6 +797,38 @@ mod cost {
                 roster_bytes / 1024,
                 index_bytes / 1024,
             );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn channel_resolution_cost() {
+        let mut index = PresenceIndex::default();
+        let mut folded_lookup = HashMap::new();
+        for n in 0..2_000 {
+            let name = format!("#perf{n:04}");
+            index.own_join(&name);
+            folded_lookup.insert(index.casemapping.fold(&name), name);
+        }
+        let cases = [
+            ("exact", "#perf1999"),
+            ("folded", "#PERF1999"),
+            ("missing", "#absent"),
+        ];
+        for (label, query) in cases {
+            let expected = folded_lookup.get(&index.casemapping.fold(query));
+            assert_eq!(index.resolve_channel_key(query).as_ref(), expected);
+            let start = Instant::now();
+            for _ in 0..100_000 {
+                std::hint::black_box(index.resolve_channel_key(query));
+            }
+            let indexed = start.elapsed();
+            let start = Instant::now();
+            for _ in 0..100_000 {
+                std::hint::black_box(folded_lookup.get(&index.casemapping.fold(query)));
+            }
+            let baseline = start.elapsed();
+            println!("{label}: indexed={indexed:?} folded-map-baseline={baseline:?}");
         }
     }
 }

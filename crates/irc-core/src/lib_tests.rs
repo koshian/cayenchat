@@ -9554,6 +9554,47 @@ fn names_after_rekey_updates_the_joined_spelling_without_adding_an_alias() {
     ));
 }
 
+#[test]
+fn changed_case_part_then_folded_names_keep_core_membership_aligned() {
+    let mut roster = RosterTracker::default();
+    let mut isupport = Isupport::default();
+    isupport.casemapping = CaseMapping::Ascii;
+    roster.rekey(isupport.casemapping);
+    let mut feed = |line: &str| {
+        let message: IrcMessage = line.parse().unwrap();
+        roster.apply(&message, &isupport, |nickname| nickname == "me")
+    };
+    feed(":me!u@h JOIN #room[[");
+    feed(":irc 353 me = #room[[ :alice");
+    feed(":irc 366 me #room[[ :End of NAMES");
+    feed(":me!u@h JOIN #room{{");
+    feed(":irc 353 me = #room{{ :bob");
+    feed(":irc 366 me #room{{ :End of NAMES");
+    drop(feed);
+
+    isupport.casemapping = CaseMapping::Rfc1459;
+    roster.rekey(isupport.casemapping);
+    let mut feed = |line: &str| {
+        let message: IrcMessage = line.parse().unwrap();
+        roster.apply(&message, &isupport, |nickname| nickname == "me")
+    };
+    assert!(feed(":me!u@h PART #ROOM[[").is_empty());
+    feed(":irc 353 me = #room[{ :newpeer");
+    let events = feed(":irc 366 me #room[{ :End of NAMES");
+    drop(feed);
+
+    assert_eq!(roster.members.channel_names(), ["#room{{"]);
+    assert_eq!(roster.members.len("#room{{"), Some(1));
+    assert!(roster.presence.in_channel("#room{{", "newpeer"));
+    assert!(!roster.presence.in_channel("#room{{", "bob"));
+    assert!(!roster.presence.in_channel("#room{{", "alice"));
+    assert!(matches!(
+        events.as_slice(),
+        [Event::Roster(crate::RosterEvent::Names { channel, users })]
+            if channel == "#room[{" && users.iter().any(|member| member.nickname == "newpeer")
+    ));
+}
+
 /// Registration with CAP and PASS, then what the server's 005 changes: the
 /// rank symbols of `PREFIX` and the channel types of `CHANTYPES`. The next
 /// connection starts again from the defaults.
