@@ -167,6 +167,16 @@ fn an_unknown_model_is_a_usage_error_and_sends_nothing() {
 }
 
 #[test]
+fn an_invalid_language_is_cleaned_for_the_terminal() {
+    let socket = socket(Ok("x".into()), true);
+    let (status, out, err) = invoke(&["--to", "x\u{202e}"], &socket, b"text");
+    assert_eq!((status, out.as_str()), (EXIT_USAGE, ""));
+    assert!(err.contains("unknown language \"x\u{200b}\""), "{err:?}");
+    assert!(!err.contains('\u{202e}'), "{err:?}");
+    assert!(socket.fake.seen.lock().unwrap().is_empty());
+}
+
+#[test]
 fn a_model_that_is_not_downloaded_is_an_error_not_another_model() {
     let socket = socket(Err(Reason::NoModel), true);
     let (status, out, err) = invoke(&["--model", "8b"], &socket, b"text");

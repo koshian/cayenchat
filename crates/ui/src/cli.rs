@@ -274,6 +274,7 @@ pub fn run(
     err: &mut impl Write,
 ) -> i32 {
     let fail = |err: &mut dyn Write, status: i32, message: &str| {
+        let message = display::terminal_text(message);
         let _ = writeln!(err, "{COMMAND_NAME}: {message}");
         status
     };
@@ -284,6 +285,7 @@ pub fn run(
         }
         Ok(Parsed::Run(options)) => options,
         Err(message) => {
+            let message = display::terminal_text(&message);
             let _ = writeln!(err, "{COMMAND_NAME}: {message}\n\n{USAGE}");
             return EXIT_USAGE;
         }
@@ -327,7 +329,7 @@ pub fn run(
             }
         }
         // The daemon's or a server's words may carry anything.
-        Err(message) => fail(err, EXIT_FAILURE, &display::terminal_text(&message)),
+        Err(message) => fail(err, EXIT_FAILURE, &message),
     }
 }
 
