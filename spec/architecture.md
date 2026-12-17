@@ -397,11 +397,13 @@ sending stay in the host. Its dependencies
 are `model`, `translate`, `ui-common` and GPUI; it has no IRC, chat-specific
 UI, upload or credential dependency. CayenChat's `ui` keeps settings
 persistence, credential access, IRC message lookup, settings-window
-integration and host actions; `translation_settings.rs` adapts those actions
-to the shared `translate-ui::settings` model-row and server configuration
-state. Shared settings presentation state must not depend on `storage`, IRC,
-chat UI, upload or credentials. A host supplies settings snapshots and
-handles model file operations, persistence and API-key access.
+integration and host actions; `translation_settings.rs` supplies its model
+rows, editable server fields, localized labels, theme values and operation
+callbacks to the reusable `translate-ui::settings` views. A host may provide
+its own text inputs and key controls while using the same shared server
+settings section. Shared settings presentation state and views must not depend
+on `storage`, IRC, chat UI, upload or credentials. A host supplies settings
+snapshots and handles model file operations, persistence and API-key access.
 The `ipc` module is the local door for other programs of the same user (#1179,
 D102): a Unix socket or Windows named pipe reachable by the owner only, one
 request and one answer per connection, a `Handler` trait that the `ui` crate
