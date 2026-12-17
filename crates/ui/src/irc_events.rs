@@ -21,6 +21,9 @@ pub(crate) struct ConversationIds {
     channels: HashMap<(NetworkId, String), ConversationId>,
     configured: HashMap<(NetworkId, String), ConversationId>,
     peers: HashMap<(NetworkId, String), ConversationId>,
+    /// The current, unfolded peer name for every routable private ID. The
+    /// folded lookup is rebuilt from this source when CASEMAPPING changes.
+    peer_names: HashMap<(NetworkId, ConversationId), String>,
     pending_history: HashMap<(NetworkId, bool, String), ConversationId>,
     announced: HashSet<ConversationId>,
 }
@@ -32,6 +35,7 @@ impl ConversationIds {
             channels: HashMap::new(),
             configured: HashMap::new(),
             peers: HashMap::new(),
+            peer_names: HashMap::new(),
             pending_history: HashMap::new(),
             announced: HashSet::new(),
         }
@@ -44,6 +48,7 @@ impl ConversationIds {
             channels: HashMap::new(),
             configured: HashMap::new(),
             peers: HashMap::new(),
+            peer_names: HashMap::new(),
             pending_history: HashMap::new(),
             announced: state
                 .conversations()
@@ -66,9 +71,15 @@ impl ConversationIds {
                     );
                 }
                 ConversationKind::Private { peer_key } => {
-                    ids.peers
-                        .entry((conversation.network, peer_key.clone()))
-                        .or_insert(conversation.id);
+                    if state.private_is_routable(conversation.id) {
+                        ids.peers
+                            .entry((conversation.network, peer_key.clone()))
+                            .or_insert(conversation.id);
+                        ids.peer_names.insert(
+                            (conversation.network, conversation.id),
+                            conversation.name.clone(),
+                        );
+                    }
                 }
             }
         }
@@ -163,6 +174,7 @@ impl ConversationIds {
         state: &AppState,
         network: NetworkId,
         id: ConversationId,
+        from: &str,
         name: &str,
         line: &str,
     ) -> Option<[app::Event; 2]> {
@@ -180,6 +192,7 @@ impl ConversationIds {
             },
             app::Event::ConversationNickChanged {
                 conversation: id,
+                from: from.to_owned(),
                 to: name.to_owned(),
                 line: line.to_owned(),
             },
@@ -214,6 +227,8 @@ impl ConversationIds {
         let id = self.allocate(state);
         let conversation = state.private_conversation_with_id(network, &key, name, id)?;
         self.peers.insert((network, key), conversation);
+        self.peer_names
+            .insert((network, conversation), name.to_owned());
         Some(conversation)
     }
 
@@ -222,6 +237,19 @@ impl ConversationIds {
         let from_key = rule.fold(from);
         let to_key = rule.fold(to);
         if let Some(id) = self.peers.remove(&(network, from_key)) {
+            self.peer_names.insert((network, id), to.to_owned());
+            let displaced: Vec<_> = self
+                .peers
+                .iter()
+                .filter_map(|((owner, key), other)| {
+                    (*owner == network && key == &to_key && *other != id).then_some(*other)
+                })
+                .collect();
+            for other in displaced {
+                self.peer_names.remove(&(network, other));
+            }
+            self.peers
+                .retain(|(owner, key), _| *owner != network || key != &to_key);
             self.peers.insert((network, to_key), id);
         }
     }
@@ -235,6 +263,7 @@ impl ConversationIds {
         self.channels.retain(|_, id| !forget(id));
         self.configured.retain(|_, id| !forget(id));
         self.peers.retain(|_, id| !forget(id));
+        self.peer_names.retain(|(_, id), _| !forget(id));
         self.pending_history.retain(|_, id| !forget(id));
         self.announced.retain(|id| !forget(id));
     }
@@ -271,14 +300,14 @@ impl ConversationIds {
             }
         }
         let peers: Vec<_> = self
-            .peers
+            .peer_names
             .iter()
-            .filter_map(|((owner, _), id)| {
+            .filter_map(|((owner, id), name)| {
                 (*owner == network)
                     .then(|| state.conversation(*id))
                     .flatten()
                     .filter(|conversation| conversation.is_private())
-                    .map(|conversation| ((network, rule.fold(&conversation.name)), *id))
+                    .map(|_| ((network, rule.fold(name)), *id))
             })
             .collect();
         self.peers.retain(|(owner, _), _| *owner != network);
@@ -630,7 +659,7 @@ impl ChatWindow {
             app::Event::UserNickChanged { from, to, .. } => self
                 .conversation_ids
                 .peer_id(&self.state, network, from)
-                .map(|id| (id, to.clone())),
+                .map(|id| (id, from.clone(), to.clone())),
             _ => None,
         };
         if !self
@@ -649,10 +678,10 @@ impl ChatWindow {
         {
             self.state.apply(network, identified, &context);
         }
-        let rename_events = renamed.as_ref().and_then(|(id, name)| match &event {
+        let rename_events = renamed.as_ref().and_then(|(id, from, name)| match &event {
             app::Event::UserNickChanged { line, .. } => {
                 self.conversation_ids
-                    .renamed_events(&self.state, network, *id, name, line)
+                    .renamed_events(&self.state, network, *id, from, name, line)
             }
             _ => None,
         });
@@ -1819,7 +1848,14 @@ mod conversation_id_tests {
         };
         assert!(ids.prepare_event(&mut desktop, network, &rename));
         let rename_events = ids
-            .renamed_events(&desktop, network, carol, "bob", "carol is now known as bob")
+            .renamed_events(
+                &desktop,
+                network,
+                carol,
+                "carol",
+                "bob",
+                "carol is now known as bob",
+            )
             .unwrap();
         for event in rename_events {
             desktop.apply(network, event.clone(), &context);
@@ -1847,6 +1883,7 @@ mod conversation_id_tests {
         for subscriber in [&desktop, &other] {
             assert_eq!(subscriber.private_id(network, "bob"), Some(carol));
             assert_eq!(subscriber.conversation(carol).unwrap().name, "bob");
+            assert!(!subscriber.private_is_routable(old_bob));
             assert_eq!(
                 subscriber
                     .conversation(carol)
@@ -1860,6 +1897,13 @@ mod conversation_id_tests {
             let old_messages = &subscriber.conversation(old_bob).unwrap().messages;
             assert_eq!(old_messages.len(), 1);
             assert_eq!(old_messages[0].text, "old history");
+        }
+
+        for subscriber in [&mut desktop, &mut other] {
+            let rule = subscriber.name_rule(network);
+            subscriber.set_name_rule(network, rule);
+            assert_eq!(subscriber.private_id(network, "bob"), Some(carol));
+            assert!(!subscriber.private_is_routable(old_bob));
         }
     }
 
@@ -1929,6 +1973,31 @@ mod conversation_id_tests {
         assert_eq!(state.conversation(old_bob).unwrap().name, "bob");
         assert!(state.private_is_routable(alice));
         assert!(!state.private_is_routable(old_bob));
+    }
+
+    #[::core::prelude::v1::test]
+    fn private_ids_survive_case_mapping_round_trip() {
+        let network = NetworkId(15);
+        let mut state = AppState::with_networks(vec![NetworkConfig {
+            id: network,
+            name: "mapping-round-trip".into(),
+            channels: Vec::new(),
+            name_rule: NameRule::ascii_caseless(&[]),
+        }]);
+        let mut ids = ConversationIds::empty();
+        let square = ids.peer(&mut state, network, "Bob[").unwrap();
+        let curly = ids.peer(&mut state, network, "Bob{").unwrap();
+        assert_ne!(square, curly);
+
+        let rfc1459 = NameRule::ascii_caseless(&[('[', '{'), (']', '}'), ('\\', '|')]);
+        state.set_name_rule(network, rfc1459);
+        ids.reindex(&state, network, rfc1459);
+        let ascii = NameRule::ascii_caseless(&[]);
+        state.set_name_rule(network, ascii);
+        ids.reindex(&state, network, ascii);
+
+        assert_eq!(ids.peer(&mut state, network, "Bob["), Some(square));
+        assert_eq!(ids.peer(&mut state, network, "Bob{"), Some(curly));
     }
 
     #[::core::prelude::v1::test]

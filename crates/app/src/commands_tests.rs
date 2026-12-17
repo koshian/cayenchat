@@ -200,6 +200,29 @@ fn typed_text_goes_to_the_selected_conversation_once_it_is_joined() {
 }
 
 #[test]
+fn a_reconnected_private_route_does_not_make_old_history_sendable() {
+    let mut state = state(&[]);
+    let old_bob = state
+        .private_conversation(NET, "bob", "bob", Missing::Create)
+        .unwrap();
+    let carol = ConversationId(99);
+    state.private_conversation_with_id(NET, "bob", "carol", carol);
+    state.rename_private_id(NET, carol, "bob");
+    state.dispatch(Command::SelectChannel(old_bob));
+
+    state.set_name_rule(NET, ASCII);
+
+    assert!(!state.private_is_routable(old_bob));
+    assert_eq!(
+        state.dispatch(Command::SendText {
+            text: "must not send",
+            notice: false,
+        }),
+        [Effect::Refused(Refusal::NoChannel)]
+    );
+}
+
+#[test]
 fn a_typed_join_selects_what_is_already_joined_and_waits_for_the_rest() {
     let mut state = state(&["#a", "#b"]);
     let (a, b) = (id(&state, "#a"), id(&state, "#b"));

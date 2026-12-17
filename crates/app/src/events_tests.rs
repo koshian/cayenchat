@@ -592,6 +592,86 @@ fn a_renamed_peer_keeps_its_id_when_the_new_nickname_has_old_history() {
 }
 
 #[test]
+fn id_resolved_private_rename_writes_the_same_nick_log_effect() {
+    let mut state = state();
+    online(&mut state);
+    apply(
+        &mut state,
+        Event::PrivateMessage(incoming("alice", "before")),
+    );
+    let alice = state.private_id(NET, "alice").unwrap();
+
+    let effects = apply(
+        &mut state,
+        Event::ConversationNickChanged {
+            conversation: alice,
+            from: "alice".into(),
+            to: "rob".into(),
+            line: "alice is now known as rob".into(),
+        },
+    );
+
+    assert!(matches!(
+        &effects[..],
+        [Effect::Log(LogLine {
+            private: true,
+            conversation,
+            kind: LogKind::Nick,
+            nick,
+            body,
+            ..
+        })] if conversation == "alice" && nick == "alice" && body == "rob"
+    ));
+    assert_eq!(state.conversation(alice).unwrap().name, "rob");
+}
+
+#[test]
+fn a_displaced_private_route_stays_unroutable_after_reconnect_name_rule() {
+    let mut state = state();
+    online(&mut state);
+    apply(
+        &mut state,
+        Event::PrivateMessage(incoming("bob", "old bob")),
+    );
+    let old_bob = state.private_id(NET, "bob").unwrap();
+    let carol = ConversationId(999);
+    apply(
+        &mut state,
+        Event::ConversationIdentified {
+            id: carol,
+            name: "carol".into(),
+            kind: ConversationKind::Private {
+                peer_key: "bob".into(),
+            },
+            routable: true,
+        },
+    );
+    apply(
+        &mut state,
+        Event::ConversationNickChanged {
+            conversation: carol,
+            from: "carol".into(),
+            to: "bob".into(),
+            line: "carol is now known as bob".into(),
+        },
+    );
+    assert_eq!(state.private_id(NET, "bob"), Some(carol));
+    assert!(!state.private_is_routable(old_bob));
+
+    let rule = state.name_rule(NET);
+    apply(
+        &mut state,
+        Event::SigningIn {
+            name_rule: rule,
+            line: "reconnected".into(),
+        },
+    );
+
+    assert_eq!(state.private_id(NET, "bob"), Some(carol));
+    assert!(!state.private_is_routable(old_bob));
+}
+
+#[test]
 fn an_accepted_message_is_confirmed_once() {
     let mut state = state();
     online(&mut state);

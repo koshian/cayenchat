@@ -135,6 +135,7 @@ pub enum Event {
     /// backend adapter.
     ConversationNickChanged {
         conversation: ConversationId,
+        from: String,
         to: String,
         line: String,
     },
@@ -685,11 +686,20 @@ impl AppState {
             }
             Event::ConversationNickChanged {
                 conversation,
+                from,
                 to,
                 line,
             } => {
                 self.rename_private_id(network, conversation, &to);
                 self.append_conversation_activity(conversation, line);
+                effects.push(Effect::Log(LogLine {
+                    private: true,
+                    conversation: from.clone(),
+                    kind: LogKind::Nick,
+                    nick: from,
+                    body: to,
+                    time: None,
+                }));
             }
             Event::UserQuit {
                 nickname,

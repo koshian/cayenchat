@@ -1170,7 +1170,11 @@ impl AppState {
         let to_key = self.name_rule(network).fold(to_name);
         if let Some(routes) = self.private_routes.get_mut(&network) {
             routes.retain(|_, route| *route != id);
-            routes.insert(to_key.clone(), id);
+            if let Some(replaced) = routes.insert(to_key.clone(), id)
+                && replaced != id
+            {
+                self.private_route_names.remove(&replaced);
+            }
         }
         self.private_route_names.insert(id, to_name.to_owned());
         let conversation = self.changed_conversation(position);
@@ -1375,11 +1379,16 @@ impl AppState {
             if id.0 < channel.0 {
                 *channel = id;
             }
-        } else if private_route && let ConversationKind::Private { peer_key } = &kind {
-            self.private_routes
+        } else if private_route
+            && let ConversationKind::Private { peer_key } = &kind
+            && let Some(replaced) = self
+                .private_routes
                 .entry(network)
                 .or_default()
-                .insert(peer_key.clone(), id);
+                .insert(peer_key.clone(), id)
+            && replaced != id
+        {
+            self.private_route_names.remove(&replaced);
         }
         let index = self
             .conversations
