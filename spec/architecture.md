@@ -513,6 +513,27 @@ to that product's bundled catalogs. The reverse lookup uses the same catalogs.
 crate depends on `model` only for protocol-independent Japanese phrase
 selection and has no dependency on `app`, `storage`, IRC, or upload.
 
+#### IME key handling (#1430, #1635)
+
+For ordinary editing, follow the platform's text navigation and selection
+bindings. During composition, let the platform input system interpret keys
+according to the user's IME settings. For example, Mozc's MS-IME and ATOK
+keymaps swap the roles of Left/Right and Shift+Left/Right for moving between
+segments and changing their length. Preserve the modifiers and never swap
+these actions in the application.
+
+A key consumed by the input method must not also move the editor selection,
+trigger a shortcut or send a message. Handle keys the input system passes
+back through normal dispatch. Render the preedit text and highlight the target
+segment reported by the input system. When there is no target segment, show
+the reported caret position when available. Do not infer the segment or
+caret from the key pressed.
+
+When checking a conversion regression, compare the same input sequence in
+another editor using the same IME and keymap. Check both segment movement
+and resizing, then confirm that accepting the conversion commits the text
+once and leaves it in the draft.
+
 ### ui
 
 GPUI desktop interface.
