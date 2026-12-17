@@ -36,6 +36,14 @@ pub struct SettingsView {
     feedback: Option<String>,
 }
 
+impl Drop for SettingsView {
+    /// Closing the settings window stops the downloads: nothing would apply
+    /// their result then. The partial files stay and are continued next time.
+    fn drop(&mut self) {
+        self.cancel_downloads();
+    }
+}
+
 fn slot(model: ModelId) -> usize {
     ModelId::ALL
         .iter()
@@ -414,58 +422,70 @@ impl SettingsView {
         let url = self.settings(cx).server_url;
         let backend = self.settings(cx).credential_backend;
         let secret = bind_translation_key(&url, &key);
-        let writing = cx.background_executor().spawn(async move {
-            CredentialStore::open(backend).set(&SecretKey::TranslationServerKey, &secret)
-        });
-        self.key_written(writing, Some(url), cx);
+        self.key_written(
+            move || CredentialStore::open(backend).set(&SecretKey::TranslationServerKey, &secret),
+            Some(url),
+            cx,
+        );
     }
 
     fn delete_key(&mut self, cx: &mut Context<Self>) {
         let backend = self.settings(cx).credential_backend;
-        let deleting = cx.background_executor().spawn(async move {
-            CredentialStore::open(backend).delete(&SecretKey::TranslationServerKey)
-        });
-        self.key_written(deleting, None, cx);
+        self.key_written(
+            move || CredentialStore::open(backend).delete(&SecretKey::TranslationServerKey),
+            None,
+            cx,
+        );
     }
 
+    /// The application writes the key and notes it in the settings, whether
+    /// this window is still open or not; the window only shows the outcome.
     fn key_written(
         &mut self,
-        writing: impl Future<Output = Result<(), cayenchat_storage::CredentialError>> + 'static,
+        write: impl FnOnce() -> Result<(), cayenchat_storage::CredentialError> + Send + 'static,
         key_url: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let saved = key_url.is_some();
+        let started = self
+            .app
+            .update(cx, |app, cx| app.write_key(write, key_url, cx))
+            .ok()
+            .flatten();
+        let Some(result) = started else {
+            // Another write is still running.
+            return;
+        };
         cx.spawn(async move |this, cx| {
-            let result = writing.await;
+            let Ok(result) = result.await else { return };
             let _ = this.update(cx, |this, cx| {
                 let i18n = this.i18n(cx);
-                match result {
+                this.feedback = Some(match result {
                     Ok(()) => {
-                        let saved = key_url.is_some();
                         if saved {
                             this.key.update(cx, |field, cx| field.set_text("", cx));
                         }
-                        this.change(
-                            true,
-                            |settings| {
-                                settings.server_key_saved = saved;
-                                settings.server_key_url = key_url.unwrap_or_default();
-                            },
-                            cx,
-                        );
-                        if this.feedback.is_none() {
-                            this.feedback = Some(i18n.text(if saved {
-                                "translation_server_key_saved_feedback"
-                            } else {
-                                "translation_server_key_deleted_feedback"
-                            }));
-                        }
+                        i18n.text(if saved {
+                            "translation_server_key_saved_feedback"
+                        } else {
+                            "translation_server_key_deleted_feedback"
+                        })
                     }
-                    Err(error) => this.feedback = Some(error.to_string()),
-                }
+                    Err(error) => error,
+                });
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Stops every download; what was fetched stays and is continued later.
+    fn cancel_downloads(&self) {
+        for entry in &self.entries {
+            if let ModelState::Downloading { cancel, .. } = &entry.state {
+                cancel.cancel();
+            }
+        }
     }
 
     // ----- drawing -----

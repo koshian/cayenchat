@@ -41,6 +41,8 @@ pub struct Cayenslate {
     panels_aside: Vec<WindowHandle<Panel<Cayenslate>>>,
     settings_window: Option<WindowHandle<SettingsView>>,
     last_panel_request: Option<Instant>,
+    /// A credential write is running (see `write_key`).
+    key_busy: bool,
     door: CancelToken,
     _listening: Option<Listening>,
 }
@@ -79,6 +81,7 @@ impl Cayenslate {
             panels_aside: Vec::new(),
             settings_window: None,
             last_panel_request: None,
+            key_busy: false,
             door: CancelToken::new(),
             _listening: None,
         };
@@ -99,7 +102,19 @@ impl Cayenslate {
         let bridge = ipc::Bridge::new(sender, self.door.clone());
         // Opening happens on the transport's own thread, so this returns at
         // once.
-        self._listening = Some(Listening::open(&path, Arc::new(bridge)));
+        // Another window already listens (two `cayenslate --panel` started
+        // this program at once): this one has nothing to do, and ends, so
+        // that no window is left that does not receive the texts.
+        let (failed, taken) = futures_channel::oneshot::channel::<()>();
+        self._listening = Some(Listening::open_or(&path, Arc::new(bridge), move || {
+            let _ = failed.send(());
+        }));
+        cx.spawn(async move |_, cx| {
+            if taken.await.is_ok() {
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             // Ends when the door is dropped and with it the sender.
             while let Some(job) = jobs.next().await {
@@ -196,6 +211,51 @@ impl Cayenslate {
             self.i18n
                 .format("cayenslate_settings_not_saved", &[("error", &error)])
         })
+    }
+
+    /// Writes (or, with `key_url` `None`, deletes) the API key in the
+    /// credential store and notes the result in the settings. The settings
+    /// are changed here, not by the settings window, so a window closed
+    /// meanwhile cannot leave the store and the settings disagreeing. One
+    /// write at a time: `None` when another is running. The result is sent
+    /// to `done` if anyone still waits for it.
+    pub fn write_key(
+        &mut self,
+        write: impl FnOnce() -> Result<(), cayenchat_storage::CredentialError> + Send + 'static,
+        key_url: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<futures_channel::oneshot::Receiver<Result<(), String>>> {
+        if self.key_busy {
+            return None;
+        }
+        self.key_busy = true;
+        let writing = cx.background_executor().spawn(async move { write() });
+        let (done, result) = futures_channel::oneshot::channel();
+        cx.spawn(async move |this, cx| {
+            let written = writing.await;
+            let outcome = this
+                .update(cx, |this, cx| {
+                    this.key_busy = false;
+                    match written {
+                        Ok(()) => {
+                            let saved = key_url.is_some();
+                            this.change_settings(
+                                true,
+                                |settings| {
+                                    settings.server_key_saved = saved;
+                                    settings.server_key_url = key_url.unwrap_or_default();
+                                },
+                                cx,
+                            )
+                        }
+                        Err(error) => Err(error.to_string()),
+                    }
+                })
+                .unwrap_or(Ok(()));
+            let _ = done.send(outcome);
+        })
+        .detach();
+        Some(result)
     }
 
     /// The files of the models were looked at again.

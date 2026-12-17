@@ -957,3 +957,24 @@ mod server_limits {
         drop(server);
     }
 }
+
+#[test]
+fn a_second_door_at_the_same_place_reports_that_it_could_not_open() {
+    let directory = tempdir().unwrap();
+    let path = endpoint(directory.path());
+    let _first = Listening::open(&path, Arc::new(Echo(Mutex::default())));
+    // Wait until the first door answers.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while matches!(
+        translate(&path, &request("up")),
+        Err(ClientError::NotRunning(_))
+    ) && std::time::Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let (failed, report) = mpsc::channel();
+    let _second = Listening::open_or(&path, Arc::new(Echo(Mutex::default())), move || {
+        let _ = failed.send(());
+    });
+    report.recv_timeout(Duration::from_secs(10)).unwrap();
+}
