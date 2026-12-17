@@ -44,42 +44,54 @@ fn main() {
             }
         }
     }
-    gpui_platform::application().run(move |cx: &mut App| {
-        theme::apply(cx);
-        bind_keys(cx);
-        let app = cx.new(Cayenslate::new);
-        // Every way out asks the application, which holds the quit back
-        // while a credential write is under way.
-        let quitter = app.downgrade();
-        cx.on_action(move |_: &Quit, cx| {
-            if quitter.update(cx, |app, cx| app.quit(cx)).is_err() {
-                cx.quit();
-            }
+    // GPUI must not end the program by itself with the last window: the
+    // application decides in `Cayenslate::quit`, which waits for a credential
+    // write that is running.
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx: &mut App| {
+            theme::apply(cx);
+            bind_keys(cx);
+            let app = cx.new(Cayenslate::new);
+            // Every way out asks the application, which holds the quit back
+            // while a credential write is under way.
+            let quitter = app.downgrade();
+            cx.on_action(move |_: &Quit, cx| {
+                if quitter.update(cx, |app, cx| app.quit(cx)).is_err() {
+                    cx.quit();
+                }
+            });
+            // A quit asked for from outside (the macOS Dock) takes the same road;
+            // `cx.quit` does not come back to this handler.
+            let requester = app.downgrade();
+            cx.on_quit_request(move |cx| {
+                let _ = requester.update(cx, |app, cx| app.quit(cx));
+                false
+            });
+            let opener = app.downgrade();
+            let closer = app.downgrade();
+            cx.on_action(move |_: &OpenSettings, cx| {
+                let _ = opener.update(cx, |app, cx| app.open_settings(cx));
+            });
+            // The program ends with its last window.
+            cx.on_window_closed(move |cx, _| {
+                if cx.windows().is_empty() && closer.update(cx, |app, cx| app.quit(cx)).is_err() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            // Held for the life of the program: the windows only have weak
+            // references to it.
+            cx.set_global(AppHandle(app.clone()));
+            app.update(cx, |app, cx| {
+                let first_run = app.installed().is_empty() && app.server().is_none();
+                app.open_panel(None::<Request>, cx);
+                if settings || first_run {
+                    app.open_settings(cx);
+                }
+            });
+            cx.activate(true);
         });
-        let opener = app.downgrade();
-        let closer = app.downgrade();
-        cx.on_action(move |_: &OpenSettings, cx| {
-            let _ = opener.update(cx, |app, cx| app.open_settings(cx));
-        });
-        // The program ends with its last window.
-        cx.on_window_closed(move |cx, _| {
-            if cx.windows().is_empty() && closer.update(cx, |app, cx| app.quit(cx)).is_err() {
-                cx.quit();
-            }
-        })
-        .detach();
-        // Held for the life of the program: the windows only have weak
-        // references to it.
-        cx.set_global(AppHandle(app.clone()));
-        app.update(cx, |app, cx| {
-            let first_run = app.installed().is_empty() && app.server().is_none();
-            app.open_panel(None::<Request>, cx);
-            if settings || first_run {
-                app.open_settings(cx);
-            }
-        });
-        cx.activate(true);
-    });
 }
 
 struct AppHandle(#[allow(dead_code)] Entity<Cayenslate>);
