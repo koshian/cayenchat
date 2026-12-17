@@ -49,8 +49,8 @@ const CONSENT_FADE_MS: u64 = 150;
 type Install = Box<dyn FnOnce(&CancelToken) -> Result<(), DownloadError>>;
 
 use cayenchat_translate_ui::settings::{
-    BackendChoice, ModelRowLabels, ServerField, ServerKeyStatus, ServerSettings,
-    ServerSettingsView, download_percent,
+    BackendChoice, ModelActionHandler, ModelRowLabels, ServerField, ServerKeyStatus,
+    ServerSettings, ServerSettingsView, download_percent,
 };
 pub(crate) use cayenchat_translate_ui::settings::{ModelEntry as Entry, ModelState as Model};
 
@@ -170,11 +170,7 @@ fn server_settings(settings: &cayenchat_storage::Experimental) -> ServerSettings
         Some(_) => ServerKeyStatus::ForOtherUrl,
         None => ServerKeyStatus::Missing,
     };
-    ServerSettings {
-        url: settings.translation_server_url.clone(),
-        model: settings.translation_server_model.clone(),
-        key,
-    }
+    ServerSettings { key }
 }
 
 /// What keeps the server address `url` from being used, if anything.
@@ -694,11 +690,23 @@ impl SettingsWindow {
             .keywords([i18n.text(Key::TranslationBackendExternal)]),
         ];
         items.push(
-            element_item(this, |this, _, cx| this.translation_server_view(cx)).keywords([
-                i18n.text(Key::TranslationServerUrl),
-                i18n.text(Key::TranslationServerModel),
-                i18n.text(Key::TranslationServerKey),
-            ]),
+            element_item(this, |this, _, cx| this.translation_server_view(cx))
+                .keywords([
+                    i18n.text(Key::TranslationServerUrl),
+                    i18n.text(Key::TranslationServerUrlHint),
+                    i18n.text(Key::TranslationServerModel),
+                    i18n.text(Key::TranslationServerModelHint),
+                    i18n.text(Key::TranslationServerKey),
+                    i18n.text(Key::TranslationServerKeyHint),
+                ])
+                .english(&[
+                    &i18n.text(Key::TranslationServerUrl),
+                    &i18n.text(Key::TranslationServerUrlHint),
+                    &i18n.text(Key::TranslationServerModel),
+                    &i18n.text(Key::TranslationServerModelHint),
+                    &i18n.text(Key::TranslationServerKey),
+                    &i18n.text(Key::TranslationServerKeyHint),
+                ]),
         );
         items
     }
@@ -736,7 +744,7 @@ impl SettingsWindow {
         let key_missing = self.i18n.text(Key::TranslationServerKeyNone).into();
         let key_current = self.i18n.text(Key::TranslationServerKeySaved).into();
         let key_other = self.i18n.text(Key::TranslationServerKeyOtherAddress).into();
-        let key_controls = self.server_key_row(cx);
+        let key_controls = self.server_key_row(&settings, cx);
         cayenchat_translate_ui::settings::server_settings_view(
             &settings,
             ServerSettingsView {
@@ -757,13 +765,11 @@ impl SettingsWindow {
     /// The state of the API key, the field for a new one and its buttons.
     /// The key is written to the credential store at once; the field is
     /// emptied and never shows a saved key.
-    fn server_key_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn server_key_row(&mut self, settings: &ServerSettings, cx: &mut Context<Self>) -> AnyElement {
         let i18n = &self.i18n;
-        // From the note: showing the row never reads the store (#642). And
-        // from what was saved, as for the address above.
-        let saved = &self.saved.experimental;
-        let server = server_settings(saved);
-        let has_saved = server.key_status() != ServerKeyStatus::Missing;
+        // Showing the row never reads the store (#642); reuse the safe
+        // snapshot already passed to the shared server settings view.
+        let has_saved = settings.key_status() != ServerKeyStatus::Missing;
         div()
             .flex()
             .flex_col()
@@ -791,6 +797,13 @@ impl SettingsWindow {
                                 .on_click(cx.listener(|this, _, _, cx| this.delete_server_key(cx))),
                         )
                     }),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "translation-server-key-hint".into())
+                    .max_w(px(crate::settings_items::TEXT_FIELD_WIDTH))
+                    .text_color(settings_theme::palette(cx).text_secondary)
+                    .child(i18n.text(Key::TranslationServerKeyHint)),
             )
             .into_any_element()
     }
@@ -1227,7 +1240,6 @@ impl SettingsWindow {
             }
             Model::Idle => (i18n.translation_model_missing(&size), theme.text_secondary),
         };
-        let background = theme.surface;
         cayenchat_translate_ui::settings::model_row(
             code,
             entry,
@@ -1251,12 +1263,25 @@ impl SettingsWindow {
                     cx.listener(move |this, _, _, cx| this.ask_model_license(model, cx)),
                 ),
                 status_color: color.into(),
-                text_color: theme.text.into(),
-                border_color: theme.border.into(),
-                button_color: background.into(),
+                button: settings_model_button,
             },
+            cx,
         )
     }
+}
+
+fn settings_model_button(
+    id: String,
+    label: SharedString,
+    click: ModelActionHandler,
+    app: &App,
+) -> AnyElement {
+    let selector = id.clone();
+    settings_theme::button(id, false, app)
+        .debug_selector(move || selector.clone())
+        .child(label)
+        .on_click(click)
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -1921,6 +1946,7 @@ mod tests {
         cx.run_until_parked();
         crate::support::scroll_settings_to(cx, "translation-server-privacy");
         assert!(cx.debug_bounds("translation-server-privacy").is_some());
+        assert!(cx.debug_bounds("translation-server-key-hint").is_some());
         // Nothing to download: no guidance to get a model, no model list.
         assert!(cx.debug_bounds("translation-needs-model").is_none());
         assert!(cx.debug_bounds("translation-model-download-08b").is_none());

@@ -9,11 +9,13 @@ use cayenchat_translate::{CancelToken, download::Progress};
 use cayenchat_ui_common::input::TextInput;
 use gpui::{
     AnyElement, App, ClickEvent, Entity, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Pixels, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    Pixels, SharedString, Styled, Window, div,
 };
 
 /// Button callbacks supplied by the host that owns model operations.
 pub type ModelActionHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+/// Host-provided button drawing so shared rows can use the host's settings theme.
+pub type ModelButtonRenderer = fn(String, SharedString, ModelActionHandler, &App) -> AnyElement;
 
 /// Localized labels and host callbacks for one shared model row.
 pub struct ModelRowLabels {
@@ -26,34 +28,19 @@ pub struct ModelRowLabels {
     pub remove_action: ModelActionHandler,
     pub retry_action: ModelActionHandler,
     pub download_action: ModelActionHandler,
+    pub button: ModelButtonRenderer,
     pub status_color: Hsla,
-    pub text_color: Hsla,
-    pub border_color: Hsla,
-    pub button_color: Hsla,
 }
 
 /// Draws a model state and the actions permitted by that state.
-pub fn model_row(code: &'static str, entry: &ModelEntry, labels: ModelRowLabels) -> AnyElement {
+pub fn model_row(
+    code: &'static str,
+    entry: &ModelEntry,
+    labels: ModelRowLabels,
+    app: &App,
+) -> AnyElement {
     let actions = entry.actions();
-    let button = |id: String, label: SharedString, click: ModelActionHandler| {
-        let selector = id.clone();
-        div()
-            .id(id)
-            .debug_selector(move || selector.clone())
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .px_3()
-            .py_1()
-            .border_1()
-            .border_color(labels.border_color)
-            .bg(labels.button_color)
-            .text_color(labels.text_color)
-            .cursor_pointer()
-            .child(label)
-            .on_click(click)
-    };
+    let button = labels.button;
     let mut row = div().flex().flex_wrap().items_center().gap_2().child(
         div()
             .min_w_0()
@@ -65,6 +52,7 @@ pub fn model_row(code: &'static str, entry: &ModelEntry, labels: ModelRowLabels)
             format!("translation-model-cancel-{code}"),
             labels.cancel,
             labels.cancel_action,
+            app,
         ));
     }
     if actions.remove {
@@ -72,6 +60,7 @@ pub fn model_row(code: &'static str, entry: &ModelEntry, labels: ModelRowLabels)
             format!("translation-model-remove-{code}"),
             labels.remove,
             labels.remove_action,
+            app,
         ));
     }
     if actions.retry {
@@ -79,6 +68,7 @@ pub fn model_row(code: &'static str, entry: &ModelEntry, labels: ModelRowLabels)
             format!("translation-model-retry-{code}"),
             labels.retry,
             labels.retry_action,
+            app,
         ));
     }
     if actions.download {
@@ -86,6 +76,7 @@ pub fn model_row(code: &'static str, entry: &ModelEntry, labels: ModelRowLabels)
             format!("translation-model-download-{code}"),
             labels.download,
             labels.download_action,
+            app,
         ));
     }
     row.into_any_element()
@@ -230,8 +221,6 @@ impl ModelEntry {
 /// host's credential store or serialized settings type.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ServerSettings {
-    pub url: String,
-    pub model: String,
     pub key: ServerKeyStatus,
 }
 
@@ -383,7 +372,8 @@ mod view_tests {
     use super::*;
     use cayenchat_ui_common::input::TextInput;
     use gpui::{
-        AppContext, Context, IntoElement, Modifiers, Render, TestAppContext, Window, px, rgb,
+        AppContext, Context, IntoElement, Modifiers, Render, StatefulInteractiveElement,
+        TestAppContext, Window, px, rgb,
     };
     use std::cell::Cell;
     use std::rc::Rc;
@@ -391,7 +381,7 @@ mod view_tests {
     struct TestHost(Rc<Cell<bool>>);
 
     impl Render for TestHost {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let clicked = self.0.clone();
             div().child(model_row(
                 "test",
@@ -406,13 +396,27 @@ mod view_tests {
                     remove_action: Box::new(|_, _, _| {}),
                     retry_action: Box::new(|_, _, _| {}),
                     download_action: Box::new(move |_, _, _| clicked.set(true)),
+                    button: test_button,
                     status_color: rgb(0x000000).into(),
-                    text_color: rgb(0x000000).into(),
-                    border_color: rgb(0x000000).into(),
-                    button_color: rgb(0xffffff).into(),
                 },
+                cx,
             ))
         }
+    }
+
+    fn test_button(
+        id: String,
+        label: SharedString,
+        click: ModelActionHandler,
+        _: &gpui::App,
+    ) -> AnyElement {
+        let selector = id.clone();
+        div()
+            .id(id)
+            .debug_selector(move || selector.clone())
+            .child(label)
+            .on_click(click)
+            .into_any_element()
     }
 
     struct ServerHost;

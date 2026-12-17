@@ -398,8 +398,8 @@ are `model`, `translate`, `ui-common` and GPUI; it has no IRC, chat-specific
 UI, upload or credential dependency. CayenChat's `ui` keeps settings
 persistence, credential access, IRC message lookup, settings-window
 integration and host actions; `translation_settings.rs` supplies its model
-rows, editable server fields, localized labels, theme values and operation
-callbacks to the reusable `translate-ui::settings` views. A host may provide
+rows, editable server fields, localized labels, themed model-button renderer
+and operation callbacks to the reusable `translate-ui::settings` views. A host may provide
 its own text inputs and key controls while using the same shared server
 settings section. Shared settings presentation state and views must not depend
 on `storage`, IRC, chat UI, upload or credentials. A host supplies settings
@@ -3260,7 +3260,8 @@ use. Limits are in D023 and `performance.md`.
 
 `ui::settings_theme` caches light/dark native OS theme variants and their
 `native-theme-gpui` mappings (D019). Settings renderers use its palette and
-button helpers; the palette's `surface` is the native surface color flattened
+button helpers, including model-row buttons rendered by the callback passed to
+`translate-ui::settings`; the palette's `surface` is the native surface color flattened
 over the window background, since dialogs and lists float on it and a preset's
 may be translucent (Windows 11, #1241). Switches, checkboxes, sliders and rules are
 `native-theme-gpui`'s widgets (`switch_field`, `checkbox`, `separator`,
@@ -3470,17 +3471,18 @@ hotkeys). Rows a build or an OS does not have are not built, so no search shows
 them.
 
 In Japanese a row is also found by its English wording ("アバター" and
-"avatar" give the same rows). `settings_kit::EnglishSearch::english` puts the
-English counterparts of the shown name and description into the row's keywords;
+"avatar" give the same rows). `settings_kit::EnglishSearch::english` adds the
+English counterparts of the supplied text to the row's keywords. For custom
+`element_item` rows, it also keeps the supplied displayed text as keywords;
 `localization::english_of` finds them from the bundled `ja.json` and `en.json`
 (Japanese text to English text of the same key). Settings search shares one
 bundled Japanese localizer across row and page/group keyword generation, so the
 catalogs and reverse lookup are built once. No second list of names exists.
-English mode adds nothing. Texts that are not a
-bundled Japanese catalog text have no counterpart: a formatted text (the font
-size row, which holds a font name) and a catalog edited on disk. Rows drawn by
-`element_item` (no name of their own) are not searchable by what they show,
-as in the Kit; they are found by their page's and group's names.
+Texts that are not a bundled Japanese catalog text have no counterpart: a
+formatted text (the font size row, which holds a font name) and a catalog edited
+on disk. English mode adds no English counterpart keywords. `element_item` rows
+(with no name of their own) are searchable by the explicit keywords their host
+supplies; otherwise they are found by their page's and group's names.
 
 Accepted limits of using the Kit as it is: the placeholder ("Search..."), the
 empty-result text and the keyboard handling are the Kit's English texts and
