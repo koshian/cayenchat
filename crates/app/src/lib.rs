@@ -1385,12 +1385,23 @@ impl AppState {
 
     pub fn joined_channel(&mut self, network: NetworkId, name: &str) {
         if let Some(id) = self.ensure_channel(network, name) {
-            self.active_channels.insert(id);
-            // A new join starts without modes until the server states them.
-            if let Some(channel) = self.conversation_mut(id) {
-                channel.mode_label = None;
-            }
+            self.joined_channel_with_id(network, id);
         }
+    }
+
+    /// Marks the adapter-resolved channel as joined without looking it up by
+    /// name again.
+    pub fn joined_channel_with_id(&mut self, network: NetworkId, id: ConversationId) -> bool {
+        if !self.conversation(id).is_some_and(|channel| {
+            channel.network == network && channel.kind == ConversationKind::Channel
+        }) {
+            return false;
+        }
+        self.active_channels.insert(id);
+        if let Some(channel) = self.conversation_mut(id) {
+            channel.mode_label = None;
+        }
+        true
     }
 
     /// Sets the mode label of a joined channel (see

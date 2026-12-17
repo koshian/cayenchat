@@ -19,6 +19,7 @@ use cayenchat_model::{
 
 use crate::{
     AppState, Command, ConnectionStatus, Kind, MessageMeta, Missing, Selection, Unread,
+    notice_marked,
     notifications::{IncomingMessage, NotificationRules, Trigger},
     timeline::TimelineLine,
 };
@@ -75,6 +76,13 @@ pub enum Event {
         replayed: bool,
         line: String,
     },
+    /// A JOIN resolved by the adapter to the channel the server accepted.
+    ConversationJoined {
+        conversation: Option<ConversationId>,
+        channel: String,
+        replayed: bool,
+        line: String,
+    },
     /// A join was refused and the host answers it itself: nothing is logged.
     JoinRefusedQuietly {
         channel: String,
@@ -97,17 +105,20 @@ pub enum Event {
         message: Incoming,
     },
     /// A channel message resolved by the backend adapter. Subscribers apply
-    /// it to this ID without resolving the channel name again.
+    /// it to this ID without resolving the channel name again. `None` means
+    /// the server log is the only safe destination.
     ConversationChannelMessage {
-        conversation: ConversationId,
+        conversation: Option<ConversationId>,
+        channel: String,
         message: Incoming,
     },
     /// A message another user sent to us.
     PrivateMessage(Incoming),
     /// A private message whose conversation was resolved by the backend
-    /// adapter. Subscribers apply it to this ID without resolving the name.
+    /// adapter. Subscribers apply it to this ID without resolving the name;
+    /// `None` keeps it in the server log.
     ConversationPrivateMessage {
-        conversation: ConversationId,
+        conversation: Option<ConversationId>,
         message: Incoming,
     },
     /// A message of ours to `target`, sent from somewhere else.
@@ -117,9 +128,10 @@ pub enum Event {
         kind: Kind,
         meta: MessageMeta,
     },
-    /// An echoed private message resolved by the backend adapter.
+    /// An echoed private message resolved by the backend adapter. `None`
+    /// keeps the echo in the server log when no conversation can be created.
     ConversationOwnPrivateMessage {
-        conversation: ConversationId,
+        conversation: Option<ConversationId>,
         target: String,
         text: String,
         kind: Kind,
@@ -244,9 +256,11 @@ pub enum Event {
         /// The text of a `/me` action, which `text` only describes.
         action: Option<String>,
     },
-    /// A private send accepted by the backend, pinned to its resolved row.
+    /// A send accepted by the backend, pinned to its resolved row. `None`
+    /// keeps it in the server log when no conversation can be created.
     ConversationOutgoingAccepted {
-        conversation: ConversationId,
+        conversation: Option<ConversationId>,
+        place: Place,
         local_id: Option<u64>,
         target: String,
         text: String,
@@ -612,6 +626,22 @@ impl AppState {
                 }
                 self.append_server_message(network, line);
             }
+            Event::ConversationJoined {
+                conversation,
+                channel,
+                replayed,
+                line,
+            } => {
+                let folded = self.name_rule(network).fold(&channel);
+                self.session_mut(network).pending_joins.remove(&folded);
+                if let Some(id) = conversation
+                    && self.joined_channel_with_id(network, id)
+                    && !replayed
+                {
+                    self.join_confirmed_for(network, &channel, Some(id), &mut effects);
+                }
+                self.append_server_message(network, line);
+            }
             Event::JoinRefusedQuietly { channel } => {
                 self.join_refused(network, &channel);
             }
@@ -633,16 +663,24 @@ impl AppState {
             }
             Event::ConversationChannelMessage {
                 conversation,
+                channel,
                 message,
-            } => {
-                self.apply_channel_message_to(
-                    network,
-                    conversation,
-                    message,
-                    context,
-                    &mut effects,
-                );
-            }
+            } => match conversation {
+                Some(conversation)
+                    if self.conversation(conversation).is_some_and(|row| {
+                        row.network == network && row.kind == ConversationKind::Channel
+                    }) =>
+                {
+                    self.apply_channel_message_to(
+                        network,
+                        conversation,
+                        message,
+                        context,
+                        &mut effects,
+                    )
+                }
+                _ => self.append_unrouted_channel_message(network, &channel, message),
+            },
             Event::PrivateMessage(message) => {
                 self.apply_private_message(network, message, context, &mut effects);
             }
@@ -652,7 +690,7 @@ impl AppState {
             } => {
                 self.apply_private_message_to(
                     network,
-                    Some(conversation),
+                    conversation,
                     message,
                     context,
                     &mut effects,
@@ -684,15 +722,30 @@ impl AppState {
                 meta,
             } => {
                 let own = self.own_nickname_or_unknown(network);
-                if self.append_conversation_message(
-                    conversation,
-                    &own,
-                    &text,
-                    kind,
-                    meta.clone(),
-                    Unread::Leave,
-                ) && meta.provenance != Provenance::Replayed
-                {
+                let conversation = conversation.filter(|id| {
+                    self.conversation(*id)
+                        .is_some_and(|row| row.network == network && row.is_private())
+                });
+                let appended = match conversation {
+                    Some(conversation) => self.append_conversation_message(
+                        conversation,
+                        &own,
+                        &text,
+                        kind,
+                        meta.clone(),
+                        Unread::Leave,
+                    ),
+                    None => {
+                        let line = if kind.is_action() {
+                            format!("→ {target} * {own} {text}")
+                        } else {
+                            format!("→ {target} <{own}> {text}")
+                        };
+                        self.append_server_message_at(network, line, meta.clone());
+                        true
+                    }
+                };
+                if appended && conversation.is_some() && meta.provenance != Provenance::Replayed {
                     effects.push(Effect::Log(LogLine {
                         private: true,
                         conversation: target,
@@ -998,6 +1051,7 @@ impl AppState {
             }
             Event::ConversationOutgoingAccepted {
                 conversation,
+                place,
                 local_id,
                 target,
                 text,
@@ -1009,18 +1063,56 @@ impl AppState {
                     Some(action) => (Kind::Action, action),
                     None => (Kind::from_notice(notice), text.as_str()),
                 };
-                self.append_conversation_message(
-                    conversation,
-                    &self.own_nickname_or_unknown(network),
-                    shown,
-                    kind,
-                    MessageMeta::live(),
-                    Unread::Leave,
-                );
-                if self.latest_sequence() == before {
+                let own = self.own_nickname_or_unknown(network);
+                let conversation = conversation.filter(|id| {
+                    self.conversation(*id).is_some_and(|row| {
+                        row.network == network
+                            && match place {
+                                Place::Channel => row.kind == ConversationKind::Channel,
+                                Place::Private => row.is_private(),
+                                Place::Elsewhere { .. } => false,
+                            }
+                    })
+                });
+                let appended = match (&place, conversation) {
+                    (Place::Channel, Some(id)) => self.append_conversation_message(
+                        id,
+                        &own,
+                        shown,
+                        kind,
+                        MessageMeta::live(),
+                        Unread::Leave,
+                    ),
+                    (Place::Private, Some(id)) => self.append_conversation_message(
+                        id,
+                        &own,
+                        shown,
+                        kind,
+                        MessageMeta::live(),
+                        Unread::Leave,
+                    ),
+                    (Place::Channel, None) => {
+                        self.append_server_message(network, format!("{target} <{own}> {shown}"));
+                        true
+                    }
+                    (Place::Private, None) => {
+                        let line = if kind.is_action() {
+                            format!("→ {target} * {own} {shown}")
+                        } else {
+                            format!("→ {target} <{own}> {shown}")
+                        };
+                        self.append_server_message(network, line);
+                        true
+                    }
+                    (Place::Elsewhere { line }, _) => {
+                        self.append_server_message(network, line.clone());
+                        true
+                    }
+                };
+                if !appended || self.latest_sequence() == before {
                     return effects;
                 }
-                if let Some(local_id) = local_id {
+                if let (Some(local_id), Some(conversation)) = (local_id, conversation) {
                     let sequence = self.latest_sequence();
                     let pending = &mut self.session_mut(network).pending_sends;
                     if pending.len() < MAX_PENDING_SENDS {
@@ -1029,7 +1121,7 @@ impl AppState {
                 }
                 effects.push(Effect::OwnMessage(OwnMessage {
                     local_id,
-                    private: true,
+                    private: place != Place::Channel,
                     conversation: target,
                     own_nickname: self.own_nickname_or_unknown(network),
                     text,
@@ -1127,9 +1219,19 @@ impl AppState {
     /// Our join of `channel` was confirmed: selects it if a typed join asked
     /// for it and the user has not chosen another view since.
     fn join_confirmed(&mut self, network: NetworkId, channel: &str, effects: &mut Vec<Effect>) {
+        let target = self.channel_id(network, channel);
+        self.join_confirmed_for(network, channel, target, effects);
+    }
+
+    fn join_confirmed_for(
+        &mut self,
+        network: NetworkId,
+        channel: &str,
+        target: Option<ConversationId>,
+        effects: &mut Vec<Effect>,
+    ) {
         let folded = self.name_rule(network).fold(channel);
         let selection = self.selection();
-        let target = self.channel_id(network, channel);
         let session = self.session_mut(network);
         let Some(switch) = session.join_switch.as_mut() else {
             return;
@@ -1286,6 +1388,22 @@ impl AppState {
         }
     }
 
+    fn append_unrouted_channel_message(
+        &mut self,
+        network: NetworkId,
+        channel: &str,
+        message: Incoming,
+    ) {
+        let (text, meta) = notice_marked(&message.text, message.kind, message.meta);
+        let prefix = if message.kind.is_action() {
+            format!("{channel} * {} ", message.sender)
+        } else {
+            format!("{channel} <{}> ", message.sender)
+        };
+        let meta = meta.after_prefix(prefix.len());
+        self.append_server_message_at(network, prefix + &text, meta);
+    }
+
     fn apply_private_message(
         &mut self,
         network: NetworkId,
@@ -1311,6 +1429,10 @@ impl AppState {
         context: &EventContext,
         effects: &mut Vec<Effect>,
     ) {
+        let conversation = conversation.filter(|id| {
+            self.conversation(*id)
+                .is_some_and(|row| row.network == network && row.is_private())
+        });
         let server_time = message.meta.server_time;
         let replayed = message.meta.provenance == Provenance::Replayed;
         let notice = message.kind.is_notice();

@@ -921,7 +921,7 @@ fn a_renamed_peer_keeps_its_id_when_the_new_nickname_has_old_history() {
     apply(
         &mut state,
         Event::ConversationPrivateMessage {
-            conversation: alice,
+            conversation: Some(alice),
             message: incoming("bob", "after"),
         },
     );
@@ -1277,7 +1277,7 @@ fn private_messages_apply_to_the_conversation_id_selected_by_the_adapter() {
     apply(
         &mut state,
         Event::ConversationPrivateMessage {
-            conversation: ConversationId(10),
+            conversation: Some(ConversationId(10)),
             message: incoming("bob", "older bob"),
         },
     );
@@ -1296,7 +1296,7 @@ fn private_messages_apply_to_the_conversation_id_selected_by_the_adapter() {
     apply(
         &mut state,
         Event::ConversationPrivateMessage {
-            conversation: ConversationId(11),
+            conversation: Some(ConversationId(11)),
             message: incoming("bob", "current bob"),
         },
     );
