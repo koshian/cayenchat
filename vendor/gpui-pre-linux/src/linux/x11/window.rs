@@ -1228,7 +1228,12 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub fn handle_input_for_focus(&self, focus_id: gpui::FocusId, input: PlatformInput) {
+    pub fn handle_input_for_focus(
+        &self,
+        focus_id: gpui::FocusId,
+        input: PlatformInput,
+        suppress_action: bool,
+    ) {
         if self.is_blocked() {
             return;
         }
@@ -1236,15 +1241,15 @@ impl X11WindowStatePtr {
         // The text is routed separately by `focus_id`; the window-wide input
         // callback must not run an action (for example, draft submission)
         // against whichever field happens to be focused now.
-        if self.input_focus_id() != Some(focus_id) {
-            return;
-        }
-        let callback = self.callbacks.borrow_mut().input.take();
-        if let Some(mut fun) = callback {
-            let result = fun(input.clone());
-            self.callbacks.borrow_mut().input = Some(fun);
-            if !result.propagate {
-                return;
+        let focused = self.input_focus_id() == Some(focus_id);
+        if focused && !suppress_action {
+            let callback = self.callbacks.borrow_mut().input.take();
+            if let Some(mut fun) = callback {
+                let result = fun(input.clone());
+                self.callbacks.borrow_mut().input = Some(fun);
+                if !result.propagate {
+                    return;
+                }
             }
         }
         if let PlatformInput::KeyDown(event) = input
@@ -1326,7 +1331,8 @@ impl X11WindowStatePtr {
             return;
         }
         if let Some(mut handler) = self.input_handler_for_focus(focus_id) {
-            handler.replace_text_in_range(replacement_range, text);
+            let range = handler.marked_text_range().or(replacement_range);
+            handler.replace_text_in_range(range, text);
         }
     }
 

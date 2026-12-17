@@ -1,5 +1,5 @@
 use std::default::Default;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use x11rb::errors::{ReplyError, ReplyOrIdError};
 use x11rb::protocol::{Event, xproto};
@@ -243,7 +243,7 @@ pub fn reconnect<C>(
 }
 
 pub enum XimCallbackEvent {
-    XimXEvent(x11rb::protocol::Event, Option<gpui::FocusId>),
+    XimXEvent(x11rb::protocol::Event, Option<gpui::FocusId>, bool),
     XimPreeditStart(xproto::Window, gpui::FocusId),
     XimResetIcReply(xproto::Window, Option<gpui::FocusId>),
     XimPreeditEvent(
@@ -307,6 +307,7 @@ pub struct XimHandler {
     contexts: HashMap<gpui::FocusId, XimInputContext>,
     context_order: Vec<gpui::FocusId>,
     desired_focus: Option<(gpui::FocusId, xproto::Window, Option<xim::Point>)>,
+    composing_enter_events: VecDeque<(gpui::FocusId, u32, u8)>,
     active_edit_range: Option<std::ops::Range<usize>>,
     preserve_active_edit_range_for_preedit: bool,
 }
@@ -319,6 +320,38 @@ impl XimHandler {
     pub const MAX_PREEDIT_CHARS: usize = 16_384;
     /// Bound reusable field contexts, including the currently selected one.
     pub const MAX_INPUT_CONTEXTS: usize = 8;
+    const MAX_COMPOSING_ENTER_EVENTS: usize = 256;
+
+    pub fn remember_composing_enter(
+        &mut self,
+        focus_id: gpui::FocusId,
+        time: u32,
+        detail: u8,
+    ) {
+        if self
+            .composing_enter_events
+            .contains(&(focus_id, time, detail))
+        {
+            return;
+        }
+        if self.composing_enter_events.len() == Self::MAX_COMPOSING_ENTER_EVENTS {
+            self.composing_enter_events.pop_front();
+        }
+        self.composing_enter_events
+            .push_back((focus_id, time, detail));
+    }
+
+    fn take_composing_enter(&mut self, focus_id: gpui::FocusId, time: u32, detail: u8) -> bool {
+        let Some(index) = self
+            .composing_enter_events
+            .iter()
+            .position(|event| *event == (focus_id, time, detail))
+        else {
+            return false;
+        };
+        self.composing_enter_events.remove(index);
+        true
+    }
 
     pub fn is_creating(&self) -> bool {
         self.creating
@@ -405,6 +438,8 @@ impl XimHandler {
                 if let Some(context) = self.contexts.remove(&evicted) {
                     client.destroy_ic(self.im_id, context.ic_id).ok();
                 }
+                self.composing_enter_events
+                    .retain(|(focus_id, _, _)| *focus_id != evicted);
             }
         }
         self.focus_id = Some(focus_id);
@@ -558,6 +593,7 @@ impl XimHandler {
             contexts: HashMap::default(),
             context_order: Vec::new(),
             desired_focus: None,
+            composing_enter_events: VecDeque::default(),
             active_edit_range: None,
             preserve_active_edit_range_for_preedit: false,
             spot: None,
@@ -678,6 +714,10 @@ impl XimHandler {
             return Ok(());
         }
         client.destroy_ic(self.im_id, self.ic_id)?;
+        if let Some(focus_id) = self.focus_id {
+            self.composing_enter_events
+                .retain(|(event_focus_id, _, _)| *event_focus_id != focus_id);
+        }
         self.connected = false;
         self.preedit_text.clear();
         self.preedit_feedbacks.clear();
@@ -826,17 +866,28 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         xev: C::XEvent,
     ) -> Result<(), ClientError> {
         if !self.connected || input_context_id != self.ic_id {
-            if let Some((focus_id, _context)) = self
+            if let Some(focus_id) = self
                 .contexts
                 .iter()
                 .find(|(_, context)| context.ic_id == input_context_id)
+                .map(|(focus_id, _)| *focus_id)
             {
                 match xev.response_type {
                     x11rb::protocol::xproto::KEY_PRESS_EVENT => {
-                        self.last_callback_event = Some(XimCallbackEvent::XimXEvent(Event::KeyPress(xev), Some(*focus_id)));
+                        let suppress_action =
+                            self.take_composing_enter(focus_id, xev.time, xev.detail);
+                        self.last_callback_event = Some(XimCallbackEvent::XimXEvent(
+                            Event::KeyPress(xev),
+                            Some(focus_id),
+                            suppress_action,
+                        ));
                     }
                     x11rb::protocol::xproto::KEY_RELEASE_EVENT => {
-                        self.last_callback_event = Some(XimCallbackEvent::XimXEvent(Event::KeyRelease(xev), Some(*focus_id)));
+                        self.last_callback_event = Some(XimCallbackEvent::XimXEvent(
+                            Event::KeyRelease(xev),
+                            Some(focus_id),
+                            false,
+                        ));
                     }
                     _ => {}
                 }
@@ -845,11 +896,21 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         }
         match xev.response_type {
             x11rb::protocol::xproto::KEY_PRESS_EVENT => {
-                self.last_callback_event = Some(XimCallbackEvent::XimXEvent(Event::KeyPress(xev), self.focus_id));
+                let suppress_action = self.focus_id.is_some_and(|focus_id| {
+                    self.take_composing_enter(focus_id, xev.time, xev.detail)
+                });
+                self.last_callback_event = Some(XimCallbackEvent::XimXEvent(
+                    Event::KeyPress(xev),
+                    self.focus_id,
+                    suppress_action,
+                ));
             }
             x11rb::protocol::xproto::KEY_RELEASE_EVENT => {
-                self.last_callback_event =
-                    Some(XimCallbackEvent::XimXEvent(Event::KeyRelease(xev), self.focus_id));
+                self.last_callback_event = Some(XimCallbackEvent::XimXEvent(
+                    Event::KeyRelease(xev),
+                    self.focus_id,
+                    false,
+                ));
             }
             _ => {}
         }
@@ -884,6 +945,10 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
             ) {
                 return Ok(());
             }
+            self.active_edit_range = range_for_preedit(
+                self.active_edit_range.take(),
+                &self.preedit_text,
+            );
             Some(XimCallbackEvent::XimPreeditEvent(
                 self.window,
                 self.focus_id,
@@ -907,6 +972,8 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
                         feedbacks,
                     )
                     .then(|| {
+                        context.edit_range =
+                            range_for_preedit(context.edit_range.take(), &context.preedit_text);
                         XimCallbackEvent::XimPreeditEvent(
                             context.window,
                             Some(*focus_id),
@@ -959,11 +1026,13 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         let event = if self.connected && input_context_id == self.ic_id {
             self.preedit_text.clear();
             self.preedit_feedbacks.clear();
+            let range = self.active_edit_range.take().map(|range| range.start..range.start);
+            self.active_edit_range = range.clone();
             Some(XimCallbackEvent::XimPreeditEvent(
                 self.window,
                 self.focus_id,
                 String::new(),
-                self.active_edit_range.clone(),
+                range,
                 None,
                 true,
             ))
@@ -974,11 +1043,13 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
                 .map(|(focus_id, context)| {
                     context.preedit_text.clear();
                     context.preedit_feedbacks.clear();
+                    let range = context.edit_range.take().map(|range| range.start..range.start);
+                    context.edit_range = range.clone();
                     XimCallbackEvent::XimPreeditEvent(
                         context.window,
                         Some(*focus_id),
                         String::new(),
-                        context.edit_range.clone(),
+                        range,
                         None,
                         true,
                     )
@@ -1099,6 +1170,13 @@ fn apply_preedit_draw(
     true
 }
 
+fn range_for_preedit(
+    range: Option<std::ops::Range<usize>>,
+    text: &str,
+) -> Option<std::ops::Range<usize>> {
+    range.map(|range| range.start..range.start + text.encode_utf16().count())
+}
+
 fn selected_feedback_range(feedbacks: &[xim::Feedback]) -> Option<std::ops::Range<usize>> {
     let is_selected = |feedback: &xim::Feedback| {
         feedback.intersects(xim::Feedback::REVERSE | xim::Feedback::PRIMARY | xim::Feedback::TERTIARY)
@@ -1115,6 +1193,12 @@ fn selected_feedback_range(feedbacks: &[xim::Feedback]) -> Option<std::ops::Rang
 #[cfg(test)]
 mod preedit_tests {
     use super::*;
+
+    #[test]
+    fn preedit_edit_range_tracks_visible_utf16_length() {
+        assert_eq!(range_for_preedit(Some(3..7), "A😀"), Some(3..6));
+        assert_eq!(range_for_preedit(Some(3..6), ""), Some(3..3));
+    }
 
     #[test]
     fn preedit_draw_updates_text_and_feedback_ranges_in_characters() {
@@ -1603,8 +1687,8 @@ mod tests {
             handler.last_callback_event.take(),
             Some(XimCallbackEvent::XimPreeditStart(11, id)) if id == focus_id
         ));
-        handler.begin_preedit_for_field(focus_id, Some(4..4));
-        assert_eq!(handler.contexts[&focus_id].edit_range, Some(4..4));
+        handler.begin_preedit_for_field(focus_id, Some(4..8));
+        assert_eq!(handler.contexts[&focus_id].edit_range, Some(4..8));
 
         ClientHandler::<Recording>::handle_reset_ic(
             &mut handler,
@@ -1628,9 +1712,10 @@ mod tests {
         .unwrap();
         assert!(matches!(
             handler.last_callback_event.take(),
-            Some(XimCallbackEvent::XimPreeditEvent(11, Some(id), _, _, _, true))
-                if id == focus_id
+            Some(XimCallbackEvent::XimPreeditEvent(11, Some(id), _, Some(ref range), _, true))
+                if id == focus_id && range == &(4..4)
         ));
+        assert_eq!(handler.contexts[&focus_id].edit_range, Some(4..4));
 
         ClientHandler::<Recording>::handle_commit(
             &mut handler,
@@ -1645,6 +1730,7 @@ mod tests {
             Some(XimCallbackEvent::XimCommitEvent(11, Some(id), Some(ref range), ref text))
                 if id == focus_id && range == &(4..4) && text == "あ"
         ));
+        assert_eq!(handler.contexts[&focus_id].edit_range, None);
     }
 
     #[test]
@@ -1706,6 +1792,70 @@ mod tests {
             Some(XimCallbackEvent::XimPreeditEvent(_, _, _, _, _, true))
         ));
         assert_eq!(handler.active_edit_range, None);
+    }
+
+    #[test]
+    fn preedit_done_collapses_the_temporary_range_for_a_later_commit() {
+        let mut handler = XimHandler::new();
+        handler.focus_id = Some(gpui::FocusId::default());
+        handler.ic_id = 8;
+        handler.window = 11;
+        handler.connected = true;
+        handler.active_edit_range = Some(4..8);
+
+        ClientHandler::<Recording>::handle_preedit_done(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            8,
+        )
+        .unwrap();
+        assert!(matches!(
+            handler.last_callback_event.take(),
+            Some(XimCallbackEvent::XimPreeditEvent(11, Some(_), _, Some(ref range), _, true))
+                if range == &(4..4)
+        ));
+        assert_eq!(handler.active_edit_range, Some(4..4));
+
+        ClientHandler::<Recording>::handle_commit(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            8,
+            "あ",
+        )
+        .unwrap();
+        assert!(matches!(
+            handler.last_callback_event,
+            Some(XimCallbackEvent::XimCommitEvent(11, Some(_), Some(ref range), ref text))
+                if range == &(4..4) && text == "あ"
+        ));
+        assert_eq!(handler.active_edit_range, None);
+    }
+
+    #[test]
+    fn composing_enter_action_is_suppressed_only_for_the_returned_event() {
+        let focus_id = gpui::FocusId::default();
+        let mut handler = XimHandler::new();
+        handler.remember_composing_enter(focus_id, 42, 36);
+
+        assert!(!handler.take_composing_enter(focus_id, 43, 36));
+        assert!(handler.take_composing_enter(focus_id, 42, 36));
+        assert!(!handler.take_composing_enter(focus_id, 42, 36));
+
+        for time in 0..=XimHandler::MAX_COMPOSING_ENTER_EVENTS as u32 {
+            handler.remember_composing_enter(focus_id, time, 36);
+        }
+        assert_eq!(
+            handler.composing_enter_events.len(),
+            XimHandler::MAX_COMPOSING_ENTER_EVENTS
+        );
+        assert!(!handler.take_composing_enter(focus_id, 0, 36));
+        assert!(handler.take_composing_enter(
+            focus_id,
+            XimHandler::MAX_COMPOSING_ENTER_EVENTS as u32,
+            36
+        ));
     }
 
     #[test]

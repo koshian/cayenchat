@@ -316,8 +316,13 @@ Not measured or not confirmed:
   eight input contexts per XIM connection, and adds one focus-ID lookup on
   ordinary input events compared with the former single-context path. The
   active input context's spot and XIM focus are updated only when the field or
-  spot changes. Selection is read only when a field needs a context or has keys
-  waiting for its creation; those keys share the existing 256-event bound.
+  spot changes. Selection is read at preedit start and when a field needs a
+  context or has keys waiting for its creation; those keys share the existing
+  256-event bound. Each returned XIM key does one bounded per-field lookup for
+  its action guard, and each preedit update adjusts the stored replacement
+  range from the text's UTF-16 length. At most 256 exact X11 key event
+  identities are retained per connection for composing-Enter actions; each
+  carries its field ID, and this event-driven guard does not track commits.
   There is no polling or per-frame work. The typing baseline
   uses a headless text system and does not measure native XIM latency, so the
   change has only been compared statically and through protocol/UI checks.

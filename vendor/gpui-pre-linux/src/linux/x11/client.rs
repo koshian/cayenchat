@@ -809,6 +809,21 @@ impl X11Client {
                     && matches!(&event, Event::KeyPress(_) | Event::KeyRelease(_))
                 {
                     if state.pending_xim_keys.len() < MAX_PENDING_XIM_KEYS {
+                        if let (Some(focus_id), Event::KeyPress(key)) = (target_focus_id, &event) {
+                            let key_state = xkb_state_for_key_event(&state.xkb, key.state);
+                            let keystroke = keystroke_from_xkb(
+                                &key_state,
+                                modifiers_from_state(key.state),
+                                key.detail.into(),
+                            );
+                            if keystroke.key == "enter" {
+                                xim_handler.remember_composing_enter(
+                                    focus_id,
+                                    key.time,
+                                    key.detail,
+                                );
+                            }
+                        }
                         state.pending_xim_keys.push_back(PendingXimKey {
                             event,
                             focus_id: target_focus_id.unwrap(),
@@ -1797,7 +1812,7 @@ impl X11Client {
 
     fn handle_xim_callback_event(&self, event: XimCallbackEvent) {
         match event {
-            XimCallbackEvent::XimXEvent(event, focus_id) => {
+            XimCallbackEvent::XimXEvent(event, focus_id, suppress_action) => {
                 if let (Some(focus_id), Event::KeyPress(key)) = (focus_id, &event)
                     && let Some(window) = self.get_window(key.event)
                 {
@@ -1813,6 +1828,7 @@ impl X11Client {
                             is_held: false,
                             prefer_character_input: false,
                         }),
+                        suppress_action,
                     );
                 } else {
                     self.handle_event(event);
@@ -1824,8 +1840,7 @@ impl X11Client {
             XimCallbackEvent::XimPreeditStart(window_id, focus_id) => {
                 let range = self
                     .get_window(window_id)
-                    .and_then(|window| window.input_selection_for_focus(focus_id))
-                    .map(|range| range.start..range.start);
+                    .and_then(|window| window.input_selection_for_focus(focus_id));
                 if let Some(handler) = self.0.borrow_mut().xim_handler.as_mut() {
                     handler.begin_preedit_for_field(focus_id, range);
                 }
@@ -1862,6 +1877,14 @@ impl X11Client {
         match event {
             Event::KeyPress(key) | Event::KeyRelease(key) => {
                 let mut state = self.0.borrow_mut();
+                let is_enter = matches!(&event, Event::KeyPress(_))
+                    && keystroke_from_xkb(
+                        &xkb_state_for_key_event(&state.xkb, key.state),
+                        modifiers_from_state(key.state),
+                        key.detail.into(),
+                    )
+                    .key
+                        == "enter";
                 state.pre_key_char_down = Some(keystroke_from_xkb(
                     &state.xkb,
                     state.modifiers,
@@ -1877,6 +1900,9 @@ impl X11Client {
                         key.event,
                         edit_range.clone(),
                     );
+                    if is_enter && xim_handler.active_is_composing() {
+                        xim_handler.remember_composing_enter(focus_id, key.time, key.detail);
+                    }
                 }
                 let forwarded = ximc.forward_event(
                     xim_handler.im_id,

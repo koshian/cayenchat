@@ -111,13 +111,18 @@ connection. Callback events from a destroyed context are ignored.
 While a field's `CREATE_IC` reply is pending, up to 256 keyboard events are
 held in order with the field ID and input-time selection. They are forwarded
 only to that field after its context exists. A later selection change does not
-move the queued input. The temporary edit range is discarded on commit, and a
-new preedit start records the next edit position. `ResetIcReply` and
-`PreeditDone` are distinct callback events, and a commit after either remains
-routed to its source field. A timeout or refusal gives XIM up and drops pending
-events. `ClientWindow` is set when each field's context is created. Tests in
-`xim_handler.rs` check callback routing and request sequences with a recording
-client.
+move the queued input. A normal preedit tracks the visible preedit range for a
+commit after the field unmarks it; `PreeditDone` collapses the fallback to the
+insertion point. A commit while marked text is visible replaces the mark.
+`ResetIcReply` and `PreeditDone` are distinct callback events, and a commit after either remains
+routed to its source field. Returned key text stays with its source field,
+while actions run only for the focused field. An Enter held during context
+creation or pressed during composition is suppressed for that exact returned
+X11 key event; at most 256 such event identities are retained per connection,
+each with its field ID, and they are not matched to commits. A timeout or
+refusal gives XIM up and drops pending events. `ClientWindow` is set when each
+field's context is created. Tests in `xim_handler.rs` check callback
+routing and request sequences with a recording client.
 
 ## Stalled or refused XIM connections are given up (CayenChat #1369, D114)
 

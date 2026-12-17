@@ -6044,12 +6044,21 @@ the original is never sent instead.
   range at input time. Events are forwarded only to that field after its
   context exists, without restoring the saved selection over a later user
   selection. The saved range applies to the first preedit started by those
-  queued keys; a later independent preedit records the current edit position.
-  The temporary edit range is discarded on commit. `ResetIcReply` and
-  `PreeditDone` are distinct; a valid commit before or after either is still
-  applied to its originating field. Returned key actions run only while their
-  originating field remains focused, so a delayed Enter cannot submit another
-  field's draft. If the wait fails, queued events are discarded with XIM. A connection whose
+  queued keys; a later independent preedit records the current selection.
+  A normal preedit tracks the visible preedit range for a commit that arrives
+  after the field unmarks it; `PreeditDone` collapses that fallback to the
+  insertion point. A commit while marked text is visible replaces the mark,
+  and consumes the fallback range. `ResetIcReply` and `PreeditDone` are
+  distinct; a valid
+  commit before or after either is still applied to its originating field. A
+  returned key's text goes to its originating field even after focus moves;
+  its action is run only while that field remains focused. An Enter held while
+  its context is being created, or pressed during composition, also has its
+  action suppressed when XIM returns that same X11 key event, even if its
+  commit arrived first. Up to 256 exact key-event markers are held per
+  connection, each carrying its source field ID; they do not
+  associate commits with keys. If the wait fails, queued events are discarded
+  with XIM. A connection whose
   handshake step or `CREATE_IC` gets no answer for 5 s, checked after
   each batch of X events is handled (so at the latest at the next focus
   change or key, and never before an answer already received; during the
