@@ -54,7 +54,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | `LogList::sync` splices only rows whose sequences appeared or disappeared | `ui::log_list` | Measured row heights and scroll position survive appends, trims and channel switches. |
 | The four panes are separate views drawn with `AnyView::cached`; one window router sends redraws to panes whose displayed inputs changed | `ui` `ChatWindow::notify_changed_panes`, `log_view`, `member_list`, `tree_view` | A keystroke redraws only the window shell and the draft; a GPUI test (`typing_reuses_panes_and_new_messages_redraw_them`) asserts it. The logs own their selection, hover, emphasis and scroll state, and a change of it redraws that log alone. The member list compares the selected roster and avatar revisions, so line-only changes leave it cached. |
 | Message times stored as minutes (`TimeOfDay`); a retained `Message` is 64 bytes plus its sender and text | `model` | Smaller logs, one fewer allocation per line. |
-| Member changes are sent as deltas (the whole list only at the end of NAMES); a QUIT or NICK touches only the channels that listed the user; a delta is placed by binary search in the sorted list; roster sort keys computed once per member | `irc-core` `MemberTable`, `app` `member_joined` and the like, `sorted_members` | Large channels. |
+| Member changes are sent as deltas (the whole list only at the end of NAMES); a QUIT or NICK touches only the channels that listed the user; a delta is placed by binary search in the sorted list; roster sort keys computed once per member; a live roster update resolves through a folded-name index and scans only rows that collide under that rule | `irc-core` `MemberTable`, `app` `channel_candidates`, `member_joined` and the like, `sorted_members` | Large channels and late CASEMAPPING changes. |
 | Linux: bounded per-word shaping cache (swept every 128 lines, entries unused for four sweeps dropped). **Not applied since GPUI 0.3.12 (D094):** the cache key lacks the text direction | `vendor/gpui` (0.2.2 reference), see `PATCHES.md` | A channel switch does not reshape every newly visible line from scratch (issue #5). |
 | Image previews are requested only by channel-log rows being drawn; one application-wide `PreviewCache` bounds loads, queue, records and decoded bytes; loads run on GPUI's background executor | `media::cache`, `ui::previews` | Links are found once when a message's text is set (`app::links`); requesting, fetching and decoding image previews costs nothing until a row is on screen; nothing exists while previews are off (no timer, thread or HTTP agent). |
 | A preview reserves its full height only once the fetcher has confirmed an image (final 200 with an image type other than SVG); until then the row is a plain text link, with one status line once the load is slow (200 ms) or has failed (D110); rows whose height changes get only their own measured height replaced | `ui::previews`, `LogList::invalidate` | Images arriving do not move the scroll anchor, reset the list or relayout the history. |
@@ -2299,3 +2299,19 @@ the daemon that memory goes back to the system when it exits.
 
 Not measured: macOS, Windows and FreeBSD, any GPU, the `dist` build with the
 dynamic backends, a cold page cache, and the 8B and 31B models.
+
+## Joined roster resolution after a late CASEMAPPING change (#1641)
+
+Three release runs of the exact `perf_baseline::perf_baseline` test on Linux
+x86_64, `rustc 1.99.1`, the shared-container machine. The relevant medians in
+µs were:
+
+| Step | Runs → median | Existing #1564 after median |
+|---|---:|---:|
+| `roster_2000` | 798.3 / 713.5 / 939.9 → 798.3 | 677.0 |
+| `roster_burst_32` | 1,715.6 / 1,526.0 / 2,150.6 → 1,715.6 | 1,465.2 |
+
+These are not paired runs against the prior commit. Both current ranges overlap
+the three-run ranges recorded for #1564 (669.7–788.9 µs and 1,463.2–1,702.4
+µs), so this run does not establish a regression. Exact joined spellings take
+the direct index path; folded collisions scan only their indexed candidates.

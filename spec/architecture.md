@@ -133,11 +133,13 @@ conversation); `set_name_rule` decides which one the index reaches. Channels
 the mapping keeps apart stay separate conversations with their own logs,
 rosters and send target; where names fold alike, the first conversation keeps
 the index entry. When a late mapping folds already joined channels together,
-`irc-core` keeps their original spellings with the combined live roster. An own
-PART or KICK removes only the matching spelling when it is known; the combined
-roster and presence stay available to the remaining spelling, so its later
-member events continue to update that row. The saved tree order and rank are
-still ASCII-folded (earlier behaviour, unchanged). `irc-core`'s
+`irc-core` keeps their rosters and presence memberships separate by the
+spelling used for each own JOIN. An own PART or KICK removes only that
+membership. Roster events use the matching JOIN-owned spelling; if a received
+channel spelling has no exact joined match, it is applied only when the folded
+match is unique. NAMES updates an existing membership and never creates another
+joined spelling. The saved tree order and rank are still ASCII-folded (earlier
+behaviour, unchanged). `irc-core`'s
 `text::same_nickname`, `nickname_key` and `mention_ranges` take a `NameRule`
 (or a `CaseMapping`, which converts into one).
 
@@ -1012,9 +1014,10 @@ argument changes nothing); only the letters in `PREFIX` carry roles (at most
 highest role and whether that role is above voice (the member list's first
 group), each apart, so no character of a nickname is ever read as a role.
 The worker's `PresenceIndex` (`irc-core/src/presence.rs`, #71) answers which
-channels contained a user, fed from the table's changes and its
-NAMES snapshots. It indexes users by nickname and channel
-both ways, both under the network's `CaseMapping`. A `UserId` (a `u64` never reused in a
+joined memberships contain a user, fed from the table's changes and its
+NAMES snapshots. It indexes users by nickname under the network's
+`CaseMapping`, and keeps channel membership keyed by the own-JOIN spelling so
+a late mapping change does not combine distinct joins. A `UserId` (a `u64` never reused in a
 connection, never kept across connections) survives re-applied snapshots and NICK
 (the NICK line moves the id); QUIT or leaving the last shared channel ends it, so a
 returning nickname is a new presence. Only presence is held: accounts, metadata and
