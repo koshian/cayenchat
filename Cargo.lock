@@ -1028,6 +1028,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cayenchat-translate-cli"
+version = "1.3.0"
+dependencies = [
+ "cayenchat-model",
+ "cayenchat-translate",
+]
+
+[[package]]
 name = "cayenchat-translate-ui"
 version = "1.3.0"
 dependencies = [
@@ -1053,6 +1061,7 @@ dependencies = [
  "cayenchat-model",
  "cayenchat-storage",
  "cayenchat-translate",
+ "cayenchat-translate-cli",
  "cayenchat-translate-ui",
  "cayenchat-ui-common",
  "cayenchat-upload",
