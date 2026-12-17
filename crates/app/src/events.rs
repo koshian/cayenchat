@@ -472,6 +472,11 @@ impl AppState {
         context: &EventContext,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
+        let parted_activity = self.parted_activity.take().and_then(|(owner, name, id)| {
+            (owner == network
+                && matches!(&event, Event::ChannelActivity { channel, .. } if channel == &name))
+            .then_some(id)
+        });
         match event {
             Event::Diagnostic(line) => self.append_diagnostic_message(network, line),
             Event::ServerNotice(line) => self.append_server_message(network, line),
@@ -581,12 +586,16 @@ impl AppState {
                 meta,
                 log,
             } => {
-                if self.channel_activity_id(network, &channel).is_some() {
+                let activity_id = parted_activity.or_else(|| self.channel_id(network, &channel));
+                if let Some(id) = activity_id {
                     let time = meta.server_time;
+                    let conversation = self
+                        .conversation(id)
+                        .map_or_else(|| channel.clone(), |conversation| conversation.name.clone());
                     effects.extend(log.into_iter().map(|entry| {
                         Effect::Log(LogLine {
                             private: false,
-                            conversation: channel.clone(),
+                            conversation: conversation.clone(),
                             kind: entry.kind,
                             nick: entry.nick,
                             body: entry.body,
@@ -599,9 +608,17 @@ impl AppState {
                 if requested {
                     self.append_requested_join_alert_at(network, &channel, text, meta);
                 } else if level == ActivityLevel::Note {
-                    self.append_channel_activity_at(network, &channel, text, meta);
-                } else {
-                    self.append_channel_alert_at(network, &channel, text, meta);
+                    if let Some(id) = activity_id {
+                        self.append_to_conversation(
+                            id,
+                            crate::new_message(String::new(), text, crate::Line::Activity, meta),
+                        );
+                    }
+                } else if let Some(id) = activity_id {
+                    self.append_to_conversation(
+                        id,
+                        crate::new_message(String::new(), text, crate::Line::Alert, meta),
+                    );
                 }
             }
             Event::UserNickChanged { from, to, line } => {

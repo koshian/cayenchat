@@ -105,8 +105,18 @@ fn part_after_casemapping_change_clears_the_exact_channel_row() {
         channels: vec!["#room[".into(), "#room{".into()],
         name_rule: test_rules::ASCII,
     }]);
-    let square = id(&state, "#room[");
-    let curly = id(&state, "#room{");
+    let square = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "#room[")
+        .unwrap()
+        .id;
+    let curly = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "#room{")
+        .unwrap()
+        .id;
     state.joined_channel(NET, "#room[");
     state.joined_channel(NET, "#room{");
     state.set_members(NET, "#room[", vec![Member::plain("square-member")]);
@@ -132,7 +142,7 @@ fn part_after_casemapping_change_clears_the_exact_channel_row() {
 }
 
 #[test]
-fn channel_activity_after_casemapping_change_uses_the_exact_channel_row() {
+fn own_part_activity_uses_the_row_selected_when_leaving_after_casemapping_change() {
     let mut state = AppState::with_networks(vec![NetworkConfig {
         id: NET,
         name: "net".into(),
@@ -151,7 +161,18 @@ fn channel_activity_after_casemapping_change_uses_the_exact_channel_row() {
         .find(|conversation| conversation.name == "#room{")
         .unwrap()
         .id;
+    state.joined_channel(NET, "#room[");
+    state.joined_channel(NET, "#room{");
     state.set_name_rule(NET, test_rules::BRACKETS);
+
+    let parted = apply(
+        &mut state,
+        Event::Parted {
+            channel: "#room{".into(),
+            line: "me left #room{".into(),
+        },
+    );
+    assert_eq!(parted, [Effect::Parted(curly)]);
 
     let effects = apply(
         &mut state,
@@ -176,6 +197,51 @@ fn channel_activity_after_casemapping_change_uses_the_exact_channel_row() {
     assert!(matches!(
         &effects[..],
         [Effect::Log(line)] if line.conversation == "#room{"
+    ));
+}
+
+#[test]
+fn activity_uses_the_folded_channel_row_when_exact_row_is_unjoined() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::BRACKETS,
+    }]);
+    let square = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "#room[")
+        .unwrap()
+        .id;
+    let curly = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "#room{")
+        .unwrap()
+        .id;
+    state.joined_channel(NET, "#room{");
+
+    let effects = apply(
+        &mut state,
+        Event::ChannelActivity {
+            channel: "#room{".into(),
+            text: "bob left #room{".into(),
+            level: ActivityLevel::Note,
+            meta: MessageMeta::live(),
+            log: vec![ActivityLog {
+                kind: LogKind::Part,
+                nick: "bob".into(),
+                body: String::new(),
+            }],
+        },
+    );
+
+    assert_eq!(state.conversation(square).unwrap().messages.len(), 1);
+    assert!(state.conversation(curly).unwrap().messages.is_empty());
+    assert!(matches!(
+        &effects[..],
+        [Effect::Log(line)] if line.conversation == "#room["
     ));
 }
 
