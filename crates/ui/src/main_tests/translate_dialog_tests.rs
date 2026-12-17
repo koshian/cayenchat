@@ -4,7 +4,7 @@ use crate::translate_dialog::{AUTO_UPDATE_DELAY, Progress};
 use crate::translate_pair::{self, Side};
 use cayenchat_storage::{NoticeKey, SendKey, Settings, TranslateSendKey};
 use cayenchat_translate::{Error, Language, ModelId, Translator};
-use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
+use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext, px, size};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -145,6 +145,67 @@ fn open_dialog(
     assert!(dialog_is_open(&chat, cx), "the key opens the dialog");
     settle(&chat, cx);
     (chat, cx, calls)
+}
+
+fn open_dialog_at_size(
+    cx: &mut TestAppContext,
+    size: gpui::Size<gpui::Pixels>,
+) -> (Entity<ChatWindow>, &mut VisualTestContext) {
+    let settings = settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::AltEnter);
+    cx.update(|cx| {
+        crate::secrets::install_memory(cx);
+        cx.set_global(crate::theme::Theme::new(
+            cayenchat_storage::ThemeMode::Light,
+            gpui::WindowAppearance::Light,
+            &cayenchat_storage::Appearance::default(),
+        ));
+        apply_shortcuts(ShortcutPrefs::from(&settings), cx);
+    });
+    cx.executor().allow_parking();
+    let handle = cx.open_window(size, |window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    let chat = handle.root(cx).unwrap();
+    let cx = VisualTestContext::from_window(*handle, cx).into_mut();
+    cx.run_until_parked();
+    chat.update(cx, |chat, _| {
+        chat.translation.force_ready();
+        chat.translation
+            .use_translator(Translator::from_fn(|request, _| {
+                Ok(format!("en:{}", request.text))
+            }));
+    });
+    type_draft(&chat, cx, "narrow dialog");
+    press(cx, "alt-enter");
+    settle(&chat, cx);
+    (chat, cx)
+}
+
+fn assert_dialog_content_inside_box(cx: &mut VisualTestContext) {
+    let frame = cx
+        .debug_bounds("translate-dialog-box")
+        .expect("dialog frame is drawn");
+    for selector in [
+        "translate-dialog-source",
+        "translate-dialog-translated",
+        "translate-dialog-actions",
+    ] {
+        let child = cx.debug_bounds(selector).expect("dialog content is drawn");
+        assert!(
+            child.right() <= frame.right(),
+            "{selector} extends past the dialog frame"
+        );
+    }
+}
+
+#[gpui::test]
+fn dialog_content_stays_inside_its_frame_at_regular_and_narrow_widths(cx: &mut TestAppContext) {
+    for width in [px(1000.), px(530.)] {
+        let (_chat, cx) = open_dialog_at_size(cx, size(width, px(700.)));
+        assert_dialog_content_inside_box(cx);
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+    }
 }
 
 #[gpui::test]
@@ -460,6 +521,19 @@ fn open_panel(
     (chat, cx, calls, handle)
 }
 
+#[gpui::test]
+fn a_new_panel_focuses_its_original_field(cx: &mut TestAppContext) {
+    let (_, cx, _, panel) = open_panel(cx);
+    let (source, _) = panel_inputs(panel, cx);
+    assert!(
+        panel
+            .update(cx, |_, window, cx| source
+                .focus_handle(cx)
+                .is_focused(window))
+            .unwrap()
+    );
+}
+
 fn panel_inputs(
     panel: Panel,
     cx: &mut VisualTestContext,
@@ -749,7 +823,7 @@ fn moving_focus_closes_an_open_language_list(cx: &mut TestAppContext) {
     let (_chat, cx, _, panel) = open_panel(cx);
     panel
         .update(cx, |panel, _, cx| {
-            translate_pair::press_picker_for_test(panel, Side::Into, cx)
+            translate_pair::press_picker(panel, Side::Into, cx)
         })
         .unwrap();
     assert!(
@@ -759,7 +833,10 @@ fn moving_focus_closes_an_open_language_list(cx: &mut TestAppContext) {
     );
     panel
         .update(cx, |_, window, cx| {
-            window.dispatch_action(gpui::Action::boxed_clone(&crate::FocusNextField), cx);
+            window.dispatch_action(
+                gpui::Action::boxed_clone(&cayenchat_translate_ui::PanelFocusNext),
+                cx,
+            );
         })
         .unwrap();
     cx.run_until_parked();

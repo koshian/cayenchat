@@ -1455,8 +1455,26 @@ impl AppState {
         }
     }
 
-    pub fn parted_channel(&mut self, network: NetworkId, name: &str) {
-        if let Some(id) = self.channel_id(network, name) {
+    pub fn parted_channel(&mut self, network: NetworkId, name: &str) -> Option<ConversationId> {
+        let rule = self.name_rule(network);
+        // A CASEMAPPING change can make multiple rows share an index key.
+        // Resolve only among joined rows so an exact but unjoined row cannot
+        // shadow the channel the server actually removed us from.
+        let joined = self.conversations.iter().filter(|conversation| {
+            conversation.network == network
+                && conversation.kind == ConversationKind::Channel
+                && self.active_channels.contains(&conversation.id)
+                && rule.same(&conversation.name, name)
+        });
+        let exact = joined
+            .clone()
+            .find(|conversation| conversation.name == name);
+        let id = exact.map(|conversation| conversation.id).or_else(|| {
+            let mut joined = joined;
+            let first = joined.next()?;
+            joined.next().is_none().then_some(first.id)
+        });
+        if let Some(id) = id {
             self.active_channels.remove(&id);
             // A page asked for while joined is not accepted after leaving,
             // and a channel left on purpose has nothing to recover.
@@ -1470,6 +1488,7 @@ impl AppState {
                 channel.mode_label = None;
             }
         }
+        id
     }
 
     pub fn set_members(&mut self, network: NetworkId, name: &str, members: Vec<Member>) {

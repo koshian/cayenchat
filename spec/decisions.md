@@ -4918,7 +4918,12 @@ then says the model is missing, with the way to get it).
 - **Shared with "translate and send" (D099), not copied.** The original and
   translation fields, the automatic update, the protection of a hand-edited
   translation, the cancel token that guards a result, and the language lists
-  are `translate_pair.rs`, which both views own through a `Host` trait. The
+  are `translate-ui::pair`, which both views own through a `Host` trait. The
+  shared crate owns the panel state, model/language controls, copy actions and
+  rendering, as well as the dialog content layout. `PanelHost` supplies
+  translation/model state, localized text, theme colors and the app-specific
+  window frame. Window lifecycle and the chat draft/send path remain in
+  CayenChat's `ui`. The
   window asks the chat window for the translator, so the model, the queue and
   the limits (2000 bytes of input, 768 tokens of output, 2048 tokens of
   context, 8 waiting) are the app's one. A text over the limit is an error
@@ -5431,7 +5436,7 @@ messages) makes the replacement visible without delaying anything.
 - **Original.** A text from outside (`cayenslate --panel`, copy twice) lights
   up the original's field: the OS accent color (D105; the theme's selection
   color when the OS reported none) at 30 % over the field,
-  held for 500 ms, then faded out over 500 ms (`translate_pair::flash_source`,
+  held for 500 ms, then faded out over 500 ms (`translate-ui::pair::flash_source`,
   drawn by the panel with `AnimationExt::with_animation` as an overlay that
   takes no mouse events). The setting only turns it off (0), it does not
   shorten it. Typing and pasting do not light it: the eye is on the window

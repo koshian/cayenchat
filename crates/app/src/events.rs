@@ -589,10 +589,9 @@ impl AppState {
                 self.join_refused(network, &channel);
             }
             Event::Parted { channel, line } => {
-                if let Some(id) = self.channel_id(network, &channel) {
+                if let Some(id) = self.parted_channel(network, &channel) {
                     effects.push(Effect::Parted(id));
                 }
-                self.parted_channel(network, &channel);
                 self.append_server_message(network, line);
             }
             Event::ChannelModes { channel, label } => {
