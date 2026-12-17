@@ -314,10 +314,11 @@ Not measured or not confirmed:
   the real window. No subjective GUI check was performed for this baseline.
 - X11 XIM routing (D114) keeps at most eight input handlers per window and
   eight input contexts per XIM connection, and adds one focus-ID lookup on
-  ordinary input events compared with the former single-context path. Selection
-  is read only when a field needs a context or has keys waiting for its
-  creation; those keys share the existing 256-event bound. There is no polling
-  or per-frame work. The typing baseline
+  ordinary input events compared with the former single-context path. The
+  active input context's spot and XIM focus are updated only when the field or
+  spot changes. Selection is read only when a field needs a context or has keys
+  waiting for its creation; those keys share the existing 256-event bound.
+  There is no polling or per-frame work. The typing baseline
   uses a headless text system and does not measure native XIM latency, so the
   change has only been compared statically and through protocol/UI checks.
 - The load scenarios with the window visible in every run; only one or two

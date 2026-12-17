@@ -268,9 +268,11 @@ struct XimInputContext {
     window: xproto::Window,
     focus_window: xproto::Window,
     focused: bool,
+    spot: Option<xim::Point>,
     preedit_text: String,
     preedit_feedbacks: Vec<xim::Feedback>,
     edit_range: Option<std::ops::Range<usize>>,
+    preserve_edit_range_for_preedit: bool,
 }
 
 pub struct XimHandler {
@@ -300,11 +302,13 @@ pub struct XimHandler {
     focused: bool,
     /// The window the server has as `FocusWindow` of the input context.
     focus_window: xproto::Window,
+    spot: Option<xim::Point>,
     focus_id: Option<gpui::FocusId>,
     contexts: HashMap<gpui::FocusId, XimInputContext>,
     context_order: Vec<gpui::FocusId>,
     desired_focus: Option<(gpui::FocusId, xproto::Window, Option<xim::Point>)>,
     active_edit_range: Option<std::ops::Range<usize>>,
+    preserve_active_edit_range_for_preedit: bool,
 }
 
 impl XimHandler {
@@ -338,15 +342,23 @@ impl XimHandler {
         self.focus_id == Some(focus_id) || self.contexts.contains_key(&focus_id)
     }
 
-    pub fn set_edit_range_for_field(
+    pub fn begin_preedit_for_field(
         &mut self,
         focus_id: gpui::FocusId,
         range: Option<std::ops::Range<usize>>,
     ) {
         if self.focus_id == Some(focus_id) {
-            self.active_edit_range = range;
+            if self.preserve_active_edit_range_for_preedit {
+                self.preserve_active_edit_range_for_preedit = false;
+            } else {
+                self.active_edit_range = range;
+            }
         } else if let Some(context) = self.contexts.get_mut(&focus_id) {
-            context.edit_range = range;
+            if context.preserve_edit_range_for_preedit {
+                context.preserve_edit_range_for_preedit = false;
+            } else {
+                context.edit_range = range;
+            }
         }
     }
 
@@ -362,9 +374,13 @@ impl XimHandler {
             window: self.window,
             focus_window: self.focus_window,
             focused: self.focused,
+            spot: self.spot.clone(),
             preedit_text: std::mem::take(&mut self.preedit_text),
             preedit_feedbacks: std::mem::take(&mut self.preedit_feedbacks),
             edit_range: self.active_edit_range.take(),
+            preserve_edit_range_for_preedit: std::mem::take(
+                &mut self.preserve_active_edit_range_for_preedit,
+            ),
         };
         self.context_order.retain(|id| *id != focus_id);
         self.context_order.push(focus_id);
@@ -396,19 +412,23 @@ impl XimHandler {
         self.connected = false;
         self.ic_id = 0;
         self.focus_window = window;
+        self.spot = None;
         self.focused = false;
         self.preedit_text.clear();
         self.preedit_feedbacks.clear();
         self.active_edit_range = None;
+        self.preserve_active_edit_range_for_preedit = false;
         if let Some(context) = self.contexts.remove(&focus_id) {
             self.connected = true;
             self.ic_id = context.ic_id;
             self.window = context.window;
             self.focus_window = context.focus_window;
             self.focused = context.focused;
+            self.spot = context.spot;
             self.preedit_text = context.preedit_text;
             self.preedit_feedbacks = context.preedit_feedbacks;
             self.active_edit_range = context.edit_range;
+            self.preserve_active_edit_range_for_preedit = context.preserve_edit_range_for_preedit;
             self.context_order.retain(|id| *id != focus_id);
             self.context_order.push(focus_id);
         }
@@ -432,6 +452,16 @@ impl XimHandler {
     ) -> Result<(), ClientError> {
         if self.creating && self.focus_id != Some(focus_id) {
             self.desired_focus = Some((focus_id, window, spot));
+            return Ok(());
+        }
+        if self.focus_id == Some(focus_id)
+            && self.connected
+            && self.focused
+            && self.window == window
+            && spot
+                .as_ref()
+                .map_or(true, |spot| self.spot.as_ref() == Some(spot))
+        {
             return Ok(());
         }
         if self.focus_id != Some(focus_id) && self.connected && self.focused {
@@ -462,27 +492,31 @@ impl XimHandler {
     }
 
     pub fn update_spot_for_focus<C: Client>(
-        &self,
+        &mut self,
         client: &mut C,
         focus_id: Option<gpui::FocusId>,
         spot: xim::Point,
     ) -> Result<(), ClientError> {
-        let context = focus_id.and_then(|focus_id| self.contexts.get(&focus_id));
-        let (ic_id, context_window) = if self.focus_id == focus_id && self.connected {
-            (self.ic_id, self.window)
-        } else if let Some(context) = context {
-            (context.ic_id, context.window)
+        let (ic_id, context_window, last_spot) = if self.focus_id == focus_id && self.connected {
+            (self.ic_id, self.window, &mut self.spot)
+        } else if let Some(context) = focus_id.and_then(|focus_id| self.contexts.get_mut(&focus_id)) {
+            (context.ic_id, context.window, &mut context.spot)
         } else {
             return Ok(());
         };
+        if last_spot.as_ref() == Some(&spot) {
+            return Ok(());
+        }
         let attributes = client
             .build_ic_attributes()
             .push(AttributeName::FocusWindow, context_window)
             .nested_list(AttributeName::PreeditAttributes, |builder| {
-                builder.push(AttributeName::SpotLocation, spot);
+                builder.push(AttributeName::SpotLocation, spot.clone());
             })
             .build();
-        client.set_ic_values(self.im_id, ic_id, attributes)
+        client.set_ic_values(self.im_id, ic_id, attributes)?;
+        *last_spot = Some(spot);
+        Ok(())
     }
 
     pub fn prepare_key_for_field<C: Client>(
@@ -496,18 +530,11 @@ impl XimHandler {
         if !self.connected {
             return false;
         }
-        if self.preedit_text.is_empty() && self.edit_range_is_none() {
-            self.set_edit_range(edit_range);
+        if self.preedit_text.is_empty() && self.active_edit_range.is_none() {
+            self.active_edit_range = edit_range;
+            self.preserve_active_edit_range_for_preedit = self.active_edit_range.is_some();
         }
         true
-    }
-
-    fn edit_range_is_none(&self) -> bool {
-        self.active_edit_range.is_none()
-    }
-
-    fn set_edit_range(&mut self, range: Option<std::ops::Range<usize>>) {
-        self.active_edit_range = range;
     }
 
     /// Made with the connection, whose handshake has just started.
@@ -532,6 +559,8 @@ impl XimHandler {
             context_order: Vec::new(),
             desired_focus: None,
             active_edit_range: None,
+            preserve_active_edit_range_for_preedit: false,
+            spot: None,
         }
     }
 
@@ -553,10 +582,11 @@ impl XimHandler {
         client: &mut C,
         spot: Option<xim::Point>,
     ) -> Result<(), ClientError> {
+        let was_focused = self.focused;
         self.focused = true;
         if self.connected {
             let attributes = match spot {
-                Some(spot) => Some(self.spot_ic_attributes(client, spot)),
+                Some(ref spot) => Some(self.spot_ic_attributes(client, spot.clone())),
                 None if self.window != self.focus_window => Some(
                     client
                         .build_ic_attributes()
@@ -568,11 +598,17 @@ impl XimHandler {
             if let Some(attributes) = attributes {
                 client.set_ic_values(self.im_id, self.ic_id, attributes)?;
                 self.focus_window = self.window;
+                self.spot = spot.clone();
             }
-            client.set_focus(self.im_id, self.ic_id)
+            if was_focused {
+                Ok(())
+            } else {
+                client.set_focus(self.im_id, self.ic_id)
+            }
         } else if self.ready && !self.creating {
             // `handle_create_ic` sends `SET_IC_FOCUS` when the reply comes.
-            let attributes = self.create_ic_attributes(client, spot);
+            let attributes = self.create_ic_attributes(client, spot.clone());
+            self.spot = spot;
             self.create_ic(client, attributes)
         } else {
             Ok(())
@@ -646,6 +682,7 @@ impl XimHandler {
         self.preedit_text.clear();
         self.preedit_feedbacks.clear();
         self.active_edit_range = None;
+        self.preserve_active_edit_range_for_preedit = false;
         let attributes = self.create_ic_attributes(client, spot);
         self.create_ic(client, attributes)
     }
@@ -753,6 +790,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         let event = if self.connected && input_context_id == self.ic_id {
             self.preedit_text.clear();
             self.preedit_feedbacks.clear();
+            self.preserve_active_edit_range_for_preedit = false;
             Some(XimCallbackEvent::XimCommitEvent(
                 self.window,
                 self.focus_id,
@@ -766,6 +804,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
                 .map(|(focus_id, context)| {
                     context.preedit_text.clear();
                     context.preedit_feedbacks.clear();
+                    context.preserve_edit_range_for_preedit = false;
                     XimCallbackEvent::XimCommitEvent(
                         context.window,
                         Some(*focus_id),
@@ -1500,6 +1539,9 @@ mod tests {
         assert_eq!(*sent.borrow(), ["CreateIc"]);
         created(&mut handler, &mut client, 7);
         assert_eq!(*sent.borrow(), ["CreateIc", "SetIcFocus"]);
+        sent.borrow_mut().clear();
+        handler.focus_in(&mut client, None).unwrap();
+        assert!(sent.borrow().is_empty());
 
         for _ in 0..3 {
             sent.borrow_mut().clear();
@@ -1561,7 +1603,7 @@ mod tests {
             handler.last_callback_event.take(),
             Some(XimCallbackEvent::XimPreeditStart(11, id)) if id == focus_id
         ));
-        handler.set_edit_range_for_field(focus_id, Some(4..4));
+        handler.begin_preedit_for_field(focus_id, Some(4..4));
         assert_eq!(handler.contexts[&focus_id].edit_range, Some(4..4));
 
         ClientHandler::<Recording>::handle_reset_ic(
@@ -1577,6 +1619,66 @@ mod tests {
             Some(XimCallbackEvent::XimResetIcReply(11, Some(id))) if id == focus_id
         ));
 
+        ClientHandler::<Recording>::handle_preedit_done(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            8,
+        )
+        .unwrap();
+        assert!(matches!(
+            handler.last_callback_event.take(),
+            Some(XimCallbackEvent::XimPreeditEvent(11, Some(id), _, _, _, true))
+                if id == focus_id
+        ));
+
+        ClientHandler::<Recording>::handle_commit(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            8,
+            "あ",
+        )
+        .unwrap();
+        assert!(matches!(
+            handler.last_callback_event,
+            Some(XimCallbackEvent::XimCommitEvent(11, Some(id), Some(ref range), ref text))
+                if id == focus_id && range == &(4..4) && text == "あ"
+        ));
+    }
+
+    #[test]
+    fn queued_edit_range_survives_a_later_selection_until_preedit_start() {
+        let focus_id = gpui::FocusId::default();
+        let mut handler = XimHandler::new();
+        handler.contexts.insert(
+            focus_id,
+            XimInputContext {
+                ic_id: 8,
+                window: 11,
+                edit_range: Some(12..12),
+                preserve_edit_range_for_preedit: true,
+                ..XimInputContext::default()
+            },
+        );
+
+        handler.begin_preedit_for_field(focus_id, Some(0..4));
+        assert_eq!(handler.contexts[&focus_id].edit_range, Some(12..12));
+        assert!(!handler.contexts[&focus_id].preserve_edit_range_for_preedit);
+
+        handler.begin_preedit_for_field(focus_id, Some(0..4));
+        assert_eq!(handler.contexts[&focus_id].edit_range, Some(0..4));
+    }
+
+    #[test]
+    fn commit_before_preedit_done_consumes_only_the_current_edit_range() {
+        let mut handler = XimHandler::new();
+        handler.focus_id = Some(gpui::FocusId::default());
+        handler.ic_id = 8;
+        handler.window = 11;
+        handler.connected = true;
+        handler.active_edit_range = Some(4..8);
+
         ClientHandler::<Recording>::handle_commit(
             &mut handler,
             &mut Recording::default(),
@@ -1587,9 +1689,10 @@ mod tests {
         .unwrap();
         assert!(matches!(
             handler.last_callback_event.take(),
-            Some(XimCallbackEvent::XimCommitEvent(11, Some(id), Some(ref range), ref text))
-                if id == focus_id && range == &(4..4) && text == "あ"
+            Some(XimCallbackEvent::XimCommitEvent(11, Some(_), Some(ref range), ref text))
+                if range == &(4..8) && text == "あ"
         ));
+        assert_eq!(handler.active_edit_range, None);
 
         ClientHandler::<Recording>::handle_preedit_done(
             &mut handler,
@@ -1600,9 +1703,9 @@ mod tests {
         .unwrap();
         assert!(matches!(
             handler.last_callback_event,
-            Some(XimCallbackEvent::XimPreeditEvent(11, Some(id), _, _, _, true))
-                if id == focus_id
+            Some(XimCallbackEvent::XimPreeditEvent(_, _, _, _, _, true))
         ));
+        assert_eq!(handler.active_edit_range, None);
     }
 
     #[test]

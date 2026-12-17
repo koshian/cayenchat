@@ -983,15 +983,11 @@ impl X11Client {
 
     fn dispatch_pending_xim_keys(&self, pending: Vec<PendingXimKey>) {
         for pending in pending {
-            let window_id = match &pending.event {
-                Event::KeyPress(key) | Event::KeyRelease(key) => key.event,
-                _ => continue,
-            };
-            if let Some(window) = self.get_window(window_id)
-                && let Some(range) = pending.edit_range.clone()
-                && let Some(mut handler) = window.input_handler_for_focus(pending.focus_id)
-            {
-                handler.set_selected_text_range(range);
+            if !matches!(
+                &pending.event,
+                Event::KeyPress(_) | Event::KeyRelease(_)
+            ) {
+                continue;
             }
             self.xim_handle_event_for_focus(
                 pending.event,
@@ -1831,7 +1827,7 @@ impl X11Client {
                     .and_then(|window| window.input_selection_for_focus(focus_id))
                     .map(|range| range.start..range.start);
                 if let Some(handler) = self.0.borrow_mut().xim_handler.as_mut() {
-                    handler.set_edit_range_for_field(focus_id, range);
+                    handler.begin_preedit_for_field(focus_id, range);
                 }
             }
             XimCallbackEvent::XimCommitEvent(window, focus_id, range, text) => {
@@ -1865,7 +1861,6 @@ impl X11Client {
     ) -> Option<()> {
         match event {
             Event::KeyPress(key) | Event::KeyRelease(key) => {
-                let window = self.get_window(key.event)?;
                 let mut state = self.0.borrow_mut();
                 state.pre_key_char_down = Some(keystroke_from_xkb(
                     &state.xkb,
@@ -1875,20 +1870,13 @@ impl X11Client {
                 let (mut ximc, mut xim_handler) = state.take_xim()?;
                 drop(state);
                 xim_handler.window = key.event;
-                if let (Some(focus_id), Event::KeyPress(_)) = (focus_id, &event)
-                    && edit_range.is_some()
-                {
+                if let (Some(focus_id), Event::KeyPress(_)) = (focus_id, &event) {
                     xim_handler.prepare_key_for_field(
                         &mut ximc,
                         focus_id,
                         key.event,
                         edit_range.clone(),
                     );
-                    if let Some(range) = edit_range {
-                        if let Some(mut input_handler) = window.input_handler_for_focus(focus_id) {
-                            input_handler.set_selected_text_range(range);
-                        }
-                    }
                 }
                 let forwarded = ximc.forward_event(
                     xim_handler.im_id,
@@ -1970,7 +1958,7 @@ impl X11Client {
         };
 
         let mut state = self.0.borrow_mut();
-        let (mut ximc, xim_handler) = state.take_xim()?;
+        let (mut ximc, mut xim_handler) = state.take_xim()?;
         if xim_handler.active_focus_id() == focus_id {
             state.composing = !ended && !text.is_empty();
         }

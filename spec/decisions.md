@@ -6042,11 +6042,14 @@ the original is never sent instead.
 - While a field's `CREATE_IC` reply is pending, keyboard events are held in a
   bounded, ordered queue (256 events), each tied to its field and the selection
   range at input time. Events are forwarded only to that field after its
-  context exists; a later selection change therefore does not move the queued
-  input. The temporary edit range is discarded on commit, and a new preedit
-  start records the next edit position. `ResetIcReply` and `PreeditDone` are
-  distinct; a valid commit after either is still applied to its originating
-  field. If the wait fails, queued events are discarded with XIM. A connection whose
+  context exists, without restoring the saved selection over a later user
+  selection. The saved range applies to the first preedit started by those
+  queued keys; a later independent preedit records the current edit position.
+  The temporary edit range is discarded on commit. `ResetIcReply` and
+  `PreeditDone` are distinct; a valid commit before or after either is still
+  applied to its originating field. Returned key actions run only while their
+  originating field remains focused, so a delayed Enter cannot submit another
+  field's draft. If the wait fails, queued events are discarded with XIM. A connection whose
   handshake step or `CREATE_IC` gets no answer for 5 s, checked after
   each batch of X events is handled (so at the latest at the next focus
   change or key, and never before an answer already received; during the

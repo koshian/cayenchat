@@ -1232,6 +1232,13 @@ impl X11WindowStatePtr {
         if self.is_blocked() {
             return;
         }
+        // XIM may return a key after the user has moved to another field.
+        // The text is routed separately by `focus_id`; the window-wide input
+        // callback must not run an action (for example, draft submission)
+        // against whichever field happens to be focused now.
+        if self.input_focus_id() != Some(focus_id) {
+            return;
+        }
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
             let result = fun(input.clone());
