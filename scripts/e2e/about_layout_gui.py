@@ -19,8 +19,6 @@ def main():
     args = parser.parse_args()
     session = os.path.abspath(args.session)
     command = os.path.join(HERE, "gui_session.py")
-    menu_top_offset = 66 if "gnome" in args.wm.lower() else -6
-    menu_item_offset = 100 if "gnome" in args.wm.lower() else 31
     gnome_shell = "gnome" in args.wm.lower()
 
     def run(*parts):
@@ -36,20 +34,22 @@ def main():
     def open_about(display):
         windows = run("windows").splitlines()
         chat_windows = [line for line in windows if "CayenChat" in line and "について" not in line]
-        chat = chat_windows[0]
-        chat_id, chat_geometry, _title = chat.split("\t")
-        cx, cy, chat_width, chat_height = map(
-            int, re.fullmatch(r"(-?\d+),(-?\d+) (\d+)x(\d+)", chat_geometry).groups()
-        )
-        display.xdo("mousemove", str(cx + 293), str(cy + menu_top_offset))
-        display.xdo("click", "1")
+        chat_window = chat_windows[-1] if gnome_shell else chat_windows[0]
+        chat_id, _chat_geometry, _title = chat_window.split("\t")
+        display.xdo("windowfocus", chat_id)
+        display.xdo("key", "alt+h")
         time.sleep(0.2)
-        display.xdo("mousemove", str(cx + 348), str(cy + menu_item_offset))
-        display.xdo("click", "1")
-        time.sleep(0.5)
-        about_windows = [
-            line for line in run("windows").splitlines() if "CayenChatについて" in line
-        ]
+        display.xdo("key", "Down")
+        display.xdo("key", "Return")
+        about_windows = []
+        deadline = time.monotonic() + 2
+        while not about_windows and time.monotonic() < deadline:
+            about_windows = [
+                line for line in run("windows").splitlines() if "CayenChatについて" in line
+            ]
+            if not about_windows:
+                time.sleep(0.01)
+        assert about_windows, "About did not appear"
         about = about_windows[0]
         window_id, geometry, _title = about.split("\t")
         x, y, width, height = map(
@@ -57,11 +57,7 @@ def main():
         )
         expected_sizes = {(420, 480), (448, 548)} if gnome_shell else {(420, 480)}
         assert (width, height) in expected_sizes, geometry
-        chat_ids = set()
-        for candidate in chat_windows:
-            candidate_id, _geometry, _title = candidate.split("\t")
-            chat_ids.add(f"0x{int(candidate_id):x}")
-        about_clients = []
+        about_owners = []
         transients = []
         for candidate in about_windows:
             candidate_id, _candidate_geometry, _candidate_title = candidate.split("\t")
@@ -69,23 +65,61 @@ def main():
                 "xprop", "-id", candidate_id, "WM_TRANSIENT_FOR", capture_output=True, text=True
             ).stdout.strip()
             transients.append(transient)
-            if any(chat_window_id in transient.lower() for chat_window_id in chat_ids):
-                about_clients.append(candidate_id)
-        assert about_clients, (chat_windows, about_windows, transients)
-        client = next(
-            line for line in about_windows if line.split("\t", 1)[0] == about_clients[0]
-        )
+            match = re.search(r"window id # (0x[0-9a-fA-F]+)", transient)
+            if match:
+                owner_id = int(match.group(1), 16)
+                owner = next(
+                    (
+                        line
+                        for line in chat_windows
+                        if int(line.split("\t", 1)[0]) == owner_id
+                    ),
+                    None,
+                )
+                if owner:
+                    about_owners.append((candidate_id, owner))
+        assert about_owners, (chat_windows, about_windows, transients)
+        client_id, owner = about_owners[0]
+        client = next(line for line in about_windows if line.split("\t", 1)[0] == client_id)
         window_id, geometry, _title = client.split("\t")
         x, y, width, height = map(
             int, re.fullmatch(r"(-?\d+),(-?\d+) (\d+)x(\d+)", geometry).groups()
         )
-        owner_geometry = chat_windows[-1].split("\t")[1]
+        owner_geometry = owner.split("\t")[1]
         ox, oy, owner_width, owner_height = map(
             int, re.fullmatch(r"(-?\d+),(-?\d+) (\d+)x(\d+)", owner_geometry).groups()
         )
-        assert abs(x + width / 2 - (ox + owner_width / 2)) <= 60, (owner_geometry, geometry)
-        assert abs(y + height / 2 - (oy + owner_height / 2)) <= 60, (owner_geometry, geometry)
-        print(f"About owner={chat_geometry} bounds={geometry} {transients}")
+        mapped_geometry = geometry
+        time.sleep(0.3)
+        settled = next(
+            line for line in run("windows").splitlines() if line.startswith(f"{window_id}\t")
+        )
+        settled_geometry = settled.split("\t")[1]
+        mapped = tuple(
+            map(
+                int,
+                re.fullmatch(r"(-?\d+),(-?\d+) (\d+)x(\d+)", mapped_geometry).groups(),
+            )
+        )
+        settled_bounds = tuple(
+            map(int, re.fullmatch(r"(-?\d+),(-?\d+) (\d+)x(\d+)", settled_geometry).groups())
+        )
+        assert abs(mapped[0] - settled_bounds[0]) <= 2 and abs(mapped[1] - settled_bounds[1]) <= 2, (
+            mapped_geometry,
+            settled_geometry,
+        )
+        assert abs(settled_bounds[0] + settled_bounds[2] / 2 - (ox + owner_width / 2)) <= 3, (
+            owner_geometry,
+            settled_geometry,
+        )
+        assert abs(settled_bounds[1] + settled_bounds[3] / 2 - (oy + owner_height / 2)) <= 3, (
+            owner_geometry,
+            settled_geometry,
+        )
+        print(
+            f"About owner={owner_geometry} mapped={mapped_geometry} "
+            f"settled={settled_geometry} {transients}"
+        )
         return window_id
 
     start_args = ["start", "--app", args.app, "--screen", "1400x1000",
@@ -122,7 +156,8 @@ def main():
         # Move and shrink the owner, then reopen at the same position several
         # times to exercise Mutter's intermittent transient placement.
         display.xdo("windowmove", chat_id, "80", "70")
-        display.xdo("windowsize", chat_id, "620", "550")
+        # Matching About's height exposes frame-gravity offsets directly.
+        display.xdo("windowsize", chat_id, "620", "480")
         time.sleep(0.5)
         for trial in range(5):
             about_id = open_about(display)
