@@ -155,10 +155,7 @@ impl ConversationIds {
 
     fn peer_id(&self, state: &AppState, network: NetworkId, name: &str) -> Option<ConversationId> {
         let key = state.name_rule(network).fold(name);
-        self.peers
-            .get(&(network, key.clone()))
-            .copied()
-            .or_else(|| state.private_id(network, &key))
+        self.peers.get(&(network, key)).copied()
     }
 
     fn renamed_events(
@@ -213,10 +210,6 @@ impl ConversationIds {
         let key = state.name_rule(network).fold(name);
         if let Some(id) = self.peers.get(&(network, key.clone())).copied() {
             return state.private_conversation_with_id(network, &key, name, id);
-        }
-        if let Some(id) = state.private_id(network, &key) {
-            self.peers.entry((network, key)).or_insert(id);
-            return Some(id);
         }
         let id = self.allocate(state);
         let conversation = state.private_conversation_with_id(network, &key, name, id)?;
@@ -361,9 +354,9 @@ impl ConversationIds {
                 self.peer(state, network, &message.sender);
             }
             app::Event::PrivateMessage(message) => {
-                if state
-                    .private_id(network, &state.name_rule(network).fold(&message.sender))
-                    .is_some()
+                if self
+                    .peers
+                    .contains_key(&(network, state.name_rule(network).fold(&message.sender)))
                 {
                     self.peer(state, network, &message.sender);
                 }
@@ -401,12 +394,6 @@ impl ConversationIds {
             }
             app::Event::UserNickChanged { from, to, .. } => {
                 self.renamed_peer(state, network, from, to);
-            }
-            app::Event::UserQuit { nickname, .. } => {
-                let key = state.name_rule(network).fold(nickname);
-                if let Some(id) = self.peers.get(&(network, key.clone())).copied() {
-                    state.private_conversation_with_id(network, &key, nickname, id);
-                }
             }
             app::Event::OutgoingAccepted {
                 target,
@@ -483,10 +470,7 @@ impl ConversationIds {
         let conversation = state.conversation(id)?;
         let kind = match &conversation.kind {
             ConversationKind::Private { .. } => ConversationKind::Private {
-                peer_key: state
-                    .private_route_name(id)
-                    .map(|name| state.name_rule(network).fold(name))
-                    .unwrap_or_else(|| state.name_rule(network).fold(&conversation.name)),
+                peer_key: state.name_rule(network).fold(name),
             },
             ConversationKind::Channel => ConversationKind::Channel,
         };
@@ -494,7 +478,7 @@ impl ConversationIds {
             id,
             name: conversation.name.clone(),
             kind,
-            routable: conversation.is_private() && state.private_is_routable(id),
+            routable: conversation.is_private() && self.peers.values().any(|peer| *peer == id),
         })
     }
 }
