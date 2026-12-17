@@ -49,7 +49,8 @@ const CONSENT_FADE_MS: u64 = 150;
 type Install = Box<dyn FnOnce(&CancelToken) -> Result<(), DownloadError>>;
 
 use cayenchat_translate_ui::settings::{
-    BackendChoice, ServerKeyStatus, ServerSettings, download_percent,
+    BackendChoice, ModelRowLabels, ServerField, ServerKeyStatus, ServerSettings,
+    ServerSettingsView, download_percent,
 };
 pub(crate) use cayenchat_translate_ui::settings::{ModelEntry as Entry, ModelState as Model};
 
@@ -162,13 +163,17 @@ fn server_problem(settings: &cayenchat_storage::Experimental) -> Option<Key> {
 
 fn server_settings(settings: &cayenchat_storage::Experimental) -> ServerSettings {
     let key_url = crate::translation::key_url(settings);
+    let key = match key_url.as_deref() {
+        Some(url) if url == settings.translation_server_url.trim() => {
+            ServerKeyStatus::ForCurrentUrl
+        }
+        Some(_) => ServerKeyStatus::ForOtherUrl,
+        None => ServerKeyStatus::Missing,
+    };
     ServerSettings {
         url: settings.translation_server_url.clone(),
         model: settings.translation_server_model.clone(),
-        key_for_current_url: key_url.as_deref() == Some(settings.translation_server_url.trim()),
-        key_for_other_url: key_url
-            .as_deref()
-            .is_some_and(|url| url != settings.translation_server_url.trim()),
+        key,
     }
 }
 
@@ -688,59 +693,81 @@ impl SettingsWindow {
             })
             .keywords([i18n.text(Key::TranslationBackendExternal)]),
         ];
-        items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATION_SERVER, this));
-        // From what was saved, which is what translates: the text fields
-        // are read into the settings only when they are saved.
-        if let Some(problem) = server_problem(&self.saved.experimental) {
-            items.push(
-                element_item(this, move |this, _, cx| {
-                    div()
-                        .debug_selector(|| "translation-server-problem".into())
-                        .text_color(settings_theme::palette(cx).warning)
-                        .child(this.i18n.text(problem))
-                        .into_any_element()
-                })
-                .keywords([i18n.text(Key::TranslationServerUrl)]),
-            );
-        }
-        items.push(field_item(
-            this,
-            i18n.text(Key::TranslationServerKey),
-            i18n.text(Key::TranslationServerKeyHint),
-            |this, _, cx| this.server_key_row(cx),
-        ));
+        items.push(
+            element_item(this, |this, _, cx| this.translation_server_view(cx)).keywords([
+                i18n.text(Key::TranslationServerUrl),
+                i18n.text(Key::TranslationServerModel),
+                i18n.text(Key::TranslationServerKey),
+            ]),
+        );
         items
+    }
+
+    /// Shared presentation for the URL, model and safe key-status snapshot.
+    /// The actual fields and key operations still belong to this host form.
+    fn translation_server_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = settings_theme::palette(cx);
+        let settings = server_settings(&self.saved.experimental);
+        let field = |id: &'static str, label: Key, hint: Key| {
+            let input = self
+                .settings
+                .item_field(id)
+                .expect("translation server field is registered")
+                .clone();
+            ServerField {
+                id,
+                label: self.i18n.text(label).into(),
+                hint: self.i18n.text(hint).into(),
+                input,
+            }
+        };
+        let warning =
+            server_problem(&self.saved.experimental).map(|key| self.i18n.text(key).into());
+        let url = field(
+            "translation-server-url",
+            Key::TranslationServerUrl,
+            Key::TranslationServerUrlHint,
+        );
+        let model = field(
+            "translation-server-model",
+            Key::TranslationServerModel,
+            Key::TranslationServerModelHint,
+        );
+        let key_missing = self.i18n.text(Key::TranslationServerKeyNone).into();
+        let key_current = self.i18n.text(Key::TranslationServerKeySaved).into();
+        let key_other = self.i18n.text(Key::TranslationServerKeyOtherAddress).into();
+        let key_controls = self.server_key_row(cx);
+        cayenchat_translate_ui::settings::server_settings_view(
+            &settings,
+            ServerSettingsView {
+                url,
+                model,
+                key_missing,
+                key_current,
+                key_other,
+                warning,
+                key_controls,
+                warning_color: palette.warning.into(),
+                secondary_color: palette.text_secondary.into(),
+                field_width: px(crate::settings_items::TEXT_FIELD_WIDTH),
+            },
+        )
     }
 
     /// The state of the API key, the field for a new one and its buttons.
     /// The key is written to the credential store at once; the field is
     /// emptied and never shows a saved key.
     fn server_key_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = settings_theme::palette(cx);
         let i18n = &self.i18n;
         // From the note: showing the row never reads the store (#642). And
         // from what was saved, as for the address above.
         let saved = &self.saved.experimental;
         let server = server_settings(saved);
         let has_saved = server.key_status() != ServerKeyStatus::Missing;
-        let state = match server.key_status() {
-            ServerKeyStatus::Missing => Key::TranslationServerKeyNone,
-            ServerKeyStatus::ForCurrentUrl => Key::TranslationServerKeySaved,
-            ServerKeyStatus::ForOtherUrl => Key::TranslationServerKeyOtherAddress,
-        };
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(
-                div()
-                    .debug_selector(|| "translation-server-key-state".into())
-                    // Wrapped at the field's width: the longer state would
-                    // widen the row past the window.
-                    .max_w(px(crate::settings_items::TEXT_FIELD_WIDTH))
-                    .text_color(theme.text_secondary)
-                    .child(i18n.text(state)),
-            )
             .child(
                 div()
                     .flex()
@@ -1200,55 +1227,35 @@ impl SettingsWindow {
             }
             Model::Idle => (i18n.translation_model_missing(&size), theme.text_secondary),
         };
-        let actions = entry.actions();
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(div().min_w_0().text_color(color).child(status))
-            .when(actions.cancel, |d| {
-                d.child(
-                    settings_theme::button(format!("translation-model-cancel-{code}"), false, cx)
-                        .child(i18n.text(Key::TranslationModelCancel))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.translation.entry(model).cancel_download();
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(actions.remove, |d| {
-                d.child(
-                    settings_theme::button(format!("translation-model-remove-{code}"), false, cx)
-                        .debug_selector(move || format!("translation-model-remove-{code}"))
-                        .child(i18n.text(Key::TranslationModelRemove))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.remove_translation_model(model, cx)
-                        })),
-                )
-            })
-            // A failed download continues from what is there, without asking
-            // for the license again.
-            .when(actions.retry, |d| {
-                d.child(
-                    settings_theme::button(format!("translation-model-retry-{code}"), false, cx)
-                        .child(i18n.text(Key::TranslationModelRetry))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.start_model_download(model, cx)),
-                        ),
-                )
-            })
-            .when(actions.download, |d| {
-                d.child(
-                    settings_theme::button(format!("translation-model-download-{code}"), false, cx)
-                        .debug_selector(move || format!("translation-model-download-{code}"))
-                        .child(i18n.text(Key::TranslationModelDownload))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.ask_model_license(model, cx)),
-                        ),
-                )
-            })
-            .into_any_element()
+        let background = theme.surface;
+        cayenchat_translate_ui::settings::model_row(
+            code,
+            entry,
+            ModelRowLabels {
+                status: status.into(),
+                cancel: i18n.text(Key::TranslationModelCancel).into(),
+                remove: i18n.text(Key::TranslationModelRemove).into(),
+                retry: i18n.text(Key::TranslationModelRetry).into(),
+                download: i18n.text(Key::TranslationModelDownload).into(),
+                cancel_action: Box::new(cx.listener(move |this, _, _, cx| {
+                    this.translation.entry(model).cancel_download();
+                    cx.notify();
+                })),
+                remove_action: Box::new(
+                    cx.listener(move |this, _, _, cx| this.remove_translation_model(model, cx)),
+                ),
+                retry_action: Box::new(
+                    cx.listener(move |this, _, _, cx| this.start_model_download(model, cx)),
+                ),
+                download_action: Box::new(
+                    cx.listener(move |this, _, _, cx| this.ask_model_license(model, cx)),
+                ),
+                status_color: color.into(),
+                text_color: theme.text.into(),
+                border_color: theme.border.into(),
+                button_color: background.into(),
+            },
+        )
     }
 }
 
