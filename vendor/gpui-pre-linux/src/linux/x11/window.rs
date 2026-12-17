@@ -1410,20 +1410,10 @@ impl PlatformWindow for X11Window {
 
     fn window_bounds(&self) -> WindowBounds {
         let state = self.0.state.borrow();
-        // Some X11 window managers, including Mutter, reposition a window
-        // while mapping it. A simultaneous resize event can leave the cached
-        // origin stale, so read the mapped client origin from the X server.
-        let mut bounds = state.bounds;
-        if let Ok(position) = self.get_root_position(Point::new(px(0.), px(0.))) {
-            bounds.origin = Point::new(
-                px(position.dst_x as f32 / state.scale_factor),
-                px(position.dst_y as f32 / state.scale_factor),
-            );
-        }
         if self.is_maximized() {
-            WindowBounds::Maximized(bounds)
+            WindowBounds::Maximized(state.bounds)
         } else {
-            WindowBounds::Windowed(bounds)
+            WindowBounds::Windowed(state.bounds)
         }
     }
 

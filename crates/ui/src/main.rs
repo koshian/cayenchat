@@ -7271,9 +7271,11 @@ impl ChatWindow {
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
             // The menu bar greys out an action no window handles, so the chat
             // window handles About itself; `open_about` covers other windows.
-            .on_action(cx.listener(|this, _: &About, window, cx| {
-                about::open(&this.i18n, Some(window.window_bounds().get_bounds()), cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &About, window, cx| {
+                    about::open(&this.i18n, Some(window), cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &input::UploadImage, window, cx| {
                 this.toolbar_upload(window, cx)
             }))
