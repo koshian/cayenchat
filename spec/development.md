@@ -6,6 +6,15 @@ Before making changes, read the relevant files under `spec/` rather than loading
 
 Keep changes small and reversible. Avoid unrelated refactors.
 
+### Shared Cargo target directory
+
+ghwatch may build different worktrees with the same `CARGO_TARGET_DIR`. The
+vendored `gpui-pre-linux` uses `debug = 0` in the dev profile so the UI build
+uses a separate Cargo fingerprint from artifacts already produced with the
+workspace's normal dev profile. This makes Cargo rebuild the Linux backend
+from the current checkout without deleting the shared cache; keep the override
+in `Cargo.toml` so ordinary UI builds use the same fingerprint.
+
 ## Design principles
 
 **Keep it simple (KISS).** Choose the simplest design that meets the issue.

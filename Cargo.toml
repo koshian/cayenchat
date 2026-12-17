@@ -91,6 +91,12 @@ debug = 1
 [profile.dev.package.rav1d]
 opt-level = 3
 
+# Give the vendored Linux backend a distinct fingerprint from builds that
+# already exist in ghwatch's shared CARGO_TARGET_DIR. This makes Cargo compile
+# it from the current worktree without clearing the shared cache.
+[profile.dev.package.gpui-pre-linux]
+debug = 0
+
 # Versioned releases only (release.yml); the rolling beta and test builds use
 # `release`, which builds much faster. On Linux x86_64 this took the binary
 # from 55.3 MB (41.6 MB stripped) to 28.6 MB.
