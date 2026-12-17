@@ -48,33 +48,11 @@ const CONSENT_FADE_MS: u64 = 150;
 /// boxed so that tests can stand in for one.
 type Install = Box<dyn FnOnce(&CancelToken) -> Result<(), DownloadError>>;
 
-/// What a model is doing.
-pub(crate) enum Model {
-    Idle,
-    Downloading {
-        progress: Progress,
-        cancel: CancelToken,
-    },
-    /// The last download failed; "download" tries again and continues from
-    /// what is there.
-    Failed(String),
-    /// The last removal failed. It is no failed download: the license may
-    /// never have been accepted, so a download asks as if idle.
-    RemovalFailed(String),
-}
-
-/// One model of the four: its file and what is being done to it. Each is
-/// independent, so a download, a failure or a removal of one never touches
-/// another (#1189).
-pub(crate) struct Entry {
-    pub(crate) state: Model,
-    installed: bool,
-    /// A partial file may be there (an interrupted or failed download).
-    partial: bool,
-    /// A removal waits for the model to be let go; pressing again adds
-    /// nothing.
-    removing: bool,
-}
+use cayenchat_translate_ui::settings::{
+    BackendChoice, ModelActionHandler, ModelRowLabels, ServerField, ServerKeyStatus,
+    ServerSettings, ServerSettingsView, download_percent,
+};
+pub(crate) use cayenchat_translate_ui::settings::{ModelEntry as Entry, ModelState as Model};
 
 pub(crate) struct TranslationSettings {
     entries: [Entry; 4],
@@ -103,12 +81,8 @@ impl TranslationSettings {
     pub(crate) fn new() -> Self {
         let on_disk = models_on_disk();
         Self {
-            entries: ModelId::ALL.map(|model| Entry {
-                state: Model::Idle,
-                installed: on_disk.contains(&model),
-                partial: partial_model_on_disk(model),
-                removing: false,
-            }),
+            entries: ModelId::ALL
+                .map(|model| Entry::new(on_disk.contains(&model), partial_model_on_disk(model))),
             consent: None,
             consent_bounds: Rc::default(),
             consent_closing: None,
@@ -131,9 +105,7 @@ impl TranslationSettings {
 
     fn cancel_downloads(&self) {
         for entry in &self.entries {
-            if let Model::Downloading { cancel, .. } = &entry.state {
-                cancel.cancel();
-            }
+            entry.cancel_download();
         }
     }
 }
@@ -187,6 +159,18 @@ fn server_problem(settings: &cayenchat_storage::Experimental) -> Option<Key> {
             .is_empty()
             .then_some(Key::TranslationServerNotSetUp)
     })
+}
+
+fn server_settings(settings: &cayenchat_storage::Experimental) -> ServerSettings {
+    let key_url = crate::translation::key_url(settings);
+    let key = match key_url.as_deref() {
+        Some(url) if url == settings.translation_server_url.trim() => {
+            ServerKeyStatus::ForCurrentUrl
+        }
+        Some(_) => ServerKeyStatus::ForOtherUrl,
+        None => ServerKeyStatus::Missing,
+    };
+    ServerSettings { key }
 }
 
 /// What keeps the server address `url` from being used, if anything.
@@ -555,11 +539,15 @@ impl SettingsWindow {
         let i18n = &self.i18n;
         // What translates comes first: an external server needs no model and
         // no engine in this build (#1390).
+        let backend = match self.settings.values.experimental.translation_backend {
+            TranslationBackend::Local => BackendChoice::Local,
+            TranslationBackend::External => BackendChoice::External,
+        };
         let mut items = self.kit_table(
             crate::settings_items::EXPERIMENTAL_TRANSLATION_BACKEND,
             this,
         );
-        if self.settings.values.experimental.translation_backend == TranslationBackend::External {
+        if backend == BackendChoice::External {
             items.extend(self.translation_server_items(this));
             items.extend(self.use_items(this, false));
             #[cfg(target_os = "macos")]
@@ -701,61 +689,91 @@ impl SettingsWindow {
             })
             .keywords([i18n.text(Key::TranslationBackendExternal)]),
         ];
-        items.extend(self.kit_table(crate::settings_items::EXPERIMENTAL_TRANSLATION_SERVER, this));
-        // From what was saved, which is what translates: the text fields
-        // are read into the settings only when they are saved.
-        if let Some(problem) = server_problem(&self.saved.experimental) {
-            items.push(
-                element_item(this, move |this, _, cx| {
-                    div()
-                        .debug_selector(|| "translation-server-problem".into())
-                        .text_color(settings_theme::palette(cx).warning)
-                        .child(this.i18n.text(problem))
-                        .into_any_element()
-                })
-                .keywords([i18n.text(Key::TranslationServerUrl)]),
-            );
-        }
-        items.push(field_item(
-            this,
-            i18n.text(Key::TranslationServerKey),
-            i18n.text(Key::TranslationServerKeyHint),
-            |this, _, cx| this.server_key_row(cx),
-        ));
+        items.push(
+            element_item(this, |this, _, cx| this.translation_server_view(cx))
+                .keywords([
+                    i18n.text(Key::TranslationServerUrl),
+                    i18n.text(Key::TranslationServerUrlHint),
+                    i18n.text(Key::TranslationServerModel),
+                    i18n.text(Key::TranslationServerModelHint),
+                    i18n.text(Key::TranslationServerKey),
+                    i18n.text(Key::TranslationServerKeyHint),
+                ])
+                .english(&[
+                    &i18n.text(Key::TranslationServerUrl),
+                    &i18n.text(Key::TranslationServerUrlHint),
+                    &i18n.text(Key::TranslationServerModel),
+                    &i18n.text(Key::TranslationServerModelHint),
+                    &i18n.text(Key::TranslationServerKey),
+                    &i18n.text(Key::TranslationServerKeyHint),
+                ]),
+        );
         items
+    }
+
+    /// Shared presentation for the URL, model and safe key-status snapshot.
+    /// The actual fields and key operations still belong to this host form.
+    fn translation_server_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let palette = settings_theme::palette(cx);
+        let settings = server_settings(&self.saved.experimental);
+        let field = |id: &'static str, label: Key, hint: Key| {
+            let input = self
+                .settings
+                .item_field(id)
+                .expect("translation server field is registered")
+                .clone();
+            ServerField {
+                id,
+                label: self.i18n.text(label).into(),
+                hint: self.i18n.text(hint).into(),
+                input,
+            }
+        };
+        let warning =
+            server_problem(&self.saved.experimental).map(|key| self.i18n.text(key).into());
+        let url = field(
+            "translation-server-url",
+            Key::TranslationServerUrl,
+            Key::TranslationServerUrlHint,
+        );
+        let model = field(
+            "translation-server-model",
+            Key::TranslationServerModel,
+            Key::TranslationServerModelHint,
+        );
+        let key_missing = self.i18n.text(Key::TranslationServerKeyNone).into();
+        let key_current = self.i18n.text(Key::TranslationServerKeySaved).into();
+        let key_other = self.i18n.text(Key::TranslationServerKeyOtherAddress).into();
+        let key_controls = self.server_key_row(&settings, cx);
+        cayenchat_translate_ui::settings::server_settings_view(
+            &settings,
+            ServerSettingsView {
+                url,
+                model,
+                key_missing,
+                key_current,
+                key_other,
+                warning,
+                key_controls,
+                warning_color: palette.warning.into(),
+                secondary_color: palette.text_secondary.into(),
+                field_width: px(crate::settings_items::TEXT_FIELD_WIDTH),
+            },
+        )
     }
 
     /// The state of the API key, the field for a new one and its buttons.
     /// The key is written to the credential store at once; the field is
     /// emptied and never shows a saved key.
-    fn server_key_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = settings_theme::palette(cx);
+    fn server_key_row(&mut self, settings: &ServerSettings, cx: &mut Context<Self>) -> AnyElement {
         let i18n = &self.i18n;
-        // From the note: showing the row never reads the store (#642). And
-        // from what was saved, as for the address above.
-        let saved = &self.saved.experimental;
-        let key_url = crate::translation::key_url(saved);
-        let has_saved = key_url.is_some();
-        let state = match key_url {
-            None => Key::TranslationServerKeyNone,
-            Some(url) if url == saved.translation_server_url.trim() => {
-                Key::TranslationServerKeySaved
-            }
-            Some(_) => Key::TranslationServerKeyOtherAddress,
-        };
+        // Showing the row never reads the store (#642); reuse the safe
+        // snapshot already passed to the shared server settings view.
+        let has_saved = settings.key_status() != ServerKeyStatus::Missing;
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(
-                div()
-                    .debug_selector(|| "translation-server-key-state".into())
-                    // Wrapped at the field's width: the longer state would
-                    // widen the row past the window.
-                    .max_w(px(crate::settings_items::TEXT_FIELD_WIDTH))
-                    .text_color(theme.text_secondary)
-                    .child(i18n.text(state)),
-            )
             .child(
                 div()
                     .flex()
@@ -779,6 +797,13 @@ impl SettingsWindow {
                                 .on_click(cx.listener(|this, _, _, cx| this.delete_server_key(cx))),
                         )
                     }),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "translation-server-key-hint".into())
+                    .max_w(px(crate::settings_items::TEXT_FIELD_WIDTH))
+                    .text_color(settings_theme::palette(cx).text_secondary)
+                    .child(i18n.text(Key::TranslationServerKeyHint)),
             )
             .into_any_element()
     }
@@ -1198,10 +1223,7 @@ impl SettingsWindow {
         let size = size_text(model.spec().bytes);
         let (status, color) = match &entry.state {
             Model::Downloading { progress, .. } => {
-                let percent = (progress.done * 100)
-                    .checked_div(progress.total)
-                    .unwrap_or(0)
-                    .to_string();
+                let percent = download_percent(progress).to_string();
                 let text = match progress.phase {
                     Phase::Downloading => i18n.translation_model_downloading(
                         &percent,
@@ -1218,63 +1240,48 @@ impl SettingsWindow {
             }
             Model::Idle => (i18n.translation_model_missing(&size), theme.text_secondary),
         };
-        let downloading = matches!(entry.state, Model::Downloading { .. });
-        let installed = entry.installed;
-        let failed = matches!(entry.state, Model::Failed(_));
-        let partial = entry.partial;
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(div().min_w_0().text_color(color).child(status))
-            .when(downloading, |d| {
-                d.child(
-                    settings_theme::button(format!("translation-model-cancel-{code}"), false, cx)
-                        .child(i18n.text(Key::TranslationModelCancel))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Model::Downloading { cancel, .. } =
-                                &this.translation.entry(model).state
-                            {
-                                cancel.cancel();
-                            }
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(!downloading && (installed || partial), |d| {
-                d.child(
-                    settings_theme::button(format!("translation-model-remove-{code}"), false, cx)
-                        .debug_selector(move || format!("translation-model-remove-{code}"))
-                        .child(i18n.text(Key::TranslationModelRemove))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.remove_translation_model(model, cx)
-                        })),
-                )
-            })
-            // A failed download continues from what is there, without asking
-            // for the license again.
-            .when(!downloading && !installed && failed, |d| {
-                d.child(
-                    settings_theme::button(format!("translation-model-retry-{code}"), false, cx)
-                        .child(i18n.text(Key::TranslationModelRetry))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.start_model_download(model, cx)),
-                        ),
-                )
-            })
-            .when(!downloading && !installed && !failed, |d| {
-                d.child(
-                    settings_theme::button(format!("translation-model-download-{code}"), false, cx)
-                        .debug_selector(move || format!("translation-model-download-{code}"))
-                        .child(i18n.text(Key::TranslationModelDownload))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.ask_model_license(model, cx)),
-                        ),
-                )
-            })
-            .into_any_element()
+        cayenchat_translate_ui::settings::model_row(
+            code,
+            entry,
+            ModelRowLabels {
+                status: status.into(),
+                cancel: i18n.text(Key::TranslationModelCancel).into(),
+                remove: i18n.text(Key::TranslationModelRemove).into(),
+                retry: i18n.text(Key::TranslationModelRetry).into(),
+                download: i18n.text(Key::TranslationModelDownload).into(),
+                cancel_action: Box::new(cx.listener(move |this, _, _, cx| {
+                    this.translation.entry(model).cancel_download();
+                    cx.notify();
+                })),
+                remove_action: Box::new(
+                    cx.listener(move |this, _, _, cx| this.remove_translation_model(model, cx)),
+                ),
+                retry_action: Box::new(
+                    cx.listener(move |this, _, _, cx| this.start_model_download(model, cx)),
+                ),
+                download_action: Box::new(
+                    cx.listener(move |this, _, _, cx| this.ask_model_license(model, cx)),
+                ),
+                status_color: color.into(),
+                button: settings_model_button,
+            },
+            cx,
+        )
     }
+}
+
+fn settings_model_button(
+    id: String,
+    label: SharedString,
+    click: ModelActionHandler,
+    app: &App,
+) -> AnyElement {
+    let selector = id.clone();
+    settings_theme::button(id, false, app)
+        .debug_selector(move || selector.clone())
+        .child(label)
+        .on_click(click)
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -1939,6 +1946,7 @@ mod tests {
         cx.run_until_parked();
         crate::support::scroll_settings_to(cx, "translation-server-privacy");
         assert!(cx.debug_bounds("translation-server-privacy").is_some());
+        assert!(cx.debug_bounds("translation-server-key-hint").is_some());
         // Nothing to download: no guidance to get a model, no model list.
         assert!(cx.debug_bounds("translation-needs-model").is_none());
         assert!(cx.debug_bounds("translation-model-download-08b").is_none());
