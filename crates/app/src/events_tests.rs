@@ -97,6 +97,40 @@ fn joined(channel: &str) -> Event {
     }
 }
 
+#[test]
+fn part_after_casemapping_change_clears_the_exact_channel_row() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::ASCII,
+    }]);
+    let square = id(&state, "#room[");
+    let curly = id(&state, "#room{");
+    state.joined_channel(NET, "#room[");
+    state.joined_channel(NET, "#room{");
+    state.set_members(NET, "#room[", vec![Member::plain("square-member")]);
+    state.set_members(NET, "#room{", vec![Member::plain("curly-member")]);
+    state.set_name_rule(NET, test_rules::BRACKETS);
+
+    let effects = apply(
+        &mut state,
+        Event::Parted {
+            channel: "#room{".into(),
+            line: "me left #room{".into(),
+        },
+    );
+
+    assert_eq!(effects, [Effect::Parted(curly)]);
+    assert!(state.is_active_channel(square));
+    assert!(!state.is_active_channel(curly));
+    assert_eq!(
+        state.conversation(square).unwrap().members[0].nickname,
+        "square-member"
+    );
+    assert!(state.conversation(curly).unwrap().members.is_empty());
+}
+
 fn said(channel: &str, message: Incoming) -> Event {
     Event::ChannelMessage {
         channel: channel.into(),

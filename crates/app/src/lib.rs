@@ -1179,8 +1179,31 @@ impl AppState {
         }
     }
 
-    pub fn parted_channel(&mut self, network: NetworkId, name: &str) {
-        if let Some(id) = self.channel_id(network, name) {
+    pub fn parted_channel(&mut self, network: NetworkId, name: &str) -> Option<ConversationId> {
+        let indexed = self.channel_id(network, name);
+        // A CASEMAPPING change can make two existing rows share one folded
+        // index entry. Prefer the row whose original name the server sent.
+        let id = match indexed {
+            Some(id)
+                if self
+                    .conversation(id)
+                    .is_some_and(|conversation| conversation.name == name) =>
+            {
+                Some(id)
+            }
+            Some(id) => Some(
+                self.conversations
+                    .iter()
+                    .find(|conversation| {
+                        conversation.network == network
+                            && conversation.kind == ConversationKind::Channel
+                            && conversation.name == name
+                    })
+                    .map_or(id, |conversation| conversation.id),
+            ),
+            None => None,
+        };
+        if let Some(id) = id {
             self.active_channels.remove(&id);
             // A page asked for while joined is not accepted after leaving,
             // and a channel left on purpose has nothing to recover.
@@ -1194,6 +1217,7 @@ impl AppState {
                 channel.mode_label = None;
             }
         }
+        id
     }
 
     pub fn set_members(&mut self, network: NetworkId, name: &str, members: Vec<Member>) {
