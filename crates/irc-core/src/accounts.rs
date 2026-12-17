@@ -56,7 +56,7 @@ struct Known {
     nickname: String,
     account: Option<String>,
     realname: Option<String>,
-    /// Casemapped names of the channels shared with us.
+    /// Own-JOIN spellings of the channels shared with us, ASCII case-folded.
     channels: HashSet<String>,
 }
 
@@ -118,7 +118,9 @@ impl Accounts {
     }
 
     fn channel_key(&self, channel: &str) -> String {
-        self.casemapping.fold(channel)
+        // Channel membership follows the own-JOIN affiliation, even when a
+        // late CASEMAPPING folds two joined spellings together.
+        channel.to_ascii_lowercase()
     }
 
     /// Reads the `WHOX` token from RPL_ISUPPORT (and its removal). The token
@@ -561,6 +563,21 @@ mod tests {
         // A plain JOIN of an unknown user records nothing.
         assert!(feed(&mut accounts, ":eve!u@h JOIN #a", &none).is_empty());
         assert!(!accounts.users.contains_key("eve"));
+    }
+
+    #[test]
+    fn leaving_one_late_colliding_channel_keeps_the_other_account_membership() {
+        let mut accounts = Accounts::default();
+        accounts.rekey(CaseMapping::Rfc1459);
+        let none = PresenceIndex::default();
+        feed(&mut accounts, ":bob!u@h JOIN #room[ bob-acct :Bob", &none);
+        feed(&mut accounts, ":bob!u@h JOIN #room{ bob-acct :Bob", &none);
+
+        assert!(feed(&mut accounts, ":bob!u@h PART #room[", &none).is_empty());
+        assert_eq!(
+            accounts.users["bob"].channels,
+            HashSet::from(["#room{".into()])
+        );
     }
 
     #[test]

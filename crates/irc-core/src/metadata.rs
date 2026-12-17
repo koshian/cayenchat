@@ -364,7 +364,7 @@ impl MetadataState {
     /// Stops a pending synchronization of a channel we left.
     pub(crate) fn forget_channel(&mut self, channel: &str) {
         self.syncs
-            .retain(|sync| !self.casemapping.same(&sync.channel, channel));
+            .retain(|sync| !sync.channel.eq_ignore_ascii_case(channel));
     }
 
     /// Handles a metadata reply or notification. `None` means the message
@@ -792,7 +792,6 @@ impl MetadataState {
         joined: impl Fn(&str) -> bool,
     ) -> Option<String> {
         let channel = args.get(1)?;
-        let casemapping = self.casemapping;
         // Only channels we are in: users' own metadata arrives with the
         // channels they share with us.
         if !ChanTypes::ALL.is_channel(channel) || !joined(channel) {
@@ -808,7 +807,7 @@ impl MetadataState {
         if let Some(sync) = self
             .syncs
             .iter_mut()
-            .find(|sync| casemapping.same(&sync.channel, channel))
+            .find(|sync| sync.channel.eq_ignore_ascii_case(channel))
         {
             sync.due = sync.due.max(due);
             return None;
@@ -816,7 +815,7 @@ impl MetadataState {
         let attempts = self
             .attempted
             .iter()
-            .filter(|done| casemapping.same(done, channel))
+            .filter(|done| done.eq_ignore_ascii_case(channel))
             .count() as u8;
         if attempts >= MAX_SYNC_ATTEMPTS {
             return Some(format!(
@@ -1477,6 +1476,28 @@ mod tests {
         defer(&mut state, ":srv 774 me #big2 5", start);
         state.reset();
         assert_eq!((state.next_deadline(), state.attempted.len()), (None, 0));
+    }
+
+    #[test]
+    fn leaving_one_late_colliding_channel_keeps_the_other_sync() {
+        let mut state = MetadataState::new(true);
+        let now = Instant::now();
+        state.syncs = vec![
+            PendingSync {
+                channel: "#room[".into(),
+                due: now,
+            },
+            PendingSync {
+                channel: "#room{".into(),
+                due: now,
+            },
+        ];
+        state.attempted = vec!["#room[".into(), "#room{".into()];
+
+        state.forget_channel("#room[");
+
+        assert_eq!(state.pending_syncs(), [("#room{".into(), 1)]);
+        assert_eq!(state.attempted, ["#room[", "#room{"]);
     }
 
     #[test]

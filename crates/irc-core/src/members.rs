@@ -11,8 +11,9 @@
 //!
 //! A table exists only for a channel we are in: our own JOIN starts an empty
 //! one, and our own PART or KICK drops it, so nothing of an earlier stay
-//! mixes into the next one. Nicknames and channel names are compared with
-//! the connection's [`CaseMapping`].
+//! mixes into the next one. Nicknames use the connection's [`CaseMapping`];
+//! channel events resolve to the own-JOIN spelling, with an unambiguous folded
+//! fallback for server replies that vary their spelling.
 
 use std::collections::HashMap;
 
@@ -52,8 +53,6 @@ struct Member {
 struct Channel {
     /// As our own JOIN spelled it.
     name: String,
-    /// The pre-rekey channel spellings represented by this folded roster.
-    spellings: Vec<String>,
     members: HashMap<String, Member>,
     /// The end of a NAMES reply came: the next reply starts a new list.
     names_done: bool,
@@ -144,7 +143,23 @@ impl Channel {
 
 impl MemberTable {
     fn channel_key(&self, channel: &str) -> String {
-        self.mapping.fold(channel)
+        channel.to_ascii_lowercase()
+    }
+
+    /// Resolves an incoming channel to one JOIN-owned roster. Exact IRC
+    /// spelling wins; a folded fallback is safe only when it is unambiguous.
+    fn resolve_channel_key(&self, channel: &str) -> Option<String> {
+        let exact = self.channel_key(channel);
+        if self.channels.contains_key(&exact) {
+            return Some(exact);
+        }
+        let folded = self.mapping.fold(channel);
+        let mut matches = self
+            .channels
+            .iter()
+            .filter(|(_, table)| self.mapping.fold(&table.name) == folded);
+        let (key, _) = matches.next()?;
+        matches.next().is_none().then(|| key.clone())
     }
 
     fn key(&self, nickname: &str) -> String {
@@ -152,79 +167,50 @@ impl MemberTable {
     }
 
     /// Compares names with `mapping` from now on, re-keying what is held.
-    /// Members that fold alike under it become one.
+    /// Nicknames that fold alike within one JOIN-owned roster become one.
     pub(crate) fn rekey(&mut self, mapping: CaseMapping) {
         if self.mapping == mapping {
             return;
         }
         self.mapping = mapping;
-        let mut channels: HashMap<String, Channel> = HashMap::new();
-        for (_, old) in std::mem::take(&mut self.channels) {
-            let merged = channels.entry(mapping.fold(&old.name)).or_default();
-            if merged.name.is_empty() {
-                merged.name.clone_from(&old.name);
+        for old in self.channels.values_mut() {
+            let mut members = HashMap::new();
+            for (_, member) in std::mem::take(&mut old.members) {
+                members.insert(nickname_key(mapping, &member.nickname), member);
             }
-            for spelling in old.spellings.into_iter().chain(std::iter::once(old.name)) {
-                if !merged
-                    .spellings
-                    .iter()
-                    .any(|known| known.eq_ignore_ascii_case(&spelling))
-                {
-                    merged.spellings.push(spelling);
-                }
-            }
-            merged.names_done |= old.names_done;
-            merged.truncated |= old.truncated;
-            for (_, member) in old.members {
-                merged
-                    .members
-                    .insert(nickname_key(mapping, &member.nickname), member);
-            }
-            merged.bytes = merged.members.values().map(|m| cost(&m.nickname)).sum();
+            old.members = members;
+            old.bytes = old.members.values().map(|m| cost(&m.nickname)).sum();
         }
-        self.total = channels.values().map(|channel| channel.members.len()).sum();
-        self.total_bytes = channels.values().map(|channel| channel.bytes).sum();
-        self.channels = channels;
+        self.total = self
+            .channels
+            .values()
+            .map(|channel| channel.members.len())
+            .sum();
+        self.total_bytes = self.channels.values().map(|channel| channel.bytes).sum();
     }
 
     /// Our own JOIN: a new, empty table for `channel`, whatever an earlier
     /// stay left.
-    pub(crate) fn own_join(&mut self, channel: &str) {
+    pub(crate) fn own_join(&mut self, channel: &str) -> bool {
         let key = self.channel_key(channel);
         self.forget_key(&key);
         if self.channels.len() >= MAX_CHANNELS {
-            return;
+            return false;
         }
         self.channels.insert(
             key,
             Channel {
                 name: channel.to_owned(),
-                spellings: vec![channel.to_owned()],
                 ..Channel::default()
             },
         );
+        true
     }
 
     /// We left `channel` (PART, KICK) or it is otherwise gone.
     pub(crate) fn forget_channel(&mut self, channel: &str) {
-        let key = self.channel_key(channel);
-        let Some(table) = self.channels.get_mut(&key) else {
-            return;
-        };
-        if table.spellings.len() == 1 {
+        if let Some(key) = self.resolve_channel_key(channel) {
             self.forget_key(&key);
-            return;
-        }
-        let Some(index) = table
-            .spellings
-            .iter()
-            .position(|spelling| spelling.eq_ignore_ascii_case(channel))
-        else {
-            return;
-        };
-        table.spellings.remove(index);
-        if let Some(name) = table.spellings.first() {
-            table.name.clone_from(name);
         }
     }
 
@@ -239,7 +225,9 @@ impl MemberTable {
     /// first reply after an end of NAMES starts a new list; a nickname listed
     /// twice keeps its last entry.
     pub(crate) fn names_reply(&mut self, channel: &str, entries: &str, prefixes: &Prefixes) {
-        let key = self.channel_key(channel);
+        let Some(key) = self.resolve_channel_key(channel) else {
+            return;
+        };
         let mapping = self.mapping;
         let Some(table) = self.channels.get_mut(&key) else {
             return;
@@ -267,7 +255,7 @@ impl MemberTable {
     /// The end of NAMES for `channel`: every member (with the highest rank
     /// only), or `None` for a channel we are not in.
     pub(crate) fn names_end(&mut self, channel: &str, prefixes: &Prefixes) -> Option<Vec<Listed>> {
-        let key = self.channel_key(channel);
+        let key = self.resolve_channel_key(channel)?;
         let table = self.channels.get_mut(&key)?;
         table.names_done = true;
         Some(listed(table, prefixes))
@@ -289,7 +277,9 @@ impl MemberTable {
         if nickname.is_empty() {
             return false;
         }
-        let key = self.channel_key(channel);
+        let Some(key) = self.resolve_channel_key(channel) else {
+            return false;
+        };
         let member_key = self.key(nickname);
         let Some(table) = self.channels.get_mut(&key) else {
             return false;
@@ -308,7 +298,7 @@ impl MemberTable {
     /// Another user left `channel` (PART, KICK). Returns the nickname as it
     /// was listed.
     pub(crate) fn part(&mut self, channel: &str, nickname: &str) -> Option<String> {
-        let key = self.channel_key(channel);
+        let key = self.resolve_channel_key(channel)?;
         let member_key = self.key(nickname);
         let removed = self.channels.get_mut(&key)?.remove(
             &mut self.total,
@@ -373,7 +363,9 @@ impl MemberTable {
         changes: &[ModeChange],
         prefixes: &Prefixes,
     ) -> Vec<Listed> {
-        let key = self.channel_key(channel);
+        let Some(key) = self.resolve_channel_key(channel) else {
+            return Vec::new();
+        };
         let mapping = self.mapping;
         let Some(table) = self.channels.get_mut(&key) else {
             return Vec::new();
@@ -409,7 +401,7 @@ impl MemberTable {
 
     /// Whether we are in `channel`, under the connection's case mapping.
     pub(crate) fn is_joined(&self, channel: &str) -> bool {
-        self.channels.contains_key(&self.channel_key(channel))
+        self.resolve_channel_key(channel).is_some()
     }
 
     /// The channels held, as our own JOIN spelled them.
@@ -422,7 +414,7 @@ impl MemberTable {
 
     /// How many members `channel` has and our role in it.
     pub(crate) fn summary(&self, channel: &str, own: &str, prefixes: &Prefixes) -> Option<Summary> {
-        let table = self.channels.get(&self.channel_key(channel))?;
+        let table = self.channels.get(&self.resolve_channel_key(channel)?)?;
         Some(Summary {
             members: table.members.len(),
             truncated: table.truncated,
@@ -436,7 +428,7 @@ impl MemberTable {
     /// The symbol `nickname` is shown with in `channel`, if it is a member.
     #[cfg(test)]
     pub(crate) fn symbol_of(&self, channel: &str, nickname: &str) -> Option<Option<char>> {
-        let table = self.channels.get(&self.channel_key(channel))?;
+        let table = self.channels.get(&self.resolve_channel_key(channel)?)?;
         table
             .members
             .get(&self.key(nickname))
@@ -610,7 +602,7 @@ mod tests {
     }
 
     #[test]
-    fn rekey_merges_members_that_fold_alike() {
+    fn rekey_merges_nicknames_that_fold_alike_within_a_membership() {
         let mut table = MemberTable {
             mapping: CaseMapping::Ascii,
             ..MemberTable::default()
@@ -635,10 +627,10 @@ mod tests {
         table.rekey(CaseMapping::Rfc1459);
         table.forget_channel("#room{");
 
-        assert_eq!(table.channel_names(), ["#room["]);
-        assert_eq!(table.len("#room["), Some(2));
-        assert_eq!(table.part("#room[", "bob").as_deref(), Some("bob"));
+        assert_eq!(table.channel_names().len(), 1);
         assert_eq!(table.len("#room["), Some(1));
+        assert_eq!(table.part("#room[", "alice").as_deref(), Some("alice"));
+        assert_eq!(table.len("#room["), Some(0));
     }
 
     #[test]
@@ -797,7 +789,9 @@ mod formal_model_tests {
         fn apply(&self, table: &mut MemberTable) -> Option<String> {
             let mut public_observation = None;
             match self {
-                Self::Join(channel) => table.own_join(channel),
+                Self::Join(channel) => {
+                    table.own_join(channel);
+                }
                 Self::MemberJoin(channel, nick) => {
                     table.join(channel, nick);
                 }
