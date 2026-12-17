@@ -1725,11 +1725,12 @@ adapter event dispatch and routing checks show no measurable change in these
 paths.
 
 After carrying the Adapter's resolved ID through DM rename and message events,
-the same release test measured event-batch medians of 1,736, 1,769 and 1,743 µs
-(median 1,743 µs). Against the previous branch median of 1,725 µs this is a
-1.0% increase; this channel-focused benchmark does not exercise the DM routing
-case itself. Typing medians were 250, 242 and 250 µs, and channel-switch
-medians were 1,713, 1,686 and 1,698 µs, consistent with the earlier runs.
+the same release test on the branch with the latest `master` measured
+event-batch medians of 1,763, 1,729 and 1,699 µs (median 1,729 µs). Against the
+previous branch median of 1,725 µs this is a 0.2% increase; this channel-focused
+benchmark does not exercise the DM routing case itself. Typing medians were
+235, 255 and 252 µs, and channel-switch medians were 1,692, 1,683 and 1,698 µs,
+consistent with the earlier runs.
 
 ## GPUI 0.3 migration, PR 1 (2026-11-19, #1081)
 
