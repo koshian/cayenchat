@@ -5092,10 +5092,15 @@ the app (D098); the command and any helper only hand text over.
   refused before the text is read; a peer that stalls sending is dropped after
   10 seconds (Unix; a pipe has no such timeout, and only the same user can
   connect).
-- **Command.** `cayenchat translate` is the one implementation; started as
-  `cayenslate` (argument 0, extension and case ignored, like `vi` and `view`)
-  it is the same. It runs before logging and the GUI start and loads neither
-  the model nor credentials. STDIN to the end (at most 2000 bytes, UTF-8, one
+- **Command.** `cayenchat translate` and `cayenslate` (argument 0, extension
+  and case ignored, like `vi` and `view`) use the shared
+  `cayenchat-translate-cli` crate for parsing and standard I/O. The host
+  adapter supplies settings defaults, translation, help text and the panel
+  operation; it owns persistence, IPC setup and credential lookup; the shared
+  CLI crate receives no credential value. The command runs before logging and
+  the GUI start and loads neither the model nor credentials itself. STDIN to
+  the end
+  (at most 2000 bytes, UTF-8, one
   trailing line break dropped), the translation and a line break to STDOUT;
   `--from`, `--to` (codes of `Language`, `auto` for the model's detection),
   `--panel`. A language left out is the one of "translate and send"; only

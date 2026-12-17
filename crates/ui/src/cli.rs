@@ -1,76 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! `cayenchat translate` and `cayenslate` (#1179): translate text with the
-//! translation of CayenChat's settings. This process loads no model and no
-//! GPUI.
+//! CayenChat's host adapter for the shared translation command.
 //!
-//! Without `--panel` it reads standard input to the end and writes the
-//! translation to standard output, asking the shared daemon (D125) or the
-//! external server of the settings; CayenChat need not be running. With
-//! `--panel` it asks the running CayenChat to open its translation window with
-//! the text and prints nothing. When it cannot (translation off, no model,
-//! for `--panel` no CayenChat) it says why on standard error and exits with a
-//! non-zero status. The only credential it reads is the API key of the
-//! external server, when one is saved for it.
+//! Settings and the external server's API key remain in CayenChat's host
+//! storage. The command parser and standard I/O behavior live in
+//! `cayenchat-translate-cli` so another host can provide its own adapter.
 
 use std::ffi::OsString;
-use std::io::{Read, Write};
-use std::path::Path;
 
-use cayenchat_model::display;
 use cayenchat_storage::{CredentialStore, Experimental, SecretKey, Settings, TranslationTarget};
 use cayenchat_translate::ipc;
-use cayenchat_translate::{CancelToken, Error, Language, MAX_INPUT_BYTES, ModelId, Request};
+use cayenchat_translate::{CancelToken, Error, Language, Request};
 
 use crate::translate_daemon;
 use crate::translation::{self, Server};
 
-/// The name the command is also known by, as a link or a copy of the
-/// executable (like `vi` and `view`).
-pub const COMMAND_NAME: &str = "cayenslate";
+#[cfg(unix)]
+pub use cayenchat_translate_cli::COMMAND_NAME;
+pub use cayenchat_translate_cli::translate_arguments;
+use cayenchat_translate_cli::{self as command, Defaults, Host};
 
-const EXIT_FAILURE: i32 = 1;
-const EXIT_USAGE: i32 = 2;
-
-/// A diagnostic is one line even when it includes an argument or other text
-/// that contains line breaks. Translation output uses `terminal_text` directly
-/// so its intentional line breaks remain intact.
-fn diagnostic_text(message: &str) -> String {
-    display::terminal_text(message).replace('\n', " ")
-}
-
-/// The command-line arguments after the command's own name when this process
-/// was started as the translation command: by the name `cayenslate`
-/// (argument 0, with or without an extension) or by `translate` as the first
-/// argument. `None` for an ordinary start of the app.
-pub fn translate_arguments(args: &[OsString]) -> Option<&[OsString]> {
-    let name = Path::new(args.first()?).file_stem()?;
-    if name.eq_ignore_ascii_case(COMMAND_NAME) {
-        Some(&args[1..])
-    } else if args.get(1).is_some_and(|arg| arg == "translate") {
-        Some(&args[2..])
-    } else {
-        None
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Parsed {
-    Help,
-    Run(Options),
-}
-
-#[derive(Debug, PartialEq, Eq, Default)]
-struct Options {
-    /// `Some(None)` is `--from auto`.
-    from: Option<Option<Language>>,
-    to: Option<Language>,
-    /// `None`: the default model of CayenChat's settings, or with `--panel`
-    /// the one of its translation window.
-    model: Option<ModelId>,
-    panel: bool,
-}
-
-const USAGE: &str = "\
+const HELP: &str = "\
 Usage: cayenslate [--from LANG] [--to LANG] [--model MODEL] [--panel]
        cayenchat translate [--from LANG] [--to LANG] [--model MODEL] [--panel]
 
@@ -99,127 +48,6 @@ settings. With --panel it uses the model selected in the open translation
 window; a new window starts with the window's model of the settings.
 ";
 
-fn language(code: &str) -> Result<Language, String> {
-    Language::from_code(&code.to_ascii_lowercase()).ok_or_else(|| {
-        let codes: Vec<&str> = Language::ALL.iter().map(|l| l.code()).collect();
-        format!("unknown language \"{code}\" (one of {})", codes.join(" "))
-    })
-}
-
-fn model(code: &str) -> Result<ModelId, String> {
-    ModelId::from_code(&code.to_ascii_lowercase()).ok_or_else(|| {
-        let codes: Vec<&str> = ModelId::ALL.iter().map(|m| m.code()).collect();
-        format!("unknown model \"{code}\" (one of {})", codes.join(" "))
-    })
-}
-
-fn parse(args: &[OsString]) -> Result<Parsed, String> {
-    let mut options = Options::default();
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        let arg = arg
-            .to_str()
-            .ok_or_else(|| "the arguments must be valid Unicode".to_owned())?;
-        let (name, inline) = match arg.split_once('=') {
-            Some((name, value)) if name.starts_with("--") => (name, Some(value.to_owned())),
-            _ => (arg, None),
-        };
-        let mut value = |name: &str| -> Result<String, String> {
-            match inline.clone() {
-                Some(value) => Ok(value),
-                None => args
-                    .next()
-                    .and_then(|value| value.to_str())
-                    .map(str::to_owned)
-                    .ok_or_else(|| {
-                        let what = if matches!(name, "-m" | "--model") {
-                            "a model"
-                        } else {
-                            "a language"
-                        };
-                        format!("{name} needs {what}")
-                    }),
-            }
-        };
-        match name {
-            "-h" | "--help" => return Ok(Parsed::Help),
-            "-p" | "--panel" => options.panel = true,
-            "-f" | "--from" => {
-                let code = value(name)?;
-                options.from = Some(if code.eq_ignore_ascii_case("auto") {
-                    None
-                } else {
-                    Some(language(&code)?)
-                });
-            }
-            "-t" | "--to" => options.to = Some(language(&value(name)?)?),
-            "-m" | "--model" => options.model = Some(model(&value(name)?)?),
-            _ => return Err(format!("unknown argument \"{arg}\"")),
-        }
-    }
-    Ok(Parsed::Run(options))
-}
-
-/// The languages of "translate and send" in the settings, which the command
-/// uses when it is not told.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Defaults {
-    pub from: Language,
-    pub to: Language,
-}
-
-impl Defaults {
-    pub fn of(settings: Option<&Settings>) -> Self {
-        let fallback = Experimental::default();
-        let experimental = settings.map_or(&fallback, |settings| &settings.experimental);
-        let language = |target| match target {
-            TranslationTarget::Japanese => Language::Japanese,
-            TranslationTarget::English => Language::English,
-        };
-        Self {
-            from: language(experimental.translate_send_source),
-            to: language(experimental.translate_send_target),
-        }
-    }
-}
-
-impl Options {
-    /// The request's source and target. Each one left out follows the
-    /// settings; `--from auto` is how the model is asked to detect the source.
-    fn languages(&self, defaults: Defaults) -> (Option<Language>, Language) {
-        let to = self.to.unwrap_or(defaults.to);
-        let from = self.from.unwrap_or(Some(defaults.from));
-        (from, to)
-    }
-}
-
-/// Reads the text: all of `input`, at most [`MAX_INPUT_BYTES`], valid UTF-8,
-/// without the line break that ends it.
-fn read_text(input: &mut impl Read) -> Result<String, String> {
-    let mut bytes = Vec::new();
-    input
-        .take(MAX_INPUT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("could not read the standard input: {error}"))?;
-    if bytes.len() > MAX_INPUT_BYTES {
-        return Err(format!(
-            "the text is longer than {MAX_INPUT_BYTES} bytes, the most CayenChat translates at once"
-        ));
-    }
-    let mut text =
-        String::from_utf8(bytes).map_err(|_| "the standard input is not valid UTF-8".to_owned())?;
-    if text.ends_with('\n') {
-        text.pop();
-        if text.ends_with('\r') {
-            text.pop();
-        }
-    }
-    if text.trim().is_empty() {
-        return Err("there is no text to translate".into());
-    }
-    Ok(text)
-}
-
 /// The saved settings, or why they cannot be read.
 fn saved_settings() -> Result<Settings, String> {
     Ok(cayenchat_storage::load()
@@ -227,10 +55,23 @@ fn saved_settings() -> Result<Settings, String> {
         .unwrap_or_default())
 }
 
-/// Translates `request` with the backend `settings` choose, the daemon or the
-/// external server, through the same translator as the app's.
+/// The language defaults of "translate and send" in CayenChat's settings.
+fn defaults(settings: Option<&Settings>) -> Defaults {
+    let fallback = Experimental::default();
+    let experimental = settings.map_or(&fallback, |settings| &settings.experimental);
+    let language = |target| match target {
+        TranslationTarget::Japanese => Language::Japanese,
+        TranslationTarget::English => Language::English,
+    };
+    Defaults {
+        from: language(experimental.translate_send_source),
+        to: language(experimental.translate_send_target),
+    }
+}
+
+/// Translates `request` with CayenChat's configured backend and credential.
 fn translate_by(settings: &Settings, request: Request) -> Result<String, String> {
-    let experimental: &Experimental = &settings.experimental;
+    let experimental = &settings.experimental;
     // The daemon cannot see the switch, so each of its clients honors it
     // (D102, D125).
     if !experimental.translation {
@@ -270,100 +111,31 @@ fn translate_by(settings: &Settings, request: Request) -> Result<String, String>
         .map_err(|error| error.to_string())
 }
 
-/// Runs the command; the result is the exit status.
-pub fn run(
-    args: &[OsString],
-    defaults: impl FnOnce() -> Defaults,
-    translate: impl FnOnce(Request) -> Result<String, String>,
-    socket: &Result<std::path::PathBuf, String>,
-    input: &mut impl Read,
-    out: &mut impl Write,
-    err: &mut impl Write,
-) -> i32 {
-    let fail = |err: &mut dyn Write, status: i32, message: &str| {
-        let _ = writeln!(err, "{COMMAND_NAME}: {}", diagnostic_text(message));
-        status
-    };
-    let options = match parse(args) {
-        Ok(Parsed::Help) => {
-            let _ = out.write_all(USAGE.as_bytes());
-            return 0;
-        }
-        Ok(Parsed::Run(options)) => options,
-        Err(message) => {
-            let _ = writeln!(
-                err,
-                "{COMMAND_NAME}: {}\n\n{USAGE}",
-                diagnostic_text(&message)
-            );
-            return EXIT_USAGE;
-        }
-    };
-    let (from, to) = options.languages(defaults());
-    if from == Some(to) {
-        return fail(
-            err,
-            EXIT_USAGE,
-            "the text and the translation have the same language",
-        );
-    }
-    let text = match read_text(input) {
-        Ok(text) => text,
-        Err(message) => return fail(err, EXIT_FAILURE, &message),
-    };
-    let request = Request {
-        text,
-        source: from,
-        target: Some(to),
-        model: options.model,
-    };
-    if options.panel {
-        let path = match socket {
-            Ok(path) => path,
-            Err(message) => return fail(err, EXIT_FAILURE, message),
-        };
-        return match ipc::open_panel(path, &request) {
-            Ok(()) => 0,
-            Err(error) => fail(err, EXIT_FAILURE, &error.to_string()),
-        };
-    }
-    match translate(request) {
-        Ok(translation) => {
-            // The answer is the model's: control characters (escape
-            // sequences) and bidirectional controls do not reach the terminal.
-            let shown = display::terminal_text(&translation);
-            match writeln!(out, "{shown}").and_then(|()| out.flush()) {
-                Ok(()) => 0,
-                Err(error) => fail(err, EXIT_FAILURE, &format!("could not write: {error}")),
-            }
-        }
-        // The daemon's or a server's words may carry anything.
-        Err(message) => fail(err, EXIT_FAILURE, &message),
-    }
-}
-
-/// The process entry of the command: the real standard streams, and the
-/// daemon and the socket of this user.
+/// Runs the shared command with CayenChat's settings, translator and IPC path.
 pub fn main(args: &[OsString]) -> i32 {
     #[cfg(windows)]
     attach_console();
-    // Read once, so the languages and the backend are of the same settings
-    // even when the app saves while the standard input is read.
+    // Read once, so language defaults and the backend use the same settings.
     let settings = std::cell::LazyCell::new(saved_settings);
-    run(
+    command::run(
         args,
-        || Defaults::of(settings.as_ref().ok()),
+        || defaults(settings.as_ref().ok()),
         |request| translate_by(settings.as_ref()?, request),
-        &cayenchat_storage::translation_ipc_path(),
+        Host {
+            help: HELP,
+            open_panel: |request| {
+                let path = cayenchat_storage::translation_ipc_path()?;
+                ipc::open_panel(&path, &request).map_err(|error| error.to_string())
+            },
+        },
         &mut std::io::stdin().lock(),
         &mut std::io::stdout().lock(),
         &mut std::io::stderr().lock(),
     )
 }
 
-/// The release build on Windows is a GUI program with no console of its own.
-/// Called from a console, its output goes there when the standard handles
-/// are not redirected.
+/// The Windows release build is a GUI program with no console of its own.
+/// Attach to the caller when invoked from a console.
 #[cfg(windows)]
 fn attach_console() {
     use std::fs::OpenOptions;
@@ -388,4 +160,8 @@ fn attach_console() {
 }
 
 #[cfg(test)]
+use cayenchat_translate_cli::{EXIT_FAILURE, EXIT_USAGE, MAX_INPUT_BYTES, ModelId, run};
+
+#[cfg(test)]
+#[path = "cli/tests.rs"]
 mod tests;
