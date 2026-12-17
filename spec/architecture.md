@@ -106,9 +106,14 @@ with it, `NetworkConfig::name_rule`), and again on each new connection. The
 worker sends `Event::NameRule` when the mapping changes;
 `AppState::set_name_rule` re-keys the network's channel index (behind `AppState::channel_id`, a hash lookup
 rather than a scan of every conversation) and its private conversations (from
-the peer's name), and drops its avatar keys. The worker decides "is this
-nickname ours" in one place (`Worker::is_own_nick`, or the `CaseMapping`
-passed to the free functions that cannot reach it), and the UI asks
+the peer's name), and drops its avatar keys. If a mapping change makes two
+existing channel rows share an index key, a PART or own KICK resolves among
+currently joined rows matching the current `NameRule`: an exact spelling wins;
+without one, the row is cleared only when there is a single matching joined
+row. This keeps an exact but unjoined row from shadowing the row a JOIN
+actually activated. The worker
+decides "is this nickname ours" in one place (`Worker::is_own_nick`, or the
+`CaseMapping` passed to the free functions that cannot reach it), and the UI asks
 `AppState::name_rule` (`is_own_nickname`, avatar, member-selection and log
 keys). In `irc-core` the worker alone owns the value and passes it as an
 argument on each call to CTCP and history (channel names only); only the
