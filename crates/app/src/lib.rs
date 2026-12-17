@@ -1017,8 +1017,16 @@ impl AppState {
     }
 
     fn remove_older_history(&mut self, id: ConversationId) {
-        self.older_history.remove(&id);
-        self.older_history_targets.retain(|_, target| *target != id);
+        if let Some(request) = self
+            .older_history
+            .remove(&id)
+            .and_then(|state| state.in_flight)
+            && let Some(network) = self
+                .conversation(id)
+                .map(|conversation| conversation.network)
+        {
+            self.older_history_targets.remove(&(network, request));
+        }
     }
 
     /// Adds a message to conversation `id` (any kind). [`Unread::Mark`]
@@ -1190,21 +1198,32 @@ impl AppState {
         }
     }
 
-    pub fn parted_channel(&mut self, network: NetworkId, name: &str) {
-        if let Some(id) = self.channel_id(network, name) {
-            self.active_channels.remove(&id);
-            // A page asked for while joined is not accepted after leaving,
-            // and a channel left on purpose has nothing to recover.
-            self.remove_older_history(id);
-            self.resume_points.remove(&id);
-            if let Some(channel) = self.conversation_mut(id) {
-                if !channel.members.is_empty() {
-                    channel.members.clear();
-                    channel.members_revision = channel.members_revision.wrapping_add(1);
-                }
-                channel.mode_label = None;
+    pub fn parted_channel(&mut self, network: NetworkId, name: &str) -> Option<ConversationId> {
+        let request_target = self
+            .older_history_targets
+            .iter()
+            .find_map(|(&(owner, _), &id)| {
+                (owner == network
+                    && self
+                        .conversation(id)
+                        .is_some_and(|conversation| conversation.name.eq_ignore_ascii_case(name)))
+                .then_some(id)
+            });
+        let id = request_target.or_else(|| self.channel_id(network, name))?;
+        self.active_channels.remove(&id);
+        // A page asked for while joined is not accepted after leaving,
+        // and a channel left on purpose has nothing to recover. Prefer the
+        // in-flight request's original conversation when names now collide.
+        self.remove_older_history(id);
+        self.resume_points.remove(&id);
+        if let Some(channel) = self.conversation_mut(id) {
+            if !channel.members.is_empty() {
+                channel.members.clear();
+                channel.members_revision = channel.members_revision.wrapping_add(1);
             }
+            channel.mode_label = None;
         }
+        Some(id)
     }
 
     pub fn set_members(&mut self, network: NetworkId, name: &str, members: Vec<Member>) {

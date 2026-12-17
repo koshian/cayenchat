@@ -2465,9 +2465,13 @@ KICK or losing the capability ends queued ones as failures.
 Insertion (`insert_older_history`): the app records each in-flight request's
 network and conversation when it starts. Its lines and end are routed by that
 request record, so a later `CASEMAPPING` change cannot send them to a different
-conversation with the same folded name. A page for a left channel, a closed or
-replaced conversation, or an ended session is ignored (the UI also drops
-events of an old connection generation). Lines already near the top of the log (a repeated page,
+conversation with the same folded name. On PART/KICK, the app removes the
+matching conversation's request route by its original channel name, even if the
+new mapping folds it with another channel. A response already in flight is
+ignored, so it cannot add lines or request another page after leaving. A late
+page for a left channel, a closed or replaced conversation, or an ended session
+is ignored (the UI also drops events of an old connection generation). Lines
+already near the top of the log (a repeated page,
 recent history, playback) are skipped with a temporary duplicate filter
 seeded from the oldest 256 lines, and lines received recently with the
 conversation's own filter (checked, not recorded, so paging does not push

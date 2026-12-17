@@ -264,6 +264,54 @@ fn older_history_stays_with_its_conversation_when_name_rules_change() {
     assert_eq!(state.older_history_in_flight(second), None);
     let first = state.channel_id(NET, "#room[").unwrap();
     assert!(state.conversation(first).unwrap().messages.is_empty());
+
+    assert!(state.request_older_history(second).is_some());
+    let delayed_request = state.older_history_in_flight(second).unwrap();
+    let effects = apply(
+        &mut state,
+        Event::Parted {
+            channel: "#room{".into(),
+            line: "parted #room{".into(),
+        },
+    );
+    assert_eq!(effects, [Effect::Parted(second)]);
+    assert_eq!(state.older_history_target(NET, delayed_request), None);
+
+    let line_count = state.conversation(second).unwrap().messages.len();
+    apply(
+        &mut state,
+        Event::HistoryLine {
+            name: "#room{".into(),
+            channel: true,
+            request: Some(delayed_request),
+            line: Box::new(TimelineLine {
+                sender: "alice".into(),
+                text: "delayed".into(),
+                notice: false,
+                action: false,
+                attention: false,
+                meta: MessageMeta {
+                    native_id: cayenchat_model::NativeMessageId::new("m50"),
+                    provenance: Provenance::Requested,
+                    ..MessageMeta::default()
+                },
+            }),
+        },
+    );
+    apply(
+        &mut state,
+        Event::OlderHistoryEnded {
+            channel: "#room{".into(),
+            request: delayed_request,
+            outcome: OlderHistory::More,
+        },
+    );
+    assert_eq!(
+        state.conversation(second).unwrap().messages.len(),
+        line_count
+    );
+    assert_eq!(state.older_history_in_flight(second), None);
+    assert!(state.request_older_history(second).is_none());
 }
 
 #[test]
