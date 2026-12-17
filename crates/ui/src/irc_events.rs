@@ -590,6 +590,10 @@ impl ChatWindow {
                 reason,
                 server_time,
             } => {
+                let folded = self.state.name_rule(network).fold(&channel);
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    session.pending_parts.remove(&folded);
+                }
                 let kind = ChannelActivityKind::Left { reason };
                 let log = if self.conversation_logs.wants(Scope::Channel) {
                     activity_log(&actor, &kind)

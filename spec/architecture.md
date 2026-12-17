@@ -1494,7 +1494,9 @@ selected one, and only on a registered server: a channel not joined is joined
 at once (with its saved key), a joined one opens the "Leave #channel?" question
 (`part_dialog`), and a private conversation, an unregistered server, a JOIN
 still unanswered, a PART still unanswered (up to 10 s) or the question already
-open does nothing. The question names the server and channel, starts with
+open does nothing. A PART response clears its wait immediately, including our
+own PART response, so the row can be double-clicked to rejoin at once. The
+question names the server and channel, starts with
 focus on Cancel, and has a reason field that starts empty and shows the
 connection's part message (or "No reason") as its placeholder. Cancel, Escape
 or closing sends nothing. Leaving calls `Connection::part_channel(channel,
