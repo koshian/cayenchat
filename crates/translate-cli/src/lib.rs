@@ -189,6 +189,7 @@ pub fn run(
         }
         Ok(Parsed::Run(options)) => options,
         Err(message) => {
+            let message = display::terminal_text(&message);
             let _ = writeln!(err, "{COMMAND_NAME}: {message}\n\n{}", host.help);
             return EXIT_USAGE;
         }
