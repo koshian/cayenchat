@@ -51,7 +51,7 @@ pub(crate) fn highlight_duration(max_ms: u32) -> Duration {
 
 /// The highlight's strength at `delta` (0 to 1) of its duration: 1 while held,
 /// then falling to 0.
-pub(crate) fn highlight_strength(delta: f32) -> f32 {
+pub fn highlight_strength(delta: f32) -> f32 {
     let hold = HIGHLIGHT_HOLD_MS as f32 / (HIGHLIGHT_HOLD_MS + HIGHLIGHT_FADE_MS) as f32;
     if delta <= hold {
         return 1.;

@@ -1196,35 +1196,39 @@ impl AppState {
     }
 
     pub fn parted_channel(&mut self, network: NetworkId, name: &str) -> Option<ConversationId> {
-        let indexed = self.channel_id(network, name);
-        let id = indexed
-            .filter(|&id| {
-                self.conversation(id)
-                    .is_some_and(|conversation| conversation.name.eq_ignore_ascii_case(name))
-            })
-            .or_else(|| {
-                self.conversations
-                    .iter()
-                    .find(|conversation| {
-                        conversation.network == network
-                            && conversation.kind == ConversationKind::Channel
-                            && conversation.name.eq_ignore_ascii_case(name)
-                    })
-                    .map(|conversation| conversation.id)
-            })?;
-        self.active_channels.remove(&id);
-        // A page asked for while joined is not accepted after leaving,
-        // and a channel left on purpose has nothing to recover.
-        self.remove_older_history(network, id);
-        self.resume_points.remove(&id);
-        if let Some(channel) = self.conversation_mut(id) {
-            if !channel.members.is_empty() {
-                channel.members.clear();
-                channel.members_revision = channel.members_revision.wrapping_add(1);
+        let rule = self.name_rule(network);
+        // A CASEMAPPING change can make multiple rows share an index key.
+        // Resolve only among joined rows so an exact but unjoined row cannot
+        // shadow the channel the server actually removed us from.
+        let joined = self.conversations.iter().filter(|conversation| {
+            conversation.network == network
+                && conversation.kind == ConversationKind::Channel
+                && self.active_channels.contains(&conversation.id)
+                && rule.same(&conversation.name, name)
+        });
+        let exact = joined
+            .clone()
+            .find(|conversation| conversation.name == name);
+        let id = exact.map(|conversation| conversation.id).or_else(|| {
+            let mut joined = joined;
+            let first = joined.next()?;
+            joined.next().is_none().then_some(first.id)
+        });
+        if let Some(id) = id {
+            self.active_channels.remove(&id);
+            // A page asked for while joined is not accepted after leaving,
+            // and a channel left on purpose has nothing to recover.
+            self.remove_older_history(network, id);
+            self.resume_points.remove(&id);
+            if let Some(channel) = self.conversation_mut(id) {
+                if !channel.members.is_empty() {
+                    channel.members.clear();
+                    channel.members_revision = channel.members_revision.wrapping_add(1);
+                }
+                channel.mode_label = None;
             }
-            channel.mode_label = None;
         }
-        Some(id)
+        id
     }
 
     pub fn set_members(&mut self, network: NetworkId, name: &str, members: Vec<Member>) {

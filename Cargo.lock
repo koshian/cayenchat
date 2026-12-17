@@ -1028,6 +1028,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cayenchat-translate-ui"
+version = "1.3.0"
+dependencies = [
+ "cayenchat-model",
+ "cayenchat-translate",
+ "cayenchat-ui-common",
+ "futures-channel",
+ "gpui-pre",
+ "log",
+ "sys-locale",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "cayenchat-ui"
 version = "1.3.0"
 dependencies = [
@@ -1039,6 +1053,7 @@ dependencies = [
  "cayenchat-model",
  "cayenchat-storage",
  "cayenchat-translate",
+ "cayenchat-translate-ui",
  "cayenchat-ui-common",
  "cayenchat-upload",
  "core-foundation 0.10.0",
