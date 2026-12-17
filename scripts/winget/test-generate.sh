@@ -4,7 +4,9 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-WORK="$(mktemp -d)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+mkdir -p "$ROOT/target/tmp"
+WORK="$(mktemp -d "$ROOT/target/tmp/winget-test.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 FAILED=0
 fail() { echo "FAIL: $*"; FAILED=1; }
@@ -36,10 +38,20 @@ if gen 1.2.0 "$WORK/o3" 14.52; then fail "malformed MIN_VCREDIST accepted"; fi
 if gen 1.3.0-beta.1 "$WORK/o4" 14.52.37029.0; then fail "pre-release accepted"; fi
 if gen beta "$WORK/o5" 14.52.37029.0; then fail "beta accepted"; fi
 
-# No date available: the field is left out.
-RELEASE_DATE= CAYENCHAT_REPO=invalid.invalid/none "$HERE/generate.sh" 1.2.0 "$WORK/o6" 14.52.37029.0 >/dev/null 2>&1 || true
+# API failure: a stub curl that always fails stands in for the GitHub API, so
+# generation must still succeed and the optional field must be left out.
+mkdir "$WORK/bin"
+printf '#!/bin/sh\nexit 22\n' > "$WORK/bin/curl"
+chmod +x "$WORK/bin/curl"
+if ! RELEASE_DATE= PATH="$WORK/bin:$PATH" gen 1.2.0 "$WORK/o6" 14.52.37029.0; then
+  fail "generation must succeed when the release date cannot be fetched"
+fi
 M6="$WORK/o6/manifests/k/Koshian/CayenChat/1.2.0/Koshian.CayenChat.installer.yaml"
-if [ -f "$M6" ] && grep -q 'ReleaseDate:' "$M6"; then fail "empty ReleaseDate written"; fi
+if [ ! -f "$M6" ]; then
+  fail "installer manifest missing without a release date"
+elif grep -q 'ReleaseDate:' "$M6"; then
+  fail "ReleaseDate written although the API failed"
+fi
 
 [ "$FAILED" = 0 ] && echo "winget generate tests passed"
 exit "$FAILED"
