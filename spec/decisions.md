@@ -6121,6 +6121,15 @@ selection of this backend are the next step (#1390).
 
 **Status:** Accepted (experimental)
 
+The GPL-3.0-only `translate-ui` crate owns reusable model-row state and server
+settings presentation values. Each host adapts these values to its own
+settings window and localized catalog. Model paths, downloads and removals
+remain host operations; server URL/model persistence and API-key reads and
+writes also remain host operations. Shared settings presentation never
+receives a credential store or API-key value. The only key information it
+may display is whether a key is saved for the current address or another
+address.
+
 The translation group of the Experimental tab starts with "Translate with":
 this computer (the PLaMo 3 Translate model, the default and what older
 settings files read as) or an external OpenAI-compatible server (D116).
