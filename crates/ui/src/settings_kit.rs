@@ -52,16 +52,18 @@ pub(crate) trait EnglishSearch {
 
 impl EnglishSearch for SettingItem {
     fn english(self, texts: &[&str]) -> Self {
+        let keep_displayed_text = matches!(&self, SettingItem::Element { .. });
         let keywords: Vec<SharedString> = texts
             .iter()
-            .flat_map(|text| search_localizer().english_of(text).to_vec())
-            .map(|text| SharedString::from(text.clone()))
+            .flat_map(|text| {
+                keep_displayed_text
+                    .then(|| (*text).to_owned())
+                    .into_iter()
+                    .chain(search_localizer().english_of(text).iter().cloned())
+            })
+            .map(SharedString::from)
             .collect();
-        if keywords.is_empty() {
-            self
-        } else {
-            self.keywords(keywords)
-        }
+        self.keywords(keywords)
     }
 }
 
@@ -836,7 +838,7 @@ impl SettingsWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{Group, add_keywords, group, page, search_terms};
+    use super::{EnglishSearch as _, Group, add_keywords, group, page, search_terms};
     use crate::localization::{Key, Localizer};
     use cayenchat_storage::Language;
     use gpui::{Context, Modifiers, Render, TestAppContext, VisualTestContext, Window, point};
@@ -851,6 +853,19 @@ mod tests {
         });
         add_keywords(&mut item, &search_terms(&[keyword]));
         item
+    }
+
+    #[test]
+    fn english_search_keeps_shown_text_and_adds_its_english_counterpart() {
+        let i18n = Localizer::bundled_only(Language::Japanese);
+        let shown = i18n.text(Key::TranslationServerUrlHint);
+        let english = i18n.english_of(&shown)[0].clone();
+        let item = SettingItem::render(|_, _, _| div()).english(&[&shown]);
+        let SettingItem::Element { keywords, .. } = item else {
+            panic!("custom settings row expected");
+        };
+        assert!(keywords.iter().any(|keyword| keyword.as_ref() == shown));
+        assert!(keywords.iter().any(|keyword| keyword.as_ref() == english));
     }
 
     struct Probe;
