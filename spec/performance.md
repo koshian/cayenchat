@@ -1734,11 +1734,11 @@ consistent with the earlier runs.
 
 After moving channel-message application to its Adapter-resolved ID and removing
 the subscriber's private destination indexes, the same release test measured
-event-batch medians of 1,744, 1,737 and 1,734 µs (median 1,737 µs), typing
-medians of 254, 240 and 242 µs (median 242 µs), and channel-switch medians of
-1,699, 1,632 and 1,648 µs (median 1,648 µs). Against the previous branch
-medians of 1,729, 252 and 1,695 µs respectively, the event-batch change is
-0.5%; its run range overlaps the previous runs. This channel-focused test does
+event-batch medians of 1,752, 1,734 and 1,779 µs (median 1,752 µs), typing
+medians of 275, 243 and 237 µs (median 243 µs), and channel-switch medians of
+1,692, 1,658 and 1,764 µs (median 1,692 µs). Against the previous branch
+medians of 1,729, 252 and 1,648 µs respectively, the event-batch change is
+1.3%; its run range overlaps the previous runs. This channel-focused test does
 not exercise private-message routing.
 
 ## GPUI 0.3 migration, PR 1 (2026-11-19, #1081)
