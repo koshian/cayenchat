@@ -1,0 +1,17 @@
+[package]
+name = "cayenchat-translate-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "GPL-3.0-only"
+
+[dependencies]
+cayenchat-model.workspace = true
+cayenchat-translate.workspace = true
+cayenchat-ui-common.workspace = true
+gpui.workspace = true
+unicode-segmentation = "1.12"
+sys-locale = "0.3.2"
+futures-channel = "0.3"
+log = "0.4"
