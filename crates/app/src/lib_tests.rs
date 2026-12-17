@@ -642,6 +642,43 @@ fn roster_deltas_follow_the_remaining_exact_joined_row_after_rekey() {
     }
 }
 
+#[test]
+fn changed_case_part_and_folded_names_update_the_remaining_joined_row() {
+    let network = NetworkId(1);
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: network,
+        name: "one.example".into(),
+        channels: vec!["#room[[".into(), "#room{{".into()],
+        name_rule: ASCII,
+    }]);
+    state.joined_channel(network, "#room[[");
+    state.joined_channel(network, "#room{{");
+    let left_id = state.channel_id(network, "#room[[").unwrap();
+    let remaining_id = state.channel_id(network, "#room{{").unwrap();
+    state.set_members(network, "#room[[", vec![Member::plain("old")]);
+    state.set_members(network, "#room{{", vec![Member::plain("old")]);
+
+    state.set_name_rule(network, TILDE);
+    assert_eq!(state.parted_channel(network, "#ROOM[["), Some(left_id));
+    state.set_members(network, "#room[{", vec![Member::plain("new")]);
+
+    let remaining = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.id == remaining_id)
+        .unwrap();
+    assert_eq!(remaining.members, vec![Member::plain("new")]);
+    assert!(
+        state
+            .conversations()
+            .iter()
+            .find(|conversation| conversation.id == left_id)
+            .unwrap()
+            .members
+            .is_empty()
+    );
+}
+
 fn two_networks() -> AppState {
     AppState::with_networks(vec![
         NetworkConfig {
