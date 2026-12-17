@@ -47,6 +47,10 @@ pub enum Event {
         id: ConversationId,
         name: String,
         kind: ConversationKind,
+        /// Whether this ID currently resolves to the peer for new messages.
+        /// History-only private conversations keep their row without adding a
+        /// nickname route when a subscriber first learns their identity.
+        routable: bool,
     },
     /// The transport is up and the sign-in starts, comparing names by
     /// `name_rule` until the server says otherwise.
@@ -498,12 +502,17 @@ impl AppState {
             Event::ServerNotice(line) => self.append_server_message(network, line),
             Event::SystemNotice(line) => self.append_system_message(network, line),
             Event::NameRule(rule) => self.set_name_rule(network, rule),
-            Event::ConversationIdentified { id, name, kind } => match kind {
+            Event::ConversationIdentified {
+                id,
+                name,
+                kind,
+                routable,
+            } => match kind {
                 ConversationKind::Channel => {
                     self.ensure_channel_with_id(network, &name, id);
                 }
                 ConversationKind::Private { peer_key } => {
-                    self.private_conversation_with_id(network, &peer_key, &name, id);
+                    self.adopt_private_with_id(network, &peer_key, &name, id, routable);
                 }
             },
             Event::SigningIn { name_rule, line } => {

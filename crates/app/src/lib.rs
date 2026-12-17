@@ -937,13 +937,21 @@ impl AppState {
         let routes = self.private_routes.entry(network).or_default();
         routes.clear();
         for (id, _, name) in route_names {
-            routes.insert(rule.fold(&name), id);
+            let route = routes.entry(rule.fold(&name)).or_insert(id);
+            if id.0 < route.0 {
+                *route = id;
+            }
         }
         self.channel_ids.retain(|(owner, _), _| *owner != network);
         for conversation in &self.conversations {
             if conversation.network == network && conversation.kind == ConversationKind::Channel {
                 self.channel_ids
                     .entry((network, rule.fold(&conversation.name)))
+                    .and_modify(|id| {
+                        if conversation.id.0 < id.0 {
+                            *id = conversation.id;
+                        }
+                    })
                     .or_insert(conversation.id);
             }
         }
@@ -967,6 +975,11 @@ impl AppState {
         self.private_routes
             .values()
             .any(|routes| routes.values().any(|route| *route == id))
+    }
+
+    /// The current display name used to route this private conversation.
+    pub fn private_route_name(&self, id: ConversationId) -> Option<&str> {
+        self.private_route_names.get(&id).map(String::as_str)
     }
 
     /// The private conversation with `peer_key` on `network`, named `name`
@@ -1027,8 +1040,9 @@ impl AppState {
         name: &str,
         id: ConversationId,
     ) -> Option<ConversationId> {
-        if let Some(existing) = self.channel_id(network, name) {
-            return Some(existing);
+        if let Some(existing) = self.conversation(id) {
+            return (existing.network == network && existing.kind == ConversationKind::Channel)
+                .then_some(id);
         }
         self.add_conversation_with_id(network, ConversationKind::Channel, name, id)
     }
@@ -1042,26 +1056,8 @@ impl AppState {
         name: &str,
         id: ConversationId,
     ) -> Option<ConversationId> {
-        if self.conversation(id).is_some_and(|conversation| {
-            conversation.network == network && conversation.is_private()
-        }) {
-            self.private_routes
-                .entry(network)
-                .or_default()
-                .insert(peer_key.to_owned(), id);
-            if let Some(conversation) = self.conversation(id) {
-                self.private_route_names
-                    .insert(id, conversation.name.clone());
-            }
-            return Some(id);
-        }
-        if let Some(existing) = self.private_id(network, peer_key) {
-            if let Some(position) = self.conversation_position(existing)
-                && self.conversations[position].name != name
-            {
-                self.changed_conversation(position).name = name.to_owned();
-            }
-            return Some(existing);
+        if let Some(conversation) = self.conversation(id) {
+            return (conversation.network == network && conversation.is_private()).then_some(id);
         }
         if self
             .conversations
@@ -1083,6 +1079,35 @@ impl AppState {
         self.private_route_names.insert(id, name.to_owned());
         if self.status(network) == Some(&ConnectionStatus::Online) {
             self.active_channels.insert(id);
+        }
+        Some(id)
+    }
+
+    fn adopt_private_with_id(
+        &mut self,
+        network: NetworkId,
+        peer_key: &str,
+        name: &str,
+        id: ConversationId,
+        routable: bool,
+    ) -> Option<ConversationId> {
+        if let Some(conversation) = self.conversation(id) {
+            return (conversation.network == network && conversation.is_private()).then_some(id);
+        }
+        let id = self.add_conversation_with_id_and_route(
+            network,
+            ConversationKind::Private {
+                peer_key: peer_key.to_owned(),
+            },
+            name,
+            id,
+            routable,
+        )?;
+        if routable {
+            self.private_route_names.insert(id, name.to_owned());
+            if self.status(network) == Some(&ConnectionStatus::Online) {
+                self.active_channels.insert(id);
+            }
         }
         Some(id)
     }
@@ -1155,6 +1180,11 @@ impl AppState {
             if channel.network == network && channel.kind == ConversationKind::Channel {
                 self.channel_ids
                     .entry((network, mapping.fold(&channel.name)))
+                    .and_modify(|id| {
+                        if channel.id.0 < id.0 {
+                            *id = channel.id;
+                        }
+                    })
                     .or_insert(channel.id);
             }
         }
@@ -1283,6 +1313,17 @@ impl AppState {
         name: &str,
         id: ConversationId,
     ) -> Option<ConversationId> {
+        self.add_conversation_with_id_and_route(network, kind, name, id, true)
+    }
+
+    fn add_conversation_with_id_and_route(
+        &mut self,
+        network: NetworkId,
+        kind: ConversationKind,
+        name: &str,
+        id: ConversationId,
+        private_route: bool,
+    ) -> Option<ConversationId> {
         if !self.networks.iter().any(|server| server.id == network)
             || self
                 .conversations
@@ -1301,12 +1342,20 @@ impl AppState {
         let private = kind != ConversationKind::Channel;
         if !private {
             let key = (network, self.name_rule(network).fold(name));
-            self.channel_ids.entry(key).or_insert(id);
-        } else if let ConversationKind::Private { peer_key } = &kind {
-            self.private_routes
+            let channel = self.channel_ids.entry(key).or_insert(id);
+            if id.0 < channel.0 {
+                *channel = id;
+            }
+        } else if private_route && let ConversationKind::Private { peer_key } = &kind {
+            let route = self
+                .private_routes
                 .entry(network)
                 .or_default()
-                .insert(peer_key.clone(), id);
+                .entry(peer_key.clone())
+                .or_insert(id);
+            if id.0 < route.0 {
+                *route = id;
+            }
         }
         let index = self
             .conversations

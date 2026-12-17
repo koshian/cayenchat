@@ -659,6 +659,7 @@ fn history_response_stays_with_its_id_after_a_private_rename_collision() {
             kind: ConversationKind::Private {
                 peer_key: "alice".into(),
             },
+            routable: true,
         },
     );
     apply(
@@ -677,6 +678,7 @@ fn history_response_stays_with_its_id_after_a_private_rename_collision() {
             kind: ConversationKind::Private {
                 peer_key: "bob".into(),
             },
+            routable: true,
         },
     );
     apply(
@@ -720,4 +722,38 @@ fn history_response_stays_with_its_id_after_a_private_rename_collision() {
             .any(|message| message.text == "requested before the rename")
     );
     assert!(state.conversation(old_bob).unwrap().messages.is_empty());
+}
+
+#[test]
+fn history_only_private_identity_does_not_take_a_live_nickname_route() {
+    let active = Event::ConversationIdentified {
+        id: ConversationId(70),
+        name: "bob".into(),
+        kind: ConversationKind::Private {
+            peer_key: "bob".into(),
+        },
+        routable: true,
+    };
+    let history = Event::ConversationIdentified {
+        id: ConversationId(71),
+        name: "bob".into(),
+        kind: ConversationKind::Private {
+            peer_key: "bob".into(),
+        },
+        routable: false,
+    };
+    for events in [
+        [active.clone(), history.clone()],
+        [history.clone(), active.clone()],
+    ] {
+        let mut state = state();
+        for event in events {
+            apply(&mut state, event);
+        }
+        assert_eq!(
+            state.private_id(NetworkId(1), "bob"),
+            Some(ConversationId(70))
+        );
+        assert!(!state.private_is_routable(ConversationId(71)));
+    }
 }
