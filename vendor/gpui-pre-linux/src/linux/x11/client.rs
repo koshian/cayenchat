@@ -11,7 +11,7 @@ use gpui_util::ResultExt as _;
 use log::Level;
 use std::{
     cell::{RefCell, RefMut},
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     ops::Deref,
     path::PathBuf,
     rc::{Rc, Weak},
@@ -40,11 +40,13 @@ use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
 
 use super::{
     ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
-    XimHandler, XimReconnect, button_or_scroll_from_event_detail, check_reply,
+    XimFailure, XimHandler, XimReconnect, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
-    get_reply, get_valuator_axis_index, give_up_stalled_xim, handle_connection_error,
+    get_reply, get_valuator_axis_index, give_up, give_up_stalled_xim, handle_connection_error,
     handle_xim_error, modifiers_from_state, pressed_button_from_mask, reconnect, xcb_flush,
 };
+
+const MAX_PENDING_XIM_KEYS: usize = 256;
 
 use crate::linux::{
     DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
@@ -212,6 +214,8 @@ pub struct X11ClientState {
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
     pub(crate) xim_handler: Option<XimHandler>,
+    /// Key events received while a replacement XIM context is being created.
+    pending_xim_keys: VecDeque<Event>,
     /// Paces the attempts to connect to XIM again after it was given up.
     xim_reconnect: XimReconnect,
     pub modifiers: Modifiers,
@@ -529,6 +533,7 @@ impl X11Connection {
                 keyboard_layout,
                 ximc,
                 xim_handler,
+                pending_xim_keys: VecDeque::new(),
                 xim_reconnect,
 
                 compose_state,
@@ -752,6 +757,18 @@ impl X11Client {
                     continue;
                 };
                 let xim_connected = xim_handler.connected;
+                if !xim_connected
+                    && xim_handler.is_creating()
+                    && matches!(&event, Event::KeyPress(_) | Event::KeyRelease(_))
+                {
+                    if state.pending_xim_keys.len() < MAX_PENDING_XIM_KEYS {
+                        state.pending_xim_keys.push_back(event);
+                    } else {
+                        log::warn!("Dropping X11 key input while the XIM input context is recreated");
+                    }
+                    state.restore_xim(ximc, xim_handler);
+                    continue;
+                }
                 drop(state);
 
                 let xim_filtered = ximc.filter_event(&event, &mut xim_handler);
@@ -764,16 +781,23 @@ impl X11Client {
                 state.restore_xim(ximc, xim_handler);
                 // The connection works once its input context exists; the wait
                 // starts over then, once.
-                if !xim_connected
-                    && state.xim_handler.as_ref().is_some_and(|handler| handler.connected)
-                {
+                let created = !xim_connected
+                    && state.xim_handler.as_ref().is_some_and(|handler| handler.connected);
+                let pending_xim_keys = if created {
                     log::info!("XIM input context created");
                     state.xim_reconnect.succeeded();
-                }
+                    state.pending_xim_keys.drain(..).collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
                 drop(state);
 
                 if let Some(event) = xim_callback_event {
                     self.handle_xim_callback_event(event);
+                }
+
+                for event in pending_xim_keys {
+                    self.xim_handle_event(event);
                 }
 
                 match xim_filtered {
@@ -862,6 +886,7 @@ impl X11Client {
 
     fn xim_given_up(&self) {
         let mut state = self.0.borrow_mut();
+        state.pending_xim_keys.clear();
         // The next `FocusIn` connects again, once this wait is over (#1358).
         let wait = state.xim_reconnect.failed(Instant::now());
         log::info!(
@@ -910,16 +935,38 @@ impl X11Client {
         state.restore_xim(ximc, xim_handler);
     }
 
-    pub fn reset_ime(&self) {
+    fn recreate_ime_context(&self, window: xproto::Window) {
         let mut state = self.0.borrow_mut();
+        let Some((mut ximc, mut xim_handler)) = state.take_xim() else {
+            return;
+        };
         state.composing = false;
-        if let Some(mut ximc) = state.ximc.take() {
-            if let Some(xim_handler) = state.xim_handler.as_ref() {
-                ximc.reset_ic(xim_handler.im_id, xim_handler.ic_id).ok();
-            } else {
-                log::error!("bug: xim handler not set in reset_ime");
+        xim_handler.window = window;
+        let result = xim_handler.recreate_input_context(&mut ximc, None);
+        state.restore_xim(ximc, xim_handler);
+        drop(state);
+        if let Err(error) = result {
+            log::warn!("Could not replace the XIM input context: {:?}", XimFailure::of(&error));
+            let mut state = self.0.borrow_mut();
+            let X11ClientState {
+                ximc,
+                xim_handler,
+                composing,
+                pre_edit_text,
+                ..
+            } = &mut *state;
+            let gave_up = give_up(
+                "input context recreation failed",
+                true,
+                ximc,
+                xim_handler,
+                composing,
+                pre_edit_text,
+            );
+            drop(state);
+            if gave_up {
+                self.xim_given_up();
             }
-            state.ximc = Some(ximc);
         }
     }
 
@@ -1302,8 +1349,8 @@ impl X11Client {
 
                 if state.composing && state.ximc.is_some() {
                     drop(state);
-                    self.reset_ime();
                     window.handle_ime_unmark();
+                    self.recreate_ime_context(event.event);
                     state = self.0.borrow_mut();
                 } else if let Some(text) = state.pre_edit_text.take() {
                     if let Some(compose_state) = state.compose_state.as_mut() {
