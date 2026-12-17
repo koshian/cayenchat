@@ -1856,13 +1856,10 @@ mod tests {
 
     /// A daemon that does not let go of the model (here too busy to be
     /// asked) keeps the file, which can be removed again later.
-    #[cfg(unix)]
     #[gpui::test]
     fn a_model_the_daemon_did_not_let_go_is_not_removed(cx: &mut TestAppContext) {
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
-        // The daemon is asked on a thread of its own, which wakes the task.
         cx.executor().allow_parking();
-        let daemon = crate::support::daemon(|_, _| Ok(String::new()));
         let model = ModelId::Plamo2b;
         let directory = crate::support::tempdir().unwrap();
         super::TEST_DIRECTORY.set(Some(directory.path().to_owned()));
@@ -1870,27 +1867,7 @@ mod tests {
             .path()
             .join(format!("{}.part", model.spec().file_name));
         std::fs::write(&partial, b"part").unwrap();
-        // Connections do not take a slot until the daemon accepts them. Keep
-        // them open, then confirm that the next request is refused as busy.
-        let held: Vec<_> = (0..2 * cayenchat_translate::MAX_QUEUED)
-            .map(|_| std::os::unix::net::UnixStream::connect(daemon.endpoint()).unwrap())
-            .collect();
-        let client = cayenchat_translate::daemon::Client::new(
-            daemon.endpoint(),
-            "/nonexistent/cayenslated",
-            directory.path(),
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if matches!(client.release(model), Err(cayenchat_translate::Error::Busy)) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the daemon did not refuse release as busy"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        crate::translate_daemon::set_release_results(model, vec![false, true]);
         let remove = |cx: &mut VisualTestContext| {
             form.update(cx, |form, cx| {
                 form.translation.entry_mut(model).partial = true;
@@ -1916,21 +1893,9 @@ mod tests {
             ));
         });
         assert!(partial.exists());
-        drop(held);
-        // Wait until the daemon has accepted requests again before retrying.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if client.release(model).is_ok() {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the daemon did not accept release after connections closed"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
         remove(cx);
         assert!(!partial.exists());
+        crate::translate_daemon::set_release_results(model, vec![]);
         super::TEST_DIRECTORY.set(None);
     }
 

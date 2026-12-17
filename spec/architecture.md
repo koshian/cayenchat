@@ -132,7 +132,14 @@ anything and are never merged then (only an identical name is the same
 conversation); `set_name_rule` decides which one the index reaches. Channels
 the mapping keeps apart stay separate conversations with their own logs,
 rosters and send target; where names fold alike, the first conversation keeps
-the index entry. The saved tree order and rank are still ASCII-folded (earlier
+the folded index entry. Channel activity uses that folded index for the screen
+line, and its file-log effect keeps the channel spelling received from the
+server. When our own PART clears a joined row, `parted_channel` chooses the
+joined conversation (an exact announced spelling wins; otherwise only a
+unique folded match is used). The app receives the departure and its activity
+as one event, so the activity is appended to that row before other server
+events can interleave.
+The saved tree order and rank are still ASCII-folded (earlier
 behaviour, unchanged). `irc-core`'s `text::same_nickname`, `nickname_key` and `mention_ranges`
 take a `NameRule` (or a `CaseMapping`, which converts into one).
 
@@ -659,7 +666,7 @@ goes through its gate; a change that cannot should say why.
 | Translations of messages (model output, experimental) | `model::display::strip_formatting` then `shown_line(text, Some(1000))` where the row is drawn (`translation.rs`); the input is the message text with formatting removed, tokenized without special tokens (`translate::prompt`) | Done (#1162) |
 | Translation typed into the "translate and send" dialog | Reduced to one plain line (`strip_formatting`) when put in the field; refused when it starts with `/`; sent through `send_text`, the draft's own gate (`translate_dialog.rs`, D099) | Done (#1167) |
 | Translation in the translation window (several lines, experimental) | Each line of the model's answer through `display::shown_line` (`translate_pair.rs`); the original is the user's own text, tokenized without special tokens (`translate::prompt`); nothing reaches IRC from it | Done (#1171, D100) |
-| Text from other programs over the translation socket / `cayenslate` standard input (experimental) | Over 2000 bytes, not UTF-8 or empty is refused before the model sees it (`translate::ipc`); only the owner can connect (0700 directory and 0600 socket, or a pipe limited to the user's SID); nothing else is sent to the model; the translation goes to the terminal through `display::terminal_text` (controls, formatting codes and bidi controls removed, not cut), to the window through `translate_pair::shown_lines` | Done (#1179, D102) |
+| Text from other programs over the translation socket / `cayenslate` standard input (experimental) | Over 2000 bytes, not UTF-8 or empty is refused before the model sees it (`translate::ipc`); only the owner can connect (0700 directory and 0600 socket, or a pipe limited to the user's SID); nothing else is sent to the model; the translation goes to the terminal through `display::terminal_text` (controls, formatting codes and bidi controls removed, not cut), to the window through `translate_pair::shown_lines`; stderr diagnostics use the same terminal gate and replace remaining line breaks with spaces so argument text cannot add lines | Done (#1179, #1663; D102) |
 | External translation server (address from the settings file, its answers) | The address through `translate::openai::check_server_url` in `OpenAiBackend` itself (`https`, `http` only to this computer, no user name, query or fragment): anything else sends nothing; the settings window and the chat window use the same check only to say why. The API key goes only to the address stored with it in the credential store (`translation::key_for`). Answers are checked and bounded in `OpenAiBackend::translate` and drawn through the same gates as the local model's (D116, D117) | Done (#1390) |
 | Clipboard | Copies use the retained text and `sender_prefix`; the connection diagnostics are server log lines and copy as such. Windows paste reads only `GlobalSize` bytes, requires an in-range UTF-16 NUL and an even, nonzero length, and caps text and metadata at 16 MiB | Done (#683) |
 
@@ -1517,7 +1524,9 @@ selected one, and only on a registered server: a channel not joined is joined
 at once (with its saved key), a joined one opens the "Leave #channel?" question
 (`part_dialog`), and a private conversation, an unregistered server, a JOIN
 still unanswered, a PART still unanswered (up to 10 s) or the question already
-open does nothing. The question names the server and channel, starts with
+open does nothing. A PART response clears its wait immediately, including our
+own PART response, so the row can be double-clicked to rejoin at once. The
+question names the server and channel, starts with
 focus on Cancel, and has a reason field that starts empty and shows the
 connection's part message (or "No reason") as its placeholder. Cancel, Escape
 or closing sends nothing. Leaving calls `Connection::part_channel(channel,

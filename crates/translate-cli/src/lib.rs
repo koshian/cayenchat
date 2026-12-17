@@ -25,6 +25,13 @@ pub const COMMAND_NAME: &str = "cayenslate";
 pub const EXIT_FAILURE: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 
+/// A diagnostic is one line even when it includes an argument or other text
+/// that contains line breaks. Translation output uses `terminal_text` directly
+/// so its intentional line breaks remain intact.
+fn diagnostic_text(message: &str) -> String {
+    display::terminal_text(message).replace('\n', " ")
+}
+
 /// The command-line arguments after the command's own name when this process
 /// was started as the translation command: by the name `cayenslate`
 /// (argument 0, with or without an extension) or by `translate` as the first
@@ -179,7 +186,7 @@ pub fn run(
     err: &mut impl Write,
 ) -> i32 {
     let fail = |err: &mut dyn Write, status: i32, message: &str| {
-        let _ = writeln!(err, "{COMMAND_NAME}: {message}");
+        let _ = writeln!(err, "{COMMAND_NAME}: {}", diagnostic_text(message));
         status
     };
     let options = match parse(args) {
@@ -189,7 +196,7 @@ pub fn run(
         }
         Ok(Parsed::Run(options)) => options,
         Err(message) => {
-            let message = display::terminal_text(&message);
+            let message = diagnostic_text(&message);
             let _ = writeln!(err, "{COMMAND_NAME}: {message}\n\n{}", host.help);
             return EXIT_USAGE;
         }
