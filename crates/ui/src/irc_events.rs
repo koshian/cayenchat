@@ -584,6 +584,26 @@ impl ChatWindow {
                     channel,
                 }
             }
+            E::OwnParted {
+                channel,
+                actor,
+                reason,
+                server_time,
+            } => {
+                let kind = ChannelActivityKind::Left { reason };
+                let log = if self.conversation_logs.wants(Scope::Channel) {
+                    activity_log(&actor, &kind)
+                } else {
+                    Vec::new()
+                };
+                app::Event::OwnParted {
+                    line: self.i18n.event_parted(&channel),
+                    activity: channel_activity_text(&actor, kind),
+                    channel,
+                    meta: MessageMeta::at(server_time),
+                    log,
+                }
+            }
             E::Topic {
                 channel,
                 topic,

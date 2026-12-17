@@ -132,12 +132,13 @@ anything and are never merged then (only an identical name is the same
 conversation); `set_name_rule` decides which one the index reaches. Channels
 the mapping keeps apart stay separate conversations with their own logs,
 rosters and send target; where names fold alike, the first conversation keeps
-the folded index entry. Channel activity uses that same folded index, so its
-screen line and file log go to the same conversation as a regular channel
-message. When our own PART clears a joined row, `parted_channel` chooses the
-joined conversation once (an exact announced spelling wins; otherwise only a
-unique folded match is used), and the immediately following PART activity is
-kept in that conversation even though it is no longer joined.
+the folded index entry. Channel activity uses that folded index for the screen
+line, and its file-log effect keeps the channel spelling received from the
+server. When our own PART clears a joined row, `parted_channel` chooses the
+joined conversation (an exact announced spelling wins; otherwise only a
+unique folded match is used). The app receives the departure and its activity
+as one event, so the activity is appended to that row before other server
+events can interleave.
 The saved tree order and rank are still ASCII-folded (earlier
 behaviour, unchanged). `irc-core`'s `text::same_nickname`, `nickname_key` and `mention_ranges`
 take a `NameRule` (or a `CaseMapping`, which converts into one).

@@ -5,6 +5,7 @@ use super::*;
 use crate::{NetworkConfig, test_rules};
 
 const NET: NetworkId = NetworkId(1);
+const OTHER_NET: NetworkId = NetworkId(2);
 
 fn state() -> AppState {
     let mut state = AppState::with_networks(vec![NetworkConfig {
@@ -142,13 +143,21 @@ fn part_after_casemapping_change_clears_the_exact_channel_row() {
 }
 
 #[test]
-fn own_part_activity_uses_the_row_selected_when_leaving_after_casemapping_change() {
-    let mut state = AppState::with_networks(vec![NetworkConfig {
-        id: NET,
-        name: "net".into(),
-        channels: vec!["#room[".into(), "#room{".into()],
-        name_rule: test_rules::ASCII,
-    }]);
+fn own_part_activity_stays_with_departed_row_without_cross_event_state() {
+    let mut state = AppState::with_networks(vec![
+        NetworkConfig {
+            id: NET,
+            name: "net".into(),
+            channels: vec!["#room[".into(), "#room{".into()],
+            name_rule: test_rules::ASCII,
+        },
+        NetworkConfig {
+            id: OTHER_NET,
+            name: "other".into(),
+            channels: vec!["#other".into()],
+            name_rule: test_rules::ASCII,
+        },
+    ]);
     let square = state
         .conversations()
         .iter()
@@ -165,14 +174,39 @@ fn own_part_activity_uses_the_row_selected_when_leaving_after_casemapping_change
     state.joined_channel(NET, "#room{");
     state.set_name_rule(NET, test_rules::BRACKETS);
 
-    let parted = apply(
+    let effects = apply(
         &mut state,
-        Event::Parted {
+        Event::OwnParted {
             channel: "#room{".into(),
             line: "me left #room{".into(),
+            activity: "me left #room{".into(),
+            meta: MessageMeta::live(),
+            log: vec![ActivityLog {
+                kind: LogKind::Part,
+                nick: "me".into(),
+                body: String::new(),
+            }],
         },
     );
-    assert_eq!(parted, [Effect::Parted(curly)]);
+    assert_eq!(effects.len(), 2);
+    assert!(matches!(effects[0], Effect::Parted(id) if id == curly));
+    assert!(matches!(&effects[1], Effect::Log(line) if line.conversation == "#room{"));
+    assert!(state.is_active_channel(square));
+    assert!(!state.is_active_channel(curly));
+    assert_eq!(
+        state.conversation(curly).unwrap().messages[0].text,
+        "me left #room{"
+    );
+
+    let notifications = rules();
+    state.apply(
+        OTHER_NET,
+        Event::ServerNotice("other server event".into()),
+        &EventContext {
+            notifications: &notifications,
+            window_active: false,
+        },
+    );
 
     let effects = apply(
         &mut state,
@@ -189,9 +223,8 @@ fn own_part_activity_uses_the_row_selected_when_leaving_after_casemapping_change
         },
     );
 
-    assert!(state.conversation(square).unwrap().messages.is_empty());
     assert_eq!(
-        state.conversation(curly).unwrap().messages[0].text,
+        state.conversation(square).unwrap().messages[0].text,
         "bob left #room{"
     );
     assert!(matches!(
@@ -241,7 +274,7 @@ fn activity_uses_the_folded_channel_row_when_exact_row_is_unjoined() {
     assert!(state.conversation(curly).unwrap().messages.is_empty());
     assert!(matches!(
         &effects[..],
-        [Effect::Log(line)] if line.conversation == "#room["
+        [Effect::Log(line)] if line.conversation == "#room{"
     ));
 }
 

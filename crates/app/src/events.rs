@@ -74,6 +74,14 @@ pub enum Event {
         channel: String,
         line: String,
     },
+    /// Our own departure and its channel activity, kept atomic across servers.
+    OwnParted {
+        channel: String,
+        line: String,
+        activity: String,
+        meta: MessageMeta,
+        log: Vec<ActivityLog>,
+    },
     ChannelModes {
         channel: String,
         label: String,
@@ -472,11 +480,6 @@ impl AppState {
         context: &EventContext,
     ) -> Vec<Effect> {
         let mut effects = Vec::new();
-        let parted_activity = self.parted_activity.take().and_then(|(owner, name, id)| {
-            (owner == network
-                && matches!(&event, Event::ChannelActivity { channel, .. } if channel == &name))
-            .then_some(id)
-        });
         match event {
             Event::Diagnostic(line) => self.append_diagnostic_message(network, line),
             Event::ServerNotice(line) => self.append_server_message(network, line),
@@ -548,6 +551,33 @@ impl AppState {
                 }
                 self.append_server_message(network, line);
             }
+            Event::OwnParted {
+                channel,
+                line,
+                activity,
+                meta,
+                log,
+            } => {
+                if let Some(id) = self.parted_channel(network, &channel) {
+                    effects.push(Effect::Parted(id));
+                    let time = meta.server_time;
+                    effects.extend(log.into_iter().map(|entry| {
+                        Effect::Log(LogLine {
+                            private: false,
+                            conversation: channel.clone(),
+                            kind: entry.kind,
+                            nick: entry.nick,
+                            body: entry.body,
+                            time,
+                        })
+                    }));
+                    self.append_to_conversation(
+                        id,
+                        crate::new_message(String::new(), activity, crate::Line::Activity, meta),
+                    );
+                }
+                self.append_server_message(network, line);
+            }
             Event::ChannelModes { channel, label } => {
                 self.set_channel_mode_label(network, &channel, &label);
             }
@@ -586,16 +616,13 @@ impl AppState {
                 meta,
                 log,
             } => {
-                let activity_id = parted_activity.or_else(|| self.channel_id(network, &channel));
-                if let Some(id) = activity_id {
+                let activity_id = self.channel_id(network, &channel);
+                if activity_id.is_some() {
                     let time = meta.server_time;
-                    let conversation = self
-                        .conversation(id)
-                        .map_or_else(|| channel.clone(), |conversation| conversation.name.clone());
                     effects.extend(log.into_iter().map(|entry| {
                         Effect::Log(LogLine {
                             private: false,
-                            conversation: conversation.clone(),
+                            conversation: channel.clone(),
                             kind: entry.kind,
                             nick: entry.nick,
                             body: entry.body,

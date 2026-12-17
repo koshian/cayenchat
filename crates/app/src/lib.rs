@@ -142,10 +142,6 @@ pub struct AppState {
     /// an incoming line finds its channel under the network's name rule without
     /// comparing it with every conversation.
     channel_ids: HashMap<(NetworkId, String), ConversationId>,
-    /// The conversation just left, for the immediately following PART activity.
-    /// This preserves that line's destination after `parted_channel` clears
-    /// its joined state.
-    parted_activity: Option<(NetworkId, String, ConversationId)>,
     name_rules: HashMap<NetworkId, NameRule>,
     selected: Selection,
     previous_channel: Option<ConversationId>,
@@ -336,7 +332,6 @@ impl AppState {
             networks: Vec::new(),
             conversations: Vec::new(),
             channel_ids: HashMap::new(),
-            parted_activity: None,
             name_rules: HashMap::new(),
             selected: networks
                 .first()
@@ -488,13 +483,6 @@ impl AppState {
         self.conversations
             .retain(|channel| channel.network != network);
         self.channel_ids.retain(|(owner, _), _| *owner != network);
-        if self
-            .parted_activity
-            .as_ref()
-            .is_some_and(|(owner, _, _)| *owner == network)
-        {
-            self.parted_activity = None;
-        }
         self.attention.retain(|(id, _)| !removed.contains(id));
         for id in &removed {
             self.duplicates.remove(id);
@@ -991,13 +979,6 @@ impl AppState {
         // Another channel of the same folded name (configured before the
         // server's case mapping was known) takes the index over.
         self.channel_ids.retain(|_, channel| *channel != id);
-        if self
-            .parted_activity
-            .as_ref()
-            .is_some_and(|(_, _, parted)| *parted == id)
-        {
-            self.parted_activity = None;
-        }
         let mapping = self.name_rule(network);
         for channel in &self.conversations {
             if channel.network == network && channel.kind == ConversationKind::Channel {
@@ -1234,7 +1215,6 @@ impl AppState {
             joined.next().is_none().then_some(first.id)
         });
         if let Some(id) = id {
-            self.parted_activity = Some((network, name.to_owned(), id));
             self.active_channels.remove(&id);
             // A page asked for while joined is not accepted after leaving,
             // and a channel left on purpose has nothing to recover.
