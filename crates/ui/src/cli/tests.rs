@@ -167,6 +167,21 @@ fn an_unknown_model_is_a_usage_error_and_sends_nothing() {
 }
 
 #[test]
+fn an_argument_line_break_stays_inside_one_diagnostic_line() {
+    let socket = socket(Ok("x".into()), true);
+    let (status, out, err) = invoke(&["--to", "xx\n別の診断行"], &socket, b"text");
+    assert_eq!((status, out.as_str()), (EXIT_USAGE, ""));
+    assert!(
+        err.lines()
+            .next()
+            .is_some_and(|line| line.contains("unknown language \"xx 別の診断行\"")),
+        "{err}"
+    );
+    assert!(err.contains("\n\nUsage:"));
+    assert!(!err.lines().any(|line| line == "別の診断行"));
+}
+
+#[test]
 fn a_model_that_is_not_downloaded_is_an_error_not_another_model() {
     let socket = socket(Err(Reason::NoModel), true);
     let (status, out, err) = invoke(&["--model", "8b"], &socket, b"text");
