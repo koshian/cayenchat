@@ -1614,20 +1614,22 @@ fn renames_follow_the_peer_but_never_merge_conversations() {
     assert_ne!(newcomer, bob);
     // Renaming into an existing conversation leaves both alone.
     assert_eq!(state.rename_private(network, "robert", "bob", "bob"), None);
-    assert_eq!(state.private_id(network, "robert"), Some(bob));
-    assert_eq!(state.private_id(network, "bob"), Some(newcomer));
+    // The live nickname now routes to the renamed peer; the older bob
+    // conversation remains in the tree by its own ID without taking messages.
+    assert_eq!(state.private_id(network, "bob"), Some(bob));
+    assert_eq!(state.conversation(bob).unwrap().name, "bob");
     // Unknown users change nothing; a case-only change keeps the key.
     assert_eq!(state.rename_private(network, "carol", "dave", "dave"), None);
     assert_eq!(
         state.rename_private(network, "bob", "bob", "BOB"),
-        Some(newcomer)
+        Some(bob)
     );
     let texts: Vec<_> = state
         .conversations()
         .iter()
         .map(|c| c.name.as_str())
         .collect();
-    assert_eq!(texts, ["Robert", "BOB"]);
+    assert_eq!(texts, ["BOB", "bob"]);
 }
 
 #[test]

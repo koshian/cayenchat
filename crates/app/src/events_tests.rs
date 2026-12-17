@@ -465,6 +465,55 @@ fn a_rename_and_quit_reach_the_private_conversation() {
 }
 
 #[test]
+fn a_renamed_peer_keeps_its_id_when_the_new_nickname_has_old_history() {
+    let mut state = state();
+    online(&mut state);
+    apply(
+        &mut state,
+        Event::PrivateMessage(incoming("alice", "before")),
+    );
+    let alice = state.private_id(NET, "alice").unwrap();
+    apply(
+        &mut state,
+        Event::PrivateMessage(incoming("bob", "old bob")),
+    );
+    let old_bob = state
+        .conversations()
+        .iter()
+        .find(|conversation| conversation.name == "bob")
+        .unwrap()
+        .id;
+    assert_ne!(alice, old_bob);
+
+    apply(
+        &mut state,
+        Event::UserNickChanged {
+            from: "alice".into(),
+            to: "bob".into(),
+            line: "alice is now known as bob".into(),
+        },
+    );
+    assert_eq!(state.conversation(alice).unwrap().name, "bob");
+    apply(&mut state, Event::PrivateMessage(incoming("bob", "after")));
+
+    let alice_chat = state.conversation(alice).unwrap();
+    let bob_chat = state.conversation(old_bob).unwrap();
+    assert_eq!(alice_chat.name, "bob");
+    assert!(
+        alice_chat
+            .messages
+            .iter()
+            .any(|message| message.text == "after")
+    );
+    assert!(
+        !bob_chat
+            .messages
+            .iter()
+            .any(|message| message.text == "after")
+    );
+}
+
+#[test]
 fn an_accepted_message_is_confirmed_once() {
     let mut state = state();
     online(&mut state);

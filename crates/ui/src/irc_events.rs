@@ -10,6 +10,266 @@ use cayenchat_app::events::{
 };
 
 use super::*;
+#[cfg(test)]
+use cayenchat_model::ConversationKind;
+use std::collections::HashMap;
+
+/// Host-owned IRC conversation identities. One instance covers every IRC
+/// network in the window, so discovery order on one network cannot collide
+/// with another. Removed keys are forgotten, but `next` never moves back.
+pub(crate) struct ConversationIds {
+    next: u32,
+    channels: HashMap<(NetworkId, String), ConversationId>,
+    configured: HashMap<(NetworkId, String), ConversationId>,
+    peers: HashMap<(NetworkId, String), ConversationId>,
+}
+
+impl ConversationIds {
+    pub(crate) fn empty() -> Self {
+        Self {
+            next: 1,
+            channels: HashMap::new(),
+            configured: HashMap::new(),
+            peers: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn new(state: &AppState) -> Self {
+        let mut ids = Self {
+            next: state.next_conversation_id_hint(),
+            channels: HashMap::new(),
+            configured: HashMap::new(),
+            peers: HashMap::new(),
+        };
+        for conversation in state.conversations() {
+            match &conversation.kind {
+                ConversationKind::Channel => {
+                    let key = state
+                        .name_rule(conversation.network)
+                        .fold(&conversation.name);
+                    ids.channels
+                        .entry((conversation.network, key))
+                        .or_insert(conversation.id);
+                    ids.configured.insert(
+                        (conversation.network, conversation.name.clone()),
+                        conversation.id,
+                    );
+                }
+                ConversationKind::Private { peer_key } => {
+                    ids.peers
+                        .entry((conversation.network, peer_key.clone()))
+                        .or_insert(conversation.id);
+                }
+            }
+        }
+        ids
+    }
+
+    fn allocate(&mut self, state: &AppState) -> ConversationId {
+        self.next = self.next.max(state.next_conversation_id_hint());
+        let id = ConversationId(self.next);
+        self.next = self.next.saturating_add(1);
+        id
+    }
+
+    pub(crate) fn configured_id(
+        &mut self,
+        network: NetworkId,
+        name: &str,
+        rule: cayenchat_model::names::NameRule,
+    ) -> ConversationId {
+        let exact = (network, name.to_owned());
+        if let Some(id) = self.configured.get(&exact) {
+            return *id;
+        }
+        let id = ConversationId(self.next);
+        self.next = self.next.saturating_add(1);
+        self.configured.insert(exact, id);
+        self.channels
+            .entry((network, rule.fold(name)))
+            .or_insert(id);
+        id
+    }
+
+    fn channel(
+        &mut self,
+        state: &mut AppState,
+        network: NetworkId,
+        name: &str,
+    ) -> Option<ConversationId> {
+        let key = state.name_rule(network).fold(name);
+        if let Some(id) = state.channel_id(network, name) {
+            self.channels.entry((network, key)).or_insert(id);
+            return Some(id);
+        }
+        let id = self
+            .channels
+            .get(&(network, key.clone()))
+            .copied()
+            .unwrap_or_else(|| self.allocate(state));
+        let conversation = state.ensure_channel_with_id(network, name, id)?;
+        self.channels.insert((network, key), conversation);
+        Some(conversation)
+    }
+
+    pub(crate) fn configured_channels(
+        &mut self,
+        state: &AppState,
+        network: NetworkId,
+        channels: Vec<String>,
+    ) -> Vec<(String, Option<ConversationId>)> {
+        channels
+            .into_iter()
+            .map(|name| {
+                let key = state.name_rule(network).fold(&name);
+                let id = self
+                    .configured
+                    .get(&(network, name.clone()))
+                    .copied()
+                    .or_else(|| self.channels.get(&(network, key.clone())).copied())
+                    .or_else(|| state.channel_id(network, &name))
+                    .unwrap_or_else(|| self.allocate(state));
+                self.channels.insert((network, key), id);
+                (name, Some(id))
+            })
+            .collect()
+    }
+
+    pub(crate) fn peer(
+        &mut self,
+        state: &mut AppState,
+        network: NetworkId,
+        name: &str,
+    ) -> Option<ConversationId> {
+        let key = state.name_rule(network).fold(name);
+        if let Some(id) = self.peers.get(&(network, key.clone())).copied() {
+            return state.private_conversation_with_id(network, &key, name, id);
+        }
+        if let Some(id) = state.private_id(network, &key) {
+            self.peers.entry((network, key)).or_insert(id);
+            return Some(id);
+        }
+        let id = self.allocate(state);
+        let conversation = state.private_conversation_with_id(network, &key, name, id)?;
+        self.peers.insert((network, key), conversation);
+        Some(conversation)
+    }
+
+    fn renamed_peer(&mut self, state: &AppState, network: NetworkId, from: &str, to: &str) {
+        let rule = state.name_rule(network);
+        let from_key = rule.fold(from);
+        let to_key = rule.fold(to);
+        if let Some(id) = self.peers.remove(&(network, from_key)) {
+            self.peers.insert((network, to_key), id);
+        }
+    }
+
+    pub(crate) fn forget(&mut self, removed: &[ConversationId]) {
+        self.forget_except(removed, &[]);
+    }
+
+    pub(crate) fn forget_except(&mut self, removed: &[ConversationId], kept: &[ConversationId]) {
+        let forget = |id: &ConversationId| removed.contains(id) && !kept.contains(id);
+        self.channels.retain(|_, id| !forget(id));
+        self.configured.retain(|_, id| !forget(id));
+        self.peers.retain(|_, id| !forget(id));
+    }
+
+    fn prepare_event(&mut self, state: &mut AppState, network: NetworkId, event: &app::Event) {
+        match event {
+            app::Event::Joined { channel, .. } => {
+                self.channel(state, network, channel);
+            }
+            app::Event::Parted { channel, .. }
+            | app::Event::ChannelModes { channel, .. }
+            | app::Event::Members { channel, .. }
+            | app::Event::MemberJoined { channel, .. }
+            | app::Event::MemberLeft { channel, .. }
+            | app::Event::MemberRenamed { channel, .. }
+            | app::Event::MemberRole { channel, .. }
+            | app::Event::Topic { channel, .. } => {
+                if state.channel_id(network, channel).is_some() {
+                    self.channel(state, network, channel);
+                }
+            }
+            app::Event::ChannelMessage { channel, .. }
+            | app::Event::ChannelActivity { channel, .. } => {
+                if state.channel_id(network, channel).is_some()
+                    || (matches!(
+                        event,
+                        app::Event::ChannelActivity {
+                            level: ActivityLevel::JoinFailed,
+                            ..
+                        }
+                    ) && state.join_expected(network, channel))
+                {
+                    self.channel(state, network, channel);
+                }
+            }
+            app::Event::PrivateMessage(message) if !message.kind.is_notice() => {
+                self.peer(state, network, &message.sender);
+            }
+            app::Event::PrivateMessage(message) => {
+                if state
+                    .private_id(network, &state.name_rule(network).fold(&message.sender))
+                    .is_some()
+                {
+                    self.peer(state, network, &message.sender);
+                }
+            }
+            app::Event::OwnPrivateMessage { target, .. } => {
+                self.peer(state, network, target);
+            }
+            app::Event::HistoryRequested {
+                name,
+                channel: false,
+                resumed: false,
+            } => {
+                self.peer(state, network, name);
+            }
+            app::Event::UserNickChanged { from, to, .. } => {
+                let key = state.name_rule(network).fold(from);
+                if let Some(id) = self.peers.get(&(network, key.clone())).copied() {
+                    state.private_conversation_with_id(network, &key, from, id);
+                }
+                self.renamed_peer(state, network, from, to);
+            }
+            app::Event::UserQuit { nickname, .. } => {
+                let key = state.name_rule(network).fold(nickname);
+                if let Some(id) = self.peers.get(&(network, key.clone())).copied() {
+                    state.private_conversation_with_id(network, &key, nickname, id);
+                }
+            }
+            app::Event::OutgoingAccepted {
+                target,
+                place: Place::Private,
+                ..
+            } => {
+                self.peer(state, network, target);
+            }
+            app::Event::HistoryRequested {
+                name,
+                channel: true,
+                ..
+            }
+            | app::Event::HistoryLine {
+                name,
+                channel: true,
+                ..
+            }
+            | app::Event::HistoryEnded {
+                name,
+                channel: true,
+                ..
+            }
+            | app::Event::OlderHistoryEnded { channel: name, .. } => {
+                self.channel(state, network, name);
+            }
+            _ => {}
+        }
+    }
+}
 
 pub(crate) enum BatchConnectionEvent {
     Other,
@@ -144,6 +404,8 @@ impl ChatWindow {
 
     /// Applies an event to the application state and does what it asks for.
     pub(crate) fn apply_event(&mut self, network: NetworkId, event: app::Event, cx: &mut App) {
+        self.conversation_ids
+            .prepare_event(&mut self.state, network, &event);
         let context = EventContext {
             notifications: &self.notification_rules,
             window_active: self.window_active,
@@ -889,5 +1151,160 @@ impl ChatWindow {
         if requested || self.whois_windows.contains_key(&key) {
             self.whois_replies.push((network, info, requested));
         }
+    }
+}
+
+#[cfg(test)]
+mod conversation_id_tests {
+    use super::*;
+    use cayenchat_app::NetworkConfig;
+    use cayenchat_model::names::NameRule;
+
+    fn state() -> AppState {
+        AppState::with_networks(vec![
+            NetworkConfig {
+                id: NetworkId(1),
+                name: "one".into(),
+                channels: vec!["#configured".into()],
+                name_rule: NameRule::EXACT,
+            },
+            NetworkConfig {
+                id: NetworkId(2),
+                name: "two".into(),
+                channels: Vec::new(),
+                name_rule: NameRule::EXACT,
+            },
+        ])
+    }
+
+    #[::core::prelude::v1::test]
+    fn configured_joined_and_history_channels_share_the_adapter_identity() {
+        let networks = vec![
+            NetworkConfig {
+                id: NetworkId(1),
+                name: "one".into(),
+                channels: vec!["#configured".into()],
+                name_rule: NameRule::EXACT,
+            },
+            NetworkConfig {
+                id: NetworkId(2),
+                name: "two".into(),
+                channels: Vec::new(),
+                name_rule: NameRule::EXACT,
+            },
+        ];
+        let mut ids = ConversationIds::empty();
+        let configured = ids.configured_id(NetworkId(1), "#configured", NameRule::EXACT);
+        let mut state = AppState::with_networks_and_ids(
+            networks,
+            vec![(NetworkId(1), "#configured".into(), configured)],
+        );
+        let configured = state.channel_id(NetworkId(1), "#configured").unwrap();
+        assert_eq!(
+            ids.channel(&mut state, NetworkId(1), "#configured"),
+            Some(configured)
+        );
+
+        let same_name_other_network = ids
+            .channel(&mut state, NetworkId(2), "#configured")
+            .unwrap();
+        assert_ne!(configured, same_name_other_network);
+        let joined = ids.channel(&mut state, NetworkId(2), "#room").unwrap();
+        assert_eq!(ids.channel(&mut state, NetworkId(2), "#room"), Some(joined));
+        state.set_name_rule(NetworkId(2), NameRule::ascii_caseless(&[]));
+        assert_eq!(ids.channel(&mut state, NetworkId(2), "#ROOM"), Some(joined));
+        ids.prepare_event(
+            &mut state,
+            NetworkId(2),
+            &app::Event::HistoryRequested {
+                name: "#past".into(),
+                channel: true,
+                resumed: false,
+            },
+        );
+        assert!(state.channel_id(NetworkId(2), "#past").is_some());
+    }
+
+    #[::core::prelude::v1::test]
+    fn subscribers_discovering_channels_in_different_orders_adopt_the_same_ids() {
+        let first = NetworkConfig {
+            id: NetworkId(1),
+            name: "one".into(),
+            channels: vec!["#a".into(), "#b".into()],
+            name_rule: NameRule::EXACT,
+        };
+        let mut ids = ConversationIds::empty();
+        let a = ids.configured_id(first.id, "#a", first.name_rule);
+        let b = ids.configured_id(first.id, "#b", first.name_rule);
+        let forward = AppState::with_networks_and_ids(
+            vec![first.clone()],
+            vec![(first.id, "#a".into(), a), (first.id, "#b".into(), b)],
+        );
+        let reverse = AppState::with_networks_and_ids(
+            vec![NetworkConfig {
+                channels: vec!["#b".into(), "#a".into()],
+                ..first.clone()
+            }],
+            vec![(first.id, "#b".into(), b), (first.id, "#a".into(), a)],
+        );
+
+        assert_eq!(
+            forward.channel_id(first.id, "#a"),
+            reverse.channel_id(first.id, "#a")
+        );
+        assert_eq!(
+            forward.channel_id(first.id, "#b"),
+            reverse.channel_id(first.id, "#b")
+        );
+        assert_ne!(a, b);
+    }
+
+    #[::core::prelude::v1::test]
+    fn newly_added_offline_networks_use_adapter_assigned_channel_ids() {
+        let mut state = AppState::with_networks(Vec::new());
+        let config = NetworkConfig {
+            id: NetworkId(7),
+            name: "offline".into(),
+            channels: vec!["#later".into()],
+            name_rule: NameRule::EXACT,
+        };
+        let mut ids = ConversationIds::empty();
+        let id = ids.configured_id(config.id, "#later", config.name_rule);
+
+        state.sync_networks_with_ids(
+            std::slice::from_ref(&config),
+            &[(config.id, "#later".into(), id)],
+        );
+
+        assert_eq!(state.channel_id(config.id, "#later"), Some(id));
+    }
+
+    #[::core::prelude::v1::test]
+    fn reconnect_keeps_ids_and_removal_never_reuses_them() {
+        let mut state = state();
+        let mut ids = ConversationIds::new(&state);
+        let channels = ids.configured_channels(&state, NetworkId(2), vec!["#room".into()]);
+        let id = channels[0].1.unwrap();
+        state.reset_network_with_ids(NetworkId(2), channels);
+        assert_eq!(ids.channel(&mut state, NetworkId(2), "#room"), Some(id));
+
+        state.remove_channel(id);
+        ids.forget(&[id]);
+        let recreated = ids.channel(&mut state, NetworkId(2), "#room").unwrap();
+        assert_ne!(recreated, id);
+        assert!(recreated.0 > id.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn private_rename_collision_routes_the_new_nickname_to_the_renamed_id() {
+        let mut state = state();
+        let mut ids = ConversationIds::new(&state);
+        let alice = ids.peer(&mut state, NetworkId(1), "alice").unwrap();
+        let old_bob = ids.peer(&mut state, NetworkId(1), "bob").unwrap();
+        ids.renamed_peer(&state, NetworkId(1), "alice", "bob");
+        state.rename_private(NetworkId(1), "alice", "bob", "bob");
+        assert_ne!(alice, old_bob);
+        assert_eq!(state.private_id(NetworkId(1), "bob"), Some(alice));
+        assert_eq!(state.conversation(old_bob).unwrap().name, "bob");
     }
 }

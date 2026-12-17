@@ -1008,6 +1008,9 @@ fn i18n_error(language: Language, key: Key) -> String {
 
 struct ChatWindow {
     state: AppState,
+    /// Stable IDs assigned at the IRC adapter boundary and shared by every
+    /// consumer of this host's event stream.
+    conversation_ids: irc_events::ConversationIds,
     /// The logs, views of their own that keep their scroll positions,
     /// selection and rows.
     channel_log: Entity<ChannelLog>,
@@ -1601,7 +1604,18 @@ impl ChatWindow {
             .into_iter()
             .filter_map(|profile| network_of(&profile))
             .collect();
-        let state = AppState::with_networks(networks);
+        let mut conversation_ids = irc_events::ConversationIds::empty();
+        let mut channel_ids = Vec::new();
+        for network in &networks {
+            for name in &network.channels {
+                channel_ids.push((
+                    network.id,
+                    name.clone(),
+                    conversation_ids.configured_id(network.id, name, network.name_rule),
+                ));
+            }
+        }
+        let state = AppState::with_networks_and_ids(networks, channel_ids);
         let mut inputs = HashMap::new();
         let placeholder = draft_placeholder(&i18n, saved.send_key);
         for key in std::iter::once(Selection::None)
@@ -1648,6 +1662,7 @@ impl ChatWindow {
         let log_focus = cx.focus_handle();
         let mut this = Self {
             state,
+            conversation_ids,
             channel_log: cx.new(|cx| ChannelLog::new(&chat, log_focus.clone(), cx)),
             combined_log: cx.new(|cx| CombinedLog::new(&chat, cx)),
             member_list: cx.new(|cx| member_list::MemberList::new(&chat, cx)),
@@ -2452,6 +2467,11 @@ impl ChatWindow {
 
     /// Drops UI state kept for conversations that no longer exist.
     fn forget_conversations(&mut self, removed: &[ConversationId], cx: &mut Context<Self>) {
+        self.conversation_ids.forget(removed);
+        self.forget_conversation_views(removed, cx);
+    }
+
+    fn forget_conversation_views(&mut self, removed: &[ConversationId], cx: &mut Context<Self>) {
         for id in removed {
             self.draft_input.update(cx, |draft, _| {
                 draft.forget(Selection::Channel(*id));
@@ -2652,7 +2672,21 @@ impl ChatWindow {
                 self.translate_dialog = None;
             }
         }
-        let removed = self.state.sync_networks(&networks);
+        let mut configured_ids = Vec::new();
+        for network in &networks {
+            for (name, id) in self.conversation_ids.configured_channels(
+                &self.state,
+                network.id,
+                network.channels.clone(),
+            ) {
+                if let Some(id) = id {
+                    configured_ids.push((network.id, name, id));
+                }
+            }
+        }
+        let removed = self
+            .state
+            .sync_networks_with_ids(&networks, &configured_ids);
         self.restore_channel_orders();
         self.forget_conversations(&removed, cx);
         self.ensure_inputs(cx);
@@ -2808,8 +2842,15 @@ impl ChatWindow {
         self.nick_prompts.retain(|prompt| prompt.network != network);
         self.credential_prompts
             .retain(|prompt| prompt.network != network);
-        let removed = self.state.reset_network(network, config.channels.clone());
-        self.forget_conversations(&removed, cx);
+        let channels = self.conversation_ids.configured_channels(
+            &self.state,
+            network,
+            config.channels.clone(),
+        );
+        let kept: Vec<_> = channels.iter().filter_map(|(_, id)| *id).collect();
+        let removed = self.state.reset_network_with_ids(network, channels);
+        self.conversation_ids.forget_except(&removed, &kept);
+        self.forget_conversation_views(&removed, cx);
         self.channel_log.update(cx, |log, _| {
             log.lists.remove(&Selection::Server(network));
         });
@@ -3797,6 +3838,8 @@ impl ChatWindow {
                         self.state.name_rule(menu.network),
                         &sender,
                     );
+                    self.conversation_ids
+                        .peer(&mut self.state, menu.network, &sender);
                     for effect in self.state.dispatch(Command::OpenPrivate {
                         network: menu.network,
                         peer_key: &key,
