@@ -13,7 +13,9 @@ use std::{
     time::SystemTime,
 };
 
-use cayenchat_model::{ConversationId, Member, NetworkId, Provenance, names::NameRule};
+use cayenchat_model::{
+    ConversationId, ConversationKind, Member, NetworkId, Provenance, names::NameRule,
+};
 
 use crate::{
     AppState, Command, ConnectionStatus, Kind, MessageMeta, Missing, Selection, Unread,
@@ -39,6 +41,13 @@ pub enum Event {
     SystemNotice(String),
     /// How the network compares names from now on.
     NameRule(NameRule),
+    /// The adapter's identity for a conversation, before an event refers to
+    /// it. Every subscriber applies this same ID instead of allocating locally.
+    ConversationIdentified {
+        id: ConversationId,
+        name: String,
+        kind: ConversationKind,
+    },
     /// The transport is up and the sign-in starts, comparing names by
     /// `name_rule` until the server says otherwise.
     SigningIn {
@@ -164,6 +173,18 @@ pub enum Event {
     HistoryEnded {
         name: String,
         channel: bool,
+        gap_note: Option<String>,
+    },
+    /// A history line resolved by the adapter to the conversation that
+    /// started the request. `request` identifies an older-page request.
+    ConversationHistoryLine {
+        conversation: ConversationId,
+        request: Option<u64>,
+        line: Box<TimelineLine>,
+    },
+    /// Completion of a history request, pinned to its original conversation.
+    ConversationHistoryEnded {
+        conversation: ConversationId,
         gap_note: Option<String>,
     },
     HistoryAvailable(bool),
@@ -477,6 +498,14 @@ impl AppState {
             Event::ServerNotice(line) => self.append_server_message(network, line),
             Event::SystemNotice(line) => self.append_system_message(network, line),
             Event::NameRule(rule) => self.set_name_rule(network, rule),
+            Event::ConversationIdentified { id, name, kind } => match kind {
+                ConversationKind::Channel => {
+                    self.ensure_channel_with_id(network, &name, id);
+                }
+                ConversationKind::Private { peer_key } => {
+                    self.private_conversation_with_id(network, &peer_key, &name, id);
+                }
+            },
             Event::SigningIn { name_rule, line } => {
                 self.set_name_rule(network, name_rule);
                 self.set_status(network, ConnectionStatus::SigningIn);
@@ -720,6 +749,18 @@ impl AppState {
                     }
                 }
             }
+            Event::ConversationHistoryLine {
+                conversation,
+                request,
+                line,
+            } => {
+                if self.conversation(conversation).is_some() {
+                    match request {
+                        Some(request) => self.push_older_history_line(conversation, request, *line),
+                        None => self.push_history_line(conversation, *line),
+                    };
+                }
+            }
             Event::HistoryEnded {
                 name,
                 channel,
@@ -727,6 +768,14 @@ impl AppState {
             } => {
                 if let Some(id) = self.history_target(network, &name, channel) {
                     self.finish_history_for(id, gap_note);
+                }
+            }
+            Event::ConversationHistoryEnded {
+                conversation,
+                gap_note,
+            } => {
+                if self.conversation(conversation).is_some() {
+                    self.finish_history_for(conversation, gap_note);
                 }
             }
             Event::HistoryAvailable(available) => self.set_history_paging(network, available),

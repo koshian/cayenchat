@@ -5562,7 +5562,16 @@ impl ChatWindow {
             {
                 Err(self.i18n.text(Key::WaitRegistration))
             } else if text.starts_with('/') {
-                connection.send_command(text, selected.map(|channel| channel.name.as_str()))
+                let implicit_peer_target = selected.is_some_and(|channel| {
+                    channel.is_private()
+                        && !self.state.private_is_routable(channel.id)
+                        && command_uses_selected_peer(text)
+                });
+                if implicit_peer_target {
+                    Err(self.i18n.text(Key::SelectChannel))
+                } else {
+                    connection.send_command(text, selected.map(|channel| channel.name.as_str()))
+                }
             } else {
                 match self
                     .state
@@ -8683,6 +8692,35 @@ fn main() {
                 }
             }
         });
+}
+
+fn command_uses_selected_peer(line: &str) -> bool {
+    let body = line.strip_prefix('/').unwrap_or_default().trim_start();
+    let mut parts = body.splitn(2, char::is_whitespace);
+    let verb = parts.next().unwrap_or_default().to_ascii_uppercase();
+    let rest = parts.next().unwrap_or_default().trim_start();
+    match verb.as_str() {
+        "ME" => true,
+        "MSG" | "PRIVMSG" | "NOTICE" => {
+            rest.starts_with(':') || rest.split_whitespace().count() < 2
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod selected_peer_command_tests {
+    use super::command_uses_selected_peer;
+
+    #[test]
+    fn distinguishes_implicit_peer_commands_from_explicit_targets() {
+        for command in ["/me waves", "/msg :hello", "/msg hello", "/notice :hello"] {
+            assert!(command_uses_selected_peer(command), "{command}");
+        }
+        for command in ["/msg carol hello", "/notice carol hello", "/join #room"] {
+            assert!(!command_uses_selected_peer(command), "{command}");
+        }
+    }
 }
 
 #[cfg(test)]

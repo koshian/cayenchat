@@ -488,6 +488,9 @@ fn channels_are_found_under_irc_case_mapping() {
 fn a_changed_name_rule_keeps_distinct_channels_apart() {
     let mut state = two_networks();
     state.set_name_rule(NetworkId(1), ASCII);
+    let peer = state
+        .private_conversation(NetworkId(1), "bob[", "Bob[", Missing::Create)
+        .unwrap();
     state.joined_channel(NetworkId(1), "#foo[1]");
     state.joined_channel(NetworkId(1), "#foo{1}");
     state.joined_channel(NetworkId(2), "#foo[1]");
@@ -520,6 +523,17 @@ fn a_changed_name_rule_keeps_distinct_channels_apart() {
     assert_eq!((messages(square), messages(curly)), (0, 1));
 
     // A rule that pairs brackets merges those, but not `~` and `^`.
+    state.set_name_rule(NetworkId(1), BRACKETS);
+    assert_eq!(
+        state.private_id(NetworkId(1), &BRACKETS.fold("bob[")),
+        Some(peer)
+    );
+    state.set_name_rule(NetworkId(1), ASCII);
+    assert_eq!(
+        state.private_id(NetworkId(1), &ASCII.fold("bob[")),
+        Some(peer)
+    );
+    assert_eq!(state.private_id(NetworkId(1), "bob{"), None);
     state.set_name_rule(NetworkId(1), BRACKETS);
     assert_eq!(
         state.channel_id(NetworkId(1), "#foo[1]"),
@@ -1618,6 +1632,28 @@ fn renames_follow_the_peer_but_never_merge_conversations() {
     // conversation remains in the tree by its own ID without taking messages.
     assert_eq!(state.private_id(network, "bob"), Some(bob));
     assert_eq!(state.conversation(bob).unwrap().name, "bob");
+    assert!(state.private_is_routable(bob));
+    assert!(!state.private_is_routable(newcomer));
+    state.set_status(network, ConnectionStatus::Online);
+    state.dispatch(Command::SelectChannel(newcomer));
+    assert!(matches!(
+        state
+            .dispatch(Command::SendText {
+                text: "must not reach the renamed user",
+                notice: false,
+            })
+            .as_slice(),
+        [commands::Effect::Refused(commands::Refusal::NoChannel)]
+    ));
+    state.dispatch(Command::SelectChannel(bob));
+    assert!(matches!(
+        state.dispatch(Command::SendText {
+            text: "reaches the renamed user",
+            notice: false,
+        })
+        .as_slice(),
+        [commands::Effect::SendMessage { target, private: true, .. }] if target == "bob"
+    ));
     // Unknown users change nothing; a case-only change keeps the key.
     assert_eq!(state.rename_private(network, "carol", "dave", "dave"), None);
     assert_eq!(

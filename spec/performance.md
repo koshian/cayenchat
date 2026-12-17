@@ -1711,6 +1711,19 @@ channel switching remain within the same range. This measures the Desktop
 adapter path with 10 channels × 2,000 lines; it does not measure a WebUI
 subscriber or macOS/Windows.
 
+Review rework comparison against the branch runs above, using the same release
+test and machine. Three current runs, in µs:
+
+| Build | Event batch, 256 inputs | Typing | Channel switch |
+| --- | ---: | ---: | ---: |
+| Before rework | 1,705 / 1,732 / 1,721 | 254 / 255 / 249 | 1,690 / 1,710 / 1,695 |
+| After rework | 1,727 / 1,725 / 1,717 | 247 / 243 / 243 | 1,702 / 1,695 / 1,649 |
+
+The event-batch medians are 1,721 and 1,725 µs, with overlapping run ranges.
+Typing and channel switching are also within the earlier variation. The new
+adapter event dispatch and routing checks show no measurable change in these
+paths.
+
 ## GPUI 0.3 migration, PR 1 (2026-11-19, #1081)
 
 Release build, headless `perf_baseline_short_urls` (`cargo test --release

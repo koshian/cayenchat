@@ -645,3 +645,79 @@ fn history_goes_to_its_conversation_and_stays_quiet() {
     assert_eq!(state.conversation(carol).unwrap().messages.len(), 1);
     assert!(!state.is_unread(carol));
 }
+
+#[test]
+fn history_response_stays_with_its_id_after_a_private_rename_collision() {
+    let mut state = state();
+    let renamed = ConversationId(40);
+    let old_bob = ConversationId(41);
+    apply(
+        &mut state,
+        Event::ConversationIdentified {
+            id: renamed,
+            name: "alice".into(),
+            kind: ConversationKind::Private {
+                peer_key: "alice".into(),
+            },
+        },
+    );
+    apply(
+        &mut state,
+        Event::HistoryRequested {
+            name: "alice".into(),
+            channel: false,
+            resumed: false,
+        },
+    );
+    apply(
+        &mut state,
+        Event::ConversationIdentified {
+            id: old_bob,
+            name: "bob".into(),
+            kind: ConversationKind::Private {
+                peer_key: "bob".into(),
+            },
+        },
+    );
+    apply(
+        &mut state,
+        Event::UserNickChanged {
+            from: "alice".into(),
+            to: "bob".into(),
+            line: "alice is now known as bob".into(),
+        },
+    );
+
+    apply(
+        &mut state,
+        Event::ConversationHistoryLine {
+            conversation: renamed,
+            request: None,
+            line: Box::new(TimelineLine {
+                sender: "alice".into(),
+                text: "requested before the rename".into(),
+                notice: false,
+                action: false,
+                attention: false,
+                meta: MessageMeta::with_provenance(Provenance::Replayed),
+            }),
+        },
+    );
+    apply(
+        &mut state,
+        Event::ConversationHistoryEnded {
+            conversation: renamed,
+            gap_note: None,
+        },
+    );
+
+    assert!(
+        state
+            .conversation(renamed)
+            .unwrap()
+            .messages
+            .iter()
+            .any(|message| message.text == "requested before the rename")
+    );
+    assert!(state.conversation(old_bob).unwrap().messages.is_empty());
+}

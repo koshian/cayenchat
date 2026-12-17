@@ -35,6 +35,8 @@ Desktop はプロセス内で、WebUI は通信層越しに同じ Rust の型と
   どの経路でも同じ照合処理を使う。最初の発言より前に ID を決められる。
   名前比較規則、ネットワーク、会話種別、相手の改名を扱うのは Adapter の責務とする。
   表示名の一致だけで別の相手の履歴を統合しない。
+  Adapter は `ConversationIdentified` を使って決定した ID と会話を各受け手に伝え、
+  受け手は到着順から ID を採番しない。
 - DM の相手が改名し、その新しい名前に別の既存 DM がある場合は、両方の履歴と ID を
   保持する。改名した相手の現在の宛先は、改名前からその相手に結び付いている ID で
   解決する。以前その名前で話していた相手の履歴には新しい発言を追加しない。例えば
@@ -94,9 +96,10 @@ Desktop はプロセス内で、WebUI は通信層越しに同じ Rust の型と
 | `Joined`, `Parted`, `JoinRefusedQuietly`, `Topic` | 参加状態、トピックと変更、要求結果を区別する。選択の移動やエラーの見せ方は要求元が決める。 |
 | `Members`, `MemberJoined`, `MemberLeft`, `MemberRenamed`, `MemberRole`, `NickChanged`, `UserNickChanged`, `UserQuit` | 一覧と変更を区別する。プロトコルの名前照合や役割の解釈は Adapter で行う。 |
 | `ChannelMessage`, `PrivateMessage`, `OwnPrivateMessage`, `ChannelActivity` | 会話 ID、発言者、内容または出来事を伝える。ログ保存設定で事実を変えない。翻訳と注目表示は各 UI が決め、OS 通知はホストが一度だけ判断・実行する。 |
-| `HistoryRequested`, `HistoryLine`, `HistoryEnded`, `HistoryAvailable`, `OlderHistoryEnded` | 会話単位の履歴と取得結果を伝える。上流の履歴取得能力とホストの保持範囲は別に扱う。 |
+| `HistoryRequested`, `HistoryLine`, `HistoryEnded`, `ConversationHistoryLine`, `ConversationHistoryEnded`, `HistoryAvailable`, `OlderHistoryEnded` | 会話単位の履歴と取得結果を伝える。Adapter は応答を要求開始時の会話 ID に解決し、削除後に名前から会話を再作成しない。上流の履歴取得能力とホストの保持範囲は別に扱う。 |
 | `OutgoingAccepted`, `OutgoingConfirmed`, `OutgoingFailed` | 送信要求と行の対応をホストで管理し、確定・失敗は同じ行に反映する。 |
 | `NameRule`, `ChannelModes`, `Avatar`, `PeerAvatar`, `AvatarMoved`, `AvatarsReset` | 名前比較、モードの解釈、アバター取得元の優先順位は内部で解決する。公開するのは必要な表示値に限る。 |
+| `ConversationIdentified` | Adapter が確定した会話 ID と種別、名前を各受け手に適用する。 |
 | `Diagnostic`, `ServerNotice`, `SystemNotice`, `UserAccount`, `UserAccountForgotten` | 診断、通信記録、アカウント情報はホストに残す。公開対象の通知だけを明示して選ぶ。 |
 
 共通の意味を持つものには既存の型を使う。固有情報が必要になったときは

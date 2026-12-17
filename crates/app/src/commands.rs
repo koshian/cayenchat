@@ -259,6 +259,9 @@ impl AppState {
         if !self.is_active_channel(conversation.id) {
             return Effect::Refused(Refusal::NotJoined);
         }
+        if conversation.is_private() && !self.private_is_routable(conversation.id) {
+            return Effect::Refused(Refusal::NoChannel);
+        }
         Effect::SendMessage {
             network: conversation.network,
             target: conversation.name.clone(),

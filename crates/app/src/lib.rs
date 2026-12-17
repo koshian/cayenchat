@@ -145,6 +145,10 @@ pub struct AppState {
     /// The current protocol peer name to private conversation, including a
     /// rename that collides with a retained history-only conversation.
     private_routes: HashMap<NetworkId, HashMap<String, ConversationId>>,
+    // The current, un-folded nickname for each routable private conversation.
+    // Keeping it lets a server change CASEMAPPING without trying to fold an
+    // already folded key a second time.
+    private_route_names: HashMap<ConversationId, String>,
     name_rules: HashMap<NetworkId, NameRule>,
     selected: Selection,
     previous_channel: Option<ConversationId>,
@@ -342,6 +346,7 @@ impl AppState {
             conversations: Vec::new(),
             channel_ids: HashMap::new(),
             private_routes: HashMap::new(),
+            private_route_names: HashMap::new(),
             name_rules: HashMap::new(),
             selected: networks
                 .first()
@@ -543,6 +548,8 @@ impl AppState {
             .retain(|channel| channel.network != network);
         self.channel_ids.retain(|(owner, _), _| *owner != network);
         self.private_routes.remove(&network);
+        self.private_route_names
+            .retain(|id, _| !removed.contains(id));
         self.attention.retain(|(id, _)| !removed.contains(id));
         for id in &removed {
             self.duplicates.remove(id);
@@ -918,19 +925,20 @@ impl AppState {
             self.avatars.remove_network(network);
         }
         self.name_rules.insert(network, rule);
-        let mut private_routes = HashMap::new();
-        for (owner, routes) in self.private_routes.drain() {
-            let destination = private_routes.entry(owner).or_insert_with(HashMap::new);
-            for (peer, id) in routes {
-                let peer = if owner == network {
-                    rule.fold(&peer)
-                } else {
-                    peer
-                };
-                destination.entry(peer).or_insert(id);
-            }
+        let route_names: Vec<_> = self
+            .private_route_names
+            .iter()
+            .filter_map(|(id, name)| {
+                self.conversation(*id)
+                    .filter(|conversation| conversation.network == network)
+                    .map(|conversation| (*id, conversation.network, name.clone()))
+            })
+            .collect();
+        let routes = self.private_routes.entry(network).or_default();
+        routes.clear();
+        for (id, _, name) in route_names {
+            routes.insert(rule.fold(&name), id);
         }
-        self.private_routes = private_routes;
         self.channel_ids.retain(|(owner, _), _| *owner != network);
         for conversation in &self.conversations {
             if conversation.network == network && conversation.kind == ConversationKind::Channel {
@@ -953,6 +961,14 @@ impl AppState {
         self.private_routes.get(&network)?.get(peer_key).copied()
     }
 
+    /// Whether this private conversation still resolves to a current IRC
+    /// peer. A history-only row can share its display name with another peer.
+    pub fn private_is_routable(&self, id: ConversationId) -> bool {
+        self.private_routes
+            .values()
+            .any(|routes| routes.values().any(|route| *route == id))
+    }
+
     /// The private conversation with `peer_key` on `network`, named `name`
     /// (the peer's current display name). It is created when `missing` is
     /// [`Missing::Create`] and the network has room; `None` means the caller keeps the
@@ -971,6 +987,7 @@ impl AppState {
             {
                 self.changed_conversation(position).name = name.to_owned();
             }
+            self.private_route_names.insert(id, name.to_owned());
             return Some(id);
         }
         if missing == Missing::Ignore
@@ -990,6 +1007,11 @@ impl AppState {
             },
             name,
         )?;
+        self.private_route_names.insert(id, name.to_owned());
+        self.private_routes
+            .entry(network)
+            .or_default()
+            .insert(peer_key.to_owned(), id);
         if self.status(network) == Some(&ConnectionStatus::Online) {
             self.active_channels.insert(id);
         }
@@ -1027,6 +1049,10 @@ impl AppState {
                 .entry(network)
                 .or_default()
                 .insert(peer_key.to_owned(), id);
+            if let Some(conversation) = self.conversation(id) {
+                self.private_route_names
+                    .insert(id, conversation.name.clone());
+            }
             return Some(id);
         }
         if let Some(existing) = self.private_id(network, peer_key) {
@@ -1054,6 +1080,7 @@ impl AppState {
             name,
             id,
         )?;
+        self.private_route_names.insert(id, name.to_owned());
         if self.status(network) == Some(&ConnectionStatus::Online) {
             self.active_channels.insert(id);
         }
@@ -1078,6 +1105,8 @@ impl AppState {
             let routes = self.private_routes.entry(network).or_default();
             routes.remove(from_key);
             routes.insert(to_key.to_owned(), id);
+            self.private_route_names.remove(&other);
+            self.private_route_names.insert(id, to_name.to_owned());
             if let Some(position) = self.conversation_position(id) {
                 self.changed_conversation(position).name = to_name.to_owned();
             }
@@ -1087,6 +1116,7 @@ impl AppState {
         let routes = self.private_routes.entry(network).or_default();
         routes.remove(from_key);
         routes.insert(to_key.to_owned(), id);
+        self.private_route_names.insert(id, to_name.to_owned());
         let conversation = self.changed_conversation(position);
         conversation.kind = ConversationKind::Private {
             peer_key: to_key.to_owned(),
@@ -1144,6 +1174,7 @@ impl AppState {
                 self.private_routes.remove(&network);
             }
         }
+        self.private_route_names.remove(&id);
         self.duplicates.remove(&id);
         self.pending_history.remove(&id);
         self.history_blocks.remove(&id);

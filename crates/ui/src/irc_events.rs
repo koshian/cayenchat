@@ -10,9 +10,8 @@ use cayenchat_app::events::{
 };
 
 use super::*;
-#[cfg(test)]
 use cayenchat_model::ConversationKind;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Host-owned IRC conversation identities. One instance covers every IRC
 /// network in the window, so discovery order on one network cannot collide
@@ -22,6 +21,8 @@ pub(crate) struct ConversationIds {
     channels: HashMap<(NetworkId, String), ConversationId>,
     configured: HashMap<(NetworkId, String), ConversationId>,
     peers: HashMap<(NetworkId, String), ConversationId>,
+    pending_history: HashMap<(NetworkId, bool, String), ConversationId>,
+    announced: HashSet<ConversationId>,
 }
 
 impl ConversationIds {
@@ -31,6 +32,8 @@ impl ConversationIds {
             channels: HashMap::new(),
             configured: HashMap::new(),
             peers: HashMap::new(),
+            pending_history: HashMap::new(),
+            announced: HashSet::new(),
         }
     }
 
@@ -41,6 +44,12 @@ impl ConversationIds {
             channels: HashMap::new(),
             configured: HashMap::new(),
             peers: HashMap::new(),
+            pending_history: HashMap::new(),
+            announced: state
+                .conversations()
+                .iter()
+                .map(|conversation| conversation.id)
+                .collect(),
         };
         for conversation in state.conversations() {
             match &conversation.kind {
@@ -127,7 +136,6 @@ impl ConversationIds {
                     .configured
                     .get(&(network, name.clone()))
                     .copied()
-                    .or_else(|| self.channels.get(&(network, key.clone())).copied())
                     .or_else(|| state.channel_id(network, &name))
                     .unwrap_or_else(|| self.allocate(state));
                 self.channels.insert((network, key), id);
@@ -174,9 +182,70 @@ impl ConversationIds {
         self.channels.retain(|_, id| !forget(id));
         self.configured.retain(|_, id| !forget(id));
         self.peers.retain(|_, id| !forget(id));
+        self.pending_history.retain(|_, id| !forget(id));
+        self.announced.retain(|id| !forget(id));
     }
 
-    fn prepare_event(&mut self, state: &mut AppState, network: NetworkId, event: &app::Event) {
+    fn reindex(
+        &mut self,
+        state: &AppState,
+        network: NetworkId,
+        rule: cayenchat_model::names::NameRule,
+    ) {
+        self.channels.retain(|(owner, _), _| *owner != network);
+        for conversation in state.conversations() {
+            if conversation.network == network && conversation.kind == ConversationKind::Channel {
+                self.channels
+                    .entry((network, rule.fold(&conversation.name)))
+                    .or_insert(conversation.id);
+            }
+        }
+        for ((owner, name), id) in &self.configured {
+            if *owner == network {
+                self.channels
+                    .entry((network, rule.fold(name)))
+                    .or_insert(*id);
+            }
+        }
+        let peers: Vec<_> = self
+            .peers
+            .iter()
+            .filter_map(|((owner, _), id)| {
+                (*owner == network)
+                    .then(|| state.conversation(*id))
+                    .flatten()
+                    .filter(|conversation| conversation.is_private())
+                    .map(|conversation| ((network, rule.fold(&conversation.name)), *id))
+            })
+            .collect();
+        self.peers.retain(|(owner, _), _| *owner != network);
+        for (key, id) in peers {
+            self.peers.entry(key).or_insert(id);
+        }
+    }
+
+    fn pending_history_key(
+        &self,
+        state: &AppState,
+        network: NetworkId,
+        channel: bool,
+        name: &str,
+    ) -> Option<(NetworkId, bool, String)> {
+        let rule = state.name_rule(network);
+        self.pending_history
+            .keys()
+            .find(|(owner, is_channel, candidate)| {
+                *owner == network && *is_channel == channel && rule.same(candidate, name)
+            })
+            .cloned()
+    }
+
+    fn prepare_event(
+        &mut self,
+        state: &mut AppState,
+        network: NetworkId,
+        event: &app::Event,
+    ) -> bool {
         match event {
             app::Event::Joined { channel, .. } => {
                 self.channel(state, network, channel);
@@ -226,7 +295,21 @@ impl ConversationIds {
                 channel: false,
                 resumed: false,
             } => {
-                self.peer(state, network, name);
+                if let Some(id) = self.peer(state, network, name) {
+                    self.pending_history
+                        .insert((network, false, name.clone()), id);
+                }
+            }
+            app::Event::HistoryRequested { name, channel, .. } => {
+                let id = if *channel {
+                    self.channel(state, network, name)
+                } else {
+                    self.peer(state, network, name)
+                };
+                if let Some(id) = id {
+                    self.pending_history
+                        .insert((network, *channel, name.clone()), id);
+                }
             }
             app::Event::UserNickChanged { from, to, .. } => {
                 let key = state.name_rule(network).fold(from);
@@ -248,26 +331,79 @@ impl ConversationIds {
             } => {
                 self.peer(state, network, target);
             }
-            app::Event::HistoryRequested {
+            app::Event::HistoryLine {
                 name,
-                channel: true,
+                channel,
+                request: Some(_),
+                ..
+            } => {
+                if *channel && state.channel_id(network, name).is_none() {
+                    return false;
+                }
+            }
+            app::Event::HistoryLine {
+                name,
+                channel,
+                request: None,
                 ..
             }
-            | app::Event::HistoryLine {
-                name,
-                channel: true,
-                ..
+            | app::Event::HistoryEnded { name, channel, .. } => {
+                let Some(history_key) = self.pending_history_key(state, network, *channel, name)
+                else {
+                    return false;
+                };
+                let Some(id) = self.pending_history.get(&history_key).copied() else {
+                    return false;
+                };
+                if state.conversation(id).is_none() {
+                    self.pending_history.retain(|_, pending| *pending != id);
+                    return false;
+                }
             }
-            | app::Event::HistoryEnded {
-                name,
-                channel: true,
-                ..
-            }
-            | app::Event::OlderHistoryEnded { channel: name, .. } => {
-                self.channel(state, network, name);
+            app::Event::OlderHistoryEnded { channel: name, .. }
+                if state.channel_id(network, name).is_none() =>
+            {
+                return false;
             }
             _ => {}
         }
+        true
+    }
+
+    fn identified_event(
+        &mut self,
+        state: &AppState,
+        network: NetworkId,
+        event: &app::Event,
+    ) -> Option<app::Event> {
+        let (channel, name) = match event {
+            app::Event::Joined { channel, .. } => (true, channel.as_str()),
+            app::Event::HistoryRequested { name, channel, .. } => (*channel, name.as_str()),
+            app::Event::PrivateMessage(message) if !message.kind.is_notice() => {
+                (false, message.sender.as_str())
+            }
+            app::Event::OwnPrivateMessage { target, .. } => (false, target.as_str()),
+            app::Event::OutgoingAccepted {
+                target,
+                place: Place::Private,
+                ..
+            } => (false, target.as_str()),
+            _ => return None,
+        };
+        let id = if channel {
+            state.channel_id(network, name)?
+        } else {
+            state.private_id(network, &state.name_rule(network).fold(name))?
+        };
+        if !self.announced.insert(id) {
+            return None;
+        }
+        let conversation = state.conversation(id)?;
+        Some(app::Event::ConversationIdentified {
+            id,
+            name: conversation.name.clone(),
+            kind: conversation.kind.clone(),
+        })
     }
 }
 
@@ -404,13 +540,90 @@ impl ChatWindow {
 
     /// Applies an event to the application state and does what it asks for.
     pub(crate) fn apply_event(&mut self, network: NetworkId, event: app::Event, cx: &mut App) {
-        self.conversation_ids
-            .prepare_event(&mut self.state, network, &event);
+        if let app::Event::NameRule(rule) = &event {
+            let rule = *rule;
+            self.conversation_ids.reindex(&self.state, network, rule);
+            self.apply_prepared_event(network, app::Event::NameRule(rule), cx);
+            return;
+        }
+        self.apply_prepared_event(network, event, cx);
+    }
+
+    fn apply_prepared_event(&mut self, network: NetworkId, event: app::Event, cx: &mut App) {
+        if !self
+            .conversation_ids
+            .prepare_event(&mut self.state, network, &event)
+        {
+            return;
+        }
         let context = EventContext {
             notifications: &self.notification_rules,
             window_active: self.window_active,
         };
+        if let Some(identified) =
+            self.conversation_ids
+                .identified_event(&self.state, network, &event)
+        {
+            self.state.apply(network, identified, &context);
+        }
+        let history_key = match &event {
+            app::Event::HistoryEnded { name, channel, .. } => self
+                .conversation_ids
+                .pending_history_key(&self.state, network, *channel, name),
+            _ => None,
+        };
+        let event = match event {
+            app::Event::HistoryLine {
+                name,
+                channel,
+                request,
+                line,
+            } => {
+                let key =
+                    self.conversation_ids
+                        .pending_history_key(&self.state, network, channel, &name);
+                let conversation = if request.is_some() && channel {
+                    self.state.channel_id(network, &name)
+                } else {
+                    key.as_ref()
+                        .and_then(|key| self.conversation_ids.pending_history.get(key))
+                        .copied()
+                };
+                let Some(conversation) = conversation else {
+                    return;
+                };
+                app::Event::ConversationHistoryLine {
+                    conversation,
+                    request,
+                    line,
+                }
+            }
+            app::Event::HistoryEnded {
+                name,
+                channel,
+                gap_note,
+            } => {
+                let key =
+                    self.conversation_ids
+                        .pending_history_key(&self.state, network, channel, &name);
+                let Some(conversation) = key
+                    .as_ref()
+                    .and_then(|key| self.conversation_ids.pending_history.get(key))
+                    .copied()
+                else {
+                    return;
+                };
+                app::Event::ConversationHistoryEnded {
+                    conversation,
+                    gap_note,
+                }
+            }
+            event => event,
+        };
         let effects = self.state.apply(network, event, &context);
+        if let Some(key) = history_key {
+            self.conversation_ids.pending_history.remove(&key);
+        }
         for effect in effects {
             self.run_effect(network, effect, cx);
         }
@@ -1222,7 +1435,66 @@ mod conversation_id_tests {
                 resumed: false,
             },
         );
-        assert!(state.channel_id(NetworkId(2), "#past").is_some());
+        let past = state.channel_id(NetworkId(2), "#past").unwrap();
+        assert!(ids.prepare_event(
+            &mut state,
+            NetworkId(2),
+            &app::Event::HistoryEnded {
+                name: "#past".into(),
+                channel: true,
+                gap_note: None,
+            },
+        ));
+        state.remove_channel(past);
+        ids.forget(&[past]);
+        assert!(!ids.prepare_event(
+            &mut state,
+            NetworkId(2),
+            &app::Event::HistoryEnded {
+                name: "#past".into(),
+                channel: true,
+                gap_note: None,
+            },
+        ));
+        assert_eq!(state.channel_id(NetworkId(2), "#past"), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn changing_case_mapping_rebuilds_adapter_keys_from_original_names() {
+        let mut state = AppState::with_networks(vec![NetworkConfig {
+            id: NetworkId(4),
+            name: "mapping.example".into(),
+            channels: Vec::new(),
+            name_rule: NameRule::ascii_caseless(&[('[', '{'), (']', '}'), ('\\', '|')]),
+        }]);
+        let mut ids = ConversationIds::empty();
+        let square = ids.channel(&mut state, NetworkId(4), "#Room[").unwrap();
+        assert!(ids.prepare_event(
+            &mut state,
+            NetworkId(4),
+            &app::Event::HistoryRequested {
+                name: "#Room[".into(),
+                channel: true,
+                resumed: false,
+            },
+        ));
+        state.set_name_rule(NetworkId(4), NameRule::ascii_caseless(&[]));
+        ids.reindex(&state, NetworkId(4), NameRule::ascii_caseless(&[]));
+        let curly = ids.channel(&mut state, NetworkId(4), "#Room{").unwrap();
+        assert_ne!(square, curly);
+        assert_eq!(
+            ids.channel(&mut state, NetworkId(4), "#room["),
+            Some(square)
+        );
+        assert!(ids.prepare_event(
+            &mut state,
+            NetworkId(4),
+            &app::Event::HistoryEnded {
+                name: "#room[".into(),
+                channel: true,
+                gap_note: None,
+            },
+        ));
     }
 
     #[::core::prelude::v1::test]
@@ -1257,6 +1529,35 @@ mod conversation_id_tests {
             reverse.channel_id(first.id, "#b")
         );
         assert_ne!(a, b);
+    }
+
+    #[::core::prelude::v1::test]
+    fn adapter_identity_event_applies_the_same_id_to_independent_subscribers() {
+        let config = NetworkConfig {
+            id: NetworkId(9),
+            name: "shared.example".into(),
+            channels: Vec::new(),
+            name_rule: NameRule::EXACT,
+        };
+        let mut adapter_state = AppState::with_networks(vec![config.clone()]);
+        let mut ids = ConversationIds::empty();
+        let assigned = ids.channel(&mut adapter_state, config.id, "#room").unwrap();
+        let event = app::Event::ConversationIdentified {
+            id: assigned,
+            name: "#room".into(),
+            kind: ConversationKind::Channel,
+        };
+        let mut first = AppState::with_networks(vec![config.clone()]);
+        let mut second = AppState::with_networks(vec![config]);
+        let notifications = cayenchat_app::notifications::NotificationRules::default();
+        let context = EventContext {
+            notifications: &notifications,
+            window_active: false,
+        };
+        first.apply(NetworkId(9), event.clone(), &context);
+        second.apply(NetworkId(9), event, &context);
+        assert_eq!(first.channel_id(NetworkId(9), "#room"), Some(assigned));
+        assert_eq!(second.channel_id(NetworkId(9), "#room"), Some(assigned));
     }
 
     #[::core::prelude::v1::test]
@@ -1306,5 +1607,7 @@ mod conversation_id_tests {
         assert_ne!(alice, old_bob);
         assert_eq!(state.private_id(NetworkId(1), "bob"), Some(alice));
         assert_eq!(state.conversation(old_bob).unwrap().name, "bob");
+        assert!(state.private_is_routable(alice));
+        assert!(!state.private_is_routable(old_bob));
     }
 }
