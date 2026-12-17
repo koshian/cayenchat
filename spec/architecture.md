@@ -23,7 +23,7 @@ The exact crate boundaries may evolve as implementation experience accumulates.
 ### License boundary (D042)
 
 The GPUI-free crates (`model`, `irc-core`, `storage`, `media`, `upload`, `translate`,
-`cayenslated`, `app`) are MPL-2.0; `ui`, `ui-common`, `translate-ui` and
+`translate-cli`, `cayenslated`, `app`) are MPL-2.0; `ui`, `ui-common`, `translate-ui` and
 `webui` are GPL-3.0-only. Each
 crate states its own
 `license` in `Cargo.toml` and core crates carry a `LICENSE` notice in their
@@ -404,13 +404,21 @@ its own text inputs and key controls while using the same shared server
 settings section. Shared settings presentation state and views must not depend
 on `storage`, IRC, chat UI, upload or credentials. A host supplies settings
 snapshots and handles model file operations, persistence and API-key access.
+`translate-cli` contains only argument parsing, bounded standard input/output,
+and terminal-safe output. It depends on `model` and `translate`; each host
+supplies language defaults, translation, help text and panel behavior, as well
+as settings and credentials. In particular it does not depend on `storage`,
+IRC, chat UI or upload.
 The `ipc` module is the local door for other programs of the same user (#1179,
 D102): a Unix socket or Windows named pipe reachable by the owner only, one
 request and one answer per connection, a `Handler` trait that the `ui` crate
 implements (`translate_ipc.rs`, which hands each command to the chat window
-and answers from the same `Translator`). `cli.rs` is `cayenchat translate` /
-`cayenslate`, which starts no GUI: it translates through the daemon or the
-external server itself and uses that door for `--panel`; `cli_link.rs` makes the
+and answers from the same `Translator`). `translate-cli` is the shared
+`cayenchat translate` / `cayenslate` command library. CayenChat's `cli.rs`
+adapter supplies its help, settings, credential lookup, translator and panel
+IPC operation; the library starts no GUI and depends on neither chat UI nor
+storage. It translates through the daemon or external server and delegates
+`--panel` to the host; `cli_link.rs` makes the
 macOS `cayenslate` link. `copy_helper.rs` (with `copy_helper/macos.rs` and
 `copy_helper/windows.rs`) is `cayenchat copy-helper`, the clipboard watcher the
 app starts as a child process (#1179, D102): the clipboard of each system is a
@@ -534,6 +542,14 @@ back through normal dispatch. Render the preedit text and highlight the target
 segment reported by the input system. When there is no target segment, show
 the reported caret position when available. Do not infer the segment or
 caret from the key pressed.
+
+On X11, XIM supplies both feedback ranges and a caret in `PreeditDraw`. Keep
+the feedback range when it identifies a target; otherwise pass a nonnegative
+caret within the preedit's character count as a collapsed selection through
+the existing UTF-16 input-handler path. An XIM provider may report a synthetic
+caret: IBus 1.5.32's XIM bridge reports the preedit length rather than its
+internal caret, so consuming that value does not fix caret movement for that
+provider. Do not infer movement from key events or apply a second editor move.
 
 When checking a conversion regression, compare the same input sequence in
 another editor using the same IME and keymap. Check both segment movement
