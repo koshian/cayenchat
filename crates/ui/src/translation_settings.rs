@@ -48,33 +48,10 @@ const CONSENT_FADE_MS: u64 = 150;
 /// boxed so that tests can stand in for one.
 type Install = Box<dyn FnOnce(&CancelToken) -> Result<(), DownloadError>>;
 
-/// What a model is doing.
-pub(crate) enum Model {
-    Idle,
-    Downloading {
-        progress: Progress,
-        cancel: CancelToken,
-    },
-    /// The last download failed; "download" tries again and continues from
-    /// what is there.
-    Failed(String),
-    /// The last removal failed. It is no failed download: the license may
-    /// never have been accepted, so a download asks as if idle.
-    RemovalFailed(String),
-}
-
-/// One model of the four: its file and what is being done to it. Each is
-/// independent, so a download, a failure or a removal of one never touches
-/// another (#1189).
-pub(crate) struct Entry {
-    pub(crate) state: Model,
-    installed: bool,
-    /// A partial file may be there (an interrupted or failed download).
-    partial: bool,
-    /// A removal waits for the model to be let go; pressing again adds
-    /// nothing.
-    removing: bool,
-}
+use cayenchat_translate_ui::settings::{
+    BackendChoice, ServerKeyStatus, ServerSettings, download_percent,
+};
+pub(crate) use cayenchat_translate_ui::settings::{ModelEntry as Entry, ModelState as Model};
 
 pub(crate) struct TranslationSettings {
     entries: [Entry; 4],
@@ -103,12 +80,8 @@ impl TranslationSettings {
     pub(crate) fn new() -> Self {
         let on_disk = models_on_disk();
         Self {
-            entries: ModelId::ALL.map(|model| Entry {
-                state: Model::Idle,
-                installed: on_disk.contains(&model),
-                partial: partial_model_on_disk(model),
-                removing: false,
-            }),
+            entries: ModelId::ALL
+                .map(|model| Entry::new(on_disk.contains(&model), partial_model_on_disk(model))),
             consent: None,
             consent_bounds: Rc::default(),
             consent_closing: None,
@@ -131,9 +104,7 @@ impl TranslationSettings {
 
     fn cancel_downloads(&self) {
         for entry in &self.entries {
-            if let Model::Downloading { cancel, .. } = &entry.state {
-                cancel.cancel();
-            }
+            entry.cancel_download();
         }
     }
 }
@@ -187,6 +158,18 @@ fn server_problem(settings: &cayenchat_storage::Experimental) -> Option<Key> {
             .is_empty()
             .then_some(Key::TranslationServerNotSetUp)
     })
+}
+
+fn server_settings(settings: &cayenchat_storage::Experimental) -> ServerSettings {
+    let key_url = crate::translation::key_url(settings);
+    ServerSettings {
+        url: settings.translation_server_url.clone(),
+        model: settings.translation_server_model.clone(),
+        key_for_current_url: key_url.as_deref() == Some(settings.translation_server_url.trim()),
+        key_for_other_url: key_url
+            .as_deref()
+            .is_some_and(|url| url != settings.translation_server_url.trim()),
+    }
 }
 
 /// What keeps the server address `url` from being used, if anything.
@@ -555,11 +538,15 @@ impl SettingsWindow {
         let i18n = &self.i18n;
         // What translates comes first: an external server needs no model and
         // no engine in this build (#1390).
+        let backend = match self.settings.values.experimental.translation_backend {
+            TranslationBackend::Local => BackendChoice::Local,
+            TranslationBackend::External => BackendChoice::External,
+        };
         let mut items = self.kit_table(
             crate::settings_items::EXPERIMENTAL_TRANSLATION_BACKEND,
             this,
         );
-        if self.settings.values.experimental.translation_backend == TranslationBackend::External {
+        if backend == BackendChoice::External {
             items.extend(self.translation_server_items(this));
             items.extend(self.use_items(this, false));
             #[cfg(target_os = "macos")]
@@ -734,14 +721,12 @@ impl SettingsWindow {
         // From the note: showing the row never reads the store (#642). And
         // from what was saved, as for the address above.
         let saved = &self.saved.experimental;
-        let key_url = crate::translation::key_url(saved);
-        let has_saved = key_url.is_some();
-        let state = match key_url {
-            None => Key::TranslationServerKeyNone,
-            Some(url) if url == saved.translation_server_url.trim() => {
-                Key::TranslationServerKeySaved
-            }
-            Some(_) => Key::TranslationServerKeyOtherAddress,
+        let server = server_settings(saved);
+        let has_saved = server.key_status() != ServerKeyStatus::Missing;
+        let state = match server.key_status() {
+            ServerKeyStatus::Missing => Key::TranslationServerKeyNone,
+            ServerKeyStatus::ForCurrentUrl => Key::TranslationServerKeySaved,
+            ServerKeyStatus::ForOtherUrl => Key::TranslationServerKeyOtherAddress,
         };
         div()
             .flex()
@@ -1198,10 +1183,7 @@ impl SettingsWindow {
         let size = size_text(model.spec().bytes);
         let (status, color) = match &entry.state {
             Model::Downloading { progress, .. } => {
-                let percent = (progress.done * 100)
-                    .checked_div(progress.total)
-                    .unwrap_or(0)
-                    .to_string();
+                let percent = download_percent(progress).to_string();
                 let text = match progress.phase {
                     Phase::Downloading => i18n.translation_model_downloading(
                         &percent,
@@ -1218,31 +1200,24 @@ impl SettingsWindow {
             }
             Model::Idle => (i18n.translation_model_missing(&size), theme.text_secondary),
         };
-        let downloading = matches!(entry.state, Model::Downloading { .. });
-        let installed = entry.installed;
-        let failed = matches!(entry.state, Model::Failed(_));
-        let partial = entry.partial;
+        let actions = entry.actions();
         div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_2()
             .child(div().min_w_0().text_color(color).child(status))
-            .when(downloading, |d| {
+            .when(actions.cancel, |d| {
                 d.child(
                     settings_theme::button(format!("translation-model-cancel-{code}"), false, cx)
                         .child(i18n.text(Key::TranslationModelCancel))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Model::Downloading { cancel, .. } =
-                                &this.translation.entry(model).state
-                            {
-                                cancel.cancel();
-                            }
+                            this.translation.entry(model).cancel_download();
                             cx.notify();
                         })),
                 )
             })
-            .when(!downloading && (installed || partial), |d| {
+            .when(actions.remove, |d| {
                 d.child(
                     settings_theme::button(format!("translation-model-remove-{code}"), false, cx)
                         .debug_selector(move || format!("translation-model-remove-{code}"))
@@ -1254,7 +1229,7 @@ impl SettingsWindow {
             })
             // A failed download continues from what is there, without asking
             // for the license again.
-            .when(!downloading && !installed && failed, |d| {
+            .when(actions.retry, |d| {
                 d.child(
                     settings_theme::button(format!("translation-model-retry-{code}"), false, cx)
                         .child(i18n.text(Key::TranslationModelRetry))
@@ -1263,7 +1238,7 @@ impl SettingsWindow {
                         ),
                 )
             })
-            .when(!downloading && !installed && !failed, |d| {
+            .when(actions.download, |d| {
                 d.child(
                     settings_theme::button(format!("translation-model-download-{code}"), false, cx)
                         .debug_selector(move || format!("translation-model-download-{code}"))

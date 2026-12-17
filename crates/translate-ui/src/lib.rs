@@ -5,6 +5,7 @@ pub mod dialog;
 pub mod effect;
 pub mod pair;
 pub mod panel;
+pub mod settings;
 pub mod state;
 
 pub use pair::{
