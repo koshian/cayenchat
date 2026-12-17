@@ -142,6 +142,11 @@ pub struct AppState {
     /// an incoming line finds its channel under the network's name rule without
     /// comparing it with every conversation.
     channel_ids: HashMap<(NetworkId, String), ConversationId>,
+    /// Every channel row for a folded name, including rows the primary index
+    /// keeps separate after a late name-rule change.
+    channel_candidates: HashMap<(NetworkId, String), Vec<(ConversationId, String)>>,
+    /// Live rows by their own JOIN spelling for the common exact-event path.
+    joined_channel_ids: HashMap<(NetworkId, String), ConversationId>,
     name_rules: HashMap<NetworkId, NameRule>,
     selected: Selection,
     previous_channel: Option<ConversationId>,
@@ -332,6 +337,8 @@ impl AppState {
             networks: Vec::new(),
             conversations: Vec::new(),
             channel_ids: HashMap::new(),
+            channel_candidates: HashMap::new(),
+            joined_channel_ids: HashMap::new(),
             name_rules: HashMap::new(),
             selected: networks
                 .first()
@@ -483,6 +490,10 @@ impl AppState {
         self.conversations
             .retain(|channel| channel.network != network);
         self.channel_ids.retain(|(owner, _), _| *owner != network);
+        self.channel_candidates
+            .retain(|(owner, _), _| *owner != network);
+        self.joined_channel_ids
+            .retain(|(owner, _), _| *owner != network);
         self.attention.retain(|(id, _)| !removed.contains(id));
         for id in &removed {
             self.duplicates.remove(id);
@@ -724,6 +735,8 @@ impl AppState {
                 }
             } else if matches!(status, ConnectionStatus::Disconnected(_)) {
                 self.active_servers.remove(&id);
+                self.joined_channel_ids
+                    .retain(|(network, _), _| *network != id);
                 // Paging state belongs to the session that ended; a page
                 // still on its way can no longer be accepted.
                 let could_page = self.history_paging.remove(&id);
@@ -861,11 +874,17 @@ impl AppState {
         }
         self.name_rules.insert(network, rule);
         self.channel_ids.retain(|(owner, _), _| *owner != network);
+        self.channel_candidates
+            .retain(|(owner, _), _| *owner != network);
         for conversation in &self.conversations {
             if conversation.network == network && conversation.kind == ConversationKind::Channel {
                 self.channel_ids
                     .entry((network, rule.fold(&conversation.name)))
                     .or_insert(conversation.id);
+                self.channel_candidates
+                    .entry((network, rule.fold(&conversation.name)))
+                    .or_default()
+                    .push((conversation.id, conversation.name.clone()));
             }
         }
     }
@@ -875,6 +894,27 @@ impl AppState {
     pub fn channel_id(&self, network: NetworkId, name: &str) -> Option<ConversationId> {
         let key = (network, self.name_rule(network).fold(name));
         self.channel_ids.get(&key).copied()
+    }
+
+    /// Resolves a live roster update to the joined row it belongs to. After
+    /// CASEMAPPING changes, several rows can share `channel_id`'s index key.
+    /// Prefer the received spelling and use a folded match only when unique.
+    fn joined_channel_id(&self, network: NetworkId, name: &str) -> Option<ConversationId> {
+        if let Some(id) = self.joined_channel_ids.get(&(network, name.to_owned())) {
+            return Some(*id);
+        }
+        let rule = self.name_rule(network);
+        let candidates = self.channel_candidates.get(&(network, rule.fold(name)))?;
+        let mut joined = candidates
+            .iter()
+            .filter(|(id, _)| self.active_channels.contains(id));
+        let exact = joined
+            .clone()
+            .find(|(_, channel)| channel.eq_ignore_ascii_case(name));
+        exact.map(|(id, _)| *id).or_else(|| {
+            let first = joined.next()?;
+            joined.next().is_none().then_some(first.0)
+        })
     }
 
     /// The private conversation with `peer_key` on `network`.
@@ -979,12 +1019,18 @@ impl AppState {
         // Another channel of the same folded name (configured before the
         // server's case mapping was known) takes the index over.
         self.channel_ids.retain(|_, channel| *channel != id);
+        self.channel_candidates
+            .retain(|(owner, _), _| *owner != network);
         let mapping = self.name_rule(network);
         for channel in &self.conversations {
             if channel.network == network && channel.kind == ConversationKind::Channel {
                 self.channel_ids
                     .entry((network, mapping.fold(&channel.name)))
                     .or_insert(channel.id);
+                self.channel_candidates
+                    .entry((network, mapping.fold(&channel.name)))
+                    .or_default()
+                    .push((channel.id, channel.name.clone()));
             }
         }
         Some(network)
@@ -1007,6 +1053,7 @@ impl AppState {
         self.attention
             .retain(|(conversation, _)| *conversation != id);
         self.active_channels.remove(&id);
+        self.joined_channel_ids.retain(|_, joined| *joined != id);
         if self.previous_channel == Some(id) {
             self.previous_channel = None;
         }
@@ -1118,8 +1165,13 @@ impl AppState {
         self.next_conversation_id += 1;
         let private = kind != ConversationKind::Channel;
         if !private {
-            let key = (network, self.name_rule(network).fold(name));
+            let rule = self.name_rule(network);
+            let key = (network, rule.fold(name));
             self.channel_ids.entry(key).or_insert(id);
+            self.channel_candidates
+                .entry((network, rule.fold(name)))
+                .or_default()
+                .push((id, name.to_owned()));
         }
         let index = self
             .conversations
@@ -1176,6 +1228,10 @@ impl AppState {
     pub fn joined_channel(&mut self, network: NetworkId, name: &str) {
         if let Some(id) = self.ensure_channel(network, name) {
             self.active_channels.insert(id);
+            if let Some(channel) = self.conversation(id) {
+                self.joined_channel_ids
+                    .insert((network, channel.name.clone()), id);
+            }
             // A new join starts without modes until the server states them.
             if let Some(channel) = self.conversation_mut(id) {
                 channel.mode_label = None;
@@ -1216,6 +1272,7 @@ impl AppState {
         });
         if let Some(id) = id {
             self.active_channels.remove(&id);
+            self.joined_channel_ids.retain(|_, joined| *joined != id);
             // A page asked for while joined is not accepted after leaving,
             // and a channel left on purpose has nothing to recover.
             self.remove_older_history(network, id);
@@ -1232,7 +1289,7 @@ impl AppState {
     }
 
     pub fn set_members(&mut self, network: NetworkId, name: &str, members: Vec<Member>) {
-        if let Some(id) = self.channel_id(network, name)
+        if let Some(id) = self.joined_channel_id(network, name)
             && let Some(channel) = self.conversation_mut(id)
         {
             let members = sorted_members(members);
@@ -1308,7 +1365,7 @@ impl AppState {
         name: &str,
         change: impl FnOnce(&mut Vec<Member>) -> bool,
     ) {
-        if let Some(id) = self.channel_id(network, name)
+        if let Some(id) = self.joined_channel_id(network, name)
             && let Some(channel) = self.conversation_mut(id)
             && change(&mut channel.members)
         {

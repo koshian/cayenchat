@@ -120,6 +120,7 @@ fn listed(state: &AppState) -> Vec<String> {
 fn the_order_and_the_nickname_do_not_depend_on_the_symbol() {
     let mut state = live_state("irc.example.org".into(), vec!["#test".into()]);
     let network = NetworkId(1);
+    state.joined_channel(network, "#test");
     let ranked = |symbol, operator, nickname: &str| Member {
         nickname: nickname.to_owned(),
         symbol: Some(symbol),
@@ -150,6 +151,7 @@ fn the_order_and_the_nickname_do_not_depend_on_the_symbol() {
 #[test]
 fn roster_drops_entries_without_a_nickname() {
     let mut state = live_state("irc.example.org".into(), vec!["#test".into()]);
+    state.joined_channel(NetworkId(1), "#test");
     state.set_members(NetworkId(1), "#test", roster(&["", "@op", "@", "", "bob"]));
     assert_eq!(listed(&state), ["@op", "bob"]);
 }
@@ -157,6 +159,7 @@ fn roster_drops_entries_without_a_nickname() {
 #[test]
 fn sorts_roster_after_every_update_with_operators_first() {
     let mut state = live_state("irc.example.org".into(), vec!["#test".into()]);
+    state.joined_channel(NetworkId(1), "#test");
     state.set_members(
         NetworkId(1),
         "#test",
@@ -171,6 +174,7 @@ fn sorts_roster_after_every_update_with_operators_first() {
 fn member_deltas_keep_the_roster_sorted_like_a_fresh_list() {
     let mut state = live_state("irc.example.org".into(), vec!["#test".into()]);
     let network = NetworkId(1);
+    state.joined_channel(network, "#test");
     state.set_members(network, "#test", roster(&["@op", "bob", "zoe"]));
     let members = listed;
     let role = |state: &mut AppState, nickname: &str, symbol: Option<char>| {
@@ -599,6 +603,43 @@ fn configured_channels_are_not_merged_before_the_mapping_is_known() {
         state.channel_id(NetworkId(1), "#foo[1]"),
         state.channel_id(NetworkId(1), "#foo{1}")
     );
+}
+
+#[test]
+fn roster_deltas_follow_the_remaining_exact_joined_row_after_rekey() {
+    for (leave, stay, member) in [("#room[", "#room{", "bob"), ("#room{", "#room[", "alice")] {
+        let network = NetworkId(1);
+        let mut state = AppState::with_networks(vec![NetworkConfig {
+            id: network,
+            name: "one.example".into(),
+            channels: vec!["#room[".into(), "#room{".into()],
+            name_rule: ASCII,
+        }]);
+        state.joined_channel(network, leave);
+        state.joined_channel(network, stay);
+        let left_id = state.channel_id(network, leave).unwrap();
+        let stay_id = state.channel_id(network, stay).unwrap();
+        state.set_members(network, leave, vec![Member::plain(member)]);
+        let survivor = if member == "bob" { "alice" } else { "bob" };
+        state.set_members(network, stay, vec![Member::plain(survivor)]);
+
+        state.set_name_rule(network, TILDE);
+        assert_eq!(state.parted_channel(network, leave), Some(left_id));
+        state.member_left(network, stay, survivor);
+
+        let left = state
+            .conversations()
+            .iter()
+            .find(|c| c.id == left_id)
+            .unwrap();
+        let remaining = state
+            .conversations()
+            .iter()
+            .find(|c| c.id == stay_id)
+            .unwrap();
+        assert!(left.members.is_empty());
+        assert!(remaining.members.is_empty());
+    }
 }
 
 fn two_networks() -> AppState {

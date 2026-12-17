@@ -104,7 +104,7 @@ fn rosters_around_a_case_mapping_change_update_both_conversations(cx: &mut TestA
     };
     let events = || {
         vec![
-            names("#foo{1}", "before"),
+            names("#foo[1]", "before"),
             Event::Connection(cayenchat_irc_core::ConnectionEvent::NameRule(
                 CaseMapping::Rfc1459.rule(),
             )),
@@ -119,6 +119,18 @@ fn rosters_around_a_case_mapping_change_update_both_conversations(cx: &mut TestA
     });
     separate.update(cx, |chat, cx| {
         chat.handle_events(NetworkId(1), setup(), Worker::Running, cx);
+        assert_eq!(
+            chat.state.name_rule(NetworkId(1)),
+            CaseMapping::Ascii.rule()
+        );
+        assert!(
+            chat.state
+                .is_active_channel(chat.state.channel_id(NetworkId(1), "#foo[1]").unwrap())
+        );
+        assert!(
+            chat.state
+                .is_active_channel(chat.state.channel_id(NetworkId(1), "#foo{1}").unwrap())
+        );
         for event in events() {
             chat.handle_events(NetworkId(1), vec![event], Worker::Running, cx);
         }
