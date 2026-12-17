@@ -96,26 +96,28 @@ and `DISCONNECT` without waiting for replies, and clears `composing` and
 text. Log lines carry no text from the server's message. The tests in
 `xim_handler.rs` check both kinds with a client that records its requests.
 
-## One XIM input context per connection (CayenChat #1357)
+## Reusable XIM input contexts per field (CayenChat #1357, #1605)
 
 Upstream creates a new input context on every `FocusIn` and never destroys the
-old one. Now `XimHandler` creates one per connection, when the first window has
-the focus (`ClientWindow` needs a window), and reuses it on ordinary focus
-changes: `focus_in` sends `SET_IC_FOCUS` (after `SET_IC_VALUES` of
-`FocusWindow` and the spot when the window changed or the spot is known), and
-`focus_out` sends `UNSET_IC_FOCUS`, with `RESET_IC` first when a composition is
-being canceled. When a click ends an active composition, X11 first unmarks the
-visible text in its field, then destroys and recreates that IC on the same
-connection. Callback events from an old IC are ignored. While a `CREATE_IC`
-reply is pending, up to 256 keyboard events are held in order and sent through
-the new IC after its reply; a timeout or refusal drops these pending events
-with XIM.
-A focus that arrives before the `CREATE_IC` reply is applied by
-`handle_create_ic` if the window still has it, with `SET_IC_VALUES` of
-`FocusWindow` first when the focus moved to another window meanwhile. The
-creation wait ends with the success reply, or by giving the connection up
-(CayenChat #1369, below). `ClientWindow` stays the first window. Tests in
-`xim_handler.rs` check the request sequences with a recording client.
+old one. `XimHandler` now retains at most eight contexts per XIM connection,
+keyed by `PlatformInputHandler::focus_id()`, and reuses a field's context when
+focus returns to it. It sends `SET_IC_FOCUS` and `UNSET_IC_FOCUS` for the
+selected context, routes callbacks by context ID to that field's retained
+input handler, and destroys the least recently used context when the bound is
+reached. When a click ends an active composition, X11 first unmarks the visible
+text in that field, then destroys and recreates only that context on the same
+connection. Callback events from a destroyed context are ignored.
+
+While a field's `CREATE_IC` reply is pending, up to 256 keyboard events are
+held in order with the field ID and input-time selection. They are forwarded
+only to that field after its context exists. A later selection change does not
+move the queued input. The temporary edit range is discarded on commit, and a
+new preedit start records the next edit position. `ResetIcReply` and
+`PreeditDone` are distinct callback events, and a commit after either remains
+routed to its source field. A timeout or refusal gives XIM up and drops pending
+events. `ClientWindow` is set when each field's context is created. Tests in
+`xim_handler.rs` check callback routing and request sequences with a recording
+client.
 
 ## Stalled or refused XIM connections are given up (CayenChat #1369, D114)
 
@@ -143,12 +145,12 @@ Tests in `xim_handler.rs`.
 Upstream never connects again once XIM is given up. Now `X11Client` calls
 `reconnect` (`xim_handler.rs`) at startup and on every `FocusIn` while it has
 no XIM client: it connects with `X11rbClient::init` and a new `XimHandler`
-(so one new input context, #1357) unless `XimReconnect` says the wait is not
+(which creates contexts for fields as needed, #1357/#1605) unless `XimReconnect` says the wait is not
 over. Each failure (an attempt that fails, or a connection given up in
 `X11Client::handle_xim_error`) doubles the wait, 1 s up to 60 s, and the log
 names it; a created input context resets it. Tests in `xim_handler.rs` check
 the waits, a retry after failures, input after success, and that a new
-connection creates exactly one input context.
+connection creates contexts only as fields are focused.
 
 A listed server that no longer owns its selection, or whose selection
 conversion fails (`SelectionNotify` with property `None`), is a failed attempt

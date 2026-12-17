@@ -6026,29 +6026,33 @@ the original is never sent instead.
   (#1358). Between giving XIM up and a reconnect, input goes on without the
   input method.
 
-## D114 — One reusable XIM input context per connection (#1357, #1605)
+## D114 — Reusable XIM input contexts per focused field (#1357, #1605)
 
 **Status:** Accepted
 
-- On X11 the XIM input context is created when the first window has focus and
-  reused across ordinary focus changes: a focus change sends `SET_IC_FOCUS` or
-  `UNSET_IC_FOCUS` (after `RESET_IC` when a composition is canceled), and moves
-  `FocusWindow` when the window changed. If a pointer click ends an active
-  composition, the visible preedit is first unmarked into its text field; that
-  input context is then destroyed and recreated on the same XIM connection.
-  This prevents a delayed commit from being applied to a later edit in that
-  field. Callbacks from the destroyed context are ignored. Upstream created a
-  new context on every `FocusIn` and never destroyed it.
-- While a `CREATE_IC` reply is pending, the connection has no usable input
-  context. Keyboard events received in that interval are held in a bounded,
-  ordered queue (256 events) and forwarded once the context exists; if the wait
-  fails, the queued events are discarded with XIM. A connection whose
+- On X11 an input context is created for each focused `PlatformInputHandler`
+  (`focus_id`) and reused when focus returns to that field. At most eight
+  contexts are retained per XIM connection; the least recently used is
+  destroyed when another field needs one. A focus change sends `SET_IC_FOCUS`
+  or `UNSET_IC_FOCUS` and callbacks route by input-context ID to the field's
+  retained handler. A pointer click that ends an active composition first
+  unmarks the visible preedit in its field, then destroys and recreates only
+  that field's context on the same connection. Callbacks from the destroyed
+  context are ignored.
+- While a field's `CREATE_IC` reply is pending, keyboard events are held in a
+  bounded, ordered queue (256 events), each tied to its field and the selection
+  range at input time. Events are forwarded only to that field after its
+  context exists; a later selection change therefore does not move the queued
+  input. The temporary edit range is discarded on commit, and a new preedit
+  start records the next edit position. `ResetIcReply` and `PreeditDone` are
+  distinct; a valid commit after either is still applied to its originating
+  field. If the wait fails, queued events are discarded with XIM. A connection whose
   handshake step or `CREATE_IC` gets no answer for 5 s, checked after
   each batch of X events is handled (so at the latest at the next focus
   change or key, and never before an answer already received; during the
   handshake any message from the server restarts the 5 s), is given up like a
-  lost one (D113) and made again after the wait of D115, with its own new input
-  context (#1369). An `XIM_ERROR` received while waiting for `CREATE_IC` that
+  lost one (D113) and made again after the wait of D115, with contexts created
+  as fields next receive focus (#1369). An `XIM_ERROR` received while waiting for `CREATE_IC` that
   names this input method and no input context is its refusal: the log says
   so with the error code, and the connection is given up at once the same way.
   Any other `XIM_ERROR` is dropped as in D113, its log now with the IM and IC
@@ -6068,7 +6072,8 @@ the original is never sent instead.
 - The attempt happens on the focus event, not on a timer: nothing runs while no
   window is focused, and a user who starts an input method later gets it at the
   next focus after the wait.
-- A new connection has a new handler and so one new input context (D114); the
+- A new connection has a new handler and creates a context for each focused
+  field as needed (D114); the
   given-up connection is dropped. The log shows each failure with the wait that
   follows (`XimReconnect::interval` in `xim_handler.rs`).
 - Accepted limitation: the connection attempt is synchronous on the UI thread,
