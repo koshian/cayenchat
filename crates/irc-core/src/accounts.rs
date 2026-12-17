@@ -56,7 +56,7 @@ struct Known {
     nickname: String,
     account: Option<String>,
     realname: Option<String>,
-    /// Own-JOIN spellings of the channels shared with us, ASCII case-folded.
+    /// Casemapped names of the channels shared with us.
     channels: HashSet<String>,
 }
 
@@ -118,9 +118,7 @@ impl Accounts {
     }
 
     fn channel_key(&self, channel: &str) -> String {
-        // Channel membership follows the own-JOIN affiliation, even when a
-        // late CASEMAPPING folds two joined spellings together.
-        channel.to_ascii_lowercase()
+        self.casemapping.fold(channel)
     }
 
     /// Reads the `WHOX` token from RPL_ISUPPORT (and its removal). The token
@@ -566,21 +564,6 @@ mod tests {
     }
 
     #[test]
-    fn leaving_one_late_colliding_channel_keeps_the_other_account_membership() {
-        let mut accounts = Accounts::default();
-        accounts.rekey(CaseMapping::Rfc1459);
-        let none = PresenceIndex::default();
-        feed(&mut accounts, ":bob!u@h JOIN #room[ bob-acct :Bob", &none);
-        feed(&mut accounts, ":bob!u@h JOIN #room{ bob-acct :Bob", &none);
-
-        assert!(feed(&mut accounts, ":bob!u@h PART #room[", &none).is_empty());
-        assert_eq!(
-            accounts.users["bob"].channels,
-            HashSet::from(["#room{".into()])
-        );
-    }
-
-    #[test]
     fn account_notify_follows_login_change_and_logout() {
         let mut accounts = Accounts::default();
         let members = roster(&[("#a", &["@alice", "bob"])]);
@@ -738,6 +721,28 @@ mod tests {
         accounts.joined("#c");
         accounts.observe(&line(":me!u@h PART #c"), "me", &PresenceIndex::default());
         assert!(accounts.queue.is_empty());
+    }
+
+    #[test]
+    fn whox_membership_uses_the_same_folded_key_as_a_later_part() {
+        let mut accounts = Accounts::default();
+        accounts.rekey(CaseMapping::Rfc1459);
+        accounts.isupport(&line(":srv 005 me WHOX :are supported"));
+        accounts.joined("#room[");
+        accounts.next_who(Instant::now()).unwrap();
+
+        let mut presence = PresenceIndex::default();
+        presence.rekey(CaseMapping::Rfc1459);
+        presence.own_join("#room[");
+        presence.replace_channel("#room[", &[Member::plain("bob")]);
+        let learned = accounts.observe_who(&line(":srv 354 me 1 bob bob-acct :Bob"));
+        assert_eq!(shown(learned.unwrap()), ["bob account=bob-acct real=Bob"]);
+
+        assert_eq!(
+            feed(&mut accounts, ":bob!u@h PART #room[", &presence),
+            ["bob gone"]
+        );
+        assert!(!accounts.users.contains_key("bob"));
     }
 
     #[test]

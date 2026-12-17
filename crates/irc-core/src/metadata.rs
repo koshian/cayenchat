@@ -364,7 +364,7 @@ impl MetadataState {
     /// Stops a pending synchronization of a channel we left.
     pub(crate) fn forget_channel(&mut self, channel: &str) {
         self.syncs
-            .retain(|sync| !sync.channel.eq_ignore_ascii_case(channel));
+            .retain(|sync| !self.casemapping.same(&sync.channel, channel));
     }
 
     /// Handles a metadata reply or notification. `None` means the message
@@ -792,6 +792,7 @@ impl MetadataState {
         joined: impl Fn(&str) -> bool,
     ) -> Option<String> {
         let channel = args.get(1)?;
+        let casemapping = self.casemapping;
         // Only channels we are in: users' own metadata arrives with the
         // channels they share with us.
         if !ChanTypes::ALL.is_channel(channel) || !joined(channel) {
@@ -807,7 +808,7 @@ impl MetadataState {
         if let Some(sync) = self
             .syncs
             .iter_mut()
-            .find(|sync| sync.channel.eq_ignore_ascii_case(channel))
+            .find(|sync| casemapping.same(&sync.channel, channel))
         {
             sync.due = sync.due.max(due);
             return None;
@@ -815,7 +816,7 @@ impl MetadataState {
         let attempts = self
             .attempted
             .iter()
-            .filter(|done| done.eq_ignore_ascii_case(channel))
+            .filter(|done| casemapping.same(done, channel))
             .count() as u8;
         if attempts >= MAX_SYNC_ATTEMPTS {
             return Some(format!(
@@ -1479,25 +1480,27 @@ mod tests {
     }
 
     #[test]
-    fn leaving_one_late_colliding_channel_keeps_the_other_sync() {
+    fn folded_deferred_sync_is_deduplicated_and_dropped_on_part() {
         let mut state = MetadataState::new(true);
+        state.rekey(CaseMapping::Rfc1459);
         let now = Instant::now();
-        state.syncs = vec![
-            PendingSync {
-                channel: "#room[".into(),
-                due: now,
-            },
-            PendingSync {
-                channel: "#room{".into(),
-                due: now,
-            },
-        ];
-        state.attempted = vec!["#room[".into(), "#room{".into()];
+        let defer = |state: &mut MetadataState, channel: &str| {
+            let text = format!(":srv 774 me {channel} 1");
+            state.observe(&line(&text), now, "me", |_| true).unwrap()
+        };
 
-        state.forget_channel("#room[");
+        defer(&mut state, "#room[");
+        defer(&mut state, "#room{");
+        assert_eq!(state.pending_syncs(), [("#room[".into(), 1)]);
 
-        assert_eq!(state.pending_syncs(), [("#room{".into(), 1)]);
-        assert_eq!(state.attempted, ["#room[", "#room{"]);
+        state.forget_channel("#room{");
+        assert!(state.syncs.is_empty());
+        defer(&mut state, "#room[");
+        assert_eq!(state.pending_syncs(), [("#room[".into(), 2)]);
+        assert_eq!(
+            wire(&state.tick(now + Duration::from_secs(1), |_| true).send),
+            ["METADATA #room[ SYNC"]
+        );
     }
 
     #[test]
