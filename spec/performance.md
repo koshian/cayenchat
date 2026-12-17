@@ -1694,6 +1694,23 @@ The code that draws it is unchanged by this change: the tone is applied to
 the held pixels at load, and a draw only reads the same image. No macOS or
 Windows run; no GUI frame-rate measurement.
 
+## IRC conversation IDs (#1625)
+
+Three release runs of the exact headless `perf_baseline::perf_baseline` UI test
+on parent `cac966b5` and the branch, Linux x86_64 (`rustc 1.99.1`), medians in
+µs:
+
+| Build | Event batch, 256 inputs | Typing | Channel switch |
+| --- | ---: | ---: | ---: |
+| Parent, runs 1 / 2 / 3 | 1,672 / 1,692 / 1,706 | 246 / 251 / 246 | 1,694 / 1,690 / 1,690 |
+| Branch, runs 1 / 2 / 3 | 1,705 / 1,732 / 1,721 | 254 / 255 / 249 | 1,690 / 1,710 / 1,695 |
+
+The event-batch median rises from 1,692 to 1,721 µs (1.7%); the run ranges
+overlap and the difference is within this test's run-to-run spread. Typing and
+channel switching remain within the same range. This measures the Desktop
+adapter path with 10 channels × 2,000 lines; it does not measure a WebUI
+subscriber or macOS/Windows.
+
 ## GPUI 0.3 migration, PR 1 (2026-11-19, #1081)
 
 Release build, headless `perf_baseline_short_urls` (`cargo test --release
