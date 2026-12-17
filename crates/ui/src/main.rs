@@ -3833,29 +3833,15 @@ impl ChatWindow {
             LogMenuChoice::Private => {
                 // Opens the conversation without sending anything.
                 if let Some(sender) = menu.sender {
-                    let key = cayenchat_irc_core::text::nickname_key(
-                        self.state.name_rule(menu.network),
-                        &sender,
-                    );
-                    self.conversation_ids
-                        .peer(&mut self.state, menu.network, &sender);
-                    for effect in self.state.dispatch(Command::OpenPrivate {
-                        network: menu.network,
-                        peer_key: &key,
-                        name: &sender,
-                    }) {
-                        if let CommandEffect::Select(id) = effect {
-                            self.ensure_inputs(cx);
-                            self.dispatch(Command::SelectChannel(id), window, cx);
-                        } else {
-                            let message = self.i18n.text(Key::PrivateConversationLimit);
-                            self.raise_error(
-                                Some(menu.network),
-                                message,
-                                notices::Origin::User,
-                                cx,
-                            );
-                        }
+                    if let Some(id) =
+                        self.conversation_ids
+                            .peer(&mut self.state, menu.network, &sender)
+                    {
+                        self.ensure_inputs(cx);
+                        self.dispatch(Command::SelectChannel(id), window, cx);
+                    } else {
+                        let message = self.i18n.text(Key::PrivateConversationLimit);
+                        self.raise_error(Some(menu.network), message, notices::Origin::User, cx);
                     }
                 }
             }
@@ -5529,7 +5515,11 @@ impl ChatWindow {
         let selected = self.state.selected_channel();
         let private_peer = selected
             .filter(|channel| channel.is_private())
-            .map(|channel| channel.name.clone());
+            .and_then(|channel| {
+                self.conversation_ids
+                    .peer_name(channel.network, channel.id)
+                    .map(str::to_owned)
+            });
         let network = self.selected_network_id();
         let connection = network
             .and_then(|network| self.sessions.get(&network))
@@ -5563,13 +5553,23 @@ impl ChatWindow {
             } else if text.starts_with('/') {
                 let implicit_peer_target = selected.is_some_and(|channel| {
                     channel.is_private()
-                        && !self.state.private_is_routable(channel.id)
+                        && private_peer.is_none()
                         && command_uses_selected_peer(text)
                 });
                 if implicit_peer_target {
                     Err(self.i18n.text(Key::SelectChannel))
                 } else {
-                    connection.send_command(text, selected.map(|channel| channel.name.as_str()))
+                    connection.send_command(
+                        text,
+                        private_peer
+                            .as_deref()
+                            .or_else(|| selected.map(|channel| channel.name.as_str())),
+                    )
+                }
+            } else if selected.is_some_and(|channel| channel.is_private()) {
+                match private_peer.as_deref() {
+                    Some(peer) => connection.send_private_message(peer, text, notice),
+                    None => Err(self.i18n.text(Key::SelectChannel)),
                 }
             } else {
                 match self
@@ -5577,13 +5577,6 @@ impl ChatWindow {
                     .dispatch(Command::SendText { text, notice })
                     .pop()
                 {
-                    Some(CommandEffect::SendMessage {
-                        target,
-                        private: true,
-                        text,
-                        notice,
-                        ..
-                    }) => connection.send_private_message(&target, &text, notice),
                     Some(CommandEffect::SendMessage {
                         target,
                         text,

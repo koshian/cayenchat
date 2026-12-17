@@ -200,7 +200,7 @@ fn typed_text_goes_to_the_selected_conversation_once_it_is_joined() {
 }
 
 #[test]
-fn a_reconnected_private_route_does_not_make_old_history_sendable() {
+fn app_state_does_not_resolve_private_send_targets_without_the_adapter() {
     let mut state = state(&[]);
     let old_bob = state
         .private_conversation(NET, "bob", "bob", Missing::Create)
@@ -212,7 +212,7 @@ fn a_reconnected_private_route_does_not_make_old_history_sendable() {
 
     state.set_name_rule(NET, ASCII);
 
-    assert!(!state.private_is_routable(old_bob));
+    assert!(state.conversation(old_bob).is_some());
     assert_eq!(
         state.dispatch(Command::SendText {
             text: "must not send",

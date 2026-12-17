@@ -259,7 +259,10 @@ impl AppState {
         if !self.is_active_channel(conversation.id) {
             return Effect::Refused(Refusal::NotJoined);
         }
-        if conversation.is_private() && !self.private_is_routable(conversation.id) {
+        // Private sends need the backend adapter's current destination for
+        // this ID. AppState deliberately does not keep a second nickname
+        // routing table.
+        if conversation.is_private() {
             return Effect::Refused(Refusal::NoChannel);
         }
         Effect::SendMessage {

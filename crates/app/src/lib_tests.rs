@@ -1630,10 +1630,9 @@ fn renames_follow_the_peer_but_never_merge_conversations() {
     assert_eq!(state.rename_private(network, "robert", "bob", "bob"), None);
     // The live nickname now routes to the renamed peer; the older bob
     // conversation remains in the tree by its own ID without taking messages.
-    assert_eq!(state.private_id(network, "bob"), Some(bob));
     assert_eq!(state.conversation(bob).unwrap().name, "bob");
-    assert!(state.private_is_routable(bob));
-    assert!(!state.private_is_routable(newcomer));
+    assert!(state.conversation(bob).is_some());
+    assert!(state.conversation(newcomer).is_some());
     state.set_status(network, ConnectionStatus::Online);
     state.dispatch(Command::SelectChannel(newcomer));
     assert!(matches!(
@@ -1647,12 +1646,13 @@ fn renames_follow_the_peer_but_never_merge_conversations() {
     ));
     state.dispatch(Command::SelectChannel(bob));
     assert!(matches!(
-        state.dispatch(Command::SendText {
-            text: "reaches the renamed user",
-            notice: false,
-        })
-        .as_slice(),
-        [commands::Effect::SendMessage { target, private: true, .. }] if target == "bob"
+        state
+            .dispatch(Command::SendText {
+                text: "reaches the renamed user",
+                notice: false,
+            })
+            .as_slice(),
+        [commands::Effect::Refused(commands::Refusal::NoChannel)]
     ));
     // Unknown users change nothing; a case-only change keeps the key.
     assert_eq!(state.rename_private(network, "carol", "dave", "dave"), None);

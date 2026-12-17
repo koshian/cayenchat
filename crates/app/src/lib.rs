@@ -142,13 +142,6 @@ pub struct AppState {
     /// an incoming line finds its channel under the network's name rule without
     /// comparing it with every conversation.
     channel_ids: HashMap<(NetworkId, String), ConversationId>,
-    /// The current protocol peer name to private conversation, including a
-    /// rename that collides with a retained history-only conversation.
-    private_routes: HashMap<NetworkId, HashMap<String, ConversationId>>,
-    // The current, un-folded nickname for each routable private conversation.
-    // Keeping it lets a server change CASEMAPPING without trying to fold an
-    // already folded key a second time.
-    private_route_names: HashMap<ConversationId, String>,
     name_rules: HashMap<NetworkId, NameRule>,
     selected: Selection,
     previous_channel: Option<ConversationId>,
@@ -348,8 +341,6 @@ impl AppState {
             networks: Vec::new(),
             conversations: Vec::new(),
             channel_ids: HashMap::new(),
-            private_routes: HashMap::new(),
-            private_route_names: HashMap::new(),
             name_rules: HashMap::new(),
             selected: networks
                 .first()
@@ -551,9 +542,6 @@ impl AppState {
         self.conversations
             .retain(|channel| channel.network != network);
         self.channel_ids.retain(|(owner, _), _| *owner != network);
-        self.private_routes.remove(&network);
-        self.private_route_names
-            .retain(|id, _| !removed.contains(id));
         self.attention.retain(|(id, _)| !removed.contains(id));
         for id in &removed {
             self.duplicates.remove(id);
@@ -916,38 +904,13 @@ impl AppState {
     /// names and IDs are read, never the logs.
     ///
     /// Nicknames follow the same rule: a change re-keys the network's private
-    /// conversations by their peer's name and drops its avatar keys (a backend
-    /// states its rule before anyone is seen, so little is lost; two peers the
-    /// new rule folds alike keep separate rows).
+    /// avatar keys (a backend states its rule before anyone is seen, so little
+    /// is lost).
     pub fn set_name_rule(&mut self, network: NetworkId, rule: NameRule) {
         if self.name_rule(network) != rule {
-            for conversation in &mut self.conversations {
-                if conversation.network == network
-                    && let ConversationKind::Private { peer_key } = &mut conversation.kind
-                {
-                    *peer_key = rule.fold(&conversation.name);
-                }
-            }
             self.avatars.remove_network(network);
         }
         self.name_rules.insert(network, rule);
-        let route_names: Vec<_> = self
-            .private_route_names
-            .iter()
-            .filter_map(|(id, name)| {
-                self.conversation(*id)
-                    .filter(|conversation| conversation.network == network)
-                    .map(|conversation| (*id, conversation.network, name.clone()))
-            })
-            .collect();
-        let routes = self.private_routes.entry(network).or_default();
-        routes.clear();
-        for (id, _, name) in route_names {
-            let route = routes.entry(rule.fold(&name)).or_insert(id);
-            if id.0 < route.0 {
-                *route = id;
-            }
-        }
         self.channel_ids.retain(|(owner, _), _| *owner != network);
         for conversation in &self.conversations {
             if conversation.network == network && conversation.kind == ConversationKind::Channel {
@@ -972,20 +935,14 @@ impl AppState {
 
     /// The private conversation with `peer_key` on `network`.
     pub fn private_id(&self, network: NetworkId, peer_key: &str) -> Option<ConversationId> {
-        self.private_routes.get(&network)?.get(peer_key).copied()
-    }
-
-    /// Whether this private conversation still resolves to a current IRC
-    /// peer. A history-only row can share its display name with another peer.
-    pub fn private_is_routable(&self, id: ConversationId) -> bool {
-        self.private_routes
-            .values()
-            .any(|routes| routes.values().any(|route| *route == id))
-    }
-
-    /// The current display name used to route this private conversation.
-    pub fn private_route_name(&self, id: ConversationId) -> Option<&str> {
-        self.private_route_names.get(&id).map(String::as_str)
+        self.conversations
+            .iter()
+            .find(|conversation| {
+                conversation.network == network
+                    && conversation.is_private()
+                    && self.name_rule(network).fold(&conversation.name) == peer_key
+            })
+            .map(|conversation| conversation.id)
     }
 
     /// The private conversation with `peer_key` on `network`, named `name`
@@ -1006,7 +963,6 @@ impl AppState {
             {
                 self.changed_conversation(position).name = name.to_owned();
             }
-            self.private_route_names.insert(id, name.to_owned());
             return Some(id);
         }
         if missing == Missing::Ignore
@@ -1026,11 +982,6 @@ impl AppState {
             },
             name,
         )?;
-        self.private_route_names.insert(id, name.to_owned());
-        self.private_routes
-            .entry(network)
-            .or_default()
-            .insert(peer_key.to_owned(), id);
         if self.status(network) == Some(&ConnectionStatus::Online) {
             self.active_channels.insert(id);
         }
@@ -1063,7 +1014,23 @@ impl AppState {
         id: ConversationId,
     ) -> Option<ConversationId> {
         if let Some(conversation) = self.conversation(id) {
-            return (conversation.network == network && conversation.is_private()).then_some(id);
+            if conversation.network != network || !conversation.is_private() {
+                return None;
+            }
+            if let Some(position) = self.conversation_position(id)
+                && (self.conversations[position].name != name
+                    || self.conversations[position].kind
+                        != (ConversationKind::Private {
+                            peer_key: peer_key.to_owned(),
+                        }))
+            {
+                let conversation = self.changed_conversation(position);
+                conversation.kind = ConversationKind::Private {
+                    peer_key: peer_key.to_owned(),
+                };
+                conversation.name = name.to_owned();
+            }
+            return Some(id);
         }
         if self
             .conversations
@@ -1082,7 +1049,6 @@ impl AppState {
             name,
             id,
         )?;
-        self.private_route_names.insert(id, name.to_owned());
         if self.status(network) == Some(&ConnectionStatus::Online) {
             self.active_channels.insert(id);
         }
@@ -1095,88 +1061,32 @@ impl AppState {
         peer_key: &str,
         name: &str,
         id: ConversationId,
-        routable: bool,
     ) -> Option<ConversationId> {
         if let Some(conversation) = self.conversation(id) {
             if conversation.network != network || !conversation.is_private() {
                 return None;
             }
-            if routable {
-                self.set_private_route_for_id(network, id, peer_key, name);
-                if let Some(position) = self.conversation_position(id) {
-                    let conversation = self.changed_conversation(position);
-                    conversation.kind = ConversationKind::Private {
-                        peer_key: peer_key.to_owned(),
-                    };
-                    conversation.name = name.to_owned();
-                }
-            } else {
-                self.remove_private_route_for_id(network, id);
+            if let Some(position) = self.conversation_position(id) {
+                let conversation = self.changed_conversation(position);
+                conversation.kind = ConversationKind::Private {
+                    peer_key: peer_key.to_owned(),
+                };
+                conversation.name = name.to_owned();
             }
             return Some(id);
         }
-        let id = self.add_conversation_with_id_and_route(
+        let id = self.add_conversation_with_id(
             network,
             ConversationKind::Private {
                 peer_key: peer_key.to_owned(),
             },
             name,
             id,
-            routable,
         )?;
-        if routable {
-            self.set_private_route_for_id(network, id, peer_key, name);
-            if self.status(network) == Some(&ConnectionStatus::Online) {
-                self.active_channels.insert(id);
-            }
+        if self.status(network) == Some(&ConnectionStatus::Online) {
+            self.active_channels.insert(id);
         }
         Some(id)
-    }
-
-    /// Applies the adapter's current route decision for `id` to this
-    /// subscriber's send index. The adapter has already chosen the ID; this
-    /// only materializes that choice for UI commands that start from a row.
-    fn set_private_route_for_id(
-        &mut self,
-        network: NetworkId,
-        id: ConversationId,
-        peer_key: &str,
-        name: &str,
-    ) {
-        let displaced = {
-            let routes = self.private_routes.entry(network).or_default();
-            routes.retain(|key, route| *route != id && key != peer_key);
-            routes.insert(peer_key.to_owned(), id)
-        };
-        if let Some(displaced) = displaced.filter(|displaced| *displaced != id) {
-            self.private_route_names.remove(&displaced);
-        }
-        let rule = self.name_rule(network);
-        let stale: Vec<_> = self
-            .private_route_names
-            .iter()
-            .filter_map(|(other, old_name)| {
-                (*other != id
-                    && self.conversation(*other).is_some_and(|conversation| {
-                        conversation.network == network && rule.fold(old_name) == peer_key
-                    }))
-                .then_some(*other)
-            })
-            .collect();
-        for stale in stale {
-            self.private_route_names.remove(&stale);
-        }
-        self.private_route_names.insert(id, name.to_owned());
-    }
-
-    fn remove_private_route_for_id(&mut self, network: NetworkId, id: ConversationId) {
-        if let Some(routes) = self.private_routes.get_mut(&network) {
-            routes.retain(|_, route| *route != id);
-            if routes.is_empty() {
-                self.private_routes.remove(&network);
-            }
-        }
-        self.private_route_names.remove(&id);
     }
 
     /// A private conversation's peer changed name. The conversation follows
@@ -1194,21 +1104,12 @@ impl AppState {
             && let Some(other) = self.private_id(network, to_key)
             && other != id
         {
-            let routes = self.private_routes.entry(network).or_default();
-            routes.remove(from_key);
-            routes.insert(to_key.to_owned(), id);
-            self.private_route_names.remove(&other);
-            self.private_route_names.insert(id, to_name.to_owned());
             if let Some(position) = self.conversation_position(id) {
                 self.changed_conversation(position).name = to_name.to_owned();
             }
             return None;
         }
         let position = self.conversation_position(id)?;
-        let routes = self.private_routes.entry(network).or_default();
-        routes.remove(from_key);
-        routes.insert(to_key.to_owned(), id);
-        self.private_route_names.insert(id, to_name.to_owned());
         let conversation = self.changed_conversation(position);
         conversation.kind = ConversationKind::Private {
             peer_key: to_key.to_owned(),
@@ -1235,7 +1136,6 @@ impl AppState {
             return false;
         }
         let to_key = self.name_rule(network).fold(to_name);
-        self.set_private_route_for_id(network, id, &to_key, to_name);
         let conversation = self.changed_conversation(position);
         conversation.kind = ConversationKind::Private { peer_key: to_key };
         conversation.name = to_name.to_owned();
@@ -1290,13 +1190,6 @@ impl AppState {
             return false;
         };
         let network = self.conversations.remove(index).network;
-        if let Some(routes) = self.private_routes.get_mut(&network) {
-            routes.retain(|_, route| *route != id);
-            if routes.is_empty() {
-                self.private_routes.remove(&network);
-            }
-        }
-        self.private_route_names.remove(&id);
         self.duplicates.remove(&id);
         self.pending_history.remove(&id);
         self.history_blocks.remove(&id);
@@ -1415,17 +1308,6 @@ impl AppState {
         name: &str,
         id: ConversationId,
     ) -> Option<ConversationId> {
-        self.add_conversation_with_id_and_route(network, kind, name, id, true)
-    }
-
-    fn add_conversation_with_id_and_route(
-        &mut self,
-        network: NetworkId,
-        kind: ConversationKind,
-        name: &str,
-        id: ConversationId,
-        private_route: bool,
-    ) -> Option<ConversationId> {
         if !self.networks.iter().any(|server| server.id == network)
             || self
                 .conversations
@@ -1448,16 +1330,6 @@ impl AppState {
             if id.0 < channel.0 {
                 *channel = id;
             }
-        } else if private_route
-            && let ConversationKind::Private { peer_key } = &kind
-            && let Some(replaced) = self
-                .private_routes
-                .entry(network)
-                .or_default()
-                .insert(peer_key.clone(), id)
-            && replaced != id
-        {
-            self.private_route_names.remove(&replaced);
         }
         let index = self
             .conversations
@@ -2036,7 +1908,13 @@ impl AppState {
         let Some(id) = self.channel_id(network, name) else {
             return;
         };
-        self.pending_history.insert(id, Vec::new());
+        self.history_resumed_for(id);
+    }
+
+    /// Starts reconnect recovery for a resolved channel. Unlike a regular
+    /// history request, this preserves the original resume point.
+    pub fn history_resumed_for(&mut self, id: ConversationId) {
+        self.pending_history.entry(id).or_default();
     }
 
     /// History was requested for a channel: its reply is expected, and is

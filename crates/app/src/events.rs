@@ -47,10 +47,6 @@ pub enum Event {
         id: ConversationId,
         name: String,
         kind: ConversationKind,
-        /// Whether this ID currently resolves to the peer for new messages.
-        /// History-only private conversations keep their row without adding a
-        /// nickname route when a subscriber first learns their identity.
-        routable: bool,
     },
     /// The transport is up and the sign-in starts, comparing names by
     /// `name_rule` until the server says otherwise.
@@ -100,6 +96,12 @@ pub enum Event {
         channel: String,
         message: Incoming,
     },
+    /// A channel message resolved by the backend adapter. Subscribers apply
+    /// it to this ID without resolving the channel name again.
+    ConversationChannelMessage {
+        conversation: ConversationId,
+        message: Incoming,
+    },
     /// A message another user sent to us.
     PrivateMessage(Incoming),
     /// A private message whose conversation was resolved by the backend
@@ -110,6 +112,14 @@ pub enum Event {
     },
     /// A message of ours to `target`, sent from somewhere else.
     OwnPrivateMessage {
+        target: String,
+        text: String,
+        kind: Kind,
+        meta: MessageMeta,
+    },
+    /// An echoed private message resolved by the backend adapter.
+    ConversationOwnPrivateMessage {
+        conversation: ConversationId,
         target: String,
         text: String,
         kind: Kind,
@@ -142,6 +152,13 @@ pub enum Event {
     UserQuit {
         nickname: String,
         /// The reason they gave, for the conversation log.
+        reason: String,
+        line: String,
+    },
+    /// A quit resolved by the backend adapter to a private conversation.
+    ConversationUserQuit {
+        conversation: ConversationId,
+        nickname: String,
         reason: String,
         line: String,
     },
@@ -182,6 +199,7 @@ pub enum Event {
     /// A history request resolved by the backend adapter to its conversation.
     ConversationHistoryRequested {
         conversation: ConversationId,
+        resumed: bool,
     },
     /// One line of the answer; `request` is the older-page request it
     /// answers.
@@ -224,6 +242,15 @@ pub enum Event {
         text: String,
         notice: bool,
         /// The text of a `/me` action, which `text` only describes.
+        action: Option<String>,
+    },
+    /// A private send accepted by the backend, pinned to its resolved row.
+    ConversationOutgoingAccepted {
+        conversation: ConversationId,
+        local_id: Option<u64>,
+        target: String,
+        text: String,
+        notice: bool,
         action: Option<String>,
     },
     OutgoingConfirmed {
@@ -520,17 +547,12 @@ impl AppState {
             Event::ServerNotice(line) => self.append_server_message(network, line),
             Event::SystemNotice(line) => self.append_system_message(network, line),
             Event::NameRule(rule) => self.set_name_rule(network, rule),
-            Event::ConversationIdentified {
-                id,
-                name,
-                kind,
-                routable,
-            } => match kind {
+            Event::ConversationIdentified { id, name, kind } => match kind {
                 ConversationKind::Channel => {
                     self.ensure_channel_with_id(network, &name, id);
                 }
                 ConversationKind::Private { peer_key } => {
-                    self.adopt_private_with_id(network, &peer_key, &name, id, routable);
+                    self.adopt_private_with_id(network, &peer_key, &name, id);
                 }
             },
             Event::SigningIn { name_rule, line } => {
@@ -609,6 +631,18 @@ impl AppState {
             Event::ChannelMessage { channel, message } => {
                 self.apply_channel_message(network, channel, message, context, &mut effects);
             }
+            Event::ConversationChannelMessage {
+                conversation,
+                message,
+            } => {
+                self.apply_channel_message_to(
+                    network,
+                    conversation,
+                    message,
+                    context,
+                    &mut effects,
+                );
+            }
             Event::PrivateMessage(message) => {
                 self.apply_private_message(network, message, context, &mut effects);
             }
@@ -637,6 +671,33 @@ impl AppState {
                         conversation: target,
                         kind: LogKind::Text(kind),
                         nick: self.own_nickname_or_unknown(network),
+                        body: text,
+                        time: meta.server_time,
+                    }));
+                }
+            }
+            Event::ConversationOwnPrivateMessage {
+                conversation,
+                target,
+                text,
+                kind,
+                meta,
+            } => {
+                let own = self.own_nickname_or_unknown(network);
+                if self.append_conversation_message(
+                    conversation,
+                    &own,
+                    &text,
+                    kind,
+                    meta.clone(),
+                    Unread::Leave,
+                ) && meta.provenance != Provenance::Replayed
+                {
+                    effects.push(Effect::Log(LogLine {
+                        private: true,
+                        conversation: target,
+                        kind: LogKind::Text(kind),
+                        nick: own,
                         body: text,
                         time: meta.server_time,
                     }));
@@ -723,6 +784,27 @@ impl AppState {
                     }));
                 }
             }
+            Event::ConversationUserQuit {
+                conversation,
+                nickname,
+                reason,
+                line,
+            } => {
+                if self
+                    .conversation(conversation)
+                    .is_some_and(|row| row.network == network && row.is_private())
+                {
+                    self.append_conversation_activity(conversation, line);
+                    effects.push(Effect::Log(LogLine {
+                        private: true,
+                        conversation: nickname.clone(),
+                        kind: LogKind::Quit,
+                        nick: nickname,
+                        body: reason,
+                        time: None,
+                    }));
+                }
+            }
             Event::Members { channel, members } => {
                 self.set_members(network, &channel, members);
                 self.members_changed(network, &channel, &mut effects);
@@ -773,9 +855,16 @@ impl AppState {
                     self.history_requested_for(id);
                 }
             }
-            Event::ConversationHistoryRequested { conversation } => {
+            Event::ConversationHistoryRequested {
+                conversation,
+                resumed,
+            } => {
                 if self.conversation(conversation).is_some() {
-                    self.history_requested_for(conversation);
+                    if resumed {
+                        self.history_resumed_for(conversation);
+                    } else {
+                        self.history_requested_for(conversation);
+                    }
                 }
             }
             Event::HistoryRequested {
@@ -900,6 +989,47 @@ impl AppState {
                 effects.push(Effect::OwnMessage(OwnMessage {
                     local_id,
                     private: place != Place::Channel,
+                    conversation: target,
+                    own_nickname: self.own_nickname_or_unknown(network),
+                    text,
+                    notice,
+                    action,
+                }));
+            }
+            Event::ConversationOutgoingAccepted {
+                conversation,
+                local_id,
+                target,
+                text,
+                notice,
+                action,
+            } => {
+                let before = self.latest_sequence();
+                let (kind, shown) = match action.as_deref() {
+                    Some(action) => (Kind::Action, action),
+                    None => (Kind::from_notice(notice), text.as_str()),
+                };
+                self.append_conversation_message(
+                    conversation,
+                    &self.own_nickname_or_unknown(network),
+                    shown,
+                    kind,
+                    MessageMeta::live(),
+                    Unread::Leave,
+                );
+                if self.latest_sequence() == before {
+                    return effects;
+                }
+                if let Some(local_id) = local_id {
+                    let sequence = self.latest_sequence();
+                    let pending = &mut self.session_mut(network).pending_sends;
+                    if pending.len() < MAX_PENDING_SENDS {
+                        pending.insert(local_id, (conversation, sequence, kind));
+                    }
+                }
+                effects.push(Effect::OwnMessage(OwnMessage {
+                    local_id,
+                    private: true,
                     conversation: target,
                     own_nickname: self.own_nickname_or_unknown(network),
                     text,
@@ -1082,6 +1212,67 @@ impl AppState {
             self.mark_highlighted(network, &channel);
         }
         let log = !replayed && conversation.is_some();
+        if log || notify.is_some() {
+            effects.push(Effect::Received(Received {
+                channel: Some(channel),
+                sender: message.sender,
+                text: message.text,
+                kind: message.kind,
+                server_time,
+                log,
+                notify,
+            }));
+        }
+    }
+
+    fn apply_channel_message_to(
+        &mut self,
+        network: NetworkId,
+        conversation: ConversationId,
+        message: Incoming,
+        context: &EventContext,
+        effects: &mut Vec<Effect>,
+    ) {
+        if !self
+            .conversation(conversation)
+            .is_some_and(|row| row.network == network && row.kind == ConversationKind::Channel)
+        {
+            return;
+        }
+        let server_time = message.meta.server_time;
+        let replayed = message.meta.provenance == Provenance::Replayed;
+        if !self.append_conversation_message(
+            conversation,
+            &message.sender,
+            &message.text,
+            message.kind,
+            message.meta,
+            if message.kind.is_notice() {
+                Unread::Leave
+            } else {
+                Unread::Mark
+            },
+        ) {
+            return;
+        }
+        let channel = self.conversation(conversation).unwrap().name.clone();
+        let notify = self.notice_attention(
+            network,
+            Some(conversation),
+            IncomingMessage {
+                channel: true,
+                notice: message.kind.is_notice(),
+                from_self: self.is_own_nickname(network, &message.sender),
+                mentioned: message.mentioned,
+                keyword: message.keyword,
+                replayed,
+            },
+            context,
+        );
+        if !replayed && (message.mentioned || message.keyword) {
+            self.highlight(conversation);
+        }
+        let log = !replayed;
         if log || notify.is_some() {
             effects.push(Effect::Received(Received {
                 channel: Some(channel),
