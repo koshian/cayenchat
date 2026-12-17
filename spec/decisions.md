@@ -6028,16 +6028,25 @@ the original is never sent instead.
   (#1358). Between giving XIM up and a reconnect, input goes on without the
   input method.
 
-## D114 — One XIM input context per connection (#1357)
+## D114 — Bind XIM input contexts to their editors (#1357, #1605)
 
 **Status:** Accepted
 
-- On X11 the XIM input context is created once per connection, when the first
-  window has the focus, and reused: a focus change sends `SET_IC_FOCUS` or
-  `UNSET_IC_FOCUS` (after `RESET_IC` during a composition), and moves
-  `FocusWindow` when the window changed. Upstream created a new context on
-  every `FocusIn` and never destroyed it.
-- The same connection never sends `CREATE_IC` twice. A connection whose
+- Create the first input context (IC) on window focus. Ordinary X11 focus
+  changes still use `SET_IC_FOCUS`, `UNSET_IC_FOCUS` and `FocusWindow`.
+  A click that keeps a visible composition destroys that IC before creating
+  its replacement. IBus can commit the same text after a reset reply.
+- A commit identifies its IC. When typing moves to a different editor,
+  keep the previous IC for late replies and create a new one. A pane can
+  transfer focus directly to its own editor without breaking a composition.
+  Keep at most eight ICs per connection. Destroy the oldest when necessary
+  and ignore its later replies. A retired IC cannot run key bindings in
+  another editor.
+- During replacement, hold up to 256 key events in order with their original
+  GPUI targets. Drop excess events and discard the queue on connection loss.
+  The editor owns the selection and marked text. Returned keys can run
+  actions only while their original editor and focus generation still match.
+- Only one `CREATE_IC` can be outstanding on a connection. A connection whose
   handshake step or `CREATE_IC` gets no answer for 5 s, checked after
   each batch of X events is handled (so at the latest at the next focus
   change or key, and never before an answer already received; during the
@@ -6063,7 +6072,7 @@ the original is never sent instead.
 - The attempt happens on the focus event, not on a timer: nothing runs while no
   window is focused, and a user who starts an input method later gets it at the
   next focus after the wait.
-- A new connection has a new handler and so one new input context (D114); the
+- A new connection starts with a new handler and one initial IC (D114). The
   given-up connection is dropped. The log shows each failure with the wait that
   follows (`XimReconnect::interval` in `xim_handler.rs`).
 - Accepted limitation: the connection attempt is synchronous on the UI thread,
