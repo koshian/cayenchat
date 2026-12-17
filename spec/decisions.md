@@ -6026,16 +6026,23 @@ the original is never sent instead.
   (#1358). Between giving XIM up and a reconnect, input goes on without the
   input method.
 
-## D114 — One XIM input context per connection (#1357)
+## D114 — One reusable XIM input context per connection (#1357, #1605)
 
 **Status:** Accepted
 
-- On X11 the XIM input context is created once per connection, when the first
-  window has the focus, and reused: a focus change sends `SET_IC_FOCUS` or
-  `UNSET_IC_FOCUS` (after `RESET_IC` during a composition), and moves
-  `FocusWindow` when the window changed. Upstream created a new context on
-  every `FocusIn` and never destroyed it.
-- The same connection never sends `CREATE_IC` twice. A connection whose
+- On X11 the XIM input context is created when the first window has focus and
+  reused across ordinary focus changes: a focus change sends `SET_IC_FOCUS` or
+  `UNSET_IC_FOCUS` (after `RESET_IC` when a composition is canceled), and moves
+  `FocusWindow` when the window changed. If a pointer click ends an active
+  composition, the visible preedit is first unmarked into its text field; that
+  input context is then destroyed and recreated on the same XIM connection.
+  This prevents a delayed commit from being applied to a later edit in that
+  field. Callbacks from the destroyed context are ignored. Upstream created a
+  new context on every `FocusIn` and never destroyed it.
+- While a `CREATE_IC` reply is pending, the connection has no usable input
+  context. Keyboard events received in that interval are held in a bounded,
+  ordered queue (256 events) and forwarded once the context exists; if the wait
+  fails, the queued events are discarded with XIM. A connection whose
   handshake step or `CREATE_IC` gets no answer for 5 s, checked after
   each batch of X events is handled (so at the latest at the next focus
   change or key, and never before an answer already received; during the

@@ -100,18 +100,22 @@ text. Log lines carry no text from the server's message. The tests in
 
 Upstream creates a new input context on every `FocusIn` and never destroys the
 old one. Now `XimHandler` creates one per connection, when the first window has
-the focus (`ClientWindow` needs a window), and reuses it: `focus_in` sends
-`SET_IC_FOCUS` (after `SET_IC_VALUES` of `FocusWindow` and the spot when the
-window changed or the spot is known), `focus_out` sends `UNSET_IC_FOCUS`, and
-`RESET_IC` before it when a composition is going on. A focus that arrives
-before the `CREATE_IC` reply is applied by `handle_create_ic` if the window
-still has it, with `SET_IC_VALUES` of `FocusWindow` first when the focus moved
-to another window meanwhile. A `CREATE_IC` that could not be sent does not
-wait for a reply: the next `FocusIn` asks again on the same connection. The
-wait never sends a second `CREATE_IC` on the same connection; it ends with the
-success reply, or by giving the connection up (CayenChat #1369, below).
-`ClientWindow` stays the first window. Tests in `xim_handler.rs` check the
-request sequences with a recording client.
+the focus (`ClientWindow` needs a window), and reuses it on ordinary focus
+changes: `focus_in` sends `SET_IC_FOCUS` (after `SET_IC_VALUES` of
+`FocusWindow` and the spot when the window changed or the spot is known), and
+`focus_out` sends `UNSET_IC_FOCUS`, with `RESET_IC` first when a composition is
+being canceled. When a click ends an active composition, X11 first unmarks the
+visible text in its field, then destroys and recreates that IC on the same
+connection. Callback events from an old IC are ignored. While a `CREATE_IC`
+reply is pending, up to 256 keyboard events are held in order and sent through
+the new IC after its reply; a timeout or refusal drops these pending events
+with XIM.
+A focus that arrives before the `CREATE_IC` reply is applied by
+`handle_create_ic` if the window still has it, with `SET_IC_VALUES` of
+`FocusWindow` first when the focus moved to another window meanwhile. The
+creation wait ends with the success reply, or by giving the connection up
+(CayenChat #1369, below). `ClientWindow` stays the first window. Tests in
+`xim_handler.rs` check the request sequences with a recording client.
 
 ## Stalled or refused XIM connections are given up (CayenChat #1369, D114)
 
