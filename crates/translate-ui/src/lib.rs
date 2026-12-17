@@ -12,6 +12,7 @@ pub use pair::{
     TranslatePair, again, bring_forward, choice_text, close_picker, language_button, language_key,
     load, one_plain_line, picker_key, press_picker, run, set_language, set_model, swap, swapped,
 };
+pub use panel::{PanelFocusNext, PanelFocusPrevious, PanelHost};
 pub use state::{Key, Pressed, ReceivedTranslations, View};
 
 /// A translation failure that can be presented by any host UI.

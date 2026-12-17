@@ -146,7 +146,7 @@ use cayenchat_storage::{
     ServerProfile, Settings, TextKeyTheme, ThemeMode, TranslateSendKey, UnreadLogPosition,
     WallpaperRegion,
 };
-use cayenchat_translate_ui::{effect as translate_effect, pair as translate_pair};
+use cayenchat_translate_ui::pair as translate_pair;
 use cayenchat_ui_common::input::select_unit;
 use cayenchat_ui_common::{list_keys, splitter};
 use channel_groups::GroupMenu;
@@ -8246,12 +8246,24 @@ fn fixed_bindings(channel_modifier: ChannelNumberModifier, cx: &App) -> Vec<KeyB
             FocusPreviousField,
             Some("TranslateDialog > TextInput"),
         ),
-        KeyBinding::new("tab", FocusNextField, Some("TranslatePanel")),
-        KeyBinding::new("shift-tab", FocusPreviousField, Some("TranslatePanel")),
-        KeyBinding::new("tab", FocusNextField, Some("TranslatePanel > TextInput")),
+        KeyBinding::new(
+            "tab",
+            cayenchat_translate_ui::PanelFocusNext,
+            Some("TranslatePanel"),
+        ),
         KeyBinding::new(
             "shift-tab",
-            FocusPreviousField,
+            cayenchat_translate_ui::PanelFocusPrevious,
+            Some("TranslatePanel"),
+        ),
+        KeyBinding::new(
+            "tab",
+            cayenchat_translate_ui::PanelFocusNext,
+            Some("TranslatePanel > TextInput"),
+        ),
+        KeyBinding::new(
+            "shift-tab",
+            cayenchat_translate_ui::PanelFocusPrevious,
             Some("TranslatePanel > TextInput"),
         ),
         KeyBinding::new("tab", FocusNextField, Some("PasteDialog")),

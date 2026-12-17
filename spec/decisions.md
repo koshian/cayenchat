@@ -4906,10 +4906,11 @@ then says the model is missing, with the way to get it).
   translation fields, the automatic update, the protection of a hand-edited
   translation, the cancel token that guards a result, and the language lists
   are `translate-ui::pair`, which both views own through a `Host` trait. The
-  shared crate also draws the panel and dialog content layouts; `PanelHost`
-  supplies translation/model state, and each host supplies localization,
-  colors and controls. Window lifecycle, app-specific decoration and the chat
-  draft/send path remain in CayenChat's `ui`. The
+  shared crate owns the panel state, model/language controls, copy actions and
+  rendering, as well as the dialog content layout. `PanelHost` supplies
+  translation/model state, localized text, theme colors and the app-specific
+  window frame. Window lifecycle and the chat draft/send path remain in
+  CayenChat's `ui`. The
   window asks the chat window for the translator, so the model, the queue and
   the limits (2000 bytes of input, 768 tokens of output, 2048 tokens of
   context, 8 waiting) are the app's one. A text over the limit is an error

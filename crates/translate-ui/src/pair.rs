@@ -120,8 +120,8 @@ pub struct TranslatePair {
     pub translated: Entity<TextInput>,
     /// The texts last seen in the fields, to tell a change of text from a
     /// caret move (both notify the field).
-    pub seen_source: String,
-    pub seen_translated: String,
+    seen_source: String,
+    seen_translated: String,
     pub progress: Progress,
     /// The translation was edited by hand: it is not replaced until asked.
     pub manual: bool,

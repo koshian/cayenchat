@@ -42,7 +42,13 @@ pub fn render(view: View) -> AnyElement {
                 .child(view.into_button),
         )
         .child(view.original_label)
-        .child(view.source)
+        .child(
+            div()
+                .debug_selector(|| "translate-dialog-source".into())
+                .w_full()
+                .min_w_0()
+                .child(view.source),
+        )
         .child(
             div()
                 .flex()
@@ -66,10 +72,22 @@ pub fn render(view: View) -> AnyElement {
                 )
                 .child(view.again),
         )
-        .child(view.translated)
+        .child(
+            div()
+                .debug_selector(|| "translate-dialog-translated".into())
+                .w_full()
+                .min_w_0()
+                .child(view.translated),
+        )
         .when_some(view.error, |d, error| {
             d.child(div().text_color(view.warning).child(error))
         })
-        .child(view.actions)
+        .child(
+            div()
+                .debug_selector(|| "translate-dialog-actions".into())
+                .w_full()
+                .min_w_0()
+                .child(view.actions),
+        )
         .into_any_element()
 }
