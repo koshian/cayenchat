@@ -70,7 +70,12 @@ fn invoke(list: &[&str], socket: &Socket, stdin: &[u8]) -> (i32, String, String)
                 .clone()
                 .map_err(|reason| ClientError::Refused(reason).to_string())
         },
-        &Ok(socket.path.clone()),
+        Host {
+            help: HELP,
+            open_panel: |request| {
+                ipc::open_panel(&socket.path, &request).map_err(|error| error.to_string())
+            },
+        },
         &mut &stdin[..],
         &mut out,
         &mut err,
