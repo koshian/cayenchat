@@ -338,7 +338,7 @@ pub fn run(
             }
         }
         // The daemon's or a server's words may carry anything.
-        Err(message) => fail(err, EXIT_FAILURE, &display::terminal_text(&message)),
+        Err(message) => fail(err, EXIT_FAILURE, &message),
     }
 }
 
