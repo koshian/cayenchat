@@ -189,6 +189,9 @@ pub struct AppState {
     history_paging: HashSet<NetworkId>,
     /// Older-page state of conversations that asked for one this session.
     older_history: HashMap<ConversationId, OlderHistory>,
+    /// Routes each in-flight older-page reply to the conversation that
+    /// started it, independent of the network's current name mapping.
+    older_history_targets: HashMap<(NetworkId, u64), ConversationId>,
     /// Identifies older-page requests; never reused.
     next_history_request: u64,
     /// The lowest sequence given to an older page so far.
@@ -369,6 +372,7 @@ impl AppState {
             history_blocks: HashMap::new(),
             history_paging: HashSet::new(),
             older_history: HashMap::new(),
+            older_history_targets: HashMap::new(),
             next_history_request: 0,
             older_sequence_floor: SEQUENCE_ORIGIN,
             resume_points: HashMap::new(),
@@ -555,7 +559,7 @@ impl AppState {
             self.duplicates.remove(id);
             self.pending_history.remove(id);
             self.history_blocks.remove(id);
-            self.older_history.remove(id);
+            self.remove_older_history(network, *id);
             self.resume_points.remove(id);
             self.unread.remove(id);
             self.highlighted.remove(id);
@@ -795,6 +799,8 @@ impl AppState {
                 // still on its way can no longer be accepted.
                 let could_page = self.history_paging.remove(&id);
                 self.cut_off_channels(id, could_page);
+                self.older_history_targets
+                    .retain(|(owner, _), _| *owner != id);
                 for channel in self
                     .conversations
                     .iter_mut()
@@ -1241,7 +1247,7 @@ impl AppState {
         self.duplicates.remove(&id);
         self.pending_history.remove(&id);
         self.history_blocks.remove(&id);
-        self.older_history.remove(&id);
+        self.remove_older_history(network, id);
         self.resume_points.remove(&id);
         self.unread.remove(&id);
         self.highlighted.remove(&id);
@@ -1255,6 +1261,16 @@ impl AppState {
             self.selected = Selection::Server(network);
         }
         true
+    }
+
+    fn remove_older_history(&mut self, network: NetworkId, id: ConversationId) {
+        if let Some(request) = self
+            .older_history
+            .remove(&id)
+            .and_then(|state| state.in_flight)
+        {
+            self.older_history_targets.remove(&(network, request));
+        }
     }
 
     /// Adds a message to conversation `id` (any kind). [`Unread::Mark`]
@@ -1487,7 +1503,7 @@ impl AppState {
             self.active_channels.remove(&id);
             // A page asked for while joined is not accepted after leaving,
             // and a channel left on purpose has nothing to recover.
-            self.older_history.remove(&id);
+            self.remove_older_history(network, id);
             self.resume_points.remove(&id);
             if let Some(channel) = self.conversation_mut(id) {
                 if !channel.members.is_empty() {
@@ -2200,8 +2216,9 @@ impl AppState {
     /// [`AppState::older_history_failed`].
     pub fn request_older_history(&mut self, id: ConversationId) -> Option<OlderHistoryRequest> {
         let conversation = self.conversation(id)?;
+        let network = conversation.network;
         let state = self.older_history.get(&id).copied().unwrap_or_default();
-        if !self.history_paging.contains(&conversation.network)
+        if !self.history_paging.contains(&network)
             || conversation.is_private()
             || !self.active_channels.contains(&id)
             || self.pending_history.contains_key(&id)
@@ -2233,6 +2250,7 @@ impl AppState {
                 finished: false,
             },
         );
+        self.older_history_targets.insert((network, request), id);
         Some(OlderHistoryRequest {
             request,
             native_id,
@@ -2246,6 +2264,12 @@ impl AppState {
         self.older_history
             .get(&id)
             .and_then(|state| state.in_flight)
+    }
+
+    /// The conversation that started older-history request `request` on
+    /// `network`, regardless of the current name mapping.
+    pub fn older_history_target(&self, network: NetworkId, request: u64) -> Option<ConversationId> {
+        self.older_history_targets.get(&(network, request)).copied()
     }
 
     /// Puts the answer to older-history request `request` for conversation
@@ -2361,6 +2385,9 @@ impl AppState {
         request: u64,
         beginning: bool,
     ) -> usize {
+        let network = self
+            .conversation(id)
+            .map(|conversation| conversation.network);
         let Some(state) = self.older_history.get_mut(&id) else {
             return 0;
         };
@@ -2368,6 +2395,9 @@ impl AppState {
             return 0;
         }
         state.in_flight = None;
+        if let Some(network) = network {
+            self.older_history_targets.remove(&(network, request));
+        }
         let mut added = 0;
         if let Some(block) = self.history_blocks.remove(&id)
             && block.request == request
