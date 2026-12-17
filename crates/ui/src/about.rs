@@ -139,7 +139,7 @@ struct OpenAbout(Option<WindowHandle<AboutWindow>>);
 impl Global for OpenAbout {}
 
 /// Opens the About window, or raises the one already open.
-pub fn open(i18n: &Localizer, owner: Option<&Window>, cx: &mut App) {
+pub fn open(i18n: &Localizer, cx: &mut App) {
     if let Some(handle) = cx.try_global::<OpenAbout>().and_then(|open| open.0)
         && handle
             .update(cx, |_, window, _| window.activate_window())
@@ -149,18 +149,7 @@ pub fn open(i18n: &Localizer, owner: Option<&Window>, cx: &mut App) {
     }
     let i18n = i18n.clone();
     settings_theme::ensure_kit(cx);
-    let window_size = frame_size(size(px(420.), px(480.)));
-    let owner_bounds = owner.and_then(|owner| owner_bounds(owner, cx));
-    let bounds = if cfg!(target_os = "linux")
-        && cx.compositor_name() == "X11"
-        && let Some(owner_bounds) = owner_bounds
-    {
-        centered_on(owner_bounds, window_size)
-    } else {
-        Bounds::centered(None, window_size, cx)
-    };
-    let position_x11 =
-        cfg!(target_os = "linux") && cx.compositor_name() == "X11" && owner_bounds.is_some();
+    let bounds = Bounds::centered(None, frame_size(size(px(420.), px(480.))), cx);
     let title = i18n.text(Key::AboutTitle);
     let opened = cx.open_window(
         WindowOptions {
@@ -183,142 +172,13 @@ pub fn open(i18n: &Localizer, owner: Option<&Window>, cx: &mut App) {
         move |window, cx| {
             // Gives X11 the UTF-8 title too (issue #143).
             window.os_set_title(&title);
-            cx.new(|cx| {
-                AboutWindow::new(BuildInfo::current(), i18n, position_x11, bounds, window, cx)
-            })
+            cx.new(|cx| AboutWindow::new(BuildInfo::current(), i18n, window, cx))
         },
     );
     match opened {
         Ok(handle) => cx.set_global(OpenAbout(Some(handle))),
         Err(error) => log::warn!("Could not open the About window: {error}"),
     }
-}
-
-/// Reads the owner's live X11 client origin only when About is being created.
-/// GPUI's cached bounds can lag a Mutter move or resize notification.
-fn owner_bounds(owner: &gpui::Window, _cx: &App) -> Option<Bounds<Pixels>> {
-    let bounds = owner.window_bounds().get_bounds();
-    #[cfg(not(target_os = "linux"))]
-    return Some(bounds);
-
-    #[cfg(target_os = "linux")]
-    {
-        if _cx.compositor_name() != "X11" {
-            return Some(bounds);
-        }
-
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use x11rb::connection::Connection;
-        use x11rb::protocol::xproto::ConnectionExt;
-
-        let live_origin = (|| {
-            let handle = HasWindowHandle::window_handle(owner).ok()?;
-            let RawWindowHandle::Xcb(handle) = handle.as_raw() else {
-                return None;
-            };
-            let (connection, screen_num) = x11rb::connect(None).ok()?;
-            let root = connection.setup().roots.get(screen_num)?.root;
-            let position = connection
-                .translate_coordinates(handle.window.get(), root, 0, 0)
-                .ok()?
-                .reply()
-                .ok()?;
-            let scale = owner.scale_factor();
-            Some(point(
-                px(position.dst_x as f32 / scale),
-                px(position.dst_y as f32 / scale),
-            ))
-        })();
-        Some(Bounds::new(
-            live_origin.unwrap_or(bounds.origin),
-            bounds.size,
-        ))
-    }
-}
-
-/// Places the About window at the center of its owner. X11 window managers may
-/// choose their own position for transients, so provide the owner-relative
-/// coordinates as the window's initial bounds too.
-fn centered_on(owner: Bounds<Pixels>, size: Size<Pixels>) -> Bounds<Pixels> {
-    Bounds::centered_at(
-        point(
-            owner.origin.x + owner.size.width / 2.,
-            owner.origin.y + owner.size.height / 2.,
-        ),
-        size,
-    )
-}
-
-/// Requests the owner-relative position after GPUI receives the X11 map
-/// notification. Static gravity keeps EWMH coordinates at the client origin;
-/// NorthWest gravity would add the window manager's top frame extent.
-#[cfg(target_os = "linux")]
-fn place_x11(window: &gpui::Window, bounds: Bounds<Pixels>, cx: &mut App) -> Task<()> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use x11rb::connection::Connection;
-    use x11rb::protocol::xproto::{
-        ClientMessageData, ClientMessageEvent, ConnectionExt, EventMask, Gravity,
-    };
-
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return Task::ready(());
-    };
-    let RawWindowHandle::Xcb(handle) = handle.as_raw() else {
-        return Task::ready(());
-    };
-    let window_id = handle.window.get();
-    let scale = window.scale_factor();
-    let x = (f32::from(bounds.origin.x) * scale)
-        .round()
-        .clamp(i16::MIN as f32, i16::MAX as f32) as i32;
-    let y = (f32::from(bounds.origin.y) * scale)
-        .round()
-        .clamp(i16::MIN as f32, i16::MAX as f32) as i32;
-
-    cx.background_spawn(async move {
-        let Ok((connection, screen_num)) = x11rb::connect(None) else {
-            return;
-        };
-        let Ok(atom) = connection.intern_atom(false, b"_NET_MOVERESIZE_WINDOW") else {
-            return;
-        };
-        let Ok(atom) = atom.reply() else {
-            return;
-        };
-        let Some(root) = connection
-            .setup()
-            .roots
-            .get(screen_num)
-            .map(|screen| screen.root)
-        else {
-            return;
-        };
-        let event = ClientMessageEvent::new(
-            32,
-            window_id,
-            atom.atom,
-            ClientMessageData::from([
-                u32::from(Gravity::STATIC) | (1 << 8) | (1 << 9),
-                x as u32,
-                y as u32,
-                0,
-                0,
-            ]),
-        );
-        match connection.send_event(
-            false,
-            root,
-            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-            event,
-        ) {
-            Ok(cookie) => {
-                if let Err(error) = cookie.check() {
-                    log::warn!("Could not position the About window on X11: {error}");
-                }
-            }
-            Err(error) => log::warn!("Could not position the About window on X11: {error}"),
-        }
-    })
 }
 
 /// Re-reads the language of an open About window.
@@ -349,23 +209,10 @@ pub struct AboutWindow {
     loading_os: Option<Task<()>>,
     /// Whether the button reads "Copied".
     copied: bool,
-    /// One-shot X11 placement task, started on the map notification.
-    _positioning: Option<Task<()>>,
-    /// Keeps the map notification observer alive until placement is requested.
-    _positioning_observer: Option<Subscription>,
 }
 
 impl AboutWindow {
-    fn new(
-        info: BuildInfo,
-        i18n: Localizer,
-        position_x11: bool,
-        position_bounds: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        #[cfg(not(target_os = "linux"))]
-        let _ = position_bounds;
+    fn new(info: BuildInfo, i18n: Localizer, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         // Moving the mouse alone redraws nothing, so the window asks for it to
@@ -388,22 +235,7 @@ impl AboutWindow {
             copying: None,
             loading_os: None,
             copied: false,
-            _positioning: None,
-            _positioning_observer: None,
         };
-        if position_x11 {
-            this._positioning_observer = Some(cx.observe_window_visibility(
-                window,
-                move |this, visibility, window, cx| {
-                    if visibility.is_visible() && this._positioning.is_none() {
-                        #[cfg(target_os = "linux")]
-                        {
-                            this._positioning = Some(place_x11(window, position_bounds, cx));
-                        }
-                    }
-                },
-            ));
-        }
         let os = cx.background_spawn(async { system_info::os_version() });
         this.loading_os = Some(cx.spawn(async move |this, cx| {
             let os = os.await;
@@ -642,14 +474,12 @@ impl Render for AboutWindow {
 mod tests {
     // Named imports: `super::*` would bring in `gpui::test`, which shadows
     // the `#[test]` attribute.
-    use super::{
-        AboutWindow, BuildInfo, BuildKind, COPIED_FOR, SystemDetails, centered_on, report, rows,
-    };
+    use super::{AboutWindow, BuildInfo, BuildKind, COPIED_FOR, SystemDetails, report, rows};
     use crate::localization::{Key, Localizer};
     use cayenchat_storage::Language;
     use gpui::{
-        Bounds, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
-        MouseUpEvent, Pixels, Point, point, px, size,
+        KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+        Pixels, Point, point, px,
     };
     use gpui_base::TextSelection;
 
@@ -659,15 +489,6 @@ mod tests {
             commit,
             kind,
         }
-    }
-
-    #[test]
-    fn about_bounds_are_centered_on_the_owner() {
-        let owner = Bounds::new(point(px(80.), px(70.)), size(px(620.), px(550.)));
-        let about = centered_on(owner, size(px(420.), px(480.)));
-
-        assert_eq!(about.origin, point(px(180.), px(105.)));
-        assert_eq!(about.size, size(px(420.), px(480.)));
     }
 
     #[test]
@@ -781,9 +602,7 @@ mod tests {
             crate::rebind_shortcuts(cx);
         });
         let i18n = Localizer::new(Language::Japanese);
-        let (view, cx) = cx.add_window_view(|window, cx| {
-            AboutWindow::new(build, i18n, false, Bounds::default(), window, cx)
-        });
+        let (view, cx) = cx.add_window_view(|window, cx| AboutWindow::new(build, i18n, window, cx));
         cx.run_until_parked();
         (view, cx)
     }

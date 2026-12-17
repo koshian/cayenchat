@@ -31,7 +31,7 @@ def main():
             )
         return result.stdout.strip()
 
-    def open_about(display):
+    def open_about(display, centered=True):
         windows = run("windows").splitlines()
         chat_windows = [line for line in windows if "CayenChat" in line and "について" not in line]
         chat_window = chat_windows[-1] if gnome_shell else chat_windows[0]
@@ -108,6 +108,9 @@ def main():
             mapped_geometry,
             settled_geometry,
         )
+        if not centered:
+            print(f"About owner={owner_geometry} settled={settled_geometry}")
+            return window_id, settled_bounds
         assert abs(settled_bounds[0] + settled_bounds[2] / 2 - (ox + owner_width / 2)) <= 3, (
             owner_geometry,
             settled_geometry,
@@ -120,7 +123,7 @@ def main():
             f"About owner={owner_geometry} mapped={mapped_geometry} "
             f"settled={settled_geometry} {transients}"
         )
-        return window_id
+        return window_id, settled_bounds
 
     start_args = ["start", "--app", args.app, "--screen", "1400x1000",
                   "--wm", args.wm, "--server", "127.0.0.1:9"]
@@ -149,7 +152,7 @@ def main():
         if gnome_shell:
             # Mutter also lists its frame window; move the actual X11 client.
             chat_id, _geometry, _title = chat_windows[-1].split("\t")
-        about_id = open_about(display)
+        about_id, _bounds = open_about(display)
         run("key", "alt+F4", "--no-shot")
         time.sleep(0.5)
 
@@ -160,12 +163,31 @@ def main():
         display.xdo("windowsize", chat_id, "620", "480")
         time.sleep(0.5)
         for trial in range(5):
-            about_id = open_about(display)
+            about_id, _bounds = open_about(display)
             print(f"Moved owner reopen {trial + 1}/5")
             if trial < 4:
                 run("key", "alt+F4", "--no-shot")
                 time.sleep(0.5)
 
+        # An owner near the top or bottom edge must not push About off screen:
+        # the window manager's placement is kept, not moved again after mapping.
+        run("key", "alt+F4", "--no-shot")
+        time.sleep(0.5)
+        display.xdo("windowsize", chat_id, "620", "290")
+        for owner_y in ("20", "640"):
+            display.xdo("windowmove", chat_id, "80", owner_y)
+            time.sleep(0.5)
+            about_edge, edge = open_about(display, centered=False)
+            info = display.run("xwininfo", "-id", about_edge, capture_output=True, text=True).stdout
+            # xwininfo gives the true client origin and the frame's top offset;
+            # xdotool's Y can include window-manager decorations.
+            top = int(re.search(r"Absolute upper-left Y:\s+(-?\d+)", info).group(1))
+            frame = int(re.search(r"Relative upper-left Y:\s+(-?\d+)", info).group(1))
+            assert top - frame >= 0 and top + edge[3] <= 1000, (owner_y, top, frame, edge)
+            print(f"About stays on screen with the owner at y={owner_y}: client y={top}")
+            run("key", "alt+F4", "--no-shot")
+            time.sleep(0.5)
+        about_id, _bounds = open_about(display, centered=False)
         display.xdo("windowsize", about_id, "360", "280")
         display.xdo("windowmove", about_id, "400", "300")
         time.sleep(0.5)
