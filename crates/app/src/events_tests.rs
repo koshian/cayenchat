@@ -462,6 +462,76 @@ fn part_after_older_history_completion_targets_the_named_conversation() {
 }
 
 #[test]
+fn part_with_an_equivalent_spelling_cancels_the_unique_joined_history_request() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::ASCII,
+    }]);
+    online(&mut state);
+    let square = id(&state, "#room[");
+    state.joined_channel(NET, "#room[");
+    state.set_history_paging(NET, true);
+    state.append_channel_message_at(
+        NET,
+        "#room[",
+        "bob",
+        "existing",
+        Kind::Message,
+        MessageMeta {
+            native_id: cayenchat_model::NativeMessageId::new("m500"),
+            ..MessageMeta::with_provenance(Provenance::Live)
+        },
+    );
+    let request = state.request_older_history(square).unwrap().request;
+    apply(&mut state, Event::NameRule(test_rules::BRACKETS));
+
+    let effects = apply(
+        &mut state,
+        Event::Parted {
+            channel: "#room{".into(),
+            line: "parted #room{".into(),
+        },
+    );
+    assert_eq!(effects, [Effect::Parted(square)]);
+    assert_eq!(state.older_history_target(NET, request), None);
+    assert!(!state.is_active_channel(square));
+
+    apply(
+        &mut state,
+        Event::HistoryLine {
+            name: "#room{".into(),
+            channel: true,
+            request: Some(request),
+            line: Box::new(TimelineLine {
+                sender: "alice".into(),
+                text: "delayed".into(),
+                notice: false,
+                action: false,
+                attention: false,
+                meta: MessageMeta {
+                    native_id: cayenchat_model::NativeMessageId::new("m100"),
+                    provenance: Provenance::Requested,
+                    ..MessageMeta::default()
+                },
+            }),
+        },
+    );
+    apply(
+        &mut state,
+        Event::OlderHistoryEnded {
+            channel: "#room{".into(),
+            request,
+            outcome: OlderHistory::More,
+        },
+    );
+
+    assert_eq!(texts(&state, "#room["), ["existing"]);
+    assert!(state.request_older_history(square).is_none());
+}
+
+#[test]
 fn replacing_conversations_removes_older_history_routes() {
     let mut state = state();
     online(&mut state);
