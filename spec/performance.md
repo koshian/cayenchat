@@ -1732,6 +1732,15 @@ benchmark does not exercise the DM routing case itself. Typing medians were
 235, 255 and 252 µs, and channel-switch medians were 1,692, 1,683 and 1,698 µs,
 consistent with the earlier runs.
 
+After moving channel-message application to its Adapter-resolved ID and removing
+the subscriber's private destination indexes, the same release test measured
+event-batch medians of 1,744, 1,737 and 1,734 µs (median 1,737 µs), typing
+medians of 254, 240 and 242 µs (median 242 µs), and channel-switch medians of
+1,699, 1,632 and 1,648 µs (median 1,648 µs). Against the previous branch
+medians of 1,729, 252 and 1,695 µs respectively, the event-batch change is
+0.5%; its run range overlaps the previous runs. This channel-focused test does
+not exercise private-message routing.
+
 ## GPUI 0.3 migration, PR 1 (2026-11-19, #1081)
 
 Release build, headless `perf_baseline_short_urls` (`cargo test --release

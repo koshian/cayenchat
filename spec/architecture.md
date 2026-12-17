@@ -107,8 +107,10 @@ until the server advertises one (the UI's IRC adapter configures each network
 with it, `NetworkConfig::name_rule`), and again on each new connection. The
 worker sends `Event::NameRule` when the mapping changes;
 `AppState::set_name_rule` re-keys the network's channel index (behind `AppState::channel_id`, a hash lookup
-rather than a scan of every conversation) and its private conversations (from
-the peer's name), and drops its avatar keys. If a mapping change makes two
+rather than a scan of every conversation) and drops its avatar keys. The IRC
+Adapter reindexes private destinations from their original nicknames and sends
+resolved conversation IDs to AppState; AppState does not keep a second private
+destination index. If a mapping change makes two
 existing channel rows share an index key, a PART or own KICK resolves among
 currently joined rows matching the current `NameRule`: an exact spelling wins;
 without one, the row is cleared only when there is a single matching joined
@@ -2264,6 +2266,13 @@ matches a private conversation, and `private_id` never a channel.
 
 IRC routing (the adapter):
 
+- The IRC Adapter keeps the current nickname-to-conversation mapping, keyed by
+  network and the server's `NameRule`. It retains each current nickname in its
+  original spelling and rebuilds the folded lookup when the rule changes.
+  When a folded bucket contains multiple conversations, an event naming one of
+  them uses the exact spelling to choose its ID. AppState has no parallel DM
+  destination tables; private messages, renames, quits, history starts and
+  accepted sends are applied to the ID the adapter resolved.
 - A live or replayed PRIVMSG (including CTCP ACTION) from a user to our
   nickname opens or reuses the sender's conversation, is added there and
   not to the server log, marks it unread and, if live, highlighted, and
