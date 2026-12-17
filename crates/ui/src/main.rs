@@ -7272,7 +7272,9 @@ impl ChatWindow {
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_quit(window, cx)))
             // The menu bar greys out an action no window handles, so the chat
             // window handles About itself; `open_about` covers other windows.
-            .on_action(cx.listener(|this, _: &About, _, cx| about::open(&this.i18n, cx)))
+            .on_action(cx.listener(|this, _: &About, window, cx| {
+                about::open(&this.i18n, Some(window.window_bounds().get_bounds()), cx)
+            }))
             .on_action(cx.listener(|this, _: &input::UploadImage, window, cx| {
                 this.toolbar_upload(window, cx)
             }))
@@ -7852,7 +7854,7 @@ fn open_about(cx: &mut App) {
         return;
     };
     if let Ok(i18n) = chat.read_with(cx, |chat, _| chat.i18n.clone()) {
-        about::open(&i18n, cx);
+        about::open(&i18n, None, cx);
     }
 }
 

@@ -139,7 +139,7 @@ struct OpenAbout(Option<WindowHandle<AboutWindow>>);
 impl Global for OpenAbout {}
 
 /// Opens the About window, or raises the one already open.
-pub fn open(i18n: &Localizer, cx: &mut App) {
+pub fn open(i18n: &Localizer, owner_bounds: Option<Bounds<Pixels>>, cx: &mut App) {
     if let Some(handle) = cx.try_global::<OpenAbout>().and_then(|open| open.0)
         && handle
             .update(cx, |_, window, _| window.activate_window())
@@ -149,7 +149,15 @@ pub fn open(i18n: &Localizer, cx: &mut App) {
     }
     let i18n = i18n.clone();
     settings_theme::ensure_kit(cx);
-    let bounds = Bounds::centered(None, frame_size(size(px(420.), px(480.))), cx);
+    let window_size = frame_size(size(px(420.), px(480.)));
+    let bounds = if cfg!(target_os = "linux")
+        && cx.compositor_name() == "X11"
+        && let Some(owner_bounds) = owner_bounds
+    {
+        centered_on(owner_bounds, window_size)
+    } else {
+        Bounds::centered(None, window_size, cx)
+    };
     let title = i18n.text(Key::AboutTitle);
     let opened = cx.open_window(
         WindowOptions {
@@ -179,6 +187,19 @@ pub fn open(i18n: &Localizer, cx: &mut App) {
         Ok(handle) => cx.set_global(OpenAbout(Some(handle))),
         Err(error) => log::warn!("Could not open the About window: {error}"),
     }
+}
+
+/// Places the About window at the center of its owner. X11 window managers may
+/// choose their own position for transients, so provide the owner-relative
+/// coordinates as the window's initial bounds too.
+fn centered_on(owner: Bounds<Pixels>, size: Size<Pixels>) -> Bounds<Pixels> {
+    Bounds::centered_at(
+        point(
+            owner.origin.x + owner.size.width / 2.,
+            owner.origin.y + owner.size.height / 2.,
+        ),
+        size,
+    )
 }
 
 /// Re-reads the language of an open About window.
@@ -474,12 +495,14 @@ impl Render for AboutWindow {
 mod tests {
     // Named imports: `super::*` would bring in `gpui::test`, which shadows
     // the `#[test]` attribute.
-    use super::{AboutWindow, BuildInfo, BuildKind, COPIED_FOR, SystemDetails, report, rows};
+    use super::{
+        AboutWindow, BuildInfo, BuildKind, COPIED_FOR, SystemDetails, centered_on, report, rows,
+    };
     use crate::localization::{Key, Localizer};
     use cayenchat_storage::Language;
     use gpui::{
-        KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-        Pixels, Point, point, px,
+        Bounds, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+        MouseUpEvent, Pixels, Point, point, px, size,
     };
     use gpui_base::TextSelection;
 
@@ -489,6 +512,15 @@ mod tests {
             commit,
             kind,
         }
+    }
+
+    #[test]
+    fn about_bounds_are_centered_on_the_owner() {
+        let owner = Bounds::new(point(px(80.), px(70.)), size(px(620.), px(550.)));
+        let about = centered_on(owner, size(px(420.), px(480.)));
+
+        assert_eq!(about.origin, point(px(180.), px(105.)));
+        assert_eq!(about.size, size(px(420.), px(480.)));
     }
 
     #[test]
