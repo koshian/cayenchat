@@ -34,11 +34,21 @@ def main():
     try:
         state = gui_session.load(session)
         display = gui_session.display_for(state)
+        chat = next(line for line in run("windows").splitlines() if "CayenChat" in line)
+        chat_id, _geometry, _title = chat.split("\t")
+        # Put the owner off the screen center so About's placement is observable.
+        display.xdo("windowmove", chat_id, "80", "70")
+        time.sleep(0.5)
+        chat = next(line for line in run("windows").splitlines() if "CayenChat" in line)
+        _chat_id, chat_geometry, _title = chat.split("\t")
+        cx, cy, chat_width, chat_height = map(
+            int, re.fullmatch(r"(-?\d+),(-?\d+) (\d+)x(\d+)", chat_geometry).groups()
+        )
         # Open Help → About CayenChat.
-        display.xdo("mousemove", "295", "34")
+        display.xdo("mousemove", str(cx + 293), str(cy - 6))
         display.xdo("click", "1")
         time.sleep(0.2)
-        display.xdo("mousemove", "350", "71")
+        display.xdo("mousemove", str(cx + 348), str(cy + 31))
         display.xdo("click", "1")
         time.sleep(0.5)
         about = next(
@@ -48,6 +58,8 @@ def main():
         window_id, geometry, _title = about.split("\t")
         x, y, width, height = map(int, re.fullmatch(r"(-?\d+),(-?\d+) (\d+)x(\d+)", geometry).groups())
         assert (width, height) == (420, 480), geometry
+        assert abs(x + width / 2 - (cx + chat_width / 2)) <= 60, (chat_geometry, geometry)
+        assert abs(y + height / 2 - (cy + chat_height / 2)) <= 60, (chat_geometry, geometry)
 
         display.xdo("windowsize", window_id, "360", "280")
         display.xdo("windowmove", window_id, "400", "300")
