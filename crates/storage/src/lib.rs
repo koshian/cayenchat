@@ -2887,6 +2887,95 @@ pub fn translation_ipc_path() -> Result<PathBuf, String> {
     }
 }
 
+/// Where Cayenslate keeps its own settings (#1586): `<config
+/// directory>/Cayenslate/settings.json`, or `cayenslate-settings.json` in a
+/// test build's directory. A file of its own, so that CayenChat's settings
+/// are neither read nor changed by it. Not created here.
+pub fn cayenslate_settings_path() -> Result<PathBuf, String> {
+    #[cfg(feature = "test-build")]
+    {
+        Ok(test_build_directory()?.join("cayenslate-settings.json"))
+    }
+    #[cfg(not(feature = "test-build"))]
+    {
+        let directory =
+            dirs::config_dir().ok_or("Could not find the user configuration directory.")?;
+        Ok(directory.join("Cayenslate").join("settings.json"))
+    }
+}
+
+/// Where the running Cayenslate window listens for `cayenslate --panel`
+/// (#1586): a socket (`<runtime directory>`, else `<data directory>`,
+/// `/cayenslate/ipc/panel.sock`; a test build's directory instead) or, on
+/// Windows, the named pipe prefix `\\.\pipe\Cayenslate-panel` (`-test` in a
+/// test build). It is not CayenChat's door (`translation_ipc_path`): each
+/// product has its own. Nothing is created here.
+pub fn cayenslate_ipc_path() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let suffix = if cfg!(feature = "test-build") {
+            "-test"
+        } else {
+            ""
+        };
+        Ok(PathBuf::from(format!(r"\\.\pipe\Cayenslate-panel{suffix}")))
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(feature = "test-build")]
+        let path = test_build_directory()?.join("ipc").join("panel.sock");
+        #[cfg(not(feature = "test-build"))]
+        let path = {
+            let base = dirs::runtime_dir()
+                .or_else(dirs::data_dir)
+                .ok_or("Could not find the user runtime or data directory.")?;
+            base.join("cayenslate").join("ipc").join("panel.sock")
+        };
+        Ok(short_panel_path(path))
+    }
+}
+
+/// `path` when it fits a socket address, else a socket in a directory of the
+/// user's own under `/tmp` (see `short_socket_path`), `panel-test.sock` in a
+/// test build.
+#[cfg(not(windows))]
+fn short_panel_path(path: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    if path.as_os_str().as_bytes().len() <= MAX_SOCKET_PATH {
+        return path;
+    }
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let name = if cfg!(feature = "test-build") {
+        "panel-test.sock"
+    } else {
+        "panel.sock"
+    };
+    PathBuf::from(format!("/tmp/cayenslate-{uid}")).join(name)
+}
+
+/// Writes `bytes` to `path`, readable only by the user, replacing the file
+/// whole or not at all, for the settings of a product that has a file of
+/// its own (#1586). Not flushed to the disk: the caller may be on the UI
+/// thread.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    private_file::write(path, bytes, private_file::Flush::Skip)
+        .map_err(|error| format!("Could not write {}: {error}", path.display()))
+}
+
+/// What the credential store holds for the API key saved for `url`: the
+/// address and the key, so the key cannot be taken for another address,
+/// whatever the settings file says.
+pub fn bind_translation_key(url: &str, key: &str) -> Secret {
+    Secret::new(format!("{url}\n{key}"))
+}
+
+/// The key in `secret` if it was saved for `url`.
+pub fn translation_key_for<'a>(secret: &'a Secret, url: &str) -> Option<&'a str> {
+    let (saved_for, key) = secret.expose().split_once('\n')?;
+    (saved_for == url && !key.is_empty()).then_some(key)
+}
+
 /// The longest socket path `translation_ipc_path` hands out: below the
 /// `sun_path` size of every Unix we run on (104 bytes on macOS and FreeBSD,
 /// 108 on Linux, each with its terminating NUL).

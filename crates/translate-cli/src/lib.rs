@@ -151,7 +151,7 @@ fn read_text(input: &mut impl Read) -> Result<String, String> {
         .map_err(|error| format!("could not read the standard input: {error}"))?;
     if bytes.len() > MAX_INPUT_BYTES {
         return Err(format!(
-            "the text is longer than {MAX_INPUT_BYTES} bytes, the most CayenChat translates at once"
+            "the text is longer than {MAX_INPUT_BYTES} bytes, the most that is translated at once"
         ));
     }
     let mut text =
