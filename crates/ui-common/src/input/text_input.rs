@@ -208,10 +208,6 @@ pub struct TextInput {
     content: SharedString,
     // Distinguish a moved selection from text changed since an IME key press.
     revision: u64,
-    // The selection a preedit was typed at while this field was unfocused and
-    // could not draw it. The commit that follows uses it; a new key press
-    // (`input_target`) or any text change drops it.
-    ignored_preedit_origin: Option<(u64, Range<usize>)>,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -1477,7 +1473,6 @@ impl EntityInputHandler for TextInput {
         let weak = cx.weak_entity();
         let revision = self.revision;
         let selection = self.selected_range.clone();
-        self.ignored_preedit_origin = None;
         Some(gpui::InputTarget::new(
             cx.entity_id(),
             window,
@@ -1487,13 +1482,7 @@ impl EntityInputHandler for TextInput {
                 input.update(cx, |input, cx| {
                     // Use the original byte range only for the first edit and only
                     // while valid. Subsequent draws use the editor's live mark.
-                    let original_range = |input: &Self| {
-                        // A preedit this field ignored while unfocused keeps
-                        // its own original selection for the commit.
-                        let (revision, selection) = match &input.ignored_preedit_origin {
-                            Some((r, s)) => (*r, s.clone()),
-                            None => (revision, selection.clone()),
-                        };
+                    let original_range = || {
                         (input.revision == revision
                             && input.marked_range.is_none()
                             && input.selected_range != selection)
@@ -1501,20 +1490,12 @@ impl EntityInputHandler for TextInput {
                     };
                     match edit {
                         gpui::InputEdit::Commit(text) => {
-                            let range = original_range(input);
-                            input.ignored_preedit_origin = None;
-                            input.replace_text_in_range(range, &text, window, cx)
+                            input.replace_text_in_range(original_range(), &text, window, cx)
                         }
                         // Rendering an unfocused field clears its mark. Drawing
                         // late preedit there would insert the same text twice
                         // when the commit follows on a later frame.
-                        gpui::InputEdit::Preedit(text, _)
-                            if !input.focus_handle.is_focused(window) =>
-                        {
-                            if !text.is_empty() && input.ignored_preedit_origin.is_none() {
-                                input.ignored_preedit_origin = Some((revision, selection.clone()));
-                            }
-                        }
+                        gpui::InputEdit::Preedit(..) if !input.focus_handle.is_focused(window) => {}
                         gpui::InputEdit::Preedit(text, _) if text.is_empty() => {
                             if input.marked_range.is_some() {
                                 input.replace_text_in_range(None, "", window, cx);
@@ -1522,7 +1503,7 @@ impl EntityInputHandler for TextInput {
                         }
                         gpui::InputEdit::Preedit(text, selected) => {
                             input.replace_and_mark_text_in_range(
-                                original_range(input),
+                                original_range(),
                                 &text,
                                 selected,
                                 window,
@@ -2359,7 +2340,6 @@ impl TextInput {
             focus_handle: cx.focus_handle(),
             content: "".into(),
             revision: 0,
-            ignored_preedit_origin: None,
             placeholder: "Message draft — offline mock, sending disabled".into(),
             selected_range: 0..0,
             selection_reversed: false,
@@ -2861,26 +2841,6 @@ mod shared_input_tests {
             assert_eq!(input.text(), "あ");
             assert!(!input.focus_handle.is_focused(window));
         });
-    }
-
-    #[gpui::test]
-    fn an_ignored_preedit_hands_its_selection_to_the_commit(cx: &mut gpui::TestAppContext) {
-        use gpui::{EntityInputHandler as _, InputEdit};
-
-        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new(cx));
-        // `a` at the end, then the selection moves to `TAIL`, then Enter.
-        let (first, second) = input.update_in(cx, |input, window, cx| {
-            window.focus(&input.focus_handle, cx);
-            input.set_text("TAIL日本語", cx);
-            let first = input.input_target(window, cx).unwrap();
-            input.selected_range = 0..4;
-            let second = input.input_target(window, cx).unwrap();
-            window.blur(cx);
-            (first, second)
-        });
-        first.apply(InputEdit::Preedit("あ".into(), None));
-        second.apply(InputEdit::Commit("あ".into()));
-        input.read_with(cx, |input, _| assert_eq!(input.text(), "TAIL日本語あ"));
     }
 
     #[gpui::test]

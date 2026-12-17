@@ -6052,15 +6052,6 @@ the original is never sent instead.
   Keep at most eight ICs per connection. Destroy the oldest when necessary
   and ignore its later replies. A retired IC cannot run key bindings in
   another editor.
-  A returned key carries no identity of its own (the server sends it back
-  with its time zeroed, and a key the IME consumes never returns), so keys
-  are not matched one by one. Instead, an IC left or re-entered as a new
-  focus while a key is unanswered remembers the destination it had; the
-  first press returned afterwards gets it and runs no actions. A newer key
-  that returns first loses its shortcuts once. Accepted limitation, in
-  exchange for never sending with a stale Enter. Returning to the editor of
-  the active IC reuses it. A preedit that an unfocused editor ignores hands
-  its selection to the commit that follows.
 - During replacement, hold up to 256 key events in order with their original
   GPUI targets. Drop excess events and discard the queue on connection loss.
   The editor owns the selection and marked text. Returned keys can run

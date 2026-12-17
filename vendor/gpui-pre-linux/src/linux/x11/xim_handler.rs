@@ -262,11 +262,6 @@ struct Delivery<T = gpui::InputTarget> {
     /// pressed after the user moved the selection) cannot replace it. The
     /// first commit or composition text takes it.
     origin: Option<T>,
-    /// The destination this context had when it was left with a key still
-    /// unanswered. That key may come back after the context is in use again,
-    /// and cannot be told from a newer one, so the next returned press gets
-    /// this destination and its actions do not run (fail closed).
-    stale: Option<T>,
     /// The field this context belongs to; it is reused when the field gets
     /// the focus again.
     editor: Option<gpui::EntityId>,
@@ -281,7 +276,6 @@ impl<T> Default for Delivery<T> {
         Self {
             target: None,
             origin: None,
-            stale: None,
             editor: None,
             focus_window: 0,
             preedit_text: String::new(),
@@ -303,26 +297,6 @@ impl<T: Clone> Delivery<T> {
             self.origin = target.cloned();
         }
         self.target = target.cloned();
-    }
-
-    /// The context stops being the active one, or its field gets the focus
-    /// back as a new focus. A key it still owes an answer for is now old.
-    fn leave(&mut self) {
-        if self.origin.is_some() {
-            self.stale = self.target.clone();
-        }
-    }
-
-    /// The destination of a key the server sends back. The first press that
-    /// comes back after a `leave` takes the old destination; a release only
-    /// reads it, and keys without text have no action on release.
-    fn returned_target(&mut self, press: bool) -> Option<T> {
-        let stale = if press {
-            self.stale.take()
-        } else {
-            self.stale.clone()
-        };
-        stale.or_else(|| self.target.clone())
     }
 
     /// The destination of an edit that carries text: the unanswered first
@@ -535,14 +509,7 @@ impl XimHandler {
             && let Some(old) = self.active.target.as_ref()
             && !target.is_some_and(|new| old.continues_composition(new))
         {
-            let editor = target.map(|target| target.editor());
-            if editor.is_some() && editor == self.active.editor {
-                // Back in the field of the active context, possibly after
-                // another field had the focus without a key.
-                self.active.leave();
-            } else {
-                self.switch_context(client, editor)?;
-            }
+            self.switch_context(client, target.map(|target| target.editor()))?;
         }
         if self.connected {
             self.active.editor = target.map(|target| target.editor());
@@ -577,7 +544,6 @@ impl XimHandler {
             client.unset_focus(self.im_id, self.ic_id)?;
             let (next_id, next) = self.retired.remove(position).expect("position is valid");
             let mut previous = std::mem::replace(&mut self.active, next);
-            previous.leave();
             previous.focus_window = self.focus_window;
             self.retired.push_back((self.ic_id, previous));
             self.ic_id = next_id;
@@ -595,7 +561,6 @@ impl XimHandler {
             return Err(error);
         }
         let mut previous = std::mem::take(&mut self.active);
-        previous.leave();
         previous.focus_window = self.focus_window;
         self.retired.push_back((self.ic_id, previous));
         self.connected = false;
@@ -727,8 +692,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         let Some(delivery) = self.delivery(input_context_id) else {
             return Ok(());
         };
-        let press = xev.response_type == x11rb::protocol::xproto::KEY_PRESS_EVENT;
-        let target = delivery.returned_target(press);
+        let target = delivery.target.clone();
         // The key came back unhandled, so no composition waits on it.
         delivery.origin = None;
         match xev.response_type {
@@ -1932,26 +1896,6 @@ mod tests {
         delivery.origin = None; // what a forwarded reply does
         delivery.note_key(Some(&"second"));
         assert_eq!(delivery.take_edit_target(), Some("second"));
-    }
-
-    #[test]
-    fn a_key_left_unanswered_comes_back_with_the_destination_it_had() {
-        let mut delivery = Delivery::<&str>::default();
-        delivery.note_key(Some(&"old focus"));
-        delivery.leave();
-        delivery.note_key(Some(&"new focus"));
-        assert_eq!(delivery.returned_target(false), Some("old focus"));
-        assert_eq!(delivery.returned_target(true), Some("old focus"));
-        assert_eq!(delivery.returned_target(true), Some("new focus"));
-    }
-
-    #[test]
-    fn leaving_without_an_unanswered_key_keeps_the_latest_destination() {
-        let mut delivery = Delivery::<&str>::default();
-        delivery.note_key(Some(&"focus"));
-        delivery.origin = None; // answered
-        delivery.leave();
-        assert_eq!(delivery.returned_target(true), Some("focus"));
     }
 
     #[test]
