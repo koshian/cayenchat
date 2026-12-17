@@ -1856,7 +1856,6 @@ mod tests {
 
     /// A daemon that does not let go of the model (here too busy to be
     /// asked) keeps the file, which can be removed again later.
-    #[cfg(unix)]
     #[gpui::test]
     fn a_model_the_daemon_did_not_let_go_is_not_removed(cx: &mut TestAppContext) {
         let (form, cx) = open(cx, M::Plamo0_8b, None, None, false);
