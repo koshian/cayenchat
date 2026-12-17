@@ -327,7 +327,21 @@ impl ChatWindow {
             self.close_paste_prompt(window, cx);
             return;
         };
-        let (name, private) = (conversation.name.clone(), conversation.is_private());
+        let private = conversation.is_private();
+        let name = if private {
+            self.conversation_ids
+                .peer_name(network, id)
+                .map(str::to_owned)
+        } else {
+            Some(conversation.name.clone())
+        };
+        let Some(name) = name else {
+            if let Some(prompt) = self.paste_prompt.as_mut() {
+                prompt.error = Some(self.i18n.text(Key::SelectChannel));
+            }
+            cx.notify();
+            return;
+        };
         let result = self.registered_connection(network).and_then(|connection| {
             if !self.state.is_active_channel(id) {
                 Err(self.i18n.text(Key::WaitJoin))
