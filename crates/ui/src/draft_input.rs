@@ -179,6 +179,7 @@ impl EventEmitter<DraftInputEvent> for DraftInput {}
 
 /// A pane can outlive the conversation it was displaying. Bind its input
 /// handler to the actual editor at paint time, without keeping a closed draft alive.
+#[derive(Clone)]
 pub(crate) struct PaneInput {
     drafts: WeakEntity<DraftInput>,
     selection: Selection,
@@ -232,6 +233,12 @@ impl PaneInput {
 }
 
 impl InputHandler for PaneInput {
+    fn input_target(&mut self, window: &mut Window, cx: &mut App) -> Option<gpui::InputTarget> {
+        let target = self.editor(cx, None)?.input_target(window, cx)?;
+        let pane = self.clone();
+        Some(target.guarded(move |window, cx| pane.editor(cx, window).is_some()))
+    }
+
     fn selected_text_range(
         &mut self,
         ignore_disabled: bool,

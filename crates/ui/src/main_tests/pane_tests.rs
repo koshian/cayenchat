@@ -1053,6 +1053,31 @@ fn delayed_pane_input_stays_with_its_draft_without_taking_focus(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn a_delayed_input_target_cannot_edit_a_replaced_draft(cx: &mut TestAppContext) {
+    crate::support::install_test_globals(cx);
+    let settings = crate::settings_with_channels("#a,#b");
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    let (target, old, new) = chat.update_in(cx, |chat, window, cx| {
+        window.focus(&chat.log_focus, cx);
+        let drafts = &chat.draft_input;
+        let selection = chat.state.selection();
+        let old = chat.draft_for(selection, cx);
+        let mut pane = PaneInput::new(drafts, &chat.log_focus, Default::default(), cx).unwrap();
+        let target = pane.input_target(window, cx).unwrap();
+        drafts.update(cx, |draft, cx| {
+            draft.forget(selection);
+            draft.ensure_inputs([selection], "", cx);
+        });
+        (target, old, chat.draft_for(selection, cx))
+    });
+    target.apply(gpui::InputEdit::Commit("遅延".into()));
+    old.read_with(cx, |input, _| assert_eq!(input.text(), ""));
+    new.read_with(cx, |input, _| assert_eq!(input.text(), ""));
+}
+
+#[gpui::test]
 fn pane_input_ignores_a_forgotten_draft_and_its_replacement(cx: &mut TestAppContext) {
     crate::support::install_test_globals(cx);
     let settings = crate::settings_with_channels("#a");
