@@ -6,6 +6,7 @@ members = [
   "crates/upload",
   "crates/media",
   "crates/translate",
+  "crates/translate-cli",
   "crates/cayenslated",
   "crates/app",
   "crates/ui-common",
@@ -31,6 +32,7 @@ cayenchat-irc-core = { path = "crates/irc-core" }
 cayenchat-upload = { path = "crates/upload" }
 cayenchat-media = { path = "crates/media" }
 cayenchat-translate = { path = "crates/translate" }
+cayenchat-translate-cli = { path = "crates/translate-cli" }
 cayenchat-ui-common = { path = "crates/ui-common" }
 cayenchat-translate-ui = { path = "crates/translate-ui" }
 # Local translation (#1162). A git reference, pinned by commit: crates.io's

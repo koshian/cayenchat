@@ -1,0 +1,11 @@
+[package]
+name = "cayenchat-translate-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "MPL-2.0"
+
+[dependencies]
+cayenchat-model.workspace = true
+cayenchat-translate.workspace = true
