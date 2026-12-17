@@ -1260,3 +1260,119 @@ fn history_only_private_identity_does_not_take_a_live_nickname_route() {
         assert!(!state.private_is_routable(ConversationId(71)));
     }
 }
+
+#[test]
+fn an_adapter_selected_private_id_replaces_the_subscribers_name_route() {
+    let mut state = state();
+    online(&mut state);
+    apply(
+        &mut state,
+        Event::ConversationIdentified {
+            id: ConversationId(10),
+            name: "bob".into(),
+            kind: ConversationKind::Private {
+                peer_key: "bob".into(),
+            },
+            routable: true,
+        },
+    );
+    apply(
+        &mut state,
+        Event::ConversationPrivateMessage {
+            conversation: ConversationId(10),
+            message: incoming("bob", "older bob"),
+        },
+    );
+
+    // The adapter's current route can have a larger ID than the history row.
+    apply(
+        &mut state,
+        Event::ConversationIdentified {
+            id: ConversationId(11),
+            name: "bob".into(),
+            kind: ConversationKind::Private {
+                peer_key: "bob".into(),
+            },
+            routable: true,
+        },
+    );
+    apply(
+        &mut state,
+        Event::ConversationPrivateMessage {
+            conversation: ConversationId(11),
+            message: incoming("bob", "current bob"),
+        },
+    );
+
+    assert_eq!(state.private_id(NET, "bob"), Some(ConversationId(11)));
+    assert!(!state.private_is_routable(ConversationId(10)));
+    assert_eq!(
+        state
+            .conversation(ConversationId(10))
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
+    assert_eq!(
+        state
+            .conversation(ConversationId(11))
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn conversation_history_request_uses_its_adapter_resolved_id() {
+    let mut state = state();
+    let id = ConversationId(27);
+    apply(
+        &mut state,
+        Event::ConversationIdentified {
+            id,
+            name: "alice".into(),
+            kind: ConversationKind::Private {
+                peer_key: "alice".into(),
+            },
+            routable: true,
+        },
+    );
+    apply(
+        &mut state,
+        Event::ConversationHistoryRequested { conversation: id },
+    );
+
+    apply(
+        &mut state,
+        Event::ConversationHistoryLine {
+            conversation: id,
+            request: None,
+            line: Box::new(TimelineLine {
+                sender: "alice".into(),
+                text: "pinned history".into(),
+                notice: false,
+                action: false,
+                attention: false,
+                meta: MessageMeta::with_provenance(Provenance::Replayed),
+            }),
+        },
+    );
+    apply(
+        &mut state,
+        Event::ConversationHistoryEnded {
+            conversation: id,
+            gap_note: None,
+        },
+    );
+
+    assert!(
+        state
+            .conversation(id)
+            .unwrap()
+            .messages
+            .iter()
+            .any(|message| { message.text == "pinned history" })
+    );
+}

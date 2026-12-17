@@ -179,6 +179,10 @@ pub enum Event {
         channel: bool,
         resumed: bool,
     },
+    /// A history request resolved by the backend adapter to its conversation.
+    ConversationHistoryRequested {
+        conversation: ConversationId,
+    },
     /// One line of the answer; `request` is the older-page request it
     /// answers.
     HistoryLine {
@@ -767,6 +771,11 @@ impl AppState {
                 let key = self.name_rule(network).fold(&name);
                 if let Some(id) = self.private_conversation(network, &key, &name, Missing::Create) {
                     self.history_requested_for(id);
+                }
+            }
+            Event::ConversationHistoryRequested { conversation } => {
+                if self.conversation(conversation).is_some() {
+                    self.history_requested_for(conversation);
                 }
             }
             Event::HistoryRequested {

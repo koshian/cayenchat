@@ -1098,7 +1098,22 @@ impl AppState {
         routable: bool,
     ) -> Option<ConversationId> {
         if let Some(conversation) = self.conversation(id) {
-            return (conversation.network == network && conversation.is_private()).then_some(id);
+            if conversation.network != network || !conversation.is_private() {
+                return None;
+            }
+            if routable {
+                self.set_private_route_for_id(network, id, peer_key, name);
+                if let Some(position) = self.conversation_position(id) {
+                    let conversation = self.changed_conversation(position);
+                    conversation.kind = ConversationKind::Private {
+                        peer_key: peer_key.to_owned(),
+                    };
+                    conversation.name = name.to_owned();
+                }
+            } else {
+                self.remove_private_route_for_id(network, id);
+            }
+            return Some(id);
         }
         let id = self.add_conversation_with_id_and_route(
             network,
@@ -1110,12 +1125,58 @@ impl AppState {
             routable,
         )?;
         if routable {
-            self.private_route_names.insert(id, name.to_owned());
+            self.set_private_route_for_id(network, id, peer_key, name);
             if self.status(network) == Some(&ConnectionStatus::Online) {
                 self.active_channels.insert(id);
             }
         }
         Some(id)
+    }
+
+    /// Applies the adapter's current route decision for `id` to this
+    /// subscriber's send index. The adapter has already chosen the ID; this
+    /// only materializes that choice for UI commands that start from a row.
+    fn set_private_route_for_id(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        peer_key: &str,
+        name: &str,
+    ) {
+        let displaced = {
+            let routes = self.private_routes.entry(network).or_default();
+            routes.retain(|key, route| *route != id && key != peer_key);
+            routes.insert(peer_key.to_owned(), id)
+        };
+        if let Some(displaced) = displaced.filter(|displaced| *displaced != id) {
+            self.private_route_names.remove(&displaced);
+        }
+        let rule = self.name_rule(network);
+        let stale: Vec<_> = self
+            .private_route_names
+            .iter()
+            .filter_map(|(other, old_name)| {
+                (*other != id
+                    && self.conversation(*other).is_some_and(|conversation| {
+                        conversation.network == network && rule.fold(old_name) == peer_key
+                    }))
+                .then_some(*other)
+            })
+            .collect();
+        for stale in stale {
+            self.private_route_names.remove(&stale);
+        }
+        self.private_route_names.insert(id, name.to_owned());
+    }
+
+    fn remove_private_route_for_id(&mut self, network: NetworkId, id: ConversationId) {
+        if let Some(routes) = self.private_routes.get_mut(&network) {
+            routes.retain(|_, route| *route != id);
+            if routes.is_empty() {
+                self.private_routes.remove(&network);
+            }
+        }
+        self.private_route_names.remove(&id);
     }
 
     /// A private conversation's peer changed name. The conversation follows
@@ -1174,15 +1235,7 @@ impl AppState {
             return false;
         }
         let to_key = self.name_rule(network).fold(to_name);
-        if let Some(routes) = self.private_routes.get_mut(&network) {
-            routes.retain(|_, route| *route != id);
-            if let Some(replaced) = routes.insert(to_key.clone(), id)
-                && replaced != id
-            {
-                self.private_route_names.remove(&replaced);
-            }
-        }
-        self.private_route_names.insert(id, to_name.to_owned());
+        self.set_private_route_for_id(network, id, &to_key, to_name);
         let conversation = self.changed_conversation(position);
         conversation.kind = ConversationKind::Private { peer_key: to_key };
         conversation.name = to_name.to_owned();
