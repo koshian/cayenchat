@@ -973,8 +973,25 @@ fn a_second_door_at_the_same_place_reports_that_it_could_not_open() {
         thread::sleep(Duration::from_millis(5));
     }
     let (failed, report) = mpsc::channel();
-    let _second = Listening::open_or(&path, Arc::new(Echo(Mutex::default())), move || {
-        let _ = failed.send(());
+    let _second = Listening::open_or(&path, Arc::new(Echo(Mutex::default())), move |kind| {
+        let _ = failed.send(kind);
     });
+    // In one process the first door's release is what is waited for, so the
+    // kind is not `AddrInUse` here; another process gives that kind.
     report.recv_timeout(Duration::from_secs(10)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_door_blocked_by_a_file_reports_a_kind_other_than_in_use() {
+    let directory = tempdir().unwrap();
+    let path = endpoint(directory.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"not a socket").unwrap();
+    let (failed, report) = mpsc::channel();
+    let _door = Listening::open_or(&path, Arc::new(Echo(Mutex::default())), move |kind| {
+        let _ = failed.send(kind);
+    });
+    let kind = report.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_ne!(kind, io::ErrorKind::AddrInUse);
 }

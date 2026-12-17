@@ -648,16 +648,16 @@ static OPENING: Mutex<()> = Mutex::new(());
 
 impl Listening {
     pub fn open(path: &Path, handler: Arc<dyn Handler>) -> Self {
-        Self::open_or(path, handler, || {})
+        Self::open_or(path, handler, |_| {})
     }
 
-    /// Like `open`; `failed` is called (on the door's thread) when the door
+    /// Like `open`; `failed` is called with the error kind (on the door's thread) when the door
     /// could not be opened, for instance because another process listens
     /// there. It is not called for a door that was closed first.
     pub fn open_or(
         path: &Path,
         handler: Arc<dyn Handler>,
-        failed: impl FnOnce() + Send + 'static,
+        failed: impl FnOnce(io::ErrorKind) + Send + 'static,
     ) -> Self {
         let closed = Arc::new((Mutex::new(false), Condvar::new()));
         let flag = closed.clone();
@@ -675,7 +675,7 @@ impl Listening {
                     Err(error) => {
                         if error.kind() != io::ErrorKind::Interrupted {
                             log::warn!("translation socket: could not listen: {error}");
-                            failed();
+                            failed(error.kind());
                         }
                         return;
                     }

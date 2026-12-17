@@ -43,6 +43,8 @@ pub struct Cayenslate {
     last_panel_request: Option<Instant>,
     /// A credential write is running (see `write_key`).
     key_busy: bool,
+    /// The program is to end as soon as `key_busy` is over.
+    quit_pending: bool,
     door: CancelToken,
     _listening: Option<Listening>,
 }
@@ -82,6 +84,7 @@ impl Cayenslate {
             settings_window: None,
             last_panel_request: None,
             key_busy: false,
+            quit_pending: false,
             door: CancelToken::new(),
             _listening: None,
         };
@@ -105,13 +108,18 @@ impl Cayenslate {
         // Another window already listens (two `cayenslate --panel` started
         // this program at once): this one has nothing to do, and ends, so
         // that no window is left that does not receive the texts.
+        // Only that case ends the program: a door that cannot be opened for
+        // another reason (say, a file in the socket's place) leaves this
+        // window usable, just without `--panel`.
         let (failed, taken) = futures_channel::oneshot::channel::<()>();
-        self._listening = Some(Listening::open_or(&path, Arc::new(bridge), move || {
-            let _ = failed.send(());
+        self._listening = Some(Listening::open_or(&path, Arc::new(bridge), move |kind| {
+            if kind == std::io::ErrorKind::AddrInUse {
+                let _ = failed.send(());
+            }
         }));
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             if taken.await.is_ok() {
-                cx.update(|cx| cx.quit());
+                let _ = this.update(cx, |this, cx| this.quit(cx));
             }
         })
         .detach();
@@ -236,7 +244,7 @@ impl Cayenslate {
             let outcome = this
                 .update(cx, |this, cx| {
                     this.key_busy = false;
-                    match written {
+                    let result = match written {
                         Ok(()) => {
                             let saved = key_url.is_some();
                             this.change_settings(
@@ -249,13 +257,29 @@ impl Cayenslate {
                             )
                         }
                         Err(error) => Err(error.to_string()),
+                    };
+                    // A quit asked for meanwhile waits for the settings to
+                    // match the store.
+                    if this.quit_pending {
+                        cx.quit();
                     }
+                    result
                 })
                 .unwrap_or(Ok(()));
             let _ = done.send(outcome);
         })
         .detach();
         Some(result)
+    }
+
+    /// Ends the program, once a credential write that is running has put its
+    /// result in the settings. Every way out goes through here.
+    pub fn quit(&mut self, cx: &mut Context<Self>) {
+        if self.key_busy {
+            self.quit_pending = true;
+        } else {
+            cx.quit();
+        }
     }
 
     /// The files of the models were looked at again.

@@ -48,14 +48,22 @@ fn main() {
         theme::apply(cx);
         bind_keys(cx);
         let app = cx.new(Cayenslate::new);
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        // Every way out asks the application, which holds the quit back
+        // while a credential write is under way.
+        let quitter = app.downgrade();
+        cx.on_action(move |_: &Quit, cx| {
+            if quitter.update(cx, |app, cx| app.quit(cx)).is_err() {
+                cx.quit();
+            }
+        });
         let opener = app.downgrade();
+        let closer = app.downgrade();
         cx.on_action(move |_: &OpenSettings, cx| {
             let _ = opener.update(cx, |app, cx| app.open_settings(cx));
         });
         // The program ends with its last window.
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+        cx.on_window_closed(move |cx, _| {
+            if cx.windows().is_empty() && closer.update(cx, |app, cx| app.quit(cx)).is_err() {
                 cx.quit();
             }
         })
