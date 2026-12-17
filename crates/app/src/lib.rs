@@ -1180,29 +1180,24 @@ impl AppState {
     }
 
     pub fn parted_channel(&mut self, network: NetworkId, name: &str) -> Option<ConversationId> {
-        let indexed = self.channel_id(network, name);
-        // A CASEMAPPING change can make two existing rows share one folded
-        // index entry. Prefer the row whose original name the server sent.
-        let id = match indexed {
-            Some(id)
-                if self
-                    .conversation(id)
-                    .is_some_and(|conversation| conversation.name == name) =>
-            {
-                Some(id)
-            }
-            Some(id) => Some(
-                self.conversations
-                    .iter()
-                    .find(|conversation| {
-                        conversation.network == network
-                            && conversation.kind == ConversationKind::Channel
-                            && conversation.name == name
-                    })
-                    .map_or(id, |conversation| conversation.id),
-            ),
-            None => None,
-        };
+        let rule = self.name_rule(network);
+        // A CASEMAPPING change can make multiple rows share an index key.
+        // Resolve only among joined rows so an exact but unjoined row cannot
+        // shadow the channel the server actually removed us from.
+        let joined = self.conversations.iter().filter(|conversation| {
+            conversation.network == network
+                && conversation.kind == ConversationKind::Channel
+                && self.active_channels.contains(&conversation.id)
+                && rule.same(&conversation.name, name)
+        });
+        let exact = joined
+            .clone()
+            .find(|conversation| conversation.name == name);
+        let id = exact.map(|conversation| conversation.id).or_else(|| {
+            let mut joined = joined;
+            let first = joined.next()?;
+            joined.next().is_none().then_some(first.id)
+        });
         if let Some(id) = id {
             self.active_channels.remove(&id);
             // A page asked for while joined is not accepted after leaving,
