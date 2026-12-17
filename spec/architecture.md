@@ -2462,10 +2462,12 @@ of queued LATEST requests; one per channel. Every accepted request ends in
 exactly one `OlderChannelHistory` (`More`, `Beginning`, `Failed`); PART,
 KICK or losing the capability ends queued ones as failures.
 
-Insertion (`insert_older_history`): the answer is matched by its request
-number, so a page for a left channel, a closed or replaced conversation, or
-an ended session is ignored (the UI also drops events of an old connection
-generation). Lines already near the top of the log (a repeated page,
+Insertion (`insert_older_history`): the app records each in-flight request's
+network and conversation when it starts. Its lines and end are routed by that
+request record, so a later `CASEMAPPING` change cannot send them to a different
+conversation with the same folded name. A page for a left channel, a closed or
+replaced conversation, or an ended session is ignored (the UI also drops
+events of an old connection generation). Lines already near the top of the log (a repeated page,
 recent history, playback) are skipped with a temporary duplicate filter
 seeded from the oldest 256 lines, and lines received recently with the
 conversation's own filter (checked, not recorded, so paging does not push

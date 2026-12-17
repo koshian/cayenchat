@@ -202,6 +202,71 @@ fn replayed_and_repeated_messages() {
 }
 
 #[test]
+fn older_history_stays_with_its_conversation_when_name_rules_change() {
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: NET,
+        name: "net".into(),
+        channels: vec!["#room[".into(), "#room{".into()],
+        name_rule: test_rules::ASCII,
+    }]);
+    online(&mut state);
+    state.joined_channel(NET, "#room[");
+    state.joined_channel(NET, "#room{");
+    state.set_history_paging(NET, true);
+    let second = state.channel_id(NET, "#room{").unwrap();
+    state.append_channel_message_at(
+        NET,
+        "#room{",
+        "bob",
+        "existing",
+        Kind::Message,
+        MessageMeta {
+            native_id: cayenchat_model::NativeMessageId::new("m500"),
+            ..MessageMeta::with_provenance(Provenance::Live)
+        },
+    );
+    let request = state.request_older_history(second).unwrap().request;
+
+    apply(&mut state, Event::NameRule(test_rules::BRACKETS));
+    apply(
+        &mut state,
+        Event::HistoryLine {
+            name: "#room{".into(),
+            channel: true,
+            request: Some(request),
+            line: Box::new(TimelineLine {
+                sender: "alice".into(),
+                text: "older".into(),
+                notice: false,
+                action: false,
+                attention: false,
+                meta: MessageMeta {
+                    native_id: cayenchat_model::NativeMessageId::new("m100"),
+                    provenance: Provenance::Requested,
+                    ..MessageMeta::default()
+                },
+            }),
+        },
+    );
+    apply(
+        &mut state,
+        Event::OlderHistoryEnded {
+            channel: "#room{".into(),
+            request,
+            outcome: OlderHistory::More,
+        },
+    );
+
+    assert_eq!(
+        state.conversation(second).unwrap().messages[0].text,
+        "older"
+    );
+    assert_eq!(state.older_history_in_flight(second), None);
+    let first = state.channel_id(NET, "#room[").unwrap();
+    assert!(state.conversation(first).unwrap().messages.is_empty());
+}
+
+#[test]
 fn messages_keep_their_order_of_arrival() {
     let mut state = state();
     online(&mut state);
