@@ -48,6 +48,12 @@ use super::{
 
 const MAX_PENDING_XIM_KEYS: usize = 256;
 
+struct PendingXimKey {
+    event: Event,
+    focus_id: gpui::FocusId,
+    edit_range: Option<std::ops::Range<usize>>,
+}
+
 use crate::linux::{
     DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
     is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
@@ -215,7 +221,7 @@ pub struct X11ClientState {
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
     pub(crate) xim_handler: Option<XimHandler>,
     /// Key events received while a replacement XIM context is being created.
-    pending_xim_keys: VecDeque<Event>,
+    pending_xim_keys: VecDeque<PendingXimKey>,
     /// Paces the attempts to connect to XIM again after it was given up.
     xim_reconnect: XimReconnect,
     pub modifiers: Modifiers,
@@ -746,6 +752,28 @@ impl X11Client {
             }
 
             for event in events.into_iter() {
+                let event_window = match &event {
+                    Event::KeyPress(key) | Event::KeyRelease(key) => Some(key.event),
+                    _ => None,
+                };
+                let target_window = event_window.and_then(|id| self.get_window(id));
+                let target_focus_id = target_window
+                    .as_ref()
+                    .and_then(X11WindowStatePtr::input_focus_id);
+                let capture_edit_range = matches!(&event, Event::KeyPress(_))
+                    && target_focus_id.is_some_and(|focus_id| {
+                        self.0.borrow().xim_handler.as_ref().is_some_and(|handler| {
+                            handler.is_creating() || !handler.has_field(focus_id)
+                        })
+                    });
+                let target_selection = if capture_edit_range {
+                    target_window
+                        .as_ref()
+                        .zip(target_focus_id)
+                        .and_then(|(window, focus_id)| window.input_selection_for_focus(focus_id))
+                } else {
+                    None
+                };
                 let mut state = self.0.borrow_mut();
                 if !state.has_xim() {
                     drop(state);
@@ -756,15 +784,38 @@ impl X11Client {
                 let Some((mut ximc, mut xim_handler)) = state.take_xim() else {
                     continue;
                 };
+                let was_creating = xim_handler.is_creating();
+                if let (Some(focus_id), Some(window_id)) = (target_focus_id, event_window) {
+                    let spot = target_window
+                        .as_ref()
+                        .and_then(|window| {
+                            target_focus_id
+                                .and_then(|focus_id| window.get_ime_area_for_focus(focus_id))
+                                .or_else(|| window.get_ime_area())
+                        })
+                        .map(|area| xim::Point {
+                            x: u32::from(area.origin.x + area.size.width) as i16,
+                            y: u32::from(area.origin.y + area.size.height) as i16,
+                        });
+                    xim_handler
+                        .focus_in_field(&mut ximc, focus_id, window_id, spot)
+                        .ok();
+                    state.composing = xim_handler.active_is_composing();
+                }
                 let xim_connected = xim_handler.connected;
                 if !xim_connected
                     && xim_handler.is_creating()
+                    && target_focus_id.is_some()
                     && matches!(&event, Event::KeyPress(_) | Event::KeyRelease(_))
                 {
                     if state.pending_xim_keys.len() < MAX_PENDING_XIM_KEYS {
-                        state.pending_xim_keys.push_back(event);
+                        state.pending_xim_keys.push_back(PendingXimKey {
+                            event,
+                            focus_id: target_focus_id.unwrap(),
+                            edit_range: target_selection,
+                        });
                     } else {
-                        log::warn!("Dropping X11 key input while the XIM input context is recreated");
+                        log::warn!("Dropping X11 key input while its XIM context is being created");
                     }
                     state.restore_xim(ximc, xim_handler);
                     continue;
@@ -781,14 +832,20 @@ impl X11Client {
                 state.restore_xim(ximc, xim_handler);
                 // The connection works once its input context exists; the wait
                 // starts over then, once.
-                let created = !xim_connected
-                    && state.xim_handler.as_ref().is_some_and(|handler| handler.connected);
-                let pending_xim_keys = if created {
+                let created = was_creating
+                    && state
+                        .xim_handler
+                        .as_ref()
+                        .is_some_and(|handler| !handler.is_creating() && handler.connected);
+                let pending_focus_id = if created {
                     log::info!("XIM input context created");
                     state.xim_reconnect.succeeded();
-                    state.pending_xim_keys.drain(..).collect::<Vec<_>>()
+                    state
+                        .xim_handler
+                        .as_ref()
+                        .and_then(XimHandler::active_focus_id)
                 } else {
-                    Vec::new()
+                    None
                 };
                 drop(state);
 
@@ -796,17 +853,22 @@ impl X11Client {
                     self.handle_xim_callback_event(event);
                 }
 
-                for event in pending_xim_keys {
-                    self.xim_handle_event(event);
+                if let Some(focus_id) = pending_focus_id {
+                    self.dispatch_pending_xim_keys(self.take_pending_xim_keys(focus_id));
                 }
 
                 match xim_filtered {
                     Ok(handled) => {
                         if handled {
+                            self.advance_pending_xim_context();
                             continue;
                         }
                         if xim_connected {
-                            self.xim_handle_event(event);
+                            self.xim_handle_event_for_focus(
+                                event,
+                                target_focus_id,
+                                target_selection,
+                            );
                         } else {
                             self.handle_event(event);
                         }
@@ -820,6 +882,7 @@ impl X11Client {
                         }
                     }
                 }
+                self.advance_pending_xim_context();
             }
             self.give_up_stalled_xim();
 
@@ -900,6 +963,104 @@ impl X11Client {
         }
     }
 
+    fn take_pending_xim_keys(&self, focus_id: gpui::FocusId) -> Vec<PendingXimKey> {
+        let mut state = self.0.borrow_mut();
+        let mut pending = Vec::new();
+        state.pending_xim_keys.retain(|key| {
+            if key.focus_id == focus_id {
+                pending.push(PendingXimKey {
+                    event: key.event.clone(),
+                    focus_id,
+                    edit_range: key.edit_range.clone(),
+                });
+                false
+            } else {
+                true
+            }
+        });
+        pending
+    }
+
+    fn dispatch_pending_xim_keys(&self, pending: Vec<PendingXimKey>) {
+        for pending in pending {
+            let window_id = match &pending.event {
+                Event::KeyPress(key) | Event::KeyRelease(key) => key.event,
+                _ => continue,
+            };
+            if let Some(window) = self.get_window(window_id)
+                && let Some(range) = pending.edit_range.clone()
+                && let Some(mut handler) = window.input_handler_for_focus(pending.focus_id)
+            {
+                handler.set_selected_text_range(range);
+            }
+            self.xim_handle_event_for_focus(
+                pending.event,
+                Some(pending.focus_id),
+                pending.edit_range,
+            );
+        }
+    }
+
+    fn advance_pending_xim_context(&self) {
+        loop {
+            let desired = {
+                let mut state = self.0.borrow_mut();
+                state
+                    .xim_handler
+                    .as_mut()
+                    .and_then(XimHandler::take_desired_focus)
+            };
+            let next = desired.map(|(focus_id, window, spot)| (focus_id, window, spot));
+            let next = next.or_else(|| {
+                self.0
+                    .borrow()
+                    .pending_xim_keys
+                    .front()
+                    .and_then(|pending| match &pending.event {
+                        Event::KeyPress(key) | Event::KeyRelease(key) => {
+                            Some((pending.focus_id, key.event, None))
+                        }
+                        _ => None,
+                    })
+            });
+            let Some((focus_id, window_id, queued_spot)) = next else {
+                return;
+            };
+            let Some(window) = self.get_window(window_id) else {
+                self.take_pending_xim_keys(focus_id);
+                continue;
+            };
+            let spot = queued_spot.or_else(|| {
+                window.get_ime_area_for_focus(focus_id).map(|area| xim::Point {
+                    x: u32::from(area.origin.x + area.size.width) as i16,
+                    y: u32::from(area.origin.y + area.size.height) as i16,
+                })
+            });
+            let (has_field, connected) = {
+                let mut state = self.0.borrow_mut();
+                let Some((mut ximc, mut handler)) = state.take_xim() else {
+                    return;
+                };
+                let was_creating = handler.is_creating();
+                handler
+                    .focus_in_field(&mut ximc, focus_id, window_id, spot)
+                    .ok();
+                state.composing = handler.active_is_composing();
+                let ready = !was_creating && handler.connected && !handler.is_creating();
+                let has_field = handler.has_field(focus_id);
+                state.restore_xim(ximc, handler);
+                (has_field, ready)
+            };
+            if connected {
+                self.dispatch_pending_xim_keys(self.take_pending_xim_keys(focus_id));
+            } else if !has_field {
+                return;
+            } else {
+                return;
+            }
+        }
+    }
+
     pub fn enable_ime(&self) {
         let mut state = self.0.borrow_mut();
         if !state.has_xim() {
@@ -928,20 +1089,33 @@ impl X11Client {
                 });
             }
         }
-        // The input context of the connection is reused; this only moves the
-        // focus to it (CayenChat #1357).
-        xim_handler.focus_in(&mut ximc, spot).ok();
+        // Reuse the focused field's input context when its focus returns
+        // (CayenChat #1357, #1605).
+        if let Some(window_id) = window_id
+            && let Some(window) = self.get_window(window_id)
+            && let Some(focus_id) = window.input_focus_id()
+        {
+            xim_handler
+                .focus_in_field(&mut ximc, focus_id, window_id, spot)
+                .ok();
+        } else {
+            xim_handler.focus_in(&mut ximc, spot).ok();
+        }
         let mut state = self.0.borrow_mut();
+        state.composing = xim_handler.active_is_composing();
         state.restore_xim(ximc, xim_handler);
     }
 
-    fn recreate_ime_context(&self, window: xproto::Window) {
+    fn recreate_ime_context(&self, window: xproto::Window, focus_id: Option<gpui::FocusId>) {
         let mut state = self.0.borrow_mut();
         let Some((mut ximc, mut xim_handler)) = state.take_xim() else {
             return;
         };
         state.composing = false;
         xim_handler.window = window;
+        if let Some(focus_id) = focus_id {
+            xim_handler.select_field(&mut ximc, focus_id, window);
+        }
         let result = xim_handler.recreate_input_context(&mut ximc, None);
         state.restore_xim(ximc, xim_handler);
         drop(state);
@@ -1186,7 +1360,11 @@ impl X11Client {
                     state_fields.ximc.as_mut(),
                     state_fields.xim_handler.as_mut(),
                 ) {
-                    handler.focus_out(ximc, composing).ok();
+                    if let Some(focus_id) = window.input_focus_id() {
+                        handler.focus_out_field(ximc, focus_id, composing).ok();
+                    } else {
+                        handler.focus_out(ximc, composing).ok();
+                    }
                 }
                 drop(state);
                 window.handle_ime_delete();
@@ -1349,8 +1527,13 @@ impl X11Client {
 
                 if state.composing && state.ximc.is_some() {
                     drop(state);
-                    window.handle_ime_unmark();
-                    self.recreate_ime_context(event.event);
+                    if let Some(focus_id) = window.input_focus_id() {
+                        window.handle_ime_unmark_for_focus(focus_id);
+                        self.recreate_ime_context(event.event, Some(focus_id));
+                    } else {
+                        window.handle_ime_unmark();
+                        self.recreate_ime_context(event.event, None);
+                    }
                     state = self.0.borrow_mut();
                 } else if let Some(text) = state.pre_edit_text.take() {
                     if let Some(compose_state) = state.compose_state.as_mut() {
@@ -1618,21 +1801,71 @@ impl X11Client {
 
     fn handle_xim_callback_event(&self, event: XimCallbackEvent) {
         match event {
-            XimCallbackEvent::XimXEvent(event) => {
-                self.handle_event(event);
+            XimCallbackEvent::XimXEvent(event, focus_id) => {
+                if let (Some(focus_id), Event::KeyPress(key)) = (focus_id, &event)
+                    && let Some(window) = self.get_window(key.event)
+                {
+                    let state = self.0.borrow();
+                    let modifiers = modifiers_from_state(key.state);
+                    let key_state = xkb_state_for_key_event(&state.xkb, key.state);
+                    let keystroke = keystroke_from_xkb(&key_state, modifiers, key.detail.into());
+                    drop(state);
+                    window.handle_input_for_focus(
+                        focus_id,
+                        PlatformInput::KeyDown(gpui::KeyDownEvent {
+                            keystroke,
+                            is_held: false,
+                            prefer_character_input: false,
+                        }),
+                    );
+                } else {
+                    self.handle_event(event);
+                }
             }
-            XimCallbackEvent::XimCommitEvent(window, text) => {
-                self.xim_handle_commit(window, text);
+            XimCallbackEvent::XimResetIcReply(window_id, focus_id) => {
+                self.xim_handle_reset_reply(window_id, focus_id);
             }
-            XimCallbackEvent::XimPreeditEvent(window, text, selected, ended) => {
-                self.xim_handle_preedit(window, text, selected, ended);
+            XimCallbackEvent::XimPreeditStart(window_id, focus_id) => {
+                let range = self
+                    .get_window(window_id)
+                    .and_then(|window| window.input_selection_for_focus(focus_id))
+                    .map(|range| range.start..range.start);
+                if let Some(handler) = self.0.borrow_mut().xim_handler.as_mut() {
+                    handler.set_edit_range_for_field(focus_id, range);
+                }
+            }
+            XimCallbackEvent::XimCommitEvent(window, focus_id, range, text) => {
+                self.xim_handle_commit(window, focus_id, range, text);
+            }
+            XimCallbackEvent::XimPreeditEvent(
+                window,
+                focus_id,
+                text,
+                replacement_range,
+                selected,
+                ended,
+            ) => {
+                self.xim_handle_preedit(
+                    window,
+                    focus_id,
+                    text,
+                    replacement_range,
+                    selected,
+                    ended,
+                );
             }
         };
     }
 
-    fn xim_handle_event(&self, event: Event) -> Option<()> {
+    fn xim_handle_event_for_focus(
+        &self,
+        event: Event,
+        focus_id: Option<gpui::FocusId>,
+        edit_range: Option<std::ops::Range<usize>>,
+    ) -> Option<()> {
         match event {
             Event::KeyPress(key) | Event::KeyRelease(key) => {
+                let window = self.get_window(key.event)?;
                 let mut state = self.0.borrow_mut();
                 state.pre_key_char_down = Some(keystroke_from_xkb(
                     &state.xkb,
@@ -1642,6 +1875,21 @@ impl X11Client {
                 let (mut ximc, mut xim_handler) = state.take_xim()?;
                 drop(state);
                 xim_handler.window = key.event;
+                if let (Some(focus_id), Event::KeyPress(_)) = (focus_id, &event)
+                    && edit_range.is_some()
+                {
+                    xim_handler.prepare_key_for_field(
+                        &mut ximc,
+                        focus_id,
+                        key.event,
+                        edit_range.clone(),
+                    );
+                    if let Some(range) = edit_range {
+                        if let Some(mut input_handler) = window.input_handler_for_focus(focus_id) {
+                            input_handler.set_selected_text_range(range);
+                        }
+                    }
+                }
                 let forwarded = ximc.forward_event(
                     xim_handler.im_id,
                     xim_handler.ic_id,
@@ -1664,22 +1912,55 @@ impl X11Client {
         Some(())
     }
 
-    fn xim_handle_commit(&self, window: xproto::Window, text: String) -> Option<()> {
+    fn xim_handle_commit(
+        &self,
+        window: xproto::Window,
+        focus_id: Option<gpui::FocusId>,
+        range: Option<std::ops::Range<usize>>,
+        text: String,
+    ) -> Option<()> {
         let Some(window) = self.get_window(window) else {
             log::error!("bug: Failed to get window for XIM commit");
             return None;
         };
         let mut state = self.0.borrow_mut();
-        state.composing = false;
+        if state.xim_handler.as_ref().and_then(XimHandler::active_focus_id) == focus_id {
+            state.composing = false;
+        }
         drop(state);
-        window.handle_ime_commit(text);
+        if let Some(focus_id) = focus_id {
+            window.handle_ime_commit_for_focus(focus_id, range, &text);
+        } else {
+            window.handle_ime_commit(text);
+        }
+        Some(())
+    }
+
+    fn xim_handle_reset_reply(
+        &self,
+        window_id: xproto::Window,
+        focus_id: Option<gpui::FocusId>,
+    ) -> Option<()> {
+        let window = self.get_window(window_id)?;
+        let mut state = self.0.borrow_mut();
+        if state.xim_handler.as_ref().and_then(XimHandler::active_focus_id) == focus_id {
+            state.composing = false;
+        }
+        drop(state);
+        if let Some(focus_id) = focus_id {
+            window.handle_ime_preedit_for_focus(focus_id, String::new(), None, None);
+        } else {
+            window.handle_ime_delete();
+        }
         Some(())
     }
 
     fn xim_handle_preedit(
         &self,
         window: xproto::Window,
+        focus_id: Option<gpui::FocusId>,
         text: String,
+        replacement_range: Option<std::ops::Range<usize>>,
         selected: Option<std::ops::Range<usize>>,
         ended: bool,
     ) -> Option<()> {
@@ -1690,23 +1971,40 @@ impl X11Client {
 
         let mut state = self.0.borrow_mut();
         let (mut ximc, xim_handler) = state.take_xim()?;
-        state.composing = !ended && !text.is_empty();
+        if xim_handler.active_focus_id() == focus_id {
+            state.composing = !ended && !text.is_empty();
+        }
         drop(state);
-        if ended {
+        if let Some(focus_id) = focus_id {
+            if ended {
+                window.handle_ime_preedit_for_focus(focus_id, String::new(), None, None);
+            } else {
+                window.handle_ime_preedit_for_focus(
+                    focus_id,
+                    text,
+                    replacement_range,
+                    selected,
+                );
+            }
+        } else if ended {
             window.handle_ime_delete();
         } else {
             window.handle_ime_preedit(text, selected);
         }
 
-        if let Some(scaled_area) = window.get_ime_area() {
-            let ic_attributes = xim_handler.spot_ic_attributes(
-                &ximc,
-                xim::Point {
-                    x: u32::from(scaled_area.origin.x + scaled_area.size.width) as i16,
-                    y: u32::from(scaled_area.origin.y + scaled_area.size.height) as i16,
-                },
-            );
-            ximc.set_ic_values(xim_handler.im_id, xim_handler.ic_id, ic_attributes)
+        let ime_area = focus_id
+            .and_then(|focus_id| window.get_ime_area_for_focus(focus_id))
+            .or_else(|| window.get_ime_area());
+        if let Some(scaled_area) = ime_area {
+            xim_handler
+                .update_spot_for_focus(
+                    &mut ximc,
+                    focus_id,
+                    xim::Point {
+                        x: u32::from(scaled_area.origin.x + scaled_area.size.width) as i16,
+                        y: u32::from(scaled_area.origin.y + scaled_area.size.height) as i16,
+                    },
+                )
                 .ok();
         }
         let mut state = self.0.borrow_mut();

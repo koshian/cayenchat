@@ -1,4 +1,5 @@
 use std::default::Default;
+use std::collections::HashMap;
 
 use x11rb::errors::{ReplyError, ReplyOrIdError};
 use x11rb::protocol::{Event, xproto};
@@ -76,9 +77,8 @@ pub fn handle_xim_error<C: Client>(
 ) -> bool {
     let (reason, server_alive) = match XimFailure::of(error) {
         XimFailure::Message(reason) => {
-            // A refused `CREATE_IC` gives the connection up, and the
-            // reconnect makes a new one with its own input context (#1369):
-            // the same connection never sends `CREATE_IC` twice.
+            // A refused `CREATE_IC` gives the connection up; the next
+            // connection can create contexts for focused fields again (#1369).
             let Some(code) = xim_handler
                 .as_ref()
                 .and_then(|handler| handler.refused_creation(error))
@@ -153,6 +153,11 @@ pub(crate) fn give_up<C: Client>(
         client.reset_ic(handler.im_id, handler.ic_id).ok();
         client.destroy_ic(handler.im_id, handler.ic_id).ok();
     }
+    if server_alive {
+        for context in handler.contexts.values() {
+            client.destroy_ic(handler.im_id, context.ic_id).ok();
+        }
+    }
     // Before `XIM_CONNECT_REPLY` the client may not know the server's window.
     if server_alive && handler.server_connected {
         client.disconnect().ok();
@@ -202,8 +207,8 @@ impl XimReconnect {
 }
 
 /// Connects again when XIM was given up (or never connected) and the wait after
-/// the last failure is over. The new connection gets a new handler, so exactly
-/// one input context is created for it, once a window has the focus.
+/// the last failure is over. The new connection gets a new handler and
+/// creates contexts for focused fields as they are needed.
 ///
 /// Returns whether a connection was made. It is not yet open: the handshake
 /// goes on with the events, like the first one at startup.
@@ -238,9 +243,34 @@ pub fn reconnect<C>(
 }
 
 pub enum XimCallbackEvent {
-    XimXEvent(x11rb::protocol::Event),
-    XimPreeditEvent(xproto::Window, String, Option<std::ops::Range<usize>>, bool),
-    XimCommitEvent(xproto::Window, String),
+    XimXEvent(x11rb::protocol::Event, Option<gpui::FocusId>),
+    XimPreeditStart(xproto::Window, gpui::FocusId),
+    XimResetIcReply(xproto::Window, Option<gpui::FocusId>),
+    XimPreeditEvent(
+        xproto::Window,
+        Option<gpui::FocusId>,
+        String,
+        Option<std::ops::Range<usize>>,
+        Option<std::ops::Range<usize>>,
+        bool,
+    ),
+    XimCommitEvent(
+        xproto::Window,
+        Option<gpui::FocusId>,
+        Option<std::ops::Range<usize>>,
+        String,
+    ),
+}
+
+#[derive(Default)]
+struct XimInputContext {
+    ic_id: u16,
+    window: xproto::Window,
+    focus_window: xproto::Window,
+    focused: bool,
+    preedit_text: String,
+    preedit_feedbacks: Vec<xim::Feedback>,
+    edit_range: Option<std::ops::Range<usize>>,
 }
 
 pub struct XimHandler {
@@ -270,6 +300,11 @@ pub struct XimHandler {
     focused: bool,
     /// The window the server has as `FocusWindow` of the input context.
     focus_window: xproto::Window,
+    focus_id: Option<gpui::FocusId>,
+    contexts: HashMap<gpui::FocusId, XimInputContext>,
+    context_order: Vec<gpui::FocusId>,
+    desired_focus: Option<(gpui::FocusId, xproto::Window, Option<xim::Point>)>,
+    active_edit_range: Option<std::ops::Range<usize>>,
 }
 
 impl XimHandler {
@@ -278,9 +313,201 @@ impl XimHandler {
     pub const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     /// Bound the text and per-character feedback retained for one preedit.
     pub const MAX_PREEDIT_CHARS: usize = 16_384;
+    /// Bound reusable field contexts, including the currently selected one.
+    pub const MAX_INPUT_CONTEXTS: usize = 8;
 
     pub fn is_creating(&self) -> bool {
         self.creating
+    }
+
+    pub fn active_focus_id(&self) -> Option<gpui::FocusId> {
+        self.focus_id
+    }
+
+    pub fn active_is_composing(&self) -> bool {
+        !self.preedit_text.is_empty()
+    }
+
+    pub fn take_desired_focus(
+        &mut self,
+    ) -> Option<(gpui::FocusId, xproto::Window, Option<xim::Point>)> {
+        self.desired_focus.take()
+    }
+
+    pub fn has_field(&self, focus_id: gpui::FocusId) -> bool {
+        self.focus_id == Some(focus_id) || self.contexts.contains_key(&focus_id)
+    }
+
+    pub fn set_edit_range_for_field(
+        &mut self,
+        focus_id: gpui::FocusId,
+        range: Option<std::ops::Range<usize>>,
+    ) {
+        if self.focus_id == Some(focus_id) {
+            self.active_edit_range = range;
+        } else if let Some(context) = self.contexts.get_mut(&focus_id) {
+            context.edit_range = range;
+        }
+    }
+
+    fn store_active_context(&mut self) {
+        let Some(focus_id) = self.focus_id else {
+            return;
+        };
+        if !self.connected {
+            return;
+        }
+        let context = XimInputContext {
+            ic_id: self.ic_id,
+            window: self.window,
+            focus_window: self.focus_window,
+            focused: self.focused,
+            preedit_text: std::mem::take(&mut self.preedit_text),
+            preedit_feedbacks: std::mem::take(&mut self.preedit_feedbacks),
+            edit_range: self.active_edit_range.take(),
+        };
+        self.context_order.retain(|id| *id != focus_id);
+        self.context_order.push(focus_id);
+        self.contexts.insert(focus_id, context);
+    }
+
+    fn activate_field<C: Client>(
+        &mut self,
+        client: &mut C,
+        focus_id: gpui::FocusId,
+        window: xproto::Window,
+    ) {
+        if self.focus_id == Some(focus_id) {
+            self.window = window;
+            return;
+        }
+        let field_is_cached = self.contexts.contains_key(&focus_id);
+        self.store_active_context();
+        if !field_is_cached && self.contexts.len() >= Self::MAX_INPUT_CONTEXTS {
+            if let Some(evicted) = self.context_order.first().copied() {
+                self.context_order.remove(0);
+                if let Some(context) = self.contexts.remove(&evicted) {
+                    client.destroy_ic(self.im_id, context.ic_id).ok();
+                }
+            }
+        }
+        self.focus_id = Some(focus_id);
+        self.window = window;
+        self.connected = false;
+        self.ic_id = 0;
+        self.focus_window = window;
+        self.focused = false;
+        self.preedit_text.clear();
+        self.preedit_feedbacks.clear();
+        self.active_edit_range = None;
+        if let Some(context) = self.contexts.remove(&focus_id) {
+            self.connected = true;
+            self.ic_id = context.ic_id;
+            self.window = context.window;
+            self.focus_window = context.focus_window;
+            self.focused = context.focused;
+            self.preedit_text = context.preedit_text;
+            self.preedit_feedbacks = context.preedit_feedbacks;
+            self.active_edit_range = context.edit_range;
+            self.context_order.retain(|id| *id != focus_id);
+            self.context_order.push(focus_id);
+        }
+    }
+
+    pub fn select_field<C: Client>(
+        &mut self,
+        client: &mut C,
+        focus_id: gpui::FocusId,
+        window: xproto::Window,
+    ) {
+        self.activate_field(client, focus_id, window);
+    }
+
+    pub fn focus_in_field<C: Client>(
+        &mut self,
+        client: &mut C,
+        focus_id: gpui::FocusId,
+        window: xproto::Window,
+        spot: Option<xim::Point>,
+    ) -> Result<(), ClientError> {
+        if self.creating && self.focus_id != Some(focus_id) {
+            self.desired_focus = Some((focus_id, window, spot));
+            return Ok(());
+        }
+        if self.focus_id != Some(focus_id) && self.connected && self.focused {
+            client.unset_focus(self.im_id, self.ic_id)?;
+            self.focused = false;
+        }
+        self.activate_field(client, focus_id, window);
+        self.desired_focus = None;
+        self.focus_in(client, spot)
+    }
+
+    pub fn focus_out_field<C: Client>(
+        &mut self,
+        client: &mut C,
+        focus_id: gpui::FocusId,
+        composing: bool,
+    ) -> Result<(), ClientError> {
+        if self.focus_id == Some(focus_id) {
+            return self.focus_out(client, composing);
+        }
+        if let Some(context) = self.contexts.get_mut(&focus_id) {
+            if context.focused {
+                client.unset_focus(self.im_id, context.ic_id)?;
+                context.focused = false;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn update_spot_for_focus<C: Client>(
+        &self,
+        client: &mut C,
+        focus_id: Option<gpui::FocusId>,
+        spot: xim::Point,
+    ) -> Result<(), ClientError> {
+        let context = focus_id.and_then(|focus_id| self.contexts.get(&focus_id));
+        let (ic_id, context_window) = if self.focus_id == focus_id && self.connected {
+            (self.ic_id, self.window)
+        } else if let Some(context) = context {
+            (context.ic_id, context.window)
+        } else {
+            return Ok(());
+        };
+        let attributes = client
+            .build_ic_attributes()
+            .push(AttributeName::FocusWindow, context_window)
+            .nested_list(AttributeName::PreeditAttributes, |builder| {
+                builder.push(AttributeName::SpotLocation, spot);
+            })
+            .build();
+        client.set_ic_values(self.im_id, ic_id, attributes)
+    }
+
+    pub fn prepare_key_for_field<C: Client>(
+        &mut self,
+        client: &mut C,
+        focus_id: gpui::FocusId,
+        window: xproto::Window,
+        edit_range: Option<std::ops::Range<usize>>,
+    ) -> bool {
+        self.activate_field(client, focus_id, window);
+        if !self.connected {
+            return false;
+        }
+        if self.preedit_text.is_empty() && self.edit_range_is_none() {
+            self.set_edit_range(edit_range);
+        }
+        true
+    }
+
+    fn edit_range_is_none(&self) -> bool {
+        self.active_edit_range.is_none()
+    }
+
+    fn set_edit_range(&mut self, range: Option<std::ops::Range<usize>>) {
+        self.active_edit_range = range;
     }
 
     /// Made with the connection, whose handshake has just started.
@@ -300,6 +527,11 @@ impl XimHandler {
             creating: false,
             focused: false,
             focus_window: Default::default(),
+            focus_id: None,
+            contexts: HashMap::default(),
+            context_order: Vec::new(),
+            desired_focus: None,
+            active_edit_range: None,
         }
     }
 
@@ -413,6 +645,7 @@ impl XimHandler {
         self.connected = false;
         self.preedit_text.clear();
         self.preedit_feedbacks.clear();
+        self.active_edit_range = None;
         let attributes = self.create_ic_attributes(client, spot);
         self.create_ic(client, attributes)
     }
@@ -473,8 +706,8 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
                 .get(&AttributeName::QueryInputStyle)
                 .map(Vec::as_slice),
         );
-        // The one input context of this connection is created when a window
-        // has the focus (`focus_in`), or now if one already has.
+        // A field's input context is created when it has focus (`focus_in`),
+        // or now if one already has.
         self.ready = true;
         self.waiting_since = None;
         if self.focused {
@@ -517,15 +750,31 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         input_context_id: u16,
         text: &str,
     ) -> Result<(), ClientError> {
-        if !self.connected || input_context_id != self.ic_id {
-            return Ok(());
-        }
-        self.preedit_text.clear();
-        self.preedit_feedbacks.clear();
-        self.last_callback_event = Some(XimCallbackEvent::XimCommitEvent(
-            self.window,
-            String::from(text),
-        ));
+        let event = if self.connected && input_context_id == self.ic_id {
+            self.preedit_text.clear();
+            self.preedit_feedbacks.clear();
+            Some(XimCallbackEvent::XimCommitEvent(
+                self.window,
+                self.focus_id,
+                self.active_edit_range.take(),
+                String::from(text),
+            ))
+        } else {
+            self.contexts
+                .iter_mut()
+                .find(|(_, context)| context.ic_id == input_context_id)
+                .map(|(focus_id, context)| {
+                    context.preedit_text.clear();
+                    context.preedit_feedbacks.clear();
+                    XimCallbackEvent::XimCommitEvent(
+                        context.window,
+                        Some(*focus_id),
+                        context.edit_range.take(),
+                        String::from(text),
+                    )
+                })
+        };
+        self.last_callback_event = event;
         Ok(())
     }
 
@@ -538,15 +787,30 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         xev: C::XEvent,
     ) -> Result<(), ClientError> {
         if !self.connected || input_context_id != self.ic_id {
+            if let Some((focus_id, _context)) = self
+                .contexts
+                .iter()
+                .find(|(_, context)| context.ic_id == input_context_id)
+            {
+                match xev.response_type {
+                    x11rb::protocol::xproto::KEY_PRESS_EVENT => {
+                        self.last_callback_event = Some(XimCallbackEvent::XimXEvent(Event::KeyPress(xev), Some(*focus_id)));
+                    }
+                    x11rb::protocol::xproto::KEY_RELEASE_EVENT => {
+                        self.last_callback_event = Some(XimCallbackEvent::XimXEvent(Event::KeyRelease(xev), Some(*focus_id)));
+                    }
+                    _ => {}
+                }
+            }
             return Ok(());
         }
         match xev.response_type {
             x11rb::protocol::xproto::KEY_PRESS_EVENT => {
-                self.last_callback_event = Some(XimCallbackEvent::XimXEvent(Event::KeyPress(xev)));
+                self.last_callback_event = Some(XimCallbackEvent::XimXEvent(Event::KeyPress(xev), self.focus_id));
             }
             x11rb::protocol::xproto::KEY_RELEASE_EVENT => {
                 self.last_callback_event =
-                    Some(XimCallbackEvent::XimXEvent(Event::KeyRelease(xev)));
+                    Some(XimCallbackEvent::XimXEvent(Event::KeyRelease(xev), self.focus_id));
             }
             _ => {}
         }
@@ -569,27 +833,53 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         preedit_string: &str,
         feedbacks: Vec<xim::Feedback>,
     ) -> Result<(), ClientError> {
-        if !self.connected || input_context_id != self.ic_id {
-            return Ok(());
-        }
-        if !apply_preedit_draw(
-            &mut self.preedit_text,
-            &mut self.preedit_feedbacks,
-            chg_first,
-            chg_len,
-            status,
-            preedit_string,
-            feedbacks,
-        ) {
-            return Ok(());
-        }
-        let selected = selected_feedback_range(&self.preedit_feedbacks);
-        self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
-            self.window,
-            self.preedit_text.clone(),
-            selected,
-            false,
-        ));
+        let event = if self.connected && input_context_id == self.ic_id {
+            if !apply_preedit_draw(
+                &mut self.preedit_text,
+                &mut self.preedit_feedbacks,
+                chg_first,
+                chg_len,
+                status,
+                preedit_string,
+                feedbacks,
+            ) {
+                return Ok(());
+            }
+            Some(XimCallbackEvent::XimPreeditEvent(
+                self.window,
+                self.focus_id,
+                self.preedit_text.clone(),
+                self.active_edit_range.clone(),
+                selected_feedback_range(&self.preedit_feedbacks),
+                false,
+            ))
+        } else {
+            self.contexts
+                .iter_mut()
+                .find(|(_, context)| context.ic_id == input_context_id)
+                .and_then(|(focus_id, context)| {
+                    apply_preedit_draw(
+                        &mut context.preedit_text,
+                        &mut context.preedit_feedbacks,
+                        chg_first,
+                        chg_len,
+                        status,
+                        preedit_string,
+                        feedbacks,
+                    )
+                    .then(|| {
+                        XimCallbackEvent::XimPreeditEvent(
+                            context.window,
+                            Some(*focus_id),
+                            context.preedit_text.clone(),
+                            context.edit_range.clone(),
+                            selected_feedback_range(&context.preedit_feedbacks),
+                            false,
+                        )
+                    })
+                })
+        };
+        self.last_callback_event = event;
         Ok(())
     }
 
@@ -599,11 +889,25 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         _input_method_id: u16,
         input_context_id: u16,
     ) -> Result<(), ClientError> {
-        if !self.connected || input_context_id != self.ic_id {
-            return Ok(());
+        if self.connected && input_context_id == self.ic_id {
+            self.preedit_text.clear();
+            self.preedit_feedbacks.clear();
+            if let Some(focus_id) = self.focus_id {
+                self.last_callback_event =
+                    Some(XimCallbackEvent::XimPreeditStart(self.window, focus_id));
+            }
+        } else if let Some((focus_id, context)) = self
+            .contexts
+            .iter_mut()
+            .find(|(_, context)| context.ic_id == input_context_id)
+        {
+            context.preedit_text.clear();
+            context.preedit_feedbacks.clear();
+            self.last_callback_event = Some(XimCallbackEvent::XimPreeditStart(
+                context.window,
+                *focus_id,
+            ));
         }
-        self.preedit_text.clear();
-        self.preedit_feedbacks.clear();
         Ok(())
     }
 
@@ -613,17 +917,35 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         _input_method_id: u16,
         input_context_id: u16,
     ) -> Result<(), ClientError> {
-        if !self.connected || input_context_id != self.ic_id {
-            return Ok(());
-        }
-        self.preedit_text.clear();
-        self.preedit_feedbacks.clear();
-        self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
-            self.window,
-            String::new(),
-            None,
-            true,
-        ));
+        let event = if self.connected && input_context_id == self.ic_id {
+            self.preedit_text.clear();
+            self.preedit_feedbacks.clear();
+            Some(XimCallbackEvent::XimPreeditEvent(
+                self.window,
+                self.focus_id,
+                String::new(),
+                self.active_edit_range.clone(),
+                None,
+                true,
+            ))
+        } else {
+            self.contexts
+                .iter_mut()
+                .find(|(_, context)| context.ic_id == input_context_id)
+                .map(|(focus_id, context)| {
+                    context.preedit_text.clear();
+                    context.preedit_feedbacks.clear();
+                    XimCallbackEvent::XimPreeditEvent(
+                        context.window,
+                        Some(*focus_id),
+                        String::new(),
+                        context.edit_range.clone(),
+                        None,
+                        true,
+                    )
+                })
+        };
+        self.last_callback_event = event;
         Ok(())
     }
 
@@ -634,17 +956,21 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         input_context_id: u16,
         _preedit_text: &str,
     ) -> Result<(), ClientError> {
-        if !self.connected || input_context_id != self.ic_id {
-            return Ok(());
-        }
-        self.preedit_text.clear();
-        self.preedit_feedbacks.clear();
-        self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
-            self.window,
-            String::new(),
-            None,
-            true,
-        ));
+        let event = if self.connected && input_context_id == self.ic_id {
+            self.preedit_text.clear();
+            self.preedit_feedbacks.clear();
+            Some(XimCallbackEvent::XimResetIcReply(self.window, self.focus_id))
+        } else {
+            self.contexts
+                .iter_mut()
+                .find(|(_, context)| context.ic_id == input_context_id)
+                .map(|(focus_id, context)| {
+                    context.preedit_text.clear();
+                    context.preedit_feedbacks.clear();
+                    XimCallbackEvent::XimResetIcReply(context.window, Some(*focus_id))
+                })
+        };
+        self.last_callback_event = event;
         Ok(())
     }
 }
@@ -1109,8 +1435,11 @@ mod tests {
     type SentLog = std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>;
 
     /// After giving up, the wait of #1358 passes and a new connection makes
-    /// its own single input context.
-    fn reconnects_with_one_new_context(ximc: &mut Option<Recording>, handler: &mut Option<XimHandler>) {
+    /// a field context when it next receives focus.
+    fn reconnects_with_a_new_field_context(
+        ximc: &mut Option<Recording>,
+        handler: &mut Option<XimHandler>,
+    ) {
         use std::time::{Duration, Instant};
         let mut retry = XimReconnect::default();
         let now = Instant::now();
@@ -1138,7 +1467,7 @@ mod tests {
         assert!(ximc.is_none() && handler.is_none());
         // No second `CREATE_IC` on this connection, and it is let go.
         assert_eq!(*sent.borrow(), ["CreateIc", "Disconnect"]);
-        reconnects_with_one_new_context(&mut ximc, &mut handler);
+        reconnects_with_a_new_field_context(&mut ximc, &mut handler);
     }
 
     #[test]
@@ -1154,7 +1483,7 @@ mod tests {
         ));
         assert!(ximc.is_none() && handler.is_none());
         assert_eq!(*sent.borrow(), ["CreateIc", "Disconnect"]);
-        reconnects_with_one_new_context(&mut ximc, &mut handler);
+        reconnects_with_a_new_field_context(&mut ximc, &mut handler);
     }
 
     #[test]
@@ -1203,7 +1532,76 @@ mod tests {
             .unwrap();
         assert!(matches!(
             handler.last_callback_event,
-            Some(XimCallbackEvent::XimCommitEvent(10, ref text)) if text == "fresh"
+            Some(XimCallbackEvent::XimCommitEvent(10, None, None, ref text)) if text == "fresh"
+        ));
+    }
+
+    #[test]
+    fn reset_reply_and_preedit_done_keep_the_originating_field_until_commit() {
+        let mut handler = XimHandler::new();
+        let focus_id = gpui::FocusId::default();
+        handler.contexts.insert(
+            focus_id,
+            XimInputContext {
+                ic_id: 8,
+                window: 11,
+                edit_range: Some(4..8),
+                ..XimInputContext::default()
+            },
+        );
+
+        ClientHandler::<Recording>::handle_preedit_start(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            8,
+        )
+        .unwrap();
+        assert!(matches!(
+            handler.last_callback_event.take(),
+            Some(XimCallbackEvent::XimPreeditStart(11, id)) if id == focus_id
+        ));
+        handler.set_edit_range_for_field(focus_id, Some(4..4));
+        assert_eq!(handler.contexts[&focus_id].edit_range, Some(4..4));
+
+        ClientHandler::<Recording>::handle_reset_ic(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            8,
+            "",
+        )
+        .unwrap();
+        assert!(matches!(
+            handler.last_callback_event.take(),
+            Some(XimCallbackEvent::XimResetIcReply(11, Some(id))) if id == focus_id
+        ));
+
+        ClientHandler::<Recording>::handle_commit(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            8,
+            "あ",
+        )
+        .unwrap();
+        assert!(matches!(
+            handler.last_callback_event.take(),
+            Some(XimCallbackEvent::XimCommitEvent(11, Some(id), Some(ref range), ref text))
+                if id == focus_id && range == &(4..4) && text == "あ"
+        ));
+
+        ClientHandler::<Recording>::handle_preedit_done(
+            &mut handler,
+            &mut Recording::default(),
+            1,
+            8,
+        )
+        .unwrap();
+        assert!(matches!(
+            handler.last_callback_event,
+            Some(XimCallbackEvent::XimPreeditEvent(11, Some(id), _, _, _, true))
+                if id == focus_id
         ));
     }
 
@@ -1449,7 +1847,7 @@ mod tests {
         let (mut client, mut handler) = (ximc.take().unwrap(), handler.take().unwrap());
         assert!(!handler.connected);
 
-        // Input starts again: handshake, then one input context.
+        // Input starts again: handshake, then a context for the focused field.
         ClientHandler::<Recording>::handle_open(&mut handler, &mut client, 1).unwrap();
         handler.ready = true;
         handler.window = 10;
@@ -1478,7 +1876,7 @@ mod tests {
     }
 
     #[test]
-    fn a_connection_given_up_and_made_again_gets_its_own_single_context() {
+    fn a_connection_given_up_and_made_again_creates_a_context_for_the_focused_field() {
         let mut state = Composing::new(true);
         assert!(state.fail(ClientError::from(x11rb::errors::ConnectionError::UnknownError)));
         state.assert_given_up();

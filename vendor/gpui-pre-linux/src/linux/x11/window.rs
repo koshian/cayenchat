@@ -30,10 +30,13 @@ use x11rb::{
 };
 
 use std::{
-    cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
+    cell::RefCell, collections::{HashMap, VecDeque}, ffi::c_void, fmt::Display, num::NonZeroU32,
+    ptr::NonNull, rc::Rc, sync::Arc,
 };
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
+
+const MAX_RETAINED_INPUT_HANDLERS: usize = 8;
 
 x11rb::atom_manager! {
     pub XcbAtoms: AtomsCookie {
@@ -274,6 +277,8 @@ pub struct X11WindowState {
     renderer: Option<WgpuRenderer>,
     display: Rc<dyn PlatformDisplay>,
     input_handler: Option<PlatformInputHandler>,
+    input_handlers_by_focus: HashMap<gpui::FocusId, PlatformInputHandler>,
+    input_handler_focus_order: VecDeque<gpui::FocusId>,
     appearance: WindowAppearance,
     background_appearance: WindowBackgroundAppearance,
     maximized_vertical: bool,
@@ -839,6 +844,8 @@ impl X11WindowState {
                 renderer: Some(renderer),
                 atoms: *atoms,
                 input_handler: None,
+                input_handlers_by_focus: HashMap::default(),
+                input_handler_focus_order: VecDeque::new(),
                 active: false,
                 // The window is not mapped until the client sees `MapNotify`.
                 visibility: WindowVisibility::Hidden,
@@ -1221,6 +1228,27 @@ impl X11WindowStatePtr {
         }
     }
 
+    pub fn handle_input_for_focus(&self, focus_id: gpui::FocusId, input: PlatformInput) {
+        if self.is_blocked() {
+            return;
+        }
+        let callback = self.callbacks.borrow_mut().input.take();
+        if let Some(mut fun) = callback {
+            let result = fun(input.clone());
+            self.callbacks.borrow_mut().input = Some(fun);
+            if !result.propagate {
+                return;
+            }
+        }
+        if let PlatformInput::KeyDown(event) = input
+            && event.keystroke.modifiers.is_subset_of(&Modifiers::shift())
+            && let Some(key_char) = &event.keystroke.key_char
+            && let Some(mut handler) = self.input_handler_for_focus(focus_id)
+        {
+            handler.replace_text_in_range(None, key_char);
+        }
+    }
+
     pub fn handle_ime_commit(&self, text: String) {
         if self.is_blocked() {
             return;
@@ -1231,6 +1259,103 @@ impl X11WindowStatePtr {
             input_handler.replace_text_in_range(None, &text);
             let mut state = self.state.borrow_mut();
             state.input_handler = Some(input_handler);
+        }
+    }
+
+    pub fn input_focus_id(&self) -> Option<gpui::FocusId> {
+        self.state
+            .borrow()
+            .input_handler
+            .as_ref()
+            .and_then(PlatformInputHandler::focus_id)
+    }
+
+    pub(crate) fn input_handler_for_focus(
+        &self,
+        focus_id: gpui::FocusId,
+    ) -> Option<PlatformInputHandler> {
+        let state = self.state.borrow();
+        state
+            .input_handlers_by_focus
+            .get(&focus_id)
+            .cloned()
+            .or_else(|| {
+                state
+                    .input_handler
+                    .as_ref()
+                    .filter(|handler| handler.focus_id() == Some(focus_id))
+                    .cloned()
+            })
+    }
+
+    pub fn input_selection_for_focus(
+        &self,
+        focus_id: gpui::FocusId,
+    ) -> Option<std::ops::Range<usize>> {
+        self.input_handler_for_focus(focus_id)?
+            .selected_text_range(true)
+            .map(|selection| selection.range)
+    }
+
+    pub fn get_ime_area_for_focus(
+        &self,
+        focus_id: gpui::FocusId,
+    ) -> Option<Bounds<ScaledPixels>> {
+        let scale_factor = self.state.borrow().scale_factor;
+        let mut handler = self.input_handler_for_focus(focus_id)?;
+        let selection = handler.selected_text_range(true)?;
+        handler
+            .bounds_for_range(selection.range)
+            .map(|bounds| bounds.scale(scale_factor))
+    }
+
+    pub fn handle_ime_commit_for_focus(
+        &self,
+        focus_id: gpui::FocusId,
+        replacement_range: Option<std::ops::Range<usize>>,
+        text: &str,
+    ) {
+        if self.is_blocked() {
+            return;
+        }
+        if let Some(mut handler) = self.input_handler_for_focus(focus_id) {
+            handler.replace_text_in_range(replacement_range, text);
+        }
+    }
+
+    pub fn handle_ime_preedit_for_focus(
+        &self,
+        focus_id: gpui::FocusId,
+        text: String,
+        replacement_range: Option<std::ops::Range<usize>>,
+        selected: Option<std::ops::Range<usize>>,
+    ) {
+        if self.is_blocked() {
+            return;
+        }
+        let Some(mut handler) = self.input_handler_for_focus(focus_id) else {
+            return;
+        };
+        let selected = selected.map(|range| {
+            let to_utf16 = |count: usize| text.chars().take(count).map(char::len_utf16).sum();
+            to_utf16(range.start)..to_utf16(range.end)
+        });
+        if text.is_empty() {
+            if let Some(marked) = handler.marked_text_range() {
+                handler.replace_text_in_range(Some(marked), "");
+            }
+        } else {
+            let range = handler.marked_text_range().or(replacement_range);
+            handler.replace_and_mark_text_in_range(range, &text, selected);
+        }
+    }
+
+    pub fn handle_ime_unmark_for_focus(&self, focus_id: gpui::FocusId) {
+        if self.is_blocked() {
+            return;
+        }
+        if let Some(mut handler) = self.input_handler_for_focus(focus_id) {
+            handler.unmark_text();
         }
     }
 
@@ -1522,7 +1647,18 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        self.0.state.borrow_mut().input_handler = Some(input_handler);
+        let mut state = self.0.state.borrow_mut();
+        if let Some(focus_id) = input_handler.focus_id() {
+            state.input_handlers_by_focus.insert(focus_id, input_handler.clone());
+            state.input_handler_focus_order.retain(|id| *id != focus_id);
+            state.input_handler_focus_order.push_back(focus_id);
+            while state.input_handler_focus_order.len() > MAX_RETAINED_INPUT_HANDLERS {
+                if let Some(evicted) = state.input_handler_focus_order.pop_front() {
+                    state.input_handlers_by_focus.remove(&evicted);
+                }
+            }
+        }
+        state.input_handler = Some(input_handler);
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
