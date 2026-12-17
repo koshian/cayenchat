@@ -4895,7 +4895,8 @@ before.
   reduced to one line of plain text (`display::strip_formatting`) before it
   is put in the field. Send is refused while a translation is running or about
   to start, while the translation is empty and while a conversion is in
-  progress. A failure keeps the dialog open with the reason.
+  progress. A failure keeps the dialog open with the reason, which wraps inside
+  the dialog.
 - **Cancel and Escape** send nothing and put the original (as edited in the
   dialog) back in the draft; the draft is untouched until then, and a send
   empties it. Escape does not close while an input method is converting.

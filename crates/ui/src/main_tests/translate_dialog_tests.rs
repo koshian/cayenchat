@@ -61,6 +61,7 @@ fn open_chat_recording(
                 }
                 match request.text.as_str() {
                     "FAIL" => Err(Error::Engine("test failure".into())),
+                    "SERVER_FAIL" => Err(Error::Server),
                     "BIDI" => Ok("invoice\u{202E}fdp.exe\u{202C} です".into()),
                     text => Ok(format!(
                         "{}:{text}",
@@ -333,6 +334,28 @@ fn a_failed_send_keeps_the_dialog_open_with_the_reason(cx: &mut TestAppContext) 
         assert!(chat.translate_dialog.as_ref().unwrap().error().is_some());
     });
     assert_eq!(draft(&chat, cx), "今日のリリース");
+}
+
+#[gpui::test]
+fn a_long_server_failure_status_stays_inside_the_dialog(cx: &mut TestAppContext) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::AltEnter),
+        calls,
+    );
+    type_draft(&chat, cx, "SERVER_FAIL");
+    press(cx, "alt-enter");
+    settle(&chat, cx);
+
+    let dialog = cx
+        .debug_bounds("translate-dialog-box")
+        .expect("dialog drawn");
+    let status = cx
+        .debug_bounds("translate-dialog-status")
+        .expect("failure status drawn");
+    assert!(status.left() >= dialog.left());
+    assert!(status.right() <= dialog.right());
 }
 
 #[gpui::test]
