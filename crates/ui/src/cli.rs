@@ -14,8 +14,10 @@ use cayenchat_translate::{CancelToken, Error, Language, Request};
 use crate::translate_daemon;
 use crate::translation::{self, Server};
 
+#[cfg(unix)]
+pub use cayenchat_translate_cli::COMMAND_NAME;
+pub use cayenchat_translate_cli::translate_arguments;
 use cayenchat_translate_cli::{self as command, Defaults, Host};
-pub use cayenchat_translate_cli::{COMMAND_NAME, translate_arguments};
 
 const HELP: &str = "\
 Usage: cayenslate [--from LANG] [--to LANG] [--model MODEL] [--panel]
