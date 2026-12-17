@@ -378,8 +378,11 @@ and target (each `Option<Language>`; `None` is the model's own omission:
 detect, and Japanese/English switching, D100) among the 53 languages of the
 model card, and carry a `CancelToken`. The GPL-3.0-only `translate-ui` crate
 owns bounded received-message translation state, the original/translation
-pair, and the translation panel's state, controls and rendering, along with
-the shared dialog layout (`translate-ui::panel` and `translate-ui::dialog`).
+pair, the translation panel's state, controls and rendering, and the
+translate-and-send dialog's translation state, language controls, input fields,
+focus movement and content rendering (`translate-ui::panel` and
+`translate-ui::dialog`). The dialog host keeps its overlay, draft restoration,
+send/cancel actions and platform button ordering.
 The panel's `PanelHost` API supplies the translator, animation setting,
 server/model availability, localized text, theme colors and app-specific
 window frame. Window creation and management, draft restoration and chat

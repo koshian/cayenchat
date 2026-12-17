@@ -16,7 +16,7 @@ use cayenchat_translate::Translator;
 use gpui::{prelude::*, *};
 
 use crate::localization::Key;
-use crate::translate_pair::{self, Host, Side, StatusKind, TranslatePair};
+use crate::translate_pair::{self, Host, TranslatePair};
 use crate::translation::Use;
 use crate::{
     ChatWindow, FocusNextField, FocusPreviousField, Selection, TranslateAndSend, button_order,
@@ -32,11 +32,8 @@ const BOX_WIDTH: Pixels = px(560.);
 pub(crate) struct TranslateDialog {
     selection: Selection,
     network: cayenchat_model::NetworkId,
-    /// The fields, the languages and what follows the original.
-    pair: TranslatePair,
-    from_button: FocusHandle,
-    into_button: FocusHandle,
-    again: FocusHandle,
+    /// Shared fields, language controls and translation actions.
+    content: cayenchat_translate_ui::dialog::Dialog,
     cancel: FocusHandle,
     confirm: FocusHandle,
     previous: Option<FocusHandle>,
@@ -46,7 +43,7 @@ pub(crate) struct TranslateDialog {
 impl TranslateDialog {
     /// The model its translations are made with.
     pub(crate) fn model(&self) -> cayenchat_translate::ModelId {
-        self.pair.model
+        self.content.pair.model
     }
 
     pub(crate) fn network(&self) -> cayenchat_model::NetworkId {
@@ -55,27 +52,27 @@ impl TranslateDialog {
 
     /// Every input of the dialog, for the composition check.
     pub(crate) fn inputs(&self) -> impl Iterator<Item = &Entity<TextInput>> {
-        self.pair.inputs()
+        self.content.inputs()
     }
 
     #[cfg(test)]
     pub(crate) fn source(&self) -> &Entity<TextInput> {
-        &self.pair.source
+        &self.content.pair.source
     }
 
     #[cfg(test)]
     pub(crate) fn translated(&self) -> &Entity<TextInput> {
-        &self.pair.translated
+        &self.content.pair.translated
     }
 
     #[cfg(test)]
     pub(crate) fn progress(&self) -> &Progress {
-        &self.pair.progress
+        &self.content.pair.progress
     }
 
     #[cfg(test)]
     pub(crate) fn manual(&self) -> bool {
-        self.pair.manual
+        self.content.pair.manual
     }
 
     #[cfg(test)]
@@ -85,12 +82,12 @@ impl TranslateDialog {
         Option<cayenchat_translate::Language>,
         Option<cayenchat_translate::Language>,
     ) {
-        (self.pair.from, self.pair.into)
+        (self.content.pair.from, self.content.pair.into)
     }
 
     #[cfg(test)]
     pub(crate) fn error(&self) -> Option<&str> {
-        self.pair.error.as_deref()
+        self.content.pair.error.as_deref()
     }
 }
 
@@ -98,7 +95,7 @@ impl Host for ChatWindow {
     fn pair(&mut self) -> Option<&mut TranslatePair> {
         self.translate_dialog
             .as_mut()
-            .map(|dialog| &mut dialog.pair)
+            .map(|dialog| &mut dialog.content.pair)
     }
 
     fn translator(&mut self, cx: &mut Context<Self>) -> Option<Arc<Translator>> {
@@ -161,10 +158,7 @@ impl ChatWindow {
         self.translate_dialog = Some(TranslateDialog {
             selection,
             network,
-            pair,
-            from_button: cx.focus_handle().tab_stop(true),
-            into_button: cx.focus_handle().tab_stop(true),
-            again: cx.focus_handle().tab_stop(true),
+            content: cayenchat_translate_ui::dialog::Dialog::new(pair, cx),
             cancel: cx.focus_handle().tab_stop(true),
             confirm: cx.focus_handle().tab_stop(true),
             previous: window.focused(cx),
@@ -175,6 +169,7 @@ impl ChatWindow {
     }
 
     /// "Translate again": now, replacing a translation edited by hand.
+    #[cfg(test)]
     pub(crate) fn translate_dialog_again(&mut self, cx: &mut Context<Self>) {
         translate_pair::again(self, cx);
     }
@@ -185,7 +180,7 @@ impl ChatWindow {
         let Some(dialog) = self.translate_dialog.as_ref() else {
             return;
         };
-        let text = dialog.pair.source.read(cx).text().to_owned();
+        let text = dialog.content.pair.source.read(cx).text().to_owned();
         if let Some(input) = self.draft_input.read(cx).input(dialog.selection) {
             input.update(cx, |input, cx| input.set_text(&text, cx));
         }
@@ -214,8 +209,13 @@ impl ChatWindow {
         let Some(dialog) = self.translate_dialog.as_mut() else {
             return false;
         };
-        if matches!(dialog.pair.progress, Progress::Waiting)
-            && dialog.pair.source.focus_handle(cx).is_focused(window)
+        if matches!(dialog.content.pair.progress, Progress::Waiting)
+            && dialog
+                .content
+                .pair
+                .source
+                .focus_handle(cx)
+                .is_focused(window)
         {
             translate_pair::bring_forward(self, cx);
         } else {
@@ -236,10 +236,17 @@ impl ChatWindow {
         // Not while the translation is on its way or about to start, nor after
         // it failed: the field then holds the translation of an older original
         // (editing it by hand makes it the user's and clears the failure).
-        if !matches!(dialog.pair.progress, Progress::Idle) {
+        if !matches!(dialog.content.pair.progress, Progress::Idle) {
             return;
         }
-        let text = dialog.pair.translated.read(cx).text().trim().to_owned();
+        let text = dialog
+            .content
+            .pair
+            .translated
+            .read(cx)
+            .text()
+            .trim()
+            .to_owned();
         if text.is_empty() {
             return;
         }
@@ -252,7 +259,7 @@ impl ChatWindow {
         if text.starts_with('/') {
             let error = self.i18n.text(Key::TranslateDialogSlash);
             if let Some(dialog) = self.translate_dialog.as_mut() {
-                dialog.pair.error = Some(error);
+                dialog.content.pair.error = Some(error);
             }
             cx.notify();
             return;
@@ -266,7 +273,7 @@ impl ChatWindow {
             }
             Err(error) => {
                 if let Some(dialog) = self.translate_dialog.as_mut() {
-                    dialog.pair.error = Some(error);
+                    dialog.content.pair.error = Some(error);
                 }
                 cx.notify();
             }
@@ -278,18 +285,9 @@ impl ChatWindow {
         let Some(dialog) = self.translate_dialog.as_ref() else {
             return;
         };
-        let order = [
-            dialog.from_button.clone(),
-            dialog.into_button.clone(),
-            dialog.pair.source.focus_handle(cx),
-            dialog.pair.translated.focus_handle(cx),
-            dialog.again.clone(),
-            dialog.cancel.clone(),
-            dialog.confirm.clone(),
-        ];
-        let step = if forward { 1 } else { order.len() - 1 };
-        let at = order.iter().position(|handle| handle.is_focused(window));
-        window.focus(&order[at.map_or(0, |at| (at + step) % order.len())], cx);
+        dialog
+            .content
+            .step_focus(forward, [&dialog.cancel, &dialog.confirm], window, cx);
     }
 
     pub(crate) fn render_translate_dialog(
@@ -300,49 +298,13 @@ impl ChatWindow {
         let dialog = self.translate_dialog.as_mut()?;
         if dialog.focus_pending {
             dialog.focus_pending = false;
-            let source = dialog.pair.source.focus_handle(cx);
+            let source = dialog.content.pair.source.focus_handle(cx);
             window.focus(&source, cx);
         }
         let theme = theme::current(cx);
         let dialog = self.translate_dialog.as_ref()?;
         let i18n = &self.i18n;
         let box_width = dialog::box_width(BOX_WIDTH, window);
-        let can_send = matches!(dialog.pair.progress, Progress::Idle);
-        let status = dialog.pair.status().map(|(key, kind)| {
-            (
-                i18n.text_named(key.0),
-                match kind {
-                    StatusKind::Quiet => theme.time.into(),
-                    StatusKind::Warning => theme.warning.into(),
-                },
-            )
-        });
-        let from_button = translate_pair::language_button(
-            "translate-dialog-from",
-            Side::From,
-            &dialog.pair,
-            &dialog.from_button,
-            i18n,
-            &theme,
-            cx,
-        );
-        let into_button = translate_pair::language_button(
-            "translate-dialog-into",
-            Side::Into,
-            &dialog.pair,
-            &dialog.into_button,
-            i18n,
-            &theme,
-            cx,
-        );
-        let again = dialog::cancel_button(
-            "translate-dialog-again",
-            i18n.text(Key::TranslateDialogRetranslate),
-            &dialog.again,
-            &theme,
-            |this: &mut Self, _, cx| this.translate_dialog_again(cx),
-            cx,
-        );
         let confirm = dialog::confirm_button(
             "translate-dialog-send",
             i18n.text(Key::TranslateDialogSend),
@@ -351,7 +313,10 @@ impl ChatWindow {
             |this: &mut Self, window, cx| this.confirm_translate_dialog(window, cx),
             cx,
         )
-        .when(!can_send, |button| button.opacity(0.5));
+        .when(
+            !matches!(dialog.content.pair.progress, Progress::Idle),
+            |button| button.opacity(0.5),
+        );
         let cancel = dialog::cancel_button(
             "translate-dialog-cancel",
             i18n.text(Key::Cancel),
@@ -378,7 +343,7 @@ impl ChatWindow {
                     let key = event.keystroke.key.as_str();
                     // An open language list takes the arrow keys, and Escape
                     // closes it before the dialog.
-                    if translate_pair::picker_key(this, key, cx) {
+                    if cayenchat_translate_ui::dialog::Dialog::picker_key(this, key, cx) {
                         cx.stop_propagation();
                         return;
                     }
@@ -388,7 +353,7 @@ impl ChatWindow {
                         .as_ref()
                         .is_some_and(|dialog| dialog.inputs().any(|i| i.read(cx).is_composing()));
                     if key == "escape" && !composing {
-                        if !translate_pair::close_picker(this, cx) {
+                        if !cayenchat_translate_ui::dialog::Dialog::close_picker(this, cx) {
                             this.cancel_translate_dialog(window, cx);
                         }
                         cx.stop_propagation();
@@ -399,22 +364,12 @@ impl ChatWindow {
                         .debug_selector(|| "translate-dialog-box".into())
                         .w(box_width)
                         .child(cayenchat_translate_ui::dialog::render(
-                            cayenchat_translate_ui::dialog::View {
-                                title: i18n.text(Key::TranslateDialogTitle),
-                                from_label: i18n.text(Key::TranslateDialogFrom),
-                                to_label: i18n.text(Key::TranslateDialogTo),
-                                original_label: i18n.text(Key::TranslateDialogOriginal),
-                                translation_label: i18n.text(Key::TranslateDialogTranslation),
-                                from_button: from_button.into_any_element(),
-                                into_button: into_button.into_any_element(),
-                                source: dialog.pair.source.clone().into_any_element(),
-                                translated: dialog.pair.translated.clone().into_any_element(),
-                                status,
-                                again: again.into_any_element(),
-                                actions: actions.into_any_element(),
-                                error: dialog.pair.error.clone(),
-                                warning: theme.warning.into(),
-                            },
+                            &dialog.content,
+                            i18n,
+                            &theme,
+                            theme::current(cx).time.into(),
+                            actions.into_any_element(),
+                            cx,
                         )),
                 )
                 .into_any_element(),
