@@ -533,7 +533,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         _client: &mut C,
         _input_method_id: u16,
         _input_context_id: u16,
-        _caret: i32,
+        caret: i32,
         chg_first: i32,
         chg_len: i32,
         status: xim::PreeditDrawStatus,
@@ -551,7 +551,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         ) {
             return Ok(());
         }
-        let selected = selected_feedback_range(&self.preedit_feedbacks);
+        let selected = preedit_selection(caret, &self.preedit_text, &self.preedit_feedbacks);
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
             self.window,
             self.preedit_text.clone(),
@@ -706,9 +706,32 @@ fn selected_feedback_range(feedbacks: &[xim::Feedback]) -> Option<std::ops::Rang
     Some(start..end)
 }
 
+fn preedit_caret_range(caret: i32, text: &str) -> Option<std::ops::Range<usize>> {
+    let caret = usize::try_from(caret).ok()?;
+    (caret <= text.chars().count()).then_some(caret..caret)
+}
+
+fn preedit_selection(
+    caret: i32,
+    text: &str,
+    feedbacks: &[xim::Feedback],
+) -> Option<std::ops::Range<usize>> {
+    selected_feedback_range(feedbacks).or_else(|| preedit_caret_range(caret, text))
+}
+
 #[cfg(test)]
 mod preedit_tests {
     use super::*;
+
+    #[test]
+    fn caret_is_used_only_when_feedback_has_no_target() {
+        assert_eq!(preedit_selection(2, "きょうは", &[]), Some(2..2));
+        assert_eq!(preedit_selection(-1, "きょうは", &[]), None);
+        assert_eq!(preedit_selection(5, "きょうは", &[]), None);
+
+        let feedbacks = [xim::Feedback::UNDERLINE, xim::Feedback::REVERSE];
+        assert_eq!(preedit_selection(0, "きょうは", &feedbacks), Some(1..2));
+    }
 
     #[test]
     fn preedit_draw_updates_text_and_feedback_ranges_in_characters() {

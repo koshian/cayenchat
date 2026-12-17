@@ -2757,6 +2757,25 @@ mod shared_input_tests {
     }
 
     #[gpui::test]
+    fn ime_caret_only_update_moves_inside_unchanged_supplementary_preedit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::EntityInputHandler as _;
+
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new(cx));
+        input.update_in(cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "𠮷かな", Some(4..4), window, cx);
+            assert_eq!(input.text(), "𠮷かな");
+            assert_eq!(input.selection(), 10..10);
+
+            input.replace_and_mark_text_in_range(None, "𠮷かな", Some(2..2), window, cx);
+            assert_eq!(input.text(), "𠮷かな");
+            assert_eq!(input.selection(), 4..4);
+            assert!(input.is_composing());
+        });
+    }
+
+    #[gpui::test]
     fn focus_loss_clears_the_ime_clause_selection(cx: &mut gpui::TestAppContext) {
         use gpui::EntityInputHandler as _;
 

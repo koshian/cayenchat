@@ -23,7 +23,7 @@ The exact crate boundaries may evolve as implementation experience accumulates.
 ### License boundary (D042)
 
 The GPUI-free crates (`model`, `irc-core`, `storage`, `media`, `upload`, `translate`,
-`cayenslated`, `app`) are MPL-2.0; `ui`, `ui-common`, `translate-ui` and
+`translate-cli`, `cayenslated`, `app`) are MPL-2.0; `ui`, `ui-common`, `translate-ui` and
 `webui` are GPL-3.0-only. Each
 crate states its own
 `license` in `Cargo.toml` and core crates carry a `LICENSE` notice in their
@@ -411,13 +411,21 @@ its own text inputs and key controls while using the same shared server
 settings section. Shared settings presentation state and views must not depend
 on `storage`, IRC, chat UI, upload or credentials. A host supplies settings
 snapshots and handles model file operations, persistence and API-key access.
+`translate-cli` contains only argument parsing, bounded standard input/output,
+and terminal-safe output. It depends on `model` and `translate`; each host
+supplies language defaults, translation, help text and panel behavior, as well
+as settings and credentials. In particular it does not depend on `storage`,
+IRC, chat UI or upload.
 The `ipc` module is the local door for other programs of the same user (#1179,
 D102): a Unix socket or Windows named pipe reachable by the owner only, one
 request and one answer per connection, a `Handler` trait that the `ui` crate
 implements (`translate_ipc.rs`, which hands each command to the chat window
-and answers from the same `Translator`). `cli.rs` is `cayenchat translate` /
-`cayenslate`, which starts no GUI: it translates through the daemon or the
-external server itself and uses that door for `--panel`; `cli_link.rs` makes the
+and answers from the same `Translator`). `translate-cli` is the shared
+`cayenchat translate` / `cayenslate` command library. CayenChat's `cli.rs`
+adapter supplies its help, settings, credential lookup, translator and panel
+IPC operation; the library starts no GUI and depends on neither chat UI nor
+storage. It translates through the daemon or external server and delegates
+`--panel` to the host; `cli_link.rs` makes the
 macOS `cayenslate` link. `copy_helper.rs` (with `copy_helper/macos.rs` and
 `copy_helper/windows.rs`) is `cayenchat copy-helper`, the clipboard watcher the
 app starts as a child process (#1179, D102): the clipboard of each system is a
@@ -542,6 +550,14 @@ segment reported by the input system. When there is no target segment, show
 the reported caret position when available. Do not infer the segment or
 caret from the key pressed.
 
+On X11, XIM supplies both feedback ranges and a caret in `PreeditDraw`. Keep
+the feedback range when it identifies a target; otherwise pass a nonnegative
+caret within the preedit's character count as a collapsed selection through
+the existing UTF-16 input-handler path. An XIM provider may report a synthetic
+caret: IBus 1.5.32's XIM bridge reports the preedit length rather than its
+internal caret, so consuming that value does not fix caret movement for that
+provider. Do not infer movement from key events or apply a second editor move.
+
 When checking a conversion regression, compare the same input sequence in
 another editor using the same IME and keymap. Check both segment movement
 and resizing, then confirm that accepting the conversion commits the text
@@ -636,7 +652,7 @@ goes through its gate; a change that cannot should say why.
 | Translations of messages (model output, experimental) | `model::display::strip_formatting` then `shown_line(text, Some(1000))` where the row is drawn (`translation.rs`); the input is the message text with formatting removed, tokenized without special tokens (`translate::prompt`) | Done (#1162) |
 | Translation typed into the "translate and send" dialog | Reduced to one plain line (`strip_formatting`) when put in the field; refused when it starts with `/`; sent through `send_text`, the draft's own gate (`translate_dialog.rs`, D099) | Done (#1167) |
 | Translation in the translation window (several lines, experimental) | Each line of the model's answer through `display::shown_line` (`translate_pair.rs`); the original is the user's own text, tokenized without special tokens (`translate::prompt`); nothing reaches IRC from it | Done (#1171, D100) |
-| Text from other programs over the translation socket / `cayenslate` standard input (experimental) | Over 2000 bytes, not UTF-8 or empty is refused before the model sees it (`translate::ipc`); only the owner can connect (0700 directory and 0600 socket, or a pipe limited to the user's SID); nothing else is sent to the model; the translation goes to the terminal through `display::terminal_text` (controls, formatting codes and bidi controls removed, not cut), to the window through `translate_pair::shown_lines` | Done (#1179, D102) |
+| Text from other programs over the translation socket / `cayenslate` standard input (experimental) | Over 2000 bytes, not UTF-8 or empty is refused before the model sees it (`translate::ipc`); only the owner can connect (0700 directory and 0600 socket, or a pipe limited to the user's SID); nothing else is sent to the model; the translation goes to the terminal through `display::terminal_text` (controls, formatting codes and bidi controls removed, not cut), to the window through `translate_pair::shown_lines`; stderr diagnostics use the same terminal gate and replace remaining line breaks with spaces so argument text cannot add lines | Done (#1179, #1663; D102) |
 | External translation server (address from the settings file, its answers) | The address through `translate::openai::check_server_url` in `OpenAiBackend` itself (`https`, `http` only to this computer, no user name, query or fragment): anything else sends nothing; the settings window and the chat window use the same check only to say why. The API key goes only to the address stored with it in the credential store (`translation::key_for`). Answers are checked and bounded in `OpenAiBackend::translate` and drawn through the same gates as the local model's (D116, D117) | Done (#1390) |
 | Clipboard | Copies use the retained text and `sender_prefix`; the connection diagnostics are server log lines and copy as such. Windows paste reads only `GlobalSize` bytes, requires an in-range UTF-16 NUL and an even, nonzero length, and caps text and metadata at 16 MiB | Done (#683) |
 
