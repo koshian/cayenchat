@@ -38,6 +38,8 @@ struct Presence {
 struct Members {
     key: Arc<str>,
     name: String,
+    /// The pre-rekey channel spellings represented by this folded presence.
+    spellings: Vec<String>,
     users: HashSet<UserId>,
 }
 
@@ -71,6 +73,19 @@ impl PresenceIndex {
             if merged.key.is_empty() {
                 merged.key = Arc::from(key.as_str());
                 merged.name.clone_from(&members.name);
+            }
+            for spelling in members
+                .spellings
+                .into_iter()
+                .chain(std::iter::once(members.name))
+            {
+                if !merged
+                    .spellings
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(&spelling))
+                {
+                    merged.spellings.push(spelling);
+                }
             }
             moved.insert(members.key, merged.key.clone());
             merged.users.extend(members.users);
@@ -277,6 +292,13 @@ impl PresenceIndex {
         }
         let entry = self.channels.entry(channel_key.clone()).or_default();
         entry.name = channel.to_owned();
+        if !entry
+            .spellings
+            .iter()
+            .any(|spelling| spelling.eq_ignore_ascii_case(channel))
+        {
+            entry.spellings.push(channel.to_owned());
+        }
         if entry.key.is_empty() {
             entry.key = Arc::from(channel_key.as_str());
         }
@@ -298,6 +320,24 @@ impl PresenceIndex {
     /// Forgets `channel` and everybody only there (we left it).
     pub(crate) fn remove_channel(&mut self, channel: &str) {
         let channel_key = self.channel_key(channel);
+        if let Some(entry) = self.channels.get_mut(&channel_key) {
+            if entry.spellings.len() == 1 {
+                // The last spelling owns the whole presence bucket.
+            } else if let Some(index) = entry
+                .spellings
+                .iter()
+                .position(|spelling| spelling.eq_ignore_ascii_case(channel))
+            {
+                entry.spellings.remove(index);
+                if let Some(name) = entry.spellings.first() {
+                    entry.name.clone_from(name);
+                }
+                return;
+            } else {
+                // An ambiguous spelling must not discard another row's members.
+                return;
+            }
+        }
         if let Some(members) = self.channels.remove(&channel_key) {
             for id in members.users {
                 self.leave(id, &channel_key);
@@ -436,6 +476,12 @@ mod tests {
         index.rekey(CaseMapping::Rfc1459);
         assert!(index.in_channel("#FOO{1}", "bob"));
         assert!(index.in_channel("#foo[1]", "carol"));
+        index.remove_channel("#foo{1}");
+        assert!(index.in_channel("#foo[1]", "bob"));
+        assert!(index.in_channel("#foo[1]", "carol"));
+        index.part("#foo[1]", "bob");
+        assert!(index.user("bob").is_none());
+        assert!(index.user("carol").is_some());
         assert!(index.consistent());
     }
 

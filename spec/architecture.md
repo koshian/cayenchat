@@ -132,9 +132,14 @@ anything and are never merged then (only an identical name is the same
 conversation); `set_name_rule` decides which one the index reaches. Channels
 the mapping keeps apart stay separate conversations with their own logs,
 rosters and send target; where names fold alike, the first conversation keeps
-the index entry. The saved tree order and rank are still ASCII-folded (earlier
-behaviour, unchanged). `irc-core`'s `text::same_nickname`, `nickname_key` and `mention_ranges`
-take a `NameRule` (or a `CaseMapping`, which converts into one).
+the index entry. When a late mapping folds already joined channels together,
+`irc-core` keeps their original spellings with the combined live roster. An own
+PART or KICK removes only the matching spelling when it is known; the combined
+roster and presence stay available to the remaining spelling, so its later
+member events continue to update that row. The saved tree order and rank are
+still ASCII-folded (earlier behaviour, unchanged). `irc-core`'s
+`text::same_nickname`, `nickname_key` and `mention_ranges` take a `NameRule`
+(or a `CaseMapping`, which converts into one).
 
 `model::uri` checks the structure of URI references a server sends (FILEHOST
 endpoints, upload `Location`) before a URL parser can normalize them.

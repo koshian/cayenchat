@@ -52,6 +52,8 @@ struct Member {
 struct Channel {
     /// As our own JOIN spelled it.
     name: String,
+    /// The pre-rekey channel spellings represented by this folded roster.
+    spellings: Vec<String>,
     members: HashMap<String, Member>,
     /// The end of a NAMES reply came: the next reply starts a new list.
     names_done: bool,
@@ -162,6 +164,15 @@ impl MemberTable {
             if merged.name.is_empty() {
                 merged.name.clone_from(&old.name);
             }
+            for spelling in old.spellings.into_iter().chain(std::iter::once(old.name)) {
+                if !merged
+                    .spellings
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(&spelling))
+                {
+                    merged.spellings.push(spelling);
+                }
+            }
             merged.names_done |= old.names_done;
             merged.truncated |= old.truncated;
             for (_, member) in old.members {
@@ -188,6 +199,7 @@ impl MemberTable {
             key,
             Channel {
                 name: channel.to_owned(),
+                spellings: vec![channel.to_owned()],
                 ..Channel::default()
             },
         );
@@ -196,7 +208,24 @@ impl MemberTable {
     /// We left `channel` (PART, KICK) or it is otherwise gone.
     pub(crate) fn forget_channel(&mut self, channel: &str) {
         let key = self.channel_key(channel);
-        self.forget_key(&key);
+        let Some(table) = self.channels.get_mut(&key) else {
+            return;
+        };
+        if table.spellings.len() == 1 {
+            self.forget_key(&key);
+            return;
+        }
+        let Some(index) = table
+            .spellings
+            .iter()
+            .position(|spelling| spelling.eq_ignore_ascii_case(channel))
+        else {
+            return;
+        };
+        table.spellings.remove(index);
+        if let Some(name) = table.spellings.first() {
+            table.name.clone_from(name);
+        }
     }
 
     fn forget_key(&mut self, key: &str) {
@@ -592,6 +621,24 @@ mod tests {
         table.rekey(CaseMapping::Rfc1459);
         assert_eq!(table.len("#a"), Some(1));
         assert_eq!(table.total, 1);
+    }
+
+    #[test]
+    fn leaving_one_rekeyed_channel_keeps_the_other_roster_live() {
+        let mut table = MemberTable::default();
+        table.rekey(CaseMapping::Ascii);
+        table.own_join("#room[");
+        table.names_reply("#room[", "alice", &Prefixes::default());
+        table.own_join("#room{");
+        table.names_reply("#room{", "bob", &Prefixes::default());
+
+        table.rekey(CaseMapping::Rfc1459);
+        table.forget_channel("#room{");
+
+        assert_eq!(table.channel_names(), ["#room["]);
+        assert_eq!(table.len("#room["), Some(2));
+        assert_eq!(table.part("#room[", "bob").as_deref(), Some("bob"));
+        assert_eq!(table.len("#room["), Some(1));
     }
 
     #[test]
