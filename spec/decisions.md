@@ -6042,7 +6042,12 @@ the original is never sent instead.
   A click that keeps a visible composition destroys that IC before creating
   its replacement. IBus can commit the same text after a reset reply.
 - A commit identifies its IC. When typing moves to a different editor,
-  keep the previous IC for late replies and create a new one. A pane can
+  keep the previous IC for late replies. The editor's own IC is used again
+  when typing returns to it (only the focus moves); an editor without one
+  gets a new IC. The first key not yet answered with an edit keeps its
+  destination, and with it the selection it was typed at, for the first
+  composition text or commit; later keys do not replace it. A key returned
+  unhandled releases it. A pane can
   transfer focus directly to its own editor without breaking a composition.
   Keep at most eight ICs per connection. Destroy the oldest when necessary
   and ignore its later replies. A retired IC cannot run key bindings in
