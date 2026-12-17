@@ -17,7 +17,24 @@ pub struct Dialog {
 }
 
 impl Dialog {
-    pub fn new<H: 'static>(pair: TranslatePair, cx: &mut Context<H>) -> Self {
+    pub fn new<H: Host>(
+        original: &str,
+        from: cayenchat_translate::Language,
+        into: cayenchat_translate::Language,
+        model: cayenchat_translate::ModelId,
+        cx: &mut Context<H>,
+    ) -> Self {
+        let source = cx.new(|cx| TextInput::new_field("", original, false, cx).bordered());
+        let translated = cx.new(|cx| TextInput::new_field("", "", false, cx).bordered());
+        let pair = TranslatePair::new(
+            source,
+            translated,
+            (Some(from), Some(into)),
+            model,
+            false,
+            false,
+            cx,
+        );
         Self {
             pair,
             from_button: cx.focus_handle().tab_stop(true),

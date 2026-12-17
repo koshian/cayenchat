@@ -47,6 +47,7 @@ pub trait PanelHost: Sized + 'static {
 pub struct Panel<H: PanelHost> {
     host: WeakEntity<H>,
     pub pair: TranslatePair,
+    focus_source: bool,
     from_button: FocusHandle,
     into_button: FocusHandle,
     model_button: FocusHandle,
@@ -83,15 +84,12 @@ impl<H: PanelHost> Host for Panel<H> {
 }
 
 impl<H: PanelHost> Panel<H> {
-    pub fn new(
-        host: WeakEntity<H>,
-        source: Entity<TextInput>,
-        translated: Entity<TextInput>,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(host: WeakEntity<H>, cx: &mut Context<Self>) -> Self {
         let model = host
             .read_with(cx, |host, _| host.initial_model())
             .unwrap_or_default();
+        let source = cx.new(|cx| TextInput::new_multiline("", 3, cx).fill_height());
+        let translated = cx.new(|cx| TextInput::new_multiline("", 3, cx).fill_height());
         let pair = TranslatePair::new(
             source,
             translated,
@@ -104,6 +102,7 @@ impl<H: PanelHost> Panel<H> {
         Self {
             host,
             pair,
+            focus_source: true,
             from_button: cx.focus_handle().tab_stop(true),
             into_button: cx.focus_handle().tab_stop(true),
             model_button: cx.focus_handle().tab_stop(true),
@@ -317,6 +316,10 @@ impl<H: PanelHost> Panel<H> {
 
 impl<H: PanelHost> Render for Panel<H> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_source) {
+            let source = self.pair.source.focus_handle(cx);
+            window.focus(&source, cx);
+        }
         let theme = self.theme(cx);
         let status = self.pair.status().map(|(key, kind)| {
             let color = match kind {

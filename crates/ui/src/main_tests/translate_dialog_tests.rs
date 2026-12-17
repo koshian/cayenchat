@@ -498,6 +498,19 @@ fn open_panel(
     (chat, cx, calls, handle)
 }
 
+#[gpui::test]
+fn a_new_panel_focuses_its_original_field(cx: &mut TestAppContext) {
+    let (_, cx, _, panel) = open_panel(cx);
+    let (source, _) = panel_inputs(panel, cx);
+    assert!(
+        panel
+            .update(cx, |_, window, cx| source
+                .focus_handle(cx)
+                .is_focused(window))
+            .unwrap()
+    );
+}
+
 fn panel_inputs(
     panel: Panel,
     cx: &mut VisualTestContext,

@@ -140,17 +140,6 @@ impl ChatWindow {
             return;
         };
         let (from, into) = self.translation.send_languages();
-        let source = cx.new(|cx| TextInput::new_field("", &text, false, cx).bordered());
-        let translated = cx.new(|cx| TextInput::new_field("", "", false, cx).bordered());
-        let pair = TranslatePair::new(
-            source,
-            translated,
-            (Some(from), Some(into)),
-            model,
-            false,
-            false,
-            cx,
-        );
         self.server_menu = None;
         self.close_member_menu(cx);
         self.channel_menu = None;
@@ -158,7 +147,7 @@ impl ChatWindow {
         self.translate_dialog = Some(TranslateDialog {
             selection,
             network,
-            content: cayenchat_translate_ui::dialog::Dialog::new(pair, cx),
+            content: cayenchat_translate_ui::dialog::Dialog::new(&text, from, into, model, cx),
             cancel: cx.focus_handle().tab_stop(true),
             confirm: cx.focus_handle().tab_stop(true),
             previous: window.focused(cx),

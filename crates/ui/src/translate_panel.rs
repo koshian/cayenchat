@@ -10,7 +10,6 @@ use cayenchat_translate_ui::{PanelHost, TextKey, panel::Panel};
 use cayenchat_ui_common::theme::UiTheme;
 use gpui::{prelude::*, *};
 
-use crate::input::TextInput;
 use crate::localization::{Key, Localizer};
 use crate::os_text::WindowOsText;
 use crate::translation::Use;
@@ -156,11 +155,7 @@ fn open_window(chat: WeakEntity<ChatWindow>, i18n: Localizer, text: Option<Reque
         move |window, cx| {
             window.os_set_title(&title);
             cx.new(|cx| {
-                let source = cx.new(|cx| TextInput::new_multiline("", 3, cx).fill_height());
-                let translated = cx.new(|cx| TextInput::new_multiline("", 3, cx).fill_height());
-                let focus = source.focus_handle(cx);
-                window.focus(&focus, cx);
-                let mut panel = Panel::new(chat, source, translated, cx);
+                let mut panel = Panel::new(chat, cx);
                 if let Some(request) = &text {
                     panel.load(request, cx);
                 }
