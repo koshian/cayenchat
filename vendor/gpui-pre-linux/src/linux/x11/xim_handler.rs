@@ -661,7 +661,8 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         ) {
             return Ok(());
         }
-        let selected = preedit_selection(caret, &delivery.preedit_text, &delivery.preedit_feedbacks);
+        let selected =
+            preedit_selection(caret, &delivery.preedit_text, &delivery.preedit_feedbacks);
         let text = delivery.preedit_text.clone();
         let target = delivery.target.clone();
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
