@@ -488,7 +488,7 @@ impl AppState {
             self.duplicates.remove(id);
             self.pending_history.remove(id);
             self.history_blocks.remove(id);
-            self.remove_older_history(*id);
+            self.remove_older_history(network, *id);
             self.resume_points.remove(id);
             self.unread.remove(id);
             self.highlighted.remove(id);
@@ -1000,7 +1000,7 @@ impl AppState {
         self.duplicates.remove(&id);
         self.pending_history.remove(&id);
         self.history_blocks.remove(&id);
-        self.remove_older_history(id);
+        self.remove_older_history(network, id);
         self.resume_points.remove(&id);
         self.unread.remove(&id);
         self.highlighted.remove(&id);
@@ -1016,14 +1016,11 @@ impl AppState {
         true
     }
 
-    fn remove_older_history(&mut self, id: ConversationId) {
+    fn remove_older_history(&mut self, network: NetworkId, id: ConversationId) {
         if let Some(request) = self
             .older_history
             .remove(&id)
             .and_then(|state| state.in_flight)
-            && let Some(network) = self
-                .conversation(id)
-                .map(|conversation| conversation.network)
         {
             self.older_history_targets.remove(&(network, request));
         }
@@ -1199,22 +1196,26 @@ impl AppState {
     }
 
     pub fn parted_channel(&mut self, network: NetworkId, name: &str) -> Option<ConversationId> {
-        let request_target = self
-            .older_history_targets
-            .iter()
-            .find_map(|(&(owner, _), &id)| {
-                (owner == network
-                    && self
-                        .conversation(id)
-                        .is_some_and(|conversation| conversation.name.eq_ignore_ascii_case(name)))
-                .then_some(id)
-            });
-        let id = request_target.or_else(|| self.channel_id(network, name))?;
+        let indexed = self.channel_id(network, name);
+        let id = indexed
+            .filter(|&id| {
+                self.conversation(id)
+                    .is_some_and(|conversation| conversation.name.eq_ignore_ascii_case(name))
+            })
+            .or_else(|| {
+                self.conversations
+                    .iter()
+                    .find(|conversation| {
+                        conversation.network == network
+                            && conversation.kind == ConversationKind::Channel
+                            && conversation.name.eq_ignore_ascii_case(name)
+                    })
+                    .map(|conversation| conversation.id)
+            })?;
         self.active_channels.remove(&id);
         // A page asked for while joined is not accepted after leaving,
-        // and a channel left on purpose has nothing to recover. Prefer the
-        // in-flight request's original conversation when names now collide.
-        self.remove_older_history(id);
+        // and a channel left on purpose has nothing to recover.
+        self.remove_older_history(network, id);
         self.resume_points.remove(&id);
         if let Some(channel) = self.conversation_mut(id) {
             if !channel.members.is_empty() {

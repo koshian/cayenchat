@@ -2465,9 +2465,11 @@ KICK or losing the capability ends queued ones as failures.
 Insertion (`insert_older_history`): the app records each in-flight request's
 network and conversation when it starts. Its lines and end are routed by that
 request record, so a later `CASEMAPPING` change cannot send them to a different
-conversation with the same folded name. On PART/KICK, the app removes the
-matching conversation's request route by its original channel name, even if the
-new mapping folds it with another channel. A response already in flight is
+conversation with the same folded name. On PART/KICK, the app identifies the
+conversation by the announced channel name and the stored channel spelling,
+independent of whether a history request is open; ASCII case differences still
+match, while a newly folded bracket collision does not. It removes that
+conversation's request route if one is open. A response already in flight is
 ignored, so it cannot add lines or request another page after leaving. A late
 page for a left channel, a closed or replaced conversation, or an ended session
 is ignored (the UI also drops events of an old connection generation). Lines
