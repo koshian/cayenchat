@@ -2916,21 +2916,31 @@ fn short_socket_path(path: PathBuf) -> PathBuf {
 
 #[cfg(not(windows))]
 fn translation_socket_path(base: PathBuf) -> Result<PathBuf, String> {
-    let base = canonicalize_directory(base)?;
     #[cfg(feature = "test-build")]
     let path = base.join("ipc").join("translate.sock");
     #[cfg(not(feature = "test-build"))]
-    let path = base.join("CayenChat").join("ipc").join("translate.sock");
+    let path = canonicalize_directory(base)?
+        .join("CayenChat")
+        .join("ipc")
+        .join("translate.sock");
     Ok(short_socket_path(path))
 }
 
 /// Resolve symlinks in the existing part of `path` while keeping a stable
 /// result when the final data directory has not been created yet.
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(feature = "test-build")))]
 fn canonicalize_directory(mut path: PathBuf) -> Result<PathBuf, String> {
+    canonicalize_directory_with_symlinks(&mut path, 40)
+}
+
+#[cfg(all(not(windows), not(feature = "test-build")))]
+fn canonicalize_directory_with_symlinks(
+    path: &mut PathBuf,
+    symlinks_remaining: usize,
+) -> Result<PathBuf, String> {
     let mut missing = Vec::new();
     loop {
-        match std::fs::canonicalize(&path) {
+        match std::fs::canonicalize(&*path) {
             Ok(mut resolved) => {
                 for component in missing.iter().rev() {
                     resolved.push(component);
@@ -2938,6 +2948,31 @@ fn canonicalize_directory(mut path: PathBuf) -> Result<PathBuf, String> {
                 return Ok(resolved);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(&*path)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    if symlinks_remaining == 0 {
+                        return Err(
+                            "Could not resolve translation socket directory: too many links."
+                                .into(),
+                        );
+                    }
+                    let target = std::fs::read_link(&*path).map_err(|error| {
+                        format!("Could not resolve translation socket directory: {error}")
+                    })?;
+                    let mut target = if target.is_absolute() {
+                        target
+                    } else {
+                        path.parent().unwrap_or(Path::new("/")).join(target)
+                    };
+                    for component in missing.iter().rev() {
+                        target.push(component);
+                    }
+                    return canonicalize_directory_with_symlinks(
+                        &mut target,
+                        symlinks_remaining - 1,
+                    );
+                }
                 let Some(name) = path.file_name() else {
                     return Err(format!(
                         "Could not resolve translation socket directory: {error}"
@@ -2962,7 +2997,6 @@ fn canonicalize_directory(mut path: PathBuf) -> Result<PathBuf, String> {
 #[cfg(all(test, not(windows)))]
 mod short_socket_path_tests {
     use super::*;
-    #[cfg(not(feature = "test-build"))]
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -3036,6 +3070,42 @@ mod short_socket_path_tests {
         let after = translation_socket_path(directory).unwrap();
 
         assert_eq!(before, after);
+    }
+
+    #[cfg(not(feature = "test-build"))]
+    #[test]
+    fn an_uncreated_symlink_target_keeps_its_socket_path_after_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("t".repeat(80)).join("new").join("data");
+        let alias = root.path().join("alias");
+        symlink(&target, &alias).unwrap();
+
+        let before = translation_socket_path(alias.clone()).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let after = translation_socket_path(alias).unwrap();
+
+        assert_eq!(before, after);
+    }
+
+    #[cfg(feature = "test-build")]
+    #[test]
+    fn short_test_build_aliases_keep_separate_socket_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let target_a = root.path().join("a".repeat(80));
+        let target_b = root.path().join("b".repeat(80));
+        std::fs::create_dir_all(&target_a).unwrap();
+        std::fs::create_dir_all(&target_b).unwrap();
+        let alias_a = root.path().join("test-a");
+        let alias_b = root.path().join("test-b");
+        symlink(&target_a, &alias_a).unwrap();
+        symlink(&target_b, &alias_b).unwrap();
+
+        let socket_a = translation_socket_path(alias_a.clone()).unwrap();
+        let socket_b = translation_socket_path(alias_b.clone()).unwrap();
+
+        assert_eq!(socket_a, alias_a.join("ipc/translate.sock"));
+        assert_eq!(socket_b, alias_b.join("ipc/translate.sock"));
+        assert_ne!(socket_a, socket_b);
     }
 
     /// Run with and without `test-build`, this keeps the two apart.
