@@ -103,7 +103,9 @@ fn model_button(
 ) -> AnyElement {
     let theme = theme::current(cx);
     let focus_border = theme.text;
+    let selector = id.clone();
     kit::native_button(SharedString::from(id), false, kit::current(cx), &theme)
+        .debug_selector(move || selector.clone())
         .tab_index(0)
         .focus(move |style| style.border_color(focus_border))
         .child(label)
@@ -867,6 +869,7 @@ impl SettingsView {
         };
         div()
             .id("translation-license")
+            .debug_selector(|| "translation-license".into())
             .flex()
             .flex_col()
             .gap_2()
@@ -948,5 +951,55 @@ impl Render for SettingsView {
                     .sidebar_size_range(px(120.)..px(300.))
                     .pages(pages),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ModelId, SettingsView};
+    use gpui::WeakEntity;
+
+    /// Searching for a model and pressing its "Download…" button still shows
+    /// the license question: the Kit drops a row without keywords while
+    /// searching, and the question is a row of its own.
+    #[gpui::test]
+    fn license_question_stays_while_searching_for_its_model(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (_view, cx) = cx
+            .add_window_view(|window, cx| SettingsView::new(WeakEntity::new_invalid(), window, cx));
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(2000.)));
+        cx.run_until_parked();
+        let id: &'static str = Box::leak(
+            format!("translation-model-download-{}", ModelId::ALL[0].code()).into_boxed_str(),
+        );
+        assert!(cx.debug_bounds(id).is_some(), "shown without a search");
+        // The search box is the first thing Tab reaches in the Kit.
+        cx.simulate_click(
+            gpui::point(gpui::px(85.), gpui::px(24.)),
+            gpui::Modifiers::none(),
+        );
+        cx.simulate_input("0.8");
+        cx.run_until_parked();
+        let other: &'static str = Box::leak(
+            format!("translation-model-download-{}", ModelId::ALL[1].code()).into_boxed_str(),
+        );
+        assert!(
+            cx.debug_bounds(other).is_none(),
+            "the search narrows the rows"
+        );
+        let code = ModelId::ALL[0].code();
+        let button = cx
+            .debug_bounds(Box::leak(
+                format!("translation-model-download-{code}").into_boxed_str(),
+            ))
+            .expect("the model is found by its name");
+        assert!(cx.debug_bounds("translation-license").is_none());
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("translation-license").is_some(),
+            "the question must be shown within the search results"
+        );
     }
 }
