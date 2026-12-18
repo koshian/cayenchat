@@ -6822,8 +6822,10 @@ Decided:
   README's links name CayenChat's `v*` tags only.
 - **Accepted limitations.** Cayenslate has no icon of its own, no About window
   and no version display yet (D126): the packages carry no icon and the window
-  shows none, so the Dock and the taskbar show a generic one, and the licenses
-  are only in the package (`LICENSE`, `THIRD_PARTY_*`, `licenses/`). The
+  shows none, so Windows and Linux show a generic icon; macOS also has no
+  Cayenslate-specific icon. The licenses are only in the package (`LICENSE`,
+  `THIRD_PARTY_*`, `licenses/`). Linux and Windows use the CPU, macOS uses
+  Metal, and separate GPU backend modules are not shipped. The
   shared engine still sends `User-Agent: CayenChat/<version>` to an external
   server (D125 shares the implementation). GitHub's generated notes of a
   Cayenslate release list all pull requests between its tags, CayenChat's

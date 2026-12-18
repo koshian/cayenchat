@@ -645,8 +645,15 @@ A Test Build is `gh workflow run cayenslate-test-build.yml -f ref=<SHA> -f
 platform=<platform> [-f isolated=true]`; its files are
 `cayenslate-test-<short SHA>-<platform>[-isolated].<deb|zip>` (the Debian
 package `cayenslate-test` conflicts with `cayenslate`; the macOS app is
-`Cayenslate Test.app`). The CayenChat Test Build of the same commit is the
-other half of a check of both products together.
+`Cayenslate Test.app`). Before the Cayenslate-only workflow is registered on
+the default branch, use the already registered Test Build workflow from this
+PR branch: `gh workflow run test-build.yml --ref <branch> -f ref=<SHA> -f
+platform=all -f product=both`. It builds both products from the same commit.
+To rehearse the Cayenslate release before merge, use the registered Release
+workflow from this PR branch: `gh workflow run release.yml --ref <branch> -f
+ref=<SHA> -f product=cayenslate`. It builds release-profile artifacts and
+publishes nothing. The selected workflow ref supplies its local reusable
+workflow definitions; `ref` selects the source commit to build.
 
 The Linux job installs the `.deb` on its runner with CayenChat's
 `cayenslate` link in place, runs `cayenslate --help`, checks the libraries and
