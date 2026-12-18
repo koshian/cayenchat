@@ -7839,7 +7839,7 @@ fn channel_mode_in_a_history_batch_is_marked_replayed() {
 }
 
 #[test]
-fn own_join_in_a_history_batch_is_marked_replayed() {
+fn own_join_in_a_history_batch_is_only_shown_as_replayed() {
     let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
         let FakeServerIo {
             mut socket,
@@ -7866,16 +7866,71 @@ fn own_join_in_a_history_batch_is_marked_replayed() {
     let seen: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
-            Event::Channel(crate::ChannelEvent::JoinedReplayed { channel }) => {
-                Some(format!("replayed {channel}"))
-            }
             Event::Channel(crate::ChannelEvent::Joined { channel }) => {
                 Some(format!("joined {channel}"))
             }
+            Event::Roster(crate::RosterEvent::ChannelActivity {
+                channel,
+                kind: ChannelActivityKind::Joined { .. },
+                replayed,
+                ..
+            }) => Some(format!("activity {channel} replayed={replayed}")),
             _ => None,
         })
         .collect();
-    assert_eq!(seen, ["joined #test", "replayed #old", "joined #live"]);
+    // A past own join confirms nothing and registers no channel.
+    assert_eq!(
+        seen,
+        [
+            "joined #test",
+            "activity #test replayed=false",
+            "activity #old replayed=true",
+            "joined #live",
+            "activity #live replayed=false"
+        ]
+    );
+}
+
+#[test]
+fn own_part_and_kick_in_a_history_batch_leave_the_current_channel_alone() {
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
+        let FakeServerIo {
+            mut socket,
+            reader: mut lines,
+        } = io;
+        register_with(&mut socket, &mut lines, "batch message-tags", "NETWORK=t");
+        socket
+            .write_all(
+                b":srv BATCH +past znc.in/playback #test\r\n\
+                  @batch=past :alice!u@h PART #test :oldpart\r\n\
+                  @batch=past :op!u@h KICK #test alice :oldkick\r\n\
+                  :srv BATCH -past\r\n\
+                  :srv NOTICE alice :done\r\n",
+            )
+            .unwrap();
+        let _ = read_client_line(&mut lines);
+    });
+    let events = run_fixture(plain_config(port, sending_options()), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Message(crate::MessageEvent::PrivateMessage { text, .. }) if text == "done"))
+    });
+    server.join().unwrap();
+    let seen: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Channel(
+                crate::ChannelEvent::Parted { .. } | crate::ChannelEvent::OwnParted { .. },
+            ) => Some("left".to_owned()),
+            Event::Roster(crate::RosterEvent::ChannelActivity {
+                kind: ChannelActivityKind::Left { .. } | ChannelActivityKind::Kicked { .. },
+                replayed,
+                ..
+            }) => Some(format!("activity replayed={replayed}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seen, ["activity replayed=true", "activity replayed=true"]);
 }
 
 /// Messages accepted in a channel's Shift_JIS before the server announces

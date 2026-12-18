@@ -149,8 +149,7 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) -> bool {
         match event {
-            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined { channel })
-            | Event::Channel(cayenchat_irc_core::ChannelEvent::JoinedReplayed { channel }) => {
+            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined { channel }) => {
                 self.key_join_succeeded(network, channel, cx);
             }
             Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
@@ -583,11 +582,6 @@ impl ChatWindow {
                 line: self.i18n.event_joined(&channel),
                 channel,
                 replayed: false,
-            },
-            E::JoinedReplayed { channel } => app::Event::Joined {
-                line: self.i18n.event_joined(&channel),
-                channel,
-                replayed: true,
             },
             E::ChannelModes { channel, label } => app::Event::ChannelModes { channel, label },
             E::OpRegain { channel, status } => {

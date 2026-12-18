@@ -913,6 +913,25 @@ fn a_live_join_is_one_log_effect_however_many_subscribers_apply_it() {
     // The host runs the effects of its own application only: the second
     // subscriber's would write the same line again.
     assert_eq!(logged_lines(&effects), 1);
+    // The member change of the same join reaches both, and logs nothing.
+    let effects = dispatch_to(
+        &mut p.ids,
+        &mut p.state,
+        &mut [&mut second],
+        network,
+        app::Event::MemberJoined {
+            channel: "#room[".into(),
+            nickname: "bob".into(),
+        },
+    );
+    assert_eq!(logged_lines(&effects), 0);
+    for state in [&p.state, &second] {
+        let listed = state
+            .conversations()
+            .iter()
+            .any(|row| row.members.iter().any(|member| member.nickname == "bob"));
+        assert!(listed, "every subscriber lists the new member");
+    }
     // Both destinations show the join.
     for state in [&p.state, &second] {
         let shown = state.conversations().iter().any(|row| {

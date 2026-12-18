@@ -213,9 +213,13 @@ fn the_same_channel_name_on_another_network_is_not_confused(cx: &mut TestAppCont
 }
 
 fn replayed(channel: &str) -> Vec<Event> {
-    vec![Event::Channel(
-        cayenchat_irc_core::ChannelEvent::JoinedReplayed {
+    vec![Event::Roster(
+        cayenchat_irc_core::RosterEvent::ChannelActivity {
             channel: channel.into(),
+            actor: "me".into(),
+            kind: ChannelActivityKind::Joined { mask: None },
+            server_time: None,
+            replayed: true,
         },
     )]
 }

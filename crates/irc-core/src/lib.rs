@@ -967,12 +967,6 @@ pub enum ChannelEvent {
     Joined {
         channel: String,
     },
-    /// Our own JOIN that came from a history batch, sent instead of `Joined`:
-    /// handle it like `Joined`, except that it is the past, not a
-    /// confirmation of a join the user just asked for.
-    JoinedReplayed {
-        channel: String,
-    },
     /// The modes set on a joined channel: from `RPL_CHANNELMODEIS` after our
     /// join, then kept current by `MODE`. `label` is what to show (`+nt`,
     /// the letters in the order learned; empty when none is set). Arguments
@@ -4656,7 +4650,7 @@ impl Worker {
                     .then_some(channel),
                 _ => None,
             };
-            if let Some(channel) = left {
+            if let Some(channel) = left.filter(|_| !in_history_batch) {
                 self.metadata.forget_channel(channel);
             }
             let handled = self.metadata.lifecycle(
@@ -4675,8 +4669,9 @@ impl Worker {
         };
         lifecycle.extend(merged(&mut self.peers, metadata_events));
         let whois_reply = self.whois.observe(&message, &self.isupport);
-        self.track_own_membership(&message).await?;
-        let mode_events = self.track_channel_modes(&message).await;
+        self.track_own_membership(&message, in_history_batch)
+            .await?;
+        let mode_events = self.track_channel_modes(&message, in_history_batch).await;
         // Echoes, ACKs and errors of messages we sent.
         if self.observe_echoes(&message, in_history_batch).await? {
             return ControlFlow::Continue(());
@@ -4759,8 +4754,7 @@ impl Worker {
                 _ => {}
             }
             match &event {
-                Event::Channel(crate::ChannelEvent::Joined { channel })
-                | Event::Channel(crate::ChannelEvent::JoinedReplayed { channel }) => {
+                Event::Channel(crate::ChannelEvent::Joined { channel }) => {
                     self.regain.joined(channel)
                 }
                 Event::Channel(crate::ChannelEvent::Parted { channel })
@@ -4791,8 +4785,7 @@ impl Worker {
                     Event::Roster(crate::RosterEvent::Names { channel, users }) => {
                         account_events.extend(self.accounts.names(channel, users))
                     }
-                    Event::Channel(crate::ChannelEvent::Joined { channel })
-                    | Event::Channel(crate::ChannelEvent::JoinedReplayed { channel }) => {
+                    Event::Channel(crate::ChannelEvent::Joined { channel }) => {
                         self.accounts.joined(channel)
                     }
                     _ => {}
@@ -4948,8 +4941,9 @@ impl Worker {
 
     /// The flags of a joined channel after `message`. Leaving or joining
     /// ourselves discards what was known.
-    async fn track_channel_modes(&mut self, message: &IrcMessage) -> Vec<Event> {
-        let own = self.is_own_source(message);
+    async fn track_channel_modes(&mut self, message: &IrcMessage, in_history: bool) -> Vec<Event> {
+        // A past join or part of ours says nothing about the channels we are in now.
+        let own = self.is_own_source(message) && !in_history;
         match &message.command {
             IrcCommand::JOIN(channel, _, _) if own => {
                 if let Some(note) = self
@@ -4962,7 +4956,7 @@ impl Worker {
             IrcCommand::PART(channel, _) if own => {
                 self.channel_modes.left(channel, self.isupport.casemapping);
             }
-            IrcCommand::KICK(channel, nickname, _) if self.is_own_nick(nickname) => {
+            IrcCommand::KICK(channel, nickname, _) if !in_history && self.is_own_nick(nickname) => {
                 self.channel_modes.left(channel, self.isupport.casemapping);
             }
             _ => {}
@@ -4984,7 +4978,10 @@ impl Worker {
     }
 
     /// Our own joins, parts and kicks decide which channels have history.
-    async fn track_own_membership(&mut self, message: &IrcMessage) -> Flow {
+    async fn track_own_membership(&mut self, message: &IrcMessage, in_history: bool) -> Flow {
+        if in_history {
+            return ControlFlow::Continue(());
+        }
         if self.history_enabled && self.is_own_source(message) {
             match &message.command {
                 IrcCommand::JOIN(channel, _, _) => {
@@ -5615,17 +5612,19 @@ fn translate_message(
                 replayed: in_history,
             })
         }),
-        IrcCommand::PART(channel, reason) if !own_source => actor.as_ref().map(|actor| {
-            Event::Roster(crate::RosterEvent::ChannelActivity {
-                channel: channel.clone(),
-                actor: actor.clone(),
-                kind: ChannelActivityKind::Left {
-                    reason: reason.clone(),
-                },
-                server_time,
-                replayed: in_history,
+        IrcCommand::PART(channel, reason) if !own_source || in_history => {
+            actor.as_ref().map(|actor| {
+                Event::Roster(crate::RosterEvent::ChannelActivity {
+                    channel: channel.clone(),
+                    actor: actor.clone(),
+                    kind: ChannelActivityKind::Left {
+                        reason: reason.clone(),
+                    },
+                    server_time,
+                    replayed: in_history,
+                })
             })
-        }),
+        }
         IrcCommand::KICK(channel, target, reason) => {
             Some(Event::Roster(crate::RosterEvent::ChannelActivity {
                 channel: channel.clone(),
@@ -5710,13 +5709,13 @@ fn translate_message(
                     .unwrap_or_else(|| current_nick.to_owned()),
             })]
         }
+        // Our own past joins, parts and kicks change where we are now in no way;
+        // the channel activity shows them.
+        IrcCommand::JOIN(..) | IrcCommand::PART(..) if own_source && in_history => Vec::new(),
+        IrcCommand::KICK(_, nickname, _) if in_history && is_own(nickname) => Vec::new(),
         IrcCommand::JOIN(channel, _, _) if own_source => {
             let channel = channel.clone();
-            vec![if replay.in_history_batch(&message) {
-                Event::Channel(crate::ChannelEvent::JoinedReplayed { channel })
-            } else {
-                Event::Channel(crate::ChannelEvent::Joined { channel })
-            }]
+            vec![Event::Channel(crate::ChannelEvent::Joined { channel })]
         }
         IrcCommand::PART(channel, reason) if own_source => {
             vec![Event::Channel(crate::ChannelEvent::OwnParted {
