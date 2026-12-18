@@ -1923,7 +1923,11 @@ that already recognized history, follows them:
   lifecycle of what we know about users now: account tracking, metadata
   avatars and lookups, and peer avatars skip it (our past PART or KICK, or
   someone's past NICK, QUIT or PART, must not forget or move the current
-  account or picture). Live lines update them as before.
+  account or picture). Live lines update them as before. The same holds
+  for the roster the other trackers read (who is in which channel): a
+  history line does not change it, and a replayed own JOIN does not start
+  account lookups, so deadlines and later live departures see the same
+  membership as the direct updates.
 - References are compared exactly (they are case-sensitive). irc-proto
   1.1.0 upper-cases every batch type (`BatchSubCommand::CUSTOM`, and
   `NETSPLIT`/`NETJOIN` are matched case-insensitively), so the raw type is

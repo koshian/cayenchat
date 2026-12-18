@@ -4795,8 +4795,9 @@ impl Worker {
                     Event::Roster(crate::RosterEvent::Names { channel, users }) => {
                         account_events.extend(self.accounts.names(channel, users))
                     }
-                    Event::Channel(crate::ChannelEvent::Joined { channel })
-                    | Event::Channel(crate::ChannelEvent::JoinedReplayed { channel }) => {
+                    // Only a live JOIN starts account lookups; a replayed
+                    // one describes the past.
+                    Event::Channel(crate::ChannelEvent::Joined { channel }) => {
                         self.accounts.joined(channel)
                     }
                     _ => {}
@@ -5676,7 +5677,13 @@ fn translate_message(
         }
         _ => None,
     };
-    let member_events = roster.apply(&message, isupport, is_own);
+    // A history line describes the past: it must not change who is here now
+    // (the other trackers' deadlines and departures read this state).
+    let member_events = if replay.in_history_batch(&message) {
+        Vec::new()
+    } else {
+        roster.apply(&message, isupport, is_own)
+    };
     // The channels a QUIT or NICK changed: only those that listed the user.
     let changed_channels: Vec<String> = member_events
         .iter()

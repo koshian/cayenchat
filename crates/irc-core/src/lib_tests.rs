@@ -8557,6 +8557,20 @@ fn metadata_sync_stops_when_we_leave_or_are_kicked() {
 }
 
 #[test]
+fn metadata_sync_ignores_our_past_part_or_kick_in_history() {
+    let past = |line: &str| {
+        format!(":srv BATCH +H znc.in/playback #test\r\n@batch=H {line}:srv BATCH -H\r\n")
+    };
+    // Paired with the live cases above: only a live departure ends it.
+    assert!(sync_survives(Box::leak(
+        past(":alice!u@h PART #test\r\n").into_boxed_str()
+    )));
+    assert!(sync_survives(Box::leak(
+        past(":op!u@h KICK #test alice :out\r\n").into_boxed_str()
+    )));
+}
+
+#[test]
 fn input_too_long_and_unknown_error_replies_are_reported_and_kept_in_the_log() {
     let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
         let FakeServerIo { mut socket, reader } = io;
@@ -10023,4 +10037,11 @@ fn history_lines_do_not_change_current_accounts_or_avatars() {
         })
         .count();
     assert_eq!(forgotten, 1);
+    // The membership the other trackers read moves once as well: the live
+    // NICK only, so a later live departure finds bob under the right nick.
+    let renamed = events
+        .iter()
+        .filter(|e| matches!(e, Event::Roster(crate::RosterEvent::MemberRenamed { .. })))
+        .count();
+    assert_eq!(renamed, 1);
 }
