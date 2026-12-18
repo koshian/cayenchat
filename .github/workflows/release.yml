@@ -22,6 +22,14 @@ on:
         description: Branch or commit SHA to rehearse the release build with (nothing is published)
         required: true
         type: string
+      product:
+        description: Product to rehearse (tag pushes select their product automatically)
+        required: false
+        type: choice
+        default: cayenchat
+        options:
+          - cayenchat
+          - cayenslate
 
 # Build jobs run third-party build scripts, so only the publish job can write.
 permissions:
@@ -95,11 +103,42 @@ jobs:
 
   package:
     name: Package
+    if: github.event_name == 'push' || inputs.product != 'cayenslate'
     needs: check
     uses: ./.github/workflows/package.yml
     with:
       ref: ${{ needs.check.outputs.sha }}
       prefix: cayenchat-${{ needs.check.outputs.version }}
+      profile: dist
+
+  check-cayenslate-rehearsal:
+    name: Check Cayenslate rehearsal
+    if: github.event_name == 'workflow_dispatch' && inputs.product == 'cayenslate'
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Check out requested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Check Cayenslate version
+        id: check
+        run: |
+          set -euo pipefail
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=$(scripts/release/product-version.sh cayenslate)" >> "$GITHUB_OUTPUT"
+
+  package-cayenslate-rehearsal:
+    name: Package Cayenslate rehearsal
+    if: github.event_name == 'workflow_dispatch' && inputs.product == 'cayenslate'
+    needs: check-cayenslate-rehearsal
+    uses: ./.github/workflows/cayenslate-package.yml
+    with:
+      ref: ${{ needs.check-cayenslate-rehearsal.outputs.sha }}
+      prefix: cayenslate-${{ needs.check-cayenslate-rehearsal.outputs.version }}
       profile: dist
 
   publish:
@@ -155,7 +194,7 @@ jobs:
             ARGS+=(--notes-start-tag "$PREVIOUS")
           fi
 
-          if [[ "$TAG" == *-* ]]; then
+          if [[ "$VERSION" == *-* ]]; then
             ARGS+=(--prerelease --latest=false)
           else
             ARGS+=(--latest)

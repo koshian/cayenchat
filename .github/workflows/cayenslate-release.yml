@@ -10,9 +10,10 @@ name: Cayenslate Release
 # The tag is never moved or recreated by this workflow, and an existing release
 # is never overwritten. Pre-release tags such as v1.0.0-rc.1 become pre-releases.
 #
-# Run it manually with a branch or commit to rehearse: it checks the version and
-# builds all packages as workflow artifacts, but publishes nothing. There is no
-# rolling beta of Cayenslate.
+# Run it manually with a branch or commit to rehearse after this workflow is
+# registered. Before merge, the existing `release.yml` has a Cayenslate
+# rehearsal option that builds these same artifacts without publishing.
+# There is no rolling beta of Cayenslate.
 run-name: Cayenslate Release ${{ inputs.ref || github.ref_name }}
 
 on:
@@ -160,7 +161,9 @@ jobs:
 
           # Never the repository's "latest" release: that is CayenChat's, and
           # `releases/latest` (README, WinGet) must keep meaning it.
-          if [[ "$TAG" == *-* ]]; then
+          # A pre-release has a hyphen in the version; the tag's own hyphen
+          # after "cayenslate" says nothing.
+          if [[ "$VERSION" == *-* ]]; then
             ARGS+=(--prerelease --latest=false)
           else
             ARGS+=(--latest=false)
