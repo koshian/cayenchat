@@ -1749,6 +1749,14 @@ channel switching measured 1,740, 1,697 and 1,711 µs. These remain within the
 variation of the earlier runs. The benchmark is channel focused and does not
 measure DM routing or the paste confirmation dialog.
 
+After routing channel sends, membership updates, and departures through the
+Adapter's resolved ID, the same release test measured `event_batch_256` at
+2,147, 1,776, 1,781, 1,701, 2,224 and 1,695 µs (median 1,779 µs). This is
+3.1% above the preceding branch median of 1,725 µs. The ranges overlap
+(1,695–2,224 versus 1,722–1,762 µs), with two high runs indicating substantial
+run-to-run variation; this does not establish a regression. The benchmark is
+channel focused and does not measure DM routing.
+
 After routing JOIN-selected channel state updates and alternate-spelling send
 acceptance through the adapter ID, three release runs measured event-batch
 medians of 1,878, 1,865 and 1,775 µs (median 1,865 µs). The range is above the
