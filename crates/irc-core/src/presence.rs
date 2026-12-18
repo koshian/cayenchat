@@ -9,8 +9,9 @@
 //! after QUIT or after leaving every channel we share is a new presence.
 //!
 //! Ids are never reused within a connection and are not meant to be kept
-//! across connections. Nicknames and channel names are compared with the
-//! same case mapping everywhere (see [`crate::text`]).
+//! across connections. Nicknames use the connection's case mapping; channel
+//! membership stays keyed by the own-JOIN spelling through late mapping
+//! changes, with folded lookup used only to resolve an unambiguous reply.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -47,35 +48,87 @@ pub(crate) struct PresenceIndex {
     by_nick: HashMap<String, UserId>,
     users: HashMap<UserId, Presence>,
     channels: HashMap<String, Members>,
+    folded_channels: HashMap<String, Vec<String>>,
     /// How the server compares names (`CASEMAPPING`), nicknames included.
     casemapping: CaseMapping,
 }
 
 impl PresenceIndex {
     fn channel_key(&self, channel: &str) -> String {
-        self.casemapping.fold(channel)
+        channel.to_owned()
+    }
+
+    /// Resolves an incoming channel to one JOIN-owned membership. The
+    /// spelling of our own JOIN wins; a folded fallback is used only when
+    /// it identifies one joined spelling.
+    fn resolve_channel_key(&self, channel: &str) -> Option<String> {
+        let exact = self.channel_key(channel);
+        if self.channels.contains_key(&exact) {
+            return Some(exact);
+        }
+        let folded = self.casemapping.fold(channel);
+        let matches = self.folded_channels.get(&folded)?;
+        (matches.len() == 1).then(|| matches[0].clone())
+    }
+
+    /// Starts a fresh presence bucket for one own JOIN spelling.
+    pub(crate) fn own_join(&mut self, channel: &str) {
+        let key = self.channel_key(channel);
+        if !self.channels.contains_key(&key)
+            && self
+                .folded_channels
+                .get(&self.casemapping.fold(channel))
+                .is_some_and(|matches| matches.len() > 1)
+        {
+            return;
+        }
+        if let Some(old_key) = self.resolve_channel_key(channel)
+            && let Some(old) = self.channels.remove(&old_key)
+        {
+            self.remove_folded_key(&old_key, &old.name);
+            for id in old.users {
+                self.leave(id, &old_key);
+            }
+        }
+        let arc_key: Arc<str> = Arc::from(key.as_str());
+        self.channels.insert(
+            key.clone(),
+            Members {
+                key: arc_key,
+                name: channel.to_owned(),
+                ..Members::default()
+            },
+        );
+        self.folded_channels
+            .entry(self.casemapping.fold(channel))
+            .or_default()
+            .push(key);
+    }
+
+    fn remove_folded_key(&mut self, key: &str, channel: &str) {
+        let folded = self.casemapping.fold(channel);
+        if let Some(keys) = self.folded_channels.get_mut(&folded) {
+            keys.retain(|candidate| candidate != key);
+            if keys.is_empty() {
+                self.folded_channels.remove(&folded);
+            }
+        }
     }
 
     /// Compares channel names with `casemapping` from now on, re-keying the
-    /// channels held. Channels that fold alike under it become one.
+    /// nicknames held. JOIN-owned channel memberships remain separate.
     pub(crate) fn rekey(&mut self, casemapping: CaseMapping) {
         if self.casemapping == casemapping {
             return;
         }
         self.casemapping = casemapping;
-        let mut moved: HashMap<Arc<str>, Arc<str>> = HashMap::new();
-        let mut channels: HashMap<String, Members> = HashMap::new();
-        for (_, members) in std::mem::take(&mut self.channels) {
-            let key = casemapping.fold(&members.name);
-            let merged = channels.entry(key.clone()).or_default();
-            if merged.key.is_empty() {
-                merged.key = Arc::from(key.as_str());
-                merged.name.clone_from(&members.name);
-            }
-            moved.insert(members.key, merged.key.clone());
-            merged.users.extend(members.users);
+        self.folded_channels.clear();
+        for (key, channel) in &self.channels {
+            self.folded_channels
+                .entry(casemapping.fold(&channel.name))
+                .or_default()
+                .push(key.clone());
         }
-        self.channels = channels;
         // Nicknames are keyed the same way. Two users the new mapping folds
         // alike keep one entry (the lowest id); the server announces its
         // mapping before anyone is seen, so this is empty in practice.
@@ -88,17 +141,6 @@ impl PresenceIndex {
                 self.by_nick.entry(presence.key.clone()).or_insert(id);
             }
         }
-        for presence in self.users.values_mut() {
-            let mut kept: Vec<Arc<str>> = Vec::new();
-            for old in &presence.channels {
-                if let Some(new) = moved.get(old)
-                    && !kept.contains(new)
-                {
-                    kept.push(new.clone());
-                }
-            }
-            presence.channels = kept;
-        }
     }
 
     pub(crate) fn user(&self, nickname: &str) -> Option<UserId> {
@@ -109,26 +151,32 @@ impl PresenceIndex {
 
     /// Whether `nickname` is in `channel`.
     pub(crate) fn in_channel(&self, channel: &str, nickname: &str) -> bool {
+        let Some(channel) = self.resolve_channel_key(channel) else {
+            return false;
+        };
         self.user(nickname).is_some_and(|id| {
             self.channels
-                .get(&self.channel_key(channel))
+                .get(&channel)
                 .is_some_and(|members| members.users.contains(&id))
         })
     }
 
-    /// The case-mapped keys of the channels holding `nickname`.
+    /// The memberships holding `nickname`, as keys folded with the current
+    /// case mapping (not the own-JOIN spellings the memberships are stored under).
     pub(crate) fn channel_keys_of(&self, nickname: &str) -> Vec<String> {
         self.user(nickname)
             .and_then(|id| self.users.get(&id))
             .into_iter()
             .flat_map(|presence| &presence.channels)
-            .map(|key| key.to_string())
+            .map(|key| self.casemapping.fold(key))
             .collect()
     }
 
     /// The users (as spelled) in `channel` and in no other channel.
     pub(crate) fn only_in(&self, channel: &str) -> Vec<String> {
-        let key = self.channel_key(channel);
+        let Some(key) = self.resolve_channel_key(channel) else {
+            return Vec::new();
+        };
         let mut only: Vec<String> = self
             .channels
             .get(&key)
@@ -177,7 +225,7 @@ impl PresenceIndex {
 
     /// Whether `nickname` is in a channel other than `except`.
     pub(crate) fn shares(&self, nickname: &str, except: Option<&str>) -> bool {
-        let except = except.map(|channel| self.channel_key(channel));
+        let except = except.and_then(|channel| self.resolve_channel_key(channel));
         self.user(nickname)
             .and_then(|id| self.users.get(&id))
             .is_some_and(|presence| {
@@ -232,10 +280,9 @@ impl PresenceIndex {
 
     /// `nickname` joined `channel`, which must be one we hold.
     pub(crate) fn join(&mut self, channel: &str, nickname: &str) {
-        let channel_key = self.channel_key(channel);
-        if !self.channels.contains_key(&channel_key) {
+        let Some(channel_key) = self.resolve_channel_key(channel) else {
             return;
-        }
+        };
         let id = self.id_of(nickname);
         let Some(entry) = self.channels.get_mut(&channel_key) else {
             return;
@@ -251,7 +298,9 @@ impl PresenceIndex {
 
     /// `nickname` left `channel` but not the network.
     pub(crate) fn part(&mut self, channel: &str, nickname: &str) {
-        let channel_key = self.channel_key(channel);
+        let Some(channel_key) = self.resolve_channel_key(channel) else {
+            return;
+        };
         let Some(id) = self.user(nickname) else {
             return;
         };
@@ -265,7 +314,9 @@ impl PresenceIndex {
     /// Replaces the membership of `channel` with `members`. Users already
     /// known keep their id.
     pub(crate) fn replace_channel(&mut self, channel: &str, members: &[Member]) {
-        let channel_key = self.channel_key(channel);
+        let Some(channel_key) = self.resolve_channel_key(channel) else {
+            return;
+        };
         let mut present = HashSet::new();
         for member in members {
             let nickname = &member.nickname;
@@ -275,11 +326,9 @@ impl PresenceIndex {
             let id = self.id_of(nickname);
             present.insert(id);
         }
-        let entry = self.channels.entry(channel_key.clone()).or_default();
-        entry.name = channel.to_owned();
-        if entry.key.is_empty() {
-            entry.key = Arc::from(channel_key.as_str());
-        }
+        let Some(entry) = self.channels.get_mut(&channel_key) else {
+            return;
+        };
         let key = entry.key.clone();
         let departed: Vec<UserId> = entry.users.difference(&present).copied().collect();
         for id in &present {
@@ -297,8 +346,11 @@ impl PresenceIndex {
 
     /// Forgets `channel` and everybody only there (we left it).
     pub(crate) fn remove_channel(&mut self, channel: &str) {
-        let channel_key = self.channel_key(channel);
+        let Some(channel_key) = self.resolve_channel_key(channel) else {
+            return;
+        };
         if let Some(members) = self.channels.remove(&channel_key) {
+            self.remove_folded_key(&channel_key, &members.name);
             for id in members.users {
                 self.leave(id, &channel_key);
             }
@@ -334,6 +386,7 @@ impl PresenceIndex {
                 .iter()
                 .map(|name| Member::plain(name.trim_start_matches(['~', '&', '@', '%', '+'])))
                 .collect();
+            index.own_join(channel);
             index.replace_channel(channel, &members);
         }
         index
@@ -407,13 +460,27 @@ mod tests {
             .collect()
     }
 
+    fn snapshot(index: &mut PresenceIndex, channel: &str, members: &[Member]) {
+        if !index.channels.contains_key(&index.channel_key(channel)) {
+            let folded = index.casemapping.fold(channel);
+            if !index
+                .channels
+                .values()
+                .any(|entry| index.casemapping.fold(&entry.name) == folded)
+            {
+                index.own_join(channel);
+            }
+        }
+        index.replace_channel(channel, members);
+    }
+
     #[test]
     fn reapplying_a_snapshot_keeps_ids() {
         let mut index = PresenceIndex::default();
-        index.replace_channel("#a", &names(&["@bob", "carol"]));
+        snapshot(&mut index, "#a", &names(&["@bob", "carol"]));
         let bob = index.user("bob");
         assert!(bob.is_some());
-        index.replace_channel("#a", &names(&["bob", "carol", "dave"]));
+        snapshot(&mut index, "#a", &names(&["bob", "carol", "dave"]));
         assert_eq!(index.user("BOB"), bob);
         assert!(index.consistent());
     }
@@ -422,8 +489,8 @@ mod tests {
     fn channels_the_server_keeps_apart_have_their_own_members() {
         let mut index = PresenceIndex::default();
         index.rekey(CaseMapping::Ascii);
-        index.replace_channel("#foo[1]", &names(&["bob"]));
-        index.replace_channel("#foo{1}", &names(&["carol"]));
+        snapshot(&mut index, "#foo[1]", &names(&["bob"]));
+        snapshot(&mut index, "#foo{1}", &names(&["carol"]));
         assert!(index.in_channel("#foo[1]", "bob"));
         assert!(!index.in_channel("#foo{1}", "bob"));
         assert!(index.consistent());
@@ -431,20 +498,57 @@ mod tests {
         assert!(index.in_channel("#foo[1]", "bob"));
         assert!(index.user("carol").is_none());
 
-        // A mapping that folds them together merges what is held.
-        index.replace_channel("#foo{1}", &names(&["carol"]));
+        // A mapping change does not merge independent own JOINs.
+        snapshot(&mut index, "#foo{1}", &names(&["carol"]));
         index.rekey(CaseMapping::Rfc1459);
-        assert!(index.in_channel("#FOO{1}", "bob"));
-        assert!(index.in_channel("#foo[1]", "carol"));
+        assert!(index.in_channel("#foo{1}", "carol"));
+        assert!(!index.in_channel("#foo[1]", "carol"));
+        // A spelling that matches neither exactly, with both joined, is
+        // ambiguous: it resolves to nothing and removes nothing.
+        assert!(!index.in_channel("#FOO{1}", "carol"));
+        index.remove_channel("#FOO{1}");
+        assert!(index.in_channel("#foo{1}", "carol"));
+        index.remove_channel("#foo{1}");
+        assert!(index.in_channel("#foo[1]", "bob"));
+        assert!(!index.in_channel("#foo[1]", "carol"));
+        index.part("#foo[1]", "bob");
+        assert!(index.user("bob").is_none());
+        assert!(index.user("carol").is_none());
         assert!(index.consistent());
+    }
+
+    #[test]
+    fn leaving_a_late_collision_drops_only_its_own_membership() {
+        for (leave, stay, leaving_user, staying_user) in [
+            ("#room[", "#room{", "alice", "bob"),
+            ("#room{", "#room[", "bob", "alice"),
+        ] {
+            let mut index = PresenceIndex::default();
+            index.rekey(CaseMapping::Ascii);
+            snapshot(&mut index, leave, &names(&[leaving_user, "carol"]));
+            snapshot(&mut index, stay, &names(&[staying_user, "carol"]));
+            index.rekey(CaseMapping::Rfc1459);
+
+            let message: IrcMessage = format!(":me!u@h PART {leave}").parse().unwrap();
+            assert_eq!(
+                index.departed(&message, "me", |nick| nick == "me"),
+                [leaving_user]
+            );
+            index.remove_channel(leave);
+            assert!(index.user(leaving_user).is_none());
+            assert!(index.in_channel(stay, staying_user));
+            assert!(index.shares("carol", None));
+            assert!(!index.shares("carol", Some(stay)));
+            assert!(index.consistent());
+        }
     }
 
     #[test]
     fn channel_spelling_does_not_split_membership() {
         let mut index = PresenceIndex::default();
-        index.replace_channel("#Room", &names(&["bob"]));
+        snapshot(&mut index, "#Room", &names(&["bob"]));
         assert!(index.in_channel("#room", "bob"));
-        index.replace_channel("#room", &names(&["bob", "carol"]));
+        snapshot(&mut index, "#room", &names(&["bob", "carol"]));
         assert_eq!(index.channels_of("bob").len(), 1);
         assert!(!index.shares("bob", Some("#ROOM")));
         assert!(index.consistent());
@@ -453,7 +557,7 @@ mod tests {
     #[test]
     fn nicknames_follow_the_casemapping() {
         let mut index = PresenceIndex::default();
-        index.replace_channel("#a", &names(&["me[m]", "bob"]));
+        snapshot(&mut index, "#a", &names(&["me[m]", "bob"]));
         // RFC 1459 until announced: the brace spelling is the same user.
         let bracket = index.user("me[m]");
         assert!(bracket.is_some());
@@ -469,7 +573,7 @@ mod tests {
         // A fresh index under ASCII keeps them apart from the start.
         let mut ascii = PresenceIndex::default();
         ascii.rekey(CaseMapping::Ascii);
-        ascii.replace_channel("#a", &names(&["me[m]", "me{m}"]));
+        snapshot(&mut ascii, "#a", &names(&["me[m]", "me{m}"]));
         assert_ne!(ascii.user("me[m]"), ascii.user("me{m}"));
         assert!(ascii.consistent());
     }
@@ -477,15 +581,15 @@ mod tests {
     #[test]
     fn nick_keeps_the_id_across_channels() {
         let mut index = PresenceIndex::default();
-        index.replace_channel("#a", &names(&["@bob"]));
-        index.replace_channel("#b", &names(&["bob", "carol"]));
+        snapshot(&mut index, "#a", &names(&["@bob"]));
+        snapshot(&mut index, "#b", &names(&["bob", "carol"]));
         let bob = index.user("bob");
         index.rename("bob", "robert");
         // The library's snapshots arrive afterwards, one channel at a time.
-        index.replace_channel("#a", &names(&["@robert"]));
+        snapshot(&mut index, "#a", &names(&["@robert"]));
         assert_eq!(index.user("robert"), bob);
         assert_eq!(index.user("bob"), None);
-        index.replace_channel("#b", &names(&["robert", "carol"]));
+        snapshot(&mut index, "#b", &names(&["robert", "carol"]));
         assert_eq!(index.user("robert"), bob);
         assert_eq!(index.channels_of("robert"), ["#a", "#b"]);
         assert!(index.consistent());
@@ -494,15 +598,15 @@ mod tests {
     #[test]
     fn rejoining_after_the_last_shared_channel_is_new() {
         let mut index = PresenceIndex::default();
-        index.replace_channel("#a", &names(&["bob"]));
-        index.replace_channel("#b", &names(&["bob"]));
+        snapshot(&mut index, "#a", &names(&["bob"]));
+        snapshot(&mut index, "#b", &names(&["bob"]));
         let first = index.user("bob");
-        index.replace_channel("#a", &names(&[]));
+        snapshot(&mut index, "#a", &names(&[]));
         assert_eq!(index.user("bob"), first);
         assert!(!index.shares("bob", Some("#b")));
-        index.replace_channel("#b", &names(&[]));
+        snapshot(&mut index, "#b", &names(&[]));
         assert_eq!(index.user("bob"), None);
-        index.replace_channel("#a", &names(&["bob"]));
+        snapshot(&mut index, "#a", &names(&["bob"]));
         assert_ne!(index.user("bob"), first);
         assert!(index.consistent());
     }
@@ -510,13 +614,13 @@ mod tests {
     #[test]
     fn quit_ends_the_presence_everywhere() {
         let mut index = PresenceIndex::default();
-        index.replace_channel("#a", &names(&["bob", "carol"]));
-        index.replace_channel("#b", &names(&["bob"]));
+        snapshot(&mut index, "#a", &names(&["bob", "carol"]));
+        snapshot(&mut index, "#b", &names(&["bob"]));
         let first = index.user("bob");
         index.quit("bob");
         assert_eq!(index.user("bob"), None);
         assert!(!index.in_channel("#a", "bob"));
-        index.replace_channel("#a", &names(&["bob", "carol"]));
+        snapshot(&mut index, "#a", &names(&["bob", "carol"]));
         assert_ne!(index.user("bob"), first);
         assert!(index.consistent());
     }
@@ -524,8 +628,8 @@ mod tests {
     #[test]
     fn leaving_a_channel_forgets_only_its_sole_members() {
         let mut index = PresenceIndex::default();
-        index.replace_channel("#a", &names(&["bob", "carol"]));
-        index.replace_channel("#b", &names(&["bob"]));
+        snapshot(&mut index, "#a", &names(&["bob", "carol"]));
+        snapshot(&mut index, "#b", &names(&["bob"]));
         index.remove_channel("#A");
         assert!(index.user("carol").is_none());
         assert_eq!(index.channels_of("bob"), ["#b"]);
@@ -533,9 +637,20 @@ mod tests {
     }
 
     #[test]
+    fn an_unjoined_names_snapshot_does_not_create_a_membership() {
+        let mut index = PresenceIndex::default();
+        index.rekey(CaseMapping::Ascii);
+        index.own_join("#room[");
+        index.replace_channel("#room{", &names(&["bob"]));
+
+        assert!(index.channels_of("bob").is_empty());
+        assert_eq!(index.channels.len(), 1);
+    }
+
+    #[test]
     fn rename_over_a_stale_name_replaces_it() {
         let mut index = PresenceIndex::default();
-        index.replace_channel("#a", &names(&["bob", "robert"]));
+        snapshot(&mut index, "#a", &names(&["bob", "robert"]));
         let bob = index.user("bob");
         index.rename("bob", "robert");
         assert_eq!(index.user("robert"), bob);
@@ -545,8 +660,8 @@ mod tests {
     #[test]
     fn case_only_rename_keeps_the_presence() {
         let mut index = PresenceIndex::default();
-        index.replace_channel("#a", &names(&["bob"]));
-        index.replace_channel("#b", &names(&["bob"]));
+        snapshot(&mut index, "#a", &names(&["bob"]));
+        snapshot(&mut index, "#b", &names(&["bob"]));
         let bob = index.user("bob");
         index.rename("bob", "BOB");
         assert_eq!(index.user("BOB"), bob);
@@ -558,8 +673,8 @@ mod tests {
     #[test]
     fn sole_members_and_channel_keys_follow_the_channels() {
         let mut index = PresenceIndex::default();
-        index.replace_channel("#Room", &names(&["@me", "Bob", "carol"]));
-        index.replace_channel("#b", &names(&["me", "carol"]));
+        snapshot(&mut index, "#Room", &names(&["@me", "Bob", "carol"]));
+        snapshot(&mut index, "#b", &names(&["me", "carol"]));
         assert_eq!(index.only_in("#ROOM"), ["Bob"]);
         assert_eq!(index.only_in("#b"), Vec::<String>::new());
         assert_eq!(index.channel_keys_of("CAROL").len(), 2);
@@ -571,7 +686,7 @@ mod tests {
     #[test]
     fn empty_entries_from_padded_names_are_skipped() {
         let mut index = PresenceIndex::default();
-        index.replace_channel("#a", &names(&["@", "bob"]));
+        snapshot(&mut index, "#a", &names(&["@", "bob"]));
         assert!(index.user("").is_none());
         assert!(index.consistent());
     }
@@ -645,6 +760,7 @@ mod cost {
             let mut index = PresenceIndex::default();
             let start = Instant::now();
             for (name, list) in &rosters {
+                index.own_join(name);
                 index.replace_channel(name, list);
             }
             let first = start.elapsed();
@@ -698,6 +814,38 @@ mod cost {
                 roster_bytes / 1024,
                 index_bytes / 1024,
             );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn channel_resolution_cost() {
+        let mut index = PresenceIndex::default();
+        let mut folded_lookup = HashMap::new();
+        for n in 0..2_000 {
+            let name = format!("#perf{n:04}");
+            index.own_join(&name);
+            folded_lookup.insert(index.casemapping.fold(&name), name);
+        }
+        let cases = [
+            ("exact", "#perf1999"),
+            ("folded", "#PERF1999"),
+            ("missing", "#absent"),
+        ];
+        for (label, query) in cases {
+            let expected = folded_lookup.get(&index.casemapping.fold(query));
+            assert_eq!(index.resolve_channel_key(query).as_ref(), expected);
+            let start = Instant::now();
+            for _ in 0..100_000 {
+                std::hint::black_box(index.resolve_channel_key(query));
+            }
+            let indexed = start.elapsed();
+            let start = Instant::now();
+            for _ in 0..100_000 {
+                std::hint::black_box(folded_lookup.get(&index.casemapping.fold(query)));
+            }
+            let baseline = start.elapsed();
+            println!("{label}: indexed={indexed:?} folded-map-baseline={baseline:?}");
         }
     }
 }

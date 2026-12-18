@@ -5249,8 +5249,9 @@ impl RosterTracker {
         match &message.command {
             IrcCommand::JOIN(channel, _, _) => match actor {
                 Some(actor) if is_own(actor) => {
-                    self.members.own_join(channel);
-                    self.presence.remove_channel(channel);
+                    if self.members.own_join(channel) {
+                        self.presence.own_join(channel);
+                    }
                     Vec::new()
                 }
                 Some(actor) if self.members.join(channel, actor) => {
