@@ -120,7 +120,6 @@ fn listed(state: &AppState) -> Vec<String> {
 fn the_order_and_the_nickname_do_not_depend_on_the_symbol() {
     let mut state = live_state("irc.example.org".into(), vec!["#test".into()]);
     let network = NetworkId(1);
-    state.joined_channel(network, "#test");
     let ranked = |symbol, operator, nickname: &str| Member {
         nickname: nickname.to_owned(),
         symbol: Some(symbol),
@@ -151,7 +150,6 @@ fn the_order_and_the_nickname_do_not_depend_on_the_symbol() {
 #[test]
 fn roster_drops_entries_without_a_nickname() {
     let mut state = live_state("irc.example.org".into(), vec!["#test".into()]);
-    state.joined_channel(NetworkId(1), "#test");
     state.set_members(NetworkId(1), "#test", roster(&["", "@op", "@", "", "bob"]));
     assert_eq!(listed(&state), ["@op", "bob"]);
 }
@@ -159,7 +157,6 @@ fn roster_drops_entries_without_a_nickname() {
 #[test]
 fn sorts_roster_after_every_update_with_operators_first() {
     let mut state = live_state("irc.example.org".into(), vec!["#test".into()]);
-    state.joined_channel(NetworkId(1), "#test");
     state.set_members(
         NetworkId(1),
         "#test",
@@ -174,7 +171,6 @@ fn sorts_roster_after_every_update_with_operators_first() {
 fn member_deltas_keep_the_roster_sorted_like_a_fresh_list() {
     let mut state = live_state("irc.example.org".into(), vec!["#test".into()]);
     let network = NetworkId(1);
-    state.joined_channel(network, "#test");
     state.set_members(network, "#test", roster(&["@op", "bob", "zoe"]));
     let members = listed;
     let role = |state: &mut AppState, nickname: &str, symbol: Option<char>| {
@@ -486,12 +482,51 @@ fn channels_are_found_under_irc_case_mapping() {
     assert_eq!(state.channel_id(NetworkId(1), "#foo[1]"), None);
 }
 
+/// After a late mapping folds two joined rows alike, a PART whose spelling
+/// differs from both by case clears neither; with only one joined it is unique.
+#[test]
+fn a_folded_part_clears_only_a_unique_joined_row() {
+    let network = NetworkId(1);
+    let mut state = two_networks();
+    state.set_name_rule(network, ASCII);
+    state.joined_channel(network, "#room[");
+    state.joined_channel(network, "#room{");
+    let square = state
+        .conversations()
+        .iter()
+        .find(|c| c.name == "#room[")
+        .unwrap()
+        .id;
+    let curly = state
+        .conversations()
+        .iter()
+        .find(|c| c.name == "#room{")
+        .unwrap()
+        .id;
+    state.set_name_rule(network, BRACKETS);
+
+    assert_eq!(state.parted_channel(network, "#ROOM{"), None);
+    assert!(state.active_channels.contains(&square));
+    assert!(state.active_channels.contains(&curly));
+
+    // An identical spelling is the exact row.
+    assert_eq!(state.parted_channel(network, "#room{"), Some(curly));
+    assert!(state.active_channels.contains(&square));
+    assert!(!state.active_channels.contains(&curly));
+
+    // Only one is joined now, so the folded match is unique.
+    assert_eq!(state.parted_channel(network, "#ROOM{"), Some(square));
+}
+
 /// A network that states another name rule keeps the channels the first
 /// rule would merge apart, per network.
 #[test]
 fn a_changed_name_rule_keeps_distinct_channels_apart() {
     let mut state = two_networks();
     state.set_name_rule(NetworkId(1), ASCII);
+    let peer = state
+        .private_conversation(NetworkId(1), "bob[", "Bob[", Missing::Create)
+        .unwrap();
     state.joined_channel(NetworkId(1), "#foo[1]");
     state.joined_channel(NetworkId(1), "#foo{1}");
     state.joined_channel(NetworkId(2), "#foo[1]");
@@ -524,6 +559,17 @@ fn a_changed_name_rule_keeps_distinct_channels_apart() {
     assert_eq!((messages(square), messages(curly)), (0, 1));
 
     // A rule that pairs brackets merges those, but not `~` and `^`.
+    state.set_name_rule(NetworkId(1), BRACKETS);
+    assert_eq!(
+        state.private_id(NetworkId(1), &BRACKETS.fold("bob[")),
+        Some(peer)
+    );
+    state.set_name_rule(NetworkId(1), ASCII);
+    assert_eq!(
+        state.private_id(NetworkId(1), &ASCII.fold("bob[")),
+        Some(peer)
+    );
+    assert_eq!(state.private_id(NetworkId(1), "bob{"), None);
     state.set_name_rule(NetworkId(1), BRACKETS);
     assert_eq!(
         state.channel_id(NetworkId(1), "#foo[1]"),
@@ -602,80 +648,6 @@ fn configured_channels_are_not_merged_before_the_mapping_is_known() {
     assert_ne!(
         state.channel_id(NetworkId(1), "#foo[1]"),
         state.channel_id(NetworkId(1), "#foo{1}")
-    );
-}
-
-#[test]
-fn roster_deltas_follow_the_remaining_exact_joined_row_after_rekey() {
-    for (leave, stay, member) in [("#room[", "#room{", "bob"), ("#room{", "#room[", "alice")] {
-        let network = NetworkId(1);
-        let mut state = AppState::with_networks(vec![NetworkConfig {
-            id: network,
-            name: "one.example".into(),
-            channels: vec!["#room[".into(), "#room{".into()],
-            name_rule: ASCII,
-        }]);
-        state.joined_channel(network, leave);
-        state.joined_channel(network, stay);
-        let left_id = state.channel_id(network, leave).unwrap();
-        let stay_id = state.channel_id(network, stay).unwrap();
-        state.set_members(network, leave, vec![Member::plain(member)]);
-        let survivor = if member == "bob" { "alice" } else { "bob" };
-        state.set_members(network, stay, vec![Member::plain(survivor)]);
-
-        state.set_name_rule(network, TILDE);
-        assert_eq!(state.parted_channel(network, leave), Some(left_id));
-        state.member_left(network, stay, survivor);
-
-        let left = state
-            .conversations()
-            .iter()
-            .find(|c| c.id == left_id)
-            .unwrap();
-        let remaining = state
-            .conversations()
-            .iter()
-            .find(|c| c.id == stay_id)
-            .unwrap();
-        assert!(left.members.is_empty());
-        assert!(remaining.members.is_empty());
-    }
-}
-
-#[test]
-fn changed_case_part_and_folded_names_update_the_remaining_joined_row() {
-    let network = NetworkId(1);
-    let mut state = AppState::with_networks(vec![NetworkConfig {
-        id: network,
-        name: "one.example".into(),
-        channels: vec!["#room[[".into(), "#room{{".into()],
-        name_rule: ASCII,
-    }]);
-    state.joined_channel(network, "#room[[");
-    state.joined_channel(network, "#room{{");
-    let left_id = state.channel_id(network, "#room[[").unwrap();
-    let remaining_id = state.channel_id(network, "#room{{").unwrap();
-    state.set_members(network, "#room[[", vec![Member::plain("old")]);
-    state.set_members(network, "#room{{", vec![Member::plain("old")]);
-
-    state.set_name_rule(network, TILDE);
-    assert_eq!(state.parted_channel(network, "#ROOM[["), Some(left_id));
-    state.set_members(network, "#room[{", vec![Member::plain("new")]);
-
-    let remaining = state
-        .conversations()
-        .iter()
-        .find(|conversation| conversation.id == remaining_id)
-        .unwrap();
-    assert_eq!(remaining.members, vec![Member::plain("new")]);
-    assert!(
-        state
-            .conversations()
-            .iter()
-            .find(|conversation| conversation.id == left_id)
-            .unwrap()
-            .members
-            .is_empty()
     );
 }
 
@@ -947,7 +919,7 @@ fn syncing_networks_adds_renames_reorders_and_removes() {
         NetworkConfig {
             id: NetworkId(1),
             name: "renamed.example".into(),
-            channels: vec!["#ignored-for-existing".into()],
+            channels: vec!["#added-to-existing".into()],
             name_rule: TILDE,
         },
     ]);
@@ -968,14 +940,17 @@ fn syncing_networks_adds_renames_reorders_and_removes() {
     assert!(state.status(NetworkId(2)).is_none());
     // The selected server disappeared; the first remaining one is shown.
     assert_eq!(state.selection(), Selection::Server(NetworkId(3)));
-    // A new network shows its configured channels; an existing one keeps
-    // its conversations, in network order.
+    // A new network shows its configured channels; an existing one keeps its
+    // conversations and gains a row for a configured name it had none for.
     let names: Vec<_> = state
         .conversations()
         .iter()
         .map(|c| (c.network.0, c.name.as_str()))
         .collect();
-    assert_eq!(names, [(3, "#new"), (1, "#a"), (1, "#b")]);
+    assert_eq!(
+        names,
+        [(3, "#new"), (1, "#a"), (1, "#b"), (1, "#added-to-existing")]
+    );
     // Messages for the removed network are ignored.
     state.append_channel_message(
         NetworkId(2),
@@ -1692,20 +1667,44 @@ fn renames_follow_the_peer_but_never_merge_conversations() {
     assert_ne!(newcomer, bob);
     // Renaming into an existing conversation leaves both alone.
     assert_eq!(state.rename_private(network, "robert", "bob", "bob"), None);
-    assert_eq!(state.private_id(network, "robert"), Some(bob));
-    assert_eq!(state.private_id(network, "bob"), Some(newcomer));
+    // The live nickname now routes to the renamed peer; the older bob
+    // conversation remains in the tree by its own ID without taking messages.
+    assert_eq!(state.conversation(bob).unwrap().name, "bob");
+    assert!(state.conversation(bob).is_some());
+    assert!(state.conversation(newcomer).is_some());
+    state.set_status(network, ConnectionStatus::Online);
+    state.dispatch(Command::SelectChannel(newcomer));
+    assert!(matches!(
+        state
+            .dispatch(Command::SendText {
+                text: "must not reach the renamed user",
+                notice: false,
+            })
+            .as_slice(),
+        [commands::Effect::SendMessage{conversation,..}] if *conversation==newcomer
+    ));
+    state.dispatch(Command::SelectChannel(bob));
+    assert!(matches!(
+        state
+            .dispatch(Command::SendText {
+                text: "reaches the renamed user",
+                notice: false,
+            })
+            .as_slice(),
+        [commands::Effect::SendMessage{conversation,..}] if *conversation==bob
+    ));
     // Unknown users change nothing; a case-only change keeps the key.
     assert_eq!(state.rename_private(network, "carol", "dave", "dave"), None);
     assert_eq!(
         state.rename_private(network, "bob", "bob", "BOB"),
-        Some(newcomer)
+        Some(bob)
     );
     let texts: Vec<_> = state
         .conversations()
         .iter()
         .map(|c| c.name.as_str())
         .collect();
-    assert_eq!(texts, ["Robert", "BOB"]);
+    assert_eq!(texts, ["BOB", "bob"]);
 }
 
 #[test]

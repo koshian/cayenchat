@@ -30,12 +30,12 @@ use cayenchat_translate::{
 use gpui::{prelude::*, *};
 
 use crate::ChatWindow;
-use crate::copy_helper;
 use crate::localization::Key as TextKey;
 use crate::theme::Theme;
 use crate::tooltip::TextTooltip;
 use crate::translate_daemon;
 use cayenchat_translate_ui::ReceivedTranslations;
+use cayenchat_translate_ui::copy_helper;
 pub(crate) use cayenchat_translate_ui::{Key, Pressed, View};
 
 /// The group of a message row: its button shows while the row is hovered.
@@ -374,6 +374,7 @@ impl Translations {
     pub(crate) fn force_ready(&mut self) {
         self.enabled = true;
         self.installed = ModelId::ALL.into_iter().collect();
+        TEST_MODELS.with_borrow_mut(|models| *models = self.installed.clone());
     }
 
     pub(crate) fn target(&self) -> Language {
@@ -398,6 +399,7 @@ impl Translations {
     /// model that losing one causes.
     #[cfg(test)]
     pub(crate) fn force_installed(&mut self, installed: HashSet<ModelId>) {
+        TEST_MODELS.with_borrow_mut(|models| *models = installed.clone());
         self.installed = installed;
     }
 
@@ -568,18 +570,10 @@ impl DeviceStatus {
 /// display gate, [`display::shown_line`]).
 const SHOWN_LIMIT: usize = 1000;
 
-/// What the credential store holds for the API key saved for `url`: the
-/// address and the key, so the key cannot be taken for another address,
-/// whatever the settings file says.
-pub(crate) fn bind_key(url: &str, key: &str) -> Secret {
-    Secret::new(format!("{url}\n{key}"))
-}
-
-/// The key in `secret` if it was saved for `url`.
-fn key_for<'a>(secret: &'a Secret, url: &str) -> Option<&'a str> {
-    let (saved_for, key) = secret.expose().split_once('\n')?;
-    (saved_for == url && !key.is_empty()).then_some(key)
-}
+// The binding of a saved API key to its address is shared with Cayenslate.
+pub(crate) use cayenchat_storage::{
+    bind_translation_key as bind_key, translation_key_for as key_for,
+};
 
 /// The translator of the backend the settings choose, for the app and
 /// `cayenslate` alike: `server`, or the shared daemon (D125) with the model
@@ -712,7 +706,10 @@ impl ChatWindow {
         } else if self.copy_helper.as_ref().map(copy_helper::Helper::key) != Some(key) {
             // Not running, or waiting for another key: a new one.
             self.copy_helper = None;
-            self.copy_helper = copy_helper::Helper::start(key);
+            self.copy_helper = cayenchat_storage::translation_ipc_path()
+                .ok()
+                .zip(cayenchat_storage::copy_helper_lock_path().ok())
+                .and_then(|(door, lock)| copy_helper::Helper::start(&door, &lock, key));
         }
         self.close_unusable_translation_views(&lost, cx);
         self.redraw_translations(&changed, cx);

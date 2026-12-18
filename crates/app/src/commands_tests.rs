@@ -127,6 +127,7 @@ fn removed_conversations_are_forgotten_by_the_host() {
     state.dispatch(Command::SelectChannel(a));
 
     let open = Command::OpenPrivate {
+        id: ConversationId(2),
         network: NET,
         peer_key: "bob",
         name: "Bob",
@@ -157,6 +158,7 @@ fn a_private_conversation_over_the_limit_is_refused() {
     for n in 0..crate::MAX_PRIVATE_CONVERSATIONS_PER_NETWORK {
         let name = format!("peer{n}");
         state.dispatch(Command::OpenPrivate {
+            id: ConversationId(n as u32 + 1),
             network: NET,
             peer_key: &name,
             name: &name,
@@ -164,6 +166,7 @@ fn a_private_conversation_over_the_limit_is_refused() {
     }
     assert_eq!(
         state.dispatch(Command::OpenPrivate {
+            id: ConversationId(99999),
             network: NET,
             peer_key: "one-more",
             name: "one-more",
@@ -188,8 +191,7 @@ fn typed_text_goes_to_the_selected_conversation_once_it_is_joined() {
         state.dispatch(text),
         [Effect::SendMessage {
             network: NET,
-            target: "#a".into(),
-            private: false,
+            conversation: a,
             text: "hello".into(),
             notice: true,
         }]
@@ -197,6 +199,34 @@ fn typed_text_goes_to_the_selected_conversation_once_it_is_joined() {
 
     state.parted_channel(NET, "#a");
     assert_eq!(state.dispatch(text), [Effect::Refused(Refusal::NotJoined)]);
+}
+
+#[test]
+fn app_state_does_not_resolve_private_send_targets_without_the_adapter() {
+    let mut state = state(&[]);
+    let old_bob = state
+        .private_conversation(NET, "bob", "bob", crate::Missing::Create)
+        .unwrap();
+    let carol = ConversationId(99);
+    state.private_conversation_with_id(NET, "bob", "carol", carol);
+    state.rename_private_id(NET, carol, "bob");
+    state.dispatch(Command::SelectChannel(old_bob));
+
+    state.set_name_rule(NET, ASCII);
+
+    assert!(state.conversation(old_bob).is_some());
+    assert_eq!(
+        state.dispatch(Command::SendText {
+            text: "must not send",
+            notice: false,
+        }),
+        [Effect::SendMessage {
+            network: NET,
+            conversation: old_bob,
+            text: "must not send".into(),
+            notice: false
+        }]
+    );
 }
 
 #[test]
@@ -209,7 +239,7 @@ fn a_typed_join_selects_what_is_already_joined_and_waits_for_the_rest() {
     // Every channel is joined: select the last one and wait for nothing.
     let effects = state.dispatch(Command::ExpectJoins {
         network: NET,
-        channels: &["#B"],
+        channels: &[("#B", Some(b))],
     });
     assert_eq!(effects, [Effect::Select(b)]);
     assert_eq!(switch(&state), None);
@@ -218,7 +248,7 @@ fn a_typed_join_selects_what_is_already_joined_and_waits_for_the_rest() {
     // selection the host is about to make.
     let effects = state.dispatch(Command::ExpectJoins {
         network: NET,
-        channels: &["#b", "#new"],
+        channels: &[("#b", Some(b)), ("#new", None)],
     });
     assert_eq!(effects, [Effect::Select(b)]);
     assert_eq!(

@@ -19,7 +19,7 @@ use x11rb::{
     connection::Connection,
     cookie::{Cookie, VoidCookie},
     errors::ConnectionError,
-    properties::{WmHints, WmSizeHints},
+    properties::{WmHints, WmSizeHints, WmSizeHintsSpecification},
     protocol::{
         sync,
         xinput::{self, ConnectionExt as _},
@@ -533,6 +533,33 @@ impl X11WindowState {
             bounds.size.height = 600.into();
         }
 
+        // A floating window with a parent is centered on the parent's live client
+        // origin, read once here: GPUI's cached origin can lag a window manager
+        // move. The window manager keeps this position because the hints below say
+        // the program chose it, relative to the client origin (static gravity).
+        // Without a parent, or if the query fails, the default placement applies.
+        let placed_on_parent = params.kind == WindowKind::Floating
+            && parent_window.as_ref().is_some_and(|parent| {
+                let (parent_size, parent_scale) = {
+                    let state = parent.state.borrow();
+                    (state.bounds.size, state.scale_factor)
+                };
+                let Some(origin) = xcb
+                    .translate_coordinates(parent.x_window, visual_set.root, 0, 0)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                else {
+                    return false;
+                };
+                let parent_size = parent_size.to_device_pixels(parent_scale);
+                bounds.origin.x.0 =
+                    origin.dst_x as i32 + (parent_size.width.0 - bounds.size.width.0) / 2;
+                bounds.origin.y.0 =
+                    origin.dst_y as i32 + (parent_size.height.0 - bounds.size.height.0) / 2;
+                true
+            });
+        let x_offset = if placed_on_parent { 0 } else { 2 };
+
         check_reply(
             || {
                 format!(
@@ -540,7 +567,7 @@ impl X11WindowState {
                     visual.depth,
                     x_window,
                     visual_set.root,
-                    bounds.origin.x.0 + 2,
+                    bounds.origin.x.0 + x_offset,
                     bounds.origin.y.0,
                     bounds.size.width.0,
                     bounds.size.height.0
@@ -550,7 +577,7 @@ impl X11WindowState {
                 visual.depth,
                 x_window,
                 visual_set.root,
-                (bounds.origin.x.0 + 2) as i16,
+                (bounds.origin.x.0 + x_offset) as i16,
                 bounds.origin.y.0 as i16,
                 bounds.size.width.0 as u16,
                 bounds.size.height.0 as u16,
@@ -576,7 +603,7 @@ impl X11WindowState {
             )?;
 
             let reply = get_reply(|| "X11 GetGeometry failed.", xcb.get_geometry(x_window))?;
-            if reply.x == 0 && reply.y == 0 {
+            if !placed_on_parent && reply.x == 0 && reply.y == 0 {
                 bounds.origin.x.0 += 2;
                 // Work around a bug where our rendered content appears
                 // outside the window bounds when opened at the default position
@@ -790,6 +817,14 @@ impl X11WindowState {
                     Some((f32::from(size.width) as i32, f32::from(size.height) as i32));
             }
             size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
+            if placed_on_parent {
+                size_hints.position = Some((
+                    WmSizeHintsSpecification::ProgramSpecified,
+                    bounds.origin.x.0,
+                    bounds.origin.y.0,
+                ));
+                size_hints.win_gravity = Some(xproto::Gravity::STATIC.into());
+            }
             check_reply(
                 || {
                     format!(
@@ -1194,6 +1229,10 @@ impl X11WindowStatePtr {
     }
 
     pub fn handle_input(&self, input: PlatformInput) {
+        self.handle_input_for(input, None);
+    }
+
+    pub(super) fn handle_input_for(&self, input: PlatformInput, target: Option<gpui::InputTarget>) {
         if self.is_blocked() {
             return;
         }
@@ -1208,6 +1247,12 @@ impl X11WindowStatePtr {
         if let PlatformInput::KeyDown(event) = input {
             // only allow shift modifier when inserting text
             if event.keystroke.modifiers.is_subset_of(&Modifiers::shift()) {
+                if let Some(target) = target {
+                    if let Some(text) = event.keystroke.key_char {
+                        target.apply(gpui::InputEdit::Commit(text));
+                    }
+                    return;
+                }
                 let mut state = self.state.borrow_mut();
                 if let Some(mut input_handler) = state.input_handler.take() {
                     if let Some(key_char) = &event.keystroke.key_char {
@@ -1219,6 +1264,11 @@ impl X11WindowStatePtr {
                 }
             }
         }
+    }
+
+    pub fn input_target(&self) -> Option<gpui::InputTarget> {
+        let handler = self.state.borrow_mut().input_handler.take()?;
+        handler.capture_input_target()
     }
 
     pub fn handle_ime_commit(&self, text: String) {
@@ -1241,10 +1291,6 @@ impl X11WindowStatePtr {
         let mut state = self.state.borrow_mut();
         if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
-            let selected = selected.map(|range| {
-                let to_utf16 = |count: usize| text.chars().take(count).map(char::len_utf16).sum();
-                to_utf16(range.start)..to_utf16(range.end)
-            });
             if text.is_empty() {
                 if let Some(marked) = input_handler.marked_text_range() {
                     input_handler.replace_text_in_range(Some(marked), "");

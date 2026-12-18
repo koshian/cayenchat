@@ -1901,6 +1901,25 @@ fn a_model_that_is_not_downloaded_is_refused_not_replaced(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn a_model_deleted_by_the_other_product_is_refused(cx: &mut TestAppContext) {
+    use cayenchat_translate::ipc::{Command, Reason};
+    let (chat, cx) = open_chat(
+        cx,
+        settings(SendKey::Enter, NoticeKey::Off, TranslateSendKey::Off),
+        Arc::default(),
+    );
+    chat.update(cx, |chat, _| chat.translation.force_ready());
+    // Cayenslate deletes the file behind this app's back.
+    crate::translation::put_test_model(ModelId::Plamo0_8b, false);
+    let mut asked = ipc_request("x");
+    asked.model = Some(ModelId::Plamo0_8b);
+    assert_eq!(
+        ipc_answer(&chat, Command::Panel(asked), cx),
+        Err(Reason::NoModel)
+    );
+}
+
+#[gpui::test]
 fn losing_a_model_ends_only_the_requests_that_use_it(cx: &mut TestAppContext) {
     use cayenchat_translate::{CancelToken, Error, Request, Translator};
     let (chat, cx) = open_chat(

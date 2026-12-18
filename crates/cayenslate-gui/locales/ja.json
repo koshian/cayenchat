@@ -1,0 +1,18 @@
+{
+  "cayenslate_panel_title": "Cayenslate",
+  "cayenslate_settings_title": "Cayenslate の設定",
+  "cayenslate_settings_hint": "テキストをこのコンピューター上の PLaMo 3 Translate、または外部サーバーで翻訳します。モデルと翻訳サービスは同じユーザーの他のプログラム（CayenChat など）と共用しますが、以下の設定は Cayenslate 専用です。",
+  "cayenslate_settings_unreadable": "Cayenslate の設定ファイルを読めなかったため、変更は保存されません: {error}",
+  "cayenslate_settings_not_saved": "設定を保存できませんでした: {error}",
+  "cayenslate_no_model_hint": "設定（{key}）を開いてモデルを取得してください。",
+  "cayenslate_settings_key": "Ctrl+, または Cmd+,",
+  "cayenslate_open_settings": "設定…",
+  "cayenslate_server_apply": "適用",
+  "cayenslate_server_applied": "サーバーの設定を保存しました。",
+  "cayenslate_model_default": "モデル",
+  "cayenslate_model_default_hint": "翻訳ウィンドウを開いたときのモデル。cayenslate コマンドに --model がないときのモデルでもあります。",
+  "cayenslate_no_daemon": "翻訳デーモン（cayenslated）がこのプログラムの隣にないため、このコンピューター上のモデルは使えません。外部サーバーは使えます。",
+  "cayenslate_copy_helper": "ほかのアプリから翻訳",
+  "cayenslate_copy_helper_hint": "ほかのアプリでコピーした文章を、Cmd+C を2回（約0.5秒以内）押すとこのウィンドウで開きます。Cayenslate の実行中は小さなヘルパーが動きます。クリップボードが変わったときに Cmd が押されているかだけを見ます。入力監視やアクセシビリティの許可は不要で、文章は Cmd+C を2回押したときにだけ読みます（パスワード管理アプリなどが秘密と印を付けた文章は読みません）。何も保存・記録せず、文章は Cayenslate にだけ渡します。クリップボードを見るヘルパーは同時に1つだけです。CayenChat のヘルパーがすでに動いているときは、終了するまで、2回コピーすると CayenChat のウィンドウが開きます。",
+  "cayenslate_copy_helper_hint_windows": "ほかのアプリでコピーした文章を、Ctrl+C を2回（約0.5秒以内）押すとこのウィンドウで開きます。Cayenslate の実行中は小さなヘルパーが動きます。コピーの直後に Ctrl と C が押されているかだけを見ます。入力監視やアクセシビリティの許可は不要で、文章は Ctrl+C を2回押したときにだけ読みます（パスワード管理アプリなどが秘密と印を付けた文章は読みません）。何も保存・記録せず、文章は Cayenslate にだけ渡します。クリップボードを見るヘルパーは同時に1つだけです。CayenChat のヘルパーがすでに動いているときは、終了するまで、2回コピーすると CayenChat のウィンドウが開きます。"
+}

@@ -59,7 +59,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use cayenchat_model::{Member, names::NameRule};
+use cayenchat_model::{ConversationId, Member, names::NameRule};
 use charsets::ChannelCharsets;
 use futures_util::StreamExt;
 /// Anything sent to these is hidden and keeps its characters; the line codec
@@ -984,6 +984,14 @@ pub enum ChannelEvent {
     Parted {
         channel: String,
     },
+    /// Our own PART and its log activity as one event, so another connection
+    /// cannot interleave between clearing the joined row and recording it.
+    OwnParted {
+        channel: String,
+        actor: String,
+        reason: Option<String>,
+        server_time: Option<SystemTime>,
+    },
     /// The topic of a channel: on joining (`RPL_TOPIC`, `RPL_NOTOPIC`) or
     /// when someone changes it. Empty when there is none. The line itself
     /// also stays a [`crate::DiagnosticEvent::ServerLine`].
@@ -1100,6 +1108,9 @@ pub enum MessageEvent {
     /// ends first.
     OutgoingAccepted {
         local_id: Option<u64>,
+        /// The conversation selected when the request was made. This survives
+        /// queueing so the host never resolves a delayed acceptance by name.
+        conversation: Option<ConversationId>,
         channel: String,
         /// What the conversation shows (`* waves` for an ACTION, a redaction
         /// for credentials sent to services).
@@ -1904,6 +1915,7 @@ impl Transcript {
 enum Outgoing {
     Message {
         target: String,
+        conversation: Option<ConversationId>,
         text: String,
         display_text: String,
         notice: bool,
@@ -2150,6 +2162,7 @@ fn parse_slash_command(
             validate_message_text(&text)?;
             Ok(Outgoing::Message {
                 target: target.into(),
+                conversation: None,
                 text,
                 display_text: format!("* {action}"),
                 notice: false,
@@ -2177,6 +2190,7 @@ fn parse_slash_command(
             validate_message_text(text)?;
             Ok(Outgoing::Message {
                 target: target.into(),
+                conversation: None,
                 text: text.into(),
                 display_text: text.into(),
                 notice: verb == "NOTICE",
@@ -2544,12 +2558,23 @@ impl Connection {
     }
 
     pub fn send_message(&self, channel: &str, text: &str, notice: bool) -> Result<(), String> {
+        self.send_message_for(channel, text, notice, None)
+    }
+
+    pub fn send_message_for(
+        &self,
+        channel: &str,
+        text: &str,
+        notice: bool,
+        conversation: Option<ConversationId>,
+    ) -> Result<(), String> {
         if !self.is_channel(channel) {
             return Err("Select a channel before sending.".into());
         }
         validate_message_text(text)?;
         let outgoing = Outgoing::Message {
             target: channel.to_owned(),
+            conversation,
             text: text.to_owned(),
             display_text: text.to_owned(),
             notice,
@@ -2564,12 +2589,23 @@ impl Connection {
         text: &str,
         notice: bool,
     ) -> Result<(), String> {
+        self.send_private_message_for(nickname, text, notice, None)
+    }
+
+    pub fn send_private_message_for(
+        &self,
+        nickname: &str,
+        text: &str,
+        notice: bool,
+        conversation: Option<ConversationId>,
+    ) -> Result<(), String> {
         if !valid_nickname(nickname) {
             return Err("Invalid message target.".into());
         }
         validate_message_text(text)?;
         let outgoing = Outgoing::Message {
             target: nickname.to_owned(),
+            conversation,
             text: text.to_owned(),
             display_text: text.to_owned(),
             notice,
@@ -2590,6 +2626,17 @@ impl Connection {
         notice: bool,
         private: bool,
     ) -> Result<(), String> {
+        self.send_lines_for(target, lines, notice, private, None)
+    }
+
+    pub fn send_lines_for(
+        &self,
+        target: &str,
+        lines: &[String],
+        notice: bool,
+        private: bool,
+        conversation: Option<ConversationId>,
+    ) -> Result<(), String> {
         if lines.len() > MAX_SEND_LINES {
             return Err(format!(
                 "At most {MAX_SEND_LINES} lines can be sent at once."
@@ -2606,6 +2653,7 @@ impl Connection {
             validate_message_text(text)?;
             let line = self.pinned(Outgoing::Message {
                 target: target.to_owned(),
+                conversation,
                 text: text.clone(),
                 display_text: text.clone(),
                 notice,
@@ -2678,7 +2726,30 @@ impl Connection {
     }
 
     pub fn send_command(&self, line: &str, selected_channel: Option<&str>) -> Result<(), String> {
-        let outgoing = parse_slash_command(self.chantypes.get(), line, selected_channel)?;
+        self.send_command_for(line, selected_channel, None)
+    }
+
+    /// As [`Connection::send_command`], carrying the selected conversation
+    /// through a delayed message acceptance when the command uses that target.
+    pub fn send_command_for(
+        &self,
+        line: &str,
+        selected_channel: Option<&str>,
+        conversation: Option<ConversationId>,
+    ) -> Result<(), String> {
+        let mut outgoing = parse_slash_command(self.chantypes.get(), line, selected_channel)?;
+        if let (
+            Outgoing::Message {
+                target,
+                conversation: request_conversation,
+                ..
+            },
+            Some(conversation),
+        ) = (&mut outgoing, conversation)
+            && selected_channel == Some(target.as_str())
+        {
+            *request_conversation = Some(conversation);
+        }
         let outgoing = with_default_part_reason(outgoing, self.part_message.as_deref());
         self.submit(outgoing, "IRC command")
     }
@@ -3497,6 +3568,18 @@ impl Worker {
         )
     }
 
+    /// A nickname change or QUIT ends the identity addressed by a waiting
+    /// paste. Do not let those lines reach a later holder of the same name.
+    fn drop_paced_to(&mut self, nickname: &str) -> usize {
+        let mapping = self.isupport.casemapping;
+        let before = self.paced.len();
+        self.paced.retain(|line| {
+            !matches!(line, Outgoing::Message { target, .. }
+                if valid_nickname(target) && mapping.same(target, nickname))
+        });
+        before - self.paced.len()
+    }
+
     /// Queues pasted lines behind any still waiting and sends those due.
     async fn queue_lines(&mut self, lines: Vec<Outgoing>) -> Flow {
         if self.paced.len() + lines.len() > MAX_PACED_LINES {
@@ -3523,6 +3606,7 @@ impl Worker {
         {
             let Some(Outgoing::Message {
                 target,
+                conversation,
                 text,
                 display_text,
                 notice,
@@ -3533,7 +3617,7 @@ impl Worker {
             };
             self.paced_burst = self.paced_burst.saturating_sub(1);
             self.paced_ready = tokio::time::Instant::now() + PACED_INTERVAL;
-            self.send_message(target, text, display_text, notice, encoder)
+            self.send_message(target, conversation, text, display_text, notice, encoder)
                 .await?;
         }
         ControlFlow::Continue(())
@@ -3568,12 +3652,13 @@ impl Worker {
             }
             Outgoing::Message {
                 target,
+                conversation,
                 text,
                 display_text,
                 notice,
                 encoder,
             } => {
-                self.send_message(target, text, display_text, notice, encoder)
+                self.send_message(target, conversation, text, display_text, notice, encoder)
                     .await
             }
             Outgoing::Raw(message) => self.send_raw(message).await,
@@ -3659,6 +3744,7 @@ impl Worker {
     async fn send_message(
         &mut self,
         target: String,
+        conversation: Option<ConversationId>,
         text: String,
         display_text: String,
         notice: bool,
@@ -3738,6 +3824,7 @@ impl Worker {
                 self.transcript.record(WireDirection::Sent, line).await;
                 Event::Message(crate::MessageEvent::OutgoingAccepted {
                     local_id: tracked.then_some(local_id),
+                    conversation,
                     channel: target,
                     text: shown,
                     notice,
@@ -4675,7 +4762,8 @@ impl Worker {
                 | Event::Channel(crate::ChannelEvent::JoinedReplayed { channel }) => {
                     self.regain.joined(channel)
                 }
-                Event::Channel(crate::ChannelEvent::Parted { channel }) => {
+                Event::Channel(crate::ChannelEvent::Parted { channel })
+                | Event::Channel(crate::ChannelEvent::OwnParted { channel, .. }) => {
                     regain_steps.extend(self.regain.parted(channel))
                 }
                 Event::Channel(crate::ChannelEvent::Topic { channel, topic, .. }) => {
@@ -4709,7 +4797,22 @@ impl Worker {
                     _ => {}
                 }
             }
+            let dropped = match &event {
+                Event::Roster(crate::RosterEvent::UserNickChanged { from: nick, .. })
+                | Event::Roster(crate::RosterEvent::UserQuit { nickname: nick, .. }) => {
+                    self.drop_paced_to(nick)
+                }
+                _ => 0,
+            };
             self.emit(event).await?;
+            if dropped > 0 {
+                self.emit(Event::Diagnostic(crate::DiagnosticEvent::ServerLine(
+                    format!(
+                        "{dropped} waiting line(s) not sent: the user left or changed nickname."
+                    ),
+                )))
+                .await?;
+            }
         }
         self.emit_all(account_events).await?;
         self.emit_all(mode_events).await?;
@@ -5510,7 +5613,7 @@ fn translate_message(
                 server_time,
             })
         }),
-        IrcCommand::PART(channel, reason) => actor.as_ref().map(|actor| {
+        IrcCommand::PART(channel, reason) if !own_source => actor.as_ref().map(|actor| {
             Event::Roster(crate::RosterEvent::ChannelActivity {
                 channel: channel.clone(),
                 actor: actor.clone(),
@@ -5604,9 +5707,12 @@ fn translate_message(
                 Event::Channel(crate::ChannelEvent::Joined { channel })
             }]
         }
-        IrcCommand::PART(channel, _) if own_source => {
-            vec![Event::Channel(crate::ChannelEvent::Parted {
+        IrcCommand::PART(channel, reason) if own_source => {
+            vec![Event::Channel(crate::ChannelEvent::OwnParted {
                 channel: channel.clone(),
+                actor: actor.clone().unwrap_or_else(|| current_nick.to_owned()),
+                reason: reason.clone(),
+                server_time,
             })]
         }
         IrcCommand::KICK(channel, nickname, _) if is_own(nickname) => {

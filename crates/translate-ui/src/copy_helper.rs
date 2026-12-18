@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The copy-twice helper (#1179, experimental; macOS and Windows).
 //!
-//! `cayenchat copy-helper` is a small process of its own, started by the
-//! running app while the translation and the helper's switch are on. It
+//! `copy-helper` is a small process of its own, started by CayenChat or by
+//! Cayenslate (#1587; the code is shared, each runs its own executable) while
+//! the translation and the helper's switch of that product are on. It
 //! watches the system clipboard for changes (macOS's change count, Windows'
 //! clipboard update message). When it sees a double copy, it hands the text
-//! then on the clipboard to the running app over the translation socket, which
-//! opens the translation window with it. It loads no model and starts no
-//! window, and does nothing when the app is not running.
+//! then on the clipboard to the product that started it, over that product's
+//! translation socket, which opens its translation window with it. It loads
+//! no model and starts no window, and does nothing when the product is not
+//! running. The text goes to that product only, never to the other one,
+//! whose settings (a server of its own) the user has not allowed for this.
+//! Only one helper of the user watches at a time ([`take_the_watch`]), so a
+//! copy never opens two windows.
 //!
 //! A double copy is two copies within [`INTERVAL`]. A change of the clipboard
 //! counts only with the keys of a copy down: it also changes without the user
@@ -36,16 +41,18 @@
 //! clipboard once, with the same limits. The text is read only when the key
 //! is pressed.
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use cayenchat_translate::{MAX_INPUT_BYTES, Request, ipc};
 
-use crate::translate_pair::system_language;
+use crate::pair::system_language;
 
 mod hotkey;
-pub(crate) use hotkey::Hotkey;
+pub use hotkey::Hotkey;
 #[cfg(any(target_os = "windows", test))]
 mod ctrl_c;
 
@@ -94,6 +101,11 @@ const EXIT_WITH_STDIN: &str = "--exit-with-stdin";
 /// The argument, with the key after it, that makes the helper wait for that
 /// key instead of a double copy.
 const KEY: &str = "--key";
+
+/// The arguments, each with a path after it: the socket of the product that
+/// started the helper, and the lock file of the watch.
+const DOOR: &str = "--door";
+const LOCK: &str = "--lock";
 
 /// The clipboard as the watcher sees it.
 pub(crate) trait Source {
@@ -181,12 +193,42 @@ pub(crate) fn watch_key(source: &mut (impl Source + ?Sized), mut fire: impl FnMu
     }
 }
 
-/// Hands `text` to the running app. Nothing happens when it is not running,
-/// the translation is off or the model is missing: the helper says nothing.
-fn open_panel(text: String) {
-    let Ok(path) = cayenchat_storage::translation_ipc_path() else {
-        return;
-    };
+/// How often a helper that does not hold the watch asks again for it.
+const TAKEOVER_POLL: Duration = Duration::from_secs(2);
+
+/// Makes this helper the one that watches the clipboard of the user (#1587).
+/// CayenChat and Cayenslate each start a helper while their own switch is
+/// on; if both watched, one double copy would open a window in each. So the
+/// helpers share one lock file: the one holding it watches, and hands each
+/// copy to the product that started it only, as that product's settings
+/// allow (never to the other product, which may send text to a server of its
+/// own). The others wait here, and the first of them takes over when the
+/// holder goes: the lock is the operating system's, so it is released also
+/// when the holder is killed. When the file cannot be locked at all, there
+/// is no telling whether another helper watches, so this one does not (the
+/// error is the caller's to report).
+pub(crate) fn take_the_watch(path: &Path, poll: Duration) -> std::io::Result<File> {
+    if let Some(directory) = path.parent() {
+        let _ = std::fs::create_dir_all(directory);
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(poll),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+/// Hands `text` to the product that started this helper, over its `door`.
+/// Nothing happens when it is not running, the translation is off or the
+/// model is missing: the helper says nothing.
+fn open_panel(door: &Path, text: String) {
     // The window's own defaults: the language of the original is detected
     // and the translation is into the user's locale. The same language on
     // both sides is the window's to handle (it shows the original as it is).
@@ -198,30 +240,38 @@ fn open_panel(text: String) {
         // starts with the settings'.
         model: None,
     };
-    let _ = ipc::open_panel(&path, &request);
+    let _ = ipc::open_panel(door, &request);
 }
 
-/// The process entry of `cayenchat copy-helper`; the result is the exit
-/// status.
+/// The process entry of `copy-helper` of CayenChat and of Cayenslate; the
+/// result is the exit status.
 pub fn main(args: &[std::ffi::OsString]) -> i32 {
     let mut stdin_ends_it = false;
     let mut key = None;
+    let mut door = None;
+    let mut lock = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == EXIT_WITH_STDIN {
             stdin_ends_it = true;
         } else if arg == KEY {
             let Some(value) = args.next().and_then(|value| value.to_str()) else {
-                eprintln!("cayenchat copy-helper: {KEY} needs a key");
+                eprintln!("copy-helper: {KEY} needs a key");
                 return 2;
             };
             let Some(hotkey) = Hotkey::parse(value) else {
-                eprintln!("cayenchat copy-helper: {value:?} cannot be used as a key");
+                eprintln!("copy-helper: {value:?} cannot be used as a key");
                 return 2;
             };
             key = Some(hotkey);
+        } else if arg == DOOR || arg == LOCK {
+            let Some(value) = args.next() else {
+                eprintln!("copy-helper: {arg:?} needs a path");
+                return 2;
+            };
+            *(if arg == DOOR { &mut door } else { &mut lock }) = Some(PathBuf::from(value));
         } else {
-            eprintln!("cayenchat copy-helper: unknown argument {arg:?}");
+            eprintln!("copy-helper: unknown argument {arg:?}");
             return 2;
         }
     }
@@ -229,19 +279,12 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
     // only while it lives: run by hand, the helper would read copies with no
     // setting allowing it.
     if !stdin_ends_it {
-        eprintln!("cayenchat copy-helper: only the app starts it ({EXIT_WITH_STDIN})");
+        eprintln!("copy-helper: only the app starts it ({EXIT_WITH_STDIN})");
         return 2;
     }
-    let source: Result<Box<dyn Source>, String> = match &key {
-        Some(key) => platform::hotkey_source(key).map(|source| Box::new(source) as _),
-        None => platform::source().map(|source| Box::new(source) as _),
-    };
-    let mut source = match source {
-        Ok(source) => source,
-        Err(message) => {
-            eprintln!("cayenchat copy-helper: {message}");
-            return 1;
-        }
+    let (Some(door), Some(lock)) = (door, lock) else {
+        eprintln!("copy-helper: {DOOR} and {LOCK} are needed");
+        return 2;
     };
     std::thread::spawn(|| {
         let mut sink = [0u8; 64];
@@ -249,22 +292,42 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
         while stdin.read(&mut sink).is_ok_and(|read| read > 0) {}
         std::process::exit(0);
     });
+    // Only now: a helper that waits for the watch ends with its app too.
+    let _watch = match take_the_watch(&lock, TAKEOVER_POLL) {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("copy-helper: the watch cannot be locked: {error}");
+            return 1;
+        }
+    };
+    let source: Result<Box<dyn Source>, String> = match &key {
+        Some(key) => platform::hotkey_source(key).map(|source| Box::new(source) as _),
+        None => platform::source().map(|source| Box::new(source) as _),
+    };
+    let mut source = match source {
+        Ok(source) => source,
+        Err(message) => {
+            eprintln!("copy-helper: {message}");
+            return 1;
+        }
+    };
+    let fire = |text| open_panel(&door, text);
     if key.is_some() {
-        watch_key(&mut *source, open_panel);
+        watch_key(&mut *source, fire);
     } else {
-        watch(&mut *source, open_panel);
+        watch(&mut *source, fire);
     }
     0
 }
 
 /// The key the helper is to wait for: `key` when it can be registered, else
 /// `None`, the double copy.
-pub(crate) fn effective_key(key: Option<&str>) -> Option<&str> {
+pub fn effective_key(key: Option<&str>) -> Option<&str> {
     key.filter(|key| Hotkey::parse(key).is_some())
 }
 
 /// The running helper, owned by the chat window. Dropping it ends it.
-pub(crate) struct Helper {
+pub struct Helper {
     child: Child,
     /// The key it waits for (`None`: a double copy), as it was asked for.
     key: Option<String>,
@@ -272,27 +335,25 @@ pub(crate) struct Helper {
 
 impl Helper {
     /// The key this helper waits for, as it was asked for.
-    pub(crate) fn key(&self) -> Option<&str> {
+    pub fn key(&self) -> Option<&str> {
         self.key.as_deref()
     }
 
-    /// Starts the helper where this system has one. `key` is the hotkey in
-    /// the form kept in settings; `None`, or one that cannot be registered,
-    /// is the double copy.
-    pub(crate) fn start(key: Option<&str>) -> Option<Self> {
+    /// Starts the helper where this system has one, to hand the text of a
+    /// double copy to the program whose socket is `door`; `lock` is the file
+    /// the helpers of all the products share ([`take_the_watch`]). `key` is
+    /// the hotkey in the form kept in settings; `None`, or one that cannot be
+    /// registered, is the double copy. The program that starts it answers
+    /// `copy-helper` with [`main`].
+    pub fn start(door: &Path, lock: &Path, key: Option<&str>) -> Option<Self> {
         if !cfg!(any(target_os = "macos", target_os = "windows")) || cfg!(test) {
             return None;
         }
         let executable = std::env::current_exe().ok()?;
         let mut command = Command::new(executable);
-        // A test build keeps its settings and socket in a directory of its
-        // own: the helper must look in the same one.
-        #[cfg(feature = "test-build")]
-        if let Ok(directory) = cayenchat_storage::test_build_directory() {
-            command.env("CAYENCHAT_TEST_DIR", directory);
-        }
         let key = effective_key(key);
         command.arg("copy-helper").arg(EXIT_WITH_STDIN);
+        command.arg(DOOR).arg(door).arg(LOCK).arg(lock);
         if let Some(key) = key {
             command.arg(KEY).arg(key);
         }

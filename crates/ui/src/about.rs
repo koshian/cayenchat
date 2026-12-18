@@ -155,6 +155,13 @@ pub fn open(i18n: &Localizer, cx: &mut App) {
         WindowOptions {
             app_id: Some(crate::APP_ID.into()),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // On Linux this marks About as a transient of the focused chat
+            // window, allowing the window manager to place it with its owner.
+            kind: if cfg!(target_os = "linux") {
+                WindowKind::Floating
+            } else {
+                WindowKind::Normal
+            },
             window_min_size: Some(size(px(360.), px(280.))),
             titlebar: Some(TitlebarOptions {
                 title: Some(title.clone().into()),

@@ -1,0 +1,43 @@
+[package]
+name = "cayenslate-gui"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+publish.workspace = true
+license = "GPL-3.0-only"
+description = "Cayenslate's translation window and settings"
+
+[[bin]]
+name = "cayenslate-gui"
+path = "src/main.rs"
+
+[features]
+# See cayenchat-storage's `test-build`.
+test-build = ["cayenslate/test-build", "cayenchat-storage/test-build"]
+
+[dependencies]
+cayenslate = { path = "../cayenslate" }
+cayenchat-model.workspace = true
+cayenchat-translate.workspace = true
+cayenchat-translate-ui.workspace = true
+cayenchat-ui-common.workspace = true
+# Paths and the credential store; never the IRC, upload or app crates.
+cayenchat-storage = { path = "../storage" }
+gpui.workspace = true
+gpui_platform.workspace = true
+futures-channel = "0.3"
+futures-util.workspace = true
+log = "0.4"
+
+[target.'cfg(target_os = "freebsd")'.dependencies]
+# See `cayenchat-ui`: FreeBSD gets X11 alone.
+gpui_platform = { workspace = true, features = ["x11"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { workspace = true, features = ["wayland", "x11"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui = { workspace = true, features = ["windows-manifest"] }
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

@@ -6,6 +6,9 @@ rust-version.workspace = true
 publish.workspace = true
 license = "MPL-2.0"
 
+[features]
+test-support = []
+
 [dependencies]
 cayenchat-model.workspace = true
 jiff.workspace = true

@@ -11,6 +11,9 @@ use cayenchat_app::events::{
 
 use super::*;
 
+mod conversation_ids;
+pub(crate) use conversation_ids::ConversationIds;
+
 pub(crate) enum BatchConnectionEvent {
     Other,
     Disconnected,
@@ -148,7 +151,13 @@ impl ChatWindow {
             notifications: &self.notification_rules,
             window_active: self.window_active,
         };
-        let effects = self.state.apply(network, event, &context);
+        let effects = self.conversation_ids.apply_event(
+            &mut self.state,
+            network,
+            event,
+            &context,
+            &mut |_| {},
+        );
         for effect in effects {
             self.run_effect(network, effect, cx);
         }
@@ -584,6 +593,30 @@ impl ChatWindow {
                     channel,
                 }
             }
+            E::OwnParted {
+                channel,
+                actor,
+                reason,
+                server_time,
+            } => {
+                let folded = self.state.name_rule(network).fold(&channel);
+                if let Some(session) = self.sessions.get_mut(&network) {
+                    session.pending_parts.remove(&folded);
+                }
+                let kind = ChannelActivityKind::Left { reason };
+                let log = if self.conversation_logs.wants(Scope::Channel) {
+                    activity_log(&actor, &kind)
+                } else {
+                    Vec::new()
+                };
+                app::Event::OwnParted {
+                    line: self.i18n.event_parted(&channel),
+                    activity: channel_activity_text(&actor, kind),
+                    channel,
+                    meta: MessageMeta::at(server_time),
+                    log,
+                }
+            }
             E::Topic {
                 channel,
                 topic,
@@ -732,6 +765,7 @@ impl ChatWindow {
             }
             E::OutgoingAccepted {
                 local_id,
+                conversation,
                 channel,
                 text,
                 notice,
@@ -748,6 +782,7 @@ impl ChatWindow {
                 };
                 app::Event::OutgoingAccepted {
                     local_id,
+                    conversation,
                     target: channel,
                     place,
                     text,

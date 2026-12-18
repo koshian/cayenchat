@@ -1,0 +1,18 @@
+{
+  "cayenslate_panel_title": "Cayenslate",
+  "cayenslate_settings_title": "Cayenslate Settings",
+  "cayenslate_settings_hint": "Translates text on this computer with PLaMo 3 Translate, or on an external server. The same models and translation service are used by other programs of this user, such as CayenChat; the settings below are Cayenslate's own.",
+  "cayenslate_settings_unreadable": "Cayenslate's settings file could not be read, so changes are not saved: {error}",
+  "cayenslate_settings_not_saved": "The settings could not be saved: {error}",
+  "cayenslate_no_model_hint": "Open the settings ({key}) and download a model.",
+  "cayenslate_settings_key": "Ctrl+, or Cmd+,",
+  "cayenslate_open_settings": "Settings…",
+  "cayenslate_server_apply": "Apply",
+  "cayenslate_server_applied": "The server settings were saved.",
+  "cayenslate_model_default": "Model",
+  "cayenslate_model_default_hint": "The model of the translation window when it opens, and of the cayenslate command when it is not given --model.",
+  "cayenslate_no_daemon": "The translation daemon (cayenslated) was not found beside this program, so the model on this computer cannot be used. An external server still can.",
+  "cayenslate_copy_helper": "Translate from other apps",
+  "cayenslate_copy_helper_hint": "Opens the text you copy in another app in this window when you press Cmd+C twice (within about half a second). A small helper runs while Cayenslate is running. It looks only at whether Cmd is down when the clipboard changes, needs no input-monitoring or accessibility permission, reads the text only at Cmd+C twice (not if an app marked it secret), keeps and logs nothing, and passes the text only to Cayenslate. Only one helper watches at a time: if CayenChat's is already running, copying twice opens CayenChat's window instead, until it quits.",
+  "cayenslate_copy_helper_hint_windows": "Opens the text you copy in another app in this window when you press Ctrl+C twice (within about half a second). A small helper runs while Cayenslate is running. It looks only at whether Ctrl and C are down, right after a copy, needs no input-monitoring or accessibility permission, reads the text only at Ctrl+C twice (not if an app marked it secret), keeps and logs nothing, and passes the text only to Cayenslate. Only one helper watches at a time: if CayenChat's is already running, copying twice opens CayenChat's window instead, until it quits."
+}

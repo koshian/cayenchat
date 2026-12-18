@@ -494,6 +494,14 @@ package is made on FreeBSD 15.1 from the files of the 14 one, with 15.1's
 dependency versions; nothing is compiled there. There is no `.tar.xz` any more.
 The checks below cover installing, loading and argument parsing only, and no
 real FreeBSD machine has confirmed either release, so do not claim more.
+WinGet: `scripts/winget/` generates the `Koshian.CayenChat` manifests (portable
+ZIP per architecture, `cayenchat` alias, `Microsoft.VCRedist.2015+.<arch>`
+dependency) for a final release; a maintainer submits them to winget-pkgs by hand
+(no automatic pull request, no credentials). The beta and test builds are never
+listed. The Windows packages are not self-contained: they need the VC++ runtime
+(README). Check local manifests on Windows before submitting. Confirm publication
+with `winget show --id Koshian.CayenChat --exact --source winget` before announcing
+availability. See `scripts/winget/README.md` for test coverage and open checks.
 FreeBSD 14.4 is currently the oldest supported 14.x release. Keep using the
 oldest supported 14.x release as it changes, and move the build baseline to 15
 only after FreeBSD 14 support ends (2028-11-30).
@@ -1761,6 +1769,25 @@ with 1 (2 for a wrong command line, an unknown model included).
   Japanese; `--from auto` detects it). The release build is a GUI program, so
   run it from a console or redirect its output.
 
+#### Cayenslate without CayenChat (#1586, D126)
+
+`cargo build -p cayenslate -p cayenslate-gui -p cayenslated [--features llama]`
+makes the command `cayenslate`, the window `cayenslate-gui` and the daemon
+`cayenslated`; the first two look for the daemon (and `cayenslate` for the
+window) in the folder of their own executable. `cayenslate` is the command of
+the section above as an executable of its own: the same options, input and
+output, but with Cayenslate's settings (`Cayenslate/settings.json`; see D126)
+and, for `--panel`, Cayenslate's window, which it starts when it is not running.
+`cayenslate-gui [--settings]` opens the translation window; Ctrl+, (Cmd+, on
+macOS) opens the settings, where the models are downloaded after the license
+question and an external server is set up. Its buttons and fields are tab stops:
+Tab and Shift+Tab move through them in the order drawn, Enter or Space presses
+a button. The model directory and the daemon
+are CayenChat's, so a model downloaded by either is used by both. To check
+that the dependency tree has no chat code:
+`cargo tree -p cayenslate -p cayenslate-gui | grep -E "irc-core|cayenchat-app|cayenchat-upload|cayenchat-media|cayenchat-ui "`
+prints nothing.
+
 #### Copy twice (macOS and Windows)
 
 Settings > Experimental > "Translate when copying twice" (shown once there is a model; off by default;
@@ -1799,9 +1826,14 @@ reduced-motion setting turn them off. Tests: `cargo test -p cayenchat-ui
 translate` (the pure part is `translate_effect`).
 
 The tests (`cargo test -p cayenchat-translate ipc`, and in `cayenchat-ui` one
-filter at a time: `cargo test -p cayenchat-ui cli`, `... translate`,
-`... copy_helper`) run the socket and the command against a
-fake translator; the real model is the one above.
+filter at a time: `cargo test -p cayenchat-ui cli`, `... translate`; the copy helper's are
+`cargo test -p cayenchat-translate-ui copy_helper`) run the socket and shared command against a fake
+translator. The command logic is in `cayenchat-translate-cli`; its host adapter
+in CayenChat reads settings and the external server's API key, supplies its
+help text, and performs panel IPC. Other hosts can supply their own help and
+panel behavior through the same interface. The shared crate's dependency tree
+has only `cayenchat-model` and `cayenchat-translate`, so the command logic does
+not link IRC credentials or chat features. The real model is the one above.
 
 The translation daemon (D125) is `cayenslated`:
 

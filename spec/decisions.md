@@ -2999,10 +2999,12 @@ moves focus to the draft and types the character there (#289), so input is never
 accepted by a pane that cannot hold it. Keys with Ctrl/Alt/Super keep their
 meaning (Ctrl+C copies the selection). The log has no key handler for text:
 plain characters and IME composition both reach the window as input-method
-calls, so each of these panes registers an input handler (`EntityInputHandler` on
-`ChatWindow`) that stands in for the selected draft. It forwards every call
-(queries, replace, mark, unmark, candidate position) to the draft, so ranges and
-the composition state are the draft's, and moves focus there when text changes.
+calls. When a pane has focus, `DraftInput` registers a `PaneInput` bound to
+the selected editor at paint time. It holds a weak reference to the draft
+owner and checks the editor's identity. A late commit can reach the original
+draft after a selection change, but cannot edit a replacement with the same
+selection key. Only an edit from the still-focused pane to the still-selected draft
+moves focus. The editor owns selection, marked text and composition.
 The candidate window position is computed from the draft's own painted bounds,
 not the forwarding pane's.
 Handling characters in a key-down listener is avoided because the platform
@@ -5014,10 +5016,17 @@ the app (D098); the command and any helper only hand text over.
   `$XDG_RUNTIME_DIR` or the data directory, `/CayenChat/ipc/translate.sock`
   (the test build's directory in a test build; when that path would be longer
   than 100 bytes, which does not fit a socket address (`SUN_LEN`),
-  `/tmp/CayenChat-<uid>/translate.sock`, or `translate-test.sock` in a test
-  build so that the two stay apart, #1533, a directory held to the same owner
-  checks, #1196; the short name does not depend on the longer path, so test
-  builds with different long directories still share one, as on Windows), and
+  `/tmp/CayenChat-<uid>/translate-<hash>.sock`, or `translate-test.sock` in a
+  test build so that the two stay apart, #1533; the normal-build hash keeps
+  different long runtime paths apart. Before choosing the normal-build socket
+  name, the existing part of the runtime or data directory is resolved, so
+  symlinks and `.` spellings of one directory share a name; a not-yet-created
+  data directory resolves from its existing ancestor and keeps the same name
+  when created, including when a symlink points to it. A test build uses the
+  path spelling in `CAYENCHAT_TEST_DIR` directly, preserving distinct short
+  aliases; long test-build paths continue to use the shared test-only short
+  name.
+  The socket directory is held to the same owner checks, #1196), and
   `\\.\pipe\CayenChat-translate` on Windows, to which the transport appends
   `-<the user's SID>`. Never TCP, never the network.
 - **Owner only.** The socket's directory is made mode 0700 and must belong to
@@ -5092,10 +5101,15 @@ the app (D098); the command and any helper only hand text over.
   refused before the text is read; a peer that stalls sending is dropped after
   10 seconds (Unix; a pipe has no such timeout, and only the same user can
   connect).
-- **Command.** `cayenchat translate` is the one implementation; started as
-  `cayenslate` (argument 0, extension and case ignored, like `vi` and `view`)
-  it is the same. It runs before logging and the GUI start and loads neither
-  the model nor credentials. STDIN to the end (at most 2000 bytes, UTF-8, one
+- **Command.** `cayenchat translate` and `cayenslate` (argument 0, extension
+  and case ignored, like `vi` and `view`) use the shared
+  `cayenchat-translate-cli` crate for parsing and standard I/O. The host
+  adapter supplies settings defaults, translation, help text and the panel
+  operation; it owns persistence, IPC setup and credential lookup; the shared
+  CLI crate receives no credential value. The command runs before logging and
+  the GUI start and loads neither the model nor credentials itself. STDIN to
+  the end
+  (at most 2000 bytes, UTF-8, one
   trailing line break dropped), the translation and a line break to STDOUT;
   `--from`, `--to` (codes of `Language`, `auto` for the model's detection),
   `--panel`. A language left out is the one of "translate and send"; only
@@ -6026,16 +6040,37 @@ the original is never sent instead.
   (#1358). Between giving XIM up and a reconnect, input goes on without the
   input method.
 
-## D114 — One XIM input context per connection (#1357)
+## D114 — Bind XIM input contexts to their editors (#1357, #1605)
 
 **Status:** Accepted
 
-- On X11 the XIM input context is created once per connection, when the first
-  window has the focus, and reused: a focus change sends `SET_IC_FOCUS` or
-  `UNSET_IC_FOCUS` (after `RESET_IC` during a composition), and moves
-  `FocusWindow` when the window changed. Upstream created a new context on
-  every `FocusIn` and never destroyed it.
-- The same connection never sends `CREATE_IC` twice. A connection whose
+- Create the first input context (IC) on window focus. Ordinary X11 focus
+  changes still use `SET_IC_FOCUS`, `UNSET_IC_FOCUS` and `FocusWindow`.
+  A click that keeps a visible composition destroys that IC before creating
+  its replacement. IBus can commit the same text after a reset reply.
+- A commit identifies its IC. When typing moves to a different editor,
+  keep the previous IC for late replies and create a new one. A pane can
+  transfer focus directly to its own editor without breaking a composition.
+  Keep at most eight ICs per connection. Destroy the oldest when necessary
+  and ignore its later replies. A retired IC cannot run key bindings in
+  another editor. A retired IC is only for late replies; it is never used
+  for new input again, and returning to an editor creates a new IC (#1671
+  measures whether reuse is worth its cost).
+- An IC remembers the destination of the first text-producing key whose result
+  is pending, with the selection it was typed at. Modifier, mode-switch,
+  control/alt/platform-modified, and other non-text keys do not claim this
+  origin. Later keys, such as an Enter pressed after the user moved the
+  selection, do not replace it. Composition text and its commit use the origin.
+  A commit immediately following
+  `PreeditDone` can still use it; if new text input starts first, that key
+  replaces the ended composition's origin. The commit or that text-producing
+  key coming back unhandled releases the origin. Accepted limitation: with
+  several keys unanswered, only the first one's position is kept.
+- During replacement, hold up to 256 key events in order with their original
+  GPUI targets. Drop excess events and discard the queue on connection loss.
+  The editor owns the selection and marked text. Returned keys can run
+  actions only while their original editor and focus generation still match.
+- Only one `CREATE_IC` can be outstanding on a connection. A connection whose
   handshake step or `CREATE_IC` gets no answer for 5 s, checked after
   each batch of X events is handled (so at the latest at the next focus
   change or key, and never before an answer already received; during the
@@ -6061,7 +6096,7 @@ the original is never sent instead.
 - The attempt happens on the focus event, not on a timer: nothing runs while no
   window is focused, and a user who starts an input method later gets it at the
   next focus after the wait.
-- A new connection has a new handler and so one new input context (D114); the
+- A new connection starts with a new handler and one initial IC (D114). The
   given-up connection is dropped. The log shows each failure with the wait that
   follows (`XimReconnect::interval` in `xim_handler.rs`).
 - Accepted limitation: the connection attempt is synchronous on the UI thread,
@@ -6596,3 +6631,145 @@ window state、attachment bytes、IRC parser / wire type を含めない。ネ�
 `spec/webui-wasm-research-2026-12-11.md` に記す。共有型の利用に projection は
 必須ではない。現行 GPUI pin では wasm renderer の成立を仮定せず、制約と未検証項目は
 `spec/webui-wasm-research-2026-12-11.md` に従う。
+
+## D126 — Cayenslate's own window and command (#1586, part of #1568)
+
+**Status:** Accepted; implemented for #1586 (part 2 of 4 of #1568). Packaging,
+versions and release workflows are #1588; coexistence rules (copy detection,
+settings isolation in depth) are #1587.
+
+Cayenslate is usable without installing or starting CayenChat. Two new crates
+sit on the shared boundary of #1585, next to `cayenslated`:
+
+- **`cayenslate`** (MPL-2.0): a library with the product's settings, the
+  translator they choose, and the `panel` call, and the executable
+  `cayenslate`, the command line. It is a program of its own, not a link to
+  an app: it reads `args[1..]`, so `translate_arguments` is not used. Options,
+  standard input/output, exit statuses and the language defaults (Japanese
+  into English) are those of `cayenchat-translate-cli`, so they are the
+  command D102 describes. It depends on `model`, `translate`, `translate-cli`
+  and `storage` (paths and the credential store); not on `irc-core`, `app`,
+  `upload`, `ui-common`, GPUI or `ui`.
+- **`cayenslate-gui`** (GPL-3.0-only): the translation window
+  (`translate-ui::panel` through a `PanelHost`), a settings window (the shared
+  model rows and server fields, the PLaMo license question before a download,
+  the device, the backend and the API key), and the socket `cayenslate --panel`
+  knocks on. It uses `model`, `translate`, `translate-ui`, `ui-common`,
+  `storage`, `cayenslate` and GPUI.
+
+What was decided:
+
+- **Settings are Cayenslate's own.** `Cayenslate/settings.json` in the
+  configuration directory (`cayenslate-settings.json` in a test build's
+  directory): the model, backend, device, languages of the command, the
+  external server and where its key is saved. CayenChat's `settings.json` is
+  never read or written by Cayenslate, and the other way round. A file that
+  cannot be read is an error for the command, and makes the window refuse to
+  save, so it is not replaced by the defaults unseen. There is no on/off
+  switch: the program exists to translate.
+- **Shared, not copied.** The daemon's destination and the model directory are
+  the same as CayenChat's (D125): one daemon, one copy of each model. A model
+  downloaded by one is used by the other. Which models a person downloads and
+  the licence consent are as in CayenChat (the consent is the file).
+- **Its own socket.** `cayenslate --panel` knocks on
+  `cayenslate/ipc/panel.sock` (`\\.\pipe\Cayenslate-panel` on Windows), never
+  on CayenChat's door. When nobody listens it starts `cayenslate-gui` from
+  beside itself and sends again for up to 15 seconds. The window answers
+  `panel` only (`translate` is refused: the command asks the daemon itself)
+  and keeps D102's 500 ms interval, size limits and owner-only endpoint. The
+  window's model for a text that names none is the open window's selection,
+  else the settings'.
+- **The API key** is kept in the credential store through
+  `storage::CredentialStore` under the same item as CayenChat's translation
+  server key, bound to its address by `storage::bind_translation_key` (moved
+  there from `ui`, so both use one rule). It never reaches the settings file.
+  Superseded by D129 (#1587): each product has its own saved key.
+- **Window.** Closing the last window ends the program; the settings open with
+  Ctrl+, (Cmd+, on macOS) and on their own at the first start, when there is
+  neither a model nor a server. The settings window uses the shared model rows
+  and server fields and the buttons of its own file rather than the Kit
+  (`gpui-component`) of CayenChat's settings window, which is part of `ui`;
+  moving the settings pages onto the Kit is left for later.
+- **Not done here.** No copy-twice helper (added by D129, #1587), no packaging,
+  no tags or versions of its own (#1588), no About window, and no editor for the command's
+  default languages (they are in the settings file).
+
+## D129 — CayenChat and Cayenslate side by side (#1587, part 3 of #1568)
+
+**Status:** Accepted; implemented for #1587. Packaging and versions are #1588.
+
+Either product runs alone, or both together, for one user. What is shared is
+what D125 and D126 already share: the daemon `cayenslated` (one destination,
+one copy of each model in memory) and the model directory
+(`storage::translation_model_directory`); a model one downloads the other
+uses. Everything else is each product's own. Decided:
+
+- **Settings.** `Cayenslate/settings.json` (D126) and CayenChat's
+  `settings.json` are never read or written by the other product; a broken one
+  does not stop the other (`cayenslate` settings test, `storage` path test).
+- **The API key of an external server** is saved under its own credential item,
+  `SecretKey::CayenslateServerKey` (`cayenslate/server/api-key`), not
+  CayenChat's `TranslationServerKey`. Deleting, replacing or moving to another
+  credential store in one product leaves the other's key alone (CayenChat's
+  move of secrets lists only its own keys). A key an early Cayenslate saved
+  under CayenChat's item is not moved: Cayenslate had not been released, and
+  the key is entered again.
+- **Writes to the credential store.** The credential file (and, on macOS,
+  the one vault entry that a process reads once and wrote back whole) is
+  shared, and a write reads it, changes one secret and writes the whole.
+  Two programs that read the same contents each wrote back their own change
+  and the later one deleted the earlier (the IRC passwords too). So a write
+  holds a lock across programs from the read to the write: an advisory lock
+  on a file beside the credentials (`credentials.lock`,
+  `credentials::ProgramsLock`), released when the write ends or the process
+  does. On macOS a write also starts from the vault as the store holds it now
+  (`VaultBackend::reload`), not from the copy read at the first look; lookups
+  still read once. Cost: a write asks the store once more, and waits for a
+  write of the other program, which on macOS may wait for the user to answer
+  a Keychain prompt. A lock that cannot be taken refuses the write
+  (an error, nothing is overwritten); a lookup then keeps an old entry where
+  it is for a later try. `storage/tests/two_programs.rs` runs six processes
+  that write at the same moment over one file.
+- **Copy twice: which window opens.** One copy opens one window, and the text
+  goes only to the product whose switch allowed it. The helper
+  (`translate-ui`'s `copy_helper`, D102) is shared code, and each product
+  starts it from its own executable (`cayenchat copy-helper`,
+  `cayenslate-gui copy-helper`) while its own copy-twice setting is on
+  (`experimental.copy_helper`; Cayenslate's `copy_helper`, off by default,
+  macOS and Windows only, double copy only). The helper is told its product's
+  door and hands the text to that door and no other: CayenChat's setting
+  never sends text to Cayenslate, whose server may be an external one the
+  user has not allowed for this, nor the reverse. Neither product's refusal
+  is passed on to the other. Only one helper of the user watches at a time:
+  they share a lock file (`copy-helper.lock`, `copy_helper::take_the_watch`);
+  the one holding it watches, and the others wait and the first takes over
+  when the holder's product quits (the lock goes with the process, also when
+  killed). A helper that cannot open or lock the file does not watch and
+  exits with an error, as it cannot tell whether another one does. With both running and both switches on, the product whose helper took the lock first
+  (not necessarily the one started first) gets the copies, and the other's switch has no effect until it quits; the
+  settings' texts say so. Reason: two watchers would send one copy to both.
+  Cost, accepted: a helper waiting for the watch is a process that does
+  nothing; a hotkey (`--key`) is also under the one watch.
+- **A model the other product downloaded or deleted.** Each product reads the
+  model directory at its start and when its own settings change it. A panel
+  request for a local model checks that model's file first (one stat per
+  request) and, when it differs from the cache, reads the directory again, so
+  it goes on or is refused by what is there now, in both directions
+  (`translate_ipc` and Cayenslate's `answer_panel_job`). Nothing is scanned per
+  frame.
+- **Ending, updating, removing.** Closing one product ends only its own
+  processes (the daemon exits idle by itself, D125); the other's window,
+  door and settings are untouched. A daemon of another protocol version runs
+  beside this one (D125). Removing a product removes its own settings only; the
+  shared models and the daemon stay for the other.
+- **Checked here (Linux).** `cargo test -p cayenchat-storage` (processes over
+  one credential file, also at the same moment; distinct settings paths, doors
+  and keys; vault write after another process's write), `-p cayenslate`
+  (settings isolation), `-p cayenchat-translate-ui copy_helper` (one helper
+  holds the watch and the next takes over; the helper's arguments), and the
+  existing daemon process tests for two clients of one daemon
+  (`cayenslated/tests/process.rs`). The daemon tests show that the daemon
+  answers two clients, not a translation with a real model. Not checked: a
+  real double copy on macOS and Windows with both products running, and the
+  macOS Keychain; the macOS and Windows build of the moved helper (this
+  environment cannot cross-build them).

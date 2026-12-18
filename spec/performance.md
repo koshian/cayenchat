@@ -74,6 +74,7 @@ Do not build a second mechanism for any of these; extend them instead.
 | Received IRC line | 16 KiB including the line ending | per connection | Enforced by the vendored irc-proto codec while reading; a longer line ends the connection. Also bounds the text of every message. |
 | Worker→UI events | 512 | per connection | Back-pressure, not a drop. |
 | UI→worker commands | 128 | per connection | `try_send`; a full queue rejects the command. |
+| XIM (D114) | 8 input contexts, 256 waiting key events | per XIM connection | Each IC bounds incremental preedit at 16,384 characters. Waiting keys carry a weak editor callback and selection offsets. The oldest inactive IC is destroyed first. Excess keys are dropped. |
 | Outgoing queue of the link | 1024 messages and 1 MiB | per connection | `irc-core` `transport::Sender`; every send, automatic PONGs included, passes it. A full queue fails with `OutgoingQueueFull` and the message is not queued. `QUIT` alone is always admitted (#678). |
 | Pasted lines (irc-core) | 100 lines per `send_lines` (one command); 4 sent at once, then one per 2 s; at most 228 waiting | per connection | The worker holds the rest and a timer runs only while some wait (like the CTCP AVATAR queries). A message typed meanwhile waits behind them to keep the order. Waiting lines are dropped when the link ends and not sent on the next connection. The rate follows irssi's default and keeps Excess Flood servers (IRCnet ircd, ratbox, hybrid) from cutting the link and fakelag servers (Ergo, solanum) from delaying PING replies (#629). |
 | WHOIS collection | 32 nicknames × 512 items; 256 KiB of channel-entry bytes and 256 KiB of extra lines in total | per connection | Channel entries and extra lines (320, 671 and the like) that do not fit are skipped; later fitting entries on the same 319 line are retained; end-of-WHOIS (318) still completes the collected reply. |
@@ -2302,20 +2303,9 @@ dynamic backends, a cold page cache, and the 8B and 31B models.
 
 ## Joined roster resolution after a late CASEMAPPING change (#1641)
 
-Three release runs of the exact `perf_baseline::perf_baseline` test on Linux
-x86_64, `rustc 1.99.1`, the shared-container machine. The relevant medians in
-µs were:
-
-| Step | Runs → median | Existing #1564 after median |
-|---|---:|---:|
-| `roster_2000` | 798.3 / 713.5 / 939.9 → 798.3 | 677.0 |
-| `roster_burst_32` | 1,715.6 / 1,526.0 / 2,150.6 → 1,715.6 | 1,465.2 |
-
-These are not paired runs against the prior commit. Both current ranges overlap
-the three-run ranges recorded for #1564 (669.7–788.9 µs and 1,463.2–1,702.4
-µs), so this run does not establish a regression. Exact joined spellings take
-the direct path. Alternate spellings and unjoined names use a folded-key index;
-the app scans only joined rows sharing that folded key.
+`irc-core` resolves a channel spelling to its JOIN-owned membership: an exact
+spelling takes the direct path, while alternate spellings and unjoined names use
+a folded-key index.
 
 The ignored `presence::cost::channel_resolution_cost` probe resolved 2,000
 joined channels 100,000 times per case in three release runs. Medians were
@@ -2327,3 +2317,24 @@ the absent-name path now has two constant-time index probes. The earlier review
 measured whole Presence queries at roughly 1.5 s per 10,000 alternate or absent
 lookups when those fell back to scanning all 2,000 channels. This index removes
 that channel-count-dependent scan.
+
+## IRC adapter conversation lookup (#1625)
+
+The IRC adapter indexes folded names by network, retaining all candidate IDs.
+Ordinary events inspect only the matching bucket when choosing a destination.
+A rule change rebuilds that network's buckets from the original spellings.
+
+One headless Linux run of `perf_baseline_short_urls` per revision in the
+unoptimized test profile, on the same host with one network and ten channels.
+Times are median / p95 in milliseconds. The comparison uses the same base
+before the unrelated translation helper merge.
+
+| Operation | b7b57b73 | With adapter IDs |
+| --- | ---: | ---: |
+| 256 events, 100 samples | 30.75 / 32.24 | 27.93 / 33.83 |
+| 32 roster changes, 20 samples | 9.52 / 10.24 | 7.35 / 7.95 |
+| Typing, 300 samples | 3.70 / 4.77 | 3.93 / 4.66 |
+
+The event median fell and its p95 rose. This single debug run is a smoke
+check only. Release performance and large channel lists remain unmeasured.
+

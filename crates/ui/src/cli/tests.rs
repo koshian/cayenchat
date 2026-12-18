@@ -70,7 +70,12 @@ fn invoke(list: &[&str], socket: &Socket, stdin: &[u8]) -> (i32, String, String)
                 .clone()
                 .map_err(|reason| ClientError::Refused(reason).to_string())
         },
-        &Ok(socket.path.clone()),
+        Host {
+            help: HELP,
+            open_panel: |request| {
+                ipc::open_panel(&socket.path, &request).map_err(|error| error.to_string())
+            },
+        },
         &mut &stdin[..],
         &mut out,
         &mut err,
@@ -163,6 +168,31 @@ fn an_unknown_model_is_a_usage_error_and_sends_nothing() {
         assert_eq!((status, out.as_str()), (2, ""), "{list:?}");
         assert!(err.contains("model"), "{err}");
     }
+    assert!(socket.fake.seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_argument_line_break_stays_inside_one_diagnostic_line() {
+    let socket = socket(Ok("x".into()), true);
+    let (status, out, err) = invoke(&["--to", "xx\n別の診断行"], &socket, b"text");
+    assert_eq!((status, out.as_str()), (EXIT_USAGE, ""));
+    assert!(
+        err.lines()
+            .next()
+            .is_some_and(|line| line.contains("unknown language \"xx 別の診断行\"")),
+        "{err}"
+    );
+    assert!(err.contains("\n\nUsage:"));
+    assert!(!err.lines().any(|line| line == "別の診断行"));
+}
+
+#[test]
+fn an_invalid_language_is_cleaned_for_the_terminal() {
+    let socket = socket(Ok("x".into()), true);
+    let (status, out, err) = invoke(&["--to", "x\u{202e}"], &socket, b"text");
+    assert_eq!((status, out.as_str()), (EXIT_USAGE, ""));
+    assert!(err.contains("unknown language \"x\u{200b}\""), "{err:?}");
+    assert!(!err.contains('\u{202e}'), "{err:?}");
     assert!(socket.fake.seen.lock().unwrap().is_empty());
 }
 

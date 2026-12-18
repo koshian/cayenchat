@@ -40,6 +40,7 @@ pub enum Unread {
 /// What [`AppState::private_conversation`] does when the peer has no
 /// conversation yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "test-support"))]
 pub enum Missing {
     Create,
     Ignore,
@@ -138,15 +139,6 @@ enum ChannelFilter {
 pub struct AppState {
     networks: Vec<Network>,
     conversations: Vec<Conversation>,
-    /// Channel conversations by network and folded name (`NameRule::fold`), so
-    /// an incoming line finds its channel under the network's name rule without
-    /// comparing it with every conversation.
-    channel_ids: HashMap<(NetworkId, String), ConversationId>,
-    /// Every channel row for a folded name, including rows the primary index
-    /// keeps separate after a late name-rule change.
-    channel_candidates: HashMap<(NetworkId, String), Vec<(ConversationId, String)>>,
-    /// Live rows by their own JOIN spelling for the common exact-event path.
-    joined_channel_ids: HashMap<(NetworkId, String), ConversationId>,
     name_rules: HashMap<NetworkId, NameRule>,
     selected: Selection,
     previous_channel: Option<ConversationId>,
@@ -167,9 +159,8 @@ pub struct AppState {
     next_message_sequence: u64,
     /// The newest [`Conversation::revision`] handed out.
     log_revision: u64,
-    /// Conversation IDs are never reused, so UI state keyed by a removed
-    /// conversation cannot attach to a new one.
-    next_conversation_id: u32,
+    #[cfg(any(test, feature = "test-support"))]
+    fixture_next_id: u32,
     /// User avatars per network, tied to message sequences.
     avatars: avatars::AvatarDirectory,
     /// Recently seen message keys per conversation, created only for
@@ -332,13 +323,20 @@ impl AppState {
     /// Every configured server in display order, none connected yet. The
     /// first configured channel (or the first server, or nothing when there
     /// are no servers) is selected.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_networks(networks: Vec<NetworkConfig>) -> Self {
+        let ids = Self::fixture_ids(&networks, 1);
+        Self::with_networks_and_ids(networks, ids)
+    }
+
+    /// Use the identities supplied by the adapter, including offline channels.
+    pub fn with_networks_and_ids(
+        networks: Vec<NetworkConfig>,
+        channel_ids: Vec<(NetworkId, String, ConversationId)>,
+    ) -> Self {
         let mut state = Self {
             networks: Vec::new(),
             conversations: Vec::new(),
-            channel_ids: HashMap::new(),
-            channel_candidates: HashMap::new(),
-            joined_channel_ids: HashMap::new(),
             name_rules: HashMap::new(),
             selected: networks
                 .first()
@@ -354,7 +352,8 @@ impl AppState {
             system_messages: VecDeque::new(),
             next_message_sequence: SEQUENCE_ORIGIN,
             log_revision: 0,
-            next_conversation_id: 1,
+            #[cfg(any(test, feature = "test-support"))]
+            fixture_next_id: 1,
             avatars: avatars::AvatarDirectory::default(),
             duplicates: HashMap::new(),
             pending_history: HashMap::new(),
@@ -371,20 +370,7 @@ impl AppState {
             next_group_id: 0,
             sessions: HashMap::new(),
         };
-        for config in networks {
-            state.networks.push(Network {
-                id: config.id,
-                name: config.name,
-            });
-            state.statuses.insert(
-                config.id,
-                ConnectionStatus::Disconnected("Not connected.".into()),
-            );
-            state.name_rules.insert(config.id, config.name_rule);
-            for channel in config.channels {
-                state.ensure_configured_channel(config.id, &channel);
-            }
-        }
+        state.sync_networks_with_ids(&networks, &channel_ids);
         if let Some(first) = state.conversations.first() {
             state.selected = Selection::Channel(first.id);
         }
@@ -396,7 +382,17 @@ impl AppState {
     /// ones are removed with their conversations and logs. Existing networks
     /// keep their conversations. Returns the removed conversation IDs so the
     /// caller can drop state kept for them.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn sync_networks(&mut self, networks: &[NetworkConfig]) -> Vec<ConversationId> {
+        let ids = Self::fixture_ids(networks, self.fixture_next_id);
+        self.sync_networks_with_ids(networks, &ids)
+    }
+    /// Adopt configured conversations when adding networks.
+    pub fn sync_networks_with_ids(
+        &mut self,
+        networks: &[NetworkConfig],
+        channel_ids: &[(NetworkId, String, ConversationId)],
+    ) -> Vec<ConversationId> {
         let removed_networks: Vec<NetworkId> = self
             .networks
             .iter()
@@ -438,8 +434,13 @@ impl AppState {
         self.sort_conversations();
         for config in added {
             self.name_rules.insert(config.id, config.name_rule);
-            for channel in &config.channels {
-                self.ensure_configured_channel(config.id, channel);
+        }
+        // Every configured name the host numbered gets its row, on an existing
+        // network too, so it keeps that ID until a JOIN. Rows that cannot be
+        // made (the limit) are forgotten by the host.
+        for (network, name, id) in channel_ids {
+            if self.networks.iter().any(|known| known.id == *network) {
+                self.ensure_channel_with_id(*network, name, *id);
             }
         }
         self.repair_selection();
@@ -450,15 +451,39 @@ impl AppState {
     /// by the configured `channels` with empty logs, its server log is
     /// cleared and its status becomes connecting. Other networks are kept.
     /// Returns the removed conversation IDs.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn reset_network(
         &mut self,
         network: NetworkId,
         channels: Vec<String>,
     ) -> Vec<ConversationId> {
+        self.reset_network_with_ids(
+            network,
+            channels
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| (name, ConversationId(self.fixture_next_id + i as u32)))
+                .collect(),
+        )
+    }
+
+    /// Keep the backend identities of
+    /// configured conversations that survive a connection reset.
+    pub fn reset_network_with_ids(
+        &mut self,
+        network: NetworkId,
+        channels: Vec<(String, ConversationId)>,
+    ) -> Vec<ConversationId> {
         if !self.networks.iter().any(|server| server.id == network) {
             return Vec::new();
         }
         let selected_here = self.selected_network().map(|selected| selected.id) == Some(network);
+        let previous_names: HashMap<_, _> = self
+            .conversations
+            .iter()
+            .filter(|conversation| conversation.network == network)
+            .map(|conversation| (conversation.id, conversation.name.clone()))
+            .collect();
         let removed = self.remove_conversations(network);
         self.server_messages.remove(&network);
         self.system_messages.retain(|(owner, _)| *owner != network);
@@ -467,8 +492,12 @@ impl AppState {
         self.avatars.remove_network(network);
         self.statuses.insert(network, ConnectionStatus::Connecting);
         let mut first = None;
-        for channel in channels {
-            let id = self.ensure_configured_channel(network, &channel);
+        for (channel, id) in channels {
+            let id = self.ensure_channel_with_id(
+                network,
+                previous_names.get(&id).map_or(&channel, String::as_str),
+                id,
+            );
             first = first.or(id);
         }
         match (selected_here, first) {
@@ -489,11 +518,6 @@ impl AppState {
             .collect();
         self.conversations
             .retain(|channel| channel.network != network);
-        self.channel_ids.retain(|(owner, _), _| *owner != network);
-        self.channel_candidates
-            .retain(|(owner, _), _| *owner != network);
-        self.joined_channel_ids
-            .retain(|(owner, _), _| *owner != network);
         self.attention.retain(|(id, _)| !removed.contains(id));
         for id in &removed {
             self.duplicates.remove(id);
@@ -735,8 +759,6 @@ impl AppState {
                 }
             } else if matches!(status, ConnectionStatus::Disconnected(_)) {
                 self.active_servers.remove(&id);
-                self.joined_channel_ids
-                    .retain(|(network, _), _| *network != id);
                 // Paging state belongs to the session that ended; a page
                 // still on its way can no longer be accepted.
                 let could_page = self.history_paging.remove(&id);
@@ -851,78 +873,55 @@ impl AppState {
         self.name_rules.get(&network).copied().unwrap_or_default()
     }
 
-    /// Records how the network compares names and re-keys its channels under
-    /// that rule, also when it is unchanged: configured channels were added
-    /// without merging. Channels that differ under the new rule stay separate
-    /// conversations; where they fold alike, the first one is reached. Only
-    /// names and IDs are read, never the logs.
-    ///
-    /// Nicknames follow the same rule: a change re-keys the network's private
-    /// conversations by their peer's name and drops its avatar keys (a backend
-    /// states its rule before anyone is seen, so little is lost; two peers the
-    /// new rule folds alike keep separate rows).
+    /// Name comparison for display and membership. Routing belongs to the adapter.
     pub fn set_name_rule(&mut self, network: NetworkId, rule: NameRule) {
         if self.name_rule(network) != rule {
-            for conversation in &mut self.conversations {
-                if conversation.network == network
-                    && let ConversationKind::Private { peer_key } = &mut conversation.kind
-                {
-                    *peer_key = rule.fold(&conversation.name);
-                }
-            }
             self.avatars.remove_network(network);
         }
         self.name_rules.insert(network, rule);
-        self.channel_ids.retain(|(owner, _), _| *owner != network);
-        self.channel_candidates
-            .retain(|(owner, _), _| *owner != network);
-        for conversation in &self.conversations {
-            if conversation.network == network && conversation.kind == ConversationKind::Channel {
-                self.channel_ids
-                    .entry((network, rule.fold(&conversation.name)))
-                    .or_insert(conversation.id);
-                self.channel_candidates
-                    .entry((network, rule.fold(&conversation.name)))
-                    .or_default()
-                    .push((conversation.id, conversation.name.clone()));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn fixture_ids(
+        networks: &[NetworkConfig],
+        mut next: u32,
+    ) -> Vec<(NetworkId, String, ConversationId)> {
+        let mut result = Vec::new();
+        for net in networks {
+            for name in &net.channels {
+                result.push((net.id, name.clone(), ConversationId(next)));
+                next += 1;
             }
         }
+        result
     }
-
-    /// The channel conversation `name` of `network`.
-    /// Names compare under the network's rule ([`Self::name_rule`]).
+    /// Convenience lookup for setting up assertions on fixture data only.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn channel_id(&self, network: NetworkId, name: &str) -> Option<ConversationId> {
-        let key = (network, self.name_rule(network).fold(name));
-        self.channel_ids.get(&key).copied()
-    }
-
-    /// Resolves a live roster update to the joined row it belongs to. After
-    /// CASEMAPPING changes, several rows can share `channel_id`'s index key.
-    /// Prefer the received spelling and use a folded match only when unique.
-    fn joined_channel_id(&self, network: NetworkId, name: &str) -> Option<ConversationId> {
-        if let Some(id) = self.joined_channel_ids.get(&(network, name.to_owned())) {
-            return Some(*id);
-        }
-        let rule = self.name_rule(network);
-        let candidates = self.channel_candidates.get(&(network, rule.fold(name)))?;
-        let mut joined = candidates
+        self.conversations
             .iter()
-            .filter(|(id, _)| self.active_channels.contains(id));
-        let exact = joined
-            .clone()
-            .find(|(_, channel)| channel.eq_ignore_ascii_case(name));
-        exact.map(|(id, _)| *id).or_else(|| {
-            let first = joined.next()?;
-            joined.next().is_none().then_some(first.0)
+            .find(|row| {
+                row.network == network
+                    && !row.is_private()
+                    && self.name_rule(network).same(&row.name, name)
+            })
+            .map(|row| row.id)
+    }
+    fn channel_is(&self, network: NetworkId, id: ConversationId) -> bool {
+        self.conversation(id).is_some_and(|conversation| {
+            conversation.network == network && conversation.kind == ConversationKind::Channel
         })
     }
 
     /// The private conversation with `peer_key` on `network`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn private_id(&self, network: NetworkId, peer_key: &str) -> Option<ConversationId> {
         self.conversations
             .iter()
             .find(|conversation| {
-                conversation.network == network && conversation.peer_key() == Some(peer_key)
+                conversation.network == network
+                    && conversation.is_private()
+                    && self.name_rule(network).fold(&conversation.name) == peer_key
             })
             .map(|conversation| conversation.id)
     }
@@ -932,6 +931,7 @@ impl AppState {
     /// [`Missing::Create`] and the network has room; `None` means the caller keeps the
     /// message in the server log. An existing conversation takes `name`,
     /// so it follows the spelling the peer uses now.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn private_conversation(
         &mut self,
         network: NetworkId,
@@ -939,30 +939,73 @@ impl AppState {
         name: &str,
         missing: Missing,
     ) -> Option<ConversationId> {
-        if let Some(id) = self.private_id(network, peer_key) {
+        let id = match self.private_id(network, peer_key) {
+            Some(id) => id,
+            None if missing == Missing::Create => ConversationId(self.fixture_next_id),
+            None => return None,
+        };
+        self.private_conversation_with_id(network, peer_key, name, id)
+    }
+    /// Ensures the channel identified by the backend with `id` exists.
+    /// The backend owns protocol name comparison and allocation; the state
+    /// adopts that ID so every presentation subscriber sees the same value.
+    pub fn ensure_channel_with_id(
+        &mut self,
+        network: NetworkId,
+        name: &str,
+        id: ConversationId,
+    ) -> Option<ConversationId> {
+        if let Some(existing) = self.conversation(id) {
+            return (existing.network == network && existing.kind == ConversationKind::Channel)
+                .then_some(id);
+        }
+        self.add_conversation_with_id(network, ConversationKind::Channel, name, id)
+    }
+
+    /// Ensures a private conversation identified by the backend exists.
+    /// An existing private row may update its spelling but keeps its ID.
+    pub fn private_conversation_with_id(
+        &mut self,
+        network: NetworkId,
+        peer_key: &str,
+        name: &str,
+        id: ConversationId,
+    ) -> Option<ConversationId> {
+        if let Some(conversation) = self.conversation(id) {
+            if conversation.network != network || !conversation.is_private() {
+                return None;
+            }
             if let Some(position) = self.conversation_position(id)
-                && self.conversations[position].name != name
+                && (self.conversations[position].name != name
+                    || self.conversations[position].kind
+                        != (ConversationKind::Private {
+                            peer_key: peer_key.to_owned(),
+                        }))
             {
-                self.changed_conversation(position).name = name.to_owned();
+                let conversation = self.changed_conversation(position);
+                conversation.kind = ConversationKind::Private {
+                    peer_key: peer_key.to_owned(),
+                };
+                conversation.name = name.to_owned();
             }
             return Some(id);
         }
-        if missing == Missing::Ignore
-            || self
-                .conversations
-                .iter()
-                .filter(|c| c.network == network && c.is_private())
-                .count()
-                >= MAX_PRIVATE_CONVERSATIONS_PER_NETWORK
+        if self
+            .conversations
+            .iter()
+            .filter(|conversation| conversation.network == network && conversation.is_private())
+            .count()
+            >= MAX_PRIVATE_CONVERSATIONS_PER_NETWORK
         {
             return None;
         }
-        let id = self.add_conversation(
+        let id = self.add_conversation_with_id(
             network,
             ConversationKind::Private {
                 peer_key: peer_key.to_owned(),
             },
             name,
+            id,
         )?;
         if self.status(network) == Some(&ConnectionStatus::Online) {
             self.active_channels.insert(id);
@@ -971,9 +1014,9 @@ impl AppState {
     }
 
     /// A private conversation's peer changed name. The conversation follows
-    /// them unless one with the new name already exists (then both stay as
-    /// they are, rather than merging two histories). Returns the
-    /// conversation that was renamed.
+    /// them; if one with the new name already exists, both histories and IDs
+    /// stay separate while this row follows the peer's new display name.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn rename_private(
         &mut self,
         network: NetworkId,
@@ -982,7 +1025,13 @@ impl AppState {
         to_name: &str,
     ) -> Option<ConversationId> {
         let id = self.private_id(network, from_key)?;
-        if from_key != to_key && self.private_id(network, to_key).is_some() {
+        if from_key != to_key
+            && let Some(other) = self.private_id(network, to_key)
+            && other != id
+        {
+            if let Some(position) = self.conversation_position(id) {
+                self.changed_conversation(position).name = to_name.to_owned();
+            }
             return None;
         }
         let position = self.conversation_position(id)?;
@@ -992,6 +1041,30 @@ impl AppState {
         };
         conversation.name = to_name.to_owned();
         Some(id)
+    }
+
+    /// Renames the private conversation selected by the backend adapter.
+    /// The adapter has already resolved nickname collisions, so subscribers
+    /// update this ID directly instead of choosing a route by name.
+    pub fn rename_private_id(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        to_name: &str,
+    ) -> bool {
+        let Some(position) = self.conversation_position(id) else {
+            return false;
+        };
+        if self.conversations[position].network != network
+            || !self.conversations[position].is_private()
+        {
+            return false;
+        }
+        let to_key = self.name_rule(network).fold(to_name);
+        let conversation = self.changed_conversation(position);
+        conversation.kind = ConversationKind::Private { peer_key: to_key };
+        conversation.name = to_name.to_owned();
+        true
     }
 
     /// Closes a private conversation (channels are removed with
@@ -1016,23 +1089,6 @@ impl AppState {
             self.store_channel_order(network, order);
         }
         self.drop_conversation(id);
-        // Another channel of the same folded name (configured before the
-        // server's case mapping was known) takes the index over.
-        self.channel_ids.retain(|_, channel| *channel != id);
-        self.channel_candidates
-            .retain(|(owner, _), _| *owner != network);
-        let mapping = self.name_rule(network);
-        for channel in &self.conversations {
-            if channel.network == network && channel.kind == ConversationKind::Channel {
-                self.channel_ids
-                    .entry((network, mapping.fold(&channel.name)))
-                    .or_insert(channel.id);
-                self.channel_candidates
-                    .entry((network, mapping.fold(&channel.name)))
-                    .or_default()
-                    .push((channel.id, channel.name.clone()));
-            }
-        }
         Some(network)
     }
 
@@ -1053,7 +1109,6 @@ impl AppState {
         self.attention
             .retain(|(conversation, _)| *conversation != id);
         self.active_channels.remove(&id);
-        self.joined_channel_ids.retain(|_, joined| *joined != id);
         if self.previous_channel == Some(id) {
             self.previous_channel = None;
         }
@@ -1114,26 +1169,7 @@ impl AppState {
         }
     }
 
-    /// A configured channel, added before the server has said how it
-    /// compares names. Only an identical name is the same conversation, so
-    /// names the server may keep apart are not merged; [`Self::set_name_rule`]
-    /// then decides which of them the index reaches.
-    fn ensure_configured_channel(
-        &mut self,
-        network: NetworkId,
-        name: &str,
-    ) -> Option<ConversationId> {
-        let exact = self.conversations.iter().find(|conversation| {
-            conversation.network == network
-                && conversation.kind == ConversationKind::Channel
-                && conversation.name == name
-        });
-        if let Some(conversation) = exact {
-            return Some(conversation.id);
-        }
-        self.add_conversation(network, ConversationKind::Channel, name)
-    }
-
+    #[cfg(any(test, feature = "test-support"))]
     fn ensure_channel(&mut self, network: NetworkId, name: &str) -> Option<ConversationId> {
         if let Some(id) = self.channel_id(network, name) {
             return Some(id);
@@ -1145,11 +1181,23 @@ impl AppState {
     /// conversations stay together in network order, channels before
     /// private conversations, so navigation and numbered shortcuts follow
     /// the tree.
+    #[cfg(any(test, feature = "test-support"))]
     fn add_conversation(
         &mut self,
         network: NetworkId,
         kind: ConversationKind,
         name: &str,
+    ) -> Option<ConversationId> {
+        let id = ConversationId(self.fixture_next_id);
+        self.add_conversation_with_id(network, kind, name, id)
+    }
+
+    fn add_conversation_with_id(
+        &mut self,
+        network: NetworkId,
+        kind: ConversationKind,
+        name: &str,
+        id: ConversationId,
     ) -> Option<ConversationId> {
         if !self.networks.iter().any(|server| server.id == network)
             || self
@@ -1158,21 +1206,18 @@ impl AppState {
                 .filter(|channel| channel.network == network)
                 .count()
                 >= MAX_CONVERSATIONS_PER_NETWORK
+            || self
+                .conversations
+                .iter()
+                .any(|conversation| conversation.id == id)
         {
             return None;
         }
-        let id = ConversationId(self.next_conversation_id);
-        self.next_conversation_id += 1;
-        let private = kind != ConversationKind::Channel;
-        if !private {
-            let rule = self.name_rule(network);
-            let key = (network, rule.fold(name));
-            self.channel_ids.entry(key).or_insert(id);
-            self.channel_candidates
-                .entry((network, rule.fold(name)))
-                .or_default()
-                .push((id, name.to_owned()));
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.fixture_next_id = self.fixture_next_id.max(id.0.saturating_add(1));
         }
+        let private = kind != ConversationKind::Channel;
         let index = self
             .conversations
             .iter()
@@ -1225,25 +1270,45 @@ impl AppState {
         Some(id)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn joined_channel(&mut self, network: NetworkId, name: &str) {
         if let Some(id) = self.ensure_channel(network, name) {
-            self.active_channels.insert(id);
-            if let Some(channel) = self.conversation(id) {
-                self.joined_channel_ids
-                    .insert((network, channel.name.clone()), id);
-            }
-            // A new join starts without modes until the server states them.
-            if let Some(channel) = self.conversation_mut(id) {
-                channel.mode_label = None;
-            }
+            self.joined_channel_with_id(network, id);
         }
+    }
+
+    /// Marks the adapter-resolved channel as joined without looking it up by
+    /// name again.
+    pub fn joined_channel_with_id(&mut self, network: NetworkId, id: ConversationId) -> bool {
+        if !self.conversation(id).is_some_and(|channel| {
+            channel.network == network && channel.kind == ConversationKind::Channel
+        }) {
+            return false;
+        }
+        self.active_channels.insert(id);
+        if let Some(channel) = self.conversation_mut(id) {
+            channel.mode_label = None;
+        }
+        true
     }
 
     /// Sets the mode label of a joined channel (see
     /// [`Conversation::mode_label`]). Ignored for channels that are not
     /// joined, so a late reply cannot revive a left channel's modes.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_channel_mode_label(&mut self, network: NetworkId, name: &str, label: &str) {
-        if let Some(id) = self.channel_id(network, name)
+        if let Some(id) = self.channel_id(network, name) {
+            self.set_channel_mode_label_for(network, id, label);
+        }
+    }
+
+    pub fn set_channel_mode_label_for(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        label: &str,
+    ) {
+        if self.channel_is(network, id)
             && self.active_channels.contains(&id)
             && let Some(channel) = self.conversation_mut(id)
         {
@@ -1251,28 +1316,65 @@ impl AppState {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn parted_channel(&mut self, network: NetworkId, name: &str) -> Option<ConversationId> {
-        let id = self.joined_channel_id(network, name);
+        let rule = self.name_rule(network);
+        // A CASEMAPPING change can make multiple rows share an index key.
+        // Resolve only among joined rows so an exact but unjoined row cannot
+        // shadow the channel the server actually removed us from.
+        let joined = self.conversations.iter().filter(|conversation| {
+            conversation.network == network
+                && conversation.kind == ConversationKind::Channel
+                && self.active_channels.contains(&conversation.id)
+                && rule.same(&conversation.name, name)
+        });
+        let exact = joined
+            .clone()
+            .find(|conversation| conversation.name == name);
+        let id = exact.map(|conversation| conversation.id).or_else(|| {
+            let mut joined = joined;
+            let first = joined.next()?;
+            joined.next().is_none().then_some(first.id)
+        });
         if let Some(id) = id {
-            self.active_channels.remove(&id);
-            self.joined_channel_ids.retain(|_, joined| *joined != id);
-            // A page asked for while joined is not accepted after leaving,
-            // and a channel left on purpose has nothing to recover.
-            self.remove_older_history(network, id);
-            self.resume_points.remove(&id);
-            if let Some(channel) = self.conversation_mut(id) {
-                if !channel.members.is_empty() {
-                    channel.members.clear();
-                    channel.members_revision = channel.members_revision.wrapping_add(1);
-                }
-                channel.mode_label = None;
-            }
+            self.parted_channel_for(network, id);
         }
         id
     }
 
+    pub fn parted_channel_for(&mut self, network: NetworkId, id: ConversationId) -> bool {
+        if !self.channel_is(network, id) || !self.active_channels.contains(&id) {
+            return false;
+        }
+        self.active_channels.remove(&id);
+        // A page asked for while joined is not accepted after leaving,
+        // and a channel left on purpose has nothing to recover.
+        self.remove_older_history(network, id);
+        self.resume_points.remove(&id);
+        if let Some(channel) = self.conversation_mut(id) {
+            if !channel.members.is_empty() {
+                channel.members.clear();
+                channel.members_revision = channel.members_revision.wrapping_add(1);
+            }
+            channel.mode_label = None;
+        }
+        true
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_members(&mut self, network: NetworkId, name: &str, members: Vec<Member>) {
-        if let Some(id) = self.joined_channel_id(network, name)
+        if let Some(id) = self.channel_id(network, name) {
+            self.set_members_for(network, id, members);
+        }
+    }
+
+    pub fn set_members_for(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        members: Vec<Member>,
+    ) {
+        if self.channel_is(network, id)
             && let Some(channel) = self.conversation_mut(id)
         {
             let members = sorted_members(members);
@@ -1283,10 +1385,8 @@ impl AppState {
         }
     }
 
-    /// Another user joined the channel with no role. A member already listed
-    /// stays as it is.
-    pub fn member_joined(&mut self, network: NetworkId, name: &str, nickname: &str) {
-        self.change_members(network, name, |members| {
+    pub fn member_joined_for(&mut self, network: NetworkId, id: ConversationId, nickname: &str) {
+        self.change_members_for(network, id, |members| {
             if member_position(members, nickname).is_none() {
                 insert_member(members, Member::plain(nickname));
                 true
@@ -1296,9 +1396,8 @@ impl AppState {
         });
     }
 
-    /// A member left the channel (PART, KICK or QUIT).
-    pub fn member_left(&mut self, network: NetworkId, name: &str, nickname: &str) {
-        self.change_members(network, name, |members| {
+    pub fn member_left_for(&mut self, network: NetworkId, id: ConversationId, nickname: &str) {
+        self.change_members_for(network, id, |members| {
             if let Some(position) = member_position(members, nickname) {
                 members.remove(position);
                 true
@@ -1308,12 +1407,16 @@ impl AppState {
         });
     }
 
-    /// A member changed nickname; the role is kept.
-    pub fn member_renamed(&mut self, network: NetworkId, name: &str, from: &str, to: &str) {
-        self.change_members(network, name, |members| {
+    pub fn member_renamed_for(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        from: &str,
+        to: &str,
+    ) {
+        self.change_members_for(network, id, |members| {
             if let Some(position) = member_position(members, from) {
                 let mut member = members.remove(position);
-                // A stale entry already called `to` is replaced.
                 if let Some(stale) = member_position(members, to) {
                     members.remove(stale);
                 }
@@ -1326,9 +1429,8 @@ impl AppState {
         });
     }
 
-    /// A listed member's role is now that of `member`.
-    pub fn member_role(&mut self, network: NetworkId, name: &str, member: Member) {
-        self.change_members(network, name, |members| {
+    pub fn member_role_for(&mut self, network: NetworkId, id: ConversationId, member: Member) {
+        self.change_members_for(network, id, |members| {
             if let Some(position) = member_position(members, &member.nickname) {
                 if members[position] == member {
                     return false;
@@ -1342,13 +1444,13 @@ impl AppState {
         });
     }
 
-    fn change_members(
+    fn change_members_for(
         &mut self,
         network: NetworkId,
-        name: &str,
+        id: ConversationId,
         change: impl FnOnce(&mut Vec<Member>) -> bool,
     ) {
-        if let Some(id) = self.joined_channel_id(network, name)
+        if self.channel_is(network, id)
             && let Some(channel) = self.conversation_mut(id)
             && change(&mut channel.members)
         {
@@ -1356,8 +1458,42 @@ impl AppState {
         }
     }
 
+    /// Another user joined the channel with no role. A member already listed
+    /// stays as it is.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn member_joined(&mut self, network: NetworkId, name: &str, nickname: &str) {
+        if let Some(id) = self.channel_id(network, name) {
+            self.member_joined_for(network, id, nickname);
+        }
+    }
+
+    /// A member left the channel (PART, KICK or QUIT).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn member_left(&mut self, network: NetworkId, name: &str, nickname: &str) {
+        if let Some(id) = self.channel_id(network, name) {
+            self.member_left_for(network, id, nickname);
+        }
+    }
+
+    /// A member changed nickname; the role is kept.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn member_renamed(&mut self, network: NetworkId, name: &str, from: &str, to: &str) {
+        if let Some(id) = self.channel_id(network, name) {
+            self.member_renamed_for(network, id, from, to);
+        }
+    }
+
+    /// A listed member's role is now that of `member`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn member_role(&mut self, network: NetworkId, name: &str, member: Member) {
+        if let Some(id) = self.channel_id(network, name) {
+            self.member_role_for(network, id, member);
+        }
+    }
+
     /// Sets the topic of a joined channel (empty clears it). Topics of
     /// channels not in the tree are ignored.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_topic(&mut self, network: NetworkId, name: &str, topic: &str) {
         if let Some(id) = self.channel_id(network, name)
             && let Some(channel) = self.conversation_mut(id)
@@ -1366,6 +1502,15 @@ impl AppState {
         }
     }
 
+    pub fn set_topic_for(&mut self, network: NetworkId, id: ConversationId, topic: &str) {
+        if self.channel_is(network, id)
+            && let Some(channel) = self.conversation_mut(id)
+        {
+            channel.topic = display::neutralize_bidi(topic).into_owned();
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn append_channel_message(
         &mut self,
         network: NetworkId,
@@ -1390,6 +1535,7 @@ impl AppState {
     /// arrival. Returns `false` when nothing was added because the
     /// conversation already has the message (see
     /// [`timeline::DuplicateFilter`]).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn append_channel_message_at(
         &mut self,
         network: NetworkId,
@@ -1425,10 +1571,12 @@ impl AppState {
         true
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn append_channel_activity(&mut self, network: NetworkId, name: &str, text: String) {
         self.append_channel_activity_at(network, name, text, MessageMeta::live());
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn append_channel_activity_at(
         &mut self,
         network: NetworkId,
@@ -1443,6 +1591,7 @@ impl AppState {
 
     /// Like [`AppState::append_channel_activity_at`], but the line is
     /// emphasized (a kick, a refused join).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn append_channel_alert_at(
         &mut self,
         network: NetworkId,
@@ -1458,6 +1607,7 @@ impl AppState {
     /// Like [`AppState::append_channel_alert_at`], but opens the channel's
     /// conversation first when it is missing, for a refusal of a join this
     /// client asked for (within the conversation limit).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn append_requested_join_alert_at(
         &mut self,
         network: NetworkId,
@@ -1467,6 +1617,20 @@ impl AppState {
     ) {
         if self.ensure_channel(network, name).is_some() {
             self.append_channel_alert_at(network, name, text, meta);
+        }
+    }
+
+    /// Appends a refused-join alert to the channel ID resolved by the IRC
+    /// adapter, creating no row and performing no name lookup.
+    pub fn append_requested_join_alert_for(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        text: String,
+        meta: MessageMeta,
+    ) {
+        if self.channel_is(network, id) {
+            self.append_to_conversation(id, new_message(String::new(), text, Line::Alert, meta));
         }
     }
 
@@ -1732,19 +1896,27 @@ impl AppState {
 
     /// The missed lines of a channel cut off by a disconnect were asked for
     /// ([`AppState::history_resume`]). The resume point stays until the
-    /// reply ends. Like [`AppState::history_requested`], the reply is
+    /// reply ends. Like [`AppState::history_requested_for`], the reply is
     /// appended when it is processed.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn history_resumed(&mut self, network: NetworkId, name: &str) {
         let Some(id) = self.channel_id(network, name) else {
             return;
         };
-        self.pending_history.insert(id, Vec::new());
+        self.history_resumed_for(id);
+    }
+
+    /// Starts reconnect recovery for a resolved channel. Unlike a regular
+    /// history request, this preserves the original resume point.
+    pub fn history_resumed_for(&mut self, id: ConversationId) {
+        self.pending_history.entry(id).or_default();
     }
 
     /// History was requested for a channel: its reply is expected, and is
     /// appended at the end of the log when it ends. A channel cut off by a
     /// disconnect that asks for its latest lines instead of what it missed
     /// gives up recovering.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn history_requested(&mut self, network: NetworkId, name: &str) {
         let Some(id) = self.channel_id(network, name) else {
             return;
@@ -1752,20 +1924,20 @@ impl AppState {
         self.history_requested_for(id);
     }
 
-    /// [`AppState::history_requested`] for any conversation, such as a
-    /// private one found by the source's target discovery.
+    /// Starts a history request for the conversation chosen by the adapter.
     pub fn history_requested_for(&mut self, id: ConversationId) {
         self.resume_points.remove(&id);
         self.pending_history.insert(id, Vec::new());
     }
 
-    /// Adds the reply to [`AppState::history_requested`] at the end of the
+    /// Adds the reply to [`AppState::history_requested_for`] at the end of the
     /// log, oldest first, when it is processed. Lines the conversation
     /// already has (playback, or live lines that the reply repeats) are
     /// skipped by the duplicate filter, and nothing is marked unread or
     /// highlighted. A reply without a pending request (a reset, a
     /// disconnect, another connection) changes nothing. Returns how many
     /// lines were added.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn insert_channel_history(
         &mut self,
         network: NetworkId,
@@ -1779,6 +1951,7 @@ impl AppState {
     /// channel cut off by a disconnect when the reply is for its cut.
     /// `gap_note` (an activity line) goes first, where the reply says lines
     /// may be missing: a recovery that reached its limit.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn insert_resumed_history(
         &mut self,
         network: NetworkId,
@@ -1792,9 +1965,8 @@ impl AppState {
         self.insert_history_for(id, lines, gap_note)
     }
 
-    /// [`AppState::insert_resumed_history`] for any conversation: the whole
-    /// reply at once, as [`AppState::push_history_line`] for each line and
-    /// [`AppState::finish_history_for`].
+    /// Applies a complete history reply to the given ID, equivalent to
+    /// [`AppState::push_history_line`] followed by [`AppState::finish_history_for`].
     pub fn insert_history_for(
         &mut self,
         id: ConversationId,
@@ -1810,7 +1982,7 @@ impl AppState {
         self.finish_history_for(id, gap_note)
     }
 
-    /// One line of the reply to [`AppState::history_requested`] arrived: it
+    /// One line of the reply to [`AppState::history_requested_for`] arrived: it
     /// is held until the reply ends (see [`AppState::finish_history_for`]).
     /// A line without a pending request (a reset, a disconnect, another
     /// connection) changes nothing. Returns whether the line was taken.
@@ -1823,7 +1995,7 @@ impl AppState {
         true
     }
 
-    /// The reply to [`AppState::history_requested`] ended (also when it
+    /// The reply to [`AppState::history_requested_for`] ended (also when it
     /// failed or timed out): `gap_note` (an activity line) is appended where
     /// the reply says lines may be missing, then the lines it brought, in
     /// server-time order among themselves, each through the conversation's
@@ -2197,7 +2369,7 @@ impl AppState {
     }
 
     /// Records a name's CTCP AVATAR picture (`None`: it has none). Unlike
-    /// [`State::set_avatar`] it is not tied to an occupancy of the name; see
+    /// [`Self::set_avatar`] it is not tied to an occupancy of the name; see
     /// [`avatars`].
     pub fn set_peer_avatar(&mut self, network: NetworkId, key: &str, avatar: Option<&str>) {
         self.avatars.set_peer(network, key, avatar);
@@ -2278,6 +2450,7 @@ impl AppState {
     }
 
     /// Marks a channel that is not selected until the user opens it.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn mark_highlighted(&mut self, network: NetworkId, name: &str) {
         if let Some(id) = self.channel_id(network, name)
             && self.selected != Selection::Channel(id)
