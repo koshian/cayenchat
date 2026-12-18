@@ -105,16 +105,16 @@ fn rosters_around_a_case_mapping_change_update_both_conversations(cx: &mut TestA
     };
     let events = || {
         vec![
-            names("#foo{1}", "before"),
+            names("#foo[1]", "before"),
             Event::Connection(cayenchat_irc_core::ConnectionEvent::NameRule(
                 CaseMapping::Rfc1459.rule(),
             )),
             names("#foo{1}", "after"),
         ]
     };
-    // As ASCII the two names are different conversations, so the first
-    // roster must not be dropped in favour of the last. Applying the
-    // events one batch at a time is the reference.
+    // The first roster is for the exact square spelling before folding, and
+    // the second is for the curly channel after the server changes folding.
+    // Applying the events one batch at a time is the reference.
     let (separate, cx) = cx.add_window_view(|window, cx| {
         ChatWindow::with_settings(settings.clone(), None, window, cx)
     });
@@ -359,6 +359,7 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
         let menu = crate::member_list::MemberMenu {
             position: row(1),
             network: NetworkId(1),
+            conversation: chat.state.channel_id(NetworkId(1), "#a").unwrap(),
             nickname: "alice".into(),
             channel: "#a".into(),
             private: false,
@@ -3219,7 +3220,6 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
             position: gpui::point(gpui::px(0.), gpui::px(0.)),
             network: one,
             conversation: new_bob,
-            channel: "bob".into(),
             joined: true,
             private: true,
             grouped: false,

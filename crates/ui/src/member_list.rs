@@ -19,6 +19,7 @@ use member_selection::{Click, MemberSelection, Participants};
 pub(crate) struct MemberMenu {
     pub(crate) position: Point<Pixels>,
     pub(crate) network: NetworkId,
+    pub(crate) conversation: ConversationId,
     pub(crate) nickname: String,
     pub(crate) channel: String,
     /// The menu is about the peer of a private conversation: no channel
@@ -482,6 +483,7 @@ impl ChatWindow {
                 position.y.min((viewport.height - px(220.)).max(px(0.))),
             ),
             network,
+            conversation,
             nickname,
             channel: name,
             private,
@@ -518,6 +520,26 @@ impl ChatWindow {
             cx.notify();
             return;
         }
+        let command = match command {
+            MemberCommand::GiveOp { .. } => self
+                .conversation_ids
+                .send_channel_name(menu.network, menu.conversation)
+                .map(|channel| MemberCommand::GiveOp {
+                    channel: channel.to_owned(),
+                }),
+            MemberCommand::Deop { .. } => self
+                .conversation_ids
+                .send_channel_name(menu.network, menu.conversation)
+                .map(|channel| MemberCommand::Deop {
+                    channel: channel.to_owned(),
+                }),
+            command => Some(command),
+        };
+        let Some(command) = command else {
+            self.report_sent(menu.network, Err(self.i18n.text(Key::WaitJoin)), cx);
+            cx.notify();
+            return;
+        };
         let result = self
             .registered_connection(menu.network)
             .and_then(|connection| connection.send_member_command(&menu.nickname, command.clone()));
@@ -530,9 +552,7 @@ impl ChatWindow {
     /// left and someone else taken the nickname; the choice is trimmed with
     /// every roster, so a newcomer is not among the chosen.
     pub(crate) fn menu_group_now(&self, menu: &MemberMenu, cx: &App) -> Vec<String> {
-        let Some(id) = self.state.channel_id(menu.network, &menu.channel) else {
-            return Vec::new();
-        };
+        let id = menu.conversation;
         let Some(conversation) = self.state.conversation(id) else {
             return Vec::new();
         };
@@ -571,8 +591,13 @@ impl ChatWindow {
         // Nobody left to act on: nothing is sent.
         if !group.is_empty() {
             let result = self
-                .registered_connection(menu.network)
-                .and_then(|connection| connection.send_member_modes(&menu.channel, mode, &group));
+                .conversation_ids
+                .send_channel_name(menu.network, menu.conversation)
+                .ok_or_else(|| self.i18n.text(Key::WaitJoin))
+                .and_then(|channel| {
+                    self.registered_connection(menu.network)
+                        .and_then(|connection| connection.send_member_modes(channel, mode, &group))
+                });
             self.report_sent(menu.network, result, cx);
         }
         cx.notify();
@@ -584,7 +609,13 @@ impl ChatWindow {
         let Some(conversation) = self.state.selected_channel() else {
             return false;
         };
-        conversation.is_private() || self.member_list.read(cx).selection.count(conversation.id) == 1
+        if conversation.is_private() {
+            self.conversation_ids
+                .peer_name(conversation.network, conversation.id)
+                .is_some()
+        } else {
+            self.member_list.read(cx).selection.count(conversation.id) == 1
+        }
     }
 
     /// Whom the toolbar's WHOIS asks about: the peer of a private
@@ -592,7 +623,10 @@ impl ChatWindow {
     pub(crate) fn whois_target(&self, cx: &App) -> Option<String> {
         let conversation = self.state.selected_channel()?;
         if conversation.is_private() {
-            return Some(conversation.name.clone());
+            return self
+                .conversation_ids
+                .peer_name(conversation.network, conversation.id)
+                .map(str::to_owned);
         }
         let mut chosen = self.member_list.read(cx).selection.nicknames(
             self.state.name_rule(conversation.network),

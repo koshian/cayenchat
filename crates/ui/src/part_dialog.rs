@@ -84,11 +84,14 @@ impl ChatWindow {
         if self.state.is_active_channel(id) {
             if self.confirm_channel_dblclick_part {
                 self.open_part_prompt(id, window, cx);
-            } else if let Err(error) = self.send_part(network, &name, None) {
+            } else if let Err(error) = self.send_part_for(network, id, None) {
                 self.raise_error(Some(network), error, notices::Origin::User, cx);
             }
         } else if !self.state.join_expected(network, &name) {
-            self.join_or_part(network, &name, true, cx);
+            let result = self.join_channel_id(network, id, cx);
+            if let Err(error) = result {
+                self.raise_error(Some(network), error, notices::Origin::User, cx);
+            }
         }
     }
 
@@ -108,7 +111,12 @@ impl ChatWindow {
         let Some(conversation) = self.state.conversation(id) else {
             return;
         };
-        let (network, channel) = (conversation.network, conversation.name.clone());
+        let network = conversation.network;
+        let channel = self
+            .conversation_ids
+            .send_channel_name(network, id)
+            .unwrap_or(&conversation.name)
+            .to_owned();
         let server = self
             .state
             .networks()
@@ -169,7 +177,7 @@ impl ChatWindow {
         if prompt.input.read(cx).is_composing() {
             return;
         }
-        let (network, id, channel) = (prompt.network, prompt.conversation, prompt.channel.clone());
+        let (network, id) = (prompt.network, prompt.conversation);
         let reason = prompt.input.read(cx).text().trim().to_owned();
         // The channel may have been left or the server lost while it was open.
         if !self.state.is_active_channel(id) {
@@ -177,11 +185,7 @@ impl ChatWindow {
             return;
         }
         let dont_ask = prompt.dont_ask;
-        match self.send_part(
-            network,
-            &channel,
-            (!reason.is_empty()).then_some(reason.as_str()),
-        ) {
+        match self.send_part_for(network, id, (!reason.is_empty()).then_some(reason.as_str())) {
             Ok(()) => {
                 self.prompt_feedback = None;
                 self.close_part_prompt(window, cx);
@@ -221,6 +225,20 @@ impl ChatWindow {
             session.pending_parts.insert(folded, Instant::now());
         }
         Ok(())
+    }
+
+    pub(crate) fn send_part_for(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        reason: Option<&str>,
+    ) -> Result<(), String> {
+        let channel = self
+            .conversation_ids
+            .send_channel_name(network, id)
+            .ok_or_else(|| self.i18n.text(Key::WaitJoin))?
+            .to_owned();
+        self.send_part(network, &channel, reason)
     }
 
     pub(crate) fn toggle_part_dont_ask(&mut self, cx: &mut Context<Self>) {

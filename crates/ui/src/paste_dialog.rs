@@ -161,11 +161,18 @@ impl ChatWindow {
                 _ => None,
             })
             .map(|conversation| {
-                (
-                    conversation.id,
-                    conversation.network,
-                    conversation.name.clone(),
-                )
+                // What the confirmed send goes to: the joined spelling of
+                // this row, not the registered name another row may share.
+                let name = if conversation.is_private() {
+                    conversation.name.clone()
+                } else {
+                    self.channel_tree_name(
+                        conversation.network,
+                        conversation.id,
+                        &conversation.name,
+                    )
+                };
+                (conversation.id, conversation.network, name)
             });
         let lines = split_lines(text);
         let Some((id, network, name)) =
@@ -327,7 +334,23 @@ impl ChatWindow {
             self.close_paste_prompt(window, cx);
             return;
         };
-        let (name, private) = (conversation.name.clone(), conversation.is_private());
+        let private = conversation.is_private();
+        let name = if private {
+            self.conversation_ids
+                .peer_name(network, id)
+                .map(str::to_owned)
+        } else {
+            self.conversation_ids
+                .send_channel_name(network, id)
+                .map(str::to_owned)
+        };
+        let Some(name) = name else {
+            if let Some(prompt) = self.paste_prompt.as_mut() {
+                prompt.error = Some(self.i18n.text(Key::SelectChannel));
+            }
+            cx.notify();
+            return;
+        };
         let result = self.registered_connection(network).and_then(|connection| {
             if !self.state.is_active_channel(id) {
                 Err(self.i18n.text(Key::WaitJoin))

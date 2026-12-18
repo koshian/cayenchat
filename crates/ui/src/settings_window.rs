@@ -4168,7 +4168,7 @@ impl SettingsWindow {
         // (which also shows its changes). It saves by itself.
         let _ = self.owner.update(cx, |owner, window, cx| {
             let (mapping, _) = owner.channel_settings_context(&profile_id);
-            owner.open_channel_settings_window(&profile_id, &name, mapping, window, cx);
+            owner.open_channel_settings_window(&profile_id, &name, mapping, None, window, cx);
         });
     }
 
@@ -5821,7 +5821,7 @@ mod escape_tests {
                 let id = profile.id.clone();
                 let look = cayenchat_storage::ChannelLook::default();
                 chat.apply_channel_settings(
-                    &id, channel, mapping, &base, choices, look, window, cx,
+                    &id, channel, mapping, None, &base, choices, look, window, cx,
                 )
                 .unwrap();
             })
