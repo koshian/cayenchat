@@ -56,8 +56,9 @@ fn drain_replica(
     id: cayenchat_app::stream::SubscriptionId,
     replica: &mut Replica,
 ) {
-    for item in state.poll_subscription(id, usize::MAX) {
-        replica.feed(id, item);
+    match state.poll_subscription(id, usize::MAX) {
+        Some(items) => items.into_iter().for_each(|item| replica.feed(id, item)),
+        None => replica.ended(id),
     }
 }
 

@@ -2149,8 +2149,7 @@ impl AppState {
     ) {
         let sequence = message.sequence;
         let messages = &mut self.changed_conversation(position).messages;
-        let at = messages.partition_point(|other| other.sequence < sequence);
-        messages.insert(at, message);
+        replace_lines(messages, sequence, sequence, [message]);
         let trimmed = trim_retained(messages);
         if attention {
             self.note_attention_at(id, sequence);
@@ -2177,9 +2176,7 @@ impl AppState {
         note: Option<Message>,
     ) -> usize {
         let messages = &mut self.conversations[position].messages;
-        let low = messages.partition_point(|message| message.sequence < first);
-        let high = messages.partition_point(|message| message.sequence < end);
-        let arrived: Vec<Message> = messages.drain(low..high).collect();
+        let arrived = replace_lines(messages, first, end, []);
         let order = server_time_order(arrived.iter().map(|message| message.timestamp));
         let shift = usize::from(note.is_some());
         let reordered = shift == 1 || order.iter().enumerate().any(|(at, &from)| at != from);
@@ -2220,9 +2217,12 @@ impl AppState {
             }
             self.changed_conversation(position);
         }
-        self.conversations[position]
-            .messages
-            .splice(low..low, block);
+        replace_lines(
+            &mut self.conversations[position].messages,
+            first,
+            first,
+            block,
+        );
         added
     }
 
@@ -2862,17 +2862,43 @@ fn new_message(sender: String, text: String, line: Line, meta: MessageMeta) -> M
 
 /// Whether the log dropped old lines.
 fn push_bounded(messages: &mut Vec<Message>, message: Message) -> bool {
-    messages.push(message);
+    let sequence = message.sequence;
+    replace_lines(messages, sequence, sequence, [message]);
     trim_retained(messages)
 }
 
 /// Whether lines were dropped.
 fn trim_retained(messages: &mut Vec<Message>) -> bool {
-    let trimmed = messages.len() > MAX_RETAINED;
-    while messages.len() > MAX_RETAINED {
-        messages.drain(..1_000);
-    }
-    trimmed
+    let Some(excess) = messages.len().checked_sub(MAX_RETAINED).filter(|n| *n > 0) else {
+        return false;
+    };
+    // The oldest lines go in blocks of 1,000, so a full log trims rarely.
+    let dropped = excess.div_ceil(1_000) * 1_000;
+    let before = messages[dropped.min(messages.len() - 1)].sequence;
+    drop_lines_before(messages, before);
+    true
+}
+
+/// Replaces the retained lines with sequence in `from..to` (none, for an
+/// insertion) by `lines`, which must be in sequence order, and returns the
+/// replaced ones. The state and every subscriber's copy of the log use this
+/// one rule (as [`apply_member_change`] is for members).
+pub(crate) fn replace_lines(
+    messages: &mut Vec<Message>,
+    from: u64,
+    to: u64,
+    lines: impl IntoIterator<Item = Message>,
+) -> Vec<Message> {
+    let low = messages.partition_point(|line| line.sequence < from);
+    let high = messages.partition_point(|line| line.sequence < to);
+    messages.splice(low..high, lines).collect()
+}
+
+/// Drops the retained lines with a sequence below `before`: the log's one
+/// way of forgetting its oldest lines, for the state and subscribers alike.
+pub(crate) fn drop_lines_before(messages: &mut Vec<Message>, before: u64) {
+    let cut = messages.partition_point(|line| line.sequence < before);
+    messages.drain(..cut);
 }
 
 /// Name rules for tests, shaped like the ones the IRC adapter passes.

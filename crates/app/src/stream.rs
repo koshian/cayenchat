@@ -18,9 +18,15 @@
 //! topic, members and the retained lines. Diagnostics, server logs, accounts
 //! and avatars are the host's own and never enter it.
 //!
-//! A subscriber that does not keep up is cut off (it gets [`Item::Lagged`]
-//! and its queue is freed) and syncs again with a new subscription. A
+//! A subscriber that does not keep up is cut off: its queue is freed at
+//! once and [`AppState::poll_subscription`](crate::AppState::poll_subscription)
+//! says the subscription is over (`None`), as it does for one that was
+//! closed. The consumer then syncs again with a new subscription. A
 //! [`Replica`] is the subscriber side: the same code for any consumer.
+//!
+//! The rules that change the shared values (the member list, the retained
+//! lines) are single functions in [`crate`]; the state and every replica
+//! call them, so the copies cannot drift.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
@@ -59,9 +65,10 @@ pub struct Scope {
     pub detail: Vec<ConversationId>,
     /// Newest lines per detail conversation (at most [`MAX_SYNC_LINES`]).
     pub lines: usize,
-    /// Last line retained by a previous replica for each conversation, or 0
-    /// (no line has that sequence) for one it held with no lines. The host
-    /// compares these cursors with its retained logs during resync.
+    /// Where a previous replica's lines of each conversation ended: its last
+    /// line, else the last line it was told it left out, else 0 (it held a
+    /// conversation that had no lines). The host compares these cursors with
+    /// its retained logs during resync ([`Replica::resume_points`]).
     pub resume_after: HashMap<ConversationId, u64>,
 }
 
@@ -100,11 +107,12 @@ pub enum Value {
         members: Vec<Member>,
     },
     /// The newest retained lines of a conversation that is in the detail
-    /// scope; `omitted_before` says older retained lines are not included.
+    /// scope. `omitted_before` is the sequence of the newest older retained
+    /// line that is not included, if there is one.
     Lines {
         conversation: ConversationId,
         lines: Vec<Message>,
-        omitted_before: bool,
+        omitted_before: Option<u64>,
         history_gap: bool,
     },
 }
@@ -158,9 +166,6 @@ pub enum Item {
     Value(Value),
     SyncEnd(Omitted),
     Change(Change),
-    /// The subscriber fell behind and was cut off; nothing follows. It
-    /// syncs again with a new subscription.
-    Lagged,
 }
 
 impl Value {
@@ -282,7 +287,6 @@ struct Subscriber {
     /// Counted changes and followed values (not the sync) in `queue`.
     queued_items: usize,
     bytes: usize,
-    cut: bool,
     /// Its sync left conversations out, so it already knows its list is
     /// not complete.
     incomplete: bool,
@@ -308,32 +312,13 @@ impl Hub {
     }
 
     pub(crate) fn is_full(&self) -> bool {
-        self.subscribers
-            .values()
-            .filter(|subscriber| !subscriber.cut)
-            .count()
-            >= MAX_SUBSCRIPTIONS
+        self.subscribers.len() >= MAX_SUBSCRIPTIONS
     }
 
     pub(crate) fn has_detail(&self, conversation: ConversationId) -> bool {
         self.subscribers
             .values()
-            .any(|subscriber| !subscriber.cut && subscriber.detail.contains(&conversation))
-    }
-
-    fn cut_off(subscriber: &mut Subscriber) {
-        subscriber.networks = HashSet::new();
-        subscriber.conversations = HashSet::new();
-        subscriber.detail = HashSet::new();
-        subscriber.queue.clear();
-        subscriber.queue.push_back(Queued {
-            item: Item::Lagged,
-            bytes: 0,
-            counted: false,
-        });
-        subscriber.queued_items = 0;
-        subscriber.bytes = 0;
-        subscriber.cut = true;
+            .any(|subscriber| subscriber.detail.contains(&conversation))
     }
 
     /// The ID the next subscription will have.
@@ -368,27 +353,10 @@ impl Hub {
                     .collect(),
                 queued_items: 0,
                 bytes: 0,
-                cut: false,
                 incomplete,
             },
         );
         self.next += 1;
-        self.prune_cut();
-    }
-
-    /// A cut-off subscription stays, holding only its [`Item::Lagged`], until
-    /// that is taken. At most [`MAX_SUBSCRIPTIONS`] wait for this; the oldest
-    /// of more is dropped (its consumer is not reading).
-    fn prune_cut(&mut self) {
-        let cut: Vec<_> = self
-            .subscribers
-            .iter()
-            .filter(|(_, subscriber)| subscriber.cut)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in &cut[..cut.len().saturating_sub(MAX_SUBSCRIPTIONS)] {
-            self.subscribers.remove(id);
-        }
     }
 
     pub(crate) fn publish(&mut self, change: Change) {
@@ -407,24 +375,21 @@ impl Hub {
             Change::ConversationAdded(info) => Some(info.network),
             _ => None,
         };
-        let mut cut = false;
-        for subscriber in self.subscribers.values_mut() {
-            if subscriber.cut || detail.is_some_and(|id| !subscriber.detail.contains(&id)) {
-                continue;
+        // A subscriber that cannot be given the change is dropped, queue and
+        // all: its next poll says it ended and it syncs again.
+        self.subscribers.retain(|_, subscriber| {
+            if detail.is_some_and(|id| !subscriber.detail.contains(&id)) {
+                return true;
             }
             if let Some(id) = conversation {
                 let added = matches!(&change, Change::ConversationAdded(_));
                 if added && subscriber.conversations.len() >= MAX_SYNC_CONVERSATIONS {
-                    if !subscriber.incomplete {
-                        // Its list was complete and no longer can be: it
-                        // syncs again and learns what was left out.
-                        Self::cut_off(subscriber);
-                        cut = true;
-                    }
-                    continue;
+                    // A list that was complete no longer can be: it syncs
+                    // again and learns what was left out.
+                    return subscriber.incomplete;
                 }
                 if !added && !subscriber.conversations.contains(&id) {
-                    continue;
+                    return true;
                 }
             }
             if let Some(id) = network {
@@ -434,16 +399,13 @@ impl Hub {
                     || matches!(&change, Change::NetworkRemoved(_)) && !known
                     || matches!(&change, Change::ConversationAdded(_)) && !known
                 {
-                    continue;
+                    return true;
                 }
             }
             if subscriber.queued_items >= MAX_QUEUED_CHANGES
                 || subscriber.bytes.saturating_add(cost) > MAX_QUEUED_BYTES
             {
-                // Free what it held; it must sync again.
-                Self::cut_off(subscriber);
-                cut = true;
-                continue;
+                return false;
             }
             subscriber.queued_items += 1;
             subscriber.bytes += cost;
@@ -468,18 +430,16 @@ impl Hub {
             if let Change::NetworkRemoved(id) = &change {
                 subscriber.networks.remove(id);
             }
-        }
-        if cut {
-            self.prune_cut();
-        }
+            true
+        });
     }
 
-    /// Takes up to `limit` waiting items. A cut-off subscription is closed
-    /// once its [`Item::Lagged`] was taken; an ID not open gives nothing.
-    pub(crate) fn take(&mut self, id: SubscriptionId, limit: usize) -> Vec<Item> {
-        let Some(subscriber) = self.subscribers.get_mut(&id) else {
-            return Vec::new();
-        };
+    /// Takes up to `limit` waiting items. `None` when the subscription is
+    /// over (cut off for being slow, closed, or never opened): IDs are never
+    /// reused, so no record of it is needed. `Some` of nothing is a live
+    /// subscription with no news.
+    pub(crate) fn take(&mut self, id: SubscriptionId, limit: usize) -> Option<Vec<Item>> {
+        let subscriber = self.subscribers.get_mut(&id)?;
         let count = limit.min(subscriber.queue.len());
         let items: Vec<Queued> = subscriber.queue.drain(..count).collect();
         for queued in &items {
@@ -488,10 +448,7 @@ impl Hub {
             }
             subscriber.bytes = subscriber.bytes.saturating_sub(queued.bytes);
         }
-        if subscriber.cut && subscriber.queue.is_empty() {
-            self.subscribers.remove(&id);
-        }
-        items.into_iter().map(|queued| queued.item).collect()
+        Some(items.into_iter().map(|queued| queued.item).collect())
     }
 
     pub(crate) fn close(&mut self, id: SubscriptionId) {
@@ -500,7 +457,8 @@ impl Hub {
 
     /// Adds `conversation` to what `id` follows and queues its current
     /// `values`: after what is waiting, before any later change. Whether it
-    /// was added (`id` open, not cut off, room for another conversation).
+    /// was added (`id` open, room for another conversation). One that no
+    /// longer fits its queue is dropped like any slow subscriber.
     pub(crate) fn follow(
         &mut self,
         id: SubscriptionId,
@@ -510,9 +468,8 @@ impl Hub {
         let Some(subscriber) = self.subscribers.get_mut(&id) else {
             return false;
         };
-        if subscriber.cut
-            || (subscriber.detail.len() >= MAX_DETAIL_CONVERSATIONS
-                && !subscriber.detail.contains(&conversation))
+        if subscriber.detail.len() >= MAX_DETAIL_CONVERSATIONS
+            && !subscriber.detail.contains(&conversation)
         {
             return false;
         }
@@ -547,15 +504,11 @@ impl Hub {
                 _ => true,
             })
             .collect();
-        if subscriber.queued_items.saturating_add(values.len()) > MAX_QUEUED_CHANGES {
-            Self::cut_off(subscriber);
-            self.prune_cut();
-            return false;
-        }
         let cost: usize = values.iter().map(Value::cost).sum();
-        if subscriber.bytes.saturating_add(cost) > MAX_QUEUED_BYTES {
-            Self::cut_off(subscriber);
-            self.prune_cut();
+        if subscriber.queued_items.saturating_add(values.len()) > MAX_QUEUED_CHANGES
+            || subscriber.bytes.saturating_add(cost) > MAX_QUEUED_BYTES
+        {
+            self.subscribers.remove(&id);
             return false;
         }
         if add_conversation {
@@ -651,7 +604,7 @@ struct Followed {
     /// `None` while the conversation is not in the detail scope.
     members: Option<Vec<Member>>,
     lines: Option<Vec<Message>>,
-    omitted_before: bool,
+    omitted_before: Option<u64>,
     history_gap: bool,
 }
 
@@ -688,7 +641,7 @@ impl Held {
                         info,
                         members: None,
                         lines: None,
-                        omitted_before: false,
+                        omitted_before: None,
                         history_gap: false,
                     });
             }
@@ -751,20 +704,19 @@ impl Held {
                     .get_mut(&conversation)
                     .and_then(|held| held.lines.as_mut())
                 {
-                    let low = held.partition_point(|line| line.sequence < from);
-                    let high = held.partition_point(|line| line.sequence < to);
-                    held.splice(low..high, lines);
+                    crate::replace_lines(held, from, to, lines);
                 }
             }
             Change::Trimmed {
                 conversation,
                 before,
             } => {
-                if let Some(held) = self.conversations.get_mut(&conversation)
-                    && let Some(lines) = held.lines.as_mut()
+                if let Some(held) = self
+                    .conversations
+                    .get_mut(&conversation)
+                    .and_then(|held| held.lines.as_mut())
                 {
-                    let cut = lines.partition_point(|line| line.sequence < before);
-                    lines.drain(..cut);
+                    crate::drop_lines_before(held, before);
                 }
             }
         }
@@ -781,9 +733,6 @@ pub struct Replica {
     held: Held,
     /// A sync being received: its values replace `held` when it ends.
     staging: Option<Held>,
-    /// Changes that came before the sync ended; applied right after it.
-    pending: Vec<Change>,
-    pending_bytes: usize,
     omitted: Omitted,
     lagged: bool,
 }
@@ -791,15 +740,9 @@ pub struct Replica {
 impl Replica {
     /// Applies an item of subscription `from`. Items of any subscription
     /// but the one being followed (the one whose sync began last) are
-    /// ignored.
+    /// ignored. A change before the sync ended cannot come from a correct
+    /// subscription (its queue holds the sync first); it ends this one.
     pub fn feed(&mut self, from: SubscriptionId, item: Item) {
-        if matches!(&item, Item::Lagged) {
-            if self.latest_subscription.is_none_or(|latest| from >= latest) {
-                self.latest_subscription = Some(from);
-                self.cut_off();
-            }
-            return;
-        }
         match item {
             Item::SyncBegin(id)
                 if id == from && self.latest_subscription.is_none_or(|latest| id > latest) =>
@@ -808,8 +751,6 @@ impl Replica {
                 self.subscription = Some(id);
                 self.latest_subscription = Some(id);
                 self.staging = Some(Held::default());
-                self.pending.clear();
-                self.pending_bytes = 0;
                 self.lagged = false;
             }
             Item::SyncBegin(_) => {}
@@ -822,38 +763,35 @@ impl Replica {
                 if let Some(staging) = self.staging.take() {
                     self.held = staging;
                     self.omitted = omitted;
-                    for change in std::mem::take(&mut self.pending) {
-                        self.held.change(change);
-                    }
-                    self.pending_bytes = 0;
                 }
             }
             Item::Change(change) => {
                 if self.staging.is_some() {
-                    let cost = change.cost();
-                    if self.pending.len() >= MAX_QUEUED_CHANGES
-                        || self.pending_bytes.saturating_add(cost) > MAX_QUEUED_BYTES
-                    {
-                        self.cut_off();
-                        return;
-                    }
-                    self.pending_bytes += cost;
-                    self.pending.push(change);
+                    self.cut_off();
                 } else {
                     self.held.change(change);
                 }
             }
-            Item::Lagged => unreachable!("handled before matching the item"),
         }
     }
 
-    /// The subscription is over for this replica (cut off by the host or
-    /// too far ahead of its sync): nothing more of it is applied.
+    /// [`AppState::poll_subscription`](crate::AppState::poll_subscription)
+    /// said subscription `from` is over (it was cut off for being slow):
+    /// nothing more of it is applied and the replica needs a new sync. This
+    /// holds before the sync began too, and for a subscription that an
+    /// already newer one superseded it does nothing.
+    pub fn ended(&mut self, from: SubscriptionId) {
+        if self.latest_subscription.is_none_or(|latest| from >= latest) {
+            self.latest_subscription = Some(from);
+            self.cut_off();
+        }
+    }
+
+    /// The subscription is over for this replica: nothing more of it is
+    /// applied, and a sync that had not ended is dropped.
     fn cut_off(&mut self) {
         self.subscription = None;
         self.staging = None;
-        self.pending.clear();
-        self.pending_bytes = 0;
         self.lagged = true;
     }
 
@@ -862,8 +800,6 @@ impl Replica {
     /// it.
     pub fn disconnected(&mut self) {
         self.staging = None;
-        self.pending.clear();
-        self.pending_bytes = 0;
         self.subscription = None;
     }
 
@@ -908,26 +844,30 @@ impl Replica {
         self.held.conversations.get(&id)?.lines.as_deref()
     }
 
-    /// The last retained line sequence in each detail conversation, for the
-    /// next [`AppState::subscribe`] call's [`Scope::resume_after`].
-    pub fn last_sequences(&self) -> HashMap<ConversationId, u64> {
+    /// Where this replica's lines of each detail conversation end, for the
+    /// next [`AppState::subscribe`] call's [`Scope::resume_after`]: its last
+    /// line; with none held, the last line it was told was left out (a
+    /// conversation it asked no lines of); 0 for one that had none at all.
+    pub fn resume_points(&self) -> HashMap<ConversationId, u64> {
         self.held
             .conversations
             .iter()
             .filter_map(|(id, held)| {
                 let lines = held.lines.as_ref()?;
-                Some((*id, lines.last().map_or(0, |line| line.sequence)))
+                let end = lines
+                    .last()
+                    .map(|line| line.sequence)
+                    .or(held.omitted_before)
+                    .unwrap_or(0);
+                Some((*id, end))
             })
             .collect()
     }
 
-    /// How many older retained lines the host has that this replica was not
-    /// given.
-    pub fn omitted_before(&self, id: ConversationId) -> bool {
-        self.held
-            .conversations
-            .get(&id)
-            .is_some_and(|held| held.omitted_before)
+    /// The sequence of the newest older retained line the host has that this
+    /// replica was not given, if any.
+    pub fn omitted_before(&self, id: ConversationId) -> Option<u64> {
+        self.held.conversations.get(&id)?.omitted_before
     }
 
     /// Whether a resync's retained lines had no overlap with the lines held
@@ -1013,8 +953,14 @@ impl crate::AppState {
     }
 
     /// Takes up to `limit` items waiting for `subscription`, oldest first.
-    /// Nothing waits once it was cut off and its last item was taken.
-    pub fn poll_subscription(&mut self, subscription: SubscriptionId, limit: usize) -> Vec<Item> {
+    /// `Some` of nothing: the subscription is live and has no news. `None`:
+    /// it is over (cut off for falling behind, closed, or not open): feed
+    /// that to [`Replica::ended`] or sync again.
+    pub fn poll_subscription(
+        &mut self,
+        subscription: SubscriptionId,
+        limit: usize,
+    ) -> Option<Vec<Item>> {
         self.stream.take(subscription, limit)
     }
 
@@ -1106,13 +1052,16 @@ impl crate::AppState {
             Value::Lines {
                 conversation,
                 lines: held.messages[first..].iter().map(public_line).collect(),
-                omitted_before: first > 0,
+                omitted_before: first
+                    .checked_sub(1)
+                    .map(|last| held.messages[last].sequence),
                 history_gap: resume_after.is_some_and(|sequence| {
                     if shown == 0 {
                         return false;
                     }
                     if sequence == 0 {
-                        // Nothing was held: lines left out are lost ones.
+                        // The replica held no line at all: lines left out
+                        // are lost ones.
                         return first > 0;
                     }
                     match held
@@ -1216,7 +1165,7 @@ impl crate::AppState {
             self.stream.publish(Change::Set(Value::Lines {
                 conversation: id,
                 lines: Vec::new(),
-                omitted_before: false,
+                omitted_before: None,
                 history_gap: false,
             }));
         }
@@ -1290,8 +1239,9 @@ mod tests {
     }
 
     fn drain(state: &mut crate::AppState, id: SubscriptionId, replica: &mut Replica) {
-        for item in state.poll_subscription(id, usize::MAX) {
-            replica.feed(id, item);
+        match state.poll_subscription(id, usize::MAX) {
+            Some(items) => items.into_iter().for_each(|item| replica.feed(id, item)),
+            None => replica.ended(id),
         }
     }
 
@@ -1430,12 +1380,16 @@ mod tests {
         drain(&mut state, subscription, &mut replica);
 
         assert_eq!(state.conversation(CHANNEL).unwrap().messages.len(), before);
-        assert!(state.poll_subscription(subscription, usize::MAX).is_empty());
+        assert!(
+            state
+                .poll_subscription(subscription, usize::MAX)
+                .is_some_and(|items| items.is_empty())
+        );
         assert!(replica.conversation(CHANNEL).unwrap().joined);
         assert_eq!(replica.conversation(CHANNEL).unwrap().topic, "already set");
         assert_eq!(replica.members(CHANNEL).unwrap()[0].nickname, "alice");
         assert_eq!(replica.lines(CHANNEL).unwrap()[0].text, "already retained");
-        assert!(!replica.omitted_before(CHANNEL));
+        assert_eq!(replica.omitted_before(CHANNEL), None);
     }
 
     #[test]
@@ -1547,9 +1501,7 @@ mod tests {
             state.set_status(NETWORK, status);
         }
         let mut replica = Replica::default();
-        for item in state.poll_subscription(old, usize::MAX) {
-            replica.feed(old, item);
-        }
+        drain(&mut state, old, &mut replica);
         assert!(replica.needs_resync());
         assert!(!replica.is_syncing());
 
@@ -1584,22 +1536,22 @@ mod tests {
         let first = state.subscribe(&scope).unwrap();
         let mut replica = Replica::default();
         drain(&mut state, first, &mut replica);
-        assert!(replica.omitted_before(CHANNEL));
+        assert!(replica.omitted_before(CHANNEL).is_some());
 
         state.append_conversation_activity(CHANNEL, "one more".into());
         state.unsubscribe(first);
         replica.disconnected();
-        scope.resume_after = replica.last_sequences();
+        scope.resume_after = replica.resume_points();
         let second = state.subscribe(&scope).unwrap();
         drain(&mut state, second, &mut replica);
-        assert!(replica.omitted_before(CHANNEL));
+        assert!(replica.omitted_before(CHANNEL).is_some());
         assert!(!replica.history_gap(CHANNEL));
 
         scope.lines = 1;
         state.append_conversation_activity(CHANNEL, "single row window".into());
         state.unsubscribe(second);
         replica.disconnected();
-        scope.resume_after = replica.last_sequences();
+        scope.resume_after = replica.resume_points();
         let narrow = state.subscribe(&scope).unwrap();
         drain(&mut state, narrow, &mut replica);
         assert!(!replica.history_gap(CHANNEL));
@@ -1610,10 +1562,10 @@ mod tests {
         state.unsubscribe(narrow);
         replica.disconnected();
         scope.lines = MAX_SYNC_LINES;
-        scope.resume_after = replica.last_sequences();
+        scope.resume_after = replica.resume_points();
         let limited = state.subscribe(&scope).unwrap();
         drain(&mut state, limited, &mut replica);
-        assert!(replica.omitted_before(CHANNEL));
+        assert!(replica.omitted_before(CHANNEL).is_some());
         assert!(replica.history_gap(CHANNEL));
 
         for index in 0..2_500 {
@@ -1621,10 +1573,62 @@ mod tests {
         }
         state.unsubscribe(limited);
         replica.disconnected();
-        scope.resume_after = replica.last_sequences();
+        scope.resume_after = replica.resume_points();
         let third = state.subscribe(&scope).unwrap();
         drain(&mut state, third, &mut replica);
-        assert!(replica.omitted_before(CHANNEL));
+        assert!(replica.omitted_before(CHANNEL).is_some());
+        assert!(replica.history_gap(CHANNEL));
+    }
+
+    #[test]
+    fn asking_for_no_lines_is_not_a_gap_until_the_log_moves_past_the_window() {
+        let mut state = state();
+        for index in 0..=MAX_SYNC_LINES {
+            state.append_conversation_activity(CHANNEL, format!("line {index}"));
+        }
+        let mut scope = Scope {
+            detail: vec![CHANNEL],
+            lines: 0,
+            ..Scope::default()
+        };
+        let first = state.subscribe(&scope).unwrap();
+        let mut replica = Replica::default();
+        drain(&mut state, first, &mut replica);
+        assert!(replica.lines(CHANNEL).unwrap().is_empty());
+        let newest = state
+            .conversation(CHANNEL)
+            .unwrap()
+            .messages
+            .last()
+            .unwrap()
+            .sequence;
+        assert_eq!(replica.omitted_before(CHANNEL), Some(newest));
+
+        // Nothing new: asking for the newest 500 lines loses nothing.
+        state.unsubscribe(first);
+        replica.disconnected();
+        scope.lines = MAX_SYNC_LINES;
+        scope.resume_after = replica.resume_points();
+        let same = state.subscribe(&scope).unwrap();
+        drain(&mut state, same, &mut replica);
+        assert_eq!(replica.lines(CHANNEL).unwrap().len(), MAX_SYNC_LINES);
+        assert!(!replica.history_gap(CHANNEL));
+
+        // The same from a replica that asked for no lines, but now with more
+        // new lines than the window holds: a real gap.
+        let mut scope = Scope { lines: 0, ..scope };
+        let zero = state.subscribe(&scope).unwrap();
+        let mut replica = Replica::default();
+        drain(&mut state, zero, &mut replica);
+        for index in 0..=MAX_SYNC_LINES {
+            state.append_conversation_activity(CHANNEL, format!("more {index}"));
+        }
+        state.unsubscribe(zero);
+        replica.disconnected();
+        scope.lines = MAX_SYNC_LINES;
+        scope.resume_after = replica.resume_points();
+        let again = state.subscribe(&scope).unwrap();
+        drain(&mut state, again, &mut replica);
         assert!(replica.history_gap(CHANNEL));
     }
 
@@ -1659,12 +1663,7 @@ mod tests {
         assert_eq!(replica.omitted().conversations, 1);
         // It knows it is incomplete: more omitted ones do not cut it again.
         state.ensure_channel_with_id(NetworkId(3), "#more", ConversationId(extra.0 + 1));
-        assert!(
-            state
-                .poll_subscription(again, usize::MAX)
-                .iter()
-                .all(|item| !matches!(item, Item::Lagged))
-        );
+        assert!(state.poll_subscription(again, usize::MAX).is_some());
     }
 
     #[test]
@@ -1685,7 +1684,7 @@ mod tests {
         }
         state.unsubscribe(first);
         replica.disconnected();
-        scope.resume_after = replica.last_sequences();
+        scope.resume_after = replica.resume_points();
         let second = state.subscribe(&scope).unwrap();
         drain(&mut state, second, &mut replica);
         assert!(replica.history_gap(CHANNEL));
@@ -1707,15 +1706,24 @@ mod tests {
             };
             state.set_status(NETWORK, status);
         }
-        assert!(state.poll_subscription(id, 0).is_empty());
-        assert!(matches!(
-            state.poll_subscription(id, usize::MAX).as_slice(),
-            [Item::Lagged]
-        ));
-        assert!(state.poll_subscription(id, usize::MAX).is_empty());
+        // Over for good, however often it is asked and for however much;
+        // a live one with nothing waiting says so differently.
+        assert!(state.poll_subscription(id, 0).is_none());
+        assert!(state.poll_subscription(id, usize::MAX).is_none());
+        assert!(state.poll_subscription(id, usize::MAX).is_none());
         let gone = state.subscribe(&Scope::default()).unwrap();
+        assert!(
+            state
+                .poll_subscription(gone, usize::MAX)
+                .is_some_and(|items| !items.is_empty())
+        );
+        assert!(
+            state
+                .poll_subscription(gone, usize::MAX)
+                .is_some_and(|items| items.is_empty())
+        );
         state.unsubscribe(gone);
-        assert!(state.poll_subscription(gone, usize::MAX).is_empty());
+        assert!(state.poll_subscription(gone, usize::MAX).is_none());
 
         // A replica that falls too far behind its own sync ends it as well.
         let mut replica = Replica::default();
@@ -1747,29 +1755,45 @@ mod tests {
     }
 
     #[test]
-    fn many_unread_cut_off_subscriptions_do_not_block_new_ones() {
+    fn a_cut_off_subscriber_learns_it_even_after_more_were_cut_off_unread() {
         let mut state = state();
+        let flood = |state: &mut crate::AppState| {
+            for index in 0..=MAX_QUEUED_CHANGES {
+                let status = if index % 2 == 0 {
+                    ConnectionStatus::SigningIn
+                } else {
+                    ConnectionStatus::Online
+                };
+                state.set_status(NETWORK, status);
+            }
+        };
         let ids: Vec<_> = (0..MAX_SUBSCRIPTIONS)
             .map(|_| state.subscribe(&Scope::default()).unwrap())
             .collect();
         assert!(state.subscribe(&Scope::default()).is_none());
-        for index in 0..=MAX_QUEUED_CHANGES {
-            let status = if index % 2 == 0 {
-                ConnectionStatus::SigningIn
-            } else {
-                ConnectionStatus::Online
-            };
-            state.set_status(NETWORK, status);
-        }
-        for _ in 0..3 {
-            let fresh = state.subscribe(&Scope::default()).unwrap();
-            assert!(!ids.contains(&fresh));
-            state.unsubscribe(fresh);
-        }
-        assert!(matches!(
-            state.poll_subscription(ids[0], usize::MAX).as_slice(),
-            [Item::Lagged]
-        ));
+        let mut first = Replica::default();
+        drain(&mut state, ids[0], &mut first);
+        assert!(first.networks().next().is_some());
+        flood(&mut state);
+        state.set_status(NETWORK, ConnectionStatus::Online);
+
+        // Their queues are gone with them, so a ninth is accepted and can
+        // be cut off unread as well.
+        let ninth = state.subscribe(&Scope::default()).unwrap();
+        flood(&mut state);
+        state.set_status(NETWORK, ConnectionStatus::Online);
+        assert!(state.poll_subscription(ninth, usize::MAX).is_none());
+
+        // The first still learns that it ended and that it is stale.
+        drain(&mut state, ids[0], &mut first);
+        assert!(first.needs_resync());
+        let again = state.subscribe(&Scope::default()).unwrap();
+        drain(&mut state, again, &mut first);
+        assert!(!first.needs_resync());
+        assert_eq!(
+            first.networks().next().unwrap().status,
+            ConnectionStatus::Online
+        );
     }
 
     #[test]
@@ -1831,7 +1855,7 @@ mod tests {
         let mut state = state();
         let old = state.subscribe(&Scope::default()).unwrap();
         let mut replica = Replica::default();
-        let first = state.poll_subscription(old, 1).pop().unwrap();
+        let first = state.poll_subscription(old, 1).unwrap().pop().unwrap();
         replica.feed(old, first);
         assert!(replica.is_syncing());
         replica.disconnected();
@@ -1839,9 +1863,7 @@ mod tests {
         state.set_status(NETWORK, ConnectionStatus::Online);
         state.remove_channel(CHANNEL).unwrap();
         let new = state.subscribe(&Scope::default()).unwrap();
-        for item in state.poll_subscription(old, usize::MAX) {
-            replica.feed(old, item);
-        }
+        drain(&mut state, old, &mut replica);
         drain(&mut state, new, &mut replica);
         replica.feed(old, Item::SyncBegin(old));
         assert!(!replica.is_syncing());
@@ -1869,11 +1891,8 @@ mod tests {
             drain(&mut state, fast, &mut fast_replica);
         }
 
-        let slow_items = state.poll_subscription(slow, usize::MAX);
-        assert!(matches!(slow_items.as_slice(), [Item::Lagged]));
-        for item in slow_items {
-            slow_replica.feed(slow, item);
-        }
+        assert!(state.poll_subscription(slow, usize::MAX).is_none());
+        drain(&mut state, slow, &mut slow_replica);
         assert!(slow_replica.needs_resync());
         assert!(!state.is_online(NETWORK));
         let replica_lines = fast_replica.lines(CHANNEL).unwrap();
@@ -1887,21 +1906,46 @@ mod tests {
     }
 
     #[test]
-    fn replica_bounds_changes_waiting_behind_an_incomplete_sync() {
+    fn changes_follow_the_sync_end_even_when_read_one_item_at_a_time() {
+        let mut state = state();
+        let scope = Scope {
+            detail: vec![CHANNEL],
+            lines: MAX_SYNC_LINES,
+            ..Scope::default()
+        };
+        let id = state.subscribe(&scope).unwrap();
+        let mut replica = Replica::default();
+        let mut ended = false;
+        for round in 0..64 {
+            state.append_conversation_activity(CHANNEL, format!("line {round}"));
+            for item in state.poll_subscription(id, 1).unwrap() {
+                ended |= matches!(item, Item::SyncEnd(_));
+                // No change comes before the sync end.
+                assert!(ended || !matches!(item, Item::Change(_)));
+                replica.feed(id, item);
+            }
+        }
+        drain(&mut state, id, &mut replica);
+        assert!(!replica.needs_resync());
+        assert_eq!(replica.lines(CHANNEL).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn a_replica_drops_a_sync_that_is_interrupted_by_a_change() {
+        // A correct subscription cannot do this; if one does, the replica
+        // resyncs instead of holding the change back.
         let mut replica = Replica::default();
         let old = SubscriptionId(0);
         replica.feed(old, Item::SyncBegin(old));
-        for _ in 0..=MAX_QUEUED_CHANGES {
-            replica.feed(
-                old,
-                Item::Change(Change::Set(Value::Network(NetworkInfo {
-                    id: NETWORK,
-                    name: "network".into(),
-                    position: 0,
-                    status: ConnectionStatus::Connecting,
-                }))),
-            );
-        }
+        replica.feed(
+            old,
+            Item::Change(Change::Set(Value::Network(NetworkInfo {
+                id: NETWORK,
+                name: "network".into(),
+                position: 0,
+                status: ConnectionStatus::Connecting,
+            }))),
+        );
         assert!(replica.needs_resync());
         assert!(!replica.is_syncing());
         replica.feed(old, Item::SyncEnd(Omitted::default()));
@@ -1956,10 +2000,7 @@ mod tests {
                 members: members(),
             }],
         ));
-        assert!(matches!(
-            hub.take(subscription, usize::MAX).as_slice(),
-            [Item::Lagged]
-        ));
+        assert!(hub.take(subscription, usize::MAX).is_none());
     }
 
     #[test]
@@ -1992,15 +2033,12 @@ mod tests {
                 Value::Lines {
                     conversation: CHANNEL,
                     lines: Vec::new(),
-                    omitted_before: false,
+                    omitted_before: None,
                     history_gap: false,
                 },
             ],
         ));
-        assert!(matches!(
-            hub.take(id, usize::MAX).as_slice(),
-            [Item::Lagged]
-        ));
+        assert!(hub.take(id, usize::MAX).is_none());
     }
 
     #[test]
@@ -2018,7 +2056,7 @@ mod tests {
             mode_label: None,
         };
         hub.publish(Change::ConversationAdded(info.clone()));
-        assert!(hub.take(id, usize::MAX).is_empty());
+        assert!(hub.take(id, usize::MAX).unwrap().is_empty());
 
         hub.publish(Change::Set(Value::Network(NetworkInfo {
             id: NETWORK,
@@ -2026,7 +2064,7 @@ mod tests {
             position: 0,
             status: ConnectionStatus::Connecting,
         })));
-        assert!(hub.take(id, usize::MAX).is_empty());
+        assert!(hub.take(id, usize::MAX).unwrap().is_empty());
 
         hub.publish(Change::NetworkAdded(NetworkInfo {
             id: NETWORK,
@@ -2036,7 +2074,7 @@ mod tests {
         }));
         hub.publish(Change::ConversationAdded(info));
         assert!(matches!(
-            hub.take(id, usize::MAX).as_slice(),
+            hub.take(id, usize::MAX).unwrap().as_slice(),
             [
                 Item::Change(Change::NetworkAdded(_)),
                 Item::Change(Change::ConversationAdded(_))
@@ -2075,13 +2113,13 @@ mod tests {
                 Value::Lines {
                     conversation: CHANNEL,
                     lines: Vec::new(),
-                    omitted_before: false,
+                    omitted_before: None,
                     history_gap: false,
                 },
             ],
         ));
         assert!(matches!(
-            hub.take(id, usize::MAX).as_slice(),
+            hub.take(id, usize::MAX).unwrap().as_slice(),
             [
                 Item::Value(Value::Network(_)),
                 Item::Value(Value::Conversation(_)),
@@ -2096,7 +2134,7 @@ mod tests {
             status: ConnectionStatus::Connecting,
         })));
         assert!(matches!(
-            hub.take(id, usize::MAX).as_slice(),
+            hub.take(id, usize::MAX).unwrap().as_slice(),
             [Item::Change(Change::Set(Value::Network(_)))]
         ));
     }
@@ -2118,7 +2156,7 @@ mod tests {
         drain(&mut state, subscription, &mut replica);
         let lines = replica.lines(CHANNEL).unwrap();
         assert_eq!(lines.len(), MAX_SYNC_LINES);
-        assert!(replica.omitted_before(CHANNEL));
+        assert!(replica.omitted_before(CHANNEL).is_some());
         assert_eq!(lines.last().unwrap().text, format!("line {MAX_SYNC_LINES}"));
     }
 
@@ -2140,7 +2178,7 @@ mod tests {
             ..Scope::default()
         };
         let subscription = state.subscribe(&scope).unwrap();
-        let items = state.poll_subscription(subscription, usize::MAX);
+        let items = state.poll_subscription(subscription, usize::MAX).unwrap();
         let Some(Item::SyncEnd(omitted)) = items.last() else {
             panic!("subscription sync must end");
         };
