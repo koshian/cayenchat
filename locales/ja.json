@@ -664,6 +664,7 @@
   "event_message_queued": "{channel} への送信を受け付けました。",
   "wait_registration": "登録完了までお待ちください。",
   "wait_join": "チャンネルへの参加完了までお待ちください。",
+  "channel_settings_stale": "このチャンネルは設定を開いたときのチャンネルと対応しなくなったため、変更は保存されませんでした。このウィンドウを閉じて設定を開き直してください。",
   "select_channel": "送信先のチャンネルを選択してください。",
   "charset_help": "/charset — このチャンネルの文字コードを表示 / /charset <文字コード> — 送受信の両方を指定 / /charset decode <文字コード> — 受信のみ / /charset encode <文字コード> — 送信のみ / /charset reset — サーバーの設定に戻す。上書きしなければサーバーの文字コードを使います。対応: {encodings}。",
   "charset_not_channel": "/charset はチャンネルに対して使います。チャンネルのタブを選んでください（個人会話とサーバーログには個別の設定がありません）。",

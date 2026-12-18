@@ -1557,9 +1557,10 @@ impl ChatWindow {
     fn selected_channel_look(&self) -> Option<&ChannelLook> {
         let channel = self.state.selected_channel()?;
         let profile = &self.sessions.get(&channel.network)?.profile_id;
-        let mapping = self.state.name_rule(channel.network);
+        // The same entry the settings window of this conversation writes.
+        let (name, mapping) = self.channel_settings_target(channel.network, channel.id)?;
         self.appearance
-            .channel_look(profile, &channel.name, |a, b| mapping.same(a, b))
+            .channel_look(profile, &name, |a, b| mapping.same(a, b))
     }
 
     fn selected_network_id(&self) -> Option<NetworkId> {
@@ -2076,28 +2077,23 @@ impl ChatWindow {
         id: ConversationId,
     ) -> Option<(String, cayenchat_model::names::NameRule)> {
         let registered = self.state.conversation(id)?.name.clone();
+        // The names this conversation holds: registered, joined now, last
+        // joined (a channel we left still has its own settings).
         let joined = self.conversation_ids.joined_name(network, id);
+        let last = self.conversation_ids.resume_name(network, id);
         let name = std::iter::once(registered.as_str())
             .chain(joined)
+            .chain(last)
             .find(|name| {
                 self.conversation_ids
                     .configured_match(&self.state, network, name)
                     == Some(id)
             })?
             .to_owned();
+        let contested = self
+            .conversation_ids
+            .held_by_another(&self.state, network, id, &name);
         let rule = self.state.name_rule(network);
-        let contested = self.state.conversations().iter().any(|other| {
-            other.network == network
-                && other.id != id
-                && !other.is_private()
-                && [
-                    Some(other.name.as_str()),
-                    self.conversation_ids.joined_name(network, other.id),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|held| rule.same(held, &name))
-        });
         let rule = if contested {
             cayenchat_model::names::NameRule::EXACT
         } else {
@@ -4123,7 +4119,14 @@ impl ChatWindow {
             cx.notify();
             return;
         };
-        self.open_channel_settings_window(&profile_id, &name, mapping, window, cx);
+        self.open_channel_settings_window(
+            &profile_id,
+            &name,
+            mapping,
+            Some((menu.network, menu.conversation)),
+            window,
+            cx,
+        );
         cx.notify();
     }
 

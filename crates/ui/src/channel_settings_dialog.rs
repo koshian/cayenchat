@@ -567,6 +567,9 @@ pub(crate) struct ChannelSettingsView {
     profile_id: String,
     channel: String,
     mapping: NameRule,
+    /// The conversation the window was opened for, when it was opened from
+    /// the tree: a save is refused once it no longer resolves to `channel`.
+    target: Option<(NetworkId, ConversationId)>,
     /// The server's name as shown under the title.
     server: String,
     /// Whether the server allows only UTF-8, read when the window opened so
@@ -610,6 +613,7 @@ impl ChannelSettingsView {
         profile_id: String,
         channel: &str,
         mapping: NameRule,
+        target: Option<(NetworkId, ConversationId)>,
         server: String,
         utf8_only: bool,
         choices: Choices,
@@ -666,6 +670,7 @@ impl ChannelSettingsView {
             look,
             channel: channel.to_owned(),
             mapping,
+            target,
             server,
             utf8_only,
             choices,
@@ -712,14 +717,17 @@ impl ChannelSettingsView {
         let Ok(look) = self.look(cx) else {
             return;
         };
-        let (profile_id, channel, mapping, base) = (
+        let (profile_id, channel, mapping, target, base) = (
             self.profile_id.clone(),
             self.channel.clone(),
             self.mapping,
+            self.target,
             self.base.1.clone(),
         );
         let _ = self.owner.update(cx, |chat, _, cx| {
-            chat.preview_channel_look(&profile_id, &channel, mapping, &base, &look, cx);
+            if chat.channel_settings_current(&channel, mapping, target) {
+                chat.preview_channel_look(&profile_id, &channel, mapping, &base, &look, cx);
+            }
         });
     }
 
@@ -774,6 +782,7 @@ impl ChannelSettingsView {
             profile_id: self.profile_id.clone(),
             channel: self.channel.clone(),
             mapping: self.mapping,
+            target: self.target,
             base: self.base.clone(),
             choices: self.choices,
             look,
@@ -1505,6 +1514,7 @@ impl ChatWindow {
         profile_id: &str,
         channel: &str,
         mapping: NameRule,
+        target: Option<(NetworkId, ConversationId)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1580,6 +1590,7 @@ impl ChatWindow {
                         profile_owned,
                         &channel_owned,
                         mapping,
+                        target,
                         server,
                         utf8_only,
                         choices,
@@ -1621,6 +1632,21 @@ impl ChatWindow {
             }
         }
         cx.notify();
+    }
+
+    /// Whether a window opened for `target` with settings spelling `channel`
+    /// and `mapping` still addresses that conversation's entries. A window
+    /// opened without a conversation (from the settings list) always does.
+    pub(crate) fn channel_settings_current(
+        &self,
+        channel: &str,
+        mapping: NameRule,
+        target: Option<(NetworkId, ConversationId)>,
+    ) -> bool {
+        target.is_none_or(|(network, id)| {
+            self.channel_settings_target(network, id)
+                .is_some_and(|(name, rule)| name == channel && rule == mapping)
+        })
     }
 
     /// Shows `look` (changed from `base`) in the log of the channel before
@@ -1667,12 +1693,18 @@ impl ChatWindow {
         profile_id: &str,
         channel: &str,
         mapping: NameRule,
+        target: Option<(NetworkId, ConversationId)>,
         base: &(Choices, ChannelLook),
         choices: Choices,
         look: ChannelLook,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        // The entry this window was opened for must still be this
+        // conversation's: another channel may have taken its place since.
+        if !self.channel_settings_current(channel, mapping, target) {
+            return Err(self.i18n.text(Key::ChannelSettingsStale));
+        }
         let mut settings = self.channel_settings_source(profile_id)?;
         let utf8_only = self.channel_settings_context(profile_id).1;
         let job = SaveJob {
@@ -1680,6 +1712,7 @@ impl ChatWindow {
             profile_id: profile_id.to_owned(),
             channel: channel.to_owned(),
             mapping,
+            target,
             base: base.clone(),
             choices,
             look,
@@ -1749,6 +1782,7 @@ pub(crate) struct SaveJob {
     profile_id: String,
     channel: String,
     mapping: NameRule,
+    target: Option<(NetworkId, ConversationId)>,
     base: (Choices, ChannelLook),
     choices: Choices,
     look: ChannelLook,
@@ -1762,6 +1796,7 @@ impl SaveJob {
                 &self.profile_id,
                 &self.channel,
                 self.mapping,
+                self.target,
                 &self.base,
                 self.choices,
                 self.look.clone(),

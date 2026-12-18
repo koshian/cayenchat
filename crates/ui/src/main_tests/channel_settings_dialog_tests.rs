@@ -36,6 +36,7 @@ pub(super) fn open_channel_window(
                 &id,
                 channel,
                 CaseMapping::default().rule(),
+                None,
                 window,
                 cx,
             );
@@ -206,6 +207,7 @@ fn a_second_request_raises_the_open_window(cx: &mut TestAppContext) {
                     &id,
                     channel,
                     CaseMapping::default().rule(),
+                    None,
                     window,
                     cx,
                 );

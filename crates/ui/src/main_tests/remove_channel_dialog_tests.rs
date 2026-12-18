@@ -425,3 +425,60 @@ fn a_topic_prompt_opened_on_a_is_refused_after_a_left(cx: &mut TestAppContext) {
         assert!(chat.member_prompt.is_some());
     });
 }
+
+/// A settings window opened on A no longer saves once B has taken the entry
+/// A was opened with, and A keeps its own entry after it left.
+#[gpui::test]
+fn a_settings_window_opened_on_a_is_stale_once_b_exists_and_a_keeps_its_name_after_leaving(
+    cx: &mut TestAppContext,
+) {
+    use cayenchat_irc_core::{CaseMapping, ChannelEvent, ConnectionEvent};
+    let (chat, cx, _file) = new_chat(cx, "#room[");
+    chat.update_in(cx, |chat, _window, cx| {
+        let network = NetworkId(1);
+        let joined = |channel: &str| {
+            Event::Channel(ChannelEvent::Joined {
+                channel: channel.into(),
+            })
+        };
+        let rule =
+            |mapping: CaseMapping| Event::Connection(ConnectionEvent::NameRule(mapping.rule()));
+        chat.state
+            .set_status(network, cayenchat_app::ConnectionStatus::Online);
+        chat.handle_events(
+            network,
+            vec![rule(CaseMapping::Rfc1459), joined("#room{")],
+            Worker::Running,
+            cx,
+        );
+        let a = chat
+            .conversation_ids
+            .joined_channel(&chat.state, network, "#room{")
+            .unwrap();
+        let (name, mapping) = chat.channel_settings_target(network, a).unwrap();
+        let opened = Some((network, a));
+        assert!(chat.channel_settings_current(&name, mapping, opened));
+        // B appears under another rule; the window's entry is not A's alone.
+        chat.handle_events(
+            network,
+            vec![rule(CaseMapping::Ascii), joined("#room[")],
+            Worker::Running,
+            cx,
+        );
+        assert!(!chat.channel_settings_current(&name, mapping, opened));
+        // A window opened from the settings list names no conversation.
+        assert!(chat.channel_settings_current(&name, mapping, None));
+
+        // After A leaves, its settings still resolve to its own spelling.
+        chat.handle_events(
+            network,
+            vec![Event::Channel(ChannelEvent::Parted {
+                channel: "#room{".into(),
+            })],
+            Worker::Running,
+            cx,
+        );
+        let (left, _) = chat.channel_settings_target(network, a).unwrap();
+        assert_eq!(left, "#room{");
+    });
+}
