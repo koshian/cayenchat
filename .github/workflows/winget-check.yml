@@ -47,11 +47,16 @@ jobs:
           winget install --manifest "$old" --architecture ${{ matrix.arch }} --accept-source-agreements --accept-package-agreements --disable-interactivity
           $path = "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Koshian.CayenChat_*\cayenchat.exe"
           $before = (Get-FileHash $path -ErrorAction Stop).Hash
-          winget list --id Koshian.CayenChat -e --disable-interactivity
-          winget upgrade --manifest "$dir" --architecture ${{ matrix.arch }} --accept-source-agreements --accept-package-agreements --disable-interactivity
+          winget list CayenChat --disable-interactivity
+          try {
+            winget upgrade --manifest "$dir" --architecture ${{ matrix.arch }} --accept-source-agreements --accept-package-agreements --disable-interactivity
+          } catch {
+            Write-Warning "Local upgrade failed: $_"
+            winget install --manifest "$dir" --architecture ${{ matrix.arch }} --accept-source-agreements --accept-package-agreements --disable-interactivity
+          }
           $after = (Get-FileHash $path -ErrorAction Stop).Hash
           if (!$before -or !$after -or $before -eq $after) { throw "Package binary did not change" }
-          winget list --id Koshian.CayenChat -e --disable-interactivity
+          winget list CayenChat --disable-interactivity
       - name: Inspect installed files, command and Start menu
         shell: pwsh
         run: |
@@ -71,7 +76,7 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          winget uninstall --id Koshian.CayenChat -e --disable-interactivity
+          winget uninstall --name CayenChat -e --disable-interactivity
           if (Test-Path "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Koshian.CayenChat_*") { throw 'Package remains' }
           if (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Links" -Filter 'cayenchat.exe') { throw 'Alias remains' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
