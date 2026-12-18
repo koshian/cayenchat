@@ -196,6 +196,17 @@ impl ChatWindow {
             Use::Panel => self.translate_panel_model(cx),
             _ => self.translation.model_for(purpose),
         });
+        // A model the other product (Cayenslate shares the directory, D129)
+        // downloaded since the last look is there now: look again before
+        // refusing, only for a request that would be refused.
+        if !self.translation.usable(model)
+            && self.translation.enabled()
+            && self.translation.server().is_none()
+            && translate_daemon::available()
+            && crate::translation::models_on_disk().contains(&model)
+        {
+            self.translation_model_changed(cx);
+        }
         if !self.translation.usable(model) {
             let reason = if !self.translation.enabled() {
                 Reason::Disabled

@@ -38,7 +38,6 @@ mod color_picker;
 mod compact_urls;
 mod connect_auth;
 mod conversation_log;
-mod copy_helper;
 mod crop_editor;
 mod decorations;
 mod default_avatar;
@@ -1117,7 +1116,7 @@ struct ChatWindow {
     translate_ipc: Option<translate_ipc::TranslateIpc>,
     /// The helper that watches for a text copied twice (#1179); running only
     /// while the translation and its own switch are on.
-    copy_helper: Option<copy_helper::Helper>,
+    copy_helper: Option<cayenchat_translate_ui::copy_helper::Helper>,
     /// A multi-line paste waiting for the next frame, which has the window to
     /// ask about it in (the draft inputs are made without one).
     pending_paste: Option<(Entity<TextInput>, String)>,
@@ -8398,7 +8397,7 @@ fn main() {
     }
     // The clipboard watcher the app starts for itself (#1179).
     if args.get(1).is_some_and(|arg| arg == "copy-helper") {
-        std::process::exit(copy_helper::main(&args[2..]));
+        std::process::exit(cayenchat_translate_ui::copy_helper::main(&args[2..]));
     }
     diagnostics::init();
     #[cfg(target_os = "windows")]

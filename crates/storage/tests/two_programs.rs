@@ -39,7 +39,17 @@ fn child() {
             .set(&SecretKey::CayenslateServerKey, &Secret::new("slate"))
             .unwrap(),
         "slate-deletes" => store.delete(&SecretKey::CayenslateServerKey).unwrap(),
-        other => panic!("unknown step {other}"),
+        other => {
+            let id = other.strip_prefix("burst:").expect("unknown step");
+            for index in 0..15 {
+                store
+                    .set(
+                        &SecretKey::sasl_password(&format!("p{id}-{index}")),
+                        &Secret::new("x"),
+                    )
+                    .unwrap();
+            }
+        }
     }
 }
 
@@ -77,4 +87,35 @@ fn each_programs_secrets_survive_the_other_one_saving_and_deleting() {
         read(&SecretKey::sasl_password("ircnet")).as_deref(),
         Some("pass")
     );
+}
+
+/// Writes at the same moment from several programs each keep every secret
+/// saved: a write reads the file and writes it whole, so without the lock
+/// across programs the later write deletes what the earlier one added.
+#[test]
+fn writes_from_programs_at_the_same_time_are_all_kept() {
+    const PROGRAMS: usize = 6;
+    const PER_PROGRAM: usize = 15;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("credentials.json");
+    let children: Vec<_> = (0..PROGRAMS)
+        .map(|id| {
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "child", "--nocapture"])
+                .env(STEP, format!("burst:{id}"))
+                .env(FILE, &path)
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    let read = store(&path);
+    for id in 0..PROGRAMS {
+        for index in 0..PER_PROGRAM {
+            let key = SecretKey::sasl_password(&format!("p{id}-{index}"));
+            assert!(read.contains(&key).unwrap(), "lost p{id}-{index}");
+        }
+    }
 }

@@ -1824,8 +1824,8 @@ reduced-motion setting turn them off. Tests: `cargo test -p cayenchat-ui
 translate` (the pure part is `translate_effect`).
 
 The tests (`cargo test -p cayenchat-translate ipc`, and in `cayenchat-ui` one
-filter at a time: `cargo test -p cayenchat-ui cli`, `... translate`,
-`... copy_helper`) run the socket and shared command against a fake
+filter at a time: `cargo test -p cayenchat-ui cli`, `... translate`; the copy helper's are
+`cargo test -p cayenchat-translate-ui copy_helper`) run the socket and shared command against a fake
 translator. The command logic is in `cayenchat-translate-cli`; its host adapter
 in CayenChat reads settings and the external server's API key, supplies its
 help text, and performs panel IPC. Other hosts can supply their own help and

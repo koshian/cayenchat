@@ -456,7 +456,11 @@ impl SystemBackend {
             .get_or_init(|| {
                 let entries: Arc<dyn EntryStore> = Arc::new(KeyringEntries);
                 if cfg!(target_os = "macos") {
-                    Arc::new(VaultBackend::new(entries))
+                    let vault = VaultBackend::new(entries);
+                    Arc::new(match local_credentials_path() {
+                        Ok(path) => vault.with_lock_file(lock_file_beside(&path)),
+                        Err(_) => vault,
+                    })
                 } else {
                     Arc::new(EntryBackend::new(entries))
                 }
@@ -559,6 +563,41 @@ pub const VAULT_ENTRY: &str = "secrets";
 pub struct VaultBackend {
     entries: Arc<dyn EntryStore>,
     state: Mutex<VaultState>,
+    /// The lock file the programs of the user take around a write.
+    lock_path: Option<PathBuf>,
+}
+
+/// A lock across the programs of the user (CayenChat and Cayenslate, #1587)
+/// for a read-modify-write of the credentials: without it, two programs that
+/// read the same contents each write back their own change and the later
+/// write deletes the earlier. It is a lock on a file of its own beside the
+/// credentials, released when dropped or when the process ends, so a program
+/// that dies holding it blocks no one. When the file cannot be locked the
+/// write goes on without it, as before.
+struct ProgramsLock(#[allow(dead_code)] Option<fs::File>);
+
+impl ProgramsLock {
+    fn take(path: Option<&Path>) -> Self {
+        let file = path.and_then(|path| {
+            if let Some(directory) = path.parent() {
+                let _ = crate::private_file::create_dir(directory);
+            }
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(path)
+                .ok()?;
+            file.lock().ok()?;
+            Some(file)
+        });
+        Self(file)
+    }
+}
+
+/// The lock file beside a credential file.
+fn lock_file_beside(path: &Path) -> PathBuf {
+    path.with_extension("lock")
 }
 
 #[derive(Default)]
@@ -574,7 +613,14 @@ impl VaultBackend {
         Self {
             entries,
             state: Mutex::new(VaultState::default()),
+            lock_path: None,
         }
+    }
+
+    /// Writes of this vault take the lock file at `path` (see [`ProgramsLock`]).
+    pub fn with_lock_file(mut self, path: PathBuf) -> Self {
+        self.lock_path = Some(path);
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VaultState> {
@@ -600,8 +646,9 @@ impl VaultBackend {
     /// first read: another program of the user (CayenChat and Cayenslate
     /// share the entry, #1587) may have saved a secret since, and writing
     /// the old copy back whole would delete it. A write is rare, so the
-    /// extra read costs little; lookups still read once. Two writes at the
-    /// same instant can still lose one: there is no lock across programs.
+    /// extra read costs little; lookups still read once. The caller holds
+    /// [`ProgramsLock`] from here to the write, so two programs do not
+    /// start from the same copy.
     fn reload<'a>(
         &self,
         state: &'a mut VaultState,
@@ -650,6 +697,7 @@ impl CredentialBackend for VaultBackend {
             state.separate_checked.insert(name);
             return Ok(None);
         };
+        let _programs = ProgramsLock::take(self.lock_path.as_deref());
         let mut secrets = self.reload(&mut state)?.clone();
         secrets.insert(name.clone(), value.clone());
         if self.store(&mut state, secrets).is_ok() {
@@ -661,6 +709,7 @@ impl CredentialBackend for VaultBackend {
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
         let name = key.name();
         let mut state = self.lock();
+        let _programs = ProgramsLock::take(self.lock_path.as_deref());
         let secrets = self.reload(&mut state)?;
         if secrets.get(&name).map(String::as_str) != Some(value.expose()) {
             let mut secrets = secrets.clone();
@@ -674,6 +723,7 @@ impl CredentialBackend for VaultBackend {
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
         let name = key.name();
         let mut state = self.lock();
+        let _programs = ProgramsLock::take(self.lock_path.as_deref());
         let secrets = self.reload(&mut state)?;
         if secrets.contains_key(&name) {
             let mut secrets = secrets.clone();
@@ -823,6 +873,7 @@ impl CredentialBackend for LocalFileBackend {
 
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _programs = ProgramsLock::take(Some(&lock_file_beside(&self.path)));
         let mut secrets = self.read()?;
         secrets.insert(key.name(), value.expose().to_owned());
         self.write(secrets)
@@ -830,6 +881,7 @@ impl CredentialBackend for LocalFileBackend {
 
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _programs = ProgramsLock::take(Some(&lock_file_beside(&self.path)));
         let mut secrets = self.read()?;
         if secrets.remove(&key.name()).is_some() {
             self.write(secrets)?;
@@ -1152,8 +1204,13 @@ mod tests {
         store.delete(&key).unwrap();
         assert!(store.get(&key).unwrap().is_none());
         assert!(!fs::read_to_string(&path).unwrap().contains("local-secret"));
-        // No temporary files are left behind.
-        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        // No temporary files are left behind: the file and its lock file.
+        let mut names: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["credentials.json", "credentials.lock"]);
     }
 
     #[test]

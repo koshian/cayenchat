@@ -2903,6 +2903,21 @@ pub fn cayenslate_settings_path() -> Result<PathBuf, String> {
     }
 }
 
+/// The lock file of the copy-twice helpers (#1587): shared by CayenChat and
+/// Cayenslate, so that only one helper of the user watches the clipboard at a
+/// time and one double copy opens one window. Nothing is created here.
+pub fn copy_helper_lock_path() -> Result<PathBuf, String> {
+    #[cfg(feature = "test-build")]
+    {
+        Ok(test_build_directory()?.join("copy-helper.lock"))
+    }
+    #[cfg(not(feature = "test-build"))]
+    {
+        let base = dirs::data_dir().ok_or("Could not find the user data directory.")?;
+        Ok(base.join("cayenchat-shared").join("copy-helper.lock"))
+    }
+}
+
 /// Where the running Cayenslate window listens for `cayenslate --panel`
 /// (#1586): a socket (`<runtime directory>`, else `<data directory>`,
 /// `/cayenslate/ipc/panel.sock`; a test build's directory instead) or, on

@@ -11,5 +11,8 @@
   "cayenslate_server_applied": "The server settings were saved.",
   "cayenslate_model_default": "Model",
   "cayenslate_model_default_hint": "The model of the translation window when it opens, and of the cayenslate command when it is not given --model.",
-  "cayenslate_no_daemon": "The translation daemon (cayenslated) was not found beside this program, so the model on this computer cannot be used. An external server still can."
+  "cayenslate_no_daemon": "The translation daemon (cayenslated) was not found beside this program, so the model on this computer cannot be used. An external server still can.",
+  "cayenslate_copy_helper": "Translate from other apps",
+  "cayenslate_copy_helper_hint": "Opens the text you copy in another app in this window when you press Cmd+C twice (within about half a second). A small helper runs while Cayenslate is running. It looks only at whether Cmd is down when the clipboard changes, needs no input-monitoring or accessibility permission, reads the text only at Cmd+C twice (not if an app marked it secret), keeps and logs nothing, and passes the text only to Cayenslate. Only one helper watches at a time: if CayenChat's is already running, copying twice opens CayenChat's window instead, until it quits.",
+  "cayenslate_copy_helper_hint_windows": "Opens the text you copy in another app in this window when you press Ctrl+C twice (within about half a second). A small helper runs while Cayenslate is running. It looks only at whether Ctrl and C are down, right after a copy, needs no input-monitoring or accessibility permission, reads the text only at Ctrl+C twice (not if an app marked it secret), keeps and logs nothing, and passes the text only to Cayenslate. Only one helper watches at a time: if CayenChat's is already running, copying twice opens CayenChat's window instead, until it quits."
 }

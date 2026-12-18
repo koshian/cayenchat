@@ -427,42 +427,34 @@ fn the_helper_refuses_a_key_it_cannot_use() {
     );
 }
 
-fn not_running() -> Option<Result<(), ipc::ClientError>> {
-    Some(Err(ipc::ClientError::NotRunning(std::io::Error::from(
-        std::io::ErrorKind::NotFound,
-    ))))
-}
-
-/// Runs `hand_over` with the Cayenslate window's answer and says which doors
-/// were knocked on, in order.
-fn doors(cayenslate: Option<Result<(), ipc::ClientError>>) -> Vec<&'static str> {
-    let knocked = std::cell::RefCell::new(Vec::new());
-    hand_over(
-        || {
-            knocked.borrow_mut().push("cayenslate");
-            cayenslate
-        },
-        || {
-            knocked.borrow_mut().push("cayenchat");
-            Some(Ok(()))
-        },
-    );
-    knocked.into_inner()
-}
-
 #[test]
-fn a_running_cayenslate_window_alone_gets_the_double_copy() {
-    assert_eq!(doors(Some(Ok(()))), ["cayenslate"]);
+fn the_helper_needs_its_door_and_its_lock() {
+    let args = |list: &[&str]| {
+        list.iter()
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(super::main(&args(&[EXIT_WITH_STDIN])), 2);
+    assert_eq!(super::main(&args(&[EXIT_WITH_STDIN, DOOR, "a.sock"])), 2);
+    assert_eq!(super::main(&args(&[EXIT_WITH_STDIN, LOCK])), 2);
 }
 
+/// One helper of the user watches at a time, so one double copy never opens
+/// a window in each product; the next one takes over when the holder ends.
 #[test]
-fn without_a_cayenslate_window_the_double_copy_goes_to_cayenchat() {
-    assert_eq!(doors(not_running()), ["cayenslate", "cayenchat"]);
-    assert_eq!(doors(None), ["cayenslate", "cayenchat"]);
-}
+fn only_one_helper_holds_the_watch_and_the_next_takes_over() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("shared").join("copy-helper.lock");
+    let poll = Duration::from_millis(10);
+    let holder = take_the_watch(&path, poll).expect("the first helper watches");
 
-#[test]
-fn a_cayenslate_window_that_refuses_is_not_asked_around() {
-    let refused = Some(Err(ipc::ClientError::Refused(ipc::Reason::Busy)));
-    assert_eq!(doors(refused), ["cayenslate"]);
+    let waiting = {
+        let path = path.clone();
+        std::thread::spawn(move || take_the_watch(&path, poll).is_some())
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!waiting.is_finished(), "a second helper must wait");
+
+    drop(holder);
+    assert!(waiting.join().unwrap(), "the second helper takes over");
 }

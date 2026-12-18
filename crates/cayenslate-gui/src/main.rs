@@ -30,6 +30,13 @@ opens as well. The cayenslate command (--panel) opens the window with a text.
 
 fn main() {
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // The copy-twice helper is this program run again (shared with CayenChat).
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "copy-helper")
+    {
+        std::process::exit(cayenchat_translate_ui::copy_helper::main(&arguments[1..]));
+    }
     let mut settings = false;
     for argument in &arguments {
         match argument.to_str() {

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use cayenchat_translate::ipc::{Command, Listening, Reason};
 use cayenchat_translate::model::ModelStore;
 use cayenchat_translate::{CancelToken, ModelId, Request, Translator};
-use cayenchat_translate_ui::{PanelHost, TextCatalog, TextKey, panel::Panel};
+use cayenchat_translate_ui::{PanelHost, TextCatalog, TextKey, copy_helper, panel::Panel};
 use cayenchat_ui_common::theme::UiTheme;
 use cayenslate::{Server, Settings, backend, settings};
 use futures_util::StreamExt;
@@ -47,6 +47,8 @@ pub struct Cayenslate {
     quit_pending: bool,
     door: CancelToken,
     _listening: Option<Listening>,
+    /// The copy-twice helper, while its setting is on.
+    copy_helper: Option<copy_helper::Helper>,
 }
 
 impl Drop for Cayenslate {
@@ -87,9 +89,25 @@ impl Cayenslate {
             quit_pending: false,
             door: CancelToken::new(),
             _listening: None,
+            copy_helper: None,
         };
         this.listen(cx);
+        this.sync_copy_helper();
         this
+    }
+
+    /// Runs the copy-twice helper while the setting is on (macOS and
+    /// Windows). It hands the text to this program's own door only
+    /// (`copy_helper::take_the_watch` makes one helper watch at a time).
+    fn sync_copy_helper(&mut self) {
+        if !self.settings.copy_helper {
+            self.copy_helper = None;
+        } else if self.copy_helper.is_none() {
+            self.copy_helper = cayenchat_storage::cayenslate_ipc_path()
+                .ok()
+                .zip(cayenchat_storage::copy_helper_lock_path().ok())
+                .and_then(|(door, lock)| copy_helper::Helper::start(&door, &lock, None));
+        }
     }
 
     /// Opens the door `cayenslate --panel` knocks on.
@@ -157,6 +175,12 @@ impl Cayenslate {
         // goes into, else the settings'. One that is not downloaded is an
         // error, never another model in its place (#1189).
         let model = request.model.unwrap_or_else(|| self.panel_model(cx));
+        // A model the other product (CayenChat shares the directory, D129)
+        // downloaded since the last look is there now: look again before
+        // refusing, only for a request that would be refused.
+        if !self.model_usable(model) && !self.server_active() && models_on_disk().contains(&model) {
+            self.refresh_models(cx);
+        }
         if !self.model_usable(model) {
             let reason = if self.server_active() {
                 Reason::Server
@@ -203,6 +227,7 @@ impl Cayenslate {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         change(&mut self.settings);
+        self.sync_copy_helper();
         if rebuild {
             self.translator = None;
         } else if let Some(translator) = &self.translator {

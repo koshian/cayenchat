@@ -440,9 +440,12 @@ the credential store) and GPUI; it has no `irc-core`, `app`, `upload`, `media`
 or `ui`. They share the daemon's destination and the model directory with
 CayenChat and have a settings file and a `panel` socket of their own.
 
-`copy_helper.rs` (with `copy_helper/macos.rs` and
-`copy_helper/windows.rs`) is `cayenchat copy-helper`, the clipboard watcher the
-app starts as a child process (#1179, D102): the clipboard of each system is a
+`copy_helper.rs` of `translate-ui` (with `copy_helper/macos.rs` and
+`copy_helper/windows.rs`) is `copy-helper`, the clipboard watcher that CayenChat
+(`cayenchat copy-helper`) and Cayenslate (`cayenslate-gui copy-helper`) each
+start as a child process (#1179, D102, D129): it hands the text to the door of
+the product that started it only, and one helper of the user watches at a time
+(a lock file). The clipboard of each system is a
 `Source`, and no content is read before a double copy. That decision is
 `DoubleCopy` on macOS (two changes of the clipboard's count within 500 ms) and
 `DoubleCtrlC` (`copy_helper/ctrl_c.rs`, #1271) on Windows (two changes with

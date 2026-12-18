@@ -160,7 +160,9 @@ impl SettingsWindow {
     /// system cannot register as a hotkey is refused like one that types text.
     fn copy_key_recorded(&mut self, recorded: Recorded, cx: &mut Context<Self>) {
         match recorded {
-            Recorded::Key(key) if crate::copy_helper::Hotkey::parse(&key).is_some() => {
+            Recorded::Key(key)
+                if cayenchat_translate_ui::copy_helper::Hotkey::parse(&key).is_some() =>
+            {
                 self.shortcut_recording = None;
                 self.settings.values.experimental.copy_helper_key = Some(key);
             }
