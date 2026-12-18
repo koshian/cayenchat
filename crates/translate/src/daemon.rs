@@ -113,6 +113,9 @@ struct Daemon {
 
 struct Seen {
     device: DeviceChoice,
+    /// Counts the changes of the device, so that a request that was taken up
+    /// for an older one does not use up the retry of a newer one.
+    changes: u64,
     retry_gpu: Vec<ModelId>,
 }
 
@@ -125,20 +128,28 @@ impl Daemon {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         if seen.device != settings.device {
             seen.device = settings.device;
+            seen.changes += 1;
             seen.retry_gpu = ModelId::ALL.to_vec();
         }
         settings
     }
 
-    /// Whether `model`'s request on the device of the settings asks to try
-    /// the GPU again: once after a change, and only when it asks the GPU.
-    fn take_gpu_retry(&self, model: ModelId, device: Device) -> bool {
+    /// The change of the device that `model`'s request on the device of the
+    /// settings is to retry the GPU for: once after a change, and only when
+    /// it asks the GPU. It is used up by [`Self::retried`], when the request
+    /// is taken up.
+    fn gpu_retry_due(&self, model: ModelId, device: Device) -> Option<u64> {
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        (device == Device::Gpu && seen.retry_gpu.contains(&model)).then_some(seen.changes)
+    }
+
+    /// Uses up `model`'s retry of the change `changes`, unless the device has
+    /// changed again since.
+    fn retried(&self, model: ModelId, changes: u64) {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        let pending = seen.retry_gpu.contains(&model);
-        if pending && device == Device::Gpu {
+        if seen.changes == changes {
             seen.retry_gpu.retain(|m| *m != model);
         }
-        pending && device == Device::Gpu
     }
 
     /// Applies `update` to the settings as they are now and saves them. They
@@ -155,6 +166,7 @@ impl Daemon {
         request: Request,
         device: Device,
         retry_gpu: bool,
+        due: Option<(ModelId, u64)>,
         peer: &Peer,
     ) -> Result<Answer, Reason> {
         let cancel = CancelToken::new();
@@ -176,6 +188,10 @@ impl Daemon {
                 Error::Engine(_) => Reason::WorkerStart,
                 error => Reason::from(&error),
             })?;
+        // A request that was not taken up leaves the retry to the next one.
+        if let Some((model, changes)) = due {
+            self.retried(model, changes);
+        }
         loop {
             match result.recv_timeout(PEER_POLL) {
                 Ok((translated, ran)) => {
@@ -269,7 +285,11 @@ impl Service for Daemon {
                     return Ok(Err(Reason::BadInput));
                 };
                 // A request of the settings' device retries once per change.
-                let retry_gpu = retry_gpu.unwrap_or_else(|| self.take_gpu_retry(model, device));
+                let due = match retry_gpu {
+                    Some(_) => None,
+                    None => self.gpu_retry_due(model, device).map(|c| (model, c)),
+                };
+                let retry_gpu = retry_gpu.unwrap_or(due.is_some());
                 let request = Request {
                     text,
                     source,
@@ -277,7 +297,7 @@ impl Service for Daemon {
                     model: Some(model),
                 };
                 Ok(Ok(Box::new(move |peer: &Peer| {
-                    self.translate(request, device, retry_gpu, peer)
+                    self.translate(request, device, retry_gpu, due, peer)
                 })))
             }
             _ => Ok(Err(Reason::BadInput)),
@@ -310,6 +330,7 @@ pub fn serve(
         translator: Arc::new(translator),
         seen: Mutex::new(Seen {
             device: store.load().device,
+            changes: 0,
             retry_gpu: Vec::new(),
         }),
         store,

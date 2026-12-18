@@ -753,6 +753,29 @@ fn choosing_the_device_lets_a_failed_gpu_be_tried_again_once() {
 }
 
 #[test]
+fn a_rejected_request_leaves_the_gpu_retry_to_the_next() {
+    let broken = Arc::new(AtomicBool::new(true));
+    let daemon = run(gpu_translator(broken.clone()), KEPT);
+    let client = daemon.client();
+    let choose = |device| {
+        client
+            .change_settings(Update {
+                device: Some(device),
+                ..Update::default()
+            })
+            .unwrap();
+    };
+    let ask = |text| client.translate_on_default_device(&request(text), &CancelToken::new());
+    choose(DeviceChoice::Auto);
+    assert_eq!(ask("x").unwrap().device, Some((Device::Cpu, true)));
+    broken.store(false, Ordering::SeqCst);
+    choose(DeviceChoice::Gpu);
+    // Not taken up: nothing was asked of the GPU.
+    assert!(ask(" ").is_err());
+    assert_eq!(ask("x").unwrap().device, Some((Device::Gpu, false)));
+}
+
+#[test]
 fn a_command_translator_leaves_the_model_and_device_to_the_settings() {
     let daemon = run(model_echo(), KEPT);
     daemon
