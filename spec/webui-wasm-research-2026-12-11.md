@@ -125,23 +125,35 @@ WebAssembly showcase はこれらの CayenChat での動作保証ではない。
 2. #1597: model/app表示モデルと表示ロジックを必要最小限に整理し、Desktop UIで共通型を実際に使う。初期化は `AppState::with_networks`、更新は adapter event から `AppState::apply` と desktop描画箇所まで追い、型のlayout / messageサイズと desktop の再描画・ログ経路を既存基準と比較する。
 3. #1598: WebUIをdesktopと同じ表示型および共有表示ロジックで描画し、その初期表示とイベント更新の利用箇所をコードとテストで示す。GPUI の single-threaded browser entry は wasm 向けに別 crate に置き、Web backend の描画も確認する。model/app の wasm check だけを WebUI 実装完了の証拠としない。
 
-### #1598 の browser entry
+### #1571 の初期snapshot表示 (#1598 の browser entry)
 
-`crates/webui` は共有 `AppState` を初期化し、`Conversation.messages` の `Message` と
-`app::ConnectionStatus` を GPUI view で表示する。2 秒後の `Online` / message サンプル
-イベントは同じ `AppState::apply` 経路で適用され、状態表示を更新して同じ conversation
-log に行を追加する。sender と本文は desktop log と同じ
-`model::display::neutralize_bidi` gate を描画時に通す。browser entry は host connection、
-profile、credentials を持たず、初期値や `AppState` を serialize しない。
+`crates/webui` は同一 origin の `/api/snapshot` を受け取り、ホストから届いた ID と
+初期表示値を共有 `AppState` / model に復元してから GPUI view を開く。接続状態、会話名、
+topic、members、messages を desktop と同じ model 型で読む。snapshot の各ログ行のdisplay
+timeだけは HTTP形式にある文字列のため、会話IDごとのWebUI側リストで保持して表示する。
+ログ本体の複製ではない。members表示は最大100件に制限し、残りの件数を示す。channel名、
+member label、senderは描画時に `model::display::shown_line` を通す。message本文は描画時に
+`model::display::strip_formatting` と `shown_line` を通す。browser entry は host connection、
+profile、credentials を持たず、`AppState` を serialize しない。更新イベントの購読と再同期は
+後続 part に残す。
 
 desktop の Kit/native-theme 依存は使わず、GPUI 0.3.12 の single-threaded Web backend を
 選ぶ。`gpui-pre-web` multithreaded feature を無効にして stable wasm target で build する。
 標準の UI family `.SystemUIFont` に対応する IBM Plex Sans をアセットとして登録する。
-loader は静的な開発用 HTML で、HTTP server / transport はこの issue の対象外。
-初期状態と event update の一致は `cayenchat-webui` のテストで確認する。
+loader は静的な HTML で、同一 origin の `/api/snapshot` を取得してから
+`start(snapshot)` に渡す。HTTP server / transport はこの issue の対象外。
+WebUI はHTTP応答のデシリアライズ専用型から、ホストが割り当てた network / conversation ID、
+接続状態、会話、メンバー、ログを既存の `AppState` / `model` に取り込んで描画する。
+この型は transport schema であり、別の表示モデルではない。snapshot取得失敗・不正な本文は
+画面に一般的な読み込み失敗を表示する。ログ本文とsenderは上記の共通display gateを通す。
+WebUIは接続設定・資格情報・host接続を持たず、
+初期値や `AppState` 全体をserializeしない。HTTP境界の有効化・認可・安全性は #1570 に残す。
+初期snapshotの取り込みは `cayenchat-webui` のテストで確認する。リアルタイム更新は後続part。
 
 開発時の描画確認は次で再現できる。`wasm-bindgen-cli` は lockfile の `wasm-bindgen`
 と同じ 0.2.128 を使う。生成物は worktree の一時領域に置き、静的ページを配信する。
+ページと `/api/snapshot` は同一 origin から配信する必要がある。静的ファイルだけを置く
+場合は、API path を #1570 の loopback endpoint に転送する reverse proxy を使う。
 
 ```sh
 cargo test -p cayenchat-webui --locked
@@ -153,9 +165,22 @@ wasm-bindgen --target web --out-dir target/tmp/webui-site/pkg \
 python3 -m http.server 8765 --directory target/tmp/webui-site
 ```
 
-Chromium headless の WebGL2 / SwiftShader で canvas に初期行と2秒後の追加行が描かれる。
+Chromium headless の WebGL2 / SwiftShader で canvas に初期 snapshot の行が描かれる。
 WebGPU が使えない環境では WebGL2 fallback を選ぶ。スクロール、resize、日本語 IME 等の
-ブラウザ固有動作は次の #1592 の確認結果を参照する。
+ブラウザ固有動作は次の #1592 の確認結果を参照する。#1592 の2秒後の追加行は当時の
+browser entry のデモ更新であり、現在の初期snapshot経路には含めない。
+
+#### #1571 の検証結果 (2026-12-19)
+
+- `cargo fmt --all` を実行し、`cargo test -p cayenchat-webui --locked` の3件が成功した。
+  snapshot値を既存 `AppState` に入れ、ホストのID、status、topic、members、messages と
+  表示時刻が保持されることをテストする。
+- `cargo build --target wasm32-unknown-unknown -p cayenchat-webui --lib --locked` が成功した。
+- wasm-bindgen 0.2.128 で生成した browser entry を Chrome for Testing 155.0.8059.84 の
+  headless WebGL2 / SwiftShader で起動した。同一originのローカルHTTP fixtureからsnapshotを
+  取得し、接続状態 `Connected`、`#cayenchat`、`@alice` / `bob`、日本語の初期ログと
+  snapshot時刻 `12:34` の描画を確認した。API fixtureを使ったブラウザ確認であり、実アプリの
+  WebUI server 起動・配信設定のE2E確認ではない。
 
 ## 5. #1592 のブラウザ検証 (2026-12-16)
 
