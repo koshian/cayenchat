@@ -3260,12 +3260,16 @@ async fn run_cancellable(
                 }
             }
             incoming = link.next() => {
-                // Sends the application already got accepted come first: a
-                // NICK or QUIT in `incoming` must find them in `paced` or
-                // `held`, or they would be written to the name's next holder.
-                // Only what is queued now is taken, so input is not starved.
+                // During an alive check, sends the application already got
+                // accepted are taken into `held` first: a NICK or QUIT in
+                // `incoming` must find them there, or they would be written
+                // to the name's next holder. Nothing is written meanwhile, so
+                // this does not reorder sends. A pending quit request keeps
+                // its priority (see `next_command`). Only what is queued now
+                // is taken, so input is not starved.
                 let mut stop = false;
-                for _ in 0..commands.len() {
+                let take = if worker.alive_check.is_some() && !worker.events.quit.is_requested() { commands.len() } else { 0 };
+                for _ in 0..take {
                     let Ok(command) = commands.try_recv() else { break };
                     if worker.on_command(Some(command), &mut link).await.is_break() {
                         stop = true;
