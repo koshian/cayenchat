@@ -112,8 +112,6 @@ pub const MAX_SEND_LINES: usize = 100;
 /// seconds). Servers that count flood (IRCnet's ircd, ratbox, hybrid) cut the
 /// link when many lines arrive together; fakelag servers delay everything.
 const PACED_BURST: usize = 4;
-/// Server lines handled ahead of one due paste timer.
-const PACED_DRAIN_LINES: usize = 1024;
 #[cfg(not(test))]
 const PACED_INTERVAL: Duration = Duration::from_secs(2);
 /// Short in tests, which run against a real socket in real time.
@@ -3607,18 +3605,16 @@ impl Worker {
 
     /// The paste timer fired. A line the server already sent (a NICK or QUIT
     /// ending the identity a waiting paste addresses) is handled before the
-    /// paste is written to the name's next holder. At most
-    /// [`PACED_DRAIN_LINES`] are taken per call; if more are ready, nothing
-    /// is sent now and the timer, still due, fires again, so other branches
-    /// of the loop get their turn in between.
+    /// paste is written to the name's next holder. One line is taken per
+    /// call and nothing is sent then; the timer, still due, fires again, so
+    /// the other branches of the loop get their turn in between. The probe
+    /// is exempt from Tokio's cooperative budget, which would otherwise
+    /// report a readable socket as not ready.
     async fn on_paced_deadline(&mut self, link: &mut Link) -> Flow {
-        for _ in 0..PACED_DRAIN_LINES {
-            let Some(incoming) = link.next().now_or_never() else {
-                return self.send_paced().await;
-            };
-            self.on_incoming(incoming).await?;
+        match tokio::task::unconstrained(link.next()).now_or_never() {
+            Some(incoming) => self.on_incoming(incoming).await,
+            None => self.send_paced().await,
         }
-        ControlFlow::Continue(())
     }
 
     /// Sends the waiting lines that are due: the burst at once, then one

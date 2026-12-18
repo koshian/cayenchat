@@ -1152,16 +1152,25 @@ fn waiting_pasted_lines_for_a_user_who_renamed_are_not_sent_to_the_new_holder() 
 /// interval and the paste's timer is due while the rename still waits.
 #[test]
 fn a_backlogged_rename_is_handled_before_the_next_waiting_line_is_sent() {
-    backlogged_end_of_identity("NICK carol");
+    backlogged_end_of_identity("NICK carol", 513);
 }
 
 #[test]
 fn a_backlogged_quit_is_handled_before_the_next_waiting_line_is_sent() {
-    backlogged_end_of_identity("QUIT :bye");
+    backlogged_end_of_identity("QUIT :bye", 513);
+}
+
+/// A backlog that spans refills of the read buffer, where a read can yield to
+/// the scheduler although data is available.
+#[test]
+fn a_rename_behind_a_long_backlog_is_handled_before_the_next_waiting_line_is_sent() {
+    backlogged_end_of_identity("NICK carol", 900);
+    backlogged_end_of_identity("QUIT :bye", 900);
 }
 
 /// Also when a command (here a message to `#control`) arrives meanwhile.
-fn backlogged_end_of_identity(ending: &'static str) {
+/// Every flood line is 32 bytes with its CRLF.
+fn backlogged_end_of_identity(ending: &'static str, flood_lines: usize) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (burst_seen, wait_burst) = std_mpsc::channel::<()>();
@@ -1171,8 +1180,8 @@ fn backlogged_end_of_identity(ending: &'static str) {
         let first = timed_privmsgs(&mut reader, PACED_BURST);
         burst_seen.send(()).unwrap();
         let mut flood = String::new();
-        for n in 0..513 {
-            flood.push_str(&format!(":x!u@h PRIVMSG #c :m{n}\r\n"));
+        for n in 0..flood_lines {
+            flood.push_str(&format!(":x!u@h PRIVMSG #c :{n:011}\r\n"));
         }
         flood.push_str(&format!(":bob!u@h {ending}\r\n:dave!u2@h2 NICK bob\r\n"));
         reader.get_mut().write_all(flood.as_bytes()).unwrap();
