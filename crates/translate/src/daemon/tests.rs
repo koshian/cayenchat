@@ -807,3 +807,66 @@ fn a_command_translator_leaves_the_model_and_device_to_the_settings() {
     // A model it names is checked here, and used as named.
     assert!(matches!(ask(Some(ModelId::Plamo2b)), Err(Error::NoModel)));
 }
+
+#[test]
+fn requests_at_the_same_time_try_the_gpu_again_only_once() {
+    let broken = Arc::new(AtomicBool::new(true));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    struct Echo;
+    impl crate::worker::Backend for Echo {
+        fn translate(&mut self, request: &Request, _: &CancelToken) -> Result<String, Error> {
+            Ok(request.text.clone())
+        }
+    }
+    let (down, tried) = (broken.clone(), attempts.clone());
+    let loader: crate::worker::Loader = Box::new(move |_, device, _| {
+        if device == Device::Gpu {
+            tried.fetch_add(1, Ordering::SeqCst);
+        }
+        let ran = if down.load(Ordering::SeqCst) {
+            Device::Cpu
+        } else {
+            device
+        };
+        Ok((Box::new(Echo) as Box<dyn crate::worker::Backend>, ran))
+    });
+    let directory = tempdir();
+    let store = settings::Store::in_directory(directory.path());
+    let daemon = Daemon {
+        translator: Arc::new(Translator::with_loader(loader, KEPT)),
+        seen: Mutex::new(super::DeviceSeen {
+            device: store.load().device,
+            retry_gpu: Vec::new(),
+        }),
+        store,
+    };
+    let choose = |device| {
+        daemon
+            .update(Update {
+                model: None,
+                device: Some(device),
+            })
+            .unwrap();
+    };
+    // All read before any is run: their order is the order they are taken up.
+    let read = |text: &str| {
+        let message = format!("cayenslated/2 translate - en - - {}\n{text}", text.len());
+        let mut stream = std::io::Cursor::new(message.into_bytes());
+        // The header is the line the protocol reads; the body follows it.
+        daemon.read(&mut stream).unwrap().unwrap()
+    };
+    choose(DeviceChoice::Auto);
+    let replies: Vec<_> = (0..6).map(|_| read("x")).collect();
+    for reply in replies {
+        assert_eq!(reply(&Peer::none()).unwrap().tag, Some("cpu-fallback"));
+    }
+    let first = attempts.load(Ordering::SeqCst);
+    assert_eq!(first, 1);
+    broken.store(false, Ordering::SeqCst);
+    choose(DeviceChoice::Gpu);
+    let replies: Vec<_> = (0..6).map(|_| read("x")).collect();
+    for reply in replies {
+        reply(&Peer::none()).unwrap();
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), first + 1);
+}
