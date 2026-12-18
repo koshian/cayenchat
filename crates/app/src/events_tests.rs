@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-use cayenchat_model::Message;
+use cayenchat_model::{MemberChange, Message};
 
 use super::*;
 use crate::{NetworkConfig, test_rules};
@@ -105,7 +105,6 @@ fn joined(channel: &str) -> Event {
     Event::Joined {
         channel: channel.into(),
         replayed: false,
-        line: format!("joined {channel}"),
     }
 }
 
@@ -140,7 +139,6 @@ fn part_after_casemapping_change_clears_the_exact_channel_row() {
         Some(curly),
         Event::Parted {
             channel: "#room{".into(),
-            line: "me left #room{".into(),
         },
     );
 
@@ -191,14 +189,9 @@ fn own_part_activity_stays_with_departed_row_without_cross_event_state() {
         Some(curly),
         Event::OwnParted {
             channel: "#room{".into(),
-            line: "me left #room{".into(),
-            activity: "me left #room{".into(),
+            actor: "me".into(),
+            reason: None,
             meta: MessageMeta::live(),
-            log: vec![ActivityLog {
-                kind: LogKind::Part,
-                nick: "me".into(),
-                body: String::new(),
-            }],
         },
     );
     assert_eq!(effects.len(), 2);
@@ -208,7 +201,7 @@ fn own_part_activity_stays_with_departed_row_without_cross_event_state() {
     assert!(!state.is_active_channel(curly));
     assert_eq!(
         state.conversation(curly).unwrap().messages[0].text,
-        "me left #room{"
+        "me has left"
     );
 
     let notifications = rules();
@@ -229,20 +222,16 @@ fn own_part_activity_stays_with_departed_row_without_cross_event_state() {
         Some(square),
         Event::ChannelActivity {
             channel: "#room{".into(),
-            text: "bob left #room{".into(),
-            level: ActivityLevel::Note,
+            actor: "bob".into(),
+            change: ActivityChange::Left { reason: None },
+            members: Vec::new(),
             meta: MessageMeta::live(),
-            log: vec![ActivityLog {
-                kind: LogKind::Part,
-                nick: "bob".into(),
-                body: String::new(),
-            }],
         },
     );
 
     assert_eq!(
         state.conversation(square).unwrap().messages[0].text,
-        "bob left #room{"
+        "bob has left"
     );
     assert!(matches!(
         &effects[..],
@@ -277,14 +266,10 @@ fn activity_uses_the_folded_channel_row_when_exact_row_is_unjoined() {
         Some(square),
         Event::ChannelActivity {
             channel: "#room{".into(),
-            text: "bob left #room{".into(),
-            level: ActivityLevel::Note,
+            actor: "bob".into(),
+            change: ActivityChange::Left { reason: None },
+            members: Vec::new(),
             meta: MessageMeta::live(),
-            log: vec![ActivityLog {
-                kind: LogKind::Part,
-                nick: "bob".into(),
-                body: String::new(),
-            }],
         },
     );
 
@@ -330,7 +315,6 @@ fn part_clears_the_only_joined_folded_channel_when_exact_row_is_unjoined() {
         Some(square),
         Event::Parted {
             channel: "#room{".into(),
-            line: "me left #room{".into(),
         },
     );
 
@@ -391,6 +375,7 @@ fn a_channel_message_marks_unread_and_asks_for_a_log_and_notification() {
         effects,
         [Effect::Received(Received {
             channel: Some("#b".into()),
+            channel_id: Some(b),
             sender: "bob".into(),
             text: "me: hi".into(),
             kind: Kind::Message,
@@ -520,7 +505,6 @@ fn older_history_stays_with_its_conversation_when_name_rules_change() {
         Some(second),
         Event::Parted {
             channel: "#room{".into(),
-            line: "parted #room{".into(),
         },
     );
     assert_eq!(effects, [Effect::Parted(second)]);
@@ -628,7 +612,6 @@ fn part_after_older_history_completion_targets_the_named_conversation() {
         Some(second),
         Event::Parted {
             channel: "#room{".into(),
-            line: "parted #room{".into(),
         },
     );
     assert_eq!(effects, [Effect::Parted(second)]);
@@ -668,7 +651,6 @@ fn part_with_an_equivalent_spelling_cancels_the_unique_joined_history_request() 
         Some(square),
         Event::Parted {
             channel: "#room{".into(),
-            line: "parted #room{".into(),
         },
     );
     assert_eq!(effects, [Effect::Parted(square)]);
@@ -772,7 +754,6 @@ fn part_after_history_completion_with_an_equivalent_spelling_stops_the_next_page
         Some(square),
         Event::Parted {
             channel: "#room{".into(),
-            line: "parted #room{".into(),
         },
     );
     assert_eq!(effects, [Effect::Parted(square)]);
@@ -907,10 +888,9 @@ fn joins_leaves_and_members() {
         apply(
             &mut state,
             A,
-            Event::MemberJoined {
-                channel: "#a".into(),
-                nickname: "eve".into(),
-            },
+            list_change(MemberChange::Joined {
+                nickname: "eve".into()
+            }),
         )
         .is_empty()
     );
@@ -924,20 +904,18 @@ fn joins_leaves_and_members() {
     let effects = apply(
         &mut state,
         A,
-        Event::MemberRenamed {
-            channel: "#a".into(),
+        list_change(MemberChange::Renamed {
             from: "eve".into(),
             to: "eva".into(),
-        },
+        }),
     );
     assert_eq!(effects, [Effect::MembersChanged(a)]);
     let effects = apply(
         &mut state,
         A,
-        Event::MemberLeft {
-            channel: "#a".into(),
+        list_change(MemberChange::Left {
             nickname: "bob".into(),
-        },
+        }),
     );
     assert_eq!(effects, [Effect::MembersChanged(a)]);
     let members: Vec<_> = state.conversation(a).unwrap().members.clone();
@@ -947,7 +925,6 @@ fn joins_leaves_and_members() {
         A,
         Event::Parted {
             channel: "#a".into(),
-            line: "parted #a".into(),
         },
     );
     assert_eq!(effects, [Effect::Parted(a)]);
@@ -956,7 +933,18 @@ fn joins_leaves_and_members() {
         state.conversation(a).unwrap().members_revision,
         joined_revision + 3
     );
-    assert_eq!(server_texts(&state).last().unwrap(), "parted #a");
+}
+
+/// A change to `#a`'s list that comes with a replayed activity, which logs
+/// nothing, so only the list change shows in the effects.
+fn list_change(change: MemberChange) -> Event {
+    Event::ChannelActivity {
+        channel: "#a".into(),
+        actor: "x".into(),
+        change: ActivityChange::Joined { mask: None },
+        members: vec![change],
+        meta: MessageMeta::with_provenance(Provenance::Replayed),
+    }
 }
 
 #[test]
@@ -1014,20 +1002,17 @@ fn channel_activity_is_logged_and_a_refused_join_is_shown() {
         A,
         Event::ChannelActivity {
             channel: "#a".into(),
-            text: "bob has joined".into(),
-            level: ActivityLevel::Note,
+            actor: "bob".into(),
+            change: ActivityChange::Joined { mask: None },
+            members: Vec::new(),
             meta: MessageMeta::live(),
-            log: vec![ActivityLog {
-                kind: LogKind::Join,
-                nick: "bob".into(),
-                body: String::new(),
-            }],
         },
     );
     assert_eq!(
         effects,
         [Effect::Log(LogLine {
             private: false,
+            channel_id: Some(id(&state, "#a")),
             conversation: "#a".into(),
             kind: LogKind::Join,
             nick: "bob".into(),
@@ -1044,13 +1029,16 @@ fn channel_activity_is_logged_and_a_refused_join_is_shown() {
         Some(new_channel),
         Event::ChannelActivity {
             channel: "#new".into(),
-            text: "Cannot join".into(),
-            level: ActivityLevel::JoinFailed,
+            actor: "server".into(),
+            change: ActivityChange::JoinFailed {
+                banned: false,
+                reason: "full".into(),
+            },
+            members: Vec::new(),
             meta: MessageMeta::live(),
-            log: Vec::new(),
         },
     );
-    assert_eq!(texts(&state, "#new"), ["Cannot join"]);
+    assert_eq!(texts(&state, "#new"), ["Cannot join: full"]);
     assert!(!state.join_expected(NET, "#new"));
 }
 
@@ -1092,7 +1080,6 @@ fn a_rename_and_quit_reach_the_private_conversation() {
         Event::UserNickChanged {
             from: "Bob".into(),
             to: "rob".into(),
-            line: "Bob is now known as rob".into(),
         },
     );
     assert!(
@@ -1102,8 +1089,7 @@ fn a_rename_and_quit_reach_the_private_conversation() {
     assert_eq!(state.private_id(NET, "rob"), Some(bob));
     let quit = |nickname: &str| Event::UserQuit {
         nickname: nickname.into(),
-        reason: "bye".into(),
-        line: "rob has quit (bye)".into(),
+        reason: Some("bye".into()),
     };
     assert_eq!(apply(&mut state, Some(bob), quit("rob")).len(), 1);
     assert!(apply(&mut state, None, quit("nobody")).is_empty());
@@ -1132,6 +1118,7 @@ fn an_accepted_message_is_confirmed_once() {
         [Effect::OwnMessage(OwnMessage {
             local_id: Some(7),
             private: false,
+            channel_id: Some(id(&state, "#a")),
             conversation: "#a".into(),
             own_nickname: "me".into(),
             text: "helo".into(),
@@ -1265,4 +1252,26 @@ fn a_channel_message_is_logged_under_the_name_the_server_used() {
             if received.channel.as_deref() == Some("#a{")),
         "{effects:?}"
     );
+}
+
+#[test]
+fn a_replayed_activity_is_shown_but_not_logged_again() {
+    let mut state = state();
+    online(&mut state);
+    let activity = |meta| Event::ChannelActivity {
+        channel: "#a".into(),
+        actor: "bob".into(),
+        change: ActivityChange::Joined { mask: None },
+        members: Vec::new(),
+        meta,
+    };
+    let live = apply(&mut state, A, activity(MessageMeta::live()));
+    assert!(matches!(&live[..], [Effect::Log(line)] if line.kind == LogKind::Join));
+    let replayed = apply(
+        &mut state,
+        A,
+        activity(MessageMeta::with_provenance(Provenance::Replayed)),
+    );
+    assert!(replayed.is_empty(), "{replayed:?}");
+    assert_eq!(texts(&state, "#a"), ["bob has joined", "bob has joined"]);
 }

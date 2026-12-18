@@ -482,6 +482,42 @@ fn channels_are_found_under_irc_case_mapping() {
     assert_eq!(state.channel_id(NetworkId(1), "#foo[1]"), None);
 }
 
+/// After a late mapping folds two joined rows alike, a PART whose spelling
+/// differs from both by case clears neither; with only one joined it is unique.
+#[test]
+fn a_folded_part_clears_only_a_unique_joined_row() {
+    let network = NetworkId(1);
+    let mut state = two_networks();
+    state.set_name_rule(network, ASCII);
+    state.joined_channel(network, "#room[");
+    state.joined_channel(network, "#room{");
+    let square = state
+        .conversations()
+        .iter()
+        .find(|c| c.name == "#room[")
+        .unwrap()
+        .id;
+    let curly = state
+        .conversations()
+        .iter()
+        .find(|c| c.name == "#room{")
+        .unwrap()
+        .id;
+    state.set_name_rule(network, BRACKETS);
+
+    assert_eq!(state.parted_channel(network, "#ROOM{"), None);
+    assert!(state.active_channels.contains(&square));
+    assert!(state.active_channels.contains(&curly));
+
+    // An identical spelling is the exact row.
+    assert_eq!(state.parted_channel(network, "#room{"), Some(curly));
+    assert!(state.active_channels.contains(&square));
+    assert!(!state.active_channels.contains(&curly));
+
+    // Only one is joined now, so the folded match is unique.
+    assert_eq!(state.parted_channel(network, "#ROOM{"), Some(square));
+}
+
 /// A network that states another name rule keeps the channels the first
 /// rule would merge apart, per network.
 #[test]

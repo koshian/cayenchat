@@ -1,0 +1,20 @@
+#!/bin/sh
+set -e
+case "$1" in
+    remove)
+        # Only on remove, not purge: the regular package and the Test Build
+        # package replace each other (Conflicts), so by the time the old one is
+        # purged the other one owns the links.
+        for name in cayenslate cayenslate-gui; do
+            if [ "$(readlink "/usr/bin/$name" 2>/dev/null)" = "../lib/cayenslate/$name" ]; then
+                rm -f "/usr/bin/$name"
+            fi
+        done
+        # CayenChat, when installed, has the `cayenslate` command as well
+        # (#1179): give its link back, as its package made it.
+        if [ -x /usr/bin/cayenchat ] && [ ! -e /usr/bin/cayenslate ] && [ ! -L /usr/bin/cayenslate ]; then
+            ln -s cayenchat /usr/bin/cayenslate
+        fi
+        ;;
+esac
+exit 0

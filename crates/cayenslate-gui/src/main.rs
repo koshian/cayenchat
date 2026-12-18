@@ -56,6 +56,8 @@ fn main() {
     // write that is running.
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
+        // The Kit's icons: the settings' search field and dropdown carets.
+        .with_assets(gpui_kit_assets::Assets)
         .run(move |cx: &mut App| {
             theme::apply(cx);
             bind_keys(cx);
