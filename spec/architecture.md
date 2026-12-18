@@ -52,8 +52,18 @@ crates gets the identifier of its new crate.
 `model` owns the protocol-independent values that describe networks,
 conversations, members and retained messages. `app::AppState` coordinates the
 live state built from those values, including connection status, groups,
-history and bounded logs. It also currently stores desktop selection and
-unread state; these are frontend interaction state, not shared display values.
+history and bounded logs. Frontend interaction state (selection, unread and
+highlight marks, notified lines to visit, the channel a typed join waits to
+select) is not a shared display value. `AppState` keeps it in one
+`app::views::ViewState` per `ViewId`; the desktop window is `ViewId::PRIMARY`,
+and `AppState::open_view` adds the view of a second subscriber. A command goes
+in through `dispatch_in(view, …)` and an event marks or visits in every view,
+but a join selects only in the view that asked for it, and `Command::SendText`
+resolves the destination from the requesting view and names it by
+`ConversationId` in `Effect::SendMessage`. Pending sends, connection state and
+logs stay shared, so a confirmation or failure reaches the same line once.
+Saving, desktop notifications and sending stay with the host, which applies an
+event once whatever the number of views.
 The desktop IRC adapter (`ui::irc_events::ConversationIds`) assigns IDs across
 networks, including the offline channels passed to `AppState::with_networks_and_ids`.
 It resolves each event once and delivers an `events::RoutedEvent` to
@@ -466,7 +476,7 @@ Ctrl and C down, C let go between them), neither of which calls the system. With
 
 ### app
 
-Application state and orchestration: selected conversation, unread state, commands, event routing, network lifecycle, and services.
+Application state and orchestration: conversations, per-view selection and unread state, commands, event routing, network lifecycle, and services.
 
 Must not contain rendering code.
 

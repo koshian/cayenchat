@@ -382,9 +382,9 @@ impl AppState {
 
     /// The conversations the numbered shortcuts reach: those shown under the
     /// selected conversation's parent, or under the selected server.
-    pub(crate) fn numbered_targets(&self) -> Vec<ConversationId> {
+    pub(crate) fn numbered_targets(&self, view: crate::ViewId) -> Vec<ConversationId> {
         let tree = self.display_tree();
-        let parent = match self.selected {
+        let parent = match self.selection_in(view) {
             crate::Selection::Channel(id) => tree.parent_of(id),
             crate::Selection::Server(id) => Some(Parent::Server(id)),
             crate::Selection::None => None,
