@@ -183,3 +183,16 @@ be read (deadline, size limit, a closed pipe) gives no item, like an offered
 image that cannot be read, so a failed read never pastes the path in place of
 the file. The synchronous `read` and the primary selection keep reading text
 and images only. Unit tests cover how the list and the text are combined.
+
+## Floating windows with a parent open centered on it on X11 (CayenChat #1634, #1638)
+
+Upstream creates every X11 window at the default position, so a floating
+window with a parent (a dialog) opened wherever the window manager chose.
+`X11WindowState::new` (`linux/x11/window.rs`) now reads the parent's live
+client origin once with `translate_coordinates` (GPUI's cached origin can lag a
+window manager move) and centers the new `WindowKind::Floating` window on the
+parent's size. The window is created at that position without the upstream
+`+ 2` x offset and the `GetGeometry` 0,0 workaround is skipped. `WM_NORMAL_HINTS`
+get `position` as `ProgramSpecified` and `win_gravity` `STATIC`, so the window
+manager keeps the position, relative to the client origin. Without a parent, or
+if the query fails, the default placement applies unchanged.

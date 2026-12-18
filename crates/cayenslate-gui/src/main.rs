@@ -122,6 +122,26 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(quit, Quit, None),
         KeyBinding::new(
             "tab",
+            settings_window::FocusNext,
+            Some("CayenslateSettings"),
+        ),
+        KeyBinding::new(
+            "shift-tab",
+            settings_window::FocusPrevious,
+            Some("CayenslateSettings"),
+        ),
+        KeyBinding::new(
+            "tab",
+            settings_window::FocusNext,
+            Some("CayenslateSettings > TextInput"),
+        ),
+        KeyBinding::new(
+            "shift-tab",
+            settings_window::FocusPrevious,
+            Some("CayenslateSettings > TextInput"),
+        ),
+        KeyBinding::new(
+            "tab",
             cayenchat_translate_ui::PanelFocusNext,
             Some("TranslatePanel"),
         ),

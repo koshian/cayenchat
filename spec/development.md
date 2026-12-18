@@ -1780,7 +1780,9 @@ output, but with Cayenslate's settings (`Cayenslate/settings.json`; see D126)
 and, for `--panel`, Cayenslate's window, which it starts when it is not running.
 `cayenslate-gui [--settings]` opens the translation window; Ctrl+, (Cmd+, on
 macOS) opens the settings, where the models are downloaded after the license
-question and an external server is set up. The model directory and the daemon
+question and an external server is set up. Its buttons and fields are tab stops:
+Tab and Shift+Tab move through them in the order drawn, Enter or Space presses
+a button. The model directory and the daemon
 are CayenChat's, so a model downloaded by either is used by both. To check
 that the dependency tree has no chat code:
 `cargo tree -p cayenslate -p cayenslate-gui | grep -E "irc-core|cayenchat-app|cayenchat-upload|cayenchat-media|cayenchat-ui "`
