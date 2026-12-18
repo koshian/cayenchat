@@ -2526,46 +2526,44 @@ fn follow_members(list: &mut Vec<String>, channel: &str, event: &Event) {
             *list = labels(users)
         }
         Event::Channel(crate::ChannelEvent::Parted { channel: c }) if c == channel => list.clear(),
-        Event::Roster(crate::RosterEvent::MemberJoined {
+        Event::Roster(crate::RosterEvent::ChannelActivity {
             channel: c,
-            nickname: n,
-        }) if c == channel => list.push(n.clone()),
-        Event::Roster(crate::RosterEvent::MemberLeft {
-            channel: c,
-            nickname: n,
+            members,
+            ..
         }) if c == channel => {
-            list.retain(|entry| nickname(entry) != n);
-        }
-        Event::Roster(crate::RosterEvent::MemberRenamed {
-            channel: c,
-            from,
-            to,
-        }) if c == channel => {
-            for entry in list.iter_mut().filter(|entry| nickname(entry) == from) {
-                *entry = format!("{}{to}", &entry[..entry.len() - from.len()]);
-            }
-        }
-        Event::Roster(crate::RosterEvent::MemberRole { channel: c, member }) if c == channel => {
-            for entry in list
-                .iter_mut()
-                .filter(|entry| nickname(entry) == member.nickname)
-            {
-                *entry = member.label().into_owned();
+            for change in members {
+                match change {
+                    MemberChange::Joined { nickname: n } => list.push(n.clone()),
+                    MemberChange::Left { nickname: n } => {
+                        list.retain(|entry| nickname(entry) != n);
+                    }
+                    MemberChange::Renamed { from, to } => {
+                        for entry in list.iter_mut().filter(|entry| nickname(entry) == from) {
+                            *entry = format!("{}{to}", &entry[..entry.len() - from.len()]);
+                        }
+                    }
+                    MemberChange::Role(member) => {
+                        for entry in list
+                            .iter_mut()
+                            .filter(|entry| nickname(entry) == member.nickname)
+                        {
+                            *entry = member.label().into_owned();
+                        }
+                    }
+                }
             }
         }
         _ => {}
     }
 }
 
+/// Events that carry the member list: NAMES, or an activity that changed it.
 fn is_member_event(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::Roster(crate::RosterEvent::Names { .. })
-            | Event::Roster(crate::RosterEvent::MemberJoined { .. })
-            | Event::Roster(crate::RosterEvent::MemberLeft { .. })
-            | Event::Roster(crate::RosterEvent::MemberRenamed { .. })
-            | Event::Roster(crate::RosterEvent::MemberRole { .. })
-    )
+    match event {
+        Event::Roster(crate::RosterEvent::Names { .. }) => true,
+        Event::Roster(crate::RosterEvent::ChannelActivity { members, .. }) => !members.is_empty(),
+        _ => false,
+    }
 }
 
 #[test]
@@ -2693,76 +2691,81 @@ fn member_changes_arrive_as_deltas_and_a_kick_leaves_nothing_behind() {
     config.use_tls = false;
     let mut connection = Connection::connect(config).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
+    /// What the list's follower sees: the events that move it, and each
+    /// change a channel activity carries.
+    #[derive(Debug, PartialEq)]
+    enum Seen {
+        Event(Event),
+        Change(MemberChange),
+    }
+    let channel = || "#a".to_owned();
+    let nick = |name: &str| name.to_owned();
+    let dave_left = Seen::Change(MemberChange::Left {
+        nickname: nick("dave"),
+    });
     let mut seen = Vec::new();
-    while Instant::now() < deadline
-        && !seen.contains(&Event::Roster(crate::RosterEvent::MemberLeft {
-            channel: "#a".into(),
-            nickname: "dave".into(),
-        }))
-    {
+    while Instant::now() < deadline && !seen.contains(&dave_left) {
         match connection.try_recv() {
             Some(Event::Roster(crate::RosterEvent::Names { channel, mut users })) => {
                 users.sort_by_key(|user| user.label().into_owned());
-                seen.push(Event::Roster(crate::RosterEvent::Names { channel, users }));
+                seen.push(Seen::Event(Event::Roster(crate::RosterEvent::Names {
+                    channel,
+                    users,
+                })));
             }
             Some(
                 event @ (Event::Channel(crate::ChannelEvent::Parted { .. })
                 | Event::Channel(crate::ChannelEvent::Joined { .. })),
-            ) => seen.push(event),
-            Some(event) if is_member_event(&event) => seen.push(event),
+            ) => seen.push(Seen::Event(event)),
+            Some(Event::Roster(crate::RosterEvent::ChannelActivity {
+                channel: c,
+                members,
+                ..
+            })) => {
+                assert!(members.is_empty() || c == "#a", "{c}: {members:?}");
+                seen.extend(members.into_iter().map(Seen::Change));
+            }
             Some(_) => {}
             None => thread::sleep(Duration::from_millis(5)),
         }
     }
-    let channel = || "#a".to_owned();
-    let nick = |name: &str| name.to_owned();
     assert_eq!(
         seen,
         [
-            Event::Channel(crate::ChannelEvent::Joined { channel: channel() }),
-            Event::Roster(crate::RosterEvent::Names {
+            Seen::Event(Event::Channel(crate::ChannelEvent::Joined {
+                channel: channel()
+            })),
+            Seen::Event(Event::Roster(crate::RosterEvent::Names {
                 channel: channel(),
                 users: ["@op", "alice", "bob", "me"].map(member).to_vec(),
-            }),
-            Event::Roster(crate::RosterEvent::MemberJoined {
-                channel: channel(),
+            })),
+            Seen::Change(MemberChange::Joined {
                 nickname: nick("carol")
             }),
-            Event::Roster(crate::RosterEvent::MemberRole {
-                channel: channel(),
-                member: member("@bob"),
-            }),
-            Event::Roster(crate::RosterEvent::MemberRenamed {
-                channel: channel(),
+            Seen::Change(MemberChange::Role(member("@bob"))),
+            Seen::Change(MemberChange::Renamed {
                 from: nick("bob"),
                 to: nick("bobby")
             }),
-            Event::Roster(crate::RosterEvent::MemberRole {
-                channel: channel(),
-                member: member("+alice"),
-            }),
-            Event::Roster(crate::RosterEvent::MemberRole {
-                channel: channel(),
-                member: member("bobby"),
-            }),
-            Event::Roster(crate::RosterEvent::MemberLeft {
-                channel: channel(),
+            Seen::Change(MemberChange::Role(member("+alice"))),
+            Seen::Change(MemberChange::Role(member("bobby"))),
+            Seen::Change(MemberChange::Left {
                 nickname: nick("alice")
             }),
-            Event::Roster(crate::RosterEvent::MemberLeft {
-                channel: channel(),
+            Seen::Change(MemberChange::Left {
                 nickname: nick("carol")
             }),
-            Event::Channel(crate::ChannelEvent::Parted { channel: channel() }),
-            Event::Channel(crate::ChannelEvent::Joined { channel: channel() }),
-            Event::Roster(crate::RosterEvent::Names {
+            Seen::Event(Event::Channel(crate::ChannelEvent::Parted {
+                channel: channel()
+            })),
+            Seen::Event(Event::Channel(crate::ChannelEvent::Joined {
+                channel: channel()
+            })),
+            Seen::Event(Event::Roster(crate::RosterEvent::Names {
                 channel: channel(),
                 users: ["dave", "me"].map(member).to_vec()
-            }),
-            Event::Roster(crate::RosterEvent::MemberLeft {
-                channel: channel(),
-                nickname: nick("dave")
-            }),
+            })),
+            dave_left,
         ]
     );
     connection.disconnect().unwrap();
@@ -2828,8 +2831,11 @@ fn unjoined_names_are_ignored_and_a_repeated_names_rebuilds_the_roster() {
     let mut last = Vec::new();
     let mut snapshots = 0;
     while let Some(event) = connection.try_recv() {
-        if let Event::Roster(crate::RosterEvent::Names { channel, .. })
-        | Event::Roster(crate::RosterEvent::MemberLeft { channel, .. }) = &event
+        if is_member_event(&event)
+            && let Event::Roster(
+                crate::RosterEvent::Names { channel, .. }
+                | crate::RosterEvent::ChannelActivity { channel, .. },
+            ) = &event
         {
             assert_eq!(channel, "#a", "roster published for an unjoined channel");
         }
@@ -3105,11 +3111,7 @@ fn local_server_registration_join_receive_and_send() {
                 }) => {
                     seen_message = channel == "#test" && sender == "alice" && text == "hello";
                 }
-                event @ (Event::Roster(crate::RosterEvent::Names { .. })
-                | Event::Roster(crate::RosterEvent::MemberJoined { .. })
-                | Event::Roster(crate::RosterEvent::MemberLeft { .. })
-                | Event::Roster(crate::RosterEvent::MemberRenamed { .. })
-                | Event::Roster(crate::RosterEvent::MemberRole { .. })) => {
+                event if is_member_event(&event) => {
                     if let Event::Roster(crate::RosterEvent::Names { channel, users }) = &event {
                         // Extra spaces in NAMES must not become members.
                         assert!(
@@ -3125,12 +3127,15 @@ fn local_server_registration_join_receive_and_send() {
                     }
                     // charlie only ever joins #test, so its NICK and QUIT
                     // must not change #other.
-                    if let Event::Roster(crate::RosterEvent::MemberJoined { channel, .. })
-                    | Event::Roster(crate::RosterEvent::MemberLeft { channel, .. })
-                    | Event::Roster(crate::RosterEvent::MemberRenamed { channel, .. })
-                    | Event::Roster(crate::RosterEvent::MemberRole { channel, .. }) = &event
+                    if let Event::Roster(crate::RosterEvent::ChannelActivity {
+                        channel,
+                        actor,
+                        kind,
+                        ..
+                    }) = &event
                     {
                         assert_eq!(channel, "#test", "#other changed for an unrelated user");
+                        activities.push((actor.clone(), kind.clone()));
                     }
                     follow_members(&mut roster, "#test", &event);
                     rosters.push(roster.clone());
@@ -3217,7 +3222,6 @@ fn local_server_registration_join_receive_and_send() {
                     mode: 'o',
                     target: "charlie".into(),
                 }],
-                replayed: false,
             },
         ),
         ("bob", ChannelActivityKind::Left { reason: None }),
@@ -7730,6 +7734,79 @@ fn arguments_the_parser_table_drops_are_still_paired_by_the_announcement() {
 }
 
 #[test]
+fn a_history_batch_does_not_change_the_current_members_or_their_roles() {
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
+        let FakeServerIo {
+            mut socket,
+            reader: mut lines,
+        } = io;
+        register_with(&mut socket, &mut lines, "batch message-tags", "NETWORK=t");
+        socket
+            .write_all(
+                b":alice!u@h JOIN #test\r\n\
+                  :srv 353 alice = #test :alice bob\r\n\
+                  :srv 366 alice #test :End of /NAMES list.\r\n\
+                  :srv BATCH +past znc.in/playback #test\r\n\
+                  @batch=past :op!u@h MODE #test +o bob\r\n\
+                  @batch=past :old!u@h JOIN #test\r\n\
+                  :srv BATCH -past\r\n\
+                  :op!u@h MODE #test +v bob\r\n\
+                  :live!u@h JOIN #test\r\n\
+                  :srv NOTICE alice :done\r\n",
+            )
+            .unwrap();
+        let _ = read_client_line(&mut lines);
+    });
+    let events = run_fixture(plain_config(port, sending_options()), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Message(crate::MessageEvent::PrivateMessage { text, .. }) if text == "done"))
+    });
+    server.join().unwrap();
+    let joined: Vec<_> = events
+        .iter()
+        .flat_map(|event| match event {
+            Event::Roster(crate::RosterEvent::ChannelActivity { members, .. }) => members.iter(),
+            _ => [].iter(),
+        })
+        .filter_map(|change| match change {
+            MemberChange::Joined { nickname } => Some(nickname.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(joined, ["live"], "a replayed join adds nobody");
+    let roles: Vec<_> = events
+        .iter()
+        .flat_map(|event| match event {
+            Event::Roster(crate::RosterEvent::ChannelActivity { members, .. }) => members.iter(),
+            _ => [].iter(),
+        })
+        .filter_map(|change| match change {
+            MemberChange::Role(member) => Some((member.nickname.as_str(), member.symbol)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        roles,
+        [("bob", Some('+'))],
+        "only the live mode changes a role"
+    );
+    let activity: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Roster(crate::RosterEvent::ChannelActivity {
+                actor,
+                kind: ChannelActivityKind::Joined { .. },
+                replayed,
+                ..
+            }) if actor != "alice" => Some((actor.as_str(), *replayed)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(activity, [("old", true), ("live", false)]);
+}
+
+#[test]
 fn channel_mode_in_a_history_batch_is_marked_replayed() {
     let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
         let FakeServerIo {
@@ -7760,12 +7837,8 @@ fn channel_mode_in_a_history_batch_is_marked_replayed() {
         .iter()
         .filter_map(|event| match event {
             Event::Roster(crate::RosterEvent::ChannelActivity {
-                kind:
-                    ChannelActivityKind::ModeChanged {
-                        privileges,
-                        replayed,
-                        ..
-                    },
+                kind: ChannelActivityKind::ModeChanged { privileges, .. },
+                replayed,
                 ..
             }) => Some((privileges[0].target.as_str(), *replayed)),
             _ => None,
@@ -7775,7 +7848,7 @@ fn channel_mode_in_a_history_batch_is_marked_replayed() {
 }
 
 #[test]
-fn own_join_in_a_history_batch_is_marked_replayed() {
+fn own_join_in_a_history_batch_is_only_shown_as_replayed() {
     let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
         let FakeServerIo {
             mut socket,
@@ -7802,16 +7875,71 @@ fn own_join_in_a_history_batch_is_marked_replayed() {
     let seen: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
-            Event::Channel(crate::ChannelEvent::JoinedReplayed { channel }) => {
-                Some(format!("replayed {channel}"))
-            }
             Event::Channel(crate::ChannelEvent::Joined { channel }) => {
                 Some(format!("joined {channel}"))
             }
+            Event::Roster(crate::RosterEvent::ChannelActivity {
+                channel,
+                kind: ChannelActivityKind::Joined { .. },
+                replayed,
+                ..
+            }) => Some(format!("activity {channel} replayed={replayed}")),
             _ => None,
         })
         .collect();
-    assert_eq!(seen, ["joined #test", "replayed #old", "joined #live"]);
+    // A past own join confirms nothing and registers no channel.
+    assert_eq!(
+        seen,
+        [
+            "joined #test",
+            "activity #test replayed=false",
+            "activity #old replayed=true",
+            "joined #live",
+            "activity #live replayed=false"
+        ]
+    );
+}
+
+#[test]
+fn own_part_and_kick_in_a_history_batch_leave_the_current_channel_alone() {
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
+        let FakeServerIo {
+            mut socket,
+            reader: mut lines,
+        } = io;
+        register_with(&mut socket, &mut lines, "batch message-tags", "NETWORK=t");
+        socket
+            .write_all(
+                b":srv BATCH +past znc.in/playback #test\r\n\
+                  @batch=past :alice!u@h PART #test :oldpart\r\n\
+                  @batch=past :op!u@h KICK #test alice :oldkick\r\n\
+                  :srv BATCH -past\r\n\
+                  :srv NOTICE alice :done\r\n",
+            )
+            .unwrap();
+        let _ = read_client_line(&mut lines);
+    });
+    let events = run_fixture(plain_config(port, sending_options()), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Message(crate::MessageEvent::PrivateMessage { text, .. }) if text == "done"))
+    });
+    server.join().unwrap();
+    let seen: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Channel(
+                crate::ChannelEvent::Parted { .. } | crate::ChannelEvent::OwnParted { .. },
+            ) => Some("left".to_owned()),
+            Event::Roster(crate::RosterEvent::ChannelActivity {
+                kind: ChannelActivityKind::Left { .. } | ChannelActivityKind::Kicked { .. },
+                replayed,
+                ..
+            }) => Some(format!("activity replayed={replayed}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seen, ["activity replayed=true", "activity replayed=true"]);
 }
 
 /// Messages accepted in a channel's Shift_JIS before the server announces
@@ -9518,21 +9646,20 @@ fn surplus_mode_argument_keeps_renamed_role() {
     feed(":irc 366 me #c :End of /NAMES list.");
     assert_eq!(
         feed(":old!u@h NICK renamed"),
-        [Event::Roster(crate::RosterEvent::MemberRenamed {
-            channel: "#c".into(),
-            from: "old".into(),
-            to: "renamed".into(),
-        })]
+        [(
+            "#c".to_owned(),
+            MemberChange::Renamed {
+                from: "old".into(),
+                to: "renamed".into(),
+            }
+        )]
     );
     // An argument the CHANMODES table does not tie to a user is no role change.
     assert!(feed(":irc MODE #c +v renamed extra").is_empty());
     // A real `-o` takes the role away.
     assert_eq!(
         feed(":irc MODE #c -o renamed"),
-        [Event::Roster(crate::RosterEvent::MemberRole {
-            channel: "#c".into(),
-            member: member("renamed"),
-        })]
+        [("#c".to_owned(), MemberChange::Role(member("renamed")))]
     );
 }
 
@@ -9621,16 +9748,18 @@ fn isupport_ranks_and_channel_types_apply_to_one_connection() {
         &mut connection,
         |e| matches!(e, Event::Message(crate::MessageEvent::ChannelMessage { channel, .. }) if channel == "+plus"),
     );
-    let role = wait_for(&mut connection, |e| {
-        matches!(e, Event::Roster(crate::RosterEvent::MemberRole { .. }))
-    });
-    assert_eq!(
-        role,
-        Event::Roster(crate::RosterEvent::MemberRole {
-            channel: "+plus".into(),
-            member: member("@carol"),
-        })
+    let role = wait_for(
+        &mut connection,
+        |e| matches!(e, Event::Roster(crate::RosterEvent::ChannelActivity { members, .. }) if !members.is_empty()),
     );
+    let Event::Roster(crate::RosterEvent::ChannelActivity {
+        channel, members, ..
+    }) = role
+    else {
+        unreachable!();
+    };
+    assert_eq!(channel, "+plus");
+    assert_eq!(members, [MemberChange::Role(member("@carol"))]);
     // A changed PREFIX lists the members again, and so does withdrawing it.
     for expected in [["$boss", "@carol", "alice"], ["@boss", "@carol", "alice"]] {
         let names = wait_for(&mut connection, |e| {

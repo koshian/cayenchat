@@ -473,10 +473,6 @@ impl ConversationIds {
             }
             app::Event::ChannelModes { channel: name, .. }
             | app::Event::Members { channel: name, .. }
-            | app::Event::MemberJoined { channel: name, .. }
-            | app::Event::MemberLeft { channel: name, .. }
-            | app::Event::MemberRenamed { channel: name, .. }
-            | app::Event::MemberRole { channel: name, .. }
             | app::Event::Topic { channel: name, .. } => {
                 routed = self.joined_channel(state, network, name);
             }
@@ -491,7 +487,7 @@ impl ConversationIds {
                             if matches!(
                                 event,
                                 app::Event::ChannelActivity {
-                                    level: ActivityLevel::JoinFailed,
+                                    change: cayenchat_app::ActivityChange::JoinFailed { .. },
                                     ..
                                 }
                             ) && state.join_expected(network, name) =>

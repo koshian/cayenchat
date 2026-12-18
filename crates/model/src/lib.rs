@@ -45,6 +45,21 @@ pub struct Member {
     pub operator: bool,
 }
 
+/// How one channel's member list changed because of an activity. The
+/// adapter keeps the rules that decide it (names, ranks kept, size limits);
+/// the activity and these changes travel together under one conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemberChange {
+    /// Joined with no rank.
+    Joined { nickname: String },
+    /// Left, named as the list had them.
+    Left { nickname: String },
+    /// Changed nickname; the rank stays with them.
+    Renamed { from: String, to: String },
+    /// Highest rank changed: how they are now listed.
+    Role(Member),
+}
+
 impl Member {
     /// A member without a rank.
     pub fn plain(nickname: impl Into<String>) -> Self {

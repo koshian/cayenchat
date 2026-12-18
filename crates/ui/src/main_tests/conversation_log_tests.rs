@@ -77,6 +77,8 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
                         own: false,
                     },
                     server_time: None,
+                    replayed: false,
+                    members: Vec::new(),
                 }),
                 Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
                     channel: "#rust".into(),
@@ -95,9 +97,10 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
                                 target: "gina".into(),
                             },
                         ],
-                        replayed: false,
                     },
                     server_time: None,
+                    replayed: false,
+                    members: Vec::new(),
                 }),
                 Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
                     channel: "#rust".into(),
@@ -109,9 +112,10 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
                             mode: 'o',
                             target: "hank".into(),
                         }],
-                        replayed: true,
                     },
                     server_time: None,
+                    replayed: true,
+                    members: Vec::new(),
                 }),
                 Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
                     channel: "#rust".into(),
@@ -119,9 +123,10 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
                     kind: ChannelActivityKind::ModeChanged {
                         modes: "+k [redacted]".into(),
                         privileges: Vec::new(),
-                        replayed: false,
                     },
                     server_time: None,
+                    replayed: false,
+                    members: Vec::new(),
                 }),
                 Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage {
                     sender: "Alice".into(),
@@ -500,4 +505,242 @@ fn server_times_far_from_now_do_not_pick_the_day_file(cx: &mut TestAppContext) {
             found[0].1
         );
     }
+}
+
+fn activity(channel: &str, actor: &str, kind: ChannelActivityKind, replayed: bool) -> Event {
+    activity_with(channel, actor, kind, replayed, Vec::new())
+}
+
+fn activity_with(
+    channel: &str,
+    actor: &str,
+    kind: ChannelActivityKind,
+    replayed: bool,
+    members: Vec<cayenchat_model::MemberChange>,
+) -> Event {
+    Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
+        channel: channel.into(),
+        actor: actor.into(),
+        kind,
+        server_time: None,
+        replayed,
+        members,
+    })
+}
+
+/// One live join as the IRC side reports it: the activity with the change
+/// it made to the member list.
+fn live_join(nickname: &str) -> Event {
+    activity_with(
+        "#rust",
+        nickname,
+        ChannelActivityKind::Joined { mask: None },
+        false,
+        vec![cayenchat_model::MemberChange::Joined {
+            nickname: nickname.into(),
+        }],
+    )
+}
+
+fn window_with(
+    settings: cayenchat_storage::Settings,
+    cx: &mut TestAppContext,
+) -> (gpui::Entity<ChatWindow>, &mut gpui::VisualTestContext) {
+    install_globals(cx);
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    chat.update(cx, |chat, cx| {
+        chat.handle_events(
+            NetworkId(1),
+            vec![
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
+                    nickname: "me".into(),
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
+                    channel: "#rust".into(),
+                }),
+            ],
+            Worker::Running,
+            cx,
+        );
+    });
+    (chat, cx)
+}
+
+#[gpui::test]
+fn activity_facts_do_not_depend_on_log_settings_or_language(cx: &mut TestAppContext) {
+    use cayenchat_storage::Language;
+    let privilege = PrivilegeChange {
+        granted: true,
+        mode: 'o',
+        target: "frank".into(),
+    };
+    let events = || {
+        vec![
+            activity(
+                "#rust",
+                "bob",
+                ChannelActivityKind::Joined { mask: None },
+                false,
+            ),
+            activity(
+                "#rust",
+                "bob",
+                ChannelActivityKind::Left {
+                    reason: Some("bye".into()),
+                },
+                false,
+            ),
+            activity(
+                "#rust",
+                "dave",
+                ChannelActivityKind::ModeChanged {
+                    modes: "+o frank".into(),
+                    privileges: vec![privilege.clone()],
+                },
+                true,
+            ),
+            activity(
+                "#rust",
+                "op",
+                ChannelActivityKind::Kicked {
+                    target: "me".into(),
+                    reason: None,
+                    own: true,
+                },
+                false,
+            ),
+            activity_with(
+                "#rust",
+                "bob",
+                ChannelActivityKind::NickChanged { to: "rob".into() },
+                false,
+                vec![cayenchat_model::MemberChange::Renamed {
+                    from: "bob".into(),
+                    to: "rob".into(),
+                }],
+            ),
+            // Our own joining, being removed and renaming: states with no
+            // words of their own.
+            Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
+                channel: "#rust".into(),
+            }),
+            Event::Channel(cayenchat_irc_core::ChannelEvent::Parted {
+                channel: "#rust".into(),
+            }),
+            Event::Connection(cayenchat_irc_core::ConnectionEvent::NickChanged {
+                nickname: "me2".into(),
+            }),
+            Event::Roster(cayenchat_irc_core::RosterEvent::UserQuit {
+                nickname: "bob".into(),
+                reason: Some("bye".into()),
+            }),
+            Event::Roster(cayenchat_irc_core::RosterEvent::UserNickChanged {
+                from: "bob".into(),
+                to: "rob".into(),
+            }),
+            Event::Channel(cayenchat_irc_core::ChannelEvent::OwnParted {
+                channel: "#rust".into(),
+                actor: "me".into(),
+                reason: Some("later".into()),
+                server_time: None,
+            }),
+        ]
+    };
+    let directory = private_tempdir();
+    let mut seen = Vec::new();
+    for (logging, language) in [
+        (false, Language::English),
+        (false, Language::Japanese),
+        (true, Language::English),
+        (true, Language::Japanese),
+    ] {
+        let mut settings = crate::settings_with_channels("#rust");
+        settings.language = language;
+        settings.conversation_log.channels = logging;
+        settings.conversation_log.directory = Some(directory.path().to_owned());
+        let (chat, cx) = window_with(settings, cx);
+        let facts = chat.update(cx, |chat, cx| {
+            events()
+                .into_iter()
+                .map(|event| format!("{:?}", chat.translate_event(NetworkId(1), event, cx)))
+                .collect::<Vec<_>>()
+        });
+        seen.push(facts);
+    }
+    assert!(seen[0].iter().all(|fact| fact != "None"));
+    assert!(
+        seen.iter().all(|facts| *facts == seen[0]),
+        "the facts handed on differ with the log settings or the language: {seen:#?}"
+    );
+}
+
+#[gpui::test]
+fn a_live_join_is_written_once_whatever_the_number_of_views(cx: &mut TestAppContext) {
+    use cayenchat_app::{Command, ViewId};
+    let run = |logging: bool, cx: &mut TestAppContext| {
+        let directory = private_tempdir();
+        let mut settings = crate::settings_with_channels("#rust");
+        settings.conversation_log.channels = logging;
+        settings.conversation_log.directory = Some(directory.path().to_owned());
+        let (chat, cx) = window_with(settings, cx);
+        let network = NetworkId(1);
+        // Two views of the one state, both showing the channel.
+        let views = chat.update(cx, |chat, _| {
+            let rust = chat.state.channel_id(network, "#rust").unwrap();
+            let second = chat.state.open_view();
+            for view in [ViewId::PRIMARY, second] {
+                chat.state.dispatch_in(view, Command::SelectChannel(rust));
+            }
+            [ViewId::PRIMARY, second]
+        });
+        chat.update(cx, |chat, cx| {
+            // The current list and a replayed join add no record; one live
+            // join does.
+            chat.handle_events(
+                network,
+                vec![
+                    Event::Roster(cayenchat_irc_core::RosterEvent::Names {
+                        channel: "#rust".into(),
+                        users: vec![
+                            cayenchat_model::Member::plain("alice"),
+                            cayenchat_model::Member::plain("old"),
+                        ],
+                    }),
+                    activity(
+                        "#rust",
+                        "old",
+                        ChannelActivityKind::Joined { mask: None },
+                        true,
+                    ),
+                ],
+                Worker::Running,
+                cx,
+            );
+        });
+        chat.update(cx, |chat, cx| {
+            chat.handle_events(network, vec![live_join("bob")], Worker::Running, cx);
+            chat.conversation_logs
+                .finish(std::time::Duration::from_secs(5));
+        });
+        chat.read_with(cx, |chat, _| {
+            for view in views {
+                let row = chat.state.selected_channel_in(view).unwrap();
+                assert!(
+                    row.members.iter().any(|member| member.nickname == "bob"),
+                    "{view:?} lists bob"
+                );
+                assert!(
+                    row.messages
+                        .iter()
+                        .any(|line| line.text == "bob has joined"),
+                    "{view:?} shows the join"
+                );
+            }
+        });
+        logged(directory.path(), &day_file("channels/#rust"))
+    };
+    assert_eq!(run(true, cx), ["join|bob|"]);
+    assert!(run(false, cx).is_empty());
 }
