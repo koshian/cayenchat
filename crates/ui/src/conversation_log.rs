@@ -15,7 +15,7 @@ use std::{
 
 use cayenchat_app::Kind as MessageKind;
 use cayenchat_irc_core::text::strip_formatting;
-use cayenchat_model::NetworkId;
+use cayenchat_model::{ConversationId, NetworkId};
 use cayenchat_storage::{
     ConversationLog,
     chatlog::{ChatLogger, Kind, Notify, Record, Retired, Scope, Status},
@@ -175,14 +175,15 @@ impl ChatWindow {
     }
 
     /// The record for one line, or `None` when that kind of conversation
-    /// is not logged. `conversation` is the channel or peer as the server
-    /// wrote it; `text` still has IRC formatting.
+    /// is not logged. Channel records use `channel_id`; private records use
+    /// `conversation`. `text` still has IRC formatting.
     #[allow(clippy::too_many_arguments)]
     fn log_record(
         &self,
         network: NetworkId,
         scope: Scope,
         conversation: &str,
+        channel_id: Option<ConversationId>,
         kind: Kind,
         nick: &str,
         text: &str,
@@ -192,7 +193,10 @@ impl ChatWindow {
             return None;
         }
         let conversation = match scope {
-            Scope::Channel => self.state.name_rule(network).fold(conversation),
+            Scope::Channel => self
+                .conversation_ids
+                .resume_name(network, channel_id?)?
+                .to_ascii_lowercase(),
             Scope::Private => {
                 cayenchat_irc_core::text::nickname_key(self.state.name_rule(network), conversation)
             }
@@ -225,12 +229,22 @@ impl ChatWindow {
         network: NetworkId,
         scope: Scope,
         conversation: &str,
+        channel_id: Option<ConversationId>,
         kind: Kind,
         nick: &str,
         text: &str,
         time: Option<SystemTime>,
     ) {
-        let record = self.log_record(network, scope, conversation, kind, nick, text, time);
+        let record = self.log_record(
+            network,
+            scope,
+            conversation,
+            channel_id,
+            kind,
+            nick,
+            text,
+            time,
+        );
         self.write_log(record);
     }
 
@@ -255,6 +269,7 @@ impl ChatWindow {
         network: NetworkId,
         scope: Scope,
         conversation: &str,
+        channel_id: Option<ConversationId>,
         sender: &str,
         text: &str,
         kind: MessageKind,
@@ -266,7 +281,16 @@ impl ChatWindow {
             MessageKind::Notice => Kind::Notice,
             MessageKind::Message => Kind::Msg,
         };
-        self.log_record(network, scope, conversation, kind, sender, text, time)
+        self.log_record(
+            network,
+            scope,
+            conversation,
+            channel_id,
+            kind,
+            sender,
+            text,
+            time,
+        )
     }
 
     /// The record for a message we sent. `text` is what the conversation
@@ -278,6 +302,7 @@ impl ChatWindow {
         network: NetworkId,
         scope: Scope,
         conversation: &str,
+        channel_id: Option<ConversationId>,
         own: &str,
         text: &str,
         notice: bool,
@@ -288,7 +313,16 @@ impl ChatWindow {
             None if notice => (Kind::Notice, text),
             None => (Kind::Msg, text),
         };
-        self.log_record(network, scope, conversation, kind, own, body, None)
+        self.log_record(
+            network,
+            scope,
+            conversation,
+            channel_id,
+            kind,
+            own,
+            body,
+            None,
+        )
     }
 
     /// A message received (or relayed) just now.
@@ -298,12 +332,22 @@ impl ChatWindow {
         network: NetworkId,
         scope: Scope,
         conversation: &str,
+        channel_id: Option<ConversationId>,
         sender: &str,
         text: &str,
         kind: MessageKind,
         time: Option<SystemTime>,
     ) {
-        let record = self.message_record(network, scope, conversation, sender, text, kind, time);
+        let record = self.message_record(
+            network,
+            scope,
+            conversation,
+            channel_id,
+            sender,
+            text,
+            kind,
+            time,
+        );
         self.write_log(record);
     }
 

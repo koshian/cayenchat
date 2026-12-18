@@ -2752,13 +2752,19 @@ The maintainer approved this specification on the issue (2026-10-13).
   written once it is known to have gone out: at once without `echo-message`,
   when the echo confirms it with it.
 - **Path.** `<folder>/<network>/channels/<channel>/<YYYY-MM-DD>.log` and
-  `<folder>/<network>/private/<nick>/<YYYY-MM-DD>.log`. The network is the
+  `<folder>/<network>/private/<nick>/<YYYY-MM-DD>.log`. For channel records,
+  the IRC Adapter's resolved `ConversationId` selects the channel and its
+  joined name supplies `<channel>` (the most recent joined name after leaving).
+  Only ASCII uppercase letters in that name are lowercased; symbols remain
+  distinct. `ConversationId` is not part of the path. For private records,
+  `<nick>` remains folded with the server's CASEMAPPING, using the same key as
+  the conversation list. The network is the
   server's display name (else its host); servers that share it get the last
   eight characters of their profile ID (`Libera (9c1d04ab)`; generated IDs
-  all start with `custom-`, so the start cannot tell them apart). Channel and nick are
-  folded with the server's CASEMAPPING (private conversations use the same
-  key as the conversation list). The date is the local date of the
-  line's time. Existing files are appended to.
+  all start with `custom-`, so the start cannot tell them apart). The date is
+  the local date of the line's time. Existing files are appended to when the
+  path matches. Existing logs are not moved, converted or split; a channel name
+  containing symbols may therefore use a different path for new records.
 - **Safe names** (`storage::chatlog::path_component`, the same on every OS):
   `/ \ : * ? " < > |`, controls, `%` and `~` become `%XX` (UTF-8 bytes); a name
   of only dots, a trailing dot or space and the first letter of a Windows

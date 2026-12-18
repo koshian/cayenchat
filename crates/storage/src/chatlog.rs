@@ -12,10 +12,9 @@
 //! the kind ([`Kind::label`]), the nickname and the text. Readers should skip
 //! lines starting with `#` and lines whose kind they do not know.
 //!
-//! Nothing here knows IRC: the caller names the conversation (already folded
-//! with the server's case mapping) and passes the text without formatting
-//! codes. The log is for people and their tools, not for this application to
-//! read back.
+//! Nothing here knows IRC: the caller supplies the conversation path name and
+//! passes the text without formatting codes. The log is for people and their
+//! tools, not for this application to read back.
 
 use std::{
     collections::HashMap,
