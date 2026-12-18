@@ -50,6 +50,7 @@ pub struct SettingsView {
     helper_failed: bool,
     /// The window's own focus, so Tab has somewhere to start from.
     focus: FocusHandle,
+    _activation: Subscription,
 }
 
 struct KeyRecording {
@@ -167,7 +168,15 @@ impl SettingsView {
             }
         })
         .detach();
+        // Recording takes the keys of the whole application: it does not wait
+        // while another window (a translation window) is in front.
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() && this.recording.take().is_some() {
+                cx.notify();
+            }
+        });
         Self {
+            _activation: activation,
             entries,
             consent: None,
             recording: None,
@@ -279,7 +288,7 @@ impl SettingsView {
     fn copy_key_control(&self, cx: &mut Context<Self>) -> AnyElement {
         let i18n = self.i18n(cx);
         let key = self.settings(cx).copy_helper_key;
-        let key = copy_helper::effective_key(key.as_deref()).map(str::to_owned);
+        let key = crate::app::usable_saved_key(key.as_deref()).map(str::to_owned);
         let danger = cx.theme().danger;
         let shown = match &self.recording {
             Some(recording) => i18n.text(recording.notice.unwrap_or("shortcut_press")),
@@ -758,7 +767,21 @@ impl SettingsView {
                 SettingGroup::new().item(Self::note(this, feedback.clone(), false).keywords(terms)),
             );
         }
-        kit::page(i18n.text("cayenslate_page_translation"), groups, cx)
+        let page = kit::page(i18n.text("cayenslate_page_translation"), groups, cx);
+        // Where the key can be recorded (the other page exists), a key being
+        // recorded does not wait while this page is shown.
+        if !cfg!(any(target_os = "macos", target_os = "windows")) {
+            return page;
+        }
+        let follow = this.clone();
+        page.title_suffix(move |_, cx| {
+            let _ = follow.update(cx, |this, cx| {
+                if this.recording.take().is_some() {
+                    cx.notify();
+                }
+            });
+            div()
+        })
     }
 
     /// The default model, the device and the models to download.
@@ -942,7 +965,7 @@ impl SettingsView {
                 });
             },
         );
-        let key = kit::field_item(
+        let key = kit::wide_field_item(
             this,
             i18n.text("copy_key"),
             i18n.text(if cfg!(target_os = "windows") {
@@ -1145,6 +1168,20 @@ mod tests {
         assert_eq!(notice(&view, cx), Some(Some("shortcut_needs_modifier")));
         view.update(cx, |view, cx| view.key_recorded(Recorded::Cancelled, cx));
         assert_eq!(notice(&view, cx), None);
+    }
+
+    /// Recording ends when the window is no longer the one in front, so a
+    /// key pressed in a translation window is not taken as the shortcut.
+    #[gpui::test]
+    fn recording_ends_when_the_window_goes_to_the_background(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx
+            .add_window_view(|window, cx| SettingsView::new(WeakEntity::new_invalid(), window, cx));
+        view.update(cx, |view, cx| view.toggle_key_recording(cx));
+        assert!(view.read_with(cx, |view, _| view.recording.is_some()));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.deactivate_window();
+        assert!(view.read_with(cx, |view, _| view.recording.is_none()));
     }
 
     /// Searching for a model and pressing its "Download…" button still shows

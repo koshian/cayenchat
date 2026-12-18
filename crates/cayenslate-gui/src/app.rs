@@ -11,6 +11,7 @@ use cayenchat_translate::ipc::{Command, Listening, Reason};
 use cayenchat_translate::model::ModelStore;
 use cayenchat_translate::{CancelToken, ModelId, Request, Translator};
 use cayenchat_translate_ui::{PanelHost, TextCatalog, TextKey, copy_helper, panel::Panel};
+use cayenchat_ui_common::key_recorder;
 use cayenchat_ui_common::theme::UiTheme;
 use cayenslate::{Server, Settings, backend, settings};
 use futures_util::StreamExt;
@@ -72,6 +73,16 @@ pub fn models_on_disk() -> HashSet<ModelId> {
         .collect()
 }
 
+/// The saved key when it is one the recorder would have accepted and the
+/// system can register; else `None`, the double copy. A settings file is
+/// edited by hand, so the recorder's own rules apply again here.
+pub(crate) fn usable_saved_key(key: Option<&str>) -> Option<&str> {
+    copy_helper::effective_key(key).filter(|key| {
+        key_recorder::usable_key_on(key, cfg!(target_os = "macos"), cfg!(target_os = "windows"))
+            .is_some()
+    })
+}
+
 impl Cayenslate {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let (settings, unreadable) = match settings::load() {
@@ -104,9 +115,10 @@ impl Cayenslate {
     /// Windows). It hands the text to this program's own door only
     /// (`copy_helper::take_the_watch` makes one helper watch at a time).
     fn sync_copy_helper(&mut self) {
-        let want = self.settings.copy_helper.then(|| {
-            copy_helper::effective_key(self.settings.copy_helper_key.as_deref()).map(str::to_owned)
-        });
+        let want = self
+            .settings
+            .copy_helper
+            .then(|| usable_saved_key(self.settings.copy_helper_key.as_deref()).map(str::to_owned));
         // Only a change of the switch or of the key starts a helper (again):
         // one that ended on its own is not started over by an unrelated
         // setting, and a running one is never doubled.
@@ -576,5 +588,21 @@ impl PanelHost for Cayenslate {
         _cx: &App,
     ) -> AnyElement {
         content
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usable_saved_key;
+
+    /// A hand-edited key gets the recorder's rules: a bare letter or a
+    /// modifier alone is the double copy, a shortcut or function key is kept.
+    #[test]
+    fn a_saved_key_follows_the_recorders_rules() {
+        assert_eq!(usable_saved_key(None), None);
+        assert_eq!(usable_saved_key(Some("a")), None);
+        assert_eq!(usable_saved_key(Some("shift-a")), None);
+        assert_eq!(usable_saved_key(Some("ctrl-shift-t")), Some("ctrl-shift-t"));
+        assert_eq!(usable_saved_key(Some("f9")), Some("f9"));
     }
 }
