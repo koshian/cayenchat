@@ -3220,7 +3220,6 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
             position: gpui::point(gpui::px(0.), gpui::px(0.)),
             network: one,
             conversation: new_bob,
-            channel: "bob".into(),
             joined: true,
             private: true,
             grouped: false,

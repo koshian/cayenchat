@@ -19,7 +19,6 @@ fn ask_to_remove(
         position: gpui::point(gpui::px(0.), gpui::px(0.)),
         network: NetworkId(1),
         conversation: id(chat, name),
-        channel: name.into(),
         joined: false,
         private: false,
         grouped: false,
@@ -287,7 +286,6 @@ fn ask_to_remove_id(
         position: gpui::point(gpui::px(0.), gpui::px(0.)),
         network: NetworkId(1),
         conversation,
-        channel: String::new(),
         joined: false,
         private: false,
         grouped: false,
@@ -329,6 +327,60 @@ fn removing_a_takes_only_its_own_entry_when_both_are_listed(cx: &mut TestAppCont
         assert!(chat.state.conversation(b).is_some());
     });
     assert_eq!(file_channels(), "#room[");
+}
+
+/// `/charset` and the channel settings window of A write A's own entry, not
+/// the `#room[` entry B holds, and read B's values for B only.
+#[gpui::test]
+fn channel_settings_of_a_never_touch_the_entry_of_b(cx: &mut TestAppContext) {
+    use crate::channel_settings_dialog::{Choices, apply_auto_join, apply_charsets};
+    let (chat, cx, _file) = new_chat(cx, "#room[");
+    chat.update_in(cx, |chat, _window, cx| {
+        let (a, b) = join_a_and_b(chat, cx);
+        let network = NetworkId(1);
+        let (a_name, a_rule) = chat.channel_settings_target(network, a).unwrap();
+        let (b_name, _) = chat.channel_settings_target(network, b).unwrap();
+        assert_eq!(a_name, "#room{");
+        assert_eq!(b_name, "#room[");
+        // Under ASCII the two spellings differ already; once the server's
+        // rule makes them equal, their entries are matched exactly.
+        assert_ne!(a_rule, cayenchat_model::names::NameRule::EXACT);
+        let rfc = cayenchat_irc_core::CaseMapping::Rfc1459.rule();
+        chat.handle_events(
+            network,
+            vec![Event::Connection(
+                cayenchat_irc_core::ConnectionEvent::NameRule(rfc),
+            )],
+            Worker::Running,
+            cx,
+        );
+        let (a2, a_rule) = chat.channel_settings_target(network, a).unwrap();
+        let (b2, b_rule) = chat.channel_settings_target(network, b).unwrap();
+        assert_eq!((a2.as_str(), b2.as_str()), ("#room{", "#room["));
+        assert_eq!(a_rule, cayenchat_model::names::NameRule::EXACT);
+        assert_eq!(b_rule, cayenchat_model::names::NameRule::EXACT);
+        let mut profile = crate::settings_with_channels("#room[")
+            .selected_profile()
+            .unwrap()
+            .clone();
+        let utf8 = Some(cayenchat_storage::TextEncoding::Utf8);
+        let choices = Choices {
+            enabled: true,
+            decode: utf8,
+            encode: utf8,
+            char_refs: None,
+        };
+        // A starts with nothing of B's; its auto-join choice is its own.
+        assert!(!Choices::of(&profile, &a_name, a_rule).enabled);
+        assert!(Choices::of(&profile, &b_name, b_rule).enabled);
+        apply_charsets(&mut profile, &a_name, a_rule, choices, false, &chat.i18n).unwrap();
+        assert!(Choices::of(&profile, &b_name, b_rule).decode.is_none());
+        assert_eq!(Choices::of(&profile, &a_name, a_rule).decode, utf8);
+        apply_auto_join(&mut profile, &a_name, a_rule, true);
+        assert_eq!(profile.channels, "#room[,#room{");
+        apply_auto_join(&mut profile, &a_name, a_rule, false);
+        assert!(Choices::of(&profile, &b_name, b_rule).enabled);
+    });
 }
 
 /// A topic prompt opened on A, which was then left while B came to answer to

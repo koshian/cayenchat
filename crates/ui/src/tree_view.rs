@@ -567,7 +567,6 @@ impl ChannelTree {
                 let tree = cx.weak_entity();
                 let (drop_chat, menu_chat, click_chat) =
                     (self.chat.clone(), self.chat.clone(), self.chat.clone());
-                let menu_name = name.clone();
                 div()
                     .id(("channel", id.0))
                     .relative()
@@ -691,7 +690,6 @@ impl ChannelTree {
                             ),
                             network,
                             conversation: id,
-                            channel: menu_name.clone(),
                             joined,
                             private,
                             grouped,

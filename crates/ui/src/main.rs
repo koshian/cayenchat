@@ -1280,7 +1280,6 @@ struct ChannelMenu {
     position: Point<Pixels>,
     network: NetworkId,
     conversation: ConversationId,
-    channel: String,
     joined: bool,
     /// A private conversation offers Close instead of Join and Part.
     private: bool,
@@ -2063,6 +2062,48 @@ impl ChatWindow {
                 || valid_channel(name),
                 |connection| connection.is_channel(name),
             )
+    }
+
+    /// The settings spelling of channel `id` and the rule its saved entries
+    /// are matched with. The spelling is the registered name or the joined
+    /// one, whichever the Adapter's configured-name match resolves to `id`
+    /// (so a registered name another conversation holds is never taken). When
+    /// another channel's name compares equal under the server's rule, entries
+    /// match exactly, so this conversation never reads or writes the other's.
+    pub(crate) fn channel_settings_target(
+        &self,
+        network: NetworkId,
+        id: ConversationId,
+    ) -> Option<(String, cayenchat_model::names::NameRule)> {
+        let registered = self.state.conversation(id)?.name.clone();
+        let joined = self.conversation_ids.joined_name(network, id);
+        let name = std::iter::once(registered.as_str())
+            .chain(joined)
+            .find(|name| {
+                self.conversation_ids
+                    .configured_match(&self.state, network, name)
+                    == Some(id)
+            })?
+            .to_owned();
+        let rule = self.state.name_rule(network);
+        let contested = self.state.conversations().iter().any(|other| {
+            other.network == network
+                && other.id != id
+                && !other.is_private()
+                && [
+                    Some(other.name.as_str()),
+                    self.conversation_ids.joined_name(network, other.id),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|held| rule.same(held, &name))
+        });
+        let rule = if contested {
+            cayenchat_model::names::NameRule::EXACT
+        } else {
+            rule
+        };
+        Some((name, rule))
     }
 
     pub(crate) fn channel_tree_name(
@@ -4076,8 +4117,13 @@ impl ChatWindow {
         else {
             return;
         };
-        let mapping = self.state.name_rule(menu.network);
-        self.open_channel_settings_window(&profile_id, &menu.channel, mapping, window, cx);
+        // A name that does not resolve to this conversation opens nothing.
+        let Some((name, mapping)) = self.channel_settings_target(menu.network, menu.conversation)
+        else {
+            cx.notify();
+            return;
+        };
+        self.open_channel_settings_window(&profile_id, &name, mapping, window, cx);
         cx.notify();
     }
 
@@ -4123,14 +4169,22 @@ impl ChatWindow {
             .selected_channel()
             .filter(|channel| !channel.is_private())
             .ok_or_else(not_channel)?;
-        let (conversation, name) = (channel.id, channel.name.clone());
+        let conversation = channel.id;
         let network = self.selected_network_id().ok_or_else(not_channel)?;
+        // The saved entry is the one this conversation's ID resolves to; the
+        // live connection is told the spelling joined now.
+        let (name, mapping) = self
+            .channel_settings_target(network, conversation)
+            .ok_or_else(not_channel)?;
+        let live_name = self
+            .conversation_ids
+            .send_channel_name(network, conversation)
+            .map_or_else(|| name.clone(), str::to_owned);
         let profile_id = self
             .sessions
             .get(&network)
             .map(|session| session.profile_id.clone())
             .ok_or_else(not_channel)?;
-        let mapping = self.state.name_rule(network);
         let same = |left: &str, right: &str| mapping.same(left, right);
         let profile = self.saved.profile(&profile_id).ok_or_else(not_channel)?;
         let server = profile.encoding;
@@ -4193,7 +4247,12 @@ impl ChatWindow {
                     .and_then(|session| session.irc.as_ref());
                 if let Some(connection) = connection {
                     connection
-                        .set_channel_encoding(&name, label(decode), label(encode), live_char_refs)
+                        .set_channel_encoding(
+                            &live_name,
+                            label(decode),
+                            label(encode),
+                            live_char_refs,
+                        )
                         .map_err(|error| {
                             if connection.utf8_only() {
                                 self.i18n.text(Key::CharsetUtf8only)
@@ -4209,7 +4268,7 @@ impl ChatWindow {
                         .and_then(|session| session.irc.as_ref())
                     {
                         let _ = connection.set_channel_encoding(
-                            &name,
+                            &live_name,
                             label(was_decode),
                             label(was_encode),
                             live_char_refs,

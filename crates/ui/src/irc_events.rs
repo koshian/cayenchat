@@ -171,21 +171,34 @@ impl ConversationIds {
             .map(String::as_str)
     }
 
-    /// Resolves `name` among the channels we are in (`joined`) or are not in.
-    /// An exact spelling wins; otherwise only a single candidate is taken.
-    fn pick(&self, rule: NameRule, network: NetworkId, name: &str, joined: bool) -> Pick {
+    /// Resolves `name` among the channels `keep` accepts, by their held
+    /// names. An exact spelling wins; otherwise only a single candidate that
+    /// compares equal is taken, and with `exact_only` (the server's rule not
+    /// known yet) nothing else matches. Nothing is allocated.
+    fn pick(
+        &self,
+        rule: NameRule,
+        network: NetworkId,
+        name: &str,
+        exact_only: bool,
+        keep: impl Fn(ConversationId) -> bool,
+    ) -> Pick {
         let Some(ids) = self.channels.get(&(network, rule.fold(name))) else {
             return Pick::Missing;
         };
         let (mut total, mut exact_count) = (0, 0);
         let (mut first, mut exact) = (None, None);
         for id in ids {
-            if self.joined_names.contains_key(&(network, *id)) != joined {
+            if !keep(*id) {
+                continue;
+            }
+            let is_exact = self.match_name(network, *id) == Some(name);
+            if exact_only && !is_exact {
                 continue;
             }
             total += 1;
             first.get_or_insert(*id);
-            if self.match_name(network, *id) == Some(name) {
+            if is_exact {
                 exact_count += 1;
                 exact = Some(*id);
             }
@@ -205,8 +218,7 @@ impl ConversationIds {
         network: NetworkId,
         name: &str,
     ) -> Option<ConversationId> {
-        self.pick(state.name_rule(network), network, name, true)
-            .id()
+        self.pick_by_membership(state, network, name, true).id()
     }
 
     /// The server name currently attached to a joined channel ID.
@@ -232,11 +244,23 @@ impl ConversationIds {
     /// The channel a message or a send to `name` belongs to: one we are in
     /// first, and only when there is none, one we are not in.
     fn message_pick(&self, state: &AppState, network: NetworkId, name: &str) -> Pick {
-        let rule = state.name_rule(network);
-        match self.pick(rule, network, name, true) {
-            Pick::Missing => self.pick(rule, network, name, false),
+        match self.pick_by_membership(state, network, name, true) {
+            Pick::Missing => self.pick_by_membership(state, network, name, false),
             pick => pick,
         }
+    }
+
+    /// [`Self::pick`] among the channels we are in (`joined`) or are not in.
+    fn pick_by_membership(
+        &self,
+        state: &AppState,
+        network: NetworkId,
+        name: &str,
+        joined: bool,
+    ) -> Pick {
+        self.pick(state.name_rule(network), network, name, false, |id| {
+            self.joined_names.contains_key(&(network, id)) == joined
+        })
     }
 
     fn message_channel(
@@ -344,29 +368,13 @@ impl ConversationIds {
     /// matches; after, a single candidate that compares equal does. Nothing is
     /// allocated: a name no conversation holds is `Missing`.
     fn configured_pick(&self, state: &AppState, network: NetworkId, name: &str) -> Pick {
-        let rule = state.name_rule(network);
-        let folded_name = self.known_rules.contains(&network).then(|| rule.fold(name));
-        let (mut exact_count, mut folded_count) = (0, 0);
-        let (mut exact, mut folded) = (None, None);
-        for ((owner, id), registered) in &self.channel_names {
-            if *owner != network {
-                continue;
-            }
-            let held = self.match_name(network, *id).unwrap_or(registered);
-            if held == name {
-                exact_count += 1;
-                exact = Some(*id);
-            }
-            if folded_name.as_deref() == Some(rule.fold(held).as_str()) {
-                folded_count += 1;
-                folded = Some(*id);
-            }
-        }
-        match (exact_count, folded_count, exact, folded) {
-            (1, _, Some(id), _) | (0, 1, _, Some(id)) => Pick::Found(id),
-            (0, 0, _, _) => Pick::Missing,
-            _ => Pick::Ambiguous,
-        }
+        self.pick(
+            state.name_rule(network),
+            network,
+            name,
+            !self.known_rules.contains(&network),
+            |_| true,
+        )
     }
 
     /// The conversation a configured channel name stands for now, without
