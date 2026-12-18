@@ -77,6 +77,7 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
                         own: false,
                     },
                     server_time: None,
+                    replayed: false,
                 }),
                 Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
                     channel: "#rust".into(),
@@ -95,9 +96,9 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
                                 target: "gina".into(),
                             },
                         ],
-                        replayed: false,
                     },
                     server_time: None,
+                    replayed: false,
                 }),
                 Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
                     channel: "#rust".into(),
@@ -109,9 +110,9 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
                             mode: 'o',
                             target: "hank".into(),
                         }],
-                        replayed: true,
                     },
                     server_time: None,
+                    replayed: true,
                 }),
                 Event::Roster(cayenchat_irc_core::RosterEvent::ChannelActivity {
                     channel: "#rust".into(),
@@ -119,9 +120,9 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
                     kind: ChannelActivityKind::ModeChanged {
                         modes: "+k [redacted]".into(),
                         privileges: Vec::new(),
-                        replayed: false,
                     },
                     server_time: None,
+                    replayed: false,
                 }),
                 Event::Message(cayenchat_irc_core::MessageEvent::PrivateMessage {
                     sender: "Alice".into(),

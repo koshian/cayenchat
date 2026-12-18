@@ -843,33 +843,32 @@ fn logged_lines(effects: &[Effect]) -> usize {
 
 #[::core::prelude::v1::test]
 fn an_activity_fact_carries_its_log_lines_whatever_the_log_settings() {
-    let joined = super::super::activity_event(
-        "#room[".into(),
-        "bob",
-        ChannelActivityKind::Joined { mask: None },
-        None,
-    );
-    let app::Event::ChannelActivity { text, log, .. } = joined else {
-        panic!("a join is channel activity");
+    let mode = || ChannelActivityKind::ModeChanged {
+        modes: "+o alice".into(),
+        privileges: vec![cayenchat_irc_core::PrivilegeChange {
+            granted: true,
+            mode: 'o',
+            target: "alice".into(),
+        }],
     };
-    assert_eq!(text, "bob has joined");
-    assert_eq!(log.len(), 1);
-    assert_eq!(log[0].nick, "bob");
-
-    let replayed = super::super::activity_event(
-        "#room[".into(),
-        "bob",
-        ChannelActivityKind::ModeChanged {
-            modes: "+o alice".into(),
-            privileges: Vec::new(),
-            replayed: true,
-        },
-        None,
-    );
-    let app::Event::ChannelActivity { log, .. } = replayed else {
-        panic!("a mode change is channel activity");
+    let fact = |replayed| {
+        let app::Event::ChannelActivity {
+            text, log, meta, ..
+        } = super::super::activity_event("#room[".into(), "bob", mode(), None, replayed)
+        else {
+            panic!("a mode change is channel activity");
+        };
+        (text, log, meta.provenance)
     };
-    assert!(log.is_empty(), "replayed modes are not logged");
+    let (live_text, live_log, live) = fact(false);
+    let (past_text, past_log, past) = fact(true);
+    // The same words and the same change; only where it came from differs.
+    assert_eq!(live_text, past_text);
+    assert_eq!(live, cayenchat_model::Provenance::Live);
+    assert_eq!(past, cayenchat_model::Provenance::Replayed);
+    assert_eq!(live_log.len(), 1);
+    assert_eq!(live_log[0].body, "+o alice");
+    assert!(past_log.is_empty(), "a replayed change is not logged again");
 }
 
 #[::core::prelude::v1::test]
@@ -908,7 +907,19 @@ fn a_live_join_is_one_log_effect_however_many_subscribers_apply_it() {
         "bob",
         ChannelActivityKind::Joined { mask: None },
         None,
+        false,
     );
     let effects = dispatch_to(&mut p.ids, &mut p.state, &mut [&mut second], network, event);
+    // The host runs the effects of its own application only: the second
+    // subscriber's would write the same line again.
     assert_eq!(logged_lines(&effects), 1);
+    // Both destinations show the join.
+    for state in [&p.state, &second] {
+        let shown = state.conversations().iter().any(|row| {
+            row.messages
+                .iter()
+                .any(|line| line.text == "bob has joined")
+        });
+        assert!(shown, "every subscriber shows the live join");
+    }
 }

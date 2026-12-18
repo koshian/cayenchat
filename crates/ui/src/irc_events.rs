@@ -21,8 +21,8 @@ pub(crate) enum BatchConnectionEvent {
 }
 
 /// What a conversation log records for channel activity: joins, parts, nick
-/// changes, kicks and operator or voice (`+o`, `-v`) changes. Other modes,
-/// replayed ones and refused joins are not logged.
+/// changes, kicks and operator or voice (`+o`, `-v`) changes. Other modes
+/// and refused joins are not logged; [`activity_event`] drops replayed lines.
 fn activity_log(actor: &str, kind: &ChannelActivityKind) -> Vec<ActivityLog> {
     let detail = |reason: &Option<String>| reason.clone().unwrap_or_default();
     let (kind, body) = match kind {
@@ -37,14 +37,7 @@ fn activity_log(actor: &str, kind: &ChannelActivityKind) -> Vec<ActivityLog> {
             };
             (NoteKind::Kick, body)
         }
-        ChannelActivityKind::ModeChanged {
-            privileges,
-            replayed,
-            ..
-        } => {
-            if *replayed {
-                return Vec::new();
-            }
+        ChannelActivityKind::ModeChanged { privileges, .. } => {
             return privileges
                 .iter()
                 .map(|change| {
@@ -74,6 +67,7 @@ fn activity_event(
     actor: &str,
     kind: ChannelActivityKind,
     server_time: Option<std::time::SystemTime>,
+    replayed: bool,
 ) -> app::Event {
     let level = if matches!(kind, ChannelActivityKind::JoinFailed { .. }) {
         ActivityLevel::JoinFailed
@@ -84,10 +78,18 @@ fn activity_event(
     };
     app::Event::ChannelActivity {
         channel,
-        log: activity_log(actor, &kind),
+        // A replayed line is already in the log it was replayed from.
+        log: if replayed {
+            Vec::new()
+        } else {
+            activity_log(actor, &kind)
+        },
         text: channel_activity_text(actor, kind),
         level,
-        meta: MessageMeta::at(server_time),
+        meta: MessageMeta {
+            server_time,
+            ..MessageMeta::with_provenance(event_provenance(replayed))
+        },
     }
 }
 
@@ -663,7 +665,8 @@ impl ChatWindow {
                 actor,
                 kind,
                 server_time,
-            } => activity_event(channel, &actor, kind, server_time),
+                replayed,
+            } => activity_event(channel, &actor, kind, server_time, replayed),
             E::UserNickChanged { from, to } => app::Event::UserNickChanged {
                 line: format!("{from} is now known as {to}"),
                 from,

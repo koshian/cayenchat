@@ -77,6 +77,7 @@ fn refused(channel: &str, bad_key: bool) -> Event {
             reason: "Cannot join channel".into(),
         },
         server_time: None,
+        replayed: false,
     })
 }
 

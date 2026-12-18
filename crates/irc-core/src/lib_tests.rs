@@ -3217,7 +3217,6 @@ fn local_server_registration_join_receive_and_send() {
                     mode: 'o',
                     target: "charlie".into(),
                 }],
-                replayed: false,
             },
         ),
         ("bob", ChannelActivityKind::Left { reason: None }),
@@ -7730,6 +7729,75 @@ fn arguments_the_parser_table_drops_are_still_paired_by_the_announcement() {
 }
 
 #[test]
+fn a_history_batch_does_not_change_the_current_members_or_their_roles() {
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
+        let FakeServerIo {
+            mut socket,
+            reader: mut lines,
+        } = io;
+        register_with(&mut socket, &mut lines, "batch message-tags", "NETWORK=t");
+        socket
+            .write_all(
+                b":alice!u@h JOIN #test\r\n\
+                  :srv 353 alice = #test :alice bob\r\n\
+                  :srv 366 alice #test :End of /NAMES list.\r\n\
+                  :srv BATCH +past znc.in/playback #test\r\n\
+                  @batch=past :op!u@h MODE #test +o bob\r\n\
+                  @batch=past :old!u@h JOIN #test\r\n\
+                  :srv BATCH -past\r\n\
+                  :op!u@h MODE #test +v bob\r\n\
+                  :live!u@h JOIN #test\r\n\
+                  :srv NOTICE alice :done\r\n",
+            )
+            .unwrap();
+        let _ = read_client_line(&mut lines);
+    });
+    let events = run_fixture(plain_config(port, sending_options()), |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Message(crate::MessageEvent::PrivateMessage { text, .. }) if text == "done"))
+    });
+    server.join().unwrap();
+    let joined: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Roster(crate::RosterEvent::MemberJoined { nickname, .. }) => {
+                Some(nickname.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(joined, ["live"], "a replayed join adds nobody");
+    let roles: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Roster(crate::RosterEvent::MemberRole { member, .. }) => {
+                Some((member.nickname.as_str(), member.symbol))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        roles,
+        [("bob", Some('+'))],
+        "only the live mode changes a role"
+    );
+    let activity: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Roster(crate::RosterEvent::ChannelActivity {
+                actor,
+                kind: ChannelActivityKind::Joined { .. },
+                replayed,
+                ..
+            }) if actor != "alice" => Some((actor.as_str(), *replayed)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(activity, [("old", true), ("live", false)]);
+}
+
+#[test]
 fn channel_mode_in_a_history_batch_is_marked_replayed() {
     let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
         let FakeServerIo {
@@ -7760,12 +7828,8 @@ fn channel_mode_in_a_history_batch_is_marked_replayed() {
         .iter()
         .filter_map(|event| match event {
             Event::Roster(crate::RosterEvent::ChannelActivity {
-                kind:
-                    ChannelActivityKind::ModeChanged {
-                        privileges,
-                        replayed,
-                        ..
-                    },
+                kind: ChannelActivityKind::ModeChanged { privileges, .. },
+                replayed,
                 ..
             }) => Some((privileges[0].target.as_str(), *replayed)),
             _ => None,

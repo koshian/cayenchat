@@ -89,6 +89,7 @@ fn a_refused_join_keeps_the_view(cx: &mut TestAppContext) {
                     banned: false,
                 },
                 server_time: None,
+                replayed: false,
             },
         )],
     );
@@ -145,6 +146,7 @@ fn several_channels_end_on_the_last_one_joined(cx: &mut TestAppContext) {
                     banned: false,
                 },
                 server_time: None,
+                replayed: false,
             },
         )],
     );
@@ -228,6 +230,7 @@ fn refused(channel: &str) -> Event {
             banned: false,
         },
         server_time: None,
+        replayed: false,
     })
 }
 

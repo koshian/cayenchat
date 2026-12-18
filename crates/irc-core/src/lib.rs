@@ -1017,6 +1017,9 @@ pub enum RosterEvent {
         actor: String,
         kind: ChannelActivityKind,
         server_time: Option<SystemTime>,
+        /// Inside an IRCv3 history batch: a past event, not a change of the
+        /// current members or their roles.
+        replayed: bool,
     },
     /// Another user changed nickname (ours is [`crate::ConnectionEvent::NickChanged`]).
     UserNickChanged { from: String, to: String },
@@ -1317,8 +1320,6 @@ pub enum ChannelActivityKind {
         /// when the mode string cannot be paired with its arguments by the
         /// server's `CHANMODES` and `PREFIX`.
         privileges: Vec<PrivilegeChange>,
-        /// Inside an IRCv3 history batch.
-        replayed: bool,
     },
     /// `target` was removed from the channel by the actor. `own` is set
     /// when that is us.
@@ -5585,6 +5586,7 @@ fn translate_message(
     // TAGMSG carries only tags. None is shown yet: no chat row, unread
     // mark, notification or preview; the transcript still records it.
     replay.observe(&message);
+    let in_history = replay.in_history_batch(&message);
     if matches!(&message.command, IrcCommand::Raw(verb, _) if verb.eq_ignore_ascii_case("TAGMSG")) {
         return Vec::new();
     }
@@ -5610,6 +5612,7 @@ fn translate_message(
                 actor: actor.clone(),
                 kind: ChannelActivityKind::Joined { mask },
                 server_time,
+                replayed: in_history,
             })
         }),
         IrcCommand::PART(channel, reason) if !own_source => actor.as_ref().map(|actor| {
@@ -5620,6 +5623,7 @@ fn translate_message(
                     reason: reason.clone(),
                 },
                 server_time,
+                replayed: in_history,
             })
         }),
         IrcCommand::KICK(channel, target, reason) => {
@@ -5632,6 +5636,7 @@ fn translate_message(
                     own: is_own(target),
                 },
                 server_time,
+                replayed: in_history,
             }))
         }
         IrcCommand::Response(
@@ -5651,6 +5656,7 @@ fn translate_message(
                         reason: reason.clone(),
                     },
                     server_time,
+                    replayed: in_history,
                 }))
             }
             _ => None,
@@ -5662,16 +5668,22 @@ fn translate_message(
                 kind: ChannelActivityKind::ModeChanged {
                     modes: mode_words(modes).join(" "),
                     privileges: privilege_changes(isupport.mode_changes(modes)),
-                    // Only a history batch: a server's own live line has no
-                    // user mask but is not a replay.
-                    replayed: replay.in_history_batch(&message),
                 },
                 server_time,
+                // Only a history batch: a server's own live line has no
+                // user mask but is not a replay.
+                replayed: in_history,
             }))
         }
         _ => None,
     };
-    let member_events = roster.apply(&message, isupport, is_own);
+    // A line replayed from history describes the past: it must not change
+    // who is in the channel now or what role they hold.
+    let member_events = if in_history {
+        Vec::new()
+    } else {
+        roster.apply(&message, isupport, is_own)
+    };
     // The channels a QUIT or NICK changed: only those that listed the user.
     let changed_channels: Vec<String> = member_events
         .iter()
@@ -5719,6 +5731,8 @@ fn translate_message(
                 channel: channel.clone(),
             })]
         }
+        // A past rename changes nobody's current nickname.
+        IrcCommand::NICK(_) if in_history => Vec::new(),
         IrcCommand::NICK(nickname) if own_source => {
             vec![Event::Connection(crate::ConnectionEvent::NickChanged {
                 nickname: nickname.clone(),
@@ -5766,6 +5780,7 @@ fn translate_message(
     }
     if let IrcCommand::QUIT(reason) = &message.command
         && let Some(actor) = &actor
+        && !in_history
     {
         translated.push(Event::Roster(crate::RosterEvent::UserQuit {
             nickname: actor.clone(),
@@ -5779,6 +5794,7 @@ fn translate_message(
                     reason: reason.clone(),
                 },
                 server_time,
+                replayed: in_history,
             })
         }));
     }
@@ -5791,6 +5807,7 @@ fn translate_message(
                 actor: actor.clone(),
                 kind: ChannelActivityKind::NickChanged { to: to.clone() },
                 server_time,
+                replayed: in_history,
             })
         }));
     }
