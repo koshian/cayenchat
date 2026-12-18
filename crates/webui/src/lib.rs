@@ -25,6 +25,8 @@ use gpui_base::input::{Input, InputState};
 
 #[cfg(target_arch = "wasm32")]
 const MAX_VISIBLE_MEMBERS: usize = 100;
+#[cfg(target_arch = "wasm32")]
+const MIN_LOG_HEIGHT: f32 = 40.;
 
 /// Owns the same application state and model instances used by the desktop.
 #[cfg(any(target_arch = "wasm32", test))]
@@ -311,7 +313,7 @@ impl Render for BrowserChat {
             .get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx)))
             .clone();
         let compact = window.viewport_size().height < px(360.);
-        let very_compact = window.viewport_size().height < px(140.);
+        let very_compact = window.viewport_size().height < px(220.);
         let selected = self
             .selected_conversation
             .and_then(|id| self.state.conversation(id));
@@ -367,6 +369,13 @@ impl Render for BrowserChat {
         let log = self.log.clone();
         let viewport = window.viewport_size();
         let member_max_height = (viewport.height / 4.).min(px(96.));
+        let has_omitted_data =
+            self.omitted.networks > 0 || self.omitted.conversations > 0 || self.omitted.detail > 0;
+        let ime_gap_count = if has_omitted_data { 5. } else { 4. };
+        let ime_reserved_height = px(48. + 72. + 32. + 64. + MIN_LOG_HEIGHT + ime_gap_count * 8.)
+            + member_max_height
+            + if has_omitted_data { px(24.) } else { px(0.) };
+        let show_ime_input = !compact && viewport.height >= ime_reserved_height;
         let horizontal_padding = if compact { px(16.) } else { px(48.) };
         let line_width = viewport.width - horizontal_padding;
         let conversation_choices = self
@@ -466,9 +475,7 @@ impl Render for BrowserChat {
                         }),
                 )
                 .when(
-                    self.omitted.networks > 0
-                        || self.omitted.conversations > 0
-                        || self.omitted.detail > 0,
+                    has_omitted_data,
                     |view| {
                         view.child(
                             div().flex_none().text_sm().child(format!(
@@ -497,9 +504,9 @@ impl Render for BrowserChat {
                 })
                 .w_full()
                 .flex_1()
-                .min_h_0(),
+                .min_h(px(MIN_LOG_HEIGHT)),
             )
-            .when(!compact, |view| {
+            .when(show_ime_input, |view| {
                 view.child(
                     div()
                         .flex_none()
