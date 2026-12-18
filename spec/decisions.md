@@ -116,8 +116,11 @@ next translation, whatever each client has read since. Each client keeps a
 copy of the default model in its settings file and in the windows that show
 it; the copy follows the daemon's answers (the settings rows, CayenChat's
 main window brought to the front, Cayenslate opening its translation window)
-and only decides what is shown and whether a model is usable. A following
-window is not translated again, and a model the user picked in it stays.
+and only decides what is shown and whether an explicitly named model is usable.
+A following window is not translated again, and a model the user picked in it
+stays. A stale client copy never decides whether an unnamed request can use
+the daemon's current default; the daemon checks that model when it handles the
+translation.
 
 ## D003 — LimeChat as behavioral reference
 
