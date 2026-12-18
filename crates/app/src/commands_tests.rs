@@ -234,7 +234,7 @@ fn a_typed_join_selects_what_is_already_joined_and_waits_for_the_rest() {
     let mut state = state(&["#a", "#b"]);
     let (a, b) = (id(&state, "#a"), id(&state, "#b"));
     state.dispatch(Command::SelectChannel(a));
-    let switch = |state: &AppState| state.session(NET).and_then(|s| s.join_switch.clone());
+    let switch = |state: &AppState| state.join_switch(NET).cloned();
 
     // Every channel is joined: select the last one and wait for nothing.
     let effects = state.dispatch(Command::ExpectJoins {

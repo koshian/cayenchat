@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use cayenchat_model::{ConversationId, NetworkId};
 
-use crate::{AppState, ChannelFilter, GroupId, MoveTo, Selection, events::JoinSwitch};
+use crate::{AppState, ChannelFilter, GroupId, MoveTo, Selection, ViewId, events::JoinSwitch};
 
 /// Something the user asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,18 +131,33 @@ pub enum Refusal {
 }
 
 impl AppState {
+    /// Applies a command of the primary view.
     pub fn dispatch(&mut self, command: Command<'_>) -> Vec<Effect> {
-        let selected_before = self.selected;
+        self.dispatch_in(ViewId::PRIMARY, command)
+    }
+
+    /// Applies a command of `view`. Selection, unread marks and the join
+    /// waiting to select a channel are `view`'s own; the other views and the
+    /// shared conversations only change where the command is about them
+    /// (a move, a group, a closed conversation).
+    pub fn dispatch_in(&mut self, view: ViewId, command: Command<'_>) -> Vec<Effect> {
+        // A view that was closed has no say over the shared state.
+        if !self.views.contains_key(&view) {
+            return Vec::new();
+        }
+        let selected_before = self.selection_in(view);
         // Selecting clears the unread mark, so note it first.
-        let unread_before = self.unread.clone();
+        let unread_before = self.views.get(&view).map(|state| state.unread.clone());
         let mut effects = Vec::new();
         match command {
-            Command::SelectChannel(id) => self.select_channel(id),
-            Command::SelectServer(id) => self.select_server(id),
-            Command::NextUnreadChannel => self.cycle_channel(true, ChannelFilter::Unread),
-            Command::PreviousUnreadChannel => self.cycle_channel(false, ChannelFilter::Unread),
+            Command::SelectChannel(id) => self.select_channel(view, id),
+            Command::SelectServer(id) => self.select_server(view, id),
+            Command::NextUnreadChannel => self.cycle_channel(view, true, ChannelFilter::Unread),
+            Command::PreviousUnreadChannel => {
+                self.cycle_channel(view, false, ChannelFilter::Unread)
+            }
             Command::NextNotifiedMessage => {
-                if let Some((conversation, sequence)) = self.visit_attention() {
+                if let Some((conversation, sequence)) = self.visit_attention(view) {
                     return vec![Effect::Reveal {
                         conversation,
                         sequence,
@@ -150,28 +165,34 @@ impl AppState {
                 }
             }
             Command::PreviousSelectedChannel => {
-                if let Some(id) = self.previous_channel {
-                    self.select_channel(id);
+                if let Some(id) = self
+                    .views
+                    .get(&view)
+                    .and_then(|state| state.previous_channel)
+                {
+                    self.select_channel(view, id);
                 }
             }
-            Command::NextActiveChannel => self.cycle_channel(true, ChannelFilter::Active),
-            Command::PreviousActiveChannel => self.cycle_channel(false, ChannelFilter::Active),
-            Command::NextChannel => self.cycle_channel(true, ChannelFilter::All),
-            Command::PreviousChannel => self.cycle_channel(false, ChannelFilter::All),
-            Command::NextActiveServer => self.cycle_server(true, true),
-            Command::PreviousActiveServer => self.cycle_server(false, true),
-            Command::NextServer => self.cycle_server(true, false),
-            Command::PreviousServer => self.cycle_server(false, false),
+            Command::NextActiveChannel => self.cycle_channel(view, true, ChannelFilter::Active),
+            Command::PreviousActiveChannel => {
+                self.cycle_channel(view, false, ChannelFilter::Active)
+            }
+            Command::NextChannel => self.cycle_channel(view, true, ChannelFilter::All),
+            Command::PreviousChannel => self.cycle_channel(view, false, ChannelFilter::All),
+            Command::NextActiveServer => self.cycle_server(view, true, true),
+            Command::PreviousActiveServer => self.cycle_server(view, false, true),
+            Command::NextServer => self.cycle_server(view, true, false),
+            Command::PreviousServer => self.cycle_server(view, false, false),
             Command::SelectChannelAt(index) => {
                 // Numbers count within what the selection is shown under:
                 // its group or its server (D009, D075).
-                if let Some(id) = self.numbered_targets().get(index).copied() {
-                    self.select_channel(id);
+                if let Some(id) = self.numbered_targets(view).get(index).copied() {
+                    self.select_channel(view, id);
                 }
             }
             Command::SelectServerAt(index) => {
                 if let Some(id) = self.networks.get(index).map(|server| server.id) {
-                    self.select_server(id);
+                    self.select_server(view, id);
                 }
             }
             Command::MoveConversation { id, to } => {
@@ -235,14 +256,16 @@ impl AppState {
                     effects.push(Effect::SaveLayout(Some(network)));
                 }
             }
-            Command::SendText { text, notice } => effects.push(self.send_text(text, notice)),
+            Command::SendText { text, notice } => {
+                effects.push(self.send_text(view, text, notice));
+            }
             Command::ExpectJoins { network, channels } => {
-                effects.extend(self.expect_joins(network, channels));
+                effects.extend(self.expect_joins(view, network, channels));
             }
         }
-        if let Selection::Channel(id) = self.selected
-            && self.selected != selected_before
-            && unread_before.contains(&id)
+        if let Selection::Channel(id) = self.selection_in(view)
+            && self.selection_in(view) != selected_before
+            && unread_before.is_some_and(|unread| unread.contains(&id))
         {
             effects.push(Effect::OpenedUnread(id));
         }
@@ -254,8 +277,10 @@ impl AppState {
             .map(|conversation| conversation.network)
     }
 
-    fn send_text(&self, text: &str, notice: bool) -> Effect {
-        let Some(conversation) = self.selected_channel() else {
+    /// The destination is the conversation `view` has selected now, named by
+    /// its ID in the effect: a later selection of any view does not change it.
+    fn send_text(&self, view: ViewId, text: &str, notice: bool) -> Effect {
+        let Some(conversation) = self.selected_channel_in(view) else {
             return Effect::Refused(Refusal::NoChannel);
         };
         if !self.is_active_channel(conversation.id) {
@@ -274,6 +299,7 @@ impl AppState {
     /// target of the command is still to be joined.
     fn expect_joins(
         &mut self,
+        view: ViewId,
         network: NetworkId,
         channels: &[(&str, Option<ConversationId>)],
     ) -> Option<Effect> {
@@ -295,8 +321,9 @@ impl AppState {
             }
         }
         // The selection the join may move on from, once `joined` is selected.
-        let expected = joined.map_or(self.selected, Selection::Channel);
-        self.set_join_switch(
+        let expected = joined.map_or(self.selection_in(view), Selection::Channel);
+        self.set_join_switch_in(
+            view,
             network,
             (!waiting.is_empty()).then_some(JoinSwitch {
                 channels: waiting,
