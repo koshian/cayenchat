@@ -176,31 +176,38 @@ impl Cayenslate {
             let _ = answer.send(Err(Reason::Disabled));
             return;
         };
-        // The model the request names, else the one of the window the text
-        // goes into, else the settings'. One that is not downloaded is an
-        // error, never another model in its place (#1189).
-        let model = request.model.unwrap_or_else(|| self.panel_model(cx));
-        // A model the other product (CayenChat shares the directory, D129)
-        // downloaded or deleted since the last look: look again when the
-        // disk and the cache disagree about the requested one, before the
-        // request is accepted or refused.
-        if !self.server_active() {
+        // An unnamed request uses the daemon's current default. Check a
+        // model here only if the request or an existing panel explicitly
+        // names one; this app's saved copy can be stale after the other
+        // product changed the shared default. The daemon checks its default
+        // when it handles the translation.
+        let model = request.model.or_else(|| self.chosen_panel_model(cx));
+        if self.server_active() {
+            if !self.model_usable(self.settings.model()) {
+                let _ = answer.send(Err(Reason::Server));
+                return;
+            }
+        } else if let Some(model) = model {
+            // A model the other product (CayenChat shares the directory,
+            // D129) downloaded or deleted since the last look: refresh the
+            // cache before checking the explicitly requested model.
             let there = models_on_disk().contains(&model);
             if self.model_installed(model) && !there {
                 self.model_lost(model, cx);
             } else if !self.model_installed(model) && there {
                 self.refresh_models(cx);
             }
-        }
-        if !self.model_usable(model) {
-            let reason = if self.server_active() {
-                Reason::Server
-            } else if backend::daemon_program().is_some() {
-                Reason::NoModel
-            } else {
-                Reason::Unavailable
-            };
-            let _ = answer.send(Err(reason));
+            if !self.model_usable(model) {
+                let reason = if backend::daemon_program().is_some() {
+                    Reason::NoModel
+                } else {
+                    Reason::Unavailable
+                };
+                let _ = answer.send(Err(reason));
+                return;
+            }
+        } else if backend::daemon_program().is_none() {
+            let _ = answer.send(Err(Reason::Unavailable));
             return;
         }
         let now = Instant::now();
@@ -218,13 +225,14 @@ impl Cayenslate {
         let _ = answer.send(Ok(String::new()));
     }
 
-    /// The model a text from outside that names none is translated with: the
-    /// selection of the window it goes into, else the settings'.
-    fn panel_model(&self, cx: &App) -> ModelId {
+    /// The model an unnamed text from outside will use if the open panel has
+    /// an explicit selection. Otherwise the daemon's current default applies.
+    fn chosen_panel_model(&self, cx: &App) -> Option<ModelId> {
         self.panel
             .and_then(|handle| handle.read(cx).ok())
             .filter(|panel| !panel.holds_user_work(cx))
-            .map_or_else(|| self.settings.model(), |panel| panel.pair.model)
+            .filter(|panel| panel.pair.chosen)
+            .map(|panel| panel.pair.model)
     }
 
     // ----- settings -----
