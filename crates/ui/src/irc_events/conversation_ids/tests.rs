@@ -93,9 +93,12 @@ fn rfc1459() -> NameRule {
 }
 
 fn set_rule(pair: &mut Pair, rule: NameRule) {
-    pair.state.set_name_rule(pair.network, rule);
-    pair.ids.reindex(pair.network, rule);
-    pair.ids.known_rules.insert(pair.network);
+    dispatch(
+        &mut pair.ids,
+        &mut pair.state,
+        pair.network,
+        app::Event::NameRule(rule),
+    );
 }
 
 #[::core::prelude::v1::test]
@@ -425,34 +428,17 @@ fn self_kick_activity_uses_the_id_resolved_before_membership_ended() {
 }
 #[::core::prelude::v1::test]
 fn the_last_joined_name_is_what_a_rejoin_matches() {
-    let network = NetworkId(45);
-    let ascii = NameRule::ascii_caseless(&[]);
-    let mut state = AppState::with_networks(vec![NetworkConfig {
-        id: network,
-        name: "rejoin".into(),
-        channels: Vec::new(),
-        name_rule: rfc1459(),
-    }]);
-    let mut ids = ConversationIds::empty();
-    let configured = ids.configured_channels(&state, network, vec!["#room[".into()]);
-    let a = configured[0].1.unwrap();
-    state.reset_network_with_ids(
-        network,
-        configured
-            .into_iter()
-            .filter_map(|(name, id)| Some((name, id?)))
-            .collect(),
-    );
-
-    // RFC1459: `#room{` joins A and becomes its last joined name.
-    dispatch(&mut ids, &mut state, network, join("#room{"));
+    let (
+        Pair {
+            mut ids,
+            mut state,
+            network,
+            ..
+        },
+        a,
+        b,
+    ) = registered_name_shared_by_a_and_b();
     assert!(state.is_active_channel(a));
-    // ASCII: A is in as `#room{`, so `#room[` is a new channel.
-    state.set_name_rule(network, ascii);
-    ids.reindex(network, ascii);
-    dispatch(&mut ids, &mut state, network, join("#room["));
-    let b = ids.joined_channel(&state, network, "#room[").unwrap();
-    assert_ne!(a, b);
     assert_eq!(ids.joined_channel(&state, network, "#room{"), Some(a));
 
     // The connection drops; both rejoin by what they last were.
@@ -493,9 +479,7 @@ fn registered_name_shared_by_a_and_b() -> (Pair, ConversationId, ConversationId)
     dispatch(&mut ids, &mut state, network, join("#room{"));
     let a = ids.joined_channel(&state, network, "#room{").unwrap();
     let ascii = NameRule::ascii_caseless(&[]);
-    state.set_name_rule(network, ascii);
-    ids.reindex(network, ascii);
-    ids.known_rules.insert(network);
+    dispatch(&mut ids, &mut state, network, app::Event::NameRule(ascii));
     dispatch(&mut ids, &mut state, network, join("#room["));
     let b = ids.joined_channel(&state, network, "#room[").unwrap();
     assert_ne!(a, b);
@@ -763,4 +747,36 @@ fn history_follows_the_id_even_after_a_rename_and_reuse_of_the_old_nick() {
     );
     let fresh = ids.peer_pick(&state, net, "alice").id().unwrap();
     assert_eq!(state.conversation(fresh).unwrap().messages.len(), 1);
+}
+
+#[::core::prelude::v1::test]
+fn offline_channel_keeps_its_id_until_removal_and_late_history_cannot_reopen_it() {
+    let net = NetworkId(1);
+    let config = NetworkConfig {
+        id: net,
+        name: "offline".into(),
+        channels: vec!["#chat".into()],
+        name_rule: rfc1459(),
+    };
+    let mut ids = ConversationIds::empty();
+    let initial = ids.initial_channels(&config);
+    let mut state = AppState::with_networks_and_ids(vec![config], initial);
+    let offline = state.conversations()[0].id;
+    assert!(!state.is_active_channel(offline));
+    dispatch(&mut ids, &mut state, net, join("#CHAT"));
+    assert_eq!(ids.joined_channel(&state, net, "#chat"), Some(offline));
+    let request = || app::Event::HistoryRequested {
+        name: "#chat".into(),
+        channel: true,
+        resumed: false,
+    };
+    dispatch(&mut ids, &mut state, net, request());
+    assert_eq!(ids.pending_history.get(&net), Some(&offline));
+    dispatch(&mut ids, &mut state, net, part("#CHAT"));
+    assert_eq!(state.remove_channel(offline), Some(net));
+    ids.forget(&[offline]);
+    dispatch(&mut ids, &mut state, net, request());
+    assert!(state.conversations().is_empty());
+    dispatch(&mut ids, &mut state, net, join("#chat"));
+    assert_ne!(state.conversations()[0].id, offline);
 }
