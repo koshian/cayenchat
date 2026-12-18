@@ -13,7 +13,7 @@ use cayenchat_translate::{ModelId, Translator};
 #[cfg(not(test))]
 pub(crate) use installed::{available, daemon};
 #[cfg(test)]
-pub(crate) use testing::{available, daemon, set_available, set_daemon};
+pub(crate) use testing::{available, daemon, set_available, set_daemon, set_release_results};
 
 /// The daemon's client and the directory of the models it reads.
 pub(crate) type Daemon = (Arc<Client>, PathBuf);
@@ -29,6 +29,12 @@ pub(crate) fn translator() -> Option<Translator> {
 /// daemon `done` runs at once. When the thread cannot be started `done` is
 /// dropped uncalled, and the model was not let go.
 pub(crate) fn release(model: ModelId, done: impl FnOnce(bool) + Send + 'static) {
+    #[cfg(test)]
+    if let Some(released) = testing::release_result(model) {
+        done(released);
+        return;
+    }
+
     let Some((client, _)) = daemon() else {
         done(true);
         return;
@@ -103,12 +109,15 @@ mod installed {
 #[cfg(test)]
 mod testing {
     use std::cell::{Cell, RefCell};
+    use std::collections::{HashMap, VecDeque};
 
     use super::Daemon;
+    use cayenchat_translate::ModelId;
 
     thread_local! {
         static AVAILABLE: Cell<bool> = const { Cell::new(true) };
         static DAEMON: RefCell<Option<Daemon>> = const { RefCell::new(None) };
+        static RELEASE_RESULTS: RefCell<HashMap<ModelId, VecDeque<bool>>> = RefCell::default();
     }
 
     pub(crate) fn available() -> bool {
@@ -125,5 +134,27 @@ mod testing {
 
     pub(crate) fn set_daemon(daemon: Option<Daemon>) {
         DAEMON.set(daemon);
+    }
+
+    /// Supplies the next results of releasing `model` in a test.
+    pub(crate) fn set_release_results(model: ModelId, results: Vec<bool>) {
+        RELEASE_RESULTS.with_borrow_mut(|all| {
+            if results.is_empty() {
+                all.remove(&model);
+            } else {
+                all.insert(model, results.into());
+            }
+        });
+    }
+
+    pub(super) fn release_result(model: ModelId) -> Option<bool> {
+        RELEASE_RESULTS.with_borrow_mut(|all| {
+            let results = all.get_mut(&model)?;
+            let result = results.pop_front();
+            if results.is_empty() {
+                all.remove(&model);
+            }
+            result
+        })
     }
 }

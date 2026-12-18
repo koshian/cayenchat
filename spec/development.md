@@ -1800,8 +1800,13 @@ translate` (the pure part is `translate_effect`).
 
 The tests (`cargo test -p cayenchat-translate ipc`, and in `cayenchat-ui` one
 filter at a time: `cargo test -p cayenchat-ui cli`, `... translate`,
-`... copy_helper`) run the socket and the command against a
-fake translator; the real model is the one above.
+`... copy_helper`) run the socket and shared command against a fake
+translator. The command logic is in `cayenchat-translate-cli`; its host adapter
+in CayenChat reads settings and the external server's API key, supplies its
+help text, and performs panel IPC. Other hosts can supply their own help and
+panel behavior through the same interface. The shared crate's dependency tree
+has only `cayenchat-model` and `cayenchat-translate`, so the command logic does
+not link IRC credentials or chat features. The real model is the one above.
 
 The translation daemon (D125) is `cayenslated`:
 

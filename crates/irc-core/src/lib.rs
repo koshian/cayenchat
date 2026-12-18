@@ -984,6 +984,14 @@ pub enum ChannelEvent {
     Parted {
         channel: String,
     },
+    /// Our own PART and its log activity as one event, so another connection
+    /// cannot interleave between clearing the joined row and recording it.
+    OwnParted {
+        channel: String,
+        actor: String,
+        reason: Option<String>,
+        server_time: Option<SystemTime>,
+    },
     /// The topic of a channel: on joining (`RPL_TOPIC`, `RPL_NOTOPIC`) or
     /// when someone changes it. Empty when there is none. The line itself
     /// also stays a [`crate::DiagnosticEvent::ServerLine`].
@@ -4675,7 +4683,8 @@ impl Worker {
                 | Event::Channel(crate::ChannelEvent::JoinedReplayed { channel }) => {
                     self.regain.joined(channel)
                 }
-                Event::Channel(crate::ChannelEvent::Parted { channel }) => {
+                Event::Channel(crate::ChannelEvent::Parted { channel })
+                | Event::Channel(crate::ChannelEvent::OwnParted { channel, .. }) => {
                     regain_steps.extend(self.regain.parted(channel))
                 }
                 Event::Channel(crate::ChannelEvent::Topic { channel, topic, .. }) => {
@@ -5509,7 +5518,7 @@ fn translate_message(
                 server_time,
             })
         }),
-        IrcCommand::PART(channel, reason) => actor.as_ref().map(|actor| {
+        IrcCommand::PART(channel, reason) if !own_source => actor.as_ref().map(|actor| {
             Event::Roster(crate::RosterEvent::ChannelActivity {
                 channel: channel.clone(),
                 actor: actor.clone(),
@@ -5603,9 +5612,12 @@ fn translate_message(
                 Event::Channel(crate::ChannelEvent::Joined { channel })
             }]
         }
-        IrcCommand::PART(channel, _) if own_source => {
-            vec![Event::Channel(crate::ChannelEvent::Parted {
+        IrcCommand::PART(channel, reason) if own_source => {
+            vec![Event::Channel(crate::ChannelEvent::OwnParted {
                 channel: channel.clone(),
+                actor: actor.clone().unwrap_or_else(|| current_nick.to_owned()),
+                reason: reason.clone(),
+                server_time,
             })]
         }
         IrcCommand::KICK(channel, nickname, _) if is_own(nickname) => {
