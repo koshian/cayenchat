@@ -18,14 +18,10 @@ pub(crate) use testing::{available, daemon, set_available, set_daemon, set_relea
 /// The daemon's client and the directory of the models it reads.
 pub(crate) type Daemon = (Arc<Client>, PathBuf);
 
-/// A translator that asks the daemon; `None` without one.
+/// A translator that asks the daemon; `None` without one. The device, and
+/// the model a request does not name, are the daemon's settings, which both
+/// products change (D131).
 pub(crate) fn translator() -> Option<Translator> {
-    daemon().map(|(client, models)| Translator::daemon(client, models))
-}
-
-/// [`translator`] for the command line, whose model and device are the
-/// daemon's settings unless the request names them (D131).
-pub(crate) fn command_translator() -> Option<Translator> {
     daemon().map(|(client, models)| Translator::daemon_defaults(client, models))
 }
 

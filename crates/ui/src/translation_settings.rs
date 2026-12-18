@@ -21,9 +21,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::translation::DeviceStatus;
-use cayenchat_storage::{CredentialError, SecretKey, TranslationBackend, TranslationDevice};
-use cayenchat_translate::daemon::{DeviceChoice, Update};
+use crate::translation::{DeviceStatus, device_setting};
+use cayenchat_storage::{CredentialError, SecretKey, TranslationBackend};
+use cayenchat_translate::daemon::Update;
 use cayenchat_translate::download::{self, DownloadError, Phase, Progress};
 use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
 use cayenchat_translate::openai::{self, ServerUrlError};
@@ -202,7 +202,7 @@ impl SettingsWindow {
     /// the default model and the device. With its answer the chat's own copy
     /// of them in the settings follows, which the translations of this app
     /// use.
-    fn ask_service(&mut self, update: Update, cx: &mut Context<Self>) {
+    pub(crate) fn ask_service(&mut self, update: Update, cx: &mut Context<Self>) {
         let Some((client, _)) = translate_daemon::daemon() else {
             return;
         };
@@ -214,11 +214,7 @@ impl SettingsWindow {
             |this, settings, cx| {
                 let experimental = &mut this.settings.values.experimental;
                 let model = model_setting(settings.model);
-                let device = match settings.device {
-                    DeviceChoice::Cpu => TranslationDevice::Cpu,
-                    DeviceChoice::Auto => TranslationDevice::Auto,
-                    DeviceChoice::Gpu => TranslationDevice::Gpu,
-                };
+                let device = device_setting(settings.device);
                 if experimental.translation_model != model
                     || experimental.translation_device != device
                 {

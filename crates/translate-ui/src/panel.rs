@@ -143,6 +143,14 @@ impl<H: PanelHost> Panel<H> {
             || self.pair.translated.read(cx).is_composing()
     }
 
+    /// The default model changed: this window takes it unless its user chose
+    /// a model or is writing.
+    pub fn follow_model(&mut self, model: ModelId, cx: &mut Context<Self>) {
+        if !self.holds_user_work(cx) {
+            pair::set_model(self, model, cx);
+        }
+    }
+
     pub fn pair_for_test(&self) -> &TranslatePair {
         &self.pair
     }

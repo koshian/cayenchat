@@ -90,7 +90,7 @@ fn translate_by(settings: &Settings, request: Request) -> Result<String, String>
             .get(&SecretKey::TranslationServerKey)
             .map_err(|_| Error::Server)
     };
-    let translator = translation::command_translator(server.as_ref(), read_key)
+    let translator = translation::backend_translator(server.as_ref(), read_key)
         .ok_or("could not find the translation daemon's directories")?;
     let (done, result) = std::sync::mpsc::channel();
     translator

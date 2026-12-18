@@ -7,9 +7,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cayenchat_translate::daemon::{Settings as DaemonSettings, Update};
 use cayenchat_translate::ipc::{Command, Listening, Reason};
 use cayenchat_translate::model::ModelStore;
 use cayenchat_translate::{CancelToken, ModelId, Request, Translator};
+use cayenchat_translate_ui::service::{self, Shared};
 use cayenchat_translate_ui::{PanelHost, TextCatalog, TextKey, copy_helper, panel::Panel};
 use cayenchat_ui_common::theme::UiTheme;
 use cayenslate::{Server, Settings, backend, settings};
@@ -49,6 +51,8 @@ pub struct Cayenslate {
     _listening: Option<Listening>,
     /// The copy-twice helper, while its setting is on.
     copy_helper: Option<copy_helper::Helper>,
+    /// What this app knows of the daemon's default model and device (D131).
+    service: Shared,
 }
 
 impl Drop for Cayenslate {
@@ -90,6 +94,7 @@ impl Cayenslate {
             door: CancelToken::new(),
             _listening: None,
             copy_helper: None,
+            service: Shared::default(),
         };
         this.listen(cx);
         this.sync_copy_helper();
@@ -337,7 +342,54 @@ impl Cayenslate {
 
     // ----- windows -----
 
+    /// Reads the daemon's default model and device, which CayenChat may have
+    /// changed, and makes this app's copy follow: the translation window
+    /// that is open too, unless its user chose a model. Only for the local
+    /// model, since the read starts the daemon.
+    pub fn follow_service(&mut self, cx: &mut Context<Self>) {
+        if self.server().is_none() {
+            self.ask_service(Update::default(), cx);
+        }
+    }
+
+    /// Sends `update` (the default one only reads) to the daemon, which
+    /// keeps the default model and the device, and applies each answer.
+    pub fn ask_service(&mut self, update: Update, cx: &mut Context<Self>) {
+        let Some((client, _)) = backend::daemon() else {
+            return;
+        };
+        service::ask(
+            self,
+            client,
+            update,
+            |this| &mut this.service,
+            |this, settings, cx| this.apply_service(settings, cx),
+            cx,
+        );
+    }
+
+    /// The daemon's settings as the last answer gave them: this app's copy,
+    /// which its translations name, follows.
+    pub fn apply_service(&mut self, service: DaemonSettings, cx: &mut Context<Self>) {
+        let device = backend::device_setting(service.device);
+        if self.settings.model() == service.model && self.settings.device == device {
+            return;
+        }
+        let _ = self.change_settings(
+            false,
+            |settings| {
+                settings.set_model(service.model);
+                settings.device = device;
+            },
+            cx,
+        );
+        if let Some(handle) = self.panel {
+            let _ = handle.update(cx, |panel, _, cx| panel.follow_model(service.model, cx));
+        }
+    }
+
     pub fn open_panel(&mut self, text: Option<Request>, cx: &mut Context<Self>) {
+        self.follow_service(cx);
         if text.is_none()
             && let Some(handle) = self.panel
             && raise(handle, &text, cx)

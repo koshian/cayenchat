@@ -7,10 +7,8 @@
 
 use std::rc::Rc;
 
-use cayenchat_storage::{
-    CredentialStore, SecretKey, TranslationBackend, TranslationDevice, bind_translation_key,
-};
-use cayenchat_translate::daemon::{DeviceChoice, Update};
+use cayenchat_storage::{CredentialStore, SecretKey, TranslationBackend, bind_translation_key};
+use cayenchat_translate::daemon::Update;
 use cayenchat_translate::download::{self, DownloadError, Phase, Progress};
 use cayenchat_translate::model::{LICENSE_URL_EN, LICENSE_URL_JA, ModelStore};
 use cayenchat_translate::openai::{self, ServerUrlError};
@@ -186,18 +184,9 @@ impl SettingsView {
             update,
             |this| &mut this.service,
             |this, settings, cx| {
-                this.change(
-                    false,
-                    |app| {
-                        app.set_model(settings.model);
-                        app.device = match settings.device {
-                            DeviceChoice::Cpu => TranslationDevice::Cpu,
-                            DeviceChoice::Auto => TranslationDevice::Auto,
-                            DeviceChoice::Gpu => TranslationDevice::Gpu,
-                        };
-                    },
-                    cx,
-                );
+                let _ = this
+                    .app
+                    .update(cx, |app, cx| app.apply_service(settings, cx));
             },
             cx,
         );
@@ -335,7 +324,14 @@ impl SettingsView {
                     .unwrap_or(false);
                 let _ = self.app.update(cx, |app, cx| app.refresh_models(cx));
                 if none_before {
-                    self.change(false, |settings| settings.set_model(model), cx);
+                    // The daemon keeps the default; CayenChat sees it too.
+                    self.ask_service(
+                        Update {
+                            model: Some(model),
+                            device: None,
+                        },
+                        cx,
+                    );
                 }
             }
             Err(DownloadError::Cancelled) => {

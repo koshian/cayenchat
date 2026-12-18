@@ -53,7 +53,7 @@ fn defaults(settings: Option<&Settings>) -> Defaults {
 
 /// Translates `request` with Cayenslate's configured backend.
 fn translate_by(settings: &Settings, request: Request) -> Result<String, String> {
-    let translator = backend::command_translator(settings).map_err(|error| match error {
+    let translator = backend::translator(settings).map_err(|error| match error {
         Error::Server => "the translation server is not set up in Cayenslate's settings".into(),
         error => error.to_string(),
     })?;

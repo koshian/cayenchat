@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use cayenchat_storage::{
     CredentialStore, Secret, SecretKey, TranslationBackend, TranslationDevice, translation_key_for,
 };
-use cayenchat_translate::daemon::Client;
+use cayenchat_translate::daemon::{Client, DeviceChoice};
 use cayenchat_translate::openai::{self, OpenAiBackend};
 use cayenchat_translate::{CancelToken, Device, Error, Translator};
 
@@ -59,6 +59,15 @@ pub fn engine_device(choice: TranslationDevice) -> Device {
     match choice {
         TranslationDevice::Cpu => Device::Cpu,
         TranslationDevice::Auto | TranslationDevice::Gpu => Device::Gpu,
+    }
+}
+
+/// The device of the daemon's settings as the settings file names it.
+pub fn device_setting(choice: DeviceChoice) -> TranslationDevice {
+    match choice {
+        DeviceChoice::Cpu => TranslationDevice::Cpu,
+        DeviceChoice::Auto => TranslationDevice::Auto,
+        DeviceChoice::Gpu => TranslationDevice::Gpu,
     }
 }
 
@@ -124,19 +133,11 @@ fn server_translator(
     })
 }
 
-/// The translator of the backend the settings choose, with their device.
-/// Errors name why there is none: a server that is not set up, or no daemon.
+/// The translator of the backend the settings choose. A local translation
+/// leaves the device, and the model a request does not name, to the daemon's
+/// settings, which both products change (D131). Errors name why there is
+/// none: a server that is not set up, or no daemon.
 pub fn translator(settings: &Settings) -> Result<Translator, Error> {
-    build(settings, false)
-}
-
-/// [`translator`] for the command: a local translation leaves the model and
-/// the device it does not name to the daemon's settings (D131).
-pub fn command_translator(settings: &Settings) -> Result<Translator, Error> {
-    build(settings, true)
-}
-
-fn build(settings: &Settings, service_defaults: bool) -> Result<Translator, Error> {
     let translator = match Server::of(settings) {
         Some(server) => {
             if !server.is_set_up() {
@@ -151,10 +152,7 @@ fn build(settings: &Settings, service_defaults: bool) -> Result<Translator, Erro
         }
         None => {
             let (client, models) = daemon().ok_or(Error::Unavailable)?;
-            if service_defaults {
-                return Ok(Translator::daemon_defaults(client, models));
-            }
-            Translator::daemon(client, models)
+            return Ok(Translator::daemon_defaults(client, models));
         }
     };
     translator.set_device(engine_device(settings.device));

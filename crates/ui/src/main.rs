@@ -1791,11 +1791,15 @@ impl ChatWindow {
             theme::apply(this.theme_mode, &this.appearance, cx);
         })
         .detach();
-        cx.observe_window_activation(window, |this, window, _| {
+        cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
             // The draft keeps its logical focus while another window is in
             // front, so a wait of "Enter twice" ends with the activation.
             this.double_enter.reset();
+            // Cayenslate may have changed the default model and the device.
+            if this.window_active {
+                this.follow_translation_service(cx);
+            }
         })
         .detach();
         // A choice of members (it can be acted on all at once) ends when

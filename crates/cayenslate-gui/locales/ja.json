@@ -1,7 +1,7 @@
 {
   "cayenslate_panel_title": "Cayenslate",
   "cayenslate_settings_title": "Cayenslate の設定",
-  "cayenslate_settings_hint": "テキストをこのコンピューター上の PLaMo 3 Translate、または外部サーバーで翻訳します。モデルと翻訳サービスは同じユーザーの他のプログラム（CayenChat など）と共用しますが、以下の設定は Cayenslate 専用です。",
+  "cayenslate_settings_hint": "テキストをこのコンピューター上の PLaMo 3 Translate、または外部サーバーで翻訳します。モデルと翻訳サービスは同じユーザーの他のプログラム（CayenChat など）と共用します。以下の既定のモデルとデバイスは CayenChat と共通で、それ以外の設定は Cayenslate 専用です。",
   "cayenslate_settings_unreadable": "Cayenslate の設定ファイルを読めなかったため、変更は保存されません: {error}",
   "cayenslate_settings_not_saved": "設定を保存できませんでした: {error}",
   "cayenslate_no_model_hint": "設定（{key}）を開いてモデルを取得してください。",
