@@ -85,6 +85,40 @@ it does not depend on a UI or browser transport. Host-specific operations
 (network connection, persistence, credentials, file selection, notifications
 and window/runtime integration) stay in the host layer.
 
+### Local read-only WebUI HTTP service (#1570)
+
+`webui-server` is the GPUI-free transport boundary. It is disabled by default
+and, when enabled, binds only to IPv4 loopback. `GET /api/snapshot` returns the
+current values a subscriber of the [common stream](chat-stream.md) (D128)
+receives on subscription: the host opens a short subscription on `AppState`,
+takes its sync (the first conversations carry members and lines) and closes it,
+and the JSON is written from that sync by a `stream::Replica` on a background
+executor. There is no snapshot model of the server's own, and the stream's
+bounds and its rule that a conversation is sent only with its network apply.
+The stream names a network by its connection host, so the host replaces the name
+with the profile's display name, or `Network` when none is set. Configuration,
+credentials, paths, account metadata and protocol types are not part of the
+stream. The JSON response is capped at 8 MiB, uses `Cache-Control: no-store` and
+does not grant CORS access. Writing methods are refused at the HTTP entry; the
+stream itself is not read-only.
+
+`Host`, an `Origin` if present, the absolute-form request target and the
+configured reverse-proxy origins are all read by one parser (`Origin`: scheme,
+lower-cased host, effective port) and compared as values. All of the request's
+values must equal one allowed origin: the loopback endpoint or a proxy origin.
+An omitted default port equals the explicit one. Only `host`, `host:port`,
+`[ipv6]` and `[ipv6]:port` have a value; user information, signs, empty or
+non-digit ports and text after a bracketed host are refused, in the settings
+and in requests alike. Duplicate headers are refused. The proxy setting accepts
+exact `http://` or `https://` origins. It does not make the service listen on a
+non-loopback address or provide authentication. Enabling the service warns that
+other processes on the same computer can read the conversation snapshot. One
+host path (`ui::webui::WebuiService`) starts, replaces and stops the listener
+for the settings and reports its applied address or startup/runtime failure to
+the settings page. Header reads are limited to five seconds and every
+connection ends within thirty seconds, freeing its bounded connection slot even
+when a peer stalls.
+
 The desktop and browser work in #1597 and #1598 established the shared
 presentation types. The [chat stream contract](chat-stream.md) (D128)
 defines the next step for #1239. Both frontends consume the same current

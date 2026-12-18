@@ -489,6 +489,9 @@ mod tests {
         assert!(import.dropped_local_paths);
         let mut current = Settings::default();
         current.experimental.debug_logging = true;
+        current.experimental.webui_enabled = true;
+        current.experimental.webui_port = 9500;
+        current.experimental.webui_proxy_origins = "http://proxy.local:8080".into();
         current.conversation_log.directory = Some(PathBuf::from("/home/me/logs"));
         let settings = import.into_settings(Some(&current));
         assert_eq!(settings.credential_backend, current.credential_backend);
@@ -525,6 +528,12 @@ mod tests {
         assert_eq!(
             settings.experimental.debug_logging,
             current.experimental.debug_logging
+        );
+        assert!(settings.experimental.webui_enabled);
+        assert_eq!(settings.experimental.webui_port, 9500);
+        assert_eq!(
+            settings.experimental.webui_proxy_origins,
+            "http://proxy.local:8080"
         );
         assert_eq!(
             settings.conversation_log.directory,

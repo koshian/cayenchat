@@ -566,6 +566,49 @@ pub(crate) const EXPERIMENTAL: &[Item] = &[
     Item::note("auto-phrase-hint", Key::AutoPhraseHint),
 ];
 
+/// The loopback-only, read-only HTTP boundary for the WebUI.
+pub(crate) const EXPERIMENTAL_WEBUI: &[Item] = &[
+    Item::toggle(
+        "webui-enabled",
+        Key::WebuiEnabled,
+        |s| s.experimental.webui_enabled,
+        |s, on| s.experimental.webui_enabled = on,
+    ),
+    Item::note("webui-local-warning", Key::WebuiLocalWarning),
+    Item::text(
+        "webui-port",
+        Key::WebuiPort,
+        Key::WebuiPortPlaceholder,
+        |s| s.experimental.webui_port.to_string(),
+        |s, text| {
+            let port = text
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| "ポート番号は1〜65535で指定してください".to_owned())?;
+            s.experimental.webui_port = port;
+            Ok(())
+        },
+    )
+    .hint(Key::WebuiPortHint),
+    Item::text(
+        "webui-proxy-origins",
+        Key::WebuiProxyOrigins,
+        Key::WebuiProxyOriginsPlaceholder,
+        |s| s.experimental.webui_proxy_origins.clone(),
+        |s, text| {
+            let origins = text.trim();
+            cayenchat_webui_server::parse_proxy_origins(origins).map_err(|_| {
+                "http(s)://host[:port] 形式のOriginをカンマ区切りで指定してください".to_owned()
+            })?;
+            s.experimental.webui_proxy_origins = origins.to_owned();
+            Ok(())
+        },
+    )
+    .hint(Key::WebuiProxyOriginsHint),
+];
+
 /// What translates (#1390): the model on this computer or an external
 /// server. Shown first, also before any model is there and in a build
 /// without the engine.
@@ -944,6 +987,7 @@ const TABLES: &[&[Item]] = &[
     NOTIFICATIONS_DESKTOP,
     NOTIFICATIONS_KEYWORDS,
     EXPERIMENTAL,
+    EXPERIMENTAL_WEBUI,
     EXPERIMENTAL_TRANSLATION_BACKEND,
     EXPERIMENTAL_TRANSLATION_SERVER,
     EXPERIMENTAL_TRANSLATION,
