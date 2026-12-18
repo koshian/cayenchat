@@ -2999,10 +2999,12 @@ moves focus to the draft and types the character there (#289), so input is never
 accepted by a pane that cannot hold it. Keys with Ctrl/Alt/Super keep their
 meaning (Ctrl+C copies the selection). The log has no key handler for text:
 plain characters and IME composition both reach the window as input-method
-calls, so each of these panes registers an input handler (`EntityInputHandler` on
-`ChatWindow`) that stands in for the selected draft. It forwards every call
-(queries, replace, mark, unmark, candidate position) to the draft, so ranges and
-the composition state are the draft's, and moves focus there when text changes.
+calls. When a pane has focus, `DraftInput` registers a `PaneInput` bound to
+the selected editor at paint time. It holds a weak reference to the draft
+owner and checks the editor's identity. A late commit can reach the original
+draft after a selection change, but cannot edit a replacement with the same
+selection key. Only an edit from the still-focused pane to the still-selected draft
+moves focus. The editor owns selection, marked text and composition.
 The candidate window position is computed from the draft's own painted bounds,
 not the forwarding pane's.
 Handling characters in a key-down listener is avoided because the platform
@@ -6038,16 +6040,37 @@ the original is never sent instead.
   (#1358). Between giving XIM up and a reconnect, input goes on without the
   input method.
 
-## D114 — One XIM input context per connection (#1357)
+## D114 — Bind XIM input contexts to their editors (#1357, #1605)
 
 **Status:** Accepted
 
-- On X11 the XIM input context is created once per connection, when the first
-  window has the focus, and reused: a focus change sends `SET_IC_FOCUS` or
-  `UNSET_IC_FOCUS` (after `RESET_IC` during a composition), and moves
-  `FocusWindow` when the window changed. Upstream created a new context on
-  every `FocusIn` and never destroyed it.
-- The same connection never sends `CREATE_IC` twice. A connection whose
+- Create the first input context (IC) on window focus. Ordinary X11 focus
+  changes still use `SET_IC_FOCUS`, `UNSET_IC_FOCUS` and `FocusWindow`.
+  A click that keeps a visible composition destroys that IC before creating
+  its replacement. IBus can commit the same text after a reset reply.
+- A commit identifies its IC. When typing moves to a different editor,
+  keep the previous IC for late replies and create a new one. A pane can
+  transfer focus directly to its own editor without breaking a composition.
+  Keep at most eight ICs per connection. Destroy the oldest when necessary
+  and ignore its later replies. A retired IC cannot run key bindings in
+  another editor. A retired IC is only for late replies; it is never used
+  for new input again, and returning to an editor creates a new IC (#1671
+  measures whether reuse is worth its cost).
+- An IC remembers the destination of the first text-producing key whose result
+  is pending, with the selection it was typed at. Modifier, mode-switch,
+  control/alt/platform-modified, and other non-text keys do not claim this
+  origin. Later keys, such as an Enter pressed after the user moved the
+  selection, do not replace it. Composition text and its commit use the origin.
+  A commit immediately following
+  `PreeditDone` can still use it; if new text input starts first, that key
+  replaces the ended composition's origin. The commit or that text-producing
+  key coming back unhandled releases the origin. Accepted limitation: with
+  several keys unanswered, only the first one's position is kept.
+- During replacement, hold up to 256 key events in order with their original
+  GPUI targets. Drop excess events and discard the queue on connection loss.
+  The editor owns the selection and marked text. Returned keys can run
+  actions only while their original editor and focus generation still match.
+- Only one `CREATE_IC` can be outstanding on a connection. A connection whose
   handshake step or `CREATE_IC` gets no answer for 5 s, checked after
   each batch of X events is handled (so at the latest at the next focus
   change or key, and never before an answer already received; during the
@@ -6073,7 +6096,7 @@ the original is never sent instead.
 - The attempt happens on the focus event, not on a timer: nothing runs while no
   window is focused, and a user who starts an input method later gets it at the
   next focus after the wait.
-- A new connection has a new handler and so one new input context (D114); the
+- A new connection starts with a new handler and one initial IC (D114). The
   given-up connection is dropped. The log shows each failure with the wait that
   follows (`XimReconnect::interval` in `xim_handler.rs`).
 - Accepted limitation: the connection attempt is synchronous on the UI thread,
