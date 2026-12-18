@@ -107,15 +107,17 @@ answer before it. Switching to the local model reads again, since the rows are
 not read while an external server is chosen.
 
 The devices of both clients' translations are the daemon's (they use
-`Translator::daemon_defaults`, as the command lines do), so a change in the
-other client is used by the next translation. The model is still named by each
-translation, as the uses (received messages, "translate and send", the window)
-and their caches are keyed by it, so each client keeps a copy of the default
-model in its settings file that follows the daemon: it is read when
-CayenChat's main window is brought to the front and when Cayenslate opens its
-translation window (which takes a new default unless its user chose a model),
-and with every answer of the settings rows. A model a use names itself still
-wins over the default.
+`Translator::daemon_defaults`, as the command lines do), and so is the model
+of a translation that names none: a window sends the model only when one was
+named for it (the user's pick in the window, a request that names one, or the
+model a use's own setting names), and CayenChat's received messages and
+`translate` requests name none. So a change in the other client is used by the
+next translation, whatever each client has read since. Each client keeps a
+copy of the default model in its settings file and in the windows that show
+it; the copy follows the daemon's answers (the settings rows, CayenChat's
+main window brought to the front, Cayenslate opening its translation window)
+and only decides what is shown and whether a model is usable. A following
+window is not translated again, and a model the user picked in it stays.
 
 ## D003 — LimeChat as behavioral reference
 

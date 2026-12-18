@@ -237,10 +237,7 @@ impl ChatWindow {
                 let _ = answer.send(Ok(String::new()));
             }
             _ => {
-                let request = Request {
-                    model: Some(model),
-                    ..request
-                };
+                // A request that names no model gets the daemon's default.
                 self.translate_for_ipc(request, cancel, answer, cx);
             }
         }

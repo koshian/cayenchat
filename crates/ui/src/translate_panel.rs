@@ -77,6 +77,9 @@ impl PanelHost for ChatWindow {
     fn initial_model(&self) -> ModelId {
         self.translation.model_for(Use::Panel)
     }
+    fn initial_model_named(&self) -> bool {
+        self.translation.names_model(Use::Panel)
+    }
     fn engine_available() -> bool {
         crate::translate_daemon::available()
     }

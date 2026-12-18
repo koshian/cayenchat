@@ -23,6 +23,11 @@ pub trait PanelHost: Sized + 'static {
     fn server_active(&self) -> bool;
     fn model_installed(&self, model: ModelId) -> bool;
     fn initial_model(&self) -> ModelId;
+    /// The initial model is one the host's settings name for this window,
+    /// not the daemon's default (D131).
+    fn initial_model_named(&self) -> bool {
+        false
+    }
     fn engine_available() -> bool;
 
     fn text(&self, key: TextKey) -> String;
@@ -90,7 +95,7 @@ impl<H: PanelHost> Panel<H> {
             .unwrap_or_default();
         let source = cx.new(|cx| TextInput::new_multiline("", 3, cx).fill_height());
         let translated = cx.new(|cx| TextInput::new_multiline("", 3, cx).fill_height());
-        let pair = TranslatePair::new(
+        let mut pair = TranslatePair::new(
             source,
             translated,
             (None, Some(H::initial_language())),
@@ -99,6 +104,9 @@ impl<H: PanelHost> Panel<H> {
             true,
             cx,
         );
+        pair.chosen = host
+            .read_with(cx, |host, _| host.initial_model_named())
+            .unwrap_or(false);
         Self {
             host,
             pair,
@@ -125,14 +133,13 @@ impl<H: PanelHost> Panel<H> {
     }
 
     pub fn load(&mut self, request: &cayenchat_translate::Request, cx: &mut Context<Self>) {
-        let model = request.model.unwrap_or(self.pair.model);
         self.model_open = false;
         pair::load(
             self,
             &request.text,
             request.source,
             request.target,
-            model,
+            request.model,
             cx,
         );
     }
@@ -143,12 +150,11 @@ impl<H: PanelHost> Panel<H> {
             || self.pair.translated.read(cx).is_composing()
     }
 
-    /// The default model changed: this window takes it unless its user chose
-    /// a model or is writing.
+    /// The default model changed: what this window shows follows it unless a
+    /// model was named here. Nothing is translated again.
     pub fn follow_model(&mut self, model: ModelId, cx: &mut Context<Self>) {
-        if !self.holds_user_work(cx) {
-            pair::set_model(self, model, cx);
-        }
+        self.pair.follow_default(model);
+        cx.notify();
     }
 
     pub fn pair_for_test(&self) -> &TranslatePair {

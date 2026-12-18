@@ -364,6 +364,16 @@ impl Translations {
         self.installed.contains(&model)
     }
 
+    /// The settings name a model for `purpose` itself; otherwise its
+    /// requests name none and the daemon's default applies (D131).
+    pub(crate) fn names_model(&self, purpose: Use) -> bool {
+        match purpose {
+            Use::Received => false,
+            Use::Send => self.send_model.is_some(),
+            Use::Panel => self.panel_model.is_some(),
+        }
+    }
+
     /// The model the settings name for `purpose`.
     pub(crate) fn model_for(&self, purpose: Use) -> ModelId {
         match purpose {
@@ -765,6 +775,11 @@ impl ChatWindow {
                 follow(&mut this.saved);
                 let experimental = this.saved.experimental.clone();
                 this.apply_translation_settings(&experimental, cx);
+                // What the open translation window shows follows too.
+                let shown = this.translation.model_for(Use::Panel);
+                if let Some(handle) = this.translate_panel {
+                    let _ = handle.update(cx, |panel, _, cx| panel.follow_model(shown, cx));
+                }
             },
             cx,
         );
@@ -898,17 +913,17 @@ impl ChatWindow {
         cx: &mut Context<Self>,
     ) {
         let target = self.translation.target();
-        let model = self.translation.model_for(Use::Received);
         let Some(translator) = self.shared_translator(cx) else {
             self.translation_finished(key, &token, Err(Error::NoModel), cx);
             return;
         };
         let (done, result) = futures_channel::oneshot::channel();
+        // Names no model: the daemon's default of the moment applies (D131).
         let request = Request {
             text,
             source: None,
             target: Some(target),
-            model: Some(model),
+            model: None,
         };
         let submitted = translator.submit(request, token.clone(), move |result| {
             let _ = done.send(result);

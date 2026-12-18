@@ -147,7 +147,14 @@ impl ChatWindow {
         self.translate_dialog = Some(TranslateDialog {
             selection,
             network,
-            content: cayenchat_translate_ui::dialog::Dialog::new(&text, from, into, model, cx),
+            content: cayenchat_translate_ui::dialog::Dialog::new(
+                &text,
+                from,
+                into,
+                model,
+                self.translation.names_model(Use::Send),
+                cx,
+            ),
             cancel: cx.focus_handle().tab_stop(true),
             confirm: cx.focus_handle().tab_stop(true),
             previous: window.focused(cx),

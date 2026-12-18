@@ -1628,7 +1628,7 @@ fn only_a_text_from_outside_lights_up_the_original(cx: &mut TestAppContext) {
                     &request.text,
                     None,
                     Some(Language::English),
-                    ModelId::default(),
+                    None,
                     cx,
                 )
             })
@@ -1664,14 +1664,7 @@ fn a_highlight_keeps_the_accent_it_started_with(cx: &mut TestAppContext) {
     let from_outside = |cx: &mut VisualTestContext| {
         panel
             .update(cx, |panel, _, cx| {
-                translate_pair::load(
-                    panel,
-                    "same",
-                    None,
-                    Some(Language::English),
-                    ModelId::default(),
-                    cx,
-                )
+                translate_pair::load(panel, "same", None, Some(Language::English), None, cx)
             })
             .unwrap();
     };
@@ -1777,6 +1770,63 @@ fn the_window_changes_its_model_alone_and_translates_again(cx: &mut TestAppConte
             ModelId::Plamo2b
         );
     });
+}
+
+#[gpui::test]
+fn the_window_uses_the_latest_default_until_its_user_picks_a_model(cx: &mut TestAppContext) {
+    use cayenchat_storage::TranslationModel as M;
+    use cayenchat_translate::ipc::Command;
+    let models = Arc::default();
+    let settings = model_settings(M::Plamo0_8b, None, None);
+    let (chat, cx) = open_chat_recording(cx, settings, Arc::default(), Arc::clone(&models));
+
+    // The panel's displayed starting model is only a copy; an unnamed
+    // translation lets the daemon choose the model at submission time.
+    ipc_answer(&chat, Command::Panel(ipc_request("最初")), cx).unwrap();
+    let panel = chat.read_with(cx, |chat, _| chat.translate_panel).unwrap();
+    settle_panel(panel, cx);
+    assert_eq!(recorded(&models), [None]);
+
+    // A daemon answer updates the open panel without translating the text or
+    // naming that model on its next request.
+    panel
+        .update(cx, |panel, _, cx| panel.follow_model(ModelId::Plamo2b, cx))
+        .unwrap();
+    ipc_answer(&chat, Command::Panel(ipc_request("次")), cx).unwrap();
+    settle_panel(panel, cx);
+    assert_eq!(recorded(&models), [None, None]);
+    panel
+        .read_with(cx, |panel, _| {
+            assert_eq!(panel.pair_for_test().model, ModelId::Plamo2b);
+            assert!(!panel.pair_for_test().chosen);
+        })
+        .unwrap();
+
+    // An explicit pick remains the panel's choice after later default
+    // changes, and subsequent requests name that choice.
+    panel
+        .update(cx, |panel, _, cx| {
+            panel.set_model_for_test(ModelId::Plamo8b, cx)
+        })
+        .unwrap();
+    settle_panel(panel, cx);
+    panel
+        .update(cx, |panel, _, cx| {
+            panel.follow_model(ModelId::Plamo0_8b, cx)
+        })
+        .unwrap();
+    ipc_answer(&chat, Command::Panel(ipc_request("明示選択")), cx).unwrap();
+    settle_panel(panel, cx);
+    assert_eq!(
+        recorded(&models),
+        [None, None, Some(ModelId::Plamo8b), Some(ModelId::Plamo8b)]
+    );
+    panel
+        .read_with(cx, |panel, _| {
+            assert_eq!(panel.pair_for_test().model, ModelId::Plamo8b);
+            assert!(panel.pair_for_test().chosen);
+        })
+        .unwrap();
 }
 
 #[gpui::test]
