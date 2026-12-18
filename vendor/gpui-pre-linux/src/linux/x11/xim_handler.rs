@@ -254,55 +254,17 @@ pub enum XimCallbackEvent {
 
 // A Commit identifies an IC, not a key. Keep its incremental preedit and
 // destination together, even while another IC is being created.
-struct Delivery<T = gpui::InputTarget> {
-    /// The destination of the latest key. Later keys replace it.
-    target: Option<T>,
-    /// The destination of the first key not yet answered with an edit. It
-    /// holds the selection that key was typed at, so a later key (an Enter
-    /// pressed after the user moved the selection) cannot replace it. The
-    /// first commit or composition text takes it.
-    origin: Option<T>,
-    /// The field this context belongs to; it is reused when the field gets
-    /// the focus again.
-    editor: Option<gpui::EntityId>,
-    /// `FocusWindow` the server has while this context is not the active one.
-    focus_window: xproto::Window,
+#[derive(Default)]
+struct Delivery {
+    target: Option<gpui::InputTarget>,
     preedit_text: String,
     preedit_feedbacks: Vec<xim::Feedback>,
 }
 
-impl<T> Default for Delivery<T> {
-    fn default() -> Self {
-        Self {
-            target: None,
-            origin: None,
-            editor: None,
-            focus_window: 0,
-            preedit_text: String::new(),
-            preedit_feedbacks: Vec::new(),
-        }
-    }
-}
-
-impl<T: Clone> Delivery<T> {
+impl Delivery {
     fn clear(&mut self) {
         self.preedit_text.clear();
         self.preedit_feedbacks.clear();
-    }
-
-    /// A key is forwarded to this context. The first key without an answer
-    /// keeps its destination for its edit.
-    fn note_key(&mut self, target: Option<&T>) {
-        if self.origin.is_none() {
-            self.origin = target.cloned();
-        }
-        self.target = target.cloned();
-    }
-
-    /// The destination of an edit that carries text: the unanswered first
-    /// key's, once; then the latest key's.
-    fn take_edit_target(&mut self) -> Option<T> {
-        self.origin.take().or_else(|| self.target.clone())
     }
 }
 
@@ -509,62 +471,24 @@ impl XimHandler {
             && let Some(old) = self.active.target.as_ref()
             && !target.is_some_and(|new| old.continues_composition(new))
         {
-            self.switch_context(client, target.map(|target| target.editor()))?;
+            if self.retired.len() >= Self::MAX_CONTEXTS - 1 {
+                client.destroy_ic(self.im_id, self.retired[0].0)?;
+                self.retired.pop_front();
+            }
+            client.unset_focus(self.im_id, self.ic_id)?;
+            let attributes = self.create_ic_attributes(client, None);
+            if let Err(error) = self.create_ic(client, attributes) {
+                client.set_focus(self.im_id, self.ic_id)?;
+                return Err(error);
+            }
+            self.retired
+                .push_back((self.ic_id, std::mem::take(&mut self.active)));
+            self.connected = false;
+            self.pending_keys = Some(Vec::new());
         }
         if self.connected {
-            self.active.editor = target.map(|target| target.editor());
-            self.active.note_key(target);
+            self.active.target = target.cloned();
         }
-        Ok(())
-    }
-
-    /// Moves to the context of `editor`: its own, when it has one, else a
-    /// new one that holds the keys until the server has made it.
-    fn switch_context<C: Client>(
-        &mut self,
-        client: &mut C,
-        editor: Option<gpui::EntityId>,
-    ) -> Result<(), ClientError> {
-        let known = editor.and_then(|editor| {
-            self.retired
-                .iter()
-                .position(|(_, delivery)| delivery.editor == Some(editor))
-        });
-        if let Some(position) = known {
-            let next_id = self.retired[position].0;
-            if self.retired[position].1.focus_window != self.window {
-                let attributes = client
-                    .build_ic_attributes()
-                    .push(AttributeName::FocusWindow, self.window)
-                    .build();
-                client.set_ic_values(self.im_id, next_id, attributes)?;
-                self.retired[position].1.focus_window = self.window;
-            }
-            client.set_focus(self.im_id, next_id)?;
-            client.unset_focus(self.im_id, self.ic_id)?;
-            let (next_id, next) = self.retired.remove(position).expect("position is valid");
-            let mut previous = std::mem::replace(&mut self.active, next);
-            previous.focus_window = self.focus_window;
-            self.retired.push_back((self.ic_id, previous));
-            self.ic_id = next_id;
-            self.focus_window = self.window;
-            return Ok(());
-        }
-        if self.retired.len() >= Self::MAX_CONTEXTS - 1 {
-            client.destroy_ic(self.im_id, self.retired[0].0)?;
-            self.retired.pop_front();
-        }
-        client.unset_focus(self.im_id, self.ic_id)?;
-        let attributes = self.create_ic_attributes(client, None);
-        if let Err(error) = self.create_ic(client, attributes) {
-            client.set_focus(self.im_id, self.ic_id)?;
-            return Err(error);
-        }
-        let mut previous = std::mem::take(&mut self.active);
-        previous.focus_window = self.focus_window;
-        self.retired.push_back((self.ic_id, previous));
-        self.connected = false;
-        self.pending_keys = Some(Vec::new());
         Ok(())
     }
 
@@ -672,7 +596,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
             return Ok(());
         };
         delivery.clear();
-        let target = delivery.take_edit_target();
+        let target = delivery.target.clone();
         self.last_callback_event = Some(XimCallbackEvent::XimCommitEvent(
             self.window,
             String::from(text),
@@ -693,8 +617,6 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
             return Ok(());
         };
         let target = delivery.target.clone();
-        // The key came back unhandled, so no composition waits on it.
-        delivery.origin = None;
         match xev.response_type {
             x11rb::protocol::xproto::KEY_PRESS_EVENT => {
                 self.last_callback_event =
@@ -742,12 +664,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         let selected =
             preedit_selection(caret, &delivery.preedit_text, &delivery.preedit_feedbacks);
         let text = delivery.preedit_text.clone();
-        // An empty draw says nothing yet about the key that is waiting.
-        let target = if text.is_empty() {
-            delivery.target.clone()
-        } else {
-            delivery.take_edit_target()
-        };
+        let target = delivery.target.clone();
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
             self.window,
             text,
@@ -887,8 +804,7 @@ fn apply_preedit_draw(
 
 fn selected_feedback_range(feedbacks: &[xim::Feedback]) -> Option<std::ops::Range<usize>> {
     let is_selected = |feedback: &xim::Feedback| {
-        feedback
-            .intersects(xim::Feedback::REVERSE | xim::Feedback::PRIMARY | xim::Feedback::TERTIARY)
+        feedback.intersects(xim::Feedback::REVERSE | xim::Feedback::PRIMARY | xim::Feedback::TERTIARY)
     };
     let start = feedbacks.iter().position(is_selected)?;
     let end = start
@@ -1200,11 +1116,7 @@ mod tests {
         let sent = client.sent.clone();
         let (mut ximc, mut handler) = (Some(client), Some(XimHandler::new()));
         assert!(!stalled_after(BEFORE, &mut ximc, &mut handler));
-        assert!(stalled_after(
-            XimHandler::ANSWER_TIMEOUT,
-            &mut ximc,
-            &mut handler
-        ));
+        assert!(stalled_after(XimHandler::ANSWER_TIMEOUT, &mut ximc, &mut handler));
         assert!(ximc.is_none() && handler.is_none());
         assert!(sent.borrow().is_empty());
 
@@ -1215,11 +1127,7 @@ mod tests {
         ClientHandler::<Recording>::handle_connect(&mut open, &mut client).unwrap();
         let (mut ximc, mut handler) = (Some(client), Some(open));
         assert!(!stalled_after(BEFORE, &mut ximc, &mut handler));
-        assert!(stalled_after(
-            XimHandler::ANSWER_TIMEOUT,
-            &mut ximc,
-            &mut handler
-        ));
+        assert!(stalled_after(XimHandler::ANSWER_TIMEOUT, &mut ximc, &mut handler));
         assert_eq!(*sent.borrow(), ["Open", "Disconnect"]);
     }
 
@@ -1231,11 +1139,7 @@ mod tests {
         handshake(&mut handler, &mut client);
         // Ready and nobody focused: nothing is awaited.
         let (mut ximc, mut held) = (Some(client), Some(handler));
-        assert!(!stalled_after(
-            XimHandler::ANSWER_TIMEOUT * 100,
-            &mut ximc,
-            &mut held
-        ));
+        assert!(!stalled_after(XimHandler::ANSWER_TIMEOUT * 100, &mut ximc, &mut held));
         let (mut client, mut handler) = (ximc.unwrap(), held.unwrap());
 
         handler.window = 10;
@@ -1250,11 +1154,7 @@ mod tests {
             ["Open", "GetImValues", "CreateIc", "SetIcFocus"]
         );
         let (mut ximc, mut held) = (Some(client), Some(handler));
-        assert!(!stalled_after(
-            XimHandler::ANSWER_TIMEOUT * 100,
-            &mut ximc,
-            &mut held
-        ));
+        assert!(!stalled_after(XimHandler::ANSWER_TIMEOUT * 100, &mut ximc, &mut held));
         assert!(ximc.is_some() && held.is_some());
     }
 
@@ -1276,11 +1176,7 @@ mod tests {
         let (mut ximc, mut handler, _) = creating();
         long_ago(handler.as_mut().unwrap());
         handler.as_mut().unwrap().heard_from_server();
-        assert!(stalled_after(
-            std::time::Duration::ZERO,
-            &mut ximc,
-            &mut handler
-        ));
+        assert!(stalled_after(std::time::Duration::ZERO, &mut ximc, &mut handler));
 
         // Nothing awaited stays so.
         let mut client = Recording::default();
@@ -1305,51 +1201,31 @@ mod tests {
 
     /// After giving up, the wait of #1358 passes and a new connection makes
     /// its own single input context.
-    fn reconnects_with_one_new_context(
-        ximc: &mut Option<Recording>,
-        handler: &mut Option<XimHandler>,
-    ) {
+    fn reconnects_with_one_new_context(ximc: &mut Option<Recording>, handler: &mut Option<XimHandler>) {
         use std::time::{Duration, Instant};
         let mut retry = XimReconnect::default();
         let now = Instant::now();
         // What `X11Client::xim_given_up` does.
         assert_eq!(retry.failed(now), XimReconnect::FIRST_INTERVAL);
-        assert!(!reconnect(
-            &mut retry,
-            now,
-            ximc,
-            handler,
-            || -> Result<Recording, _> { panic!("connected during the wait") }
-        ));
+        assert!(!reconnect(&mut retry, now, ximc, handler, || -> Result<Recording, _> {
+            panic!("connected during the wait")
+        }));
         let client = Recording::default();
         let sent = client.sent.clone();
-        assert!(reconnect(
-            &mut retry,
-            now + Duration::from_secs(1),
-            ximc,
-            handler,
-            || Ok(client)
-        ));
+        assert!(reconnect(&mut retry, now + Duration::from_secs(1), ximc, handler, || Ok(client)));
         let (mut client, mut handler) = (ximc.take().unwrap(), handler.take().unwrap());
         handshake(&mut handler, &mut client);
         handler.window = 10;
         handler.focus_in(&mut client, None).unwrap();
         created(&mut handler, &mut client, 2);
-        assert_eq!(
-            sent.borrow().iter().filter(|r| **r == "CreateIc").count(),
-            1
-        );
+        assert_eq!(sent.borrow().iter().filter(|r| **r == "CreateIc").count(), 1);
     }
 
     #[test]
     fn a_creation_without_reply_is_given_up_and_connected_again() {
         let (mut ximc, mut handler, sent) = creating();
         assert!(!stalled_after(BEFORE, &mut ximc, &mut handler));
-        assert!(stalled_after(
-            XimHandler::ANSWER_TIMEOUT,
-            &mut ximc,
-            &mut handler
-        ));
+        assert!(stalled_after(XimHandler::ANSWER_TIMEOUT, &mut ximc, &mut handler));
         assert!(ximc.is_none() && handler.is_none());
         // No second `CREATE_IC` on this connection, and it is let go.
         assert_eq!(*sent.borrow(), ["CreateIc", "Disconnect"]);
@@ -1696,22 +1572,14 @@ mod tests {
         let t1 = start + Duration::from_secs(1);
         assert!(!reconnect(&mut retry, t1, &mut ximc, &mut handler, fail));
         assert_eq!(attempts.get(), 2);
-        assert!(!reconnect(
-            &mut retry,
-            t1 + Duration::from_secs(1),
-            &mut ximc,
-            &mut handler,
-            fail
-        ));
+        assert!(!reconnect(&mut retry, t1 + Duration::from_secs(1), &mut ximc, &mut handler, fail));
         assert_eq!(attempts.get(), 2);
 
         // The server is back: the next try after the wait connects.
         let t2 = t1 + Duration::from_secs(2);
         let client = Recording::default();
         let sent = client.sent.clone();
-        assert!(reconnect(&mut retry, t2, &mut ximc, &mut handler, || Ok(
-            client
-        )));
+        assert!(reconnect(&mut retry, t2, &mut ximc, &mut handler, || Ok(client)));
         let (mut client, mut handler) = (ximc.take().unwrap(), handler.take().unwrap());
         assert!(!handler.connected);
 
@@ -1723,10 +1591,7 @@ mod tests {
         handler.focus_in(&mut client, None).unwrap();
         created(&mut handler, &mut client, 3);
         assert!(handler.connected);
-        assert_eq!(
-            sent.borrow().iter().filter(|r| **r == "CreateIc").count(),
-            1
-        );
+        assert_eq!(sent.borrow().iter().filter(|r| **r == "CreateIc").count(), 1);
         assert_eq!(sent.borrow().last(), Some(&"SetIcFocus"));
 
         // A working connection starts the waits over.
@@ -1740,22 +1605,16 @@ mod tests {
         let mut retry = XimReconnect::default();
         let mut ximc = Some(Recording::default());
         let mut handler = Some(XimHandler::new());
-        let made = reconnect(
-            &mut retry,
-            std::time::Instant::now(),
-            &mut ximc,
-            &mut handler,
-            || panic!("connected twice"),
-        );
+        let made = reconnect(&mut retry, std::time::Instant::now(), &mut ximc, &mut handler, || {
+            panic!("connected twice")
+        });
         assert!(!made);
     }
 
     #[test]
     fn a_connection_given_up_and_made_again_gets_its_own_single_context() {
         let mut state = Composing::new(true);
-        assert!(state.fail(ClientError::from(
-            x11rb::errors::ConnectionError::UnknownError
-        )));
+        assert!(state.fail(ClientError::from(x11rb::errors::ConnectionError::UnknownError)));
         state.assert_given_up();
 
         let mut retry = XimReconnect::default();
@@ -1763,13 +1622,7 @@ mod tests {
         let client = Recording::default();
         let sent = client.sent.clone();
         sent.borrow_mut().clear();
-        assert!(reconnect(
-            &mut retry,
-            now,
-            &mut state.ximc,
-            &mut state.handler,
-            || Ok(client)
-        ));
+        assert!(reconnect(&mut retry, now, &mut state.ximc, &mut state.handler, || Ok(client)));
         let (mut client, mut handler) = (state.ximc.take().unwrap(), state.handler.take().unwrap());
         ClientHandler::<Recording>::handle_open(&mut handler, &mut client, 1).unwrap();
         handler.ready = true;
@@ -1778,10 +1631,7 @@ mod tests {
         created(&mut handler, &mut client, 4);
         handler.focus_out(&mut client, false).unwrap();
         handler.focus_in(&mut client, None).unwrap();
-        assert_eq!(
-            sent.borrow().iter().filter(|r| **r == "CreateIc").count(),
-            1
-        );
+        assert_eq!(sent.borrow().iter().filter(|r| **r == "CreateIc").count(), 1);
     }
 
     impl ClientCore for IdsOnly {
@@ -1856,10 +1706,7 @@ mod tests {
         );
         let with = handler.create_ic_attributes(&client(), Some(xim::Point { x: 1, y: 2 }));
         assert_eq!(style_of(&with), 0x0402);
-        assert_eq!(
-            ids(&with).last(),
-            Some(&id(AttributeName::PreeditAttributes))
-        );
+        assert_eq!(ids(&with).last(), Some(&id(AttributeName::PreeditAttributes)));
     }
 
     #[test]
@@ -1873,84 +1720,5 @@ mod tests {
                 id(AttributeName::PreeditAttributes)
             ]
         );
-    }
-
-    #[test]
-    fn a_later_key_does_not_replace_the_destination_of_the_first_unanswered_key() {
-        let mut delivery = Delivery::<&str>::default();
-        delivery.note_key(Some(&"a"));
-        delivery.note_key(Some(&"enter"));
-        // The composition text takes the first key's destination, the commit
-        // that follows the latest's.
-        assert_eq!(delivery.take_edit_target(), Some("a"));
-        assert_eq!(delivery.take_edit_target(), Some("enter"));
-        // The next key starts over.
-        delivery.note_key(Some(&"next"));
-        assert_eq!(delivery.take_edit_target(), Some("next"));
-    }
-
-    #[test]
-    fn a_key_that_comes_back_releases_the_destination_it_held() {
-        let mut delivery = Delivery::<&str>::default();
-        delivery.note_key(Some(&"first"));
-        delivery.origin = None; // what a forwarded reply does
-        delivery.note_key(Some(&"second"));
-        assert_eq!(delivery.take_edit_target(), Some("second"));
-    }
-
-    #[test]
-    fn going_back_to_a_field_reuses_its_input_context() {
-        let (draft, search) = (gpui::EntityId::from(1), gpui::EntityId::from(2));
-        let mut client = Recording::default();
-        let sent = client.sent.clone();
-        let mut handler = ready_handler(&mut client);
-        handler.window = 10;
-        handler.focus_in(&mut client, None).unwrap();
-        created(&mut handler, &mut client, 7);
-        handler.active.editor = Some(draft);
-        sent.borrow_mut().clear();
-
-        // The first visit to the search field makes its context.
-        handler.switch_context(&mut client, Some(search)).unwrap();
-        assert_eq!(*sent.borrow(), ["UnsetIcFocus", "CreateIc"]);
-        assert!(handler.pending_keys.is_some());
-        created(&mut handler, &mut client, 8);
-        handler.pending_keys = None;
-        handler.active.editor = Some(search);
-
-        // Every later move between the two only moves the focus.
-        for (ic, editor) in [(7, draft), (8, search), (7, draft)] {
-            sent.borrow_mut().clear();
-            handler.switch_context(&mut client, Some(editor)).unwrap();
-            assert_eq!(*sent.borrow(), ["SetIcFocus", "UnsetIcFocus"]);
-            assert_eq!((handler.ic_id, handler.connected), (ic, true));
-            assert_eq!(handler.active.editor, Some(editor));
-            assert!(handler.pending_keys.is_none());
-            assert!(handler.retired.len() <= 1);
-        }
-    }
-
-    #[test]
-    fn a_late_commit_of_a_field_left_behind_goes_to_that_field() {
-        let (draft, search) = (gpui::EntityId::from(1), gpui::EntityId::from(2));
-        let mut client = Recording::default();
-        let mut handler = ready_handler(&mut client);
-        handler.window = 10;
-        handler.focus_in(&mut client, None).unwrap();
-        created(&mut handler, &mut client, 7);
-        handler.active.editor = Some(draft);
-        handler.switch_context(&mut client, Some(search)).unwrap();
-        created(&mut handler, &mut client, 8);
-        handler.active.editor = Some(search);
-        handler.switch_context(&mut client, Some(draft)).unwrap();
-
-        ClientHandler::<Recording>::handle_commit(&mut handler, &mut client, 1, 8, "あ").unwrap();
-        // No key was noted, so the commit has no destination to take, but it
-        // was found in the search field's context and not the draft's.
-        assert!(matches!(
-            handler.last_callback_event,
-            Some(XimCallbackEvent::XimCommitEvent(10, ref text, None)) if text == "あ"
-        ));
-        assert_eq!(handler.retired[0].1.editor, Some(search));
     }
 }

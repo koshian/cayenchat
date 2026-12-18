@@ -67,12 +67,6 @@ impl InputTarget {
             .ok();
     }
 
-    /// The editor this target edits; a platform keeps one text-service
-    /// context per editor with it.
-    pub fn editor(&self) -> crate::EntityId {
-        self.editor
-    }
-
     /// A key may trigger actions only in the uninterrupted focus that received it.
     pub fn same_focus(&self, other: &Self) -> bool {
         self.editor == other.editor && self.generation == other.generation
