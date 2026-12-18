@@ -618,6 +618,58 @@ release. Version tags must never be retargeted; consider a repository ruleset
 that blocks updating and deleting `v*` tags, and GitHub's immutable releases
 setting.
 
+#### Packaging and releasing Cayenslate
+
+Cayenslate (D126, D130) is packaged by `cayenslate-package.yml`, with its own
+release (`cayenslate-release.yml`) and Test Build (`cayenslate-test-build.yml`)
+beside CayenChat's; `package.yml`, `release.yml` and `beta-release.yml` build
+and publish CayenChat alone. Targets: Linux x86_64 `.deb`, Windows x86_64 and
+ARM64 `.zip`, macOS ARM64 `.zip`. Each package holds `cayenslate` (the
+command), `cayenslate-gui` (the window) and `cayenslated` (the daemon), built
+with `cayenslated/llama` and no dynamic backend modules.
+
+To release: set the `version` of `cayenslate` and `cayenslate-gui` (the same
+number; `scripts/release/product-version.sh cayenslate` prints it) and merge;
+rehearse with `gh workflow run cayenslate-release.yml -f ref=<branch or SHA>`
+(it checks the version and builds the four packages, publishes nothing); then
+`git tag -a cayenslate-v0.1.0 -m "Cayenslate 0.1.0"` and
+`git push origin cayenslate-v0.1.0`. The checks of the tag, the artifact names
+(`cayenslate-<version>-linux-x86_64.deb`, `-macos-arm64.zip`,
+`-windows-arm64.zip`, `-windows-x86_64.zip`, `SHA256SUMS`) and the release are
+those of "Versioned releases", with `cayenslate-v*` for `v*`, and it is never
+the "latest" release. `scripts/test-release.sh` covers the artifact and
+version checks of both products and that each workflow lists only its own tag
+pattern.
+
+A Test Build is `gh workflow run cayenslate-test-build.yml -f ref=<SHA> -f
+platform=<platform> [-f isolated=true]`; its files are
+`cayenslate-test-<short SHA>-<platform>[-isolated].<deb|zip>` (the Debian
+package `cayenslate-test` conflicts with `cayenslate`; the macOS app is
+`Cayenslate Test.app`). Before the Cayenslate-only workflow is registered on
+the default branch, use the already registered Test Build workflow from this
+PR branch: `gh workflow run test-build.yml --ref <branch> -f ref=<SHA> -f
+platform=all -f product=both`. It builds both products from the same commit.
+To rehearse the Cayenslate release before merge, use the registered Release
+workflow from this PR branch: `gh workflow run release.yml --ref <branch> -f
+ref=<SHA> -f product=cayenslate`. It builds release-profile artifacts and
+publishes nothing. A missing or mismatched Cayenslate crate version fails the
+check before any package job starts. The selected workflow ref supplies its
+local reusable workflow definitions; `ref` selects the source commit to build.
+
+The Linux job installs the `.deb` on its runner with CayenChat's
+`cayenslate` link in place, runs `cayenslate --help`, checks the libraries and
+removes it again (the link comes back); the Windows jobs check that the window
+has the GUI subsystem and run the unpacked zip from a path with a space; the
+macOS job signs (ad hoc), verifies and runs the command of the unzipped app.
+`assets/linux/cayenslate/debian/{postinst,postrm}` were also run against a
+copy of `/usr/bin` for the cases: CayenChat's link, none, somebody's file.
+
+Not verified by anyone yet (needs the workflows run on all four platforms,
+and, for the last item, a person): the four packages built and installed
+beside the same commit's CayenChat packages; update over an older Cayenslate;
+removal of each product with the other left working; and the
+copy-twice and Keychain checks listed in #1588.
+
 #### Changes that need a person's confirmation
 
 Most changes are verified without a person: tests, CI on every platform,

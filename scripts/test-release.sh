@@ -4,7 +4,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/release" && pwd)"
-WORK="$(mktemp -d)"
+mkdir -p "$ROOT/../../target/tmp"
+WORK="$(mktemp -d "$ROOT/../../target/tmp/release-test.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 FAILED=0
 
@@ -44,6 +45,84 @@ mkdir "$WORK/missing-freebsd" && cp "$(artifacts 0.9.0)"/* "$WORK/missing-freebs
 expect fail "missing FreeBSD" "$ROOT/check-artifacts.sh" "$WORK/missing-freebsd" 0.9.0
 mkdir "$WORK/extra" && cp "$(artifacts 0.9.0)"/* "$WORK/extra" && touch "$WORK/extra/stray"
 expect fail "extra file" "$ROOT/check-artifacts.sh" "$WORK/extra" 0.9.0
+
+cayenslate_artifacts() { # cayenslate_artifacts VERSION -> directory
+  local dir="$WORK/cayenslate-$1"
+  mkdir -p "$dir"
+  touch "$dir/cayenslate-$1-linux-x86_64.deb" "$dir/cayenslate-$1-macos-arm64.zip" \
+    "$dir/cayenslate-$1-windows-arm64.zip" "$dir/cayenslate-$1-windows-x86_64.zip"
+  echo "$dir"
+}
+expect pass "Cayenslate release" "$ROOT/check-artifacts.sh" "$(cayenslate_artifacts 0.1.0)" 0.1.0 cayenslate
+expect fail "Cayenslate release checked as CayenChat" "$ROOT/check-artifacts.sh" "$(cayenslate_artifacts 0.1.0)" 0.1.0
+expect fail "CayenChat release checked as Cayenslate" "$ROOT/check-artifacts.sh" "$(artifacts 0.1.0)" 0.1.0 cayenslate
+expect fail "Cayenslate wrong version" "$ROOT/check-artifacts.sh" "$(cayenslate_artifacts 0.1.0)" 0.1.1 cayenslate
+expect fail "unknown product" "$ROOT/check-artifacts.sh" "$(cayenslate_artifacts 0.1.0)" 0.1.0 other
+mkdir "$WORK/cs-missing" && cp "$(cayenslate_artifacts 0.1.0)"/* "$WORK/cs-missing" && rm "$WORK/cs-missing"/*linux*
+expect fail "Cayenslate missing Linux" "$ROOT/check-artifacts.sh" "$WORK/cs-missing" 0.1.0 cayenslate
+for f in "$(cayenslate_artifacts 0.1.0)"/*; do
+  case "$(basename "$f")" in
+    *[!A-Za-z0-9._-]*) echo "FAIL: asset name $(basename "$f") has characters GitHub rewrites"; FAILED=1 ;;
+  esac
+done
+
+# Each product's version is its own: the tag of one never matches the other.
+expect pass "CayenChat version" "$ROOT/product-version.sh" cayenchat
+expect pass "Cayenslate version" "$ROOT/product-version.sh" cayenslate
+expect fail "unknown product version" "$ROOT/product-version.sh" other
+
+# The rehearsal writes workflow outputs only after the version checker succeeds.
+mkdir "$WORK/cargo-bin"
+cat > "$WORK/cargo-bin/cargo" <<'EOF_CARGO'
+#!/usr/bin/env bash
+[[ "$1" == metadata && "${2:-}" == --no-deps ]]
+printf '%s\n' "$CARGO_METADATA"
+EOF_CARGO
+chmod +x "$WORK/cargo-bin/cargo"
+write_product_output() {
+  CARGO_METADATA="$2" GITHUB_OUTPUT="$1" PATH="$WORK/cargo-bin:$PATH" \
+    "$ROOT/write-product-version-output.sh" cayenslate \
+    1111111111111111111111111111111111111111
+}
+matches='{"packages":[{"name":"cayenslate","version":"0.1.0"},{"name":"cayenslate-gui","version":"0.1.0"}]}'
+mismatched='{"packages":[{"name":"cayenslate","version":"0.1.0"},{"name":"cayenslate-gui","version":"0.2.0"}]}'
+missing='{"packages":[{"name":"cayenslate","version":"0.1.0"}]}'
+: > "$WORK/release-output"
+expect pass "Cayenslate rehearsal outputs after version check" write_product_output "$WORK/release-output" "$matches"
+if [ "$(cat "$WORK/release-output")" != $'sha=1111111111111111111111111111111111111111\nversion=0.1.0' ]; then
+  echo "FAIL: successful Cayenslate check must write its version and SHA"
+  FAILED=1
+fi
+for invalid in mismatched missing; do
+  : > "$WORK/release-output"
+  if [ "$invalid" = mismatched ]; then metadata="$mismatched"; else metadata="$missing"; fi
+  expect fail "Cayenslate $invalid version blocks rehearsal outputs" write_product_output "$WORK/release-output" "$metadata"
+  if [ -s "$WORK/release-output" ]; then
+    echo "FAIL: Cayenslate $invalid version must not write workflow outputs"
+    FAILED=1
+  fi
+done
+
+for locale in en ja; do
+  if ! jq -e 'has("translation_error_unavailable") and (.translation_error_unavailable | test("Cayenslate"; "i")) and (.translation_error_unavailable | test("cayenslated"; "i"))' \
+      "$ROOT/../../crates/cayenslate-gui/locales/$locale.json" >/dev/null; then
+    echo "FAIL: Cayenslate $locale catalog must describe its missing daemon"
+    FAILED=1
+  fi
+done
+
+# The release is a pre-release by its version, not by the hyphen the tag has
+# after the product name. Check the workflow uses that version and exercise the
+# same Bash pattern against a final release and an RC.
+for workflow in release.yml cayenslate-release.yml; do
+  if ! grep -q '\[\[ "\$VERSION" == \*-\* \]\]' "$ROOT/../../.github/workflows/$workflow"; then
+    echo "FAIL: $workflow must decide the pre-release from \$VERSION"
+    FAILED=1
+  fi
+done
+is_pre() { [[ "$1" == *-* ]]; }
+expect pass "Cayenslate RC is a pre-release" is_pre 0.1.0-rc.1
+expect fail "Cayenslate final release is not a pre-release" is_pre 0.1.0
 
 PKG_VERSION="$ROOT/../freebsd/pkg-version.sh"
 pkg_version() { # pkg_version EXPECTED ARGS...
@@ -86,6 +165,45 @@ if [ -z "$verify" ] || [ -z "$create" ] || [ "$verify" -ge "$create" ]; then
   echo "FAIL: release.yml must verify the tag before gh release create"
   FAILED=1
 fi
+
+# Cayenslate's release (tags `cayenslate-v*`) verifies its tag the same way.
+verify="$(grep -n 'release/verify-tag.sh' "$ROOT/../../.github/workflows/cayenslate-release.yml" | head -1 | cut -d: -f1)"
+create="$(grep -n 'gh release create' "$ROOT/../../.github/workflows/cayenslate-release.yml" | head -1 | cut -d: -f1)"
+if [ -z "$verify" ] || [ -z "$create" ] || [ "$verify" -ge "$create" ]; then
+  echo "FAIL: cayenslate-release.yml must verify the tag before gh release create"
+  FAILED=1
+fi
+# The two products' tags never trigger each other's workflow: `v*` does not
+# match `cayenslate-v*`, and each workflow lists only its own pattern.
+if ! grep -q "'cayenslate-v\*'" "$ROOT/../../.github/workflows/cayenslate-release.yml" ||
+  ! grep -q "^      - 'v\*'$" "$ROOT/../../.github/workflows/release.yml"; then
+  echo "FAIL: the release workflows must each name their own tags only"
+  FAILED=1
+fi
+
+# Cayenslate's Debian maintainer scripts, run against a stand-in /usr/bin:
+# a purge of the old package after a switch to the other one (regular <->
+# Test Build) must leave the new package's links, and CayenChat's own links
+# beside the command are kept.
+DEB="$ROOT/../../assets/linux/cayenslate/debian"
+BIN="$WORK/usr/bin"
+mkdir -p "$BIN"
+for s in postinst postrm; do sed "s#/usr/bin#$BIN#g" "$DEB/$s" > "$WORK/$s"; done
+touch "$BIN/cayenchat"; chmod +x "$BIN/cayenchat"
+ln -s cayenchat "$BIN/cayenslate"
+ln -s cayenchat "$BIN/cayenslate-gui"
+sh "$WORK/postinst" configure 2>/dev/null
+sh "$WORK/postrm" remove
+sh "$WORK/postinst" configure 2>/dev/null
+sh "$WORK/postrm" purge
+links_ok() {
+  [ "$(readlink "$BIN/cayenslate")" = ../lib/cayenslate/cayenslate ] &&
+    [ "$(readlink "$BIN/cayenslate-gui")" = cayenchat ]
+}
+expect pass "purge leaves the current package's links and others' links" links_ok
+sh "$WORK/postrm" remove
+back_ok() { [ "$(readlink "$BIN/cayenslate")" = cayenchat ]; }
+expect pass "remove gives CayenChat's link back" back_ok
 
 [ "$FAILED" = 0 ] && echo "release checks OK"
 exit "$FAILED"
