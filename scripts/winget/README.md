@@ -1,7 +1,7 @@
 # WinGet manifests
 
-CayenChat is offered to WinGet as the package `Koshian.CayenChat` (the community
-repository [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs)). The
+Use `Koshian.CayenChat` when submitting CayenChat to the community repository
+[microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs). The
 manifests install the version-pinned **final release** ZIPs
 (`cayenchat-<version>-windows-x86_64.zip` and `-windows-arm64.zip`) as a *portable*
 package: WinGet unpacks the whole ZIP (`locales/`, licenses, and the translation
@@ -38,7 +38,7 @@ mkdir -p target/tmp/npm && (cd target/tmp/npm && npm i ajv@8 js-yaml@4)
 ```
 
 On Windows, also run what the winget-pkgs checks run (needs a WinGet client and,
-for the install, administrator rights for `--enable-local-manifest`):
+for the install, administrator rights to enable `LocalManifestFiles`):
 
 ```powershell
 winget validate --manifest <dir>      # must succeed without warnings
@@ -105,26 +105,41 @@ Record in PowerShell before each scenario: the runtime version
    and the program starts. Without `MinimumVersion` it would be left as is.
 3. **Runtime already current.** Pass: nothing is reinstalled and the program starts.
 4. **Upgrade.** Install the older version's local manifest, create a setting and a log,
-   then install the newer one. Pass: the package folder holds the new files only,
-   `cayenchat` still resolves, settings and logs are untouched.
-5. **Uninstall.** `winget uninstall Koshian.CayenChat`. Pass: the package folder and the
-   `cayenchat` link are gone; settings, logs and the VC++ redistributable remain.
+   then run `winget upgrade --manifest <new-dir>`. The package folder should hold
+   only the new files. Check that `cayenchat` still resolves and that settings and
+   logs are untouched.
+5. **Uninstall.** `winget uninstall --name CayenChat --exact` for a local install. Check that
+   the package folder and the `cayenchat` link are gone and that settings, logs
+   and the VC++ redistributable remain.
 6. **Validation.** `winget validate --manifest <dir>` exits 0 with no warning.
 
 A machine with development tools installed (Visual Studio, a CI runner image) does not
 count for scenarios 1 and 2, since it already has the runtime.
 
-## Uninstall and upgrade
+## Start menu and updates
 
-`winget uninstall Koshian.CayenChat` removes the unpacked files and the `cayenchat`
-link; the settings and logs live outside the package folder and stay, and the shared
-VC++ runtime is not removed. An upgrade replaces the files with those of the new ZIP.
+The portable package registers the `cayenchat` command. It does not create a Start
+menu shortcut. To add one manually, use the path returned by
+`(Get-Command cayenchat.exe).Source` in a new PowerShell session.
+
+Submit a manifest for each final release. Once the new version appears in the
+community source, users who installed from that source can run
+`winget upgrade --id Koshian.CayenChat --exact --source winget`. CayenChat has no
+built-in updater. A manually extracted ZIP is outside WinGet's management.
 
 ## Verification status
 
-Done from Linux only: manifest generation (`test-generate.sh`), hashes against the
-ZIPs, JSON schema, and the imported DLLs of the 1.2.0 x64 `cayenchat.exe`. Not done (no
-Windows or ARM64 machine was available): the Windows test procedure above, that is
-`winget validate`, installation from the local manifest, a machine without or with an
-older runtime, launch, translation and Japanese display on x64 and ARM64, upgrade and
-uninstall. Do not describe the package as verified, or as published, until someone has.
+[Windows x64 and ARM64 runners](https://github.com/koshian/cayenchat/actions/runs/50201307022)
+validated and installed the v1.2.0 local manifests with WinGet v1.30.320. Both
+resolved the command and found the executable, Japanese locale file and license.
+Neither found a CayenChat shortcut in the user or shared Start menu.
+
+[Local upgrade and removal tests](https://github.com/koshian/cayenchat/actions/runs/50202502855)
+on both architectures confirmed that upgrading from 1.1.0 to 1.2.0 changed the
+executable hash and retained the command. Uninstalling removed the package folder
+and the command. For these local installs, `winget list CayenChat` showed
+an ID starting with `ARP\User\…`, so use the package name for removal.
+
+[Issue #1673](https://github.com/koshian/cayenchat/issues/1673) tracks clean-machine
+runtime tests, launch, Japanese display, translation, retention of settings, logs
+and the shared runtime, and confirmation of publication in the community source.
