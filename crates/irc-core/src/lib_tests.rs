@@ -2122,7 +2122,7 @@ fn bare_hash_channel_can_be_joined_and_left() {
                     connection.part_channel("#", Some("bye")).unwrap();
                 }
             }
-            Some(Event::Channel(crate::ChannelEvent::Parted { channel })) => {
+            Some(Event::Channel(crate::ChannelEvent::OwnParted { channel, .. })) => {
                 assert_eq!(channel, "#");
                 parted += 1;
                 if parted == 1 {
@@ -2207,7 +2207,7 @@ fn safe_channel_join_names_messages_and_part_round_trip() {
                     message = true;
                 }
             }
-            Some(Event::Channel(crate::ChannelEvent::Parted { channel })) => {
+            Some(Event::Channel(crate::ChannelEvent::OwnParted { channel, .. })) => {
                 assert_eq!(channel, "!ABCDEtest");
                 parted = true;
             }
