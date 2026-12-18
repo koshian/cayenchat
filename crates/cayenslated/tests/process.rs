@@ -213,23 +213,61 @@ fn changed(model: Option<ModelId>, device: Option<DeviceChoice>) -> Update {
 }
 
 /// The settings are the daemon's, in a file of its model directory: a new
-/// daemon, after the first one was killed, serves what was set.
+/// daemon, after the one that was changed has been killed, serves what was
+/// set.
 #[test]
 fn settings_outlive_the_daemon() {
     let directory = tempdir();
-    let client = Client::new(endpoint(directory.path()), PROGRAM, directory.path())
-        .with_idle(Duration::from_millis(500));
-    assert_eq!(client.settings().unwrap(), Settings::default());
+    // Never starts a daemon: it only reaches the one started here.
+    let reach = Client::new(
+        endpoint(directory.path()),
+        "/nonexistent/cayenslated",
+        directory.path(),
+    );
     let mut first = daemon(directory.path(), Duration::from_secs(120));
-    let set = client
-        .change_settings(changed(Some(ModelId::Plamo8b), Some(DeviceChoice::Cpu)))
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let defaults = loop {
+        match reach.settings() {
+            Ok(settings) => break settings,
+            Err(_) => assert!(Instant::now() < deadline, "the daemon did not listen"),
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(defaults, Settings::default());
+    let set = reach
+        .change_settings(changed(Some(ModelId::Plamo8b), Some(DeviceChoice::Gpu)))
         .unwrap();
     first.kill().unwrap();
     first.wait().unwrap();
+    assert!(reach.settings().is_err(), "the first daemon is gone");
     // Another client, which starts a daemon of its own.
     let other = Client::new(endpoint(directory.path()), PROGRAM, directory.path())
         .with_idle(Duration::from_millis(500));
     assert_eq!(other.settings().unwrap(), set);
+}
+
+/// Daemons at two endpoints that read one model directory share its settings.
+#[test]
+fn daemons_that_share_a_model_directory_share_the_settings() {
+    let (models, other) = (tempdir(), tempdir());
+    let client = |endpoint_in: &tempfile::TempDir| {
+        Client::new(endpoint(endpoint_in.path()), PROGRAM, models.path())
+            .with_idle(Duration::from_secs(5))
+    };
+    let (a, b) = (client(&models), client(&other));
+    a.change_settings(changed(Some(ModelId::Plamo8b), None))
+        .unwrap();
+    let both = b
+        .change_settings(changed(None, Some(DeviceChoice::Gpu)))
+        .unwrap();
+    assert_eq!(
+        both,
+        Settings {
+            model: ModelId::Plamo8b,
+            device: DeviceChoice::Gpu
+        }
+    );
+    assert_eq!(a.settings().unwrap(), both);
 }
 
 /// Clients that each change one item at the same time lose none of them.

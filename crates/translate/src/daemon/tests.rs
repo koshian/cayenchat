@@ -600,7 +600,9 @@ fn model_echo() -> Translator {
 fn settings_start_as_the_defaults_and_change_by_item() {
     let daemon = run(model_echo(), KEPT);
     let (first, second) = (daemon.client(), daemon.client());
+    // The CPU until the user chooses (D118).
     assert_eq!(first.settings().unwrap(), Settings::default());
+    assert_eq!(Settings::default().device, DeviceChoice::Cpu);
     // `second` has not looked since: its change must not carry the model along.
     first
         .change_settings(Update {
@@ -610,7 +612,7 @@ fn settings_start_as_the_defaults_and_change_by_item() {
         .unwrap();
     let after = second
         .change_settings(Update {
-            device: Some(DeviceChoice::Cpu),
+            device: Some(DeviceChoice::Gpu),
             ..Update::default()
         })
         .unwrap();
@@ -618,7 +620,7 @@ fn settings_start_as_the_defaults_and_change_by_item() {
         after,
         Settings {
             model: ModelId::Plamo2b,
-            device: DeviceChoice::Cpu
+            device: DeviceChoice::Gpu
         }
     );
     assert_eq!(first.settings().unwrap(), after);
@@ -673,4 +675,112 @@ fn settings_that_cannot_be_saved_stay_as_they_were() {
     };
     assert!(client.change_settings(update).is_err());
     assert_eq!(client.settings().unwrap(), Settings::default());
+}
+
+#[test]
+fn daemons_of_one_model_directory_do_not_undo_each_others_items() {
+    let (first, second) = (run(model_echo(), KEPT), model_echo());
+    // Another endpoint, the same models: the file is shared.
+    let other = tempdir();
+    let (at, kept) = (endpoint(other.path()), first.models.clone());
+    let (done, _ended) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(serve(&at, second, &kept, KEPT));
+    });
+    let other_client = Client::new(
+        endpoint(other.path()),
+        "/nonexistent/cayenslated",
+        "/nonexistent",
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while platform::connect(&endpoint(other.path()), deadline).is_err() {
+        assert!(Instant::now() < deadline, "the second daemon did not start");
+        thread::sleep(Duration::from_millis(5));
+    }
+    first
+        .client()
+        .change_settings(Update {
+            model: Some(ModelId::Plamo8b),
+            ..Update::default()
+        })
+        .unwrap();
+    let after = other_client
+        .change_settings(Update {
+            device: Some(DeviceChoice::Gpu),
+            ..Update::default()
+        })
+        .unwrap();
+    let both = Settings {
+        model: ModelId::Plamo8b,
+        device: DeviceChoice::Gpu,
+    };
+    assert_eq!(after, both);
+    assert_eq!(first.client().settings().unwrap(), both);
+    let answered = first
+        .client()
+        .translate_on_default_device(&request("a"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(answered.text, "8b");
+}
+
+#[test]
+fn choosing_the_device_lets_a_failed_gpu_be_tried_again_once() {
+    let broken = Arc::new(AtomicBool::new(true));
+    let daemon = run(gpu_translator(broken.clone()), KEPT);
+    let client = daemon.client();
+    let choose = |device| {
+        client
+            .change_settings(Update {
+                device: Some(device),
+                ..Update::default()
+            })
+            .unwrap();
+    };
+    let ask = || {
+        client
+            .translate_on_default_device(&request("x"), &CancelToken::new())
+            .unwrap()
+            .device
+    };
+    choose(DeviceChoice::Auto);
+    assert_eq!(ask(), Some((Device::Cpu, true)));
+    broken.store(false, Ordering::SeqCst);
+    // Saving the same choice again is no new choice.
+    choose(DeviceChoice::Auto);
+    assert_eq!(ask(), Some((Device::Cpu, true)));
+    choose(DeviceChoice::Gpu);
+    assert_eq!(ask(), Some((Device::Gpu, false)));
+}
+
+#[test]
+fn a_command_translator_leaves_the_model_and_device_to_the_settings() {
+    let daemon = run(model_echo(), KEPT);
+    daemon
+        .client()
+        .change_settings(Update {
+            model: Some(ModelId::Plamo8b),
+            device: Some(DeviceChoice::Gpu),
+        })
+        .unwrap();
+    let client = Arc::new(daemon.client());
+    // No model file here: only the daemon knows which model is used.
+    let models = tempdir();
+    let command = Translator::daemon_defaults(client, models.path());
+    command.set_device(Device::Cpu);
+    let ask = |model| {
+        let (done, result) = mpsc::channel();
+        let request = Request {
+            model,
+            ..request("x")
+        };
+        command
+            .submit(request, CancelToken::new(), move |translated| {
+                let _ = done.send(translated);
+            })
+            .map(|()| result.recv().unwrap().unwrap())
+    };
+    assert_eq!(ask(None).unwrap(), "8b");
+    assert_eq!(command.device_in_use(), Some((Device::Gpu, false)));
+    // A model it names is checked here, and used as named.
+    assert!(matches!(ask(Some(ModelId::Plamo2b)), Err(Error::NoModel)));
 }

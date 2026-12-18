@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The daemon's own settings (D131): the default model and the device. They
-//! live in one file beside the models, which only the daemon writes, so a
-//! change of one item from one client never carries the other items of a
-//! client's older view along.
+//! live in one file beside the models, which only daemons write. A daemon
+//! reads the file when it needs a value and changes it under a lock of the
+//! directory, so that a change of one item never carries the other items of
+//! a client's older view along, even when two daemons (another endpoint, the
+//! same models) share the file.
 
 use std::fs;
 use std::io::{self, Read};
@@ -19,12 +21,16 @@ pub(super) const FILE: &str = "translation-service-v2.json";
 /// Longest file read; a larger one is not the daemon's.
 const MAX_BYTES: u64 = 4096;
 
-/// What the user chose for the device (D122). `Auto` and `Gpu` both ask the
-/// GPU; they differ in what the client says when it fails.
+/// The lock file beside it: writers hold it from reading to replacing.
+const LOCK: &str = "translation-service-v2.lock";
+
+/// What the user chose for the device (D118, D122). The CPU is the default;
+/// `Auto` and `Gpu` both ask the GPU, and differ in what the client says when
+/// it fails.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DeviceChoice {
-    Cpu,
     #[default]
+    Cpu,
     Auto,
     Gpu,
 }
@@ -104,12 +110,14 @@ impl Settings {
 /// The settings file of a daemon.
 pub(super) struct Store {
     path: PathBuf,
+    lock: PathBuf,
 }
 
 impl Store {
     pub(super) fn in_directory(models: &Path) -> Self {
         Self {
             path: models.join(FILE),
+            lock: models.join(LOCK),
         }
     }
 
@@ -146,12 +154,35 @@ impl Store {
         settings
     }
 
-    /// Writes `settings` whole, through a file of its own that replaces the
-    /// old one, so that a crash leaves one or the other.
-    pub(super) fn save(&self, settings: Settings) -> io::Result<()> {
+    /// Applies `update` to what the file says now and saves the result when
+    /// it differs, under the lock that every daemon of this directory takes.
+    /// The file is left as it was when it cannot be saved.
+    pub(super) fn update(&self, update: Update) -> io::Result<Settings> {
+        if update == Update::default() {
+            return Ok(self.load());
+        }
         if let Some(directory) = self.path.parent() {
             fs::create_dir_all(directory)?;
         }
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&self.lock)?;
+        // Given back when `lock` is closed, also if the process ends.
+        lock.lock()?;
+        let before = self.load();
+        let after = before.with(update);
+        if after != before {
+            self.save(after)?;
+        }
+        Ok(after)
+    }
+
+    /// Writes `settings` whole, through a file of its own that replaces the
+    /// old one, so that a crash leaves one or the other. The caller holds the
+    /// lock, so the name can be fixed.
+    fn save(&self, settings: Settings) -> io::Result<()> {
         let text = json!({
             "model": settings.model.code(),
             "device": settings.device.code(),
@@ -184,11 +215,11 @@ mod tests {
     fn an_update_changes_only_what_it_names() {
         let before = Settings::default();
         let after = before.with(Update {
-            device: Some(DeviceChoice::Cpu),
+            device: Some(DeviceChoice::Gpu),
             ..Update::default()
         });
         assert_eq!(after.model, before.model);
-        assert_eq!(after.device, DeviceChoice::Cpu);
+        assert_eq!(after.device, DeviceChoice::Gpu);
     }
 
     #[test]
@@ -216,13 +247,19 @@ mod tests {
         let store = Store::in_directory(&directory.path().join("new"));
         let settings = Settings {
             model: ModelId::Plamo31b,
-            device: DeviceChoice::Cpu,
+            device: DeviceChoice::Gpu,
         };
-        store.save(settings).unwrap();
+        store
+            .update(Update {
+                model: Some(settings.model),
+                device: Some(settings.device),
+            })
+            .unwrap();
         assert_eq!(store.load(), settings);
+        // The settings and the lock, no partial file.
         assert_eq!(
             fs::read_dir(directory.path().join("new")).unwrap().count(),
-            1
+            2
         );
     }
 }

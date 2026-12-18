@@ -34,8 +34,9 @@ A language left out is the one of Cayenslate's settings (Japanese into
 English by default). Use --from auto to have the language of the text
 detected.
 
-Without --model the translation uses the model of Cayenslate's settings.
-With --panel it uses the model selected in the open translation window; a new
+Without --model the translation uses the default model of the translation
+service, which CayenChat's settings share, and runs on its device. With
+--panel it uses the model selected in the open translation window; a new
 window starts with the model of the settings.
 ";
 
@@ -52,14 +53,10 @@ fn defaults(settings: Option<&Settings>) -> Defaults {
 
 /// Translates `request` with Cayenslate's configured backend.
 fn translate_by(settings: &Settings, request: Request) -> Result<String, String> {
-    let translator = backend::translator(settings).map_err(|error| match error {
+    let translator = backend::command_translator(settings).map_err(|error| match error {
         Error::Server => "the translation server is not set up in Cayenslate's settings".into(),
         error => error.to_string(),
     })?;
-    let request = Request {
-        model: request.model.or(Some(settings.model())),
-        ..request
-    };
     let (done, result) = std::sync::mpsc::channel();
     translator
         .submit(request, CancelToken::new(), move |translated| {

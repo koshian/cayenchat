@@ -78,17 +78,23 @@ replaces the settings and clipboard ownership rules of D125 and D129 in stages.
 Stage 1 (#1690, the daemon; the settings rows of both clients are #1707): the
 daemon keeps the default model and the device (CPU, automatic, GPU) in
 `translation-service-v2.json` in the model directory, so an isolated Test
-Build, with its own model directory and endpoint, has its own. The protocol is
-`cayenslated/2` (endpoint `daemon-v2.sock`, `cayenslated-v2`), beside the
-`/1` daemon of older builds, which is neither stopped nor read. `settings
-<model|-> <cpu|auto|gpu|->` changes the items it names (`-` keeps one) and
-answers all of them, so `settings - -` reads; the daemon applies each change to
-what it holds under one lock, so a client's older view cannot undo another
-item. A `translate` with `-` for the model or the device gets the setting; a
-named one is used as named. A file that cannot be written leaves the settings
-as they were; one that is unreadable or holds an unknown value gives the
-default, item by item. The settings are not migrated from the clients' own: the
-daemon starts from the defaults (0.8b, automatic).
+Build, with its own model directory and endpoint, has its own. The CPU is the
+default device (D118); the model is 0.8b. The protocol is `cayenslated/2`
+(endpoint `daemon-v2.sock`, `cayenslated-v2`), beside the `/1` daemon of older
+builds, which is neither stopped nor read. `settings <model|-> <cpu|auto|gpu|->`
+changes the items it names (`-` keeps one) and answers all of them, so
+`settings - -` reads. The daemon holds no copy: it reads the file when it needs
+a value and changes it under a lock file of the model directory, so a client's
+older view cannot undo another item, even through a second daemon (another
+endpoint, the same models). A `translate` with `-` for the model or the device
+gets the setting; a named one is used as named. Both command lines
+(`cayenslate`, `cayenchat translate`) send `-` for what `--model` leaves out
+and leave the check of the installed model to the daemon. When the device
+setting changes, each model asks the GPU again once (as in D122); saving the
+same value does not. A file that cannot be written leaves the settings as they
+were; one that is unreadable or holds an unknown value gives the default, item
+by item. The settings are not migrated from the clients' own: the daemon
+starts from the defaults.
 
 ## D003 — LimeChat as behavioral reference
 

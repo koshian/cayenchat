@@ -23,6 +23,12 @@ pub(crate) fn translator() -> Option<Translator> {
     daemon().map(|(client, models)| Translator::daemon(client, models))
 }
 
+/// [`translator`] for the command line, whose model and device are the
+/// daemon's settings unless the request names them (D131).
+pub(crate) fn command_translator() -> Option<Translator> {
+    daemon().map(|(client, models)| Translator::daemon_defaults(client, models))
+}
+
 /// Makes the daemon let go of `model`, whose file is going away, then calls
 /// `done` with whether it has: false when it refused or could not be asked,
 /// and may still hold the file. The wait is on a thread of its own; without a

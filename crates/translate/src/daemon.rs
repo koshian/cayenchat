@@ -103,25 +103,50 @@ fn ran_from_code(code: &str) -> Ran {
 /// What the daemon answers from.
 struct Daemon {
     translator: Arc<Translator>,
+    /// The settings are in this file, read when they are needed: another
+    /// daemon of the same models may have changed them.
     store: settings::Store,
-    /// What the daemon holds; changed only with the file, under this lock.
-    settings: Mutex<Settings>,
+    /// The device the settings were last seen to say, and the models that
+    /// have not yet been asked to try the GPU again since it changed.
+    seen: Mutex<Seen>,
+}
+
+struct Seen {
+    device: DeviceChoice,
+    retry_gpu: Vec<ModelId>,
 }
 
 impl Daemon {
+    /// The settings as they are now. A change of the device (by any client,
+    /// not a save of the same value) lets each model try the GPU again once,
+    /// as when the user chooses it (D122).
     fn settings(&self) -> Settings {
-        *self.settings.lock().unwrap_or_else(|e| e.into_inner())
+        let settings = self.store.load();
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.device != settings.device {
+            seen.device = settings.device;
+            seen.retry_gpu = ModelId::ALL.to_vec();
+        }
+        settings
+    }
+
+    /// Whether `model`'s request on the device of the settings asks to try
+    /// the GPU again: once after a change, and only when it asks the GPU.
+    fn take_gpu_retry(&self, model: ModelId, device: Device) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = seen.retry_gpu.contains(&model);
+        if pending && device == Device::Gpu {
+            seen.retry_gpu.retain(|m| *m != model);
+        }
+        pending && device == Device::Gpu
     }
 
     /// Applies `update` to the settings as they are now and saves them. They
     /// stay as they were when they cannot be saved.
     fn update(&self, update: Update) -> Result<Settings, Reason> {
-        let mut held = self.settings.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = held.with(update);
-        if changed != *held {
-            self.store.save(changed).map_err(|_| Reason::Engine)?;
-            *held = changed;
-        }
+        let _ = self.settings();
+        let changed = self.store.update(update).map_err(|_| Reason::Engine)?;
+        let _ = self.settings();
         Ok(changed)
     }
 
@@ -217,10 +242,10 @@ impl Service for Daemon {
                 // What is left out is the setting, as it is now.
                 let settings = self.settings();
                 let (device, retry_gpu) = match device {
-                    "-" => (settings.device.device(), false),
-                    "cpu" => (Device::Cpu, false),
-                    "gpu" => (Device::Gpu, false),
-                    GPU_RETRY => (Device::Gpu, true),
+                    "-" => (settings.device.device(), None),
+                    "cpu" => (Device::Cpu, Some(false)),
+                    "gpu" => (Device::Gpu, Some(false)),
+                    GPU_RETRY => (Device::Gpu, Some(true)),
                     _ => return Ok(Err(Reason::BadInput)),
                 };
                 let model = match model {
@@ -243,6 +268,8 @@ impl Service for Daemon {
                 let Ok(text) = String::from_utf8(body) else {
                     return Ok(Err(Reason::BadInput));
                 };
+                // A request of the settings' device retries once per change.
+                let retry_gpu = retry_gpu.unwrap_or_else(|| self.take_gpu_retry(model, device));
                 let request = Request {
                     text,
                     source,
@@ -281,7 +308,10 @@ pub fn serve(
     let store = settings::Store::in_directory(models);
     let daemon = Arc::new(Daemon {
         translator: Arc::new(translator),
-        settings: Mutex::new(store.load()),
+        seen: Mutex::new(Seen {
+            device: store.load().device,
+            retry_gpu: Vec::new(),
+        }),
         store,
     });
     let server = Server::start_service(endpoint, daemon.clone(), MAX_CONNECTIONS)?;
