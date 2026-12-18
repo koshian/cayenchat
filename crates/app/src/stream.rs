@@ -1,0 +1,1464 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The common event stream (D128): what a second subscriber of the
+//! application state sees, and how it keeps its copy.
+//!
+//! [`AppState`](crate::AppState) owns every value; a subscription only
+//! receives them. [`AppState::subscribe`](crate::AppState::subscribe) fixes
+//! the current values and the changes after them at one point (the state is
+//! updated through `&mut self`, so nothing can come in between): the
+//! subscriber's queue starts with the current values, framed by
+//! [`Item::SyncBegin`] and [`Item::SyncEnd`], and every later change follows
+//! it, once and in the order it was applied. Applying a current value never
+//! writes, notifies or marks anything: the stream carries values, and the
+//! [`Effect`](crate::events::Effect)s of an event are still returned to the
+//! host once, by `apply`.
+//!
+//! What the stream carries is the part of the state the frontends share:
+//! connection status, networks, conversations with their joined state and
+//! topic, members and the retained lines. Diagnostics, server logs, accounts
+//! and avatars are the host's own and never enter it.
+//!
+//! A subscriber that does not keep up is cut off (it gets [`Item::Lagged`]
+//! and its queue is freed) and syncs again with a new subscription. A
+//! [`Replica`] is the subscriber side: the same code for any consumer.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use cayenchat_model::{
+    Conversation, ConversationId, ConversationKind, Member, MemberChange, Message, NetworkId,
+};
+
+use crate::{ConnectionStatus, apply_member_change};
+
+/// Subscriptions open at once.
+pub const MAX_SUBSCRIPTIONS: usize = 8;
+/// Changes a subscriber may have waiting, and their estimated bytes. Past
+/// either it is cut off.
+pub const MAX_QUEUED_CHANGES: usize = 4_096;
+pub const MAX_QUEUED_BYTES: usize = 4 << 20;
+/// Conversations in one sync; further ones are reported as omitted.
+pub const MAX_SYNC_CONVERSATIONS: usize = 2_000;
+/// Conversations whose members and lines one subscription follows.
+pub const MAX_DETAIL_CONVERSATIONS: usize = 16;
+/// Lines per detail conversation in a sync (its newest ones).
+pub const MAX_SYNC_LINES: usize = 500;
+/// Estimated bytes of members and lines in one sync.
+pub const MAX_SYNC_BYTES: usize = 8 << 20;
+
+/// Names one subscription; never reused, so a late item of a cut-off
+/// subscription cannot be taken for the current one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubscriptionId(pub(crate) u64);
+
+/// What a subscription follows beyond the networks and conversations, which
+/// it always gets in full (up to [`MAX_SYNC_CONVERSATIONS`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scope {
+    /// Conversations whose members and lines are wanted, most important
+    /// first. Others are known by their [`ConversationInfo`] only.
+    pub detail: Vec<ConversationId>,
+    /// Newest lines per detail conversation (at most [`MAX_SYNC_LINES`]).
+    pub lines: usize,
+}
+
+/// A network as the stream shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkInfo {
+    pub id: NetworkId,
+    pub name: String,
+    /// Place in the display order of networks.
+    pub position: usize,
+    pub status: ConnectionStatus,
+}
+
+/// A conversation as the stream shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationInfo {
+    pub id: ConversationId,
+    pub network: NetworkId,
+    pub kind: ConversationKind,
+    pub name: String,
+    /// We are in the channel now (a private conversation: the network is
+    /// online).
+    pub joined: bool,
+    pub topic: String,
+    pub mode_label: Option<String>,
+}
+
+/// A current value. Setting the same value again changes nothing.
+#[derive(Clone, Debug)]
+pub enum Value {
+    Network(NetworkInfo),
+    Conversation(ConversationInfo),
+    /// All members of a conversation that is in the detail scope.
+    Members {
+        conversation: ConversationId,
+        members: Vec<Member>,
+    },
+    /// The newest retained lines of a conversation that is in the detail
+    /// scope; `omitted_before` says older retained lines are not included.
+    Lines {
+        conversation: ConversationId,
+        lines: Vec<Message>,
+        omitted_before: bool,
+    },
+}
+
+/// Something that happened after the subscription's values were fixed.
+#[derive(Clone, Debug)]
+pub enum Change {
+    Set(Value),
+    NetworkRemoved(NetworkId),
+    ConversationRemoved(ConversationId),
+    /// One member joined, left, changed name or role.
+    Member {
+        conversation: ConversationId,
+        change: MemberChange,
+    },
+    /// The retained lines with sequence in `from..to` are now `lines`.
+    Lines {
+        conversation: ConversationId,
+        from: u64,
+        to: u64,
+        lines: Vec<Message>,
+    },
+    /// The conversation no longer retains lines before sequence `before`.
+    Trimmed {
+        conversation: ConversationId,
+        before: u64,
+    },
+}
+
+/// What a sync left out because of a limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Omitted {
+    /// Networks whose current values did not fit.
+    pub networks: usize,
+    /// Conversations beyond [`MAX_SYNC_CONVERSATIONS`], and with them
+    /// everything in them.
+    pub conversations: usize,
+    /// Detail conversations whose members and lines did not fit.
+    pub detail: usize,
+}
+
+/// One delivery to a subscriber.
+#[derive(Clone, Debug)]
+pub enum Item {
+    /// The current values follow, up to [`Item::SyncEnd`].
+    SyncBegin(SubscriptionId),
+    Value(Value),
+    SyncEnd(Omitted),
+    Change(Change),
+    /// The subscriber fell behind and was cut off; nothing follows. It
+    /// syncs again with a new subscription.
+    Lagged,
+}
+
+impl Value {
+    /// The detail conversation this value belongs to.
+    fn detail(&self) -> Option<ConversationId> {
+        match self {
+            Self::Members { conversation, .. } | Self::Lines { conversation, .. } => {
+                Some(*conversation)
+            }
+            Self::Network(_) | Self::Conversation(_) => None,
+        }
+    }
+
+    fn cost(&self) -> usize {
+        match self {
+            Self::Network(info) => {
+                64 + info.name.len()
+                    + match &info.status {
+                        ConnectionStatus::Disconnected(reason) => reason.len(),
+                        _ => 0,
+                    }
+            }
+            Self::Conversation(info) => {
+                96 + info.name.len()
+                    + info.topic.len()
+                    + info.mode_label.as_ref().map_or(0, String::len)
+                    + match &info.kind {
+                        ConversationKind::Private { peer_key } => peer_key.len(),
+                        ConversationKind::Channel => 0,
+                    }
+            }
+            Self::Members { members, .. } => members_cost(members),
+            Self::Lines { lines, .. } => lines_cost(lines),
+        }
+    }
+}
+
+impl Change {
+    fn detail(&self) -> Option<ConversationId> {
+        match self {
+            Self::Set(value) => value.detail(),
+            Self::Member { conversation, .. }
+            | Self::Lines { conversation, .. }
+            | Self::Trimmed { conversation, .. } => Some(*conversation),
+            Self::NetworkRemoved(_) | Self::ConversationRemoved(_) => None,
+        }
+    }
+
+    fn cost(&self) -> usize {
+        64 + match self {
+            Self::Set(value) => value.cost(),
+            Self::Lines { lines, .. } => lines_cost(lines),
+            Self::Member { change, .. } => member_change_cost(change),
+            Self::NetworkRemoved(_) | Self::ConversationRemoved(_) | Self::Trimmed { .. } => 64,
+        }
+    }
+}
+
+fn members_cost(members: &[Member]) -> usize {
+    members
+        .iter()
+        .map(|member| std::mem::size_of::<Member>() + member.nickname.len())
+        .sum()
+}
+
+fn lines_cost(lines: &[Message]) -> usize {
+    lines
+        .iter()
+        .map(|line| {
+            std::mem::size_of::<Message>()
+                + line.sender.len()
+                + line.text.len()
+                + line.native_id.as_ref().map_or(0, |id| id.as_str().len())
+                + line
+                    .highlights
+                    .as_slice()
+                    .len()
+                    .saturating_mul(std::mem::size_of::<std::ops::Range<usize>>())
+                + line
+                    .links
+                    .as_slice()
+                    .iter()
+                    .map(|(_, url)| {
+                        std::mem::size_of::<(std::ops::Range<usize>, String)>() + url.len()
+                    })
+                    .sum::<usize>()
+        })
+        .sum()
+}
+
+fn member_change_cost(change: &MemberChange) -> usize {
+    std::mem::size_of::<MemberChange>()
+        + match change {
+            MemberChange::Joined { nickname } | MemberChange::Left { nickname } => nickname.len(),
+            MemberChange::Renamed { from, to } => from.len() + to.len(),
+            MemberChange::Role(member) => std::mem::size_of::<Member>() + member.nickname.len(),
+        }
+}
+
+/// A line as subscribers see it: what the host knows about the sender's
+/// services account stays with the host.
+pub(crate) fn public_line(line: &Message) -> Message {
+    Message {
+        account: None,
+        ..line.clone()
+    }
+}
+
+struct Subscriber {
+    detail: HashSet<ConversationId>,
+    queue: VecDeque<Queued>,
+    /// Counted changes and followed values (not the sync) in `queue`.
+    queued_items: usize,
+    bytes: usize,
+    cut: bool,
+}
+
+struct Queued {
+    item: Item,
+    bytes: usize,
+    counted: bool,
+}
+
+/// The open subscriptions and what each has waiting.
+#[derive(Default)]
+pub(crate) struct Hub {
+    next: u64,
+    subscribers: BTreeMap<SubscriptionId, Subscriber>,
+}
+
+impl Hub {
+    /// No subscription is open, so nothing needs to be built for them.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.subscribers.is_empty()
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.subscribers.len() >= MAX_SUBSCRIPTIONS
+    }
+
+    fn cut_off(subscriber: &mut Subscriber) {
+        subscriber.queue.clear();
+        subscriber.queue.push_back(Queued {
+            item: Item::Lagged,
+            bytes: 0,
+            counted: false,
+        });
+        subscriber.queued_items = 0;
+        subscriber.bytes = 0;
+        subscriber.cut = true;
+    }
+
+    /// The ID the next subscription will have.
+    pub(crate) fn next_id(&self) -> SubscriptionId {
+        SubscriptionId(self.next)
+    }
+
+    /// Opens subscription [`Hub::next_id`] with its sync already queued.
+    pub(crate) fn open(&mut self, detail: HashSet<ConversationId>, sync: Vec<Item>) {
+        self.subscribers.insert(
+            SubscriptionId(self.next),
+            Subscriber {
+                detail,
+                queue: sync
+                    .into_iter()
+                    .map(|item| Queued {
+                        item,
+                        bytes: 0,
+                        counted: false,
+                    })
+                    .collect(),
+                queued_items: 0,
+                bytes: 0,
+                cut: false,
+            },
+        );
+        self.next += 1;
+    }
+
+    pub(crate) fn publish(&mut self, change: Change) {
+        let cost = change.cost();
+        let detail = change.detail();
+        for subscriber in self.subscribers.values_mut() {
+            if subscriber.cut || detail.is_some_and(|id| !subscriber.detail.contains(&id)) {
+                continue;
+            }
+            if subscriber.queued_items >= MAX_QUEUED_CHANGES
+                || subscriber.bytes.saturating_add(cost) > MAX_QUEUED_BYTES
+            {
+                // Free what it held; it must sync again.
+                Self::cut_off(subscriber);
+                continue;
+            }
+            subscriber.queued_items += 1;
+            subscriber.bytes += cost;
+            subscriber.queue.push_back(Queued {
+                item: Item::Change(change.clone()),
+                bytes: cost,
+                counted: true,
+            });
+        }
+    }
+
+    /// Takes up to `limit` waiting items. A cut-off subscription is closed
+    /// once its last item was taken.
+    pub(crate) fn take(&mut self, id: SubscriptionId, limit: usize) -> Vec<Item> {
+        let Some(subscriber) = self.subscribers.get_mut(&id) else {
+            return Vec::new();
+        };
+        let count = limit.min(subscriber.queue.len());
+        let items: Vec<Queued> = subscriber.queue.drain(..count).collect();
+        for queued in &items {
+            if queued.counted {
+                subscriber.queued_items = subscriber.queued_items.saturating_sub(1);
+            }
+            subscriber.bytes = subscriber.bytes.saturating_sub(queued.bytes);
+        }
+        if subscriber.cut && subscriber.queue.is_empty() {
+            self.subscribers.remove(&id);
+        }
+        items.into_iter().map(|queued| queued.item).collect()
+    }
+
+    pub(crate) fn close(&mut self, id: SubscriptionId) {
+        self.subscribers.remove(&id);
+    }
+
+    /// Adds `conversation` to what `id` follows and queues its current
+    /// `values`: after what is waiting, before any later change. Whether it
+    /// was added (`id` open, not cut off, room for another conversation).
+    pub(crate) fn follow(
+        &mut self,
+        id: SubscriptionId,
+        conversation: ConversationId,
+        values: Vec<Value>,
+    ) -> bool {
+        let Some(subscriber) = self.subscribers.get_mut(&id) else {
+            return false;
+        };
+        if subscriber.cut
+            || (subscriber.detail.len() >= MAX_DETAIL_CONVERSATIONS
+                && !subscriber.detail.contains(&conversation))
+        {
+            return false;
+        }
+        if subscriber.detail.contains(&conversation) {
+            return true;
+        }
+        if subscriber.queued_items.saturating_add(values.len()) > MAX_QUEUED_CHANGES {
+            Self::cut_off(subscriber);
+            return false;
+        }
+        let cost: usize = values.iter().map(Value::cost).sum();
+        if subscriber.bytes.saturating_add(cost) > MAX_QUEUED_BYTES {
+            Self::cut_off(subscriber);
+            return false;
+        }
+        subscriber.detail.insert(conversation);
+        subscriber.queued_items += values.len();
+        subscriber.bytes += cost;
+        subscriber
+            .queue
+            .extend(values.into_iter().map(|value| Queued {
+                bytes: value.cost(),
+                item: Item::Value(value),
+                counted: true,
+            }));
+        true
+    }
+
+    pub(crate) fn forget_conversation(&mut self, conversation: ConversationId) {
+        for subscriber in self.subscribers.values_mut() {
+            subscriber.detail.remove(&conversation);
+        }
+    }
+}
+
+/// Builds the sync of a subscription: its items and what was left out.
+pub(crate) struct SyncBuilder {
+    pub(crate) items: Vec<Item>,
+    bytes: usize,
+    omitted: Omitted,
+}
+
+impl SyncBuilder {
+    pub(crate) fn new(id: SubscriptionId) -> Self {
+        Self {
+            items: vec![Item::SyncBegin(id)],
+            bytes: 0,
+            omitted: Omitted::default(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, value: Value) {
+        self.bytes += value.cost();
+        self.items.push(Item::Value(value));
+    }
+
+    /// Adds a top-level value if the whole sync still fits its byte budget.
+    pub(crate) fn push_bounded(&mut self, value: Value) -> bool {
+        let cost = value.cost();
+        if self.bytes.saturating_add(cost) > MAX_SYNC_BYTES {
+            return false;
+        }
+        self.push(value);
+        true
+    }
+
+    pub(crate) fn skip_conversations(&mut self, count: usize) {
+        self.omitted.conversations += count;
+    }
+
+    /// Adds a detail value if the sync still has room for it; otherwise the
+    /// conversation is counted as omitted (once).
+    pub(crate) fn push_detail(&mut self, values: Vec<Value>) -> bool {
+        let cost: usize = values.iter().map(Value::cost).sum();
+        if self.bytes.saturating_add(cost) > MAX_SYNC_BYTES {
+            self.omitted.detail += 1;
+            return false;
+        }
+        self.bytes += cost;
+        self.items.extend(values.into_iter().map(Item::Value));
+        true
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<Item> {
+        self.items.push(Item::SyncEnd(self.omitted));
+        self.items
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Held {
+    networks: HashMap<NetworkId, NetworkInfo>,
+    network_order: Vec<NetworkId>,
+    conversations: HashMap<ConversationId, Followed>,
+}
+
+#[derive(Clone, Debug)]
+struct Followed {
+    info: ConversationInfo,
+    /// `None` while the conversation is not in the detail scope.
+    members: Option<Vec<Member>>,
+    lines: Option<Vec<Message>>,
+    omitted_before: bool,
+}
+
+impl Held {
+    fn set(&mut self, value: Value) {
+        match value {
+            Value::Network(info) => {
+                let reorder = self
+                    .networks
+                    .get(&info.id)
+                    .is_none_or(|current| current.position != info.position);
+                let id = info.id;
+                self.networks.insert(info.id, info);
+                if reorder {
+                    if !self.network_order.contains(&id) {
+                        self.network_order.push(id);
+                    }
+                    self.network_order.sort_by_key(|id| {
+                        self.networks
+                            .get(id)
+                            .map_or(usize::MAX, |network| network.position)
+                    });
+                }
+            }
+            Value::Conversation(info) => {
+                if !self.networks.contains_key(&info.network) {
+                    // A conversation never stands without its network.
+                    return;
+                }
+                self.conversations
+                    .entry(info.id)
+                    .and_modify(|held| held.info = info.clone())
+                    .or_insert(Followed {
+                        info,
+                        members: None,
+                        lines: None,
+                        omitted_before: false,
+                    });
+            }
+            Value::Members {
+                conversation,
+                members,
+            } => {
+                if let Some(held) = self.conversations.get_mut(&conversation) {
+                    held.members = Some(members);
+                }
+            }
+            Value::Lines {
+                conversation,
+                lines,
+                omitted_before,
+            } => {
+                if let Some(held) = self.conversations.get_mut(&conversation) {
+                    held.lines = Some(lines);
+                    held.omitted_before = omitted_before;
+                }
+            }
+        }
+    }
+
+    fn change(&mut self, change: Change) {
+        match change {
+            Change::Set(value) => self.set(value),
+            Change::NetworkRemoved(id) => {
+                self.networks.remove(&id);
+                self.network_order.retain(|network| *network != id);
+                self.conversations.retain(|_, held| held.info.network != id);
+            }
+            Change::ConversationRemoved(id) => {
+                self.conversations.remove(&id);
+            }
+            Change::Member {
+                conversation,
+                change,
+            } => {
+                if let Some(members) = self
+                    .conversations
+                    .get_mut(&conversation)
+                    .and_then(|held| held.members.as_mut())
+                {
+                    apply_member_change(members, &change);
+                }
+            }
+            Change::Lines {
+                conversation,
+                from,
+                to,
+                lines,
+            } => {
+                if let Some(held) = self
+                    .conversations
+                    .get_mut(&conversation)
+                    .and_then(|held| held.lines.as_mut())
+                {
+                    let low = held.partition_point(|line| line.sequence < from);
+                    let high = held.partition_point(|line| line.sequence < to);
+                    held.splice(low..high, lines);
+                }
+            }
+            Change::Trimmed {
+                conversation,
+                before,
+            } => {
+                if let Some(held) = self.conversations.get_mut(&conversation)
+                    && let Some(lines) = held.lines.as_mut()
+                {
+                    let cut = lines.partition_point(|line| line.sequence < before);
+                    lines.drain(..cut);
+                }
+            }
+        }
+    }
+}
+
+/// A subscriber's copy of the shared values, kept by applying what a
+/// subscription delivers. Desktop tests and any other consumer use this one
+/// code, so that what they hold can be compared with the state itself.
+#[derive(Debug, Default)]
+pub struct Replica {
+    subscription: Option<SubscriptionId>,
+    latest_subscription: Option<SubscriptionId>,
+    held: Held,
+    /// A sync being received: its values replace `held` when it ends.
+    staging: Option<Held>,
+    /// Changes that came before the sync ended; applied right after it.
+    pending: Vec<Change>,
+    pending_bytes: usize,
+    omitted: Omitted,
+    lagged: bool,
+}
+
+impl Replica {
+    /// Applies an item of subscription `from`. Items of any subscription
+    /// but the one being followed (the one whose sync began last) are
+    /// ignored.
+    pub fn feed(&mut self, from: SubscriptionId, item: Item) {
+        match item {
+            Item::SyncBegin(id)
+                if id == from && self.latest_subscription.is_none_or(|latest| id > latest) =>
+            {
+                // A new sync supersedes one that never ended.
+                self.subscription = Some(id);
+                self.latest_subscription = Some(id);
+                self.staging = Some(Held::default());
+                self.pending.clear();
+                self.pending_bytes = 0;
+                self.lagged = false;
+            }
+            Item::SyncBegin(_) => {}
+            _ if self.subscription != Some(from) => {}
+            Item::Value(value) => match self.staging.as_mut() {
+                Some(staging) => staging.set(value),
+                None => self.held.set(value),
+            },
+            Item::SyncEnd(omitted) => {
+                if let Some(staging) = self.staging.take() {
+                    self.held = staging;
+                    self.omitted = omitted;
+                    for change in std::mem::take(&mut self.pending) {
+                        self.held.change(change);
+                    }
+                    self.pending_bytes = 0;
+                }
+            }
+            Item::Change(_) if self.lagged => {}
+            Item::Change(change) => {
+                if self.staging.is_some() {
+                    let cost = change.cost();
+                    if self.pending.len() >= MAX_QUEUED_CHANGES
+                        || self.pending_bytes.saturating_add(cost) > MAX_QUEUED_BYTES
+                    {
+                        self.staging = None;
+                        self.pending.clear();
+                        self.pending_bytes = 0;
+                        self.lagged = true;
+                        return;
+                    }
+                    self.pending_bytes += cost;
+                    self.pending.push(change);
+                } else {
+                    self.held.change(change);
+                }
+            }
+            Item::Lagged => {
+                self.staging = None;
+                self.pending.clear();
+                self.pending_bytes = 0;
+                self.lagged = true;
+            }
+        }
+    }
+
+    /// The connection to the subscription broke. A sync that had not ended
+    /// is dropped; what was held before stays until the next sync replaces
+    /// it.
+    pub fn disconnected(&mut self) {
+        self.staging = None;
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.subscription = None;
+    }
+
+    /// A sync has begun and not ended.
+    pub fn is_syncing(&self) -> bool {
+        self.staging.is_some()
+    }
+
+    /// The subscription was cut off for being too slow.
+    pub fn needs_resync(&self) -> bool {
+        self.lagged
+    }
+
+    /// What the last finished sync left out because of a limit. A replica
+    /// whose sync omitted something is not complete.
+    pub fn omitted(&self) -> Omitted {
+        self.omitted
+    }
+
+    pub fn networks(&self) -> impl Iterator<Item = &NetworkInfo> {
+        self.held
+            .network_order
+            .iter()
+            .filter_map(|id| self.held.networks.get(id))
+    }
+
+    pub fn conversations(&self) -> impl Iterator<Item = &ConversationInfo> {
+        self.held.conversations.values().map(|held| &held.info)
+    }
+
+    pub fn conversation(&self, id: ConversationId) -> Option<&ConversationInfo> {
+        self.held.conversations.get(&id).map(|held| &held.info)
+    }
+
+    /// The members of a detail conversation.
+    pub fn members(&self, id: ConversationId) -> Option<&[Member]> {
+        self.held.conversations.get(&id)?.members.as_deref()
+    }
+
+    /// The retained lines of a detail conversation that this replica holds.
+    pub fn lines(&self, id: ConversationId) -> Option<&[Message]> {
+        self.held.conversations.get(&id)?.lines.as_deref()
+    }
+
+    /// How many older retained lines the host has that this replica was not
+    /// given.
+    pub fn omitted_before(&self, id: ConversationId) -> bool {
+        self.held
+            .conversations
+            .get(&id)
+            .is_some_and(|held| held.omitted_before)
+    }
+}
+
+impl crate::AppState {
+    /// Opens a subscription to the shared values. Its queue starts with the
+    /// current values, in the order a receiver needs them (networks before
+    /// the conversations in them), and every change made afterwards follows.
+    /// `None` when [`MAX_SUBSCRIPTIONS`] are open.
+    pub fn subscribe(&mut self, scope: &Scope) -> Option<SubscriptionId> {
+        if self.stream.is_full() {
+            return None;
+        }
+        let id = self.stream.next_id();
+        let mut sync = SyncBuilder::new(id);
+        let mut networks: Vec<NetworkInfo> = (0..self.networks.len())
+            .map(|position| self.network_info(position))
+            .collect();
+        networks.sort_by_key(|network| network.position);
+        let mut included_networks = HashSet::new();
+        for network in networks {
+            if sync.push_bounded(Value::Network(network.clone())) {
+                included_networks.insert(network.id);
+            } else {
+                sync.omitted.networks += 1;
+            }
+        }
+        let shown = self.conversations.len().min(MAX_SYNC_CONVERSATIONS);
+        sync.skip_conversations(self.conversations.len() - shown);
+        for conversation in &self.conversations[..shown] {
+            if !included_networks.contains(&conversation.network)
+                || !sync.push_bounded(Value::Conversation(self.conversation_info(conversation)))
+            {
+                sync.skip_conversations(1);
+            }
+        }
+        let mut detail = HashSet::new();
+        let mut requested = HashSet::new();
+        for &conversation in &scope.detail {
+            if self.conversation(conversation).is_none() || !requested.insert(conversation) {
+                continue;
+            }
+            if requested.len() > MAX_DETAIL_CONVERSATIONS {
+                sync.omitted.detail += 1;
+                continue;
+            }
+            let included = self.conversations[..shown]
+                .iter()
+                .any(|known| known.id == conversation)
+                && sync.items.iter().any(|item| {
+                    matches!(item,
+                        Item::Value(Value::Conversation(info)) if info.id == conversation
+                    )
+                });
+            if included
+                && !detail.contains(&conversation)
+                && sync.push_detail(self.detail_values(conversation, scope.lines))
+            {
+                detail.insert(conversation);
+            }
+        }
+        let items = sync.finish();
+        self.stream.open(detail, items);
+        Some(id)
+    }
+
+    /// Takes up to `limit` items waiting for `subscription`, oldest first.
+    /// Nothing waits once it was cut off and its last item was taken.
+    pub fn poll_subscription(&mut self, subscription: SubscriptionId, limit: usize) -> Vec<Item> {
+        self.stream.take(subscription, limit)
+    }
+
+    /// Ends a subscription and frees what it had waiting.
+    pub fn unsubscribe(&mut self, subscription: SubscriptionId) {
+        self.stream.close(subscription);
+    }
+
+    /// Widens `subscription` to the members and the newest `lines` lines of
+    /// `conversation`: their current values are queued first, the changes
+    /// after them. Whether it was added (not when the subscription is gone,
+    /// the conversation unknown or too many are followed).
+    pub fn follow(
+        &mut self,
+        subscription: SubscriptionId,
+        conversation: ConversationId,
+        lines: usize,
+    ) -> bool {
+        if self.conversation(conversation).is_none() {
+            return false;
+        }
+        let values = self.detail_values(conversation, lines);
+        if values.iter().map(Value::cost).sum::<usize>() > MAX_SYNC_BYTES {
+            return false;
+        }
+        self.stream.follow(subscription, conversation, values)
+    }
+
+    fn network_info(&self, position: usize) -> NetworkInfo {
+        let network = &self.networks[position];
+        NetworkInfo {
+            id: network.id,
+            name: network.name.clone(),
+            position,
+            status: self
+                .statuses
+                .get(&network.id)
+                .cloned()
+                .unwrap_or(ConnectionStatus::Connecting),
+        }
+    }
+
+    fn conversation_info(&self, conversation: &Conversation) -> ConversationInfo {
+        ConversationInfo {
+            id: conversation.id,
+            network: conversation.network,
+            kind: conversation.kind.clone(),
+            name: conversation.name.clone(),
+            joined: self.active_channels.contains(&conversation.id),
+            topic: conversation.topic.clone(),
+            mode_label: conversation.mode_label.clone(),
+        }
+    }
+
+    /// The members and newest lines of `conversation` as values.
+    fn detail_values(&self, conversation: ConversationId, lines: usize) -> Vec<Value> {
+        let Some(held) = self.conversation(conversation) else {
+            return Vec::new();
+        };
+        let shown = lines.min(MAX_SYNC_LINES).min(held.messages.len());
+        let first = held.messages.len() - shown;
+        vec![
+            Value::Members {
+                conversation,
+                members: held.members.clone(),
+            },
+            Value::Lines {
+                conversation,
+                lines: held.messages[first..].iter().map(public_line).collect(),
+                omitted_before: first > 0,
+            },
+        ]
+    }
+
+    pub(crate) fn publish_network(&mut self, id: NetworkId) {
+        if self.stream.is_idle() {
+            return;
+        }
+        if let Some(position) = self.networks.iter().position(|network| network.id == id) {
+            let info = self.network_info(position);
+            self.stream.publish(Change::Set(Value::Network(info)));
+        }
+    }
+
+    /// Publishes every network again, after the list or its order changed.
+    pub(crate) fn publish_networks(&mut self) {
+        for position in 0..self.networks.len() {
+            let id = self.networks[position].id;
+            self.publish_network(id);
+        }
+    }
+
+    pub(crate) fn publish_conversation(&mut self, id: ConversationId) {
+        if self.stream.is_idle() {
+            return;
+        }
+        if let Some(conversation) = self.conversation(id) {
+            let info = self.conversation_info(conversation);
+            self.stream.publish(Change::Set(Value::Conversation(info)));
+        }
+    }
+
+    pub(crate) fn publish_removed(&mut self, id: ConversationId) {
+        self.stream.publish(Change::ConversationRemoved(id));
+        self.stream.forget_conversation(id);
+    }
+
+    pub(crate) fn publish_network_removed(&mut self, id: NetworkId) {
+        self.stream.publish(Change::NetworkRemoved(id));
+    }
+
+    /// Publishes the whole member list of `id` (its roster was replaced).
+    pub(crate) fn publish_members(&mut self, id: ConversationId) {
+        if self.stream.is_idle() {
+            return;
+        }
+        if let Some(conversation) = self.conversation(id) {
+            let members = conversation.members.clone();
+            self.stream.publish(Change::Set(Value::Members {
+                conversation: id,
+                members,
+            }));
+        }
+    }
+
+    /// Publishes the retained lines of `id` with sequence in `from..to` as
+    /// they are now, and `trimmed` when the log dropped its oldest lines.
+    pub(crate) fn publish_lines(&mut self, id: ConversationId, from: u64, to: u64, trimmed: bool) {
+        if self.stream.is_idle() {
+            return;
+        }
+        let Some(conversation) = self.conversation(id) else {
+            return;
+        };
+        let messages = &conversation.messages;
+        let low = messages.partition_point(|line| line.sequence < from);
+        let high = messages.partition_point(|line| line.sequence < to);
+        let lines = messages[low..high].iter().map(public_line).collect();
+        let before = messages.first().map(|line| line.sequence);
+        self.stream.publish(Change::Lines {
+            conversation: id,
+            from,
+            to,
+            lines,
+        });
+        if let (true, Some(before)) = (trimmed, before) {
+            self.stream.publish(Change::Trimmed {
+                conversation: id,
+                before,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cayenchat_model::{ConversationId, Member, NetworkId};
+
+    use super::*;
+    use crate::{
+        ConnectionStatus, Kind, MessageMeta, NetworkConfig,
+        events::{Event, EventContext, Incoming, RoutedEvent},
+        notifications::NotificationRules,
+        test_rules,
+    };
+
+    const NETWORK: NetworkId = NetworkId(1);
+    const CHANNEL: ConversationId = ConversationId(1);
+
+    fn state() -> crate::AppState {
+        crate::AppState::with_networks(vec![NetworkConfig {
+            id: NETWORK,
+            name: "network".into(),
+            channels: vec!["#room".into()],
+            name_rule: test_rules::ASCII,
+        }])
+    }
+
+    fn apply(state: &mut crate::AppState, event: Event) {
+        state.apply(
+            NETWORK,
+            RoutedEvent {
+                conversation: Some(CHANNEL),
+                event,
+            },
+            &EventContext {
+                notifications: &NotificationRules::default(),
+                window_active: false,
+            },
+        );
+    }
+
+    fn drain(state: &mut crate::AppState, id: SubscriptionId, replica: &mut Replica) {
+        for item in state.poll_subscription(id, usize::MAX) {
+            replica.feed(id, item);
+        }
+    }
+
+    #[test]
+    fn desktop_events_reach_two_replicas_once_after_their_sync_boundary() {
+        let mut state = state();
+        let first = state
+            .subscribe(&Scope {
+                detail: vec![CHANNEL],
+                lines: MAX_SYNC_LINES,
+            })
+            .unwrap();
+        let mut first_replica = Replica::default();
+        // Leave the initial snapshot queued while the desktop event path runs.
+        let second = state
+            .subscribe(&Scope {
+                detail: vec![CHANNEL],
+                lines: MAX_SYNC_LINES,
+            })
+            .unwrap();
+        let mut second_replica = Replica::default();
+
+        apply(
+            &mut state,
+            Event::Online {
+                nickname: "me".into(),
+                line: "connected".into(),
+            },
+        );
+        apply(
+            &mut state,
+            Event::Joined {
+                channel: "#room".into(),
+                replayed: false,
+            },
+        );
+        apply(
+            &mut state,
+            Event::ChannelMessage {
+                channel: "#room".into(),
+                message: Incoming {
+                    sender: "alice".into(),
+                    text: "hello".into(),
+                    kind: Kind::Message,
+                    meta: MessageMeta::live(),
+                    mentioned: false,
+                    keyword: false,
+                },
+            },
+        );
+        apply(
+            &mut state,
+            Event::Members {
+                channel: "#room".into(),
+                members: vec![Member::plain("alice")],
+            },
+        );
+        apply(
+            &mut state,
+            Event::Topic {
+                channel: "#room".into(),
+                topic: "current topic".into(),
+                changed_by: None,
+                server_time: None,
+            },
+        );
+        apply(
+            &mut state,
+            Event::ChannelModes {
+                channel: "#room".into(),
+                label: "+nt".into(),
+            },
+        );
+        apply(
+            &mut state,
+            Event::Joined {
+                channel: "#room".into(),
+                replayed: false,
+            },
+        );
+
+        drain(&mut state, first, &mut first_replica);
+        drain(&mut state, second, &mut second_replica);
+        for replica in [&first_replica, &second_replica] {
+            assert!(replica.conversation(CHANNEL).unwrap().joined);
+            assert_eq!(
+                replica.conversation(CHANNEL).unwrap().topic,
+                "current topic"
+            );
+            assert_eq!(
+                replica.conversation(CHANNEL).unwrap().mode_label.as_deref(),
+                Some("+nt")
+            );
+            assert_eq!(replica.members(CHANNEL).unwrap()[0].nickname, "alice");
+            assert_eq!(replica.lines(CHANNEL).unwrap().len(), 1);
+            assert_eq!(replica.lines(CHANNEL).unwrap()[0].text, "hello");
+        }
+        let host_lines = &state.conversation(CHANNEL).unwrap().messages;
+        assert_eq!(host_lines.len(), 1);
+        let keys = |lines: &[Message]| {
+            lines
+                .iter()
+                .map(|line| (line.sequence, line.sender.clone(), line.text.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(first_replica.lines(CHANNEL).unwrap()),
+            keys(host_lines)
+        );
+        assert_eq!(
+            keys(second_replica.lines(CHANNEL).unwrap()),
+            keys(host_lines)
+        );
+    }
+
+    #[test]
+    fn initial_sync_copies_current_values_without_replaying_or_logging_them() {
+        let mut state = state();
+        state.set_status(NETWORK, ConnectionStatus::Online);
+        state.joined_channel(NETWORK, "#room");
+        state.set_topic(NETWORK, "#room", "already set");
+        state.set_members(NETWORK, "#room", vec![Member::plain("alice")]);
+        state.append_conversation_activity(CHANNEL, "already retained".into());
+        let before = state.conversation(CHANNEL).unwrap().messages.len();
+
+        let subscription = state
+            .subscribe(&Scope {
+                detail: vec![CHANNEL],
+                lines: MAX_SYNC_LINES,
+            })
+            .unwrap();
+        let mut replica = Replica::default();
+        drain(&mut state, subscription, &mut replica);
+
+        assert_eq!(state.conversation(CHANNEL).unwrap().messages.len(), before);
+        assert!(state.poll_subscription(subscription, usize::MAX).is_empty());
+        assert!(replica.conversation(CHANNEL).unwrap().joined);
+        assert_eq!(replica.conversation(CHANNEL).unwrap().topic, "already set");
+        assert_eq!(replica.members(CHANNEL).unwrap()[0].nickname, "alice");
+        assert_eq!(replica.lines(CHANNEL).unwrap()[0].text, "already retained");
+        assert!(!replica.omitted_before(CHANNEL));
+    }
+
+    #[test]
+    fn connecting_is_a_subscribable_current_network_status() {
+        let mut state = state();
+        state.set_status(NETWORK, ConnectionStatus::Connecting);
+        let subscription = state.subscribe(&Scope::default()).unwrap();
+        let mut replica = Replica::default();
+        drain(&mut state, subscription, &mut replica);
+        assert_eq!(
+            replica.networks().next().unwrap().status,
+            ConnectionStatus::Connecting
+        );
+    }
+
+    #[test]
+    fn following_detail_queues_its_current_values_before_later_line_changes() {
+        let mut state = state();
+        state.append_conversation_activity(CHANNEL, "older".into());
+        let subscription = state.subscribe(&Scope::default()).unwrap();
+        state.set_topic(NETWORK, "#room", "changed while syncing");
+        state.append_conversation_activity(CHANNEL, "before follow".into());
+        assert!(state.follow(subscription, CHANNEL, 1));
+        assert!(state.follow(subscription, CHANNEL, 1));
+        state.append_conversation_activity(CHANNEL, "after follow".into());
+
+        let mut replica = Replica::default();
+        drain(&mut state, subscription, &mut replica);
+        let lines = replica.lines(CHANNEL).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "before follow");
+        assert_eq!(lines[1].text, "after follow");
+        assert_eq!(
+            replica.conversation(CHANNEL).unwrap().topic,
+            "changed while syncing"
+        );
+    }
+
+    #[test]
+    fn disconnect_during_sync_discards_partial_values_and_resync_replaces_deleted_state() {
+        let mut state = state();
+        let old = state.subscribe(&Scope::default()).unwrap();
+        let mut replica = Replica::default();
+        let first = state.poll_subscription(old, 1).pop().unwrap();
+        replica.feed(old, first);
+        assert!(replica.is_syncing());
+        replica.disconnected();
+
+        state.set_status(NETWORK, ConnectionStatus::Online);
+        state.remove_channel(CHANNEL).unwrap();
+        let new = state.subscribe(&Scope::default()).unwrap();
+        for item in state.poll_subscription(old, usize::MAX) {
+            replica.feed(old, item);
+        }
+        drain(&mut state, new, &mut replica);
+        replica.feed(old, Item::SyncBegin(old));
+        assert!(!replica.is_syncing());
+        assert!(replica.conversation(CHANNEL).is_none());
+        assert!(replica.lines(CHANNEL).is_none());
+    }
+
+    #[test]
+    fn slow_subscriber_is_released_without_stopping_a_current_subscriber() {
+        let mut state = state();
+        let scope = Scope {
+            detail: vec![CHANNEL],
+            lines: 0,
+        };
+        let slow = state.subscribe(&scope).unwrap();
+        let fast = state.subscribe(&scope).unwrap();
+        let mut slow_replica = Replica::default();
+        let mut fast_replica = Replica::default();
+        drain(&mut state, slow, &mut slow_replica);
+        drain(&mut state, fast, &mut fast_replica);
+
+        for index in 0..=MAX_QUEUED_CHANGES {
+            state.append_conversation_activity(CHANNEL, format!("line {index}"));
+            drain(&mut state, fast, &mut fast_replica);
+        }
+
+        let slow_items = state.poll_subscription(slow, usize::MAX);
+        assert!(matches!(slow_items.as_slice(), [Item::Lagged]));
+        for item in slow_items {
+            slow_replica.feed(slow, item);
+        }
+        assert!(slow_replica.needs_resync());
+        assert!(!state.is_online(NETWORK));
+        let replica_lines = fast_replica.lines(CHANNEL).unwrap();
+        let host_lines = &state.conversation(CHANNEL).unwrap().messages;
+        assert_eq!(replica_lines.len(), host_lines.len());
+        assert!(replica_lines.iter().zip(host_lines).all(|(replica, host)| {
+            replica.sequence == host.sequence
+                && replica.sender == host.sender
+                && replica.text == host.text
+        }));
+    }
+
+    #[test]
+    fn replica_bounds_changes_waiting_behind_an_incomplete_sync() {
+        let mut replica = Replica::default();
+        let old = SubscriptionId(0);
+        replica.feed(old, Item::SyncBegin(old));
+        for _ in 0..=MAX_QUEUED_CHANGES {
+            replica.feed(
+                old,
+                Item::Change(Change::Set(Value::Network(NetworkInfo {
+                    id: NETWORK,
+                    name: "network".into(),
+                    position: 0,
+                    status: ConnectionStatus::Connecting,
+                }))),
+            );
+        }
+        assert!(replica.needs_resync());
+        assert!(!replica.is_syncing());
+        replica.feed(old, Item::SyncEnd(Omitted::default()));
+        assert!(replica.networks().next().is_none());
+
+        let current = SubscriptionId(1);
+        replica.feed(current, Item::SyncBegin(current));
+        replica.feed(
+            current,
+            Item::Value(Value::Network(NetworkInfo {
+                id: NETWORK,
+                name: "network".into(),
+                position: 0,
+                status: ConnectionStatus::Connecting,
+            })),
+        );
+        replica.feed(current, Item::SyncEnd(Omitted::default()));
+        assert!(!replica.needs_resync());
+        assert_eq!(replica.networks().next().unwrap().name, "network");
+    }
+
+    #[test]
+    fn draining_initial_values_does_not_free_followed_value_budget() {
+        let mut hub = Hub::default();
+        let subscription = hub.next_id();
+        hub.open(
+            HashSet::new(),
+            vec![Item::Value(Value::Network(NetworkInfo {
+                id: NETWORK,
+                name: "x".repeat(MAX_QUEUED_BYTES),
+                position: 0,
+                status: ConnectionStatus::Connecting,
+            }))],
+        );
+        let members = || vec![Member::plain("x".repeat(60)); 30_000];
+        assert!(hub.follow(
+            subscription,
+            ConversationId(2),
+            vec![Value::Members {
+                conversation: ConversationId(2),
+                members: members(),
+            }],
+        ));
+        hub.take(subscription, 1);
+        assert!(!hub.follow(
+            subscription,
+            ConversationId(3),
+            vec![Value::Members {
+                conversation: ConversationId(3),
+                members: members(),
+            }],
+        ));
+        assert!(matches!(
+            hub.take(subscription, usize::MAX).as_slice(),
+            [Item::Lagged]
+        ));
+    }
+
+    #[test]
+    fn followed_values_share_the_queue_item_limit_with_changes() {
+        let mut hub = Hub::default();
+        let id = hub.next_id();
+        hub.open(HashSet::new(), Vec::new());
+        for _ in 0..MAX_QUEUED_CHANGES - 1 {
+            hub.publish(Change::NetworkRemoved(NETWORK));
+        }
+
+        assert!(!hub.follow(
+            id,
+            CHANNEL,
+            vec![
+                Value::Members {
+                    conversation: CHANNEL,
+                    members: Vec::new(),
+                },
+                Value::Lines {
+                    conversation: CHANNEL,
+                    lines: Vec::new(),
+                    omitted_before: false,
+                },
+            ],
+        ));
+        assert!(matches!(
+            hub.take(id, usize::MAX).as_slice(),
+            [Item::Lagged]
+        ));
+    }
+
+    #[test]
+    fn detail_sync_is_limited_to_the_newest_lines_of_each_conversation() {
+        let mut state = state();
+        for index in 0..(MAX_SYNC_LINES + 1) {
+            state.append_conversation_activity(CHANNEL, format!("line {index}"));
+        }
+        let subscription = state
+            .subscribe(&Scope {
+                detail: vec![CHANNEL],
+                lines: MAX_SYNC_LINES + 1,
+            })
+            .unwrap();
+        let mut replica = Replica::default();
+        drain(&mut state, subscription, &mut replica);
+        let lines = replica.lines(CHANNEL).unwrap();
+        assert_eq!(lines.len(), MAX_SYNC_LINES);
+        assert!(replica.omitted_before(CHANNEL));
+        assert_eq!(lines.last().unwrap().text, format!("line {MAX_SYNC_LINES}"));
+    }
+
+    #[test]
+    fn detail_scope_reports_conversations_beyond_its_limit() {
+        let mut state = crate::AppState::with_networks(vec![NetworkConfig {
+            id: NETWORK,
+            name: "network".into(),
+            channels: (0..MAX_DETAIL_CONVERSATIONS + 1)
+                .map(|index| format!("#room{index}"))
+                .collect(),
+            name_rule: test_rules::ASCII,
+        }]);
+        let scope = Scope {
+            detail: (1..=MAX_DETAIL_CONVERSATIONS as u32 + 1)
+                .map(ConversationId)
+                .collect(),
+            lines: 0,
+        };
+        let subscription = state.subscribe(&scope).unwrap();
+        let items = state.poll_subscription(subscription, usize::MAX);
+        let Some(Item::SyncEnd(omitted)) = items.last() else {
+            panic!("subscription sync must end");
+        };
+        assert_eq!(omitted.detail, 1);
+        assert!(items.iter().any(|item| matches!(
+            item,
+            Item::Value(Value::Members {
+                conversation: ConversationId(16),
+                ..
+            })
+        )));
+        assert!(!items.iter().any(|item| matches!(
+            item,
+            Item::Value(Value::Members {
+                conversation: ConversationId(17),
+                ..
+            })
+        )));
+    }
+
+    #[test]
+    #[ignore = "performance comparison; run in release mode with --ignored --nocapture"]
+    fn subscription_event_cost() {
+        use std::time::Instant;
+
+        fn batch(lines: usize, subscriber_count: usize) -> u128 {
+            let mut state = state();
+            let scope = Scope {
+                detail: vec![CHANNEL],
+                lines: 0,
+            };
+            let mut subscribers = Vec::new();
+            for _ in 0..subscriber_count {
+                let id = state.subscribe(&scope).unwrap();
+                let mut replica = Replica::default();
+                drain(&mut state, id, &mut replica);
+                subscribers.push((id, replica));
+            }
+
+            let start = Instant::now();
+            for index in 0..lines {
+                state.append_conversation_activity(CHANNEL, format!("burst {index}"));
+                for (id, replica) in &mut subscribers {
+                    drain(&mut state, *id, replica);
+                }
+            }
+            let elapsed = start.elapsed().as_micros();
+            assert_eq!(
+                state.conversation(CHANNEL).unwrap().messages.len(),
+                crate::MAX_RETAINED
+            );
+            assert!(subscribers.iter().all(|(_, replica)| {
+                replica.lines(CHANNEL).unwrap().last().unwrap().text
+                    == format!("burst {}", lines - 1)
+            }));
+            elapsed
+        }
+
+        let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+        for _ in 0..3 {
+            for (index, subscribers) in [0, 1, 2].into_iter().enumerate() {
+                samples[index].push(batch(10_000, subscribers));
+            }
+        }
+        for sample in &mut samples {
+            sample.sort_unstable();
+        }
+        eprintln!(
+            "subscription_event_cost lines=10000 median_us no_sub={} one_sub={} two_sub={}",
+            samples[0][1], samples[1][1], samples[2][1]
+        );
+    }
+}
