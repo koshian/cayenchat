@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: generate.sh VERSION OUTDIR MIN_VCREDIST
 #
-# Writes the WinGet manifests (Koshian.CayenChat, schema 1.10.0) for the final
+# Writes the WinGet manifests (Koshian.CayenChat, schema 1.28.0) for the final
 # release VERSION into OUTDIR/manifests/k/Koshian/CayenChat/VERSION/, ready to be
 # copied into a microsoft/winget-pkgs checkout. The URLs point at the
 # version-pinned ZIPs of the GitHub release and the SHA-256 values are taken
@@ -56,7 +56,7 @@ SHA_ARM64="$(sha_of "$ARM64")"
 DIR="$OUT/manifests/k/Koshian/CayenChat/$VERSION"
 mkdir -p "$DIR"
 ID=Koshian.CayenChat
-SCHEMA=1.10.0
+SCHEMA=1.28.0
 
 cat > "$DIR/$ID.yaml" <<YAML
 # yaml-language-server: \$schema=https://aka.ms/winget-manifest.version.$SCHEMA.schema.json
