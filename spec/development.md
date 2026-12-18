@@ -652,8 +652,9 @@ platform=all -f product=both`. It builds both products from the same commit.
 To rehearse the Cayenslate release before merge, use the registered Release
 workflow from this PR branch: `gh workflow run release.yml --ref <branch> -f
 ref=<SHA> -f product=cayenslate`. It builds release-profile artifacts and
-publishes nothing. The selected workflow ref supplies its local reusable
-workflow definitions; `ref` selects the source commit to build.
+publishes nothing. A missing or mismatched Cayenslate crate version fails the
+check before any package job starts. The selected workflow ref supplies its
+local reusable workflow definitions; `ref` selects the source commit to build.
 
 The Linux job installs the `.deb` on its runner with CayenChat's
 `cayenslate` link in place, runs `cayenslate --help`, checks the libraries and

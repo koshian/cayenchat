@@ -4,7 +4,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/release" && pwd)"
-WORK="$(mktemp -d)"
+mkdir -p "$ROOT/../../target/tmp"
+WORK="$(mktemp -d "$ROOT/../../target/tmp/release-test.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 FAILED=0
 
@@ -69,6 +70,46 @@ done
 expect pass "CayenChat version" "$ROOT/product-version.sh" cayenchat
 expect pass "Cayenslate version" "$ROOT/product-version.sh" cayenslate
 expect fail "unknown product version" "$ROOT/product-version.sh" other
+
+# The rehearsal writes workflow outputs only after the version checker succeeds.
+mkdir "$WORK/cargo-bin"
+cat > "$WORK/cargo-bin/cargo" <<'EOF_CARGO'
+#!/usr/bin/env bash
+[[ "$1" == metadata && "${2:-}" == --no-deps ]]
+printf '%s\n' "$CARGO_METADATA"
+EOF_CARGO
+chmod +x "$WORK/cargo-bin/cargo"
+write_product_output() {
+  CARGO_METADATA="$2" GITHUB_OUTPUT="$1" PATH="$WORK/cargo-bin:$PATH" \
+    "$ROOT/write-product-version-output.sh" cayenslate \
+    1111111111111111111111111111111111111111
+}
+matches='{"packages":[{"name":"cayenslate","version":"0.1.0"},{"name":"cayenslate-gui","version":"0.1.0"}]}'
+mismatched='{"packages":[{"name":"cayenslate","version":"0.1.0"},{"name":"cayenslate-gui","version":"0.2.0"}]}'
+missing='{"packages":[{"name":"cayenslate","version":"0.1.0"}]}'
+: > "$WORK/release-output"
+expect pass "Cayenslate rehearsal outputs after version check" write_product_output "$WORK/release-output" "$matches"
+if [ "$(cat "$WORK/release-output")" != $'sha=1111111111111111111111111111111111111111\nversion=0.1.0' ]; then
+  echo "FAIL: successful Cayenslate check must write its version and SHA"
+  FAILED=1
+fi
+for invalid in mismatched missing; do
+  : > "$WORK/release-output"
+  if [ "$invalid" = mismatched ]; then metadata="$mismatched"; else metadata="$missing"; fi
+  expect fail "Cayenslate $invalid version blocks rehearsal outputs" write_product_output "$WORK/release-output" "$metadata"
+  if [ -s "$WORK/release-output" ]; then
+    echo "FAIL: Cayenslate $invalid version must not write workflow outputs"
+    FAILED=1
+  fi
+done
+
+for locale in en ja; do
+  if ! jq -e 'has("translation_error_unavailable") and (.translation_error_unavailable | test("Cayenslate"; "i")) and (.translation_error_unavailable | test("cayenslated"; "i"))' \
+      "$ROOT/../../crates/cayenslate-gui/locales/$locale.json" >/dev/null; then
+    echo "FAIL: Cayenslate $locale catalog must describe its missing daemon"
+    FAILED=1
+  fi
+done
 
 # The release is a pre-release by its version, not by the hyphen the tag has
 # after the product name. Check the workflow uses that version and exercise the

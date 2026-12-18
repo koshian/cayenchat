@@ -128,8 +128,7 @@ jobs:
         id: check
         run: |
           set -euo pipefail
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          echo "version=$(scripts/release/product-version.sh cayenslate)" >> "$GITHUB_OUTPUT"
+          scripts/release/write-product-version-output.sh cayenslate "$(git rev-parse HEAD)"
 
   package-cayenslate-rehearsal:
     name: Package Cayenslate rehearsal
