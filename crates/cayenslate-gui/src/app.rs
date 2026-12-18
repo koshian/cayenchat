@@ -49,6 +49,9 @@ pub struct Cayenslate {
     _listening: Option<Listening>,
     /// The copy-twice helper, while its setting is on.
     copy_helper: Option<copy_helper::Helper>,
+    /// What `copy_helper` was started for: `None` off, `Some(None)` the
+    /// double copy, `Some(Some(key))` that key.
+    copy_helper_want: Option<Option<String>>,
 }
 
 impl Drop for Cayenslate {
@@ -90,6 +93,7 @@ impl Cayenslate {
             door: CancelToken::new(),
             _listening: None,
             copy_helper: None,
+            copy_helper_want: None,
         };
         this.listen(cx);
         this.sync_copy_helper();
@@ -100,14 +104,38 @@ impl Cayenslate {
     /// Windows). It hands the text to this program's own door only
     /// (`copy_helper::take_the_watch` makes one helper watch at a time).
     fn sync_copy_helper(&mut self) {
-        if !self.settings.copy_helper {
-            self.copy_helper = None;
-        } else if self.copy_helper.is_none() {
+        let want = self.settings.copy_helper.then(|| {
+            copy_helper::effective_key(self.settings.copy_helper_key.as_deref()).map(str::to_owned)
+        });
+        // Only a change of the switch or of the key starts a helper (again):
+        // one that ended on its own is not started over by an unrelated
+        // setting, and a running one is never doubled.
+        if want == self.copy_helper_want {
+            return;
+        }
+        self.copy_helper = None;
+        if let Some(key) = &want {
             self.copy_helper = cayenchat_storage::cayenslate_ipc_path()
                 .ok()
                 .zip(cayenchat_storage::copy_helper_lock_path().ok())
-                .and_then(|(door, lock)| copy_helper::Helper::start(&door, &lock, None));
+                .and_then(|(door, lock)| copy_helper::Helper::start(&door, &lock, key.as_deref()));
         }
+        self.copy_helper_want = want;
+    }
+
+    /// Whether the helper that the settings ask for is not running: it could
+    /// not be started, or it ended (the key is taken by another program).
+    /// Looks at the process, so the settings window asks again from time to
+    /// time.
+    pub fn copy_helper_failed(&mut self) -> bool {
+        if self
+            .copy_helper
+            .as_mut()
+            .is_some_and(|helper| helper.has_ended())
+        {
+            self.copy_helper = None;
+        }
+        self.copy_helper_want.is_some() && self.copy_helper.is_none()
     }
 
     /// Opens the door `cayenslate --panel` knocks on.

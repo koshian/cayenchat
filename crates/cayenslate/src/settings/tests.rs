@@ -25,6 +25,26 @@ fn settings_are_kept_and_unknown_fields_and_models_are_tolerated() {
 }
 
 #[test]
+fn the_copy_helper_is_off_with_the_double_copy_until_chosen() {
+    let defaults = Settings::default();
+    assert!(!defaults.copy_helper);
+    assert_eq!(defaults.copy_helper_key, None);
+
+    // A file from before the key was there reads as the double copy.
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::write(&path, r#"{"copy_helper":true}"#).unwrap();
+    let loaded = load_from(&path).unwrap();
+    assert!(loaded.copy_helper);
+    assert_eq!(loaded.copy_helper_key, None);
+
+    let mut settings = loaded;
+    settings.copy_helper_key = Some("ctrl-shift-t".into());
+    save_to(&path, &settings).unwrap();
+    assert_eq!(load_from(&path).unwrap(), settings);
+}
+
+#[test]
 fn a_broken_or_huge_file_is_an_error_not_the_defaults() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("settings.json");
