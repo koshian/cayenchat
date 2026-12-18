@@ -353,3 +353,34 @@ fn a_closed_view_is_forgotten() {
     state.close_view(ViewId::PRIMARY);
     assert_eq!(state.selection(), Selection::Channel(a));
 }
+
+#[test]
+fn a_closed_view_cannot_change_shared_state() {
+    let (mut state, other, a, _, _) = two_views();
+    state.dispatch(Command::SelectChannel(a));
+    state.close_view(other);
+    assert!(
+        state
+            .dispatch_in(other, Command::RemoveChannel(a))
+            .is_empty()
+    );
+    assert_eq!(state.selection(), Selection::Channel(a));
+}
+
+#[test]
+fn removing_a_network_drops_its_join_waits_in_every_view() {
+    let (mut state, other, _, _, c) = two_views();
+    for view in [ViewId::PRIMARY, other] {
+        state.dispatch_in(
+            view,
+            Command::ExpectJoins {
+                network: NET,
+                channels: &[("#c", Some(c))],
+            },
+        );
+    }
+    assert!(state.join_switch_in(other, NET).is_some());
+    state.sync_networks(&[]);
+    assert!(state.join_switch(NET).is_none());
+    assert!(state.join_switch_in(other, NET).is_none());
+}

@@ -141,6 +141,10 @@ impl AppState {
     /// shared conversations only change where the command is about them
     /// (a move, a group, a closed conversation).
     pub fn dispatch_in(&mut self, view: ViewId, command: Command<'_>) -> Vec<Effect> {
+        // A view that was closed has no say over the shared state.
+        if !self.views.contains_key(&view) {
+            return Vec::new();
+        }
         let selected_before = self.selection_in(view);
         // Selecting clears the unread mark, so note it first.
         let unread_before = self.views.get(&view).map(|state| state.unread.clone());

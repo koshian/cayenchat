@@ -415,6 +415,9 @@ impl AppState {
             self.channel_ranks.remove(&id);
             self.name_rules.remove(&id);
             self.sessions.remove(&id);
+            for view in self.views.values_mut() {
+                view.join_switches.remove(&id);
+            }
             for group in &mut self.groups {
                 group.members.retain(|member| member.network != id);
             }
