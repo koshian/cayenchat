@@ -5014,10 +5014,17 @@ the app (D098); the command and any helper only hand text over.
   `$XDG_RUNTIME_DIR` or the data directory, `/CayenChat/ipc/translate.sock`
   (the test build's directory in a test build; when that path would be longer
   than 100 bytes, which does not fit a socket address (`SUN_LEN`),
-  `/tmp/CayenChat-<uid>/translate.sock`, or `translate-test.sock` in a test
-  build so that the two stay apart, #1533, a directory held to the same owner
-  checks, #1196; the short name does not depend on the longer path, so test
-  builds with different long directories still share one, as on Windows), and
+  `/tmp/CayenChat-<uid>/translate-<hash>.sock`, or `translate-test.sock` in a
+  test build so that the two stay apart, #1533; the normal-build hash keeps
+  different long runtime paths apart. Before choosing the normal-build socket
+  name, the existing part of the runtime or data directory is resolved, so
+  symlinks and `.` spellings of one directory share a name; a not-yet-created
+  data directory resolves from its existing ancestor and keeps the same name
+  when created, including when a symlink points to it. A test build uses the
+  path spelling in `CAYENCHAT_TEST_DIR` directly, preserving distinct short
+  aliases; long test-build paths continue to use the shared test-only short
+  name.
+  The socket directory is held to the same owner checks, #1196), and
   `\\.\pipe\CayenChat-translate` on Windows, to which the transport appends
   `-<the user's SID>`. Never TCP, never the network.
 - **Owner only.** The socket's directory is made mode 0700 and must belong to

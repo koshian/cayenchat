@@ -34,7 +34,7 @@
 
 - **設定**：`Defaults::from_settings` は `cayenchat_storage::load()` で設定ファイル全体（サーバー一覧なども含む）を読んで移行し、`experimental.translate_send_source` / `translate_send_target` だけを使います。読めないとき、壊れているときは既定値（日本語→英語）にします。読むだけで、書き込みはしません。パスは `dirs::config_dir()/CayenChat/settings.json`、テストビルドでは `CAYENCHAT_TEST_DIR` のディレクトリです。
 - **ソケット**：`storage::translation_ipc_path` が決めます。
-  - Unix：`$XDG_RUNTIME_DIR`、なければデータディレクトリの下の `CayenChat/ipc/translate.sock`。100 バイトを超えるときは `/tmp/CayenChat-<uid>/translate.sock`。テストビルドは `CAYENCHAT_TEST_DIR/ipc/translate.sock`。
+  - Unix：`$XDG_RUNTIME_DIR`、なければデータディレクトリの下の `CayenChat/ipc/translate.sock`。通常版は既存部分を解決してから名前を作るため、同じディレクトリのシンボリックリンクや `./` 表記は同じ宛先になり、未作成のデータディレクトリも作成前後で宛先が変わらない。未作成のリンク先も作成前後で同じ宛先になる。100 バイトを超える通常版のパスは `/tmp/CayenChat-<uid>/translate-<path hash>.sock`。テストビルドは `CAYENCHAT_TEST_DIR/ipc/translate.sock` を指定された表記のまま使い、長い場合だけテスト専用の短い名前にする。
   - Windows：`\\.\pipe\CayenChat-translate`（テストビルドは `-test` 付き）。転送層が `-<SID>` を付けます。
   - この関数は `dirs`、`libc`、cfg の `test-build` しか使っていないため、`keyring` なしでも書けます。
 - **プロトコル**：`cayenchat_translate::ipc` にあり、GPUI には依存していません。クライアント側の `ipc::translate` / `ipc::open_panel` はすでに `translate` クレート（MPL-2.0）に入っています。
