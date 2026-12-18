@@ -7,6 +7,8 @@
   "cayenslate_no_model_hint": "設定（{key}）を開いてモデルを取得してください。",
   "cayenslate_settings_key": "Ctrl+, または Cmd+,",
   "cayenslate_open_settings": "設定…",
+  "cayenslate_page_translation": "翻訳",
+  "cayenslate_page_other_apps": "他のアプリ",
   "cayenslate_server_apply": "適用",
   "cayenslate_server_applied": "サーバーの設定を保存しました。",
   "cayenslate_model_default": "モデル",
