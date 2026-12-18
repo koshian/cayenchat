@@ -587,7 +587,22 @@ impl SettingsView {
             groups.push(self.model_group(this, i18n));
         }
         if let Some(feedback) = &self.feedback {
-            groups.push(SettingGroup::new().item(Self::note(this, feedback.clone(), false)));
+            // The result of what was done above stays with it while searching.
+            let terms: Vec<_> = if settings.backend == TranslationBackend::External {
+                [
+                    "translation_server_url",
+                    "translation_server_url_hint",
+                    "translation_server_model",
+                    "translation_server_model_hint",
+                ]
+                .map(|key| i18n.text(key))
+                .to_vec()
+            } else {
+                ModelId::ALL.map(|model| model_name(i18n, model)).to_vec()
+            };
+            groups.push(
+                SettingGroup::new().item(Self::note(this, feedback.clone(), false).keywords(terms)),
+            );
         }
         kit::page(i18n.text("cayenslate_page_translation"), groups, cx)
     }
@@ -635,9 +650,12 @@ impl SettingsView {
             ));
             // The question is asked right below the row of its model.
             if self.consent == Some(model) {
-                items.push(kit::element_item(this, move |this, _, cx| {
-                    this.license_panel(model, cx)
-                }));
+                // The Kit drops a row without keywords while searching; it
+                // is found by the model's name, as the row is.
+                items.push(
+                    kit::element_item(this, move |this, _, cx| this.license_panel(model, cx))
+                        .keywords([model_name(i18n, model)]),
+                );
             }
         }
         SettingGroup::new()
@@ -660,21 +678,24 @@ impl SettingsView {
             i18n.text("translation_server_privacy"),
             true,
         )];
+        let url = field(
+            "url",
+            "translation_server_url",
+            "translation_server_url_hint",
+            &self.url,
+        );
+        let model = field(
+            "model",
+            "translation_server_model",
+            "translation_server_model_hint",
+            &self.server_model,
+        );
+        let terms = kit::server_search_terms(&url, &model);
         items.extend(kit::server_items(
             this,
             ServerRows {
-                url: field(
-                    "url",
-                    "translation_server_url",
-                    "translation_server_url_hint",
-                    &self.url,
-                ),
-                model: field(
-                    "model",
-                    "translation_server_model",
-                    "translation_server_model_hint",
-                    &self.server_model,
-                ),
+                url,
+                model,
                 key_missing: i18n.text("translation_server_key_none").into(),
                 key_current: i18n.text("translation_server_key_saved").into(),
                 key_other: i18n.text("translation_server_key_other_address").into(),
@@ -706,20 +727,23 @@ impl SettingsView {
             },
         ));
         let apply = i18n.text("cayenslate_server_apply");
-        items.push(kit::element_item(this, move |_, _, cx| {
-            let theme = theme::current(cx);
-            div()
-                .flex()
-                .child(
-                    kit::native_button("server-apply", true, kit::current(cx), &theme)
-                        .tab_index(0)
-                        .child(apply.clone())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.apply_server(cx);
-                        })),
-                )
-                .into_any_element()
-        }));
+        items.push(
+            kit::element_item(this, move |_, _, cx| {
+                let theme = theme::current(cx);
+                div()
+                    .flex()
+                    .child(
+                        kit::native_button("server-apply", true, kit::current(cx), &theme)
+                            .tab_index(0)
+                            .child(apply.clone())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apply_server(cx);
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .keywords(terms),
+        );
         SettingGroup::new()
             .title(i18n.text("translation_backend_external"))
             .items(items)

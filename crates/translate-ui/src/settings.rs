@@ -475,4 +475,24 @@ mod view_tests {
         assert!(cx.debug_bounds("translation-server-model-field").is_some());
         assert!(cx.debug_bounds("test-key-controls").is_some());
     }
+
+    #[gpui::test]
+    fn shared_server_fields_stay_inside_a_narrow_window(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (_view, cx) = cx.add_window_view(|_, cx| ServerHost {
+            url: cx
+                .new(|cx| TextInput::new_settings_field("URL", "https://example.test", false, cx)),
+            model: cx.new(|cx| TextInput::new_settings_field("Model", "example-model", false, cx)),
+        });
+        let width = px(300.);
+        cx.simulate_resize(gpui::size(width, px(900.)));
+        cx.run_until_parked();
+        for id in [
+            "translation-server-url-field",
+            "translation-server-model-field",
+        ] {
+            let bounds = cx.debug_bounds(id).unwrap();
+            assert!(bounds.right() <= width, "{id} ends at {:?}", bounds.right());
+        }
+    }
 }

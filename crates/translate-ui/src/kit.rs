@@ -145,20 +145,51 @@ pub fn field_item<V: 'static>(
     description: impl Into<SharedString>,
     build: impl Fn(&mut V, &mut Window, &mut Context<V>) -> AnyElement + 'static,
 ) -> SettingItem {
+    row(this, title, description, build, false)
+}
+
+/// Like [`field_item`], but with the control under the name and as wide as
+/// the window leaves it: a text field of a fixed width gives way when the
+/// window is narrower than that, instead of running out of it.
+pub fn wide_field_item<V: 'static>(
+    this: &WeakEntity<V>,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    build: impl Fn(&mut V, &mut Window, &mut Context<V>) -> AnyElement + 'static,
+) -> SettingItem {
+    row(this, title, description, build, true)
+}
+
+fn row<V: 'static>(
+    this: &WeakEntity<V>,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    build: impl Fn(&mut V, &mut Window, &mut Context<V>) -> AnyElement + 'static,
+    wide: bool,
+) -> SettingItem {
     let this = this.clone();
     let (title, description) = (title.into(), description.into());
-    SettingItem::new(
+    let item = SettingItem::new(
         title,
         SettingField::render(move |_, window, cx| {
-            // The Kit's field box may shrink; a long description would
-            // squeeze the control, so it keeps its own width.
             let control = this
                 .update(cx, |this, cx| build(this, window, cx))
                 .unwrap_or_else(|_| div().into_any_element());
-            div().flex_none().child(control).into_any_element()
+            if wide {
+                div().w_full().child(control).into_any_element()
+            } else {
+                // The Kit's field box may shrink; a long description would
+                // squeeze the control, so it keeps its own width.
+                div().flex_none().child(control).into_any_element()
+            }
         }),
     )
-    .description(description)
+    .description(description);
+    if wide {
+        item.layout(Axis::Vertical)
+    } else {
+        item
+    }
 }
 
 /// A Kit row that is drawn whole by `build` (no name of its own).
@@ -247,16 +278,18 @@ pub fn server_items<V: 'static>(this: &WeakEntity<V>, rows: ServerRows<V>) -> Ve
             input,
         } = field;
         let selector = format!("translation-server-{id}-field");
-        field_item(this, label, hint, move |_, _, _| {
+        wide_field_item(this, label, hint, move |_, _, _| {
             let selector = selector.clone();
             div()
                 .id(selector.clone())
                 .debug_selector(move || selector.clone())
                 .w(field_width)
+                .max_w_full()
                 .child(input.clone())
                 .into_any_element()
         })
     };
+    let terms = server_search_terms(&url, &model);
     let status = element_item(this, move |this, window, cx| {
         let ServerState { settings, warning } = state(this, cx);
         let theme = cx.theme();
@@ -278,8 +311,19 @@ pub fn server_items<V: 'static>(this: &WeakEntity<V>, rows: ServerRows<V>) -> Ve
             .child(div().text_color(muted).child(key_status))
             .child(controls)
             .into_any_element()
-    });
+    })
+    .keywords(terms);
     vec![field(url), field(model), status]
+}
+
+/// What a search for the address or the model of the external server finds
+/// the rest of its rows by. The Kit drops a row without keywords while
+/// searching, so what is edited there stays together with what it does.
+pub fn server_search_terms(url: &ServerField, model: &ServerField) -> Vec<SharedString> {
+    [url, model]
+        .into_iter()
+        .flat_map(|field| [field.label.clone(), field.hint.clone()])
+        .collect()
 }
 
 /// A page of groups. Every group after the first gets a line above it, in the
@@ -342,7 +386,7 @@ pub fn key_controls(controls: KeyControls, cx: &App) -> AnyElement {
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .child(div().w(width).child(input))
+                .child(div().w(width).max_w_full().child(input))
                 .child(button(
                     "translation-server-key-save".into(),
                     save,
