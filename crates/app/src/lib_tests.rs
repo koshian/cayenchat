@@ -883,7 +883,7 @@ fn syncing_networks_adds_renames_reorders_and_removes() {
         NetworkConfig {
             id: NetworkId(1),
             name: "renamed.example".into(),
-            channels: vec!["#ignored-for-existing".into()],
+            channels: vec!["#added-to-existing".into()],
             name_rule: TILDE,
         },
     ]);
@@ -904,14 +904,17 @@ fn syncing_networks_adds_renames_reorders_and_removes() {
     assert!(state.status(NetworkId(2)).is_none());
     // The selected server disappeared; the first remaining one is shown.
     assert_eq!(state.selection(), Selection::Server(NetworkId(3)));
-    // A new network shows its configured channels; an existing one keeps
-    // its conversations, in network order.
+    // A new network shows its configured channels; an existing one keeps its
+    // conversations and gains a row for a configured name it had none for.
     let names: Vec<_> = state
         .conversations()
         .iter()
         .map(|c| (c.network.0, c.name.as_str()))
         .collect();
-    assert_eq!(names, [(3, "#new"), (1, "#a"), (1, "#b")]);
+    assert_eq!(
+        names,
+        [(3, "#new"), (1, "#a"), (1, "#b"), (1, "#added-to-existing")]
+    );
     // Messages for the removed network are ignored.
     state.append_channel_message(
         NetworkId(2),

@@ -5290,3 +5290,33 @@ fn quit_request_from_the_platform_flushes_deferred_work(cx: &mut TestAppContext)
     assert!(!cx.simulate_platform_quit_request());
     assert!(ran.get(), "deferred work runs without another update");
 }
+
+/// A channel added to the auto-join list of a server already shown gets its
+/// row, and the ID it was given, before any JOIN: the JOIN keeps that ID.
+#[gpui::test]
+fn a_reloaded_auto_join_name_keeps_its_id_through_the_join(cx: &mut TestAppContext) {
+    crate::support::install_test_globals(cx);
+    let settings = crate::settings_with_channels("#a");
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+    let network = NetworkId(1);
+    chat.update(cx, |chat, cx| {
+        let mut next = settings.clone();
+        next.servers[0].channels = "#a,#late".into();
+        chat.apply_servers(next.clone(), cx);
+        let late = chat.state.channel_id(network, "#late").expect("a row");
+        // The same list again adds nothing.
+        chat.apply_servers(next, cx);
+        assert_eq!(chat.state.channel_id(network, "#late"), Some(late));
+        chat.handle_event(
+            network,
+            cayenchat_irc_core::Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
+                channel: "#late".into(),
+            }),
+            cx,
+        );
+        assert_eq!(chat.state.channel_id(network, "#late"), Some(late));
+        assert!(chat.state.is_active_channel(late));
+    });
+}

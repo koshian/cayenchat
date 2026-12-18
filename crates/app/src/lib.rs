@@ -434,10 +434,13 @@ impl AppState {
         self.sort_conversations();
         for config in added {
             self.name_rules.insert(config.id, config.name_rule);
-            for (network, name, id) in channel_ids {
-                if *network == config.id {
-                    self.ensure_channel_with_id(*network, name, *id);
-                }
+        }
+        // Every configured name the host numbered gets its row, on an existing
+        // network too, so it keeps that ID until a JOIN. Rows that cannot be
+        // made (the limit) are forgotten by the host.
+        for (network, name, id) in channel_ids {
+            if self.networks.iter().any(|known| known.id == *network) {
+                self.ensure_channel_with_id(*network, name, *id);
             }
         }
         self.repair_selection();
