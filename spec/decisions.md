@@ -6703,8 +6703,9 @@ uses. Everything else is each product's own. Decided:
   (`VaultBackend::reload`), not from the copy read at the first look; lookups
   still read once. Cost: a write asks the store once more, and waits for a
   write of the other program, which on macOS may wait for the user to answer
-  a Keychain prompt. A lock file that cannot be made leaves the write as it
-  was, without the lock. `storage/tests/two_programs.rs` runs six processes
+  a Keychain prompt. A lock that cannot be taken refuses the write
+  (an error, nothing is overwritten); a lookup then keeps an old entry where
+  it is for a later try. `storage/tests/two_programs.rs` runs six processes
   that write at the same moment over one file.
 - **Copy twice: which window opens.** One copy opens one window, and the text
   goes only to the product whose switch allowed it. The helper
@@ -6720,16 +6721,18 @@ uses. Everything else is each product's own. Decided:
   they share a lock file (`copy-helper.lock`, `copy_helper::take_the_watch`);
   the one holding it watches, and the others wait and the first takes over
   when the holder's product quits (the lock goes with the process, also when
-  killed). With both running and both switches on, the product started first
-  gets the copies, and the other's switch has no effect until it quits; the
+  killed). A helper that cannot open or lock the file does not watch and
+  exits with an error, as it cannot tell whether another one does. With both running and both switches on, the product whose helper took the lock first
+  (not necessarily the one started first) gets the copies, and the other's switch has no effect until it quits; the
   settings' texts say so. Reason: two watchers would send one copy to both.
   Cost, accepted: a helper waiting for the watch is a process that does
   nothing; a hotkey (`--key`) is also under the one watch.
-- **A model the other product downloaded.** Each product reads the model
-  directory at its start and when its own settings change it. A request for a
-  window that would be refused for a model it lacks looks at the directory
-  once more first, and goes on when the model is there now (only then;
-  `translate_ipc` and Cayenslate's `answer_panel_job`). Nothing is scanned per
+- **A model the other product downloaded or deleted.** Each product reads the
+  model directory at its start and when its own settings change it. A panel
+  request for a local model checks that model's file first (one stat per
+  request) and, when it differs from the cache, reads the directory again, so
+  it goes on or is refused by what is there now, in both directions
+  (`translate_ipc` and Cayenslate's `answer_panel_job`). Nothing is scanned per
   frame.
 - **Ending, updating, removing.** Closing one product ends only its own
   processes (the daemon exits idle by itself, D125); the other's window,

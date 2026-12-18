@@ -176,10 +176,16 @@ impl Cayenslate {
         // error, never another model in its place (#1189).
         let model = request.model.unwrap_or_else(|| self.panel_model(cx));
         // A model the other product (CayenChat shares the directory, D129)
-        // downloaded since the last look is there now: look again before
-        // refusing, only for a request that would be refused.
-        if !self.model_usable(model) && !self.server_active() && models_on_disk().contains(&model) {
-            self.refresh_models(cx);
+        // downloaded or deleted since the last look: look again when the
+        // disk and the cache disagree about the requested one, before the
+        // request is accepted or refused.
+        if !self.server_active() {
+            let there = models_on_disk().contains(&model);
+            if self.model_installed(model) && !there {
+                self.model_lost(model, cx);
+            } else if !self.model_installed(model) && there {
+                self.refresh_models(cx);
+            }
         }
         if !self.model_usable(model) {
             let reason = if self.server_active() {

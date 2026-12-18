@@ -374,6 +374,7 @@ impl Translations {
     pub(crate) fn force_ready(&mut self) {
         self.enabled = true;
         self.installed = ModelId::ALL.into_iter().collect();
+        TEST_MODELS.with_borrow_mut(|models| *models = self.installed.clone());
     }
 
     pub(crate) fn target(&self) -> Language {
@@ -398,6 +399,7 @@ impl Translations {
     /// model that losing one causes.
     #[cfg(test)]
     pub(crate) fn force_installed(&mut self, installed: HashSet<ModelId>) {
+        TEST_MODELS.with_borrow_mut(|models| *models = installed.clone());
         self.installed = installed;
     }
 

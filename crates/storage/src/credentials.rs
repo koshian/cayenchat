@@ -573,25 +573,27 @@ pub struct VaultBackend {
 /// write deletes the earlier. It is a lock on a file of its own beside the
 /// credentials, released when dropped or when the process ends, so a program
 /// that dies holding it blocks no one. When the file cannot be locked the
-/// write goes on without it, as before.
+/// write is refused, so nothing is overwritten without it. With no path
+/// there is nothing to lock (a vault without a file of its own).
 struct ProgramsLock(#[allow(dead_code)] Option<fs::File>);
 
 impl ProgramsLock {
-    fn take(path: Option<&Path>) -> Self {
-        let file = path.and_then(|path| {
-            if let Some(directory) = path.parent() {
-                let _ = crate::private_file::create_dir(directory);
-            }
-            let file = fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(path)
-                .ok()?;
-            file.lock().ok()?;
-            Some(file)
-        });
-        Self(file)
+    fn take(path: Option<&Path>) -> Result<Self, CredentialError> {
+        let Some(path) = path else {
+            return Ok(Self(None));
+        };
+        let io = |error: std::io::Error| CredentialError::Io(error.kind().to_string());
+        if let Some(directory) = path.parent() {
+            let _ = crate::private_file::create_dir(directory);
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .map_err(io)?;
+        file.lock().map_err(io)?;
+        Ok(Self(Some(file)))
     }
 }
 
@@ -697,11 +699,13 @@ impl CredentialBackend for VaultBackend {
             state.separate_checked.insert(name);
             return Ok(None);
         };
-        let _programs = ProgramsLock::take(self.lock_path.as_deref());
-        let mut secrets = self.reload(&mut state)?.clone();
-        secrets.insert(name.clone(), value.clone());
-        if self.store(&mut state, secrets).is_ok() {
-            self.clear_separate(&mut state, &name);
+        // Without the lock the old entry stays where it is, for a later try.
+        if let Ok(_programs) = ProgramsLock::take(self.lock_path.as_deref()) {
+            let mut secrets = self.reload(&mut state)?.clone();
+            secrets.insert(name.clone(), value.clone());
+            if self.store(&mut state, secrets).is_ok() {
+                self.clear_separate(&mut state, &name);
+            }
         }
         Ok(Some(Secret::new(value)))
     }
@@ -709,7 +713,7 @@ impl CredentialBackend for VaultBackend {
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
         let name = key.name();
         let mut state = self.lock();
-        let _programs = ProgramsLock::take(self.lock_path.as_deref());
+        let _programs = ProgramsLock::take(self.lock_path.as_deref())?;
         let secrets = self.reload(&mut state)?;
         if secrets.get(&name).map(String::as_str) != Some(value.expose()) {
             let mut secrets = secrets.clone();
@@ -723,7 +727,7 @@ impl CredentialBackend for VaultBackend {
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
         let name = key.name();
         let mut state = self.lock();
-        let _programs = ProgramsLock::take(self.lock_path.as_deref());
+        let _programs = ProgramsLock::take(self.lock_path.as_deref())?;
         let secrets = self.reload(&mut state)?;
         if secrets.contains_key(&name) {
             let mut secrets = secrets.clone();
@@ -873,7 +877,7 @@ impl CredentialBackend for LocalFileBackend {
 
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _programs = ProgramsLock::take(Some(&lock_file_beside(&self.path)));
+        let _programs = ProgramsLock::take(Some(&lock_file_beside(&self.path)))?;
         let mut secrets = self.read()?;
         secrets.insert(key.name(), value.expose().to_owned());
         self.write(secrets)
@@ -881,7 +885,7 @@ impl CredentialBackend for LocalFileBackend {
 
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _programs = ProgramsLock::take(Some(&lock_file_beside(&self.path)));
+        let _programs = ProgramsLock::take(Some(&lock_file_beside(&self.path)))?;
         let mut secrets = self.read()?;
         if secrets.remove(&key.name()).is_some() {
             self.write(secrets)?;
@@ -1211,6 +1215,20 @@ mod tests {
             .collect();
         names.sort();
         assert_eq!(names, ["credentials.json", "credentials.lock"]);
+    }
+
+    #[test]
+    fn local_file_write_is_refused_when_the_programs_lock_is_unavailable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("credentials.json");
+        fs::write(&path, r#"{"irc":"keep"}"#).unwrap();
+        // A directory where the lock file belongs cannot be locked.
+        fs::create_dir(lock_file_beside(&path)).unwrap();
+        let backend = LocalFileBackend::new(path.clone());
+        let key = SecretKey::server_password("x");
+        assert!(backend.set(&key, &Secret::new("v".to_owned())).is_err());
+        assert!(backend.delete(&key).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"irc":"keep"}"#);
     }
 
     #[test]

@@ -204,9 +204,10 @@ const TAKEOVER_POLL: Duration = Duration::from_secs(2);
 /// allow (never to the other product, which may send text to a server of its
 /// own). The others wait here, and the first of them takes over when the
 /// holder goes: the lock is the operating system's, so it is released also
-/// when the holder is killed. When the file cannot be locked, this helper
-/// watches without it, as a lone one would.
-pub(crate) fn take_the_watch(path: &Path, poll: Duration) -> Option<File> {
+/// when the holder is killed. When the file cannot be locked at all, there
+/// is no telling whether another helper watches, so this one does not (the
+/// error is the caller's to report).
+pub(crate) fn take_the_watch(path: &Path, poll: Duration) -> std::io::Result<File> {
     if let Some(directory) = path.parent() {
         let _ = std::fs::create_dir_all(directory);
     }
@@ -214,13 +215,12 @@ pub(crate) fn take_the_watch(path: &Path, poll: Duration) -> Option<File> {
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path)
-        .ok()?;
+        .open(path)?;
     loop {
         match file.try_lock() {
-            Ok(()) => return Some(file),
+            Ok(()) => return Ok(file),
             Err(TryLockError::WouldBlock) => std::thread::sleep(poll),
-            Err(TryLockError::Error(_)) => return None,
+            Err(TryLockError::Error(error)) => return Err(error),
         }
     }
 }
@@ -293,7 +293,13 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
         std::process::exit(0);
     });
     // Only now: a helper that waits for the watch ends with its app too.
-    let _watch = take_the_watch(&lock, TAKEOVER_POLL);
+    let _watch = match take_the_watch(&lock, TAKEOVER_POLL) {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("copy-helper: the watch cannot be locked: {error}");
+            return 1;
+        }
+    };
     let source: Result<Box<dyn Source>, String> = match &key {
         Some(key) => platform::hotkey_source(key).map(|source| Box::new(source) as _),
         None => platform::source().map(|source| Box::new(source) as _),
