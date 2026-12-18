@@ -1047,19 +1047,17 @@ impl AppState {
             if conversation.network != network || !conversation.is_private() {
                 return None;
             }
-            if let Some(position) = self.conversation_position(id)
-                && (self.conversations[position].name != name
-                    || self.conversations[position].kind
-                        != (ConversationKind::Private {
-                            peer_key: peer_key.to_owned(),
-                        }))
-            {
-                let conversation = self.changed_conversation(position);
-                conversation.kind = ConversationKind::Private {
-                    peer_key: peer_key.to_owned(),
-                };
-                conversation.name = name.to_owned();
-                self.publish_conversation(id);
+            if let Some(position) = self.conversation_position(id) {
+                let conversation = &mut self.conversations[position];
+                if set_private_identity(
+                    &mut conversation.kind,
+                    &mut conversation.name,
+                    peer_key,
+                    name,
+                ) {
+                    self.changed_conversation(position);
+                    self.publish_conversation(id);
+                }
             }
             return Some(id);
         }
@@ -1111,10 +1109,12 @@ impl AppState {
         }
         let position = self.conversation_position(id)?;
         let conversation = self.changed_conversation(position);
-        conversation.kind = ConversationKind::Private {
-            peer_key: to_key.to_owned(),
-        };
-        conversation.name = to_name.to_owned();
+        set_private_identity(
+            &mut conversation.kind,
+            &mut conversation.name,
+            to_key,
+            to_name,
+        );
         self.publish_conversation(id);
         Some(id)
     }
@@ -1138,8 +1138,12 @@ impl AppState {
         }
         let to_key = self.name_rule(network).fold(to_name);
         let conversation = self.changed_conversation(position);
-        conversation.kind = ConversationKind::Private { peer_key: to_key };
-        conversation.name = to_name.to_owned();
+        set_private_identity(
+            &mut conversation.kind,
+            &mut conversation.name,
+            &to_key,
+            to_name,
+        );
         self.publish_conversation(id);
         true
     }
@@ -1566,7 +1570,7 @@ impl AppState {
         if let Some(id) = self.channel_id(network, name)
             && let Some(channel) = self.conversation_mut(id)
         {
-            channel.topic = display::neutralize_bidi(topic).into_owned();
+            set_shown_topic(&mut channel.topic, topic);
             self.publish_conversation(id);
         }
     }
@@ -1575,7 +1579,7 @@ impl AppState {
         if self.channel_is(network, id)
             && let Some(channel) = self.conversation_mut(id)
         {
-            channel.topic = display::neutralize_bidi(topic).into_owned();
+            set_shown_topic(&mut channel.topic, topic);
             self.publish_conversation(id);
         }
     }
@@ -2899,6 +2903,33 @@ pub(crate) fn replace_lines(
 pub(crate) fn drop_lines_before(messages: &mut Vec<Message>, before: u64) {
     let cut = messages.partition_point(|line| line.sequence < before);
     messages.drain(..cut);
+}
+
+/// Sets the displayed identity of a private conversation: the folded peer key
+/// and the name as shown. Whether it changed. Resolving collisions and
+/// choosing the key stay with the caller; the state and every subscriber's
+/// copy apply the decided values with this one rule.
+pub(crate) fn set_private_identity(
+    kind: &mut ConversationKind,
+    name: &mut String,
+    peer_key: &str,
+    shown: &str,
+) -> bool {
+    let wanted = ConversationKind::Private {
+        peer_key: peer_key.to_owned(),
+    };
+    if *kind == wanted && name == shown {
+        return false;
+    }
+    *kind = wanted;
+    shown.clone_into(name);
+    true
+}
+
+/// Sets a conversation's topic as shown (bidirectional controls neutralized;
+/// empty clears it), for the state and subscribers alike.
+pub(crate) fn set_shown_topic(topic: &mut String, new: &str) {
+    *topic = display::neutralize_bidi(new).into_owned();
 }
 
 /// Name rules for tests, shaped like the ones the IRC adapter passes.

@@ -34,7 +34,7 @@ use cayenchat_model::{
     Conversation, ConversationId, ConversationKind, Member, MemberChange, Message, NetworkId,
 };
 
-use crate::{ConnectionStatus, apply_member_change};
+use crate::{ConnectionStatus, apply_member_change, set_private_identity, set_shown_topic};
 
 /// Subscriptions open at once.
 pub const MAX_SUBSCRIPTIONS: usize = 8;
@@ -65,9 +65,9 @@ pub struct Scope {
     pub detail: Vec<ConversationId>,
     /// Newest lines per detail conversation (at most [`MAX_SYNC_LINES`]).
     pub lines: usize,
-    /// Where a previous replica's lines of each conversation ended: its last
-    /// line, else the last line it was told it left out, else 0 (it held a
-    /// conversation that had no lines). The host compares these cursors with
+    /// Where a previous replica's lines of each conversation ended: the later
+    /// of its last held line and the last line it was told it left out, else 0
+    /// (it held a conversation that had no lines). The host compares these cursors with
     /// its retained logs during resync ([`Replica::resume_points`]).
     pub resume_after: HashMap<ConversationId, u64>,
 }
@@ -636,7 +636,26 @@ impl Held {
                 }
                 self.conversations
                     .entry(info.id)
-                    .and_modify(|held| held.info = info.clone())
+                    .and_modify(|held| {
+                        let held = &mut held.info;
+                        match &info.kind {
+                            ConversationKind::Private { peer_key } => {
+                                set_private_identity(
+                                    &mut held.kind,
+                                    &mut held.name,
+                                    peer_key,
+                                    &info.name,
+                                );
+                            }
+                            _ => {
+                                held.kind = info.kind.clone();
+                                held.name.clone_from(&info.name);
+                            }
+                        }
+                        set_shown_topic(&mut held.topic, &info.topic);
+                        held.joined = info.joined;
+                        held.mode_label.clone_from(&info.mode_label);
+                    })
                     .or_insert(Followed {
                         info,
                         members: None,
@@ -1361,6 +1380,34 @@ mod tests {
             keys(second_replica.lines(CHANNEL).unwrap()),
             keys(host_lines)
         );
+    }
+
+    #[test]
+    fn a_replica_follows_renames_and_topics_with_the_states_rules() {
+        let mut state = state();
+        state.set_status(NETWORK, ConnectionStatus::Online);
+        state.joined_channel(NETWORK, "#room");
+        let private = ConversationId(77);
+        state
+            .private_conversation_with_id(NETWORK, "bob", "Bob", private)
+            .unwrap();
+        let subscription = state.subscribe(&Scope::default()).unwrap();
+        let mut replica = Replica::default();
+        drain(&mut state, subscription, &mut replica);
+
+        state.rename_private_id(NETWORK, private, "Robert");
+        state.set_topic(NETWORK, "#room", "a\u{202e}topic");
+        drain(&mut state, subscription, &mut replica);
+
+        for info in [CHANNEL, private] {
+            let host = state.conversation(info).unwrap();
+            let held = replica.conversation(info).unwrap();
+            assert_eq!(
+                (&held.kind, &held.name, &held.topic),
+                (&host.kind, &host.name, &host.topic)
+            );
+        }
+        assert_eq!(replica.conversation(private).unwrap().name, "Robert");
     }
 
     #[test]

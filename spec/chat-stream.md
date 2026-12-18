@@ -212,8 +212,11 @@ ID を使う。どの場合も別のネットワークの同名会話には影�
 
 公開値を変える規則は一つずつ関数にし、`AppState` の実経路と `Replica` が同じ関数を
 呼ぶ。メンバー一覧は `apply_member_change`、保持中の発言の置換・挿入・古い行の削除は
-`replace_lines` と `drop_lines_before` である。会話・ネットワークの値は丸ごと置き換える
-ので、更新規則は持たず、組み立ては `AppState` の一か所で行う。
+`replace_lines` と `drop_lines_before` である。会話の個人会話の名前・相手のキーは
+`set_private_identity`、トピックは `set_shown_topic` が決め、`AppState` の更新と
+`Replica` の `Value::Conversation` の適用がどちらも呼ぶ。名前の衝突解決、参加可否、
+保存・通知はホストに残す。ネットワークの値は丸ごと置き換え、組み立ては `AppState`
+の一か所で行う。
 
 同期全体の公開値は一購読あたり 8 MiB、会話は 2,000 件、
 詳細対象は 16 会話、各会話の同期履歴は最大 500 行とする。ネットワークと会話を含む
