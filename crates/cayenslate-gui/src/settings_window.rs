@@ -34,7 +34,11 @@ pub struct SettingsView {
     server_model: Entity<TextInput>,
     key: Entity<TextInput>,
     feedback: Option<String>,
+    /// The window's own focus, so Tab has somewhere to start from.
+    focus: FocusHandle,
 }
+
+gpui::actions!(cayenslate_settings, [FocusNext, FocusPrevious]);
 
 impl Drop for SettingsView {
     /// Closing the settings window stops the downloads: nothing would apply
@@ -100,8 +104,12 @@ fn button(
     theme: &UiTheme,
 ) -> Stateful<Div> {
     let hover = theme.hover;
+    let focus_border = theme.text;
     div()
         .id(id)
+        // A tab stop: Tab and Shift+Tab reach it, Enter or Space presses it.
+        .tab_index(0)
+        .focus(move |style| style.border_color(focus_border))
         .px_2()
         .py_1()
         .border_1()
@@ -126,7 +134,9 @@ fn model_button(
 }
 
 impl SettingsView {
-    pub fn new(app: WeakEntity<Cayenslate>, cx: &mut Context<Self>) -> Self {
+    pub fn new(app: WeakEntity<Cayenslate>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         let (settings, installed) = app
             .read_with(cx, |app, _| (app.settings.clone(), app.installed().clone()))
             .unwrap_or_default();
@@ -138,7 +148,7 @@ impl SettingsView {
         });
         let i18n = Text::new();
         let field = |placeholder: &str, value: &str, secret: bool, cx: &mut Context<Self>| {
-            cx.new(|cx| TextInput::new_field(placeholder, value, secret, cx))
+            cx.new(|cx| TextInput::new_settings_field(placeholder, value, secret, cx))
         };
         Self {
             entries,
@@ -162,6 +172,7 @@ impl SettingsView {
                 cx,
             ),
             feedback: None,
+            focus,
             app,
         }
     }
@@ -937,6 +948,10 @@ impl Render for SettingsView {
         }
         div()
             .id("cayenslate-settings")
+            .key_context("CayenslateSettings")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
             .size_full()
             .bg(theme.window)
             .text_color(theme.text)
