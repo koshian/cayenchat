@@ -10045,3 +10045,60 @@ fn history_lines_do_not_change_current_accounts_or_avatars() {
         .count();
     assert_eq!(renamed, 1);
 }
+
+#[test]
+fn history_nick_and_quit_keep_their_activity_without_changing_who_is_here() {
+    let (port, server) = spawn_fake_server(Duration::from_secs(5), move |io| {
+        let FakeServerIo {
+            mut socket,
+            reader: mut lines,
+        } = io;
+        register_with(&mut socket, &mut lines, "batch", "CHANTYPES=#");
+        // History renames us and bob, and bob quits; then the live KICK
+        // of "alice" only counts as ours if we are still alice.
+        socket
+            .write_all(
+                b":srv 353 alice = #test :alice bob\r\n\
+:srv 366 alice #test :End\r\n\
+:srv BATCH +H znc.in/playback #test\r\n\
+@batch=H :alice!u@h NICK oldalice\r\n\
+@batch=H :bob!u@h NICK bobby\r\n\
+@batch=H :bob!u@h QUIT :old\r\n\
+:srv BATCH -H\r\n\
+:bob!u@h KICK #test alice\r\n",
+            )
+            .unwrap();
+        let _ = read_client_line(&mut lines);
+    });
+    let options = Ircv3Options {
+        batch: true,
+        ..Ircv3Options::default()
+    };
+    let events = run_fixture(plain_config(port, options), |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Channel(crate::ChannelEvent::Parted { .. })))
+    });
+    server.join().unwrap();
+    let kinds: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Roster(crate::RosterEvent::ChannelActivity {
+                kind: ChannelActivityKind::NickChanged { to },
+                ..
+            }) => Some(format!("nick->{to}")),
+            Event::Roster(crate::RosterEvent::ChannelActivity {
+                kind: ChannelActivityKind::Quit { .. },
+                ..
+            }) => Some("quit".to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, ["nick->oldalice", "nick->bobby", "quit"]);
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        Event::Roster(
+            crate::RosterEvent::MemberRenamed { .. } | crate::RosterEvent::MemberLeft { .. }
+        ) | Event::Connection(crate::ConnectionEvent::NickChanged { .. })
+    )));
+}

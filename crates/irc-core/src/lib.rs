@@ -5679,22 +5679,36 @@ fn translate_message(
     };
     // A history line describes the past: it must not change who is here now
     // (the other trackers' deadlines and departures read this state).
-    let member_events = if replay.in_history_batch(&message) {
+    let in_history = replay.in_history_batch(&message);
+    let member_events = if in_history {
         Vec::new()
     } else {
         roster.apply(&message, isupport, is_own)
     };
     // The channels a QUIT or NICK changed: only those that listed the user.
-    let changed_channels: Vec<String> = member_events
-        .iter()
-        .filter_map(|event| match event {
-            Event::Roster(crate::RosterEvent::MemberLeft { channel, .. })
-            | Event::Roster(crate::RosterEvent::MemberRenamed { channel, .. }) => {
-                Some(channel.clone())
-            }
-            _ => None,
-        })
-        .collect();
+    // A history line changes nothing, so the channels come from a lookup.
+    let changed_channels: Vec<String> = if in_history {
+        match (&message.command, &actor) {
+            (IrcCommand::QUIT(_) | IrcCommand::NICK(_), Some(actor)) => roster
+                .presence
+                .channels_of(actor)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        }
+    } else {
+        member_events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Roster(crate::RosterEvent::MemberLeft { channel, .. })
+                | Event::Roster(crate::RosterEvent::MemberRenamed { channel, .. }) => {
+                    Some(channel.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
     let replayed = replay.replayed(&message);
     if let Some(private) =
         private_message(casemapping, &message, current_nick, replayed, server_time)
@@ -5731,6 +5745,8 @@ fn translate_message(
                 channel: channel.clone(),
             })]
         }
+        // A past rename of ours must not change who we are now.
+        IrcCommand::NICK(_) if own_source && in_history => Vec::new(),
         IrcCommand::NICK(nickname) if own_source => {
             vec![Event::Connection(crate::ConnectionEvent::NickChanged {
                 nickname: nickname.clone(),

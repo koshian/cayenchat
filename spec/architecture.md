@@ -1927,7 +1927,9 @@ that already recognized history, follows them:
   for the roster the other trackers read (who is in which channel): a
   history line does not change it, and a replayed own JOIN does not start
   account lookups, so deadlines and later live departures see the same
-  membership as the direct updates.
+  membership as the direct updates. A past rename of ours does not change
+  our current nickname. A past NICK or QUIT still shows as channel activity
+  (in the channels that list the user now), without changing the roster.
 - References are compared exactly (they are case-sensitive). irc-proto
   1.1.0 upper-cases every batch type (`BatchSubCommand::CUSTOM`, and
   `NETSPLIT`/`NETJOIN` are matched case-insensitively), so the raw type is
