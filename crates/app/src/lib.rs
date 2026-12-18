@@ -12,6 +12,7 @@ pub mod links;
 pub mod notifications;
 pub mod own_avatar;
 pub mod search;
+pub mod stream;
 pub mod timeline;
 pub mod views;
 
@@ -22,8 +23,8 @@ use std::{
 
 pub use activity::{ActivityChange, RoleChange};
 use cayenchat_model::{
-    Conversation, ConversationId, ConversationKind, Highlights, Links, Member, Message,
-    NativeMessageId, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display,
+    Conversation, ConversationId, ConversationKind, Highlights, Links, Member, MemberChange,
+    Message, NativeMessageId, Network, NetworkId, Provenance, TimeOfDay, Timestamp, display,
     names::NameRule,
 };
 pub use commands::Command;
@@ -199,6 +200,8 @@ pub struct AppState {
     /// What applying a network's events depends on besides its
     /// conversations (see [`events`]).
     sessions: HashMap<NetworkId, events::NetworkSession>,
+    /// Subscriptions to the shared values (see [`stream`]).
+    stream: stream::Hub,
 }
 
 /// Where a channel or private conversation moves within its group.
@@ -371,6 +374,7 @@ impl AppState {
             groups: Vec::new(),
             next_group_id: 0,
             sessions: HashMap::new(),
+            stream: stream::Hub::default(),
         };
         state.sync_networks_with_ids(&networks, &channel_ids);
         if let Some(first) = state.conversations.first() {
@@ -406,7 +410,7 @@ impl AppState {
             .filter(|config| !self.networks.iter().any(|network| network.id == config.id))
             .collect();
         let mut removed = Vec::new();
-        for id in removed_networks {
+        for id in removed_networks.iter().copied() {
             removed.extend(self.remove_conversations(id));
             self.statuses.remove(&id);
             self.server_messages.remove(&id);
@@ -431,14 +435,19 @@ impl AppState {
                 name: config.name.clone(),
             })
             .collect();
+        for id in removed_networks {
+            self.publish_network_removed(id);
+        }
         for config in networks {
             self.statuses
                 .entry(config.id)
                 .or_insert_with(|| ConnectionStatus::Disconnected("Not connected.".into()));
         }
+        self.publish_networks();
         self.sort_conversations();
         for config in added {
             self.name_rules.insert(config.id, config.name_rule);
+            self.publish_network_added(config.id);
         }
         // Every configured name the host numbered gets its row, on an existing
         // network too, so it keeps that ID until a JOIN. Rows that cannot be
@@ -487,19 +496,58 @@ impl AppState {
             .into_iter()
             .filter(|view| self.selected_network_in(*view).map(|n| n.id) == Some(network))
             .collect();
+        let requested: HashSet<_> = channels.iter().map(|(_, id)| *id).collect();
         let previous_names: HashMap<_, _> = self
             .conversations
             .iter()
             .filter(|conversation| conversation.network == network)
             .map(|conversation| (conversation.id, conversation.name.clone()))
             .collect();
-        let removed = self.remove_conversations(network);
+        let removed: Vec<_> = self
+            .conversations
+            .iter()
+            .filter(|conversation| {
+                conversation.network == network && !requested.contains(&conversation.id)
+            })
+            .map(|conversation| conversation.id)
+            .collect();
+        for id in removed.iter().copied() {
+            self.drop_conversation(id);
+        }
+        let retained: Vec<_> = self
+            .conversations
+            .iter()
+            .filter(|conversation| conversation.network == network)
+            .map(|conversation| conversation.id)
+            .collect();
+        for id in retained {
+            self.duplicates.remove(&id);
+            self.pending_history.remove(&id);
+            self.history_blocks.remove(&id);
+            self.remove_older_history(network, id);
+            self.resume_points.remove(&id);
+            self.active_channels.remove(&id);
+            // Its log is gone, so are the marks about that log.
+            self.forget_in_views(id, network);
+            if let Some(position) = self.conversation_position(id) {
+                let conversation = self.changed_conversation(position);
+                conversation.messages.clear();
+                conversation.members.clear();
+                conversation.topic.clear();
+                conversation.mode_label = None;
+                conversation.members_revision = conversation.members_revision.wrapping_add(1);
+            }
+            self.publish_conversation(id);
+            self.publish_members(id);
+            self.publish_empty_lines(id);
+        }
         self.server_messages.remove(&network);
         self.system_messages.retain(|(owner, _)| *owner != network);
         self.active_servers.remove(&network);
         // The logs that could show old avatars are gone.
         self.avatars.remove_network(network);
         self.statuses.insert(network, ConnectionStatus::Connecting);
+        self.publish_network(network);
         let mut first = None;
         for (channel, id) in channels {
             let id = self.ensure_channel_with_id(
@@ -525,6 +573,9 @@ impl AppState {
             .filter(|channel| channel.network == network)
             .map(|channel| channel.id)
             .collect();
+        for id in &removed {
+            self.publish_removed(*id);
+        }
         self.conversations
             .retain(|channel| channel.network != network);
         for id in &removed {
@@ -753,12 +804,18 @@ impl AppState {
 
     pub fn set_status(&mut self, id: NetworkId, status: ConnectionStatus) {
         if self.networks.iter().any(|network| network.id == id) {
+            if self.statuses.get(&id) == Some(&status) {
+                return;
+            }
+            let mut changed = Vec::new();
+            let mut members_cleared = Vec::new();
             if status == ConnectionStatus::Online {
                 self.active_servers.insert(id);
                 // Private conversations need no join: usable once registered.
                 for conversation in &self.conversations {
                     if conversation.network == id && conversation.is_private() {
                         self.active_channels.insert(conversation.id);
+                        changed.push(conversation.id);
                     }
                 }
             } else if matches!(status, ConnectionStatus::Disconnected(_)) {
@@ -775,17 +832,26 @@ impl AppState {
                     .filter(|channel| channel.network == id)
                 {
                     self.active_channels.remove(&channel.id);
+                    changed.push(channel.id);
                     // A reply can only come from the connection that ended.
                     self.pending_history.remove(&channel.id);
                     self.older_history.remove(&channel.id);
                     if !channel.members.is_empty() {
                         channel.members.clear();
                         channel.members_revision = channel.members_revision.wrapping_add(1);
+                        members_cleared.push(channel.id);
                     }
                     channel.mode_label = None;
                 }
             }
             self.statuses.insert(id, status);
+            self.publish_network(id);
+            for conversation in changed {
+                self.publish_conversation(conversation);
+            }
+            for conversation in members_cleared {
+                self.publish_members(conversation);
+            }
         }
     }
 
@@ -963,7 +1029,9 @@ impl AppState {
             return (existing.network == network && existing.kind == ConversationKind::Channel)
                 .then_some(id);
         }
-        self.add_conversation_with_id(network, ConversationKind::Channel, name, id)
+        let id = self.add_conversation_with_id(network, ConversationKind::Channel, name, id)?;
+        self.publish_conversation_added(id);
+        Some(id)
     }
 
     /// Ensures a private conversation identified by the backend exists.
@@ -979,18 +1047,17 @@ impl AppState {
             if conversation.network != network || !conversation.is_private() {
                 return None;
             }
-            if let Some(position) = self.conversation_position(id)
-                && (self.conversations[position].name != name
-                    || self.conversations[position].kind
-                        != (ConversationKind::Private {
-                            peer_key: peer_key.to_owned(),
-                        }))
-            {
-                let conversation = self.changed_conversation(position);
-                conversation.kind = ConversationKind::Private {
-                    peer_key: peer_key.to_owned(),
-                };
-                conversation.name = name.to_owned();
+            if let Some(position) = self.conversation_position(id) {
+                let conversation = &mut self.conversations[position];
+                if set_private_identity(
+                    &mut conversation.kind,
+                    &mut conversation.name,
+                    peer_key,
+                    name,
+                ) {
+                    self.changed_conversation(position);
+                    self.publish_conversation(id);
+                }
             }
             return Some(id);
         }
@@ -1014,6 +1081,7 @@ impl AppState {
         if self.status(network) == Some(&ConnectionStatus::Online) {
             self.active_channels.insert(id);
         }
+        self.publish_conversation_added(id);
         Some(id)
     }
 
@@ -1035,15 +1103,19 @@ impl AppState {
         {
             if let Some(position) = self.conversation_position(id) {
                 self.changed_conversation(position).name = to_name.to_owned();
+                self.publish_conversation(id);
             }
             return None;
         }
         let position = self.conversation_position(id)?;
         let conversation = self.changed_conversation(position);
-        conversation.kind = ConversationKind::Private {
-            peer_key: to_key.to_owned(),
-        };
-        conversation.name = to_name.to_owned();
+        set_private_identity(
+            &mut conversation.kind,
+            &mut conversation.name,
+            to_key,
+            to_name,
+        );
+        self.publish_conversation(id);
         Some(id)
     }
 
@@ -1066,8 +1138,13 @@ impl AppState {
         }
         let to_key = self.name_rule(network).fold(to_name);
         let conversation = self.changed_conversation(position);
-        conversation.kind = ConversationKind::Private { peer_key: to_key };
-        conversation.name = to_name.to_owned();
+        set_private_identity(
+            &mut conversation.kind,
+            &mut conversation.name,
+            &to_key,
+            to_name,
+        );
+        self.publish_conversation(id);
         true
     }
 
@@ -1103,6 +1180,7 @@ impl AppState {
             return false;
         };
         let network = self.conversations.remove(index).network;
+        self.publish_removed(id);
         self.duplicates.remove(&id);
         self.pending_history.remove(&id);
         self.history_blocks.remove(&id);
@@ -1188,7 +1266,9 @@ impl AppState {
         name: &str,
     ) -> Option<ConversationId> {
         let id = ConversationId(self.fixture_next_id);
-        self.add_conversation_with_id(network, kind, name, id)
+        let id = self.add_conversation_with_id(network, kind, name, id)?;
+        self.publish_conversation_added(id);
+        Some(id)
     }
 
     fn add_conversation_with_id(
@@ -1284,9 +1364,11 @@ impl AppState {
         }) {
             return false;
         }
-        self.active_channels.insert(id);
-        if let Some(channel) = self.conversation_mut(id) {
-            channel.mode_label = None;
+        if self.active_channels.insert(id) {
+            if let Some(channel) = self.conversation_mut(id) {
+                channel.mode_label = None;
+            }
+            self.publish_conversation(id);
         }
         true
     }
@@ -1312,6 +1394,7 @@ impl AppState {
             && let Some(channel) = self.conversation_mut(id)
         {
             channel.mode_label = Some(label.to_owned());
+            self.publish_conversation(id);
         }
     }
 
@@ -1350,12 +1433,18 @@ impl AppState {
         // and a channel left on purpose has nothing to recover.
         self.remove_older_history(network, id);
         self.resume_points.remove(&id);
+        let mut members_cleared = false;
         if let Some(channel) = self.conversation_mut(id) {
             if !channel.members.is_empty() {
                 channel.members.clear();
                 channel.members_revision = channel.members_revision.wrapping_add(1);
+                members_cleared = true;
             }
             channel.mode_label = None;
+        }
+        self.publish_conversation(id);
+        if members_cleared {
+            self.publish_members(id);
         }
         true
     }
@@ -1380,30 +1469,29 @@ impl AppState {
             if channel.members != members {
                 channel.members = members;
                 channel.members_revision = channel.members_revision.wrapping_add(1);
+                self.publish_members(id);
             }
         }
     }
 
     pub fn member_joined_for(&mut self, network: NetworkId, id: ConversationId, nickname: &str) {
-        self.change_members_for(network, id, |members| {
-            if member_position(members, nickname).is_none() {
-                insert_member(members, Member::plain(nickname));
-                true
-            } else {
-                false
-            }
-        });
+        self.change_members_for(
+            network,
+            id,
+            MemberChange::Joined {
+                nickname: nickname.to_owned(),
+            },
+        );
     }
 
     pub fn member_left_for(&mut self, network: NetworkId, id: ConversationId, nickname: &str) {
-        self.change_members_for(network, id, |members| {
-            if let Some(position) = member_position(members, nickname) {
-                members.remove(position);
-                true
-            } else {
-                false
-            }
-        });
+        self.change_members_for(
+            network,
+            id,
+            MemberChange::Left {
+                nickname: nickname.to_owned(),
+            },
+        );
     }
 
     pub fn member_renamed_for(
@@ -1413,47 +1501,32 @@ impl AppState {
         from: &str,
         to: &str,
     ) {
-        self.change_members_for(network, id, |members| {
-            if let Some(position) = member_position(members, from) {
-                let mut member = members.remove(position);
-                if let Some(stale) = member_position(members, to) {
-                    members.remove(stale);
-                }
-                to.clone_into(&mut member.nickname);
-                insert_member(members, member);
-                true
-            } else {
-                false
-            }
-        });
+        self.change_members_for(
+            network,
+            id,
+            MemberChange::Renamed {
+                from: from.to_owned(),
+                to: to.to_owned(),
+            },
+        );
     }
 
     pub fn member_role_for(&mut self, network: NetworkId, id: ConversationId, member: Member) {
-        self.change_members_for(network, id, |members| {
-            if let Some(position) = member_position(members, &member.nickname) {
-                if members[position] == member {
-                    return false;
-                }
-                members.remove(position);
-                insert_member(members, member);
-                true
-            } else {
-                false
-            }
-        });
+        self.change_members_for(network, id, MemberChange::Role(member));
     }
 
-    fn change_members_for(
-        &mut self,
-        network: NetworkId,
-        id: ConversationId,
-        change: impl FnOnce(&mut Vec<Member>) -> bool,
-    ) {
+    /// Applies `change` to the members of channel `id` and tells the
+    /// subscribers of the change that was made.
+    fn change_members_for(&mut self, network: NetworkId, id: ConversationId, change: MemberChange) {
         if self.channel_is(network, id)
             && let Some(channel) = self.conversation_mut(id)
-            && change(&mut channel.members)
+            && apply_member_change(&mut channel.members, &change)
         {
             channel.members_revision = channel.members_revision.wrapping_add(1);
+            self.stream.publish(stream::Change::Member {
+                conversation: id,
+                change,
+            });
         }
     }
 
@@ -1497,7 +1570,8 @@ impl AppState {
         if let Some(id) = self.channel_id(network, name)
             && let Some(channel) = self.conversation_mut(id)
         {
-            channel.topic = display::neutralize_bidi(topic).into_owned();
+            set_shown_topic(&mut channel.topic, topic);
+            self.publish_conversation(id);
         }
     }
 
@@ -1505,7 +1579,8 @@ impl AppState {
         if self.channel_is(network, id)
             && let Some(channel) = self.conversation_mut(id)
         {
-            channel.topic = display::neutralize_bidi(topic).into_owned();
+            set_shown_topic(&mut channel.topic, topic);
+            self.publish_conversation(id);
         }
     }
 
@@ -1679,13 +1754,17 @@ impl AppState {
         if confirmed.native_id.is_some() || confirmed.timestamp.is_some() {
             self.duplicates.entry(id).or_default().admit(&confirmed);
         }
+        self.publish_lines(id, sequence, sequence.saturating_add(1), false);
         true
     }
 
     /// Marks our message `sequence` of conversation `id` as not delivered.
     pub fn fail_message(&mut self, id: ConversationId, sequence: u64) {
-        if let Some((position, index)) = self.line_position(id, sequence) {
+        if let Some((position, index)) = self.line_position(id, sequence)
+            && !self.conversations[position].messages[index].delivery_failed
+        {
             self.changed_conversation(position).messages[index].delivery_failed = true;
+            self.publish_lines(id, sequence, sequence.saturating_add(1), false);
         }
     }
 
@@ -1732,7 +1811,10 @@ impl AppState {
             return false;
         }
         message.sequence = self.next_sequence();
-        if push_bounded(&mut self.changed_conversation(position).messages, message) {
+        let sequence = message.sequence;
+        let trimmed = push_bounded(&mut self.changed_conversation(position).messages, message);
+        self.publish_lines(id, sequence, sequence.saturating_add(1), trimmed);
+        if trimmed {
             self.prune_attention(id);
         }
         true
@@ -2071,8 +2153,7 @@ impl AppState {
     ) {
         let sequence = message.sequence;
         let messages = &mut self.changed_conversation(position).messages;
-        let at = messages.partition_point(|other| other.sequence < sequence);
-        messages.insert(at, message);
+        replace_lines(messages, sequence, sequence, [message]);
         let trimmed = trim_retained(messages);
         if attention {
             self.note_attention_at(id, sequence);
@@ -2080,6 +2161,7 @@ impl AppState {
         if trimmed {
             self.prune_attention(id);
         }
+        self.publish_lines(id, sequence, sequence.saturating_add(1), trimmed);
     }
 
     /// Puts the lines of a reply block (the sequences `first..end`) in
@@ -2098,9 +2180,7 @@ impl AppState {
         note: Option<Message>,
     ) -> usize {
         let messages = &mut self.conversations[position].messages;
-        let low = messages.partition_point(|message| message.sequence < first);
-        let high = messages.partition_point(|message| message.sequence < end);
-        let arrived: Vec<Message> = messages.drain(low..high).collect();
+        let arrived = replace_lines(messages, first, end, []);
         let order = server_time_order(arrived.iter().map(|message| message.timestamp));
         let shift = usize::from(note.is_some());
         let reordered = shift == 1 || order.iter().enumerate().any(|(at, &from)| at != from);
@@ -2141,9 +2221,12 @@ impl AppState {
             }
             self.changed_conversation(position);
         }
-        self.conversations[position]
-            .messages
-            .splice(low..low, block);
+        replace_lines(
+            &mut self.conversations[position].messages,
+            first,
+            first,
+            block,
+        );
         added
     }
 
@@ -2357,6 +2440,7 @@ impl AppState {
         {
             let end = block.start + HISTORY_RESERVE as u64;
             added = self.settle_block(id, position, block.start, end, None);
+            self.publish_lines(id, block.start, end, false);
         }
         if beginning || added == 0 {
             self.older_history.insert(
@@ -2667,6 +2751,47 @@ fn member_position(members: &[Member], nickname: &str) -> Option<usize> {
     search(false).or_else(|_| search(true)).ok()
 }
 
+/// Applies one change to a sorted member list. Whether the list changed.
+/// The state and every subscriber's copy use this one rule.
+pub(crate) fn apply_member_change(members: &mut Vec<Member>, change: &MemberChange) -> bool {
+    match change {
+        MemberChange::Joined { nickname } => {
+            if member_position(members, nickname).is_some() {
+                return false;
+            }
+            insert_member(members, Member::plain(nickname.as_str()));
+        }
+        MemberChange::Left { nickname } => {
+            let Some(position) = member_position(members, nickname) else {
+                return false;
+            };
+            members.remove(position);
+        }
+        MemberChange::Renamed { from, to } => {
+            let Some(position) = member_position(members, from) else {
+                return false;
+            };
+            let mut member = members.remove(position);
+            if let Some(stale) = member_position(members, to) {
+                members.remove(stale);
+            }
+            to.clone_into(&mut member.nickname);
+            insert_member(members, member);
+        }
+        MemberChange::Role(member) => {
+            let Some(position) = member_position(members, &member.nickname) else {
+                return false;
+            };
+            if members[position] == *member {
+                return false;
+            }
+            members.remove(position);
+            insert_member(members, member.clone());
+        }
+    }
+    true
+}
+
 fn insert_member(members: &mut Vec<Member>, entry: Member) {
     let (plain, lower, nickname) = member_key(&entry);
     let position = members.partition_point(|member| {
@@ -2741,17 +2866,70 @@ fn new_message(sender: String, text: String, line: Line, meta: MessageMeta) -> M
 
 /// Whether the log dropped old lines.
 fn push_bounded(messages: &mut Vec<Message>, message: Message) -> bool {
-    messages.push(message);
+    let sequence = message.sequence;
+    replace_lines(messages, sequence, sequence, [message]);
     trim_retained(messages)
 }
 
 /// Whether lines were dropped.
 fn trim_retained(messages: &mut Vec<Message>) -> bool {
-    let trimmed = messages.len() > MAX_RETAINED;
-    while messages.len() > MAX_RETAINED {
-        messages.drain(..1_000);
+    let Some(excess) = messages.len().checked_sub(MAX_RETAINED).filter(|n| *n > 0) else {
+        return false;
+    };
+    // The oldest lines go in blocks of 1,000, so a full log trims rarely.
+    let dropped = excess.div_ceil(1_000) * 1_000;
+    let before = messages[dropped.min(messages.len() - 1)].sequence;
+    drop_lines_before(messages, before);
+    true
+}
+
+/// Replaces the retained lines with sequence in `from..to` (none, for an
+/// insertion) by `lines`, which must be in sequence order, and returns the
+/// replaced ones. The state and every subscriber's copy of the log use this
+/// one rule (as [`apply_member_change`] is for members).
+pub(crate) fn replace_lines(
+    messages: &mut Vec<Message>,
+    from: u64,
+    to: u64,
+    lines: impl IntoIterator<Item = Message>,
+) -> Vec<Message> {
+    let low = messages.partition_point(|line| line.sequence < from);
+    let high = messages.partition_point(|line| line.sequence < to);
+    messages.splice(low..high, lines).collect()
+}
+
+/// Drops the retained lines with a sequence below `before`: the log's one
+/// way of forgetting its oldest lines, for the state and subscribers alike.
+pub(crate) fn drop_lines_before(messages: &mut Vec<Message>, before: u64) {
+    let cut = messages.partition_point(|line| line.sequence < before);
+    messages.drain(..cut);
+}
+
+/// Sets the displayed identity of a private conversation: the folded peer key
+/// and the name as shown. Whether it changed. Resolving collisions and
+/// choosing the key stay with the caller; the state and every subscriber's
+/// copy apply the decided values with this one rule.
+pub(crate) fn set_private_identity(
+    kind: &mut ConversationKind,
+    name: &mut String,
+    peer_key: &str,
+    shown: &str,
+) -> bool {
+    let wanted = ConversationKind::Private {
+        peer_key: peer_key.to_owned(),
+    };
+    if *kind == wanted && name == shown {
+        return false;
     }
-    trimmed
+    *kind = wanted;
+    shown.clone_into(name);
+    true
+}
+
+/// Sets a conversation's topic as shown (bidirectional controls neutralized;
+/// empty clears it), for the state and subscribers alike.
+pub(crate) fn set_shown_topic(topic: &mut String, new: &str) {
+    *topic = display::neutralize_bidi(new).into_owned();
 }
 
 /// Name rules for tests, shaped like the ones the IRC adapter passes.
