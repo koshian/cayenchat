@@ -5014,10 +5014,17 @@ the app (D098); the command and any helper only hand text over.
   `$XDG_RUNTIME_DIR` or the data directory, `/CayenChat/ipc/translate.sock`
   (the test build's directory in a test build; when that path would be longer
   than 100 bytes, which does not fit a socket address (`SUN_LEN`),
-  `/tmp/CayenChat-<uid>/translate.sock`, or `translate-test.sock` in a test
-  build so that the two stay apart, #1533, a directory held to the same owner
-  checks, #1196; the short name does not depend on the longer path, so test
-  builds with different long directories still share one, as on Windows), and
+  `/tmp/CayenChat-<uid>/translate-<hash>.sock`, or `translate-test.sock` in a
+  test build so that the two stay apart, #1533; the normal-build hash keeps
+  different long runtime paths apart. Before choosing the normal-build socket
+  name, the existing part of the runtime or data directory is resolved, so
+  symlinks and `.` spellings of one directory share a name; a not-yet-created
+  data directory resolves from its existing ancestor and keeps the same name
+  when created, including when a symlink points to it. A test build uses the
+  path spelling in `CAYENCHAT_TEST_DIR` directly, preserving distinct short
+  aliases; long test-build paths continue to use the shared test-only short
+  name.
+  The socket directory is held to the same owner checks, #1196), and
   `\\.\pipe\CayenChat-translate` on Windows, to which the transport appends
   `-<the user's SID>`. Never TCP, never the network.
 - **Owner only.** The socket's directory is made mode 0700 and must belong to
@@ -6601,3 +6608,66 @@ window state、attachment bytes、IRC parser / wire type を含めない。ネ�
 `spec/webui-wasm-research-2026-12-11.md` に記す。共有型の利用に projection は
 必須ではない。現行 GPUI pin では wasm renderer の成立を仮定せず、制約と未検証項目は
 `spec/webui-wasm-research-2026-12-11.md` に従う。
+
+## D126 — Cayenslate's own window and command (#1586, part of #1568)
+
+**Status:** Accepted; implemented for #1586 (part 2 of 4 of #1568). Packaging,
+versions and release workflows are #1588; coexistence rules (copy detection,
+settings isolation in depth) are #1587.
+
+Cayenslate is usable without installing or starting CayenChat. Two new crates
+sit on the shared boundary of #1585, next to `cayenslated`:
+
+- **`cayenslate`** (MPL-2.0): a library with the product's settings, the
+  translator they choose, and the `panel` call, and the executable
+  `cayenslate`, the command line. It is a program of its own, not a link to
+  an app: it reads `args[1..]`, so `translate_arguments` is not used. Options,
+  standard input/output, exit statuses and the language defaults (Japanese
+  into English) are those of `cayenchat-translate-cli`, so they are the
+  command D102 describes. It depends on `model`, `translate`, `translate-cli`
+  and `storage` (paths and the credential store); not on `irc-core`, `app`,
+  `upload`, `ui-common`, GPUI or `ui`.
+- **`cayenslate-gui`** (GPL-3.0-only): the translation window
+  (`translate-ui::panel` through a `PanelHost`), a settings window (the shared
+  model rows and server fields, the PLaMo license question before a download,
+  the device, the backend and the API key), and the socket `cayenslate --panel`
+  knocks on. It uses `model`, `translate`, `translate-ui`, `ui-common`,
+  `storage`, `cayenslate` and GPUI.
+
+What was decided:
+
+- **Settings are Cayenslate's own.** `Cayenslate/settings.json` in the
+  configuration directory (`cayenslate-settings.json` in a test build's
+  directory): the model, backend, device, languages of the command, the
+  external server and where its key is saved. CayenChat's `settings.json` is
+  never read or written by Cayenslate, and the other way round. A file that
+  cannot be read is an error for the command, and makes the window refuse to
+  save, so it is not replaced by the defaults unseen. There is no on/off
+  switch: the program exists to translate.
+- **Shared, not copied.** The daemon's destination and the model directory are
+  the same as CayenChat's (D125): one daemon, one copy of each model. A model
+  downloaded by one is used by the other. Which models a person downloads and
+  the licence consent are as in CayenChat (the consent is the file).
+- **Its own socket.** `cayenslate --panel` knocks on
+  `cayenslate/ipc/panel.sock` (`\\.\pipe\Cayenslate-panel` on Windows), never
+  on CayenChat's door. When nobody listens it starts `cayenslate-gui` from
+  beside itself and sends again for up to 15 seconds. The window answers
+  `panel` only (`translate` is refused: the command asks the daemon itself)
+  and keeps D102's 500 ms interval, size limits and owner-only endpoint. The
+  window's model for a text that names none is the open window's selection,
+  else the settings'.
+- **The API key** is kept in the credential store through
+  `storage::CredentialStore` under the same item as CayenChat's translation
+  server key, bound to its address by `storage::bind_translation_key` (moved
+  there from `ui`, so both use one rule). It never reaches the settings file.
+  Known limit: both products therefore share that one saved key; separating
+  it is part of #1587.
+- **Window.** Closing the last window ends the program; the settings open with
+  Ctrl+, (Cmd+, on macOS) and on their own at the first start, when there is
+  neither a model nor a server. The settings window uses the shared model rows
+  and server fields and the buttons of its own file rather than the Kit
+  (`gpui-component`) of CayenChat's settings window, which is part of `ui`;
+  moving the settings pages onto the Kit is left for later.
+- **Not done here.** No copy-twice helper (#1587), no packaging, no tags or
+  versions of its own (#1588), no About window, and no editor for the command's
+  default languages (they are in the settings file).

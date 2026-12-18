@@ -568,18 +568,10 @@ impl DeviceStatus {
 /// display gate, [`display::shown_line`]).
 const SHOWN_LIMIT: usize = 1000;
 
-/// What the credential store holds for the API key saved for `url`: the
-/// address and the key, so the key cannot be taken for another address,
-/// whatever the settings file says.
-pub(crate) fn bind_key(url: &str, key: &str) -> Secret {
-    Secret::new(format!("{url}\n{key}"))
-}
-
-/// The key in `secret` if it was saved for `url`.
-fn key_for<'a>(secret: &'a Secret, url: &str) -> Option<&'a str> {
-    let (saved_for, key) = secret.expose().split_once('\n')?;
-    (saved_for == url && !key.is_empty()).then_some(key)
-}
+// The binding of a saved API key to its address is shared with Cayenslate.
+pub(crate) use cayenchat_storage::{
+    bind_translation_key as bind_key, translation_key_for as key_for,
+};
 
 /// The translator of the backend the settings choose, for the app and
 /// `cayenslate` alike: `server`, or the shared daemon (D125) with the model

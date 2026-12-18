@@ -2875,16 +2875,104 @@ pub fn translation_ipc_path() -> Result<PathBuf, String> {
     #[cfg(not(windows))]
     {
         #[cfg(feature = "test-build")]
-        let path = test_build_directory()?.join("ipc").join("translate.sock");
+        let base = test_build_directory()?;
+        #[cfg(not(feature = "test-build"))]
+        let base = {
+            dirs::runtime_dir()
+                .or_else(dirs::data_dir)
+                .ok_or("Could not find the user runtime or data directory.")?
+        };
+        translation_socket_path(base)
+    }
+}
+
+/// Where Cayenslate keeps its own settings (#1586): `<config
+/// directory>/Cayenslate/settings.json`, or `cayenslate-settings.json` in a
+/// test build's directory. A file of its own, so that CayenChat's settings
+/// are neither read nor changed by it. Not created here.
+pub fn cayenslate_settings_path() -> Result<PathBuf, String> {
+    #[cfg(feature = "test-build")]
+    {
+        Ok(test_build_directory()?.join("cayenslate-settings.json"))
+    }
+    #[cfg(not(feature = "test-build"))]
+    {
+        let directory =
+            dirs::config_dir().ok_or("Could not find the user configuration directory.")?;
+        Ok(directory.join("Cayenslate").join("settings.json"))
+    }
+}
+
+/// Where the running Cayenslate window listens for `cayenslate --panel`
+/// (#1586): a socket (`<runtime directory>`, else `<data directory>`,
+/// `/cayenslate/ipc/panel.sock`; a test build's directory instead) or, on
+/// Windows, the named pipe prefix `\\.\pipe\Cayenslate-panel` (`-test` in a
+/// test build). It is not CayenChat's door (`translation_ipc_path`): each
+/// product has its own. Nothing is created here.
+pub fn cayenslate_ipc_path() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let suffix = if cfg!(feature = "test-build") {
+            "-test"
+        } else {
+            ""
+        };
+        Ok(PathBuf::from(format!(r"\\.\pipe\Cayenslate-panel{suffix}")))
+    }
+    #[cfg(not(windows))]
+    {
+        #[cfg(feature = "test-build")]
+        let path = test_build_directory()?.join("ipc").join("panel.sock");
         #[cfg(not(feature = "test-build"))]
         let path = {
             let base = dirs::runtime_dir()
                 .or_else(dirs::data_dir)
                 .ok_or("Could not find the user runtime or data directory.")?;
-            base.join("CayenChat").join("ipc").join("translate.sock")
+            base.join("cayenslate").join("ipc").join("panel.sock")
         };
-        Ok(short_socket_path(path))
+        Ok(short_panel_path(path))
     }
+}
+
+/// `path` when it fits a socket address, else a socket in a directory of the
+/// user's own under `/tmp` (see `short_socket_path`), `panel-test.sock` in a
+/// test build.
+#[cfg(not(windows))]
+fn short_panel_path(path: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    if path.as_os_str().as_bytes().len() <= MAX_SOCKET_PATH {
+        return path;
+    }
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let name = if cfg!(feature = "test-build") {
+        "panel-test.sock"
+    } else {
+        "panel.sock"
+    };
+    PathBuf::from(format!("/tmp/cayenslate-{uid}")).join(name)
+}
+
+/// Writes `bytes` to `path`, readable only by the user, replacing the file
+/// whole or not at all, for the settings of a product that has a file of
+/// its own (#1586). Not flushed to the disk: the caller may be on the UI
+/// thread.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    private_file::write(path, bytes, private_file::Flush::Skip)
+        .map_err(|error| format!("Could not write {}: {error}", path.display()))
+}
+
+/// What the credential store holds for the API key saved for `url`: the
+/// address and the key, so the key cannot be taken for another address,
+/// whatever the settings file says.
+pub fn bind_translation_key(url: &str, key: &str) -> Secret {
+    Secret::new(format!("{url}\n{key}"))
+}
+
+/// The key in `secret` if it was saved for `url`.
+pub fn translation_key_for<'a>(secret: &'a Secret, url: &str) -> Option<&'a str> {
+    let (saved_for, key) = secret.expose().split_once('\n')?;
+    (saved_for == url && !key.is_empty()).then_some(key)
 }
 
 /// The longest socket path `translation_ipc_path` hands out: below the
@@ -2894,12 +2982,11 @@ pub fn translation_ipc_path() -> Result<PathBuf, String> {
 const MAX_SOCKET_PATH: usize = 100;
 
 /// `path` when it fits a socket address, else a socket in a directory of the
-/// user's own under `/tmp` (`/tmp/CayenChat-<uid>/translate.sock`,
+/// user's own under `/tmp` (`/tmp/CayenChat-<uid>/translate-<hash>.sock`,
 /// `translate-test.sock` in a test build, so that the two stay apart, #1533).
-/// The name does not depend on `path`: the app and its command line may spell
-/// one directory differently. The transport makes that directory mode 0700 and
-/// refuses one that belongs to another user, so a name taken by someone else is
-/// an error, not a door.
+/// The hash keeps long paths for different runtime directories apart. The
+/// transport makes that directory mode 0700 and refuses one that belongs to
+/// another user, so a name taken by someone else is an error, not a door.
 #[cfg(not(windows))]
 fn short_socket_path(path: PathBuf) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
@@ -2909,16 +2996,79 @@ fn short_socket_path(path: PathBuf) -> PathBuf {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let name = if cfg!(feature = "test-build") {
-        "translate-test.sock"
+        "translate-test.sock".to_owned()
     } else {
-        "translate.sock"
+        format!("translate-{}.sock", short_hash(path.as_os_str().as_bytes()))
     };
     PathBuf::from(format!("/tmp/CayenChat-{uid}")).join(name)
+}
+
+#[cfg(not(windows))]
+fn translation_socket_path(base: PathBuf) -> Result<PathBuf, String> {
+    #[cfg(feature = "test-build")]
+    let path = base.join("ipc").join("translate.sock");
+    #[cfg(not(feature = "test-build"))]
+    let path = canonicalize_directory(base)?
+        .join("CayenChat")
+        .join("ipc")
+        .join("translate.sock");
+    Ok(short_socket_path(path))
+}
+
+/// Resolve symlinks in the existing part of `path` while keeping a stable
+/// result when the final data directory (or a symlink's target) has not been
+/// created yet. Trailing `/` and `/.` are dropped before a component is
+/// tested as a link, so every spelling resolves the same way.
+#[cfg(all(not(windows), not(feature = "test-build")))]
+fn canonicalize_directory(mut path: PathBuf) -> Result<PathBuf, String> {
+    let fail =
+        |error: std::io::Error| format!("Could not resolve translation socket directory: {error}");
+    let mut missing = Vec::new();
+    let mut links_remaining = 40;
+    loop {
+        match std::fs::canonicalize(&path) {
+            Ok(mut resolved) => {
+                resolved.extend(missing.iter().rev());
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let plain = path.components().as_path().to_path_buf();
+                match std::fs::read_link(&plain) {
+                    Ok(target) => {
+                        if links_remaining == 0 {
+                            return Err("Could not resolve translation socket directory: \
+                                        too many links."
+                                .into());
+                        }
+                        links_remaining -= 1;
+                        path = match plain.parent() {
+                            Some(parent) if !target.is_absolute() => parent.join(target),
+                            _ => target,
+                        };
+                    }
+                    Err(link_error) if link_error.kind() == std::io::ErrorKind::NotFound => {
+                        let Some(name) = plain.file_name() else {
+                            return Err(fail(error));
+                        };
+                        missing.push(name.to_os_string());
+                        path = plain.parent().map_or_else(PathBuf::new, Path::to_path_buf);
+                        if path.as_os_str().is_empty() {
+                            return Err(fail(error));
+                        }
+                    }
+                    Err(link_error) => return Err(fail(link_error)),
+                }
+            }
+            Err(error) => return Err(fail(error)),
+        }
+    }
 }
 
 #[cfg(all(test, not(windows)))]
 mod short_socket_path_tests {
     use super::*;
+    #[cfg(not(feature = "test-build"))]
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn a_path_that_fits_is_kept() {
@@ -2947,16 +3097,139 @@ mod short_socket_path_tests {
         assert!(short.as_os_str().len() <= MAX_SOCKET_PATH);
     }
 
+    #[cfg(not(feature = "test-build"))]
+    #[test]
+    fn long_paths_for_different_runtime_directories_stay_apart() {
+        let socket = |directory: &str| {
+            let long = PathBuf::from(format!(
+                "/{}/CayenChat/ipc/translate.sock",
+                directory.repeat(MAX_SOCKET_PATH)
+            ));
+            short_socket_path(long)
+        };
+        assert_ne!(socket("a"), socket("b"));
+        assert_eq!(socket("a"), socket("a"));
+    }
+
+    #[cfg(not(feature = "test-build"))]
+    #[test]
+    fn long_paths_for_the_same_directory_spelling_resolve_to_one_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("runtime").join("r".repeat(80));
+        std::fs::create_dir_all(&directory).unwrap();
+        let alias = root.path().join("runtime-link");
+        symlink(root.path().join("runtime"), &alias).unwrap();
+
+        let real = translation_socket_path(directory.clone()).unwrap();
+        let symlinked = translation_socket_path(alias.join("./").join("r".repeat(80))).unwrap();
+        let dotted =
+            translation_socket_path(root.path().join("runtime").join(".").join("r".repeat(80)))
+                .unwrap();
+
+        assert_eq!(real, symlinked);
+        assert_eq!(real, dotted);
+    }
+
+    #[cfg(not(feature = "test-build"))]
+    #[test]
+    fn an_uncreated_data_directory_keeps_its_socket_path_after_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("d".repeat(80)).join("new").join("data");
+        let before = translation_socket_path(directory.clone()).unwrap();
+
+        std::fs::create_dir_all(&directory).unwrap();
+        let after = translation_socket_path(directory).unwrap();
+
+        assert_eq!(before, after);
+    }
+
+    #[cfg(not(feature = "test-build"))]
+    #[test]
+    fn an_uncreated_symlink_target_keeps_its_socket_path_after_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("t".repeat(80)).join("new").join("data");
+        let alias = root.path().join("alias");
+        symlink(&target, &alias).unwrap();
+
+        let before = translation_socket_path(alias.clone()).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let after = translation_socket_path(alias).unwrap();
+
+        assert_eq!(before, after);
+    }
+
+    #[cfg(not(feature = "test-build"))]
+    #[test]
+    fn an_uncreated_symlink_target_keeps_its_socket_path_for_every_trailing_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        for tail in ["", "/", "/.", "//./", "/more/new"] {
+            let name = format!("t{}", tail.len());
+            let target = root.path().join("t".repeat(80)).join(&name);
+            let alias = root.path().join(format!("alias{name}"));
+            symlink(&target, &alias).unwrap();
+            let spelled = PathBuf::from(format!("{}{tail}", alias.display()));
+
+            let before = translation_socket_path(spelled.clone()).unwrap();
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::create_dir_all(target.join(tail.trim_start_matches('/'))).unwrap();
+            let after = translation_socket_path(spelled).unwrap();
+
+            assert_eq!(before, after, "tail {tail:?}");
+        }
+    }
+
+    #[cfg(not(feature = "test-build"))]
+    #[test]
+    fn a_symlink_loop_is_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("a"), root.path().join("b"));
+        symlink(&b, &a).unwrap();
+        symlink(&a, &b).unwrap();
+        assert!(translation_socket_path(a).is_err());
+    }
+
+    /// A test build uses the spelling it is given: the whole candidate
+    /// decides, at exactly `MAX_SOCKET_PATH` bytes and one more.
+    #[cfg(feature = "test-build")]
+    #[test]
+    fn a_test_build_uses_the_given_spelling_at_the_length_limit() {
+        let suffix = "/ipc/translate.sock".len();
+        let base = |len: usize| PathBuf::from(format!("/{}", "a".repeat(len - 1)));
+        let fits = base(MAX_SOCKET_PATH - suffix);
+        assert_eq!(
+            translation_socket_path(fits.clone()).unwrap(),
+            fits.join("ipc/translate.sock")
+        );
+        let long = base(MAX_SOCKET_PATH - suffix + 1);
+        assert_eq!(
+            translation_socket_path(long).unwrap().file_name().unwrap(),
+            "translate-test.sock"
+        );
+    }
+
     /// Run with and without `test-build`, this keeps the two apart.
     #[test]
     fn a_test_build_has_its_own_short_name() {
         let long = PathBuf::from(format!("/{}/translate.sock", "d".repeat(MAX_SOCKET_PATH)));
-        let expected = if cfg!(feature = "test-build") {
-            "translate-test.sock"
+        let short = short_socket_path(long);
+        if cfg!(feature = "test-build") {
+            assert_eq!(short.file_name().unwrap(), "translate-test.sock");
         } else {
-            "translate.sock"
-        };
-        assert_eq!(short_socket_path(long).file_name().unwrap(), expected);
+            assert!(
+                short
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("translate-")
+            );
+            assert!(
+                short
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with(".sock")
+            );
+        }
     }
 }
 

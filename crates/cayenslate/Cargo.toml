@@ -1,0 +1,37 @@
+[package]
+name = "cayenslate"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.89"
+publish.workspace = true
+license = "MPL-2.0"
+description = "Cayenslate's command line and the settings and translator it shares with its window"
+
+[lib]
+name = "cayenslate"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cayenslate"
+path = "src/main.rs"
+# The binary and the library share a name; only the binary is documented.
+doc = false
+
+[features]
+# See cayenchat-storage's `test-build`: settings, credentials and the socket
+# of a test build never touch a user's real ones.
+test-build = ["cayenchat-storage/test-build"]
+
+[dependencies]
+cayenchat-model.workspace = true
+cayenchat-translate.workspace = true
+cayenchat-translate-cli.workspace = true
+# Paths, the credential store and the settings file helpers. Not the IRC,
+# upload or app crates: `cargo tree -p cayenslate` shows none of them.
+cayenchat-storage = { path = "../storage" }
+serde.workspace = true
+serde_json.workspace = true
+log = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
