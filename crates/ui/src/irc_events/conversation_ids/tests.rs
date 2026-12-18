@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use cayenchat_app::NetworkConfig;
-use cayenchat_model::{MemberChange, names::NameRule};
+use cayenchat_app::stream::{MAX_SYNC_LINES, Replica, Scope};
+use cayenchat_model::{Member, MemberChange, names::NameRule};
 fn dispatch(
     ids: &mut ConversationIds,
     state: &mut AppState,
@@ -50,6 +51,17 @@ fn list_change(channel: &str, change: cayenchat_model::MemberChange) -> app::Eve
     }
 }
 
+fn drain_replica(
+    state: &mut AppState,
+    id: cayenchat_app::stream::SubscriptionId,
+    replica: &mut Replica,
+) {
+    match state.poll_subscription(id, usize::MAX) {
+        Some(items) => items.into_iter().for_each(|item| replica.feed(id, item)),
+        None => replica.ended(id),
+    }
+}
+
 fn part(channel: &str) -> app::Event {
     app::Event::OwnParted {
         channel: channel.into(),
@@ -57,6 +69,122 @@ fn part(channel: &str) -> app::Event {
         reason: None,
         meta: cayenchat_app::MessageMeta::live(),
     }
+}
+
+#[::core::prelude::v1::test]
+fn desktop_adapter_path_and_a_second_subscriber_share_the_app_transition() {
+    let mut p = pair(NetworkId(40));
+    let subscription = p
+        .state
+        .subscribe(&Scope {
+            detail: vec![p.square],
+            lines: MAX_SYNC_LINES,
+            ..Scope::default()
+        })
+        .unwrap();
+    let mut replica = Replica::default();
+
+    dispatch(&mut p.ids, &mut p.state, p.network, join("#room["));
+    dispatch(
+        &mut p.ids,
+        &mut p.state,
+        p.network,
+        app::Event::Topic {
+            channel: "#room[".into(),
+            topic: "shared topic".into(),
+            changed_by: None,
+            server_time: None,
+        },
+    );
+    let effects = dispatch(
+        &mut p.ids,
+        &mut p.state,
+        p.network,
+        app::Event::ChannelMessage {
+            channel: "#room[".into(),
+            message: app::Incoming {
+                sender: "alice".into(),
+                text: "once".into(),
+                kind: cayenchat_app::Kind::Message,
+                meta: cayenchat_app::MessageMeta::live(),
+                mentioned: false,
+                keyword: false,
+            },
+        },
+    );
+    let accepted = dispatch(
+        &mut p.ids,
+        &mut p.state,
+        p.network,
+        app::Event::OutgoingAccepted {
+            conversation: Some(p.square),
+            target: "#room[".into(),
+            place: Place::Channel,
+            text: "sent".into(),
+            notice: false,
+            action: None,
+            local_id: Some(17),
+        },
+    );
+    let confirmed = dispatch(
+        &mut p.ids,
+        &mut p.state,
+        p.network,
+        app::Event::OutgoingConfirmed {
+            local_id: 17,
+            text: Some("confirmed".into()),
+            action: None,
+            meta: cayenchat_app::MessageMeta::live(),
+        },
+    );
+    dispatch(
+        &mut p.ids,
+        &mut p.state,
+        p.network,
+        app::Event::Members {
+            channel: "#room[".into(),
+            members: vec![Member::plain("alice")],
+        },
+    );
+    drain_replica(&mut p.state, subscription, &mut replica);
+
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::Received(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        accepted
+            .iter()
+            .filter(|effect| matches!(effect, Effect::OwnMessage(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        confirmed
+            .iter()
+            .filter(|effect| matches!(effect, Effect::ReleaseOwnMessage { .. }))
+            .count(),
+        1
+    );
+    assert!(replica.conversation(p.square).unwrap().joined);
+    assert_eq!(
+        replica.conversation(p.square).unwrap().topic,
+        "shared topic"
+    );
+    assert_eq!(replica.members(p.square).unwrap()[0].nickname, "alice");
+    assert_eq!(replica.lines(p.square).unwrap().len(), 2);
+    assert_eq!(replica.lines(p.square).unwrap()[0].text, "once");
+    assert_eq!(replica.lines(p.square).unwrap()[1].text, "confirmed");
+
+    dispatch(&mut p.ids, &mut p.state, p.network, part("#room["));
+    drain_replica(&mut p.state, subscription, &mut replica);
+    assert!(!replica.conversation(p.square).unwrap().joined);
+    assert!(replica.members(p.square).unwrap().is_empty());
+    assert_eq!(replica.lines(p.square).unwrap().len(), 3);
+    assert_eq!(p.state.conversation(p.square).unwrap().messages.len(), 3);
 }
 
 struct Pair {
