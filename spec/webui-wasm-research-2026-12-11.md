@@ -130,10 +130,12 @@ WebAssembly showcase はこれらの CayenChat での動作保証ではない。
 `crates/webui` は同一 origin の `/api/snapshot` を受け取り、ホストから届いた ID と
 初期表示値を共有 `AppState` / model に復元してから GPUI view を開く。接続状態、会話名、
 topic、members、messages を desktop と同じ model 型で読む。snapshot の各ログ行のdisplay
-timeだけは HTTP形式にある文字列のため、会話IDごとのWebUI側リストで保持して表示する。
-ログ本体の複製ではない。members表示は最大100件に制限し、残りの件数を示す。channel名、
-member label、senderは描画時に `model::display::shown_line` を通す。message本文は描画時に
-`model::display::strip_formatting` と `shown_line` を通す。browser entry は host connection、
+timeだけは HTTP形式にある文字列のため、取り込み時に `TimeOfDay` として解釈し、WebUIの
+会話IDごとの描画行に含める。描画行はログ本体の複製ではなく、GPUI表示用に安全化・整形した
+キャッシュである。members表示は最大100件に制限し、残りの件数を示す。channel名、
+member labelは描画時に、senderとmessage本文はキャッシュ作成時にそれぞれ
+`model::display::shown_line` を通す。本文は先に `model::display::strip_formatting` を通す。
+browser entry は host connection、
 profile、credentials を持たず、`AppState` を serialize しない。更新イベントの購読と再同期は
 後続 part に残す。
 
@@ -144,8 +146,14 @@ loader は静的な HTML で、同一 origin の `/api/snapshot` を取得して
 `start(snapshot)` に渡す。HTTP server / transport はこの issue の対象外。
 WebUI はHTTP応答のデシリアライズ専用型から、ホストが割り当てた network / conversation ID、
 接続状態、会話、メンバー、ログを既存の `AppState` / `model` に取り込んで描画する。
-この型は transport schema であり、別の表示モデルではない。snapshot取得失敗・不正な本文は
-画面に一般的な読み込み失敗を表示する。ログ本文とsenderは上記の共通display gateを通す。
+この型は transport schema であり、別の表示モデルではない。会話選択IDはWebUIの操作状態として
+保持し、snapshotに含まれる全会話を一覧から切り替える。初期選択がない場合も個人会話を含む
+最初の会話を選ぶ。メンバー欄は高さを制限して独立スクロールし、ログ領域を確保する。
+`members` または `messages` が省略された会話は詳細未取得と表示し、空の詳細として扱わない。
+snapshot全体の省略数も表示する。snapshot取得失敗・不正な本文は画面に一般的な読み込み失敗を
+表示する。ログ本文とsenderは上記の共通display gateを通す。
+初期snapshotのログは最大保持行数内で受信時に一度だけ安全化・整形し、会話IDごとの不変な
+描画行として保持する。再描画ではその共有参照を仮想リストへ渡し、可視行のみ要素化する。
 WebUIは接続設定・資格情報・host接続を持たず、
 初期値や `AppState` 全体をserializeしない。HTTP境界の有効化・認可・安全性は #1570 に残す。
 初期snapshotの取り込みは `cayenchat-webui` のテストで確認する。リアルタイム更新は後続part。
@@ -181,6 +189,19 @@ browser entry のデモ更新であり、現在の初期snapshot経路には含�
   取得し、接続状態 `Connected`、`#cayenchat`、`@alice` / `bob`、日本語の初期ログと
   snapshot時刻 `12:34` の描画を確認した。API fixtureを使ったブラウザ確認であり、実アプリの
   WebUI server 起動・配信設定のE2E確認ではない。
+
+#### #1711 初回レビュー指摘への対応 (2026-12-19)
+
+- 初期snapshotの全会話を選べる行を追加し、表示中の会話IDをWebUIの状態として保持する。
+  初期選択はchannelに限らず先頭の会話とし、個人会話だけのsnapshotでもログを表示する。
+- メンバー欄を画面高の1/4（最大96 px）の独立スクロール領域にし、snapshot全体の省略数と、
+  詳細が省略された会話の未取得状態を表示する。ログ行はsnapshot読込時に一度だけ安全化し、
+  再描画時は会話ごとの共有キャッシュから可視行を渡す。
+- `cargo test -p cayenchat-webui --locked` の4件、WebUIのclippy、wasm buildが成功した。
+  複数channel、個人会話のみ、詳細省略を回帰テストに追加した。ブラウザの小画面・多人数確認は
+  640×400と640×260の画面で、多人数fixtureのログ行が残ることを確認した。Xvfb上のChromeで
+  `#beta` をクリックし、選択状態・メンバー・ログの切替も確認した。実アプリHTTP server /
+  reverse proxyのE2Eは未実施。
 
 ## 5. #1592 のブラウザ検証 (2026-12-16)
 

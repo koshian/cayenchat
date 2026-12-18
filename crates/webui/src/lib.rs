@@ -6,16 +6,19 @@ use cayenchat_app::ConnectionStatus;
 #[cfg(any(target_arch = "wasm32", test))]
 use cayenchat_app::{AppState, Kind, MessageMeta, NetworkConfig, Unread};
 #[cfg(any(target_arch = "wasm32", test))]
-use cayenchat_model::{ConversationId, Member, NetworkId, TimeOfDay, display};
+use cayenchat_model::{Conversation, ConversationId, Member, NetworkId, TimeOfDay, display};
 #[cfg(any(target_arch = "wasm32", test))]
 use serde::Deserialize;
 #[cfg(any(target_arch = "wasm32", test))]
 use std::collections::HashMap;
+#[cfg(any(target_arch = "wasm32", test))]
+use std::rc::Rc;
 
 #[cfg(target_arch = "wasm32")]
 use gpui::{
     App, Application, ApplicationHandle, Entity, IntoElement, ListAlignment, ListState,
-    ParentElement, Render, Styled, Window, WindowOptions, div, list, prelude::*, px, rgb,
+    ParentElement, Render, StatefulInteractiveElement as _, Styled, Window, WindowOptions, div,
+    list, prelude::*, px, rgb,
 };
 #[cfg(target_arch = "wasm32")]
 use gpui_base::input::{Input, InputState};
@@ -27,7 +30,10 @@ const MAX_VISIBLE_MEMBERS: usize = 100;
 #[cfg(any(target_arch = "wasm32", test))]
 pub struct BrowserChat {
     state: AppState,
-    message_times: HashMap<ConversationId, Vec<TimeOfDay>>,
+    selected_conversation: Option<ConversationId>,
+    unavailable_details: std::collections::HashSet<ConversationId>,
+    rendered_lines: HashMap<ConversationId, Rc<Vec<String>>>,
+    omitted: SnapshotOmitted,
     #[cfg(target_arch = "wasm32")]
     load_error: bool,
     #[cfg(target_arch = "wasm32")]
@@ -38,6 +44,12 @@ pub struct BrowserChat {
 
 #[cfg(any(target_arch = "wasm32", test))]
 impl BrowserChat {
+    fn select_conversation(&mut self, id: ConversationId) -> Option<usize> {
+        let message_count = self.state.conversation(id)?.messages.len();
+        self.selected_conversation = Some(id);
+        Some(message_count)
+    }
+
     fn from_snapshot(snapshot: Snapshot) -> Result<Self, ()> {
         let networks = snapshot
             .networks
@@ -70,6 +82,7 @@ impl BrowserChat {
             .collect();
         let mut state = AppState::with_networks_and_ids(networks, channel_ids);
         let mut message_times = HashMap::new();
+        let mut unavailable_details = std::collections::HashSet::new();
 
         for network in &snapshot.networks {
             state.set_status(NetworkId(network.id), network.status.clone().into());
@@ -91,6 +104,9 @@ impl BrowserChat {
             }
             if conversation.joined && conversation.kind == "channel" {
                 state.joined_channel_with_id(network, id);
+            }
+            if conversation.members.is_none() || conversation.messages.is_none() {
+                unavailable_details.insert(id);
             }
             state.set_topic_for(network, id, &conversation.topic);
             if let Some(members) = &conversation.members {
@@ -133,13 +149,34 @@ impl BrowserChat {
                 }
             }
         }
+        let rendered_lines = state
+            .conversations()
+            .iter()
+            .map(|conversation| {
+                let times = message_times
+                    .get(&conversation.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                (
+                    conversation.id,
+                    Rc::new(render_conversation_lines(conversation, times)),
+                )
+            })
+            .collect();
+        let selected_conversation = snapshot
+            .conversations
+            .first()
+            .map(|conversation| ConversationId(conversation.id));
         #[cfg(target_arch = "wasm32")]
-        let line_count = state
-            .selected_channel()
+        let line_count = selected_conversation
+            .and_then(|id| state.conversation(id))
             .map_or(0, |conversation| conversation.messages.len());
         Ok(Self {
             state,
-            message_times,
+            selected_conversation,
+            unavailable_details,
+            rendered_lines,
+            omitted: snapshot.omitted,
             #[cfg(target_arch = "wasm32")]
             load_error: false,
             #[cfg(target_arch = "wasm32")]
@@ -153,7 +190,10 @@ impl BrowserChat {
     fn failed_to_load() -> Self {
         Self {
             state: AppState::with_networks_and_ids(Vec::new(), Vec::new()),
-            message_times: HashMap::new(),
+            selected_conversation: None,
+            unavailable_details: std::collections::HashSet::new(),
+            rendered_lines: HashMap::new(),
+            omitted: SnapshotOmitted::default(),
             load_error: true,
             #[cfg(target_arch = "wasm32")]
             log: ListState::new(0, ListAlignment::Top, px(400.)),
@@ -168,6 +208,15 @@ impl BrowserChat {
 struct Snapshot {
     networks: Vec<SnapshotNetwork>,
     conversations: Vec<SnapshotConversation>,
+    omitted: SnapshotOmitted,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default, Deserialize)]
+struct SnapshotOmitted {
+    networks: usize,
+    conversations: usize,
+    detail: usize,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -237,6 +286,23 @@ fn parse_time_of_day(value: &str) -> Option<TimeOfDay> {
     (hour < 24 && minute < 60).then(|| TimeOfDay::new(hour, minute))
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+fn render_conversation_lines(conversation: &Conversation, times: &[TimeOfDay]) -> Vec<String> {
+    conversation
+        .messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            format!(
+                "{}  <{}> {}",
+                times.get(index).unwrap_or(&message.time),
+                display::shown_line(&message.sender, Some(256)),
+                display::shown_line(&display::strip_formatting(&message.text), Some(1024)),
+            )
+        })
+        .collect()
+}
+
 #[cfg(target_arch = "wasm32")]
 impl Render for BrowserChat {
     fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
@@ -246,7 +312,9 @@ impl Render for BrowserChat {
             .clone();
         let compact = window.viewport_size().height < px(360.);
         let very_compact = window.viewport_size().height < px(140.);
-        let selected = self.state.selected_channel();
+        let selected = self
+            .selected_conversation
+            .and_then(|id| self.state.conversation(id));
         let status_network = selected
             .map(|conversation| conversation.network)
             .or_else(|| self.state.networks().first().map(|network| network.id));
@@ -257,11 +325,27 @@ impl Render for BrowserChat {
             Some(ConnectionStatus::Disconnected(_)) => "Disconnected",
             None => "Unavailable",
         };
-        let channel_name = display::shown_line(
-            selected.map_or("No conversation", |conversation| conversation.name.as_str()),
-            Some(1024),
+        let channel_name = selected.map_or_else(
+            || "No conversation".to_owned(),
+            |conversation| {
+                let network = self
+                    .state
+                    .networks()
+                    .iter()
+                    .find(|network| network.id == conversation.network)
+                    .map_or("Network", |network| network.name.as_str());
+                format!(
+                    "{} / {}",
+                    display::shown_line(network, Some(1024)),
+                    display::shown_line(&conversation.name, Some(1024))
+                )
+            },
         );
+        let selected_id = selected.map(|conversation| conversation.id);
+        let detail_unavailable =
+            selected_id.is_some_and(|id| self.unavailable_details.contains(&id));
         let members = selected
+            .filter(|_| !detail_unavailable)
             .map(|conversation| {
                 let mut shown = conversation
                     .members
@@ -276,37 +360,45 @@ impl Render for BrowserChat {
                 shown.join(" · ")
             })
             .unwrap_or_default();
-        let lines = self
-            .state
-            .selected_channel()
-            .map(|conversation| {
-                let times = self
-                    .message_times
-                    .get(&conversation.id)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                conversation
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .map(|(index, message)| {
-                        format!(
-                            "{}  <{}> {}",
-                            times.get(index).unwrap_or(&message.time),
-                            display::shown_line(&message.sender, Some(256)),
-                            display::shown_line(
-                                &display::strip_formatting(&message.text),
-                                Some(1024),
-                            ),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let lines = selected_id
+            .filter(|_| !detail_unavailable)
+            .and_then(|id| self.rendered_lines.get(&id))
+            .cloned();
         let log = self.log.clone();
         let viewport = window.viewport_size();
+        let member_max_height = (viewport.height / 4.).min(px(96.));
         let horizontal_padding = if compact { px(16.) } else { px(48.) };
         let line_width = viewport.width - horizontal_padding;
+        let conversation_choices = self
+            .state
+            .conversations()
+            .iter()
+            .map(|conversation| {
+                let id = conversation.id;
+                let active = Some(id) == selected_id;
+                let network = self
+                    .state
+                    .networks()
+                    .iter()
+                    .find(|network| network.id == conversation.network)
+                    .map_or("Network", |network| network.name.as_str());
+                let label = format!("{} / {}", network, conversation.name);
+                div()
+                    .id(format!("conversation-{}", id.0))
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(if active { 0x374151 } else { 0x22252d }))
+                    .child(display::shown_line(&label, Some(1024)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(count) = this.select_conversation(id) {
+                            this.log.reset(count);
+                            cx.notify();
+                        }
+                    }))
+            })
+            .collect::<Vec<_>>();
         let heading = div()
             .flex_none()
             .when(very_compact, |view| {
@@ -350,11 +442,43 @@ impl Render for BrowserChat {
             .when(!self.load_error, |view| {
                 view.child(
                     div()
+                        .id("conversation-choices")
+                        .flex_none()
+                        .flex()
+                        .gap_1()
+                        .overflow_x_scroll()
+                        .children(conversation_choices),
+                )
+                .child(
+                    div()
+                        .id("members")
                         .flex_none()
                         .text_sm()
                         .text_color(rgb(0x9ca3af))
                         .whitespace_normal()
-                        .child(format!("Members: {members}")),
+                        .max_h(member_max_height)
+                        .overflow_y_scroll()
+                        .child(if detail_unavailable {
+                            "Members and log details were not included in the initial snapshot."
+                                .to_owned()
+                        } else {
+                            format!("Members: {members}")
+                        }),
+                )
+                .when(
+                    self.omitted.networks > 0
+                        || self.omitted.conversations > 0
+                        || self.omitted.detail > 0,
+                    |view| {
+                        view.child(
+                            div().flex_none().text_sm().child(format!(
+                                "Initial snapshot omitted data ({} networks, {} conversations, {} details).",
+                                self.omitted.networks,
+                                self.omitted.conversations,
+                                self.omitted.detail
+                            )),
+                        )
+                    },
                 )
             })
             .child(
@@ -362,7 +486,13 @@ impl Render for BrowserChat {
                     div()
                         .w(line_width)
                         .whitespace_normal()
-                        .child(lines.get(index).cloned().unwrap_or_default())
+                        .child(
+                            lines
+                                .as_ref()
+                                .and_then(|lines| lines.get(index))
+                                .cloned()
+                                .unwrap_or_default(),
+                        )
                         .into_any_element()
                 })
                 .w_full()
@@ -446,7 +576,7 @@ mod tests {
         let snapshot = serde_json::from_str(
             r##"{
                 "networks":[{"id":7,"name":"Example","status":{"state":"online"}}],
-                "conversations":[{"id":42,"network":7,"kind":"channel","name":"#cayenchat","joined":true,"topic":"Topic","members":["@alice","bob"],"messages":[{"time":"12:34","sender":"alice","text":"hello","activity":false,"notice":false,"action":false},{"time":"12:35","sender":"bob","text":"[NOTICE] hello notice","activity":false,"notice":true,"action":false}]}],
+                "conversations":[{"id":42,"network":7,"kind":"channel","name":"#cayenchat","joined":true,"topic":"Topic","members":["@alice","bob"],"messages":[{"time":"12:34","sender":"alice\u202e","text":"hello\u000304 world","activity":false,"notice":false,"action":false},{"time":"12:35","sender":"bob","text":"[NOTICE] hello notice","activity":false,"notice":true,"action":false}]}],
                 "omitted":{"networks":0,"conversations":0,"detail":0}
             }"##,
         )
@@ -463,13 +593,17 @@ mod tests {
         assert_eq!(conversation.members.len(), 2);
         assert_eq!(conversation.members[0].label(), "@alice");
         assert_eq!(conversation.messages.len(), 2);
-        assert_eq!(conversation.messages[0].sender, "alice");
-        assert_eq!(conversation.messages[0].text, "hello");
+        assert_eq!(conversation.messages[0].sender, "alice\u{202e}");
+        assert_eq!(conversation.messages[0].text, "hello\u{0003}04 world");
         assert_eq!(conversation.messages[1].text, "[NOTICE] hello notice");
         assert!(conversation.messages[1].notice);
         assert_eq!(
-            chat.message_times.get(&ConversationId(42)).unwrap(),
-            &[TimeOfDay::new(12, 34), TimeOfDay::new(12, 35)]
+            chat.rendered_lines.get(&ConversationId(42)).unwrap()[0],
+            "12:34  <alice\u{200b}> hello world"
+        );
+        assert_eq!(
+            chat.rendered_lines.get(&ConversationId(42)).unwrap()[1],
+            "12:35  <bob> [NOTICE] hello notice"
         );
     }
 
@@ -488,14 +622,67 @@ mod tests {
     }
 
     #[test]
-    fn rendered_untrusted_strings_use_the_shared_display_gate() {
-        assert_eq!(display::neutralize_bidi("alice\u{202e}"), "alice\u{200b}");
+    fn snapshot_keeps_all_conversations_and_selects_a_private_only_snapshot() {
+        let snapshot = serde_json::from_str(
+            r##"{
+                "networks":[{"id":7,"name":"Example","status":{"state":"online"}}],
+                "conversations":[
+                    {"id":42,"network":7,"kind":"channel","name":"#alpha","joined":true,"topic":"","members":[],"messages":[{"time":"12:34","sender":"alice","text":"alpha log","activity":false}]},
+                    {"id":43,"network":7,"kind":"channel","name":"#beta","joined":true,"topic":"","members":[],"messages":[{"time":"12:35","sender":"bob","text":"beta log","activity":false}]}
+                ],
+                "omitted":{"networks":0,"conversations":0,"detail":0}
+            }"##,
+        )
+        .unwrap();
+        let mut chat = BrowserChat::from_snapshot(snapshot).unwrap();
+        assert_eq!(chat.selected_conversation, Some(ConversationId(42)));
+        assert_eq!(chat.state.conversations().len(), 2);
+        assert_eq!(chat.select_conversation(ConversationId(43)), Some(1));
+        assert_eq!(chat.selected_conversation, Some(ConversationId(43)));
         assert_eq!(
-            display::shown_line(
-                &display::strip_formatting("hello\u{0003}04 world"),
-                Some(100)
-            ),
-            "hello world"
+            chat.state
+                .conversation(ConversationId(43))
+                .unwrap()
+                .messages[0]
+                .text,
+            "beta log"
         );
+        assert_eq!(chat.select_conversation(ConversationId(999)), None);
+
+        let snapshot = serde_json::from_str(
+            r##"{
+                "networks":[{"id":7,"name":"Example","status":{"state":"online"}}],
+                "conversations":[{"id":44,"network":7,"kind":"private","name":"alice","joined":false,"topic":"","members":["alice"],"messages":[{"time":"12:36","sender":"alice","text":"private log","activity":false}]}],
+                "omitted":{"networks":0,"conversations":0,"detail":0}
+            }"##,
+        )
+        .unwrap();
+        let chat = BrowserChat::from_snapshot(snapshot).unwrap();
+        assert_eq!(chat.selected_conversation, Some(ConversationId(44)));
+        assert_eq!(
+            chat.state
+                .conversation(ConversationId(44))
+                .unwrap()
+                .messages[0]
+                .text,
+            "private log"
+        );
+    }
+
+    #[test]
+    fn omitted_conversation_details_are_not_presented_as_empty() {
+        let snapshot = serde_json::from_str(
+            r##"{
+                "networks":[{"id":7,"name":"Example","status":{"state":"online"}}],
+                "conversations":[{"id":42,"network":7,"kind":"channel","name":"#alpha","joined":true,"topic":"","members":null,"messages":null}],
+                "omitted":{"networks":0,"conversations":0,"detail":1}
+            }"##,
+        )
+        .unwrap();
+        let chat = BrowserChat::from_snapshot(snapshot).unwrap();
+        assert!(chat.unavailable_details.contains(&ConversationId(42)));
+        assert_eq!(chat.omitted.networks, 0);
+        assert_eq!(chat.omitted.conversations, 0);
+        assert_eq!(chat.omitted.detail, 1);
     }
 }
