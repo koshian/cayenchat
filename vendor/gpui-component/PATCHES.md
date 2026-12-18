@@ -26,3 +26,13 @@ manual scroll ended the move.
 
 Run the settings tests, including the two for this move, with
 `scripts/test-gpui-component.sh`.
+
+## Setting row title can shrink beside its field (#1702)
+
+In a horizontal setting row (`src/setting/item.rs`) the title column is
+`flex_1` with no `min_w_0`, so its minimum width was its text and a wide
+field (a dropdown with a long Japanese label) was pushed out of a narrow
+window. The column now has `min_w_0`, so the title wraps and the field stays
+whole.
+
+Switch back when a `gpui-component` release lets this column shrink itself.
