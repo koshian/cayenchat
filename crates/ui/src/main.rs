@@ -1370,6 +1370,10 @@ struct MemberPrompt {
     position: Option<Point<Pixels>>,
     network: NetworkId,
     nickname: String,
+    /// For a channel mode or topic prompt, the conversation it was opened
+    /// on. `nickname` is the name that conversation was joined under then;
+    /// the prompt sends only while the Adapter still says so.
+    channel: Option<ConversationId>,
     kind: MemberPromptKind,
     input: Entity<TextInput>,
     /// Set when opened without a window; render focuses the input.
@@ -2645,20 +2649,23 @@ impl ChatWindow {
             }
         }
         let mut configured_ids = Vec::new();
+        let mut ambiguous = Vec::new();
         for network in &networks {
             for (name, id) in self.conversation_ids.configured_channels(
                 &self.state,
                 network.id,
                 network.channels.clone(),
             ) {
-                if let Some(id) = id {
-                    configured_ids.push((network.id, name, id));
+                match id {
+                    Some(id) => configured_ids.push((network.id, name, id)),
+                    None => ambiguous.push((network.id, name)),
                 }
             }
         }
         let removed = self
             .state
             .sync_networks_with_ids(&networks, &configured_ids);
+        self.log_ambiguous_channel_settings(&ambiguous);
         // A configured name the state made no row for is held by nothing: it
         // must not match a later JOIN, nor pile up over repeated edits.
         let unused: Vec<_> = configured_ids
@@ -2827,6 +2834,11 @@ impl ChatWindow {
             network,
             config.channels.clone(),
         );
+        let ambiguous: Vec<_> = channels
+            .iter()
+            .filter(|(_, id)| id.is_none())
+            .map(|(name, _)| (network, name.clone()))
+            .collect();
         let configured_ids: Vec<_> = channels.iter().filter_map(|(_, id)| *id).collect();
         let existing: Vec<_> = self
             .state
@@ -2853,6 +2865,7 @@ impl ChatWindow {
         );
         let removed = self.state.reset_network_with_ids(network, reset_channels);
         self.conversation_ids.forget_except(&removed, &kept);
+        self.log_ambiguous_channel_settings(&ambiguous);
         self.forget_conversation_views(&removed, cx);
         self.channel_log.update(cx, |log, _| {
             log.lists.remove(&Selection::Server(network));
@@ -3820,6 +3833,9 @@ impl ChatWindow {
                     return;
                 };
                 self.show_member_prompt(menu.network, joined, kind, menu.position, window, cx);
+                if let Some(prompt) = self.member_prompt.as_mut() {
+                    prompt.channel = Some(id);
+                }
                 if let Some(prompt) = self.member_prompt.as_ref().filter(|_| !initial.is_empty()) {
                     prompt.input.update(cx, |input, cx| {
                         input.set_text(&initial, cx);
@@ -3977,6 +3993,7 @@ impl ChatWindow {
         let Some(channel) = self.state.selected_channel().filter(|c| !c.is_private()) else {
             return;
         };
+        let channel_id = channel.id;
         let topic = matches!(kind, MemberPromptKind::Topic);
         let initial = if topic {
             channel.topic.clone()
@@ -4000,6 +4017,9 @@ impl ChatWindow {
             window,
             cx,
         );
+        if let Some(prompt) = self.member_prompt.as_mut() {
+            prompt.channel = Some(channel_id);
+        }
         if let Some(prompt) = self.member_prompt.as_ref().filter(|_| !initial.is_empty()) {
             prompt.input.update(cx, |input, cx| {
                 input.set_text(&initial, cx);
@@ -4425,6 +4445,17 @@ impl ChatWindow {
         self.show_member_prompt(menu.network, nickname, kind, menu.position, window, cx);
     }
 
+    /// Says in the server log that an auto-join entry matched several open
+    /// channels and was left unapplied: no conversation changed, none made.
+    fn log_ambiguous_channel_settings(&mut self, ambiguous: &[(NetworkId, String)]) {
+        for (network, name) in ambiguous {
+            let line = self
+                .i18n
+                .event_config_channel_ambiguous(&display::neutralize_bidi(name));
+            self.state.append_server_message(*network, line);
+        }
+    }
+
     fn show_member_prompt(
         &mut self,
         network: NetworkId,
@@ -4460,6 +4491,7 @@ impl ChatWindow {
             )),
             network,
             nickname,
+            channel: None,
             kind,
             input: input.clone(),
             focus_pending: false,
@@ -4637,6 +4669,15 @@ impl ChatWindow {
         let network = prompt.network;
         let kind = prompt.kind;
         let nickname = prompt.nickname.clone();
+        // A mode or topic goes to the channel the prompt was opened on, only
+        // while that conversation is still in it under the name shown.
+        if let Some(id) = prompt.channel
+            && self.conversation_ids.send_channel_name(network, id) != Some(nickname.as_str())
+        {
+            self.prompt_feedback = Some(self.i18n.text(Key::WaitJoin));
+            cx.notify();
+            return;
+        }
         // A channel list without a key joins with the saved keys.
         let plain_join = matches!(kind, MemberPromptKind::Join)
             .then(|| channel_keys::plain_join_channels(&format!("/join {}", value.trim())))

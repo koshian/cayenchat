@@ -63,10 +63,21 @@ fn the_auto_join_choice_is_offered_only_for_listed_channels(cx: &mut TestAppCont
         chat.state
             .set_status(NetworkId(1), cayenchat_app::ConnectionStatus::Online);
         // A switched-off entry is not in the tree until joined by hand.
-        for name in ["#B", "#d"] {
-            chat.state.joined_channel(NetworkId(1), name);
-            chat.state.parted_channel(NetworkId(1), name);
-        }
+        // Through the Adapter, which names each conversation's settings.
+        let events = ["#B", "#d"]
+            .into_iter()
+            .flat_map(|name| {
+                [
+                    Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
+                        channel: name.into(),
+                    }),
+                    Event::Channel(cayenchat_irc_core::ChannelEvent::Parted {
+                        channel: name.into(),
+                    }),
+                ]
+            })
+            .collect();
+        chat.handle_events(NetworkId(1), events, Worker::Running, cx);
         // Listed off counts as listed.
         ask_to_remove(chat, "#B", window, cx);
         let prompt = chat.remove_channel_prompt.as_ref().unwrap();
@@ -217,17 +228,148 @@ fn auto_join_entries_are_matched_under_the_case_mapping_and_taken_out() {
         .unwrap()
         .clone();
     let rfc = CaseMapping::Rfc1459.rule();
-    assert!(auto_join_listed(&profile, "#foo{1}", rfc));
+    let same = |rule: cayenchat_model::names::NameRule, channel: &'static str| {
+        move |name: &str| rule.same(name, channel)
+    };
+    assert!(auto_join_listed(&profile, same(rfc, "#foo{1}")));
     assert!(!auto_join_listed(
         &profile,
-        "#foo{1}",
-        CaseMapping::Ascii.rule()
+        same(CaseMapping::Ascii.rule(), "#foo{1}")
     ));
-    assert!(!remove_auto_join(&mut profile, "#c", rfc));
+    assert!(!remove_auto_join(&mut profile, same(rfc, "#c")));
     assert_eq!(profile.channels, "#a,-#Foo[1],#b");
-    assert!(remove_auto_join(&mut profile, "#FOO{1}", rfc));
+    assert!(remove_auto_join(&mut profile, same(rfc, "#FOO{1}")));
     assert_eq!(profile.channels, "#a,#b");
-    assert!(remove_auto_join(&mut profile, "#A", rfc));
-    assert!(remove_auto_join(&mut profile, "#b", rfc));
+    assert!(remove_auto_join(&mut profile, same(rfc, "#A")));
+    assert!(remove_auto_join(&mut profile, same(rfc, "#b")));
     assert_eq!(profile.channels, "");
+}
+
+/// Joins `#room{` under RFC1459 and then `#room[` under ASCII, so the two
+/// conversations share the configured name `#room[` (D128). Returns their IDs.
+fn join_a_and_b(
+    chat: &mut ChatWindow,
+    cx: &mut gpui::Context<ChatWindow>,
+) -> (ConversationId, ConversationId) {
+    use cayenchat_irc_core::{CaseMapping, ChannelEvent, ConnectionEvent};
+    let joined = |channel: &str| {
+        Event::Channel(ChannelEvent::Joined {
+            channel: channel.into(),
+        })
+    };
+    let rule = |mapping: CaseMapping| Event::Connection(ConnectionEvent::NameRule(mapping.rule()));
+    chat.state
+        .set_status(NetworkId(1), cayenchat_app::ConnectionStatus::Online);
+    let events = vec![
+        rule(CaseMapping::Rfc1459),
+        joined("#room{"),
+        rule(CaseMapping::Ascii),
+        joined("#room["),
+    ];
+    chat.handle_events(NetworkId(1), events, Worker::Running, cx);
+    let network = NetworkId(1);
+    let a = chat
+        .conversation_ids
+        .joined_channel(&chat.state, network, "#room{");
+    let b = chat
+        .conversation_ids
+        .joined_channel(&chat.state, network, "#room[");
+    (a.unwrap(), b.unwrap())
+}
+
+fn ask_to_remove_id(
+    chat: &mut ChatWindow,
+    conversation: ConversationId,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<ChatWindow>,
+) {
+    chat.channel_menu = Some(crate::ChannelMenu {
+        position: gpui::point(gpui::px(0.), gpui::px(0.)),
+        network: NetworkId(1),
+        conversation,
+        channel: String::new(),
+        joined: false,
+        private: false,
+        grouped: false,
+        groups_open: false,
+    });
+    chat.open_remove_channel_prompt(window, cx);
+}
+
+/// A and B share the registered name `#room[`. Removing A with its
+/// auto-join entry ticked must not take B's, which is the only one listed.
+#[gpui::test]
+fn removing_a_leaves_the_only_entry_which_belongs_to_b(cx: &mut TestAppContext) {
+    let (chat, cx, _file) = new_chat(cx, "#room[");
+    chat.update_in(cx, |chat, window, cx| {
+        let (a, b) = join_a_and_b(chat, cx);
+        assert_ne!(a, b);
+        ask_to_remove_id(chat, a, window, cx);
+        // A's name matches no entry, so no checkbox is offered.
+        assert!(!chat.remove_channel_prompt.as_ref().unwrap().listed);
+        chat.toggle_remove_channel_auto_join(cx);
+        chat.confirm_remove_channel_prompt(window, cx);
+        assert!(chat.state.conversation(a).is_none());
+        assert!(chat.state.conversation(b).is_some());
+    });
+    assert_eq!(file_channels(), "#room[");
+}
+
+/// With both names listed, removing A takes `#room{` only.
+#[gpui::test]
+fn removing_a_takes_only_its_own_entry_when_both_are_listed(cx: &mut TestAppContext) {
+    let (chat, cx, _file) = new_chat(cx, "#room[,#room{");
+    chat.update_in(cx, |chat, window, cx| {
+        let (a, b) = join_a_and_b(chat, cx);
+        ask_to_remove_id(chat, a, window, cx);
+        assert!(chat.remove_channel_prompt.as_ref().unwrap().listed);
+        chat.toggle_remove_channel_auto_join(cx);
+        chat.confirm_remove_channel_prompt(window, cx);
+        assert!(chat.state.conversation(a).is_none());
+        assert!(chat.state.conversation(b).is_some());
+    });
+    assert_eq!(file_channels(), "#room[");
+}
+
+/// A topic prompt opened on A, which was then left while B came to answer to
+/// the same spelling, is refused instead of reaching B.
+#[gpui::test]
+fn a_topic_prompt_opened_on_a_is_refused_after_a_left(cx: &mut TestAppContext) {
+    use cayenchat_irc_core::{CaseMapping, ChannelEvent, ConnectionEvent};
+    let (chat, cx, _file) = new_chat(cx, "#room[");
+    chat.update_in(cx, |chat, window, cx| {
+        let (a, _b) = join_a_and_b(chat, cx);
+        let shown = chat
+            .conversation_ids
+            .send_channel_name(NetworkId(1), a)
+            .unwrap()
+            .to_owned();
+        chat.show_member_prompt(
+            NetworkId(1),
+            shown,
+            crate::MemberPromptKind::Topic,
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            window,
+            cx,
+        );
+        chat.member_prompt.as_mut().unwrap().channel = Some(a);
+        let events = vec![
+            Event::Channel(ChannelEvent::Parted {
+                channel: "#room{".into(),
+            }),
+            Event::Connection(ConnectionEvent::NameRule(CaseMapping::Rfc1459.rule())),
+        ];
+        chat.handle_events(NetworkId(1), events, Worker::Running, cx);
+        chat.member_prompt
+            .as_ref()
+            .unwrap()
+            .input
+            .update(cx, |input, cx| input.set_text("stale topic", cx));
+        chat.submit_member_prompt(window, cx);
+        assert_eq!(
+            chat.prompt_feedback.as_deref(),
+            Some(chat.i18n.text(crate::localization::Key::WaitJoin).as_str())
+        );
+        assert!(chat.member_prompt.is_some());
+    });
 }

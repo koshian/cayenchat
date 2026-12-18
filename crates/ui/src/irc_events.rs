@@ -338,6 +338,49 @@ impl ConversationIds {
         }
     }
 
+    /// The conversation a configured channel name means, among the names held
+    /// now (joined, else last joined, else registered). An exact spelling
+    /// wins. Before the server's comparison rule is known nothing else
+    /// matches; after, a single candidate that compares equal does. Nothing is
+    /// allocated: a name no conversation holds is `Missing`.
+    fn configured_pick(&self, state: &AppState, network: NetworkId, name: &str) -> Pick {
+        let rule = state.name_rule(network);
+        let folded_name = self.known_rules.contains(&network).then(|| rule.fold(name));
+        let (mut exact_count, mut folded_count) = (0, 0);
+        let (mut exact, mut folded) = (None, None);
+        for ((owner, id), registered) in &self.channel_names {
+            if *owner != network {
+                continue;
+            }
+            let held = self.match_name(network, *id).unwrap_or(registered);
+            if held == name {
+                exact_count += 1;
+                exact = Some(*id);
+            }
+            if folded_name.as_deref() == Some(rule.fold(held).as_str()) {
+                folded_count += 1;
+                folded = Some(*id);
+            }
+        }
+        match (exact_count, folded_count, exact, folded) {
+            (1, _, Some(id), _) | (0, 1, _, Some(id)) => Pick::Found(id),
+            (0, 0, _, _) => Pick::Missing,
+            _ => Pick::Ambiguous,
+        }
+    }
+
+    /// The conversation a configured channel name stands for now, without
+    /// assigning one. Settings edits (an auto-join entry to remove) use it to
+    /// tell which entries belong to which conversation.
+    pub(crate) fn configured_match(
+        &self,
+        state: &AppState,
+        network: NetworkId,
+        name: &str,
+    ) -> Option<ConversationId> {
+        self.configured_pick(state, network, name).id()
+    }
+
     pub(crate) fn configured_channels(
         &mut self,
         state: &AppState,
@@ -346,44 +389,15 @@ impl ConversationIds {
     ) -> Vec<(String, Option<ConversationId>)> {
         let mut result = Vec::with_capacity(channels.len());
         for name in channels {
-            let rule = state.name_rule(network);
-            let candidates: Vec<_> = self
-                .channel_names
-                .iter()
-                .filter(|((owner, _), _)| *owner == network)
-                .map(|((owner, id), held)| (*id, self.match_name(*owner, *id).unwrap_or(held)))
-                .collect();
-            let exact: Vec<_> = candidates
-                .iter()
-                .filter_map(|(id, held)| (*held == name).then_some(*id))
-                .collect();
-            let id = if exact.len() == 1 {
-                exact.first().copied()
-            } else if exact.is_empty() && !self.known_rules.contains(&network) {
-                if candidates.iter().any(|(_, held)| held == &name) {
-                    None
-                } else {
+            // An ambiguous name is given no ID and changes no conversation.
+            let id = match self.configured_pick(state, network, &name) {
+                Pick::Found(id) => Some(id),
+                Pick::Ambiguous => None,
+                Pick::Missing => {
                     let id = self.allocate(state);
                     self.channel_names.insert((network, id), name.clone());
                     Some(id)
                 }
-            } else if exact.is_empty() {
-                let folded_name = rule.fold(&name);
-                let folded: Vec<_> = candidates
-                    .iter()
-                    .filter_map(|(id, held)| (rule.fold(held) == folded_name).then_some(*id))
-                    .collect();
-                if folded.len() == 1 {
-                    folded.first().copied()
-                } else if folded.is_empty() {
-                    let id = self.allocate(state);
-                    self.channel_names.insert((network, id), name.clone());
-                    Some(id)
-                } else {
-                    None
-                }
-            } else {
-                None
             };
             if let Some(id) = id
                 && !self.channels.values().any(|ids| ids.contains(&id))
@@ -3832,5 +3846,108 @@ mod conversation_id_tests {
             assert_eq!(ids.joined_channel(&state, network, "#room["), Some(b));
             assert_eq!(ids.joined_channel(&state, network, "#room{"), Some(a));
         }
+    }
+
+    /// D128's example: `#room[` is the only configured name, `#room{` was
+    /// joined under RFC1459 (A, registered `#room[`) and `#room[` under ASCII
+    /// (B).
+    fn registered_name_shared_by_a_and_b() -> (Pair, ConversationId, ConversationId) {
+        let network = NetworkId(140);
+        let mut state = AppState::with_networks(vec![NetworkConfig {
+            id: network,
+            name: "d128".into(),
+            channels: Vec::new(),
+            name_rule: rfc1459(),
+        }]);
+        let mut ids = ConversationIds::empty();
+        let configured = ids.configured_channels(&state, network, vec!["#room[".into()]);
+        state.reset_network_with_ids(network, configured);
+        dispatch(&mut ids, &mut state, network, join("#room{"));
+        let a = ids.joined_channel(&state, network, "#room{").unwrap();
+        let ascii = NameRule::ascii_caseless(&[]);
+        state.set_name_rule(network, ascii);
+        ids.reindex(&state, network, ascii);
+        ids.known_rules.insert(network);
+        dispatch(&mut ids, &mut state, network, join("#room["));
+        let b = ids.joined_channel(&state, network, "#room[").unwrap();
+        assert_ne!(a, b);
+        let pair = Pair {
+            state,
+            ids,
+            network,
+            square: b,
+            curly: a,
+        };
+        (pair, a, b)
+    }
+
+    /// The auto-join entries one conversation owns, by the Adapter's match:
+    /// removing A's must not take B's setting, in either configuration.
+    #[::core::prelude::v1::test]
+    fn removing_a_conversation_takes_only_its_own_auto_join_entries() {
+        use crate::channel_settings_dialog::{auto_join_listed, remove_auto_join};
+        let (p, a, b) = registered_name_shared_by_a_and_b();
+        let network = p.network;
+        let next = p.ids.next;
+        assert_eq!(p.ids.configured_match(&p.state, network, "#room["), Some(b));
+        assert_eq!(p.ids.configured_match(&p.state, network, "#room{"), Some(a));
+        assert_eq!(p.ids.configured_match(&p.state, network, "#room#"), None);
+        assert_eq!(p.ids.next, next, "matching assigns no ID");
+        let owns = |id| {
+            let (state, ids) = (&p.state, &p.ids);
+            move |name: &str| ids.configured_match(state, network, name) == Some(id)
+        };
+        // Only B's `#room[` is configured: removing A changes nothing.
+        let mut profile = crate::settings_with_channels("#room[")
+            .selected_profile()
+            .unwrap()
+            .clone();
+        assert!(!auto_join_listed(&profile, owns(a)));
+        assert!(!remove_auto_join(&mut profile, owns(a)));
+        assert_eq!(profile.channels, "#room[");
+        assert!(auto_join_listed(&profile, owns(b)));
+        assert!(remove_auto_join(&mut profile, owns(b)));
+        assert_eq!(profile.channels, "");
+        // Both configured: removing A leaves B's.
+        let mut profile = crate::settings_with_channels("#room[,-#room{")
+            .selected_profile()
+            .unwrap()
+            .clone();
+        assert!(remove_auto_join(&mut profile, owns(a)));
+        assert_eq!(profile.channels, "#room[");
+    }
+
+    /// A configured name that now compares equal to two conversations is
+    /// neither matched nor numbered, and no conversation changes.
+    #[::core::prelude::v1::test]
+    fn an_ambiguous_configured_name_matches_nothing_and_assigns_nothing() {
+        let (mut p, a, b) = registered_name_shared_by_a_and_b();
+        let network = p.network;
+        set_rule(&mut p, rfc1459());
+        let next = p.ids.next;
+        assert_eq!(p.ids.configured_match(&p.state, network, "#ROOM{"), None);
+        let result = p
+            .ids
+            .configured_channels(&p.state, network, vec!["#ROOM{".into()]);
+        assert_eq!(result, vec![("#ROOM{".to_owned(), None)]);
+        assert_eq!(p.ids.next, next);
+        assert!(p.state.conversation(a).is_some());
+        assert!(p.state.conversation(b).is_some());
+    }
+
+    /// A topic or mode prompt opened on A sends only while A is joined under
+    /// the name it showed; after A is gone the Adapter names nothing for it,
+    /// even though B now answers to that spelling.
+    #[::core::prelude::v1::test]
+    fn a_prompt_opened_on_a_is_refused_once_a_has_left() {
+        let (mut p, a, b) = registered_name_shared_by_a_and_b();
+        let network = p.network;
+        let shown = p.ids.send_channel_name(network, a).map(str::to_owned);
+        assert_eq!(shown.as_deref(), Some("#room{"));
+        dispatch(&mut p.ids, &mut p.state, network, part("#room{"));
+        set_rule(&mut p, rfc1459());
+        assert_eq!(p.ids.send_channel_name(network, a), None);
+        assert_eq!(p.ids.send_channel_name(network, b), Some("#room["));
+        assert_ne!(p.ids.send_channel_name(network, a), shown.as_deref());
     }
 }

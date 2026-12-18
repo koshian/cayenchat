@@ -660,6 +660,7 @@
   "channel_key_forget_failed": "{channel} に参加しましたが、古い保存済みチャンネルキーを削除できませんでした: {error}",
   "event_nick_rejected": "サーバーがニックネーム {nickname} を拒否しました（使用中または無効）。別のニックネームを入力してください。",
   "event_nick_retry": "ニックネーム {nickname} で登録を再試行します。",
+  "event_config_channel_ambiguous": "自動参加の設定 {channel} は開いている複数のチャンネルに当てはまるため、どれにも適用しませんでした。",
   "event_message_queued": "{channel} への送信を受け付けました。",
   "wait_registration": "登録完了までお待ちください。",
   "wait_join": "チャンネルへの参加完了までお待ちください。",

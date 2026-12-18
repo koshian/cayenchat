@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use crate::wallpaper_crop::CropState;
 
-use cayenchat_model::{display, names::NameRule};
+use cayenchat_model::{ConversationId, NetworkId, display, names::NameRule};
 use cayenchat_storage::{
     AutoJoinEntry, ChannelLook, CharRefMode, DEFAULT_WALLPAPER_BLUR, MAX_FONT_SIZE,
     MAX_WALLPAPER_BLUR, MAX_WALLPAPER_BRIGHTNESS, MAX_WALLPAPER_PATH_BYTES,
@@ -145,25 +145,27 @@ pub(crate) fn apply_auto_join(
     text
 }
 
-/// Whether the profile's auto-join list holds `channel`, on or off.
-pub(crate) fn auto_join_listed(profile: &ServerProfile, channel: &str, mapping: NameRule) -> bool {
+/// Whether the profile's auto-join list holds an entry `is_channel` accepts,
+/// on or off. The caller says which entry names mean its conversation (the
+/// Adapter's match of a configured name), so one name that merely compares
+/// equal to another conversation's is not taken for it.
+pub(crate) fn auto_join_listed(profile: &ServerProfile, is_channel: impl Fn(&str) -> bool) -> bool {
     profile
         .auto_join_entries()
         .iter()
-        .any(|entry| mapping.same(&entry.name, channel))
+        .any(|entry| is_channel(&entry.name))
 }
 
-/// Takes every entry of `channel` out of the profile's auto-join list,
-/// rather than switching it off (#1375). Whether any was there; a list
+/// Takes every entry `is_channel` accepts out of the profile's auto-join
+/// list, rather than switching it off (#1375). Whether any was there; a list
 /// without it is left as written.
 pub(crate) fn remove_auto_join(
     profile: &mut ServerProfile,
-    channel: &str,
-    mapping: NameRule,
+    is_channel: impl Fn(&str) -> bool,
 ) -> bool {
     let mut entries = profile.auto_join_entries();
     let before = entries.len();
-    entries.retain(|entry| !mapping.same(&entry.name, channel));
+    entries.retain(|entry| !is_channel(&entry.name));
     if entries.len() == before {
         return false;
     }
@@ -1686,14 +1688,14 @@ impl ChatWindow {
         self.commit_channel_settings(settings, window, cx)
     }
 
-    /// Takes `channel` out of the auto-join list of profile `profile_id`
+    /// Takes the entries naming conversation `id` out of the auto-join list of profile `profile_id`
     /// (the channel tree's Remove, #1375), by the same path as
     /// [`Self::apply_channel_settings`]. A channel not listed changes nothing.
     pub(crate) fn remove_auto_join_channel(
         &mut self,
         profile_id: &str,
-        channel: &str,
-        mapping: NameRule,
+        network: NetworkId,
+        id: ConversationId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
@@ -1701,7 +1703,11 @@ impl ChatWindow {
         let Some(profile) = settings.profile_mut(profile_id) else {
             return Err(format!("unknown server profile: {profile_id}"));
         };
-        if !remove_auto_join(profile, channel, mapping) {
+        let conversation_ids = &self.conversation_ids;
+        let state = &self.state;
+        if !remove_auto_join(profile, |name| {
+            conversation_ids.configured_match(state, network, name) == Some(id)
+        }) {
             return Ok(());
         }
         self.commit_channel_settings(settings, window, cx)
