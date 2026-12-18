@@ -1761,6 +1761,23 @@ with 1 (2 for a wrong command line, an unknown model included).
   Japanese; `--from auto` detects it). The release build is a GUI program, so
   run it from a console or redirect its output.
 
+#### Cayenslate without CayenChat (#1586, D126)
+
+`cargo build -p cayenslate -p cayenslate-gui -p cayenslated [--features llama]`
+makes the command `cayenslate`, the window `cayenslate-gui` and the daemon
+`cayenslated`; the first two look for the daemon (and `cayenslate` for the
+window) in the folder of their own executable. `cayenslate` is the command of
+the section above as an executable of its own: the same options, input and
+output, but with Cayenslate's settings (`Cayenslate/settings.json`; see D126)
+and, for `--panel`, Cayenslate's window, which it starts when it is not running.
+`cayenslate-gui [--settings]` opens the translation window; Ctrl+, (Cmd+, on
+macOS) opens the settings, where the models are downloaded after the license
+question and an external server is set up. The model directory and the daemon
+are CayenChat's, so a model downloaded by either is used by both. To check
+that the dependency tree has no chat code:
+`cargo tree -p cayenslate -p cayenslate-gui | grep -E "irc-core|cayenchat-app|cayenchat-upload|cayenchat-media|cayenchat-ui "`
+prints nothing.
+
 #### Copy twice (macOS and Windows)
 
 Settings > Experimental > "Translate when copying twice" (shown once there is a model; off by default;

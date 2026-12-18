@@ -61,6 +61,35 @@ fn same_language_is_a_usage_error_without_translation() {
 }
 
 #[test]
+fn an_argument_line_break_stays_inside_one_diagnostic_line() {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let status = run(
+        &["--to".into(), "xx\n別の診断行".into()],
+        || DEFAULTS,
+        |_| Ok(String::new()),
+        Host {
+            help: HELP,
+            open_panel: |_| Ok(()),
+        },
+        &mut &b"text"[..],
+        &mut out,
+        &mut err,
+    );
+    let err = String::from_utf8(err).unwrap();
+
+    assert_eq!((status, out.as_slice()), (EXIT_USAGE, &b""[..]));
+    assert!(
+        err.lines()
+            .next()
+            .is_some_and(|line| line.contains("unknown language \"xx 別の診断行\"")),
+        "{err}"
+    );
+    assert!(err.contains(&format!("\n\n{HELP}")));
+    assert!(!err.lines().any(|line| line == "別の診断行"));
+}
+
+#[test]
 fn terminal_output_is_sanitized() {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let status = run(

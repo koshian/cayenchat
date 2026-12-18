@@ -219,6 +219,7 @@ Linux 専用です（仮想ディスプレイと操作に X11 の道具を使う
 | 仮想ディスプレイ | `xvfb` |
 | マウス・キー操作 | `xdotool` |
 | 画面の取り込み（`xwd`） | `x11-apps` |
+| ウィンドウ属性（`xprop`） | `x11-utils` |
 | クリップボードの読み取り | `xclip` |
 | Ergo のビルド | Go 1.26 以上（古い Go しかない場合は下記） |
 
@@ -226,7 +227,7 @@ Python 3 は標準ライブラリだけを使います。
 
 ```sh
 sudo apt-get install libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
-  mesa-vulkan-drivers xvfb xdotool x11-apps xclip
+  mesa-vulkan-drivers xvfb xdotool x11-apps x11-utils xclip
 ```
 
 ### 実行する

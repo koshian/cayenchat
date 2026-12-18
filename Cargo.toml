@@ -7,10 +7,12 @@ members = [
   "crates/media",
   "crates/translate",
   "crates/translate-cli",
+  "crates/cayenslate",
   "crates/cayenslated",
   "crates/app",
   "crates/ui-common",
   "crates/translate-ui",
+  "crates/cayenslate-gui",
   "crates/webui",
   "crates/ui",
 ]
