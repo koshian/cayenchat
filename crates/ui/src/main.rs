@@ -150,6 +150,7 @@ use cayenchat_translate_ui::pair as translate_pair;
 use cayenchat_ui_common::input::select_unit;
 use cayenchat_ui_common::{list_keys, splitter};
 use channel_groups::GroupMenu;
+use draft_input::DraftInput;
 use futures_util::StreamExt;
 use gpui::{prelude::*, *};
 use input::TextInput;
@@ -161,7 +162,6 @@ use notifier::{DesktopNotification, Notifier};
 use os_text::WindowOsText;
 use session::ServerSession;
 use settings_window::{SettingsTab, SettingsWindow, settings_field};
-use std::ops::Range;
 use std::{
     borrow::Cow,
     cell::Cell,
@@ -1027,7 +1027,7 @@ struct ChatWindow {
     // title) after the event batch.
     join_selected: Option<ConversationId>,
     /// Editing, focus and sent history for each conversation.
-    draft_input: Entity<draft_input::DraftInput>,
+    draft_input: Entity<DraftInput>,
     /// The error of the open member prompt, drawn inside it. Errors anywhere
     /// else go to `notices`, never into the draft row (#528).
     prompt_feedback: Option<String>,
@@ -1614,33 +1614,10 @@ impl ChatWindow {
             }
         }
         let state = AppState::with_networks_and_ids(networks, channel_ids);
-        let mut inputs = HashMap::new();
         let placeholder = draft_placeholder(&i18n, saved.send_key);
-        for key in std::iter::once(Selection::None)
-            .chain(
-                state
-                    .networks()
-                    .iter()
-                    .map(|server| Selection::Server(server.id)),
-            )
-            .chain(
-                state
-                    .conversations()
-                    .iter()
-                    .map(|channel| Selection::Channel(channel.id)),
-            )
-        {
-            inputs.insert(
-                key,
-                cx.new(|cx| {
-                    let mut input = TextInput::new_live(&placeholder, cx);
-                    input.enable_upload_action();
-                    input
-                }),
-            );
-        }
         let selection = state.selection();
-        let draft_input = cx.new(|cx| draft_input::DraftInput::new(selection, inputs, cx));
+        let draft_input =
+            cx.new(|cx| DraftInput::new(selection, draft_selections(&state), &placeholder, cx));
         window.focus(
             &draft_input
                 .read(cx)
@@ -2455,23 +2432,8 @@ impl ChatWindow {
     /// Creates draft inputs for servers and conversations that lack one.
     fn ensure_inputs(&mut self, cx: &mut Context<Self>) {
         let placeholder = draft_placeholder(&self.i18n, self.send_key);
-        // Selection::None has a draft too, shown while no server exists.
-        let keys: Vec<Selection> = std::iter::once(Selection::None)
-            .chain(
-                self.state
-                    .networks()
-                    .iter()
-                    .map(|server| Selection::Server(server.id)),
-            )
-            .chain(
-                self.state
-                    .conversations()
-                    .iter()
-                    .map(|channel| Selection::Channel(channel.id)),
-            )
-            .collect();
         self.draft_input.update(cx, |draft, cx| {
-            draft.ensure_inputs(keys, &placeholder, cx);
+            draft.ensure_inputs(draft_selections(&self.state), &placeholder, cx);
         });
     }
 
@@ -5850,6 +5812,23 @@ enum Submit {
     Notice,
 }
 
+// An empty server list still has a draft.
+fn draft_selections(state: &AppState) -> impl Iterator<Item = Selection> {
+    std::iter::once(Selection::None)
+        .chain(
+            state
+                .networks()
+                .iter()
+                .map(|server| Selection::Server(server.id)),
+        )
+        .chain(
+            state
+                .conversations()
+                .iter()
+                .map(|channel| Selection::Channel(channel.id)),
+        )
+}
+
 /// The hint in an empty draft, naming the key that sends.
 fn draft_placeholder(i18n: &Localizer, send_key: SendKey) -> String {
     i18n.text(match send_key {
@@ -6313,146 +6292,14 @@ impl Render for ChatWindow {
     }
 }
 
-/// The input method of the channel log: the log holds no text, so it stands in
-/// for the selected draft. Every call, queries and unmarking included, goes to
-/// the draft so ranges and the composition state stay consistent, and anything
-/// that changes text also moves focus there. Plain typing arrives here too
-/// (unhandled key presses fall through to the input handler), so the first key
-/// still reaches the platform input method. The handler is swapped only at the
-/// next frame, so the calls before it keep arriving here.
-impl EntityInputHandler for ChatWindow {
-    fn text_for_range(
-        &mut self,
-        range: Range<usize>,
-        actual: &mut Option<Range<usize>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<String> {
-        let input = self.draft_for_log_input(cx)?;
-        input.update(cx, |input, cx| {
-            input.text_for_range(range, actual, window, cx)
-        })
-    }
-
-    fn selected_text_range(
-        &mut self,
-        ignore_disabled_input: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<UTF16Selection> {
-        let input = self.draft_for_log_input(cx)?;
-        input.update(cx, |input, cx| {
-            input.selected_text_range(ignore_disabled_input, window, cx)
-        })
-    }
-
-    fn marked_text_range(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Range<usize>> {
-        let input = self.draft_for_log_input(cx)?;
-        input.update(cx, |input, cx| input.marked_text_range(window, cx))
-    }
-
-    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(input) = self.draft_for_log_input(cx) {
-            input.update(cx, |input, cx| input.unmark_text(window, cx));
-        }
-    }
-
-    fn replace_text_in_range(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(input) = self.draft_for_log_input(cx) {
-            window.focus(&input.focus_handle(cx), cx);
-            input.update(cx, |input, cx| {
-                input.replace_text_in_range(range, text, window, cx)
-            });
-        }
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        selected: Option<Range<usize>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(input) = self.draft_for_log_input(cx) {
-            window.focus(&input.focus_handle(cx), cx);
-            input.update(cx, |input, cx| {
-                input.replace_and_mark_text_in_range(range, text, selected, window, cx)
-            });
-        }
-    }
-
-    fn bounds_for_range(
-        &mut self,
-        range: Range<usize>,
-        bounds: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
-        let input = self.draft_for_log_input(cx)?;
-        input.update(cx, |input, cx| {
-            input.bounds_for_range(range, bounds, window, cx)
-        })
-    }
-
-    fn character_index_for_point(
-        &mut self,
-        point: gpui::Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        let input = self.draft_for_log_input(cx)?;
-        input.update(cx, |input, cx| {
-            input.character_index_for_point(point, window, cx)
-        })
-    }
-}
-
 impl ChatWindow {
-    /// An invisible element that registers this window as the input method
-    /// while `focus` holds focus, so typing and IME composition in a pane that
-    /// holds no text reach the draft.
-    fn input_to_draft(&self, focus: &FocusHandle, cx: &mut Context<Self>) -> impl IntoElement {
-        let focus = focus.clone();
-        let window_entity = cx.entity();
-        canvas(
-            |_, _, _| {},
-            move |bounds, _, window, cx| {
-                window.handle_input(
-                    &focus,
-                    ElementInputHandler::new(bounds, window_entity.clone()),
-                    cx,
-                );
-            },
-        )
-        .absolute()
-        .size_full()
-    }
-
-    /// The draft that input arriving at the log is meant for.
-    fn draft_for_log_input(&self, cx: &App) -> Option<Entity<TextInput>> {
-        self.draft_input.read(cx).input(self.state.selection())
-    }
-
     fn draft_for(&self, selection: Selection, cx: &App) -> Entity<TextInput> {
         self.draft_input
             .read(cx)
             .input(selection)
             .expect("each selection has a draft input")
     }
-}
 
-impl ChatWindow {
     fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme::current(cx);
         self.sync_log_lists(cx);
@@ -6630,7 +6477,7 @@ impl ChatWindow {
             .when_some(look.text, |d, color| d.text_color(color))
             .children(wallpaper)
             .children(log_frame(channel_log_bg, frame_slice.as_ref()))
-            .child(self.input_to_draft(&self.log_focus, cx))
+            .child(DraftInput::forward_from(&self.draft_input, &self.log_focus))
             .child(panes.channel_log.clone().cached(pane_style()))
             // After the log: it draws where the log's rows asked.
             .child(panes.preview_spinners.clone());
@@ -6684,7 +6531,10 @@ impl ChatWindow {
                 |d, size| d.text_size(size),
             )
             .children(members_wallpaper)
-            .child(self.input_to_draft(&self.members_focus, cx))
+            .child(DraftInput::forward_from(
+                &self.draft_input,
+                &self.members_focus,
+            ))
             .child(panes.member_list.clone().cached(pane_style()));
 
         let mut channel_log_pane = div()
@@ -6894,7 +6744,10 @@ impl ChatWindow {
                     .w_full()
                     .when(!tree_shown, |d| d.bg(theme.panes.channel_tree))
                     .children(tree_wallpaper)
-                    .child(self.input_to_draft(&self.tree_focus, cx))
+                    .child(DraftInput::forward_from(
+                        &self.draft_input,
+                        &self.tree_focus,
+                    ))
                     .child(AnyView::from(panes.channel_tree.clone()).cached(pane_style().w_full())),
             );
 
