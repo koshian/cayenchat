@@ -30,12 +30,12 @@ use cayenchat_translate::{
 use gpui::{prelude::*, *};
 
 use crate::ChatWindow;
-use crate::copy_helper;
 use crate::localization::Key as TextKey;
 use crate::theme::Theme;
 use crate::tooltip::TextTooltip;
 use crate::translate_daemon;
 use cayenchat_translate_ui::ReceivedTranslations;
+use cayenchat_translate_ui::copy_helper;
 pub(crate) use cayenchat_translate_ui::{Key, Pressed, View};
 
 /// The group of a message row: its button shows while the row is hovered.
@@ -374,6 +374,7 @@ impl Translations {
     pub(crate) fn force_ready(&mut self) {
         self.enabled = true;
         self.installed = ModelId::ALL.into_iter().collect();
+        TEST_MODELS.with_borrow_mut(|models| *models = self.installed.clone());
     }
 
     pub(crate) fn target(&self) -> Language {
@@ -398,6 +399,7 @@ impl Translations {
     /// model that losing one causes.
     #[cfg(test)]
     pub(crate) fn force_installed(&mut self, installed: HashSet<ModelId>) {
+        TEST_MODELS.with_borrow_mut(|models| *models = installed.clone());
         self.installed = installed;
     }
 
@@ -704,7 +706,10 @@ impl ChatWindow {
         } else if self.copy_helper.as_ref().map(copy_helper::Helper::key) != Some(key) {
             // Not running, or waiting for another key: a new one.
             self.copy_helper = None;
-            self.copy_helper = copy_helper::Helper::start(key);
+            self.copy_helper = cayenchat_storage::translation_ipc_path()
+                .ok()
+                .zip(cayenchat_storage::copy_helper_lock_path().ok())
+                .and_then(|(door, lock)| copy_helper::Helper::start(&door, &lock, key));
         }
         self.close_unusable_translation_views(&lost, cx);
         self.redraw_translations(&changed, cx);

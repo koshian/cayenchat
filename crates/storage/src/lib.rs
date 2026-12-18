@@ -2903,6 +2903,21 @@ pub fn cayenslate_settings_path() -> Result<PathBuf, String> {
     }
 }
 
+/// The lock file of the copy-twice helpers (#1587): shared by CayenChat and
+/// Cayenslate, so that only one helper of the user watches the clipboard at a
+/// time and one double copy opens one window. Nothing is created here.
+pub fn copy_helper_lock_path() -> Result<PathBuf, String> {
+    #[cfg(feature = "test-build")]
+    {
+        Ok(test_build_directory()?.join("copy-helper.lock"))
+    }
+    #[cfg(not(feature = "test-build"))]
+    {
+        let base = dirs::data_dir().ok_or("Could not find the user data directory.")?;
+        Ok(base.join("cayenchat-shared").join("copy-helper.lock"))
+    }
+}
+
 /// Where the running Cayenslate window listens for `cayenslate --panel`
 /// (#1586): a socket (`<runtime directory>`, else `<data directory>`,
 /// `/cayenslate/ipc/panel.sock`; a test build's directory instead) or, on
@@ -3548,6 +3563,31 @@ pub fn keep_unreadable_copy_of(path: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CayenChat and Cayenslate run side by side (#1587): what is each
+    /// product's own must never be the other's, and what is shared (the
+    /// daemon, the models) is one place by construction, not by two
+    /// functions that happen to agree.
+    #[test]
+    fn the_two_products_have_their_own_settings_doors_and_keys() {
+        let settings = settings_path().unwrap();
+        let slate_settings = cayenslate_settings_path().unwrap();
+        assert_ne!(settings, slate_settings);
+        assert_ne!(
+            translation_ipc_path().unwrap(),
+            cayenslate_ipc_path().unwrap()
+        );
+        assert_ne!(
+            SecretKey::TranslationServerKey.name(),
+            SecretKey::CayenslateServerKey.name()
+        );
+        // Shared: one daemon destination and one model directory, neither
+        // named after a product's own settings.
+        let daemon = translation_daemon_path().unwrap();
+        assert_ne!(daemon, translation_ipc_path().unwrap());
+        assert_ne!(daemon, cayenslate_ipc_path().unwrap());
+        assert!(translation_model_directory().unwrap().ends_with("models"));
+    }
 
     #[test]
     fn disabled_auto_join_entries_stay_saved_but_are_not_joined() {

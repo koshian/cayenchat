@@ -135,7 +135,7 @@ pub fn translator(settings: &Settings) -> Result<Translator, Error> {
             let backend = settings.credential_backend;
             server_translator(&server, move |_| {
                 CredentialStore::open(backend)
-                    .get(&SecretKey::TranslationServerKey)
+                    .get(&SecretKey::CayenslateServerKey)
                     .map_err(|_| Error::Server)
             })
         }

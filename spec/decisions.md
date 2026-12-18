@@ -6683,14 +6683,93 @@ What was decided:
   `storage::CredentialStore` under the same item as CayenChat's translation
   server key, bound to its address by `storage::bind_translation_key` (moved
   there from `ui`, so both use one rule). It never reaches the settings file.
-  Known limit: both products therefore share that one saved key; separating
-  it is part of #1587.
+  Superseded by D129 (#1587): each product has its own saved key.
 - **Window.** Closing the last window ends the program; the settings open with
   Ctrl+, (Cmd+, on macOS) and on their own at the first start, when there is
   neither a model nor a server. The settings window uses the shared model rows
   and server fields and the buttons of its own file rather than the Kit
   (`gpui-component`) of CayenChat's settings window, which is part of `ui`;
   moving the settings pages onto the Kit is left for later.
-- **Not done here.** No copy-twice helper (#1587), no packaging, no tags or
-  versions of its own (#1588), no About window, and no editor for the command's
+- **Not done here.** No copy-twice helper (added by D129, #1587), no packaging,
+  no tags or versions of its own (#1588), no About window, and no editor for the command's
   default languages (they are in the settings file).
+
+## D129 — CayenChat and Cayenslate side by side (#1587, part 3 of #1568)
+
+**Status:** Accepted; implemented for #1587. Packaging and versions are #1588.
+
+Either product runs alone, or both together, for one user. What is shared is
+what D125 and D126 already share: the daemon `cayenslated` (one destination,
+one copy of each model in memory) and the model directory
+(`storage::translation_model_directory`); a model one downloads the other
+uses. Everything else is each product's own. Decided:
+
+- **Settings.** `Cayenslate/settings.json` (D126) and CayenChat's
+  `settings.json` are never read or written by the other product; a broken one
+  does not stop the other (`cayenslate` settings test, `storage` path test).
+- **The API key of an external server** is saved under its own credential item,
+  `SecretKey::CayenslateServerKey` (`cayenslate/server/api-key`), not
+  CayenChat's `TranslationServerKey`. Deleting, replacing or moving to another
+  credential store in one product leaves the other's key alone (CayenChat's
+  move of secrets lists only its own keys). A key an early Cayenslate saved
+  under CayenChat's item is not moved: Cayenslate had not been released, and
+  the key is entered again.
+- **Writes to the credential store.** The credential file (and, on macOS,
+  the one vault entry that a process reads once and wrote back whole) is
+  shared, and a write reads it, changes one secret and writes the whole.
+  Two programs that read the same contents each wrote back their own change
+  and the later one deleted the earlier (the IRC passwords too). So a write
+  holds a lock across programs from the read to the write: an advisory lock
+  on a file beside the credentials (`credentials.lock`,
+  `credentials::ProgramsLock`), released when the write ends or the process
+  does. On macOS a write also starts from the vault as the store holds it now
+  (`VaultBackend::reload`), not from the copy read at the first look; lookups
+  still read once. Cost: a write asks the store once more, and waits for a
+  write of the other program, which on macOS may wait for the user to answer
+  a Keychain prompt. A lock that cannot be taken refuses the write
+  (an error, nothing is overwritten); a lookup then keeps an old entry where
+  it is for a later try. `storage/tests/two_programs.rs` runs six processes
+  that write at the same moment over one file.
+- **Copy twice: which window opens.** One copy opens one window, and the text
+  goes only to the product whose switch allowed it. The helper
+  (`translate-ui`'s `copy_helper`, D102) is shared code, and each product
+  starts it from its own executable (`cayenchat copy-helper`,
+  `cayenslate-gui copy-helper`) while its own copy-twice setting is on
+  (`experimental.copy_helper`; Cayenslate's `copy_helper`, off by default,
+  macOS and Windows only, double copy only). The helper is told its product's
+  door and hands the text to that door and no other: CayenChat's setting
+  never sends text to Cayenslate, whose server may be an external one the
+  user has not allowed for this, nor the reverse. Neither product's refusal
+  is passed on to the other. Only one helper of the user watches at a time:
+  they share a lock file (`copy-helper.lock`, `copy_helper::take_the_watch`);
+  the one holding it watches, and the others wait and the first takes over
+  when the holder's product quits (the lock goes with the process, also when
+  killed). A helper that cannot open or lock the file does not watch and
+  exits with an error, as it cannot tell whether another one does. With both running and both switches on, the product whose helper took the lock first
+  (not necessarily the one started first) gets the copies, and the other's switch has no effect until it quits; the
+  settings' texts say so. Reason: two watchers would send one copy to both.
+  Cost, accepted: a helper waiting for the watch is a process that does
+  nothing; a hotkey (`--key`) is also under the one watch.
+- **A model the other product downloaded or deleted.** Each product reads the
+  model directory at its start and when its own settings change it. A panel
+  request for a local model checks that model's file first (one stat per
+  request) and, when it differs from the cache, reads the directory again, so
+  it goes on or is refused by what is there now, in both directions
+  (`translate_ipc` and Cayenslate's `answer_panel_job`). Nothing is scanned per
+  frame.
+- **Ending, updating, removing.** Closing one product ends only its own
+  processes (the daemon exits idle by itself, D125); the other's window,
+  door and settings are untouched. A daemon of another protocol version runs
+  beside this one (D125). Removing a product removes its own settings only; the
+  shared models and the daemon stay for the other.
+- **Checked here (Linux).** `cargo test -p cayenchat-storage` (processes over
+  one credential file, also at the same moment; distinct settings paths, doors
+  and keys; vault write after another process's write), `-p cayenslate`
+  (settings isolation), `-p cayenchat-translate-ui copy_helper` (one helper
+  holds the watch and the next takes over; the helper's arguments), and the
+  existing daemon process tests for two clients of one daemon
+  (`cayenslated/tests/process.rs`). The daemon tests show that the daemon
+  answers two clients, not a translation with a real model. Not checked: a
+  real double copy on macOS and Windows with both products running, and the
+  macOS Keychain; the macOS and Windows build of the moved helper (this
+  environment cannot cross-build them).

@@ -39,6 +39,10 @@ pub struct Settings {
     pub server_key_url: String,
     /// Where the API key is kept.
     pub credential_backend: CredentialBackendKind,
+    /// Whether the copy-twice helper runs while Cayenslate does (#1587;
+    /// macOS and Windows). Off by default, as in CayenChat: copying twice
+    /// opens the window with the text only when the user has asked for it.
+    pub copy_helper: bool,
 }
 
 impl Default for Settings {
@@ -55,6 +59,7 @@ impl Default for Settings {
             server_key_saved: false,
             server_key_url: String::new(),
             credential_backend: CredentialBackendKind::default(),
+            copy_helper: false,
         }
     }
 }

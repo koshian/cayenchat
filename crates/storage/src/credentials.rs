@@ -99,6 +99,11 @@ pub enum SecretKey {
     ChannelKey { profile: String, channel: String },
     /// The API key of the external translation server (#1390).
     TranslationServerKey,
+    /// The API key of the external translation server of Cayenslate (#1587),
+    /// kept apart from CayenChat's: each product's server, and so its key,
+    /// is its own setting, and neither product deletes or replaces the
+    /// other's.
+    CayenslateServerKey,
 }
 
 impl SecretKey {
@@ -165,6 +170,7 @@ impl SecretKey {
                 format!("connection/{profile}/channel-key/{channel}")
             }
             Self::TranslationServerKey => "translation/server/api-key".to_owned(),
+            Self::CayenslateServerKey => "cayenslate/server/api-key".to_owned(),
         }
     }
 }
@@ -450,7 +456,11 @@ impl SystemBackend {
             .get_or_init(|| {
                 let entries: Arc<dyn EntryStore> = Arc::new(KeyringEntries);
                 if cfg!(target_os = "macos") {
-                    Arc::new(VaultBackend::new(entries))
+                    let vault = VaultBackend::new(entries);
+                    Arc::new(match local_credentials_path() {
+                        Ok(path) => vault.with_lock_file(lock_file_beside(&path)),
+                        Err(_) => vault,
+                    })
                 } else {
                     Arc::new(EntryBackend::new(entries))
                 }
@@ -553,6 +563,43 @@ pub const VAULT_ENTRY: &str = "secrets";
 pub struct VaultBackend {
     entries: Arc<dyn EntryStore>,
     state: Mutex<VaultState>,
+    /// The lock file the programs of the user take around a write.
+    lock_path: Option<PathBuf>,
+}
+
+/// A lock across the programs of the user (CayenChat and Cayenslate, #1587)
+/// for a read-modify-write of the credentials: without it, two programs that
+/// read the same contents each write back their own change and the later
+/// write deletes the earlier. It is a lock on a file of its own beside the
+/// credentials, released when dropped or when the process ends, so a program
+/// that dies holding it blocks no one. When the file cannot be locked the
+/// write is refused, so nothing is overwritten without it. With no path
+/// there is nothing to lock (a vault without a file of its own).
+struct ProgramsLock(#[allow(dead_code)] Option<fs::File>);
+
+impl ProgramsLock {
+    fn take(path: Option<&Path>) -> Result<Self, CredentialError> {
+        let Some(path) = path else {
+            return Ok(Self(None));
+        };
+        let io = |error: std::io::Error| CredentialError::Io(error.kind().to_string());
+        if let Some(directory) = path.parent() {
+            let _ = crate::private_file::create_dir(directory);
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .map_err(io)?;
+        file.lock().map_err(io)?;
+        Ok(Self(Some(file)))
+    }
+}
+
+/// The lock file beside a credential file.
+fn lock_file_beside(path: &Path) -> PathBuf {
+    path.with_extension("lock")
 }
 
 #[derive(Default)]
@@ -568,7 +615,14 @@ impl VaultBackend {
         Self {
             entries,
             state: Mutex::new(VaultState::default()),
+            lock_path: None,
         }
+    }
+
+    /// Writes of this vault take the lock file at `path` (see [`ProgramsLock`]).
+    pub fn with_lock_file(mut self, path: PathBuf) -> Self {
+        self.lock_path = Some(path);
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VaultState> {
@@ -587,6 +641,22 @@ impl VaultBackend {
             state.secrets = Some(secrets);
         }
         Ok(state.secrets.as_mut().expect("vault loaded above"))
+    }
+
+    /// The vault as the store holds it now, replacing what this process read
+    /// earlier. A write starts from this, not from the copy kept since the
+    /// first read: another program of the user (CayenChat and Cayenslate
+    /// share the entry, #1587) may have saved a secret since, and writing
+    /// the old copy back whole would delete it. A write is rare, so the
+    /// extra read costs little; lookups still read once. The caller holds
+    /// [`ProgramsLock`] from here to the write, so two programs do not
+    /// start from the same copy.
+    fn reload<'a>(
+        &self,
+        state: &'a mut VaultState,
+    ) -> Result<&'a mut BTreeMap<String, String>, CredentialError> {
+        state.secrets = None;
+        self.loaded(state)
     }
 
     /// Writes `secrets` as the vault; memory changes only after it is stored.
@@ -629,10 +699,13 @@ impl CredentialBackend for VaultBackend {
             state.separate_checked.insert(name);
             return Ok(None);
         };
-        let mut secrets = self.loaded(&mut state)?.clone();
-        secrets.insert(name.clone(), value.clone());
-        if self.store(&mut state, secrets).is_ok() {
-            self.clear_separate(&mut state, &name);
+        // Without the lock the old entry stays where it is, for a later try.
+        if let Ok(_programs) = ProgramsLock::take(self.lock_path.as_deref()) {
+            let mut secrets = self.reload(&mut state)?.clone();
+            secrets.insert(name.clone(), value.clone());
+            if self.store(&mut state, secrets).is_ok() {
+                self.clear_separate(&mut state, &name);
+            }
         }
         Ok(Some(Secret::new(value)))
     }
@@ -640,7 +713,8 @@ impl CredentialBackend for VaultBackend {
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
         let name = key.name();
         let mut state = self.lock();
-        let secrets = self.loaded(&mut state)?;
+        let _programs = ProgramsLock::take(self.lock_path.as_deref())?;
+        let secrets = self.reload(&mut state)?;
         if secrets.get(&name).map(String::as_str) != Some(value.expose()) {
             let mut secrets = secrets.clone();
             secrets.insert(name.clone(), value.expose().to_owned());
@@ -653,7 +727,8 @@ impl CredentialBackend for VaultBackend {
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
         let name = key.name();
         let mut state = self.lock();
-        let secrets = self.loaded(&mut state)?;
+        let _programs = ProgramsLock::take(self.lock_path.as_deref())?;
+        let secrets = self.reload(&mut state)?;
         if secrets.contains_key(&name) {
             let mut secrets = secrets.clone();
             secrets.remove(&name);
@@ -802,6 +877,7 @@ impl CredentialBackend for LocalFileBackend {
 
     fn set(&self, key: &SecretKey, value: &Secret) -> Result<(), CredentialError> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _programs = ProgramsLock::take(Some(&lock_file_beside(&self.path)))?;
         let mut secrets = self.read()?;
         secrets.insert(key.name(), value.expose().to_owned());
         self.write(secrets)
@@ -809,6 +885,7 @@ impl CredentialBackend for LocalFileBackend {
 
     fn delete(&self, key: &SecretKey) -> Result<(), CredentialError> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _programs = ProgramsLock::take(Some(&lock_file_beside(&self.path)))?;
         let mut secrets = self.read()?;
         if secrets.remove(&key.name()).is_some() {
             self.write(secrets)?;
@@ -1131,8 +1208,27 @@ mod tests {
         store.delete(&key).unwrap();
         assert!(store.get(&key).unwrap().is_none());
         assert!(!fs::read_to_string(&path).unwrap().contains("local-secret"));
-        // No temporary files are left behind.
-        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        // No temporary files are left behind: the file and its lock file.
+        let mut names: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["credentials.json", "credentials.lock"]);
+    }
+
+    #[test]
+    fn local_file_write_is_refused_when_the_programs_lock_is_unavailable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("credentials.json");
+        fs::write(&path, r#"{"irc":"keep"}"#).unwrap();
+        // A directory where the lock file belongs cannot be locked.
+        fs::create_dir(lock_file_beside(&path)).unwrap();
+        let backend = LocalFileBackend::new(path.clone());
+        let key = SecretKey::server_password("x");
+        assert!(backend.set(&key, &Secret::new("v".to_owned())).is_err());
+        assert!(backend.delete(&key).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"irc":"keep"}"#);
     }
 
     #[test]
@@ -1213,6 +1309,7 @@ mod tests {
         }
         assert_eq!(entries.names(), [VAULT_ENTRY]);
 
+        let before = entries.prompts();
         // A new process: every lookup, present or not, costs one prompt.
         let second = vault(&entries);
         for (index, key) in keys.iter().enumerate() {
@@ -1222,7 +1319,70 @@ mod tests {
         }
         assert!(!second.contains(&SecretKey::sasl_password("other")).unwrap());
         assert!(!second.contains(&SecretKey::sasl_password("other")).unwrap());
-        assert_eq!(entries.prompts(), 1);
+        assert_eq!(entries.prompts() - before, 1);
+    }
+
+    /// CayenChat and Cayenslate are two processes over one vault (#1587): a
+    /// secret one saves after the other has read the vault is not deleted by
+    /// the other's next write, and each product's translation server key is
+    /// its own.
+    #[test]
+    fn vault_writes_keep_what_another_process_saved() {
+        let entries = Arc::new(FakeEntries::default());
+        let chat = vault(&entries);
+        let slate = vault(&entries);
+        let password = SecretKey::sasl_password("ircnet");
+        chat.set(&SecretKey::TranslationServerKey, &Secret::new("chat-key"))
+            .unwrap();
+        // Cayenslate reads the vault now, and CayenChat saves a password after.
+        assert!(
+            slate
+                .get(&SecretKey::CayenslateServerKey)
+                .unwrap()
+                .is_none()
+        );
+        chat.set(&password, &Secret::new("pass")).unwrap();
+        slate
+            .set(&SecretKey::CayenslateServerKey, &Secret::new("slate-key"))
+            .unwrap();
+
+        let fresh = vault(&entries);
+        assert_eq!(fresh.get(&password).unwrap().unwrap().expose(), "pass");
+        assert_eq!(
+            fresh
+                .get(&SecretKey::TranslationServerKey)
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "chat-key"
+        );
+        assert_eq!(
+            fresh
+                .get(&SecretKey::CayenslateServerKey)
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "slate-key"
+        );
+        // Deleting one product's key leaves the other's.
+        slate.delete(&SecretKey::CayenslateServerKey).unwrap();
+        let after = vault(&entries);
+        assert!(
+            after
+                .get(&SecretKey::CayenslateServerKey)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            after
+                .get(&SecretKey::TranslationServerKey)
+                .unwrap()
+                .is_some()
+        );
+        assert_ne!(
+            SecretKey::CayenslateServerKey.name(),
+            SecretKey::TranslationServerKey.name()
+        );
     }
 
     #[test]

@@ -4,13 +4,21 @@
 //! what each system's own hotkey call takes. The tables are plain functions
 //! so they are tested on every system, though only one is used on each.
 
-use gpui::Keystroke;
+use gpui::{Keystroke, OperatingSystem};
 
-use crate::shortcuts::HOST_OS;
+/// The system the keys are written for: GPUI spells the platform key `cmd`,
+/// `super` or `win` by it.
+const HOST_OS: OperatingSystem = if cfg!(target_os = "macos") {
+    OperatingSystem::Mac
+} else if cfg!(target_os = "windows") {
+    OperatingSystem::Windows
+} else {
+    OperatingSystem::Linux
+};
 
 /// A key combination for a global hotkey.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Hotkey {
+pub struct Hotkey {
     pub control: bool,
     pub alt: bool,
     pub shift: bool,
@@ -72,7 +80,7 @@ impl Hotkey {
     /// The hotkey for a key as kept in settings, or `None` when it is not one
     /// that can be registered (no key, a modifier alone, a key the tables do
     /// not know, Fn).
-    pub(crate) fn parse(source: &str) -> Option<Self> {
+    pub fn parse(source: &str) -> Option<Self> {
         let keystroke = Keystroke::parse_with_os(source, HOST_OS).ok()?;
         let modifiers = &keystroke.modifiers;
         if modifiers.function {

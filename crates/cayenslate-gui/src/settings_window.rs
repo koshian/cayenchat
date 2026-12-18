@@ -434,7 +434,7 @@ impl SettingsView {
         let backend = self.settings(cx).credential_backend;
         let secret = bind_translation_key(&url, &key);
         self.key_written(
-            move || CredentialStore::open(backend).set(&SecretKey::TranslationServerKey, &secret),
+            move || CredentialStore::open(backend).set(&SecretKey::CayenslateServerKey, &secret),
             Some(url),
             cx,
         );
@@ -443,7 +443,7 @@ impl SettingsView {
     fn delete_key(&mut self, cx: &mut Context<Self>) {
         let backend = self.settings(cx).credential_backend;
         self.key_written(
-            move || CredentialStore::open(backend).delete(&SecretKey::TranslationServerKey),
+            move || CredentialStore::open(backend).delete(&SecretKey::CayenslateServerKey),
             None,
             cx,
         );
@@ -552,6 +552,38 @@ impl SettingsView {
                     TranslationBackend::External,
                     cx,
                 )),
+        )
+    }
+
+    /// The copy-twice helper's switch (macOS and Windows, #1587).
+    fn copy_helper_choice(
+        &self,
+        settings: &Settings,
+        i18n: &Text,
+        theme: &UiTheme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let choice = |id: &'static str, key: &str, on: bool, cx: &mut Context<Self>| {
+            button(id, i18n.text(key), settings.copy_helper == on, theme).on_click(cx.listener(
+                move |this, _, _, cx| this.change(false, |settings| settings.copy_helper = on, cx),
+            ))
+        };
+        Self::heading(
+            i18n,
+            "cayenslate_copy_helper",
+            if cfg!(target_os = "windows") {
+                "cayenslate_copy_helper_hint_windows"
+            } else {
+                "cayenslate_copy_helper_hint"
+            },
+            theme,
+        )
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(choice("copy-helper-on", "on", true, cx))
+                .child(choice("copy-helper-off", "off", false, cx)),
         )
     }
 
@@ -909,6 +941,9 @@ impl Render for SettingsView {
                     .child(i18n.text("cayenslate_settings_hint")),
             )
             .child(self.backend_choice(&settings, &i18n, &theme, cx));
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            content = content.child(self.copy_helper_choice(&settings, &i18n, &theme, cx));
+        }
         if let Some(error) = unreadable {
             content = content.child(
                 div()
