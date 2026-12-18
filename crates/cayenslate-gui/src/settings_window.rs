@@ -56,6 +56,9 @@ pub struct SettingsView {
 struct KeyRecording {
     notice: Option<&'static str>,
     _subscription: Subscription,
+    /// Recording ends when the window's own focus is left (the search field,
+    /// a text field), so editing keys there are not taken as the shortcut.
+    _blur: Subscription,
 }
 
 /// How often the window looks whether the copy helper is still running: a key
@@ -239,16 +242,23 @@ impl SettingsView {
     // ----- the key of "Translate from other apps" -----
 
     /// Starts recording a key; again while recording stops.
-    fn toggle_key_recording(&mut self, cx: &mut Context<Self>) {
+    fn toggle_key_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.recording.take().is_some() {
             cx.notify();
             return;
         }
         let subscription =
             key_recorder::record(cx, |this, recorded, _, cx| this.key_recorded(recorded, cx));
+        window.focus(&self.focus, cx);
+        let blur = cx.on_blur(&self.focus, window, |this, _, cx| {
+            if this.recording.take().is_some() {
+                cx.notify();
+            }
+        });
         self.recording = Some(KeyRecording {
             notice: None,
             _subscription: subscription,
+            _blur: blur,
         });
         cx.notify();
     }
@@ -323,7 +333,11 @@ impl SettingsView {
                     .child(model_button(
                         "copy-key-change".to_owned(),
                         i18n.text("shortcut_change").into(),
-                        Box::new(cx.listener(|this, _, _, cx| this.toggle_key_recording(cx))),
+                        Box::new(
+                            cx.listener(|this, _, window, cx| {
+                                this.toggle_key_recording(window, cx)
+                            }),
+                        ),
                         cx,
                     ))
                     .when(key.is_some(), |row| {
@@ -1142,7 +1156,7 @@ impl Render for SettingsView {
 #[cfg(test)]
 mod tests {
     use super::{ModelId, Recorded, Rejection, SettingsView};
-    use gpui::WeakEntity;
+    use gpui::{Focusable, WeakEntity};
 
     /// A key the system cannot register as a hotkey or that types a
     /// character is refused with its reason, and recording goes on; Escape
@@ -1156,7 +1170,7 @@ mod tests {
                 view.recording.as_ref().map(|recording| recording.notice)
             })
         };
-        view.update(cx, |view, cx| view.toggle_key_recording(cx));
+        view.update_in(cx, |view, window, cx| view.toggle_key_recording(window, cx));
         assert_eq!(notice(&view, cx), Some(None));
         view.update(cx, |view, cx| {
             view.key_recorded(Recorded::Key("ctrl-escape".into()), cx)
@@ -1176,11 +1190,32 @@ mod tests {
     fn recording_ends_when_the_window_goes_to_the_background(cx: &mut gpui::TestAppContext) {
         let (view, cx) = cx
             .add_window_view(|window, cx| SettingsView::new(WeakEntity::new_invalid(), window, cx));
-        view.update(cx, |view, cx| view.toggle_key_recording(cx));
+        view.update_in(cx, |view, window, cx| view.toggle_key_recording(window, cx));
         assert!(view.read_with(cx, |view, _| view.recording.is_some()));
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         cx.deactivate_window();
+        assert!(view.read_with(cx, |view, _| view.recording.is_none()));
+    }
+
+    /// Recording ends when the focus moves to another field of the window
+    /// (the search field), so Ctrl+V there is not taken as the shortcut.
+    #[gpui::test]
+    fn recording_ends_when_the_focus_moves_to_another_field(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (view, cx) = cx
+            .add_window_view(|window, cx| SettingsView::new(WeakEntity::new_invalid(), window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| view.toggle_key_recording(window, cx));
+        assert!(view.read_with(cx, |view, _| view.recording.is_some()));
+        // A frame passes between the start and the click on the other field.
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+        cx.run_until_parked();
+        let other = view.read_with(cx, |view, cx| view.url.focus_handle(cx));
+        cx.update(|window, cx| window.focus(&other, cx));
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+        cx.run_until_parked();
         assert!(view.read_with(cx, |view, _| view.recording.is_none()));
     }
 
