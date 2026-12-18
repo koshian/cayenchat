@@ -1147,6 +1147,89 @@ fn waiting_pasted_lines_for_a_user_who_renamed_are_not_sent_to_the_new_holder() 
     assert_eq!(server.join().unwrap(), PACED_BURST);
 }
 
+/// A rename the server already sent is handled before the next waiting line
+/// goes out, even when the events were not read for longer than the pacing
+/// interval and the paste's timer is due while the rename still waits.
+#[test]
+fn a_backlogged_rename_is_handled_before_the_next_waiting_line_is_sent() {
+    backlogged_end_of_identity("NICK carol", 513);
+}
+
+#[test]
+fn a_backlogged_quit_is_handled_before_the_next_waiting_line_is_sent() {
+    backlogged_end_of_identity("QUIT :bye", 513);
+}
+
+/// A backlog that spans refills of the read buffer, where a read can yield to
+/// the scheduler although data is available.
+#[test]
+fn a_rename_behind_a_long_backlog_is_handled_before_the_next_waiting_line_is_sent() {
+    backlogged_end_of_identity("NICK carol", 900);
+    backlogged_end_of_identity("QUIT :bye", 900);
+}
+
+/// Also when a command (here a message to `#control`) arrives meanwhile.
+/// Every flood line is 32 bytes with its CRLF.
+fn backlogged_end_of_identity(ending: &'static str, flood_lines: usize) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (burst_seen, wait_burst) = std_mpsc::channel::<()>();
+    let (flood_sent, wait_flood) = std_mpsc::channel::<()>();
+    let (control_seen, wait_control) = std_mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let mut reader = registered_server(listener, b"");
+        let first = timed_privmsgs(&mut reader, PACED_BURST);
+        burst_seen.send(()).unwrap();
+        let mut flood = String::new();
+        for n in 0..flood_lines {
+            flood.push_str(&format!(":x!u@h PRIVMSG #c :{n:011}\r\n"));
+        }
+        flood.push_str(&format!(":bob!u@h {ending}\r\n:dave!u2@h2 NICK bob\r\n"));
+        reader.get_mut().write_all(flood.as_bytes()).unwrap();
+        flood_sent.send(()).unwrap();
+        let mut rest = Vec::new();
+        let mut control_reported = false;
+        while reader.read_until(b'\n', &mut rest).unwrap() > 0 {
+            if !control_reported && String::from_utf8_lossy(&rest).contains("PRIVMSG #control end")
+            {
+                control_reported = true;
+                control_seen.send(()).unwrap();
+            }
+        }
+        let rest = String::from_utf8_lossy(&rest).into_owned();
+        assert!(!rest.contains("PRIVMSG bob"), "{rest:?}");
+        assert!(rest.contains("PRIVMSG #control end"), "{rest:?}");
+        first.len()
+    });
+    let mut connection = alive_check_connection(port);
+    wait_for_event(&mut connection, "registration", |event| {
+        matches!(
+            event,
+            Event::Connection(crate::ConnectionEvent::Registered { .. })
+        )
+        .then_some(())
+    });
+    let lines: Vec<String> = (0..=PACED_BURST).map(|n| format!("l{n}")).collect();
+    connection.send_lines("bob", &lines, false, true).unwrap();
+    wait_burst.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Read no events while the flood and the renames pile up.
+    wait_flood.recv_timeout(Duration::from_secs(5)).unwrap();
+    thread::sleep(PACED_INTERVAL + Duration::from_millis(300));
+    connection.send_message("#control", "end", false).unwrap();
+    wait_for_event(&mut connection, "the notice of dropped lines", |event| {
+        matches!(
+            event,
+            Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line))
+                if line.contains("not sent")
+        )
+        .then_some(())
+    });
+    // Disconnect only once the waiting message has reached the server.
+    wait_control.recv_timeout(Duration::from_secs(5)).unwrap();
+    connection.disconnect().unwrap();
+    assert_eq!(server.join().unwrap(), PACED_BURST);
+}
+
 #[test]
 fn taken_events_can_be_awaited_until_the_worker_ends() {
     let (commands, _) = mpsc::channel(1);

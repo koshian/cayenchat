@@ -61,7 +61,7 @@ use std::{
 
 use cayenchat_model::{ConversationId, Member, MemberChange, names::NameRule};
 use charsets::ChannelCharsets;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 /// Anything sent to these is hidden and keeps its characters; the line codec
 /// goes by the same list.
 pub use irc_proto::charsets::{is_credential_service, is_credential_target};
@@ -3324,7 +3324,7 @@ async fn run_cancellable(
             _ = tokio::time::sleep_until(until(worker.paced_deadline())),
                 if worker.paced_deadline().is_some() =>
             {
-                if worker.send_paced().await.is_break() {
+                if worker.on_paced_deadline(&mut link).await.is_break() {
                     break;
                 }
             }
@@ -3613,8 +3613,28 @@ impl Worker {
         if self.paced.is_empty() && now >= self.paced_ready {
             self.paced_burst = PACED_BURST;
         }
+        let waiting = !self.paced.is_empty();
         self.paced.extend(lines);
+        // Lines already waiting go out only from the timer, after the
+        // server's pending lines were handled (see `on_paced_deadline`).
+        if waiting {
+            return ControlFlow::Continue(());
+        }
         self.send_paced().await
+    }
+
+    /// The paste timer fired. A line the server already sent (a NICK or QUIT
+    /// ending the identity a waiting paste addresses) is handled before the
+    /// paste is written to the name's next holder. One line is taken per
+    /// call and nothing is sent then; the timer, still due, fires again, so
+    /// the other branches of the loop get their turn in between. The probe
+    /// is exempt from Tokio's cooperative budget, which would otherwise
+    /// report a readable socket as not ready.
+    async fn on_paced_deadline(&mut self, link: &mut Link) -> Flow {
+        match tokio::task::unconstrained(link.next()).now_or_never() {
+            Some(incoming) => self.on_incoming(incoming).await,
+            None => self.send_paced().await,
+        }
     }
 
     /// Sends the waiting lines that are due: the burst at once, then one
