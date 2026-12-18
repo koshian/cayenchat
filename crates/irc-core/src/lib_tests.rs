@@ -9693,10 +9693,12 @@ fn part_after_late_casemapping_keeps_the_remaining_channel_roster_live() {
     assert!(feed(":me!u@h PART #room{", &isupport).is_empty());
     assert_eq!(
         feed(":alice!u@h PART #room[", &isupport),
-        [Event::Roster(crate::RosterEvent::MemberLeft {
-            channel: "#room[".into(),
-            nickname: "alice".into(),
-        })]
+        [(
+            "#room[".to_owned(),
+            MemberChange::Left {
+                nickname: "alice".into(),
+            }
+        )]
     );
     assert!(!roster.presence.in_channel("#room[", "alice"));
     assert!(!roster.presence.in_channel("#room[", "bob"));
@@ -9729,10 +9731,12 @@ fn parting_either_rekeyed_channel_keeps_only_the_other_membership() {
         let message: IrcMessage = peer_part.parse().unwrap();
         assert_eq!(
             roster.apply(&message, &isupport, |nickname| nickname == "me"),
-            [Event::Roster(crate::RosterEvent::MemberLeft {
-                channel: stay.to_owned(),
-                nickname: survivor.to_owned(),
-            })]
+            [(
+                stay.to_owned(),
+                MemberChange::Left {
+                    nickname: survivor.to_owned(),
+                }
+            )]
         );
         assert!(!roster.presence.in_channel(stay, survivor));
         assert!(!roster.presence.shares(member, None));
@@ -9747,7 +9751,9 @@ fn names_after_rekey_updates_the_joined_spelling_without_adding_an_alias() {
     roster.rekey(isupport.casemapping);
     let mut feed = |line: &str| {
         let message: IrcMessage = line.parse().unwrap();
-        roster.apply(&message, &isupport, |nickname| nickname == "me")
+        let changes = roster.apply(&message, &isupport, |nickname| nickname == "me");
+        roster.names_end(&message, &isupport);
+        changes
     };
     feed(":me!u@h JOIN #room[");
     feed(":irc 353 me = #room[ :alice");
@@ -9761,8 +9767,9 @@ fn names_after_rekey_updates_the_joined_spelling_without_adding_an_alias() {
         roster.apply(&message, &isupport, |nickname| nickname == "me")
     };
     feed(":irc 353 me = #room{ :bob");
-    let events = feed(":irc 366 me #room{ :End of NAMES");
     drop(feed);
+    let end: IrcMessage = ":irc 366 me #room{ :End of NAMES".parse().unwrap();
+    let events: Vec<Event> = roster.names_end(&end, &isupport).into_iter().collect();
     assert_eq!(roster.members.channel_names(), ["#room["]);
     assert_eq!(roster.members.len("#room["), Some(1));
     assert!(roster.presence.in_channel("#room[", "bob"));
@@ -9782,7 +9789,9 @@ fn ambiguous_part_keeps_both_rows_and_exact_part_then_folded_names_update_the_su
     roster.rekey(isupport.casemapping);
     let mut feed = |line: &str| {
         let message: IrcMessage = line.parse().unwrap();
-        roster.apply(&message, &isupport, |nickname| nickname == "me")
+        let changes = roster.apply(&message, &isupport, |nickname| nickname == "me");
+        roster.names_end(&message, &isupport);
+        changes
     };
     feed(":me!u@h JOIN #room[[");
     feed(":irc 353 me = #room[[ :alice");
@@ -9813,8 +9822,9 @@ fn ambiguous_part_keeps_both_rows_and_exact_part_then_folded_names_update_the_su
     // The exact spelling releases only its own row.
     feed(":me!u@h PART #room[[");
     feed(":irc 353 me = #room[{ :newpeer");
-    let events = feed(":irc 366 me #room[{ :End of NAMES");
     drop(feed);
+    let end: IrcMessage = ":irc 366 me #room[{ :End of NAMES".parse().unwrap();
+    let events: Vec<Event> = roster.names_end(&end, &isupport).into_iter().collect();
 
     assert_eq!(roster.members.channel_names(), ["#room{{"]);
     assert_eq!(roster.members.len("#room{{"), Some(1));
