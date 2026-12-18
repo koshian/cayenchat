@@ -3574,10 +3574,15 @@ scroll to the row or expand anything; the Kit shows the matching rows in place.
 ## Conversation logs (D044)
 
 `storage::chatlog` knows nothing of IRC: it takes `Record`s (network, scope,
-folded conversation, kind, nick, text without formatting) and appends them to
-the day's file on a thread of its own. `app`'s `AppState::apply` decides what
-is logged and returns it as effects, only for live lines (channel and private
-messages, channel activity, topic changes, a peer's quit or nick change, our
+conversation path name, kind, nick, text without formatting) and appends them
+to the day's file on a thread of its own. `app`'s `AppState::apply` decides what
+is logged and returns it as effects, carrying a resolved `ConversationId` for
+channel records. The UI's IRC adapter uses that ID to get the joined channel
+name it already resolved, including the last joined name after a PART; the
+writer does not look up the server's event spelling again. Channel path names
+lowercase ASCII uppercase letters only, preserving symbols, while private
+names keep their CASEMAPPING fold. `AppState::apply` logs only live lines
+(channel and private messages, channel activity, topic changes, a peer's quit or nick change, our
 own quit, and our own sends after `OutgoingAccepted`, held until
 `OutgoingConfirmed` when the connection echoes); a received line that only the
 server log keeps is not logged. `ui::conversation_log` turns them into records

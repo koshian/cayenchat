@@ -80,7 +80,7 @@ mod phrase_wrap;
 mod placement;
 mod previews;
 #[cfg(target_os = "windows")]
-mod process_mta;
+use cayenchat_translate_ui::process_mta;
 mod quit_dialog;
 mod reiwa_group;
 mod remove_channel_dialog;

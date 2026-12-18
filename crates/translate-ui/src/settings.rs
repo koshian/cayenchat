@@ -5,12 +5,16 @@
 //! the state shown by shared translation settings independent of those host
 //! facilities.
 
-use cayenchat_translate::{CancelToken, download::Progress};
+use cayenchat_translate::{
+    CancelToken,
+    download::{Phase, Progress},
+};
 use cayenchat_ui_common::input::TextInput;
 use gpui::{
-    AnyElement, App, ClickEvent, Entity, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Pixels, SharedString, Styled, Window, div,
+    AnyElement, App, ClickEvent, Entity, IntoElement, ParentElement, SharedString, Styled, Window,
+    div,
 };
+use gpui_component::ActiveTheme as _;
 
 /// Button callbacks supplied by the host that owns model operations.
 pub type ModelActionHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -29,7 +33,6 @@ pub struct ModelRowLabels {
     pub retry_action: ModelActionHandler,
     pub download_action: ModelActionHandler,
     pub button: ModelButtonRenderer,
-    pub status_color: Hsla,
 }
 
 /// Draws a model state and the actions permitted by that state.
@@ -41,10 +44,16 @@ pub fn model_row(
 ) -> AnyElement {
     let actions = entry.actions();
     let button = labels.button;
+    // A failure is in the Kit theme's warning color, the rest in its muted one.
+    let theme = app.theme();
+    let status_color = match entry.state {
+        ModelState::Failed(_) | ModelState::RemovalFailed(_) => theme.warning,
+        _ => theme.muted_foreground,
+    };
     let mut row = div().flex().flex_wrap().items_center().gap_2().child(
         div()
             .min_w_0()
-            .text_color(labels.status_color)
+            .text_color(status_color)
             .child(labels.status),
     );
     if actions.cancel {
@@ -82,76 +91,53 @@ pub fn model_row(
     row.into_any_element()
 }
 
+/// A file size as shown: megabytes, or gigabytes from 1 GB on (1 MB = 10^6
+/// bytes, as on the model's download page).
+pub fn size_text(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1e9)
+    } else {
+        format!("{:.0} MB", bytes as f64 / 1e6)
+    }
+}
+
+/// The host's wording of a model's state; each takes the formatted values.
+pub struct ModelStatusTexts<'a> {
+    /// percent, size done, total size
+    pub downloading: &'a dyn Fn(&str, &str, &str) -> String,
+    /// percent
+    pub verifying: &'a dyn Fn(&str) -> String,
+    /// total size
+    pub ready: &'a dyn Fn(&str) -> String,
+    /// total size
+    pub missing: &'a dyn Fn(&str) -> String,
+}
+
+/// The line a model row shows for `entry`, a model of `bytes`.
+pub fn model_status(entry: &ModelEntry, bytes: u64, texts: &ModelStatusTexts) -> String {
+    let size = size_text(bytes);
+    match &entry.state {
+        ModelState::Downloading { progress, .. } => {
+            let percent = download_percent(progress).to_string();
+            match progress.phase {
+                Phase::Downloading => {
+                    (texts.downloading)(&percent, &size_text(progress.done), &size)
+                }
+                Phase::Verifying => (texts.verifying)(&percent),
+            }
+        }
+        ModelState::Failed(text) | ModelState::RemovalFailed(text) => text.clone(),
+        ModelState::Idle if entry.installed => (texts.ready)(&size),
+        ModelState::Idle => (texts.missing)(&size),
+    }
+}
+
 /// One editable server field supplied by its host settings form.
 pub struct ServerField {
     pub id: &'static str,
     pub label: SharedString,
     pub hint: SharedString,
     pub input: Entity<TextInput>,
-}
-
-/// Localized presentation for the shared external-server settings section.
-pub struct ServerSettingsView {
-    pub url: ServerField,
-    pub model: ServerField,
-    pub key_missing: SharedString,
-    pub key_current: SharedString,
-    pub key_other: SharedString,
-    pub warning: Option<SharedString>,
-    /// Host-owned API-key input and save/delete controls.
-    pub key_controls: AnyElement,
-    pub warning_color: Hsla,
-    pub secondary_color: Hsla,
-    pub field_width: Pixels,
-}
-
-/// Draws the external server fields and safe API-key status snapshot. Key
-/// input and persistence are provided by the host and remain outside this crate.
-pub fn server_settings_view(settings: &ServerSettings, view: ServerSettingsView) -> AnyElement {
-    let field = |field: ServerField| {
-        let selector = format!("translation-server-{}-field", field.id);
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .w_full()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().child(field.label))
-                    .child(div().text_color(view.secondary_color).child(field.hint)),
-            )
-            .child(
-                div()
-                    .id(selector.clone())
-                    .debug_selector(move || selector.clone())
-                    .w(view.field_width)
-                    .flex_shrink_0()
-                    .child(field.input),
-            )
-    };
-    let key_status = match settings.key_status() {
-        ServerKeyStatus::Missing => view.key_missing,
-        ServerKeyStatus::ForCurrentUrl => view.key_current,
-        ServerKeyStatus::ForOtherUrl => view.key_other,
-    };
-    let mut section = div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .w_full()
-        .child(field(view.url))
-        .child(field(view.model))
-        .child(div().text_color(view.secondary_color).child(key_status))
-        .child(view.key_controls);
-    if let Some(warning) = view.warning {
-        section = section.child(div().text_color(view.warning_color).child(warning));
-    }
-    section.into_any_element()
 }
 
 /// Work shown for one local model.
@@ -370,11 +356,13 @@ mod tests {
 #[cfg(test)]
 mod view_tests {
     use super::*;
+    use crate::kit::{ServerRows, ServerState, server_items};
     use cayenchat_ui_common::input::TextInput;
     use gpui::{
-        AppContext, Context, IntoElement, Modifiers, Render, StatefulInteractiveElement,
-        TestAppContext, Window, px, rgb,
+        AppContext, Context, InteractiveElement, IntoElement, Modifiers, Render,
+        StatefulInteractiveElement, TestAppContext, Window, px,
     };
+    use gpui_component::setting::{SettingGroup, SettingPage, Settings};
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -397,7 +385,6 @@ mod view_tests {
                     retry_action: Box::new(|_, _, _| {}),
                     download_action: Box::new(move |_, _, _| clicked.set(true)),
                     button: test_button,
-                    status_color: rgb(0x000000).into(),
                 },
                 cx,
             ))
@@ -419,44 +406,52 @@ mod view_tests {
             .into_any_element()
     }
 
-    struct ServerHost;
+    struct ServerHost {
+        url: Entity<TextInput>,
+        model: Entity<TextInput>,
+    }
 
     impl Render for ServerHost {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let url = cx
-                .new(|cx| TextInput::new_settings_field("URL", "https://example.test", false, cx));
-            let model =
-                cx.new(|cx| TextInput::new_settings_field("Model", "example-model", false, cx));
-            server_settings_view(
-                &ServerSettings::default(),
-                ServerSettingsView {
+            let this = cx.entity().downgrade();
+            let items = server_items(
+                &this,
+                ServerRows {
                     url: ServerField {
                         id: "url",
                         label: "URL".into(),
                         hint: "URL hint".into(),
-                        input: url,
+                        input: self.url.clone(),
                     },
                     model: ServerField {
                         id: "model",
                         label: "Model".into(),
                         hint: "Model hint".into(),
-                        input: model,
+                        input: self.model.clone(),
                     },
                     key_missing: "No key".into(),
                     key_current: "Key saved".into(),
                     key_other: "Key for another address".into(),
-                    warning: Some("Invalid address".into()),
-                    key_controls: div().into_any_element(),
-                    warning_color: rgb(0xff0000).into(),
-                    secondary_color: rgb(0x666666).into(),
                     field_width: px(280.),
+                    state: Rc::new(|_, _| ServerState {
+                        settings: ServerSettings::default(),
+                        warning: Some("Invalid address".into()),
+                    }),
+                    key_controls: Rc::new(|_, _, _, _| {
+                        div()
+                            .debug_selector(|| "test-key-controls".into())
+                            .into_any_element()
+                    }),
                 },
-            )
+            );
+            Settings::new("test")
+                .page(SettingPage::new("Translation").group(SettingGroup::new().items(items)))
         }
     }
 
     #[gpui::test]
     fn shared_model_row_routes_download_to_host_callback(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
         let called = Rc::new(Cell::new(false));
         let (view, cx) = cx.add_window_view(|_, _| TestHost(called.clone()));
         cx.run_until_parked();
@@ -468,10 +463,36 @@ mod view_tests {
     }
 
     #[gpui::test]
-    fn shared_server_section_renders_host_url_and_model_inputs(cx: &mut TestAppContext) {
-        let (_view, cx) = cx.add_window_view(|_, _| ServerHost);
+    fn shared_server_rows_render_host_inputs_and_key_controls(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (_view, cx) = cx.add_window_view(|_, cx| ServerHost {
+            url: cx
+                .new(|cx| TextInput::new_settings_field("URL", "https://example.test", false, cx)),
+            model: cx.new(|cx| TextInput::new_settings_field("Model", "example-model", false, cx)),
+        });
         cx.run_until_parked();
         assert!(cx.debug_bounds("translation-server-url-field").is_some());
         assert!(cx.debug_bounds("translation-server-model-field").is_some());
+        assert!(cx.debug_bounds("test-key-controls").is_some());
+    }
+
+    #[gpui::test]
+    fn shared_server_fields_stay_inside_a_narrow_window(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (_view, cx) = cx.add_window_view(|_, cx| ServerHost {
+            url: cx
+                .new(|cx| TextInput::new_settings_field("URL", "https://example.test", false, cx)),
+            model: cx.new(|cx| TextInput::new_settings_field("Model", "example-model", false, cx)),
+        });
+        let width = px(300.);
+        cx.simulate_resize(gpui::size(width, px(900.)));
+        cx.run_until_parked();
+        for id in [
+            "translation-server-url-field",
+            "translation-server-model-field",
+        ] {
+            let bounds = cx.debug_bounds(id).unwrap();
+            assert!(bounds.right() <= width, "{id} ends at {:?}", bounds.right());
+        }
     }
 }

@@ -185,6 +185,16 @@ with `rustc 1.99.1` measured the 256-event batch at 1,788, 1,917 and 1,905 µs
 batch. This shows no event-batch regression; the runs were not paired against
 a fresh build of the parent commit.
 
+### Conversation log channel identity (#1653, 2026-12-18)
+
+Three release runs of the same headless `perf_baseline` test on Linux x86_64,
+`rustc 1.99.1`, measured the 256-event batch at 1,707.6, 1,806.4 and 1,749.6 µs
+(median 1,749.6 µs), within the previously recorded 1,788–1,917 µs range. This
+fixture leaves conversation logging off, so the new ID-to-joined-name lookup
+is skipped by the existing logging gate; it checks that carrying the resolved
+ID adds no cost to the default receive path. The opt-in log path is covered by
+the file-output regression tests, not by this timing.
+
 ### Scenarios and load
 
 Defaults: 10 channels (`#perf00`–`#perf09`), 50 NAMES entries each, 10 s

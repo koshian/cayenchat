@@ -1,0 +1,48 @@
+name: Cayenslate Test Build
+
+# Packages any branch, tag or commit of Cayenslate for someone to try before it
+# is merged; CayenChat's is test-build.yml. Run it from the Actions tab or with
+#   gh workflow run cayenslate-test-build.yml -f ref=<branch or SHA> -f platform=<platform>
+# Only people with write access can start it. The packages are workflow
+# artifacts kept for 7 days; nothing is published or released.
+run-name: Cayenslate Test Build ${{ inputs.ref }} (${{ inputs.platform }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit SHA to build
+        required: true
+        type: string
+      platform:
+        description: Platform to package
+        required: true
+        type: choice
+        default: windows-x86_64
+        options:
+          - all
+          - windows-x86_64
+          - windows-arm64
+          - linux-x86_64
+          - macos-arm64
+      isolated:
+        description: >-
+          Build with the test-build feature (fresh settings on every launch,
+          separate credential store)
+        required: false
+        type: boolean
+        default: false
+
+# The build runs code from an arbitrary ref, so the token can only read.
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package
+    uses: ./.github/workflows/cayenslate-package.yml
+    with:
+      ref: ${{ inputs.ref }}
+      platform: ${{ inputs.platform }}
+      test: true
+      isolated: ${{ inputs.isolated }}

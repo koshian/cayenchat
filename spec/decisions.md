@@ -2752,13 +2752,19 @@ The maintainer approved this specification on the issue (2026-10-13).
   written once it is known to have gone out: at once without `echo-message`,
   when the echo confirms it with it.
 - **Path.** `<folder>/<network>/channels/<channel>/<YYYY-MM-DD>.log` and
-  `<folder>/<network>/private/<nick>/<YYYY-MM-DD>.log`. The network is the
+  `<folder>/<network>/private/<nick>/<YYYY-MM-DD>.log`. For channel records,
+  the IRC Adapter's resolved `ConversationId` selects the channel and its
+  joined name supplies `<channel>` (the most recent joined name after leaving).
+  Only ASCII uppercase letters in that name are lowercased; symbols remain
+  distinct. `ConversationId` is not part of the path. For private records,
+  `<nick>` remains folded with the server's CASEMAPPING, using the same key as
+  the conversation list. The network is the
   server's display name (else its host); servers that share it get the last
   eight characters of their profile ID (`Libera (9c1d04ab)`; generated IDs
-  all start with `custom-`, so the start cannot tell them apart). Channel and nick are
-  folded with the server's CASEMAPPING (private conversations use the same
-  key as the conversation list). The date is the local date of the
-  line's time. Existing files are appended to.
+  all start with `custom-`, so the start cannot tell them apart). The date is
+  the local date of the line's time. Existing files are appended to when the
+  path matches. Existing logs are not moved, converted or split; a channel name
+  containing symbols may therefore use a different path for new records.
 - **Safe names** (`storage::chatlog::path_component`, the same on every OS):
   `/ \ : * ? " < > |`, controls, `%` and `~` become `%XX` (UTF-8 bytes); a name
   of only dots, a trailing dot or space and the first letter of a Windows
@@ -6783,3 +6789,60 @@ uses. Everything else is each product's own. Decided:
   real double copy on macOS and Windows with both products running, and the
   macOS Keychain; the macOS and Windows build of the moved helper (this
   environment cannot cross-build them).
+
+## D130 — Cayenslate is built, versioned and released apart from CayenChat (#1588, part 4 of #1568)
+
+**Status:** Accepted; implemented for #1588. The how-to is "Packaging and
+releasing Cayenslate" in `development.md`.
+
+Decided:
+
+- **Own version, tag and release.** `cayenslate` and `cayenslate-gui` have a
+  `version` of their own (not `version.workspace`) and must agree
+  (`scripts/release/product-version.sh`). The tag is `cayenslate-vX.Y.Z`;
+  CayenChat's stays `v*`, which does not match it, so neither workflow starts
+  for the other's tag. A Cayenslate release is never GitHub's "latest" (that
+  is CayenChat's, which `releases/latest` and the WinGet generator rely on),
+  has no rolling beta, and its notes start at the previous `cayenslate-v*`
+  tag. The shared daemon `cayenslated` keeps the workspace version; it is
+  built from the same commit into each product's package, and a daemon of
+  another protocol version runs beside this one (D125).
+- **Own files, so both install, update and uninstall independently.** The
+  Debian package `cayenslate` has no path of `cayenchat-ui`: programs and its
+  copy of the daemon are in `/usr/lib/cayenslate` (the command and the window
+  look for the daemon beside themselves), and the maintainer scripts link
+  `cayenslate` and `cayenslate-gui` into `/usr/bin`. CayenChat's package still
+  makes the `cayenslate` -> `cayenchat` link of #1179 when nothing is there;
+  Cayenslate's `postinst` replaces that link (and no other file) and its
+  `postrm` gives it back when CayenChat is installed. Windows is a folder
+  (`cayenslate-<version>-windows-<arch>.zip`) and macOS is `Cayenslate.app`
+  (`com.cayenchat.cayenslate`; the Test Build another name and identifier),
+  each with the window, the command and the daemon beside each other.
+- **What is shared is only what D125/D126/D129 say**: the daemon's socket,
+  the model directory and the copy-twice watch lock, at run time. Nothing is
+  shared on disk by the packages; removing one product leaves the models and
+  the other product untouched.
+- **GPU backends are not shared and not shipped yet.** The dynamic backend
+  modules (D121) are found relative to the executable of the product that
+  carries them, so CayenChat's modules are never loaded by Cayenslate's
+  daemon, and Cayenslate's packages link the engine statically (CPU; Metal on
+  macOS) with no modules. The optional GPU modules (`gpu-modules.yml`) are
+  CayenChat's.
+- **Platforms.** Linux x86_64 (`.deb`), Windows x86_64 and ARM64 (`.zip`) and
+  macOS ARM64 (`.zip`), like CayenChat's baseline. No FreeBSD package: D124's
+  VM build and install checks are not repeated for a product that is new, and
+  the issue's baseline does not include it.
+- **Update and removal.** Neither product checks for updates itself, so
+  "updating" is installing a newer package (the `.deb` upgrades in place; a
+  zip or app is replaced as a whole). WinGet, `scripts/winget` and the
+  README's links name CayenChat's `v*` tags only.
+- **Accepted limitations.** Cayenslate has no icon of its own, no About window
+  and no version display yet (D126): the packages carry no icon and the window
+  shows none, so Windows and Linux show a generic icon; macOS also has no
+  Cayenslate-specific icon. The licenses are only in the package (`LICENSE`,
+  `THIRD_PARTY_*`, `licenses/`). Linux and Windows use the CPU, macOS uses
+  Metal, and separate GPU backend modules are not shipped. The
+  shared engine still sends `User-Agent: CayenChat/<version>` to an external
+  server (D125 shares the implementation). GitHub's generated notes of a
+  Cayenslate release list all pull requests between its tags, CayenChat's
+  too; edit the body.

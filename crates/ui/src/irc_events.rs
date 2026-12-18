@@ -219,6 +219,7 @@ impl ChatWindow {
                     network,
                     scope,
                     &line.conversation,
+                    line.channel_id,
                     &line.nick,
                     &line.body,
                     kind,
@@ -238,6 +239,7 @@ impl ChatWindow {
             network,
             scope,
             &line.conversation,
+            line.channel_id,
             kind,
             &line.nick,
             &line.body,
@@ -249,13 +251,14 @@ impl ChatWindow {
     fn announce(&mut self, network: NetworkId, received: Received) {
         if received.log {
             let (scope, conversation) = match &received.channel {
-                Some(channel) => (Scope::Channel, channel),
-                None => (Scope::Private, &received.sender),
+                Some(channel) => (Scope::Channel, channel.as_str()),
+                None => (Scope::Private, received.sender.as_str()),
             };
             self.log_message(
                 network,
                 scope,
                 conversation,
+                received.channel_id,
                 &received.sender,
                 &received.text,
                 received.kind,
@@ -279,6 +282,7 @@ impl ChatWindow {
             network,
             scope,
             &message.conversation,
+            message.channel_id,
             &message.own_nickname,
             &message.text,
             message.notice,

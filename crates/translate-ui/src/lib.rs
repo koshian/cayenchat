@@ -4,8 +4,11 @@
 pub mod copy_helper;
 pub mod dialog;
 pub mod effect;
+pub mod kit;
 pub mod pair;
 pub mod panel;
+#[cfg(target_os = "windows")]
+pub mod process_mta;
 pub mod settings;
 pub mod state;
 

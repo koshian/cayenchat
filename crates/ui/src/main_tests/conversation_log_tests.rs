@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{ChatWindow, Worker};
-use cayenchat_irc_core::{ChannelActivityKind, Event, PrivilegeChange};
+use cayenchat_irc_core::{CaseMapping, ChannelActivityKind, Event, PrivilegeChange};
 use cayenchat_model::NetworkId;
 use gpui::TestAppContext;
 
@@ -198,6 +198,100 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
     assert_eq!(
         logged(directory.path(), &day_file("private/alice")),
         ["msg|Alice|psst"]
+    );
+}
+
+#[gpui::test]
+fn channel_log_paths_follow_resolved_channels_across_casemapping_changes(cx: &mut TestAppContext) {
+    crate::support::install_test_globals(cx);
+    let directory = private_tempdir();
+    let mut settings = crate::settings_with_channels("#room[,#room{");
+    settings.conversation_log.channels = true;
+    settings.conversation_log.directory = Some(directory.path().to_owned());
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+
+    chat.update(cx, |chat, cx| {
+        chat.handle_events(
+            NetworkId(1),
+            vec![
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
+                    nickname: "me".into(),
+                }),
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::NameRule(
+                    CaseMapping::Ascii.rule(),
+                )),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
+                    channel: "#room[".into(),
+                }),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
+                    channel: "#room{".into(),
+                }),
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::NameRule(
+                    CaseMapping::Rfc1459.rule(),
+                )),
+                message("#room[", "alice", "square", false),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::OwnParted {
+                    channel: "#room{".into(),
+                    actor: "me".into(),
+                    reason: None,
+                    server_time: None,
+                }),
+            ],
+            Worker::Running,
+            cx,
+        );
+        chat.conversation_logs
+            .finish(std::time::Duration::from_secs(5));
+    });
+
+    assert_eq!(
+        logged(directory.path(), &day_file("channels/#room[")),
+        ["msg|alice|square"]
+    );
+    assert_eq!(
+        logged(directory.path(), &day_file("channels/#room{")),
+        ["part|me|"]
+    );
+}
+
+#[gpui::test]
+fn an_alias_message_uses_the_joined_channels_log_path(cx: &mut TestAppContext) {
+    crate::support::install_test_globals(cx);
+    let directory = private_tempdir();
+    let mut settings = crate::settings_with_channels("#room{");
+    settings.conversation_log.channels = true;
+    settings.conversation_log.directory = Some(directory.path().to_owned());
+    let (chat, cx) = cx.add_window_view(|window, cx| {
+        ChatWindow::with_settings(settings.clone(), None, window, cx)
+    });
+
+    chat.update(cx, |chat, cx| {
+        chat.handle_events(
+            NetworkId(1),
+            vec![
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::Registered {
+                    nickname: "me".into(),
+                }),
+                Event::Connection(cayenchat_irc_core::ConnectionEvent::NameRule(
+                    CaseMapping::Rfc1459.rule(),
+                )),
+                Event::Channel(cayenchat_irc_core::ChannelEvent::Joined {
+                    channel: "#room{".into(),
+                }),
+                message("#room[", "alice", "alias", false),
+            ],
+            Worker::Running,
+            cx,
+        );
+        chat.conversation_logs
+            .finish(std::time::Duration::from_secs(5));
+    });
+
+    assert_eq!(
+        logged(directory.path(), &day_file("channels/#room{")),
+        ["msg|alice|alias"]
     );
 }
 
@@ -648,18 +742,22 @@ fn activity_facts_do_not_depend_on_log_settings_or_language(cx: &mut TestAppCont
             }),
         ]
     };
-    let directory = private_tempdir();
     let mut seen = Vec::new();
+    let mut directories = Vec::new();
     for (logging, language) in [
         (false, Language::English),
         (false, Language::Japanese),
         (true, Language::English),
         (true, Language::Japanese),
     ] {
+        // One directory per window: windows sharing a log directory contend
+        // for its lock and notify from the log thread, which a test
+        // scheduler rejects.
+        directories.push(private_tempdir());
         let mut settings = crate::settings_with_channels("#rust");
         settings.language = language;
         settings.conversation_log.channels = logging;
-        settings.conversation_log.directory = Some(directory.path().to_owned());
+        settings.conversation_log.directory = Some(directories.last().unwrap().path().to_owned());
         let (chat, cx) = window_with(settings, cx);
         let facts = chat.update(cx, |chat, cx| {
             events()

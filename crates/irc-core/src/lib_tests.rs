@@ -1147,6 +1147,89 @@ fn waiting_pasted_lines_for_a_user_who_renamed_are_not_sent_to_the_new_holder() 
     assert_eq!(server.join().unwrap(), PACED_BURST);
 }
 
+/// A rename the server already sent is handled before the next waiting line
+/// goes out, even when the events were not read for longer than the pacing
+/// interval and the paste's timer is due while the rename still waits.
+#[test]
+fn a_backlogged_rename_is_handled_before_the_next_waiting_line_is_sent() {
+    backlogged_end_of_identity("NICK carol", 513);
+}
+
+#[test]
+fn a_backlogged_quit_is_handled_before_the_next_waiting_line_is_sent() {
+    backlogged_end_of_identity("QUIT :bye", 513);
+}
+
+/// A backlog that spans refills of the read buffer, where a read can yield to
+/// the scheduler although data is available.
+#[test]
+fn a_rename_behind_a_long_backlog_is_handled_before_the_next_waiting_line_is_sent() {
+    backlogged_end_of_identity("NICK carol", 900);
+    backlogged_end_of_identity("QUIT :bye", 900);
+}
+
+/// Also when a command (here a message to `#control`) arrives meanwhile.
+/// Every flood line is 32 bytes with its CRLF.
+fn backlogged_end_of_identity(ending: &'static str, flood_lines: usize) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (burst_seen, wait_burst) = std_mpsc::channel::<()>();
+    let (flood_sent, wait_flood) = std_mpsc::channel::<()>();
+    let (control_seen, wait_control) = std_mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let mut reader = registered_server(listener, b"");
+        let first = timed_privmsgs(&mut reader, PACED_BURST);
+        burst_seen.send(()).unwrap();
+        let mut flood = String::new();
+        for n in 0..flood_lines {
+            flood.push_str(&format!(":x!u@h PRIVMSG #c :{n:011}\r\n"));
+        }
+        flood.push_str(&format!(":bob!u@h {ending}\r\n:dave!u2@h2 NICK bob\r\n"));
+        reader.get_mut().write_all(flood.as_bytes()).unwrap();
+        flood_sent.send(()).unwrap();
+        let mut rest = Vec::new();
+        let mut control_reported = false;
+        while reader.read_until(b'\n', &mut rest).unwrap() > 0 {
+            if !control_reported && String::from_utf8_lossy(&rest).contains("PRIVMSG #control end")
+            {
+                control_reported = true;
+                control_seen.send(()).unwrap();
+            }
+        }
+        let rest = String::from_utf8_lossy(&rest).into_owned();
+        assert!(!rest.contains("PRIVMSG bob"), "{rest:?}");
+        assert!(rest.contains("PRIVMSG #control end"), "{rest:?}");
+        first.len()
+    });
+    let mut connection = alive_check_connection(port);
+    wait_for_event(&mut connection, "registration", |event| {
+        matches!(
+            event,
+            Event::Connection(crate::ConnectionEvent::Registered { .. })
+        )
+        .then_some(())
+    });
+    let lines: Vec<String> = (0..=PACED_BURST).map(|n| format!("l{n}")).collect();
+    connection.send_lines("bob", &lines, false, true).unwrap();
+    wait_burst.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Read no events while the flood and the renames pile up.
+    wait_flood.recv_timeout(Duration::from_secs(5)).unwrap();
+    thread::sleep(PACED_INTERVAL + Duration::from_millis(300));
+    connection.send_message("#control", "end", false).unwrap();
+    wait_for_event(&mut connection, "the notice of dropped lines", |event| {
+        matches!(
+            event,
+            Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line))
+                if line.contains("not sent")
+        )
+        .then_some(())
+    });
+    // Disconnect only once the waiting message has reached the server.
+    wait_control.recv_timeout(Duration::from_secs(5)).unwrap();
+    connection.disconnect().unwrap();
+    assert_eq!(server.join().unwrap(), PACED_BURST);
+}
+
 #[test]
 fn taken_events_can_be_awaited_until_the_worker_ends() {
     let (commands, _) = mpsc::channel(1);
@@ -9694,7 +9777,7 @@ fn part_after_late_casemapping_keeps_the_remaining_channel_roster_live() {
     assert_eq!(
         feed(":alice!u@h PART #room[", &isupport),
         [(
-            "#room[".into(),
+            "#room[".to_owned(),
             MemberChange::Left {
                 nickname: "alice".into()
             }
@@ -9734,8 +9817,8 @@ fn parting_either_rekeyed_channel_keeps_only_the_other_membership() {
             [(
                 stay.to_owned(),
                 MemberChange::Left {
-                    nickname: survivor.to_owned(),
-                },
+                    nickname: survivor.to_owned()
+                }
             )]
         );
         assert!(!roster.presence.in_channel(stay, survivor));
@@ -9751,32 +9834,33 @@ fn names_after_rekey_updates_the_joined_spelling_without_adding_an_alias() {
     roster.rekey(isupport.casemapping);
     let mut feed = |line: &str| {
         let message: IrcMessage = line.parse().unwrap();
-        roster.apply(&message, &isupport, |nickname| nickname == "me")
+        let changes = roster.apply(&message, &isupport, |nickname| nickname == "me");
+        roster.names_end(&message, &isupport);
+        changes
     };
     feed(":me!u@h JOIN #room[");
     feed(":irc 353 me = #room[ :alice");
     feed(":irc 366 me #room[ :End of NAMES");
     drop(feed);
-    let initial_end: IrcMessage = ":irc 366 me #room[ :End of NAMES".parse().unwrap();
-    roster.names_end(&initial_end, &isupport);
 
     isupport.casemapping = CaseMapping::Rfc1459;
     roster.rekey(isupport.casemapping);
     let mut feed = |line: &str| {
         let message: IrcMessage = line.parse().unwrap();
-        roster.apply(&message, &isupport, |nickname| nickname == "me")
+        let changes = roster.apply(&message, &isupport, |nickname| nickname == "me");
+        roster.names_end(&message, &isupport);
+        changes
     };
     feed(":irc 353 me = #room{ :bob");
-    feed(":irc 366 me #room{ :End of NAMES");
     drop(feed);
     let end: IrcMessage = ":irc 366 me #room{ :End of NAMES".parse().unwrap();
-    let names_event = roster.names_end(&end, &isupport);
+    let events = roster.names_end(&end, &isupport);
     assert_eq!(roster.members.channel_names(), ["#room["]);
     assert_eq!(roster.members.len("#room["), Some(1));
     assert!(roster.presence.in_channel("#room[", "bob"));
     assert!(!roster.presence.in_channel("#room[", "alice"));
     assert!(matches!(
-        names_event,
+        events.as_ref(),
         Some(Event::Roster(crate::RosterEvent::Names { channel, users }))
             if channel == "#room{" && users.iter().any(|member| member.nickname == "bob")
     ));
@@ -9790,7 +9874,9 @@ fn ambiguous_part_keeps_both_rows_and_exact_part_then_folded_names_update_the_su
     roster.rekey(isupport.casemapping);
     let mut feed = |line: &str| {
         let message: IrcMessage = line.parse().unwrap();
-        roster.apply(&message, &isupport, |nickname| nickname == "me")
+        let changes = roster.apply(&message, &isupport, |nickname| nickname == "me");
+        roster.names_end(&message, &isupport);
+        changes
     };
     feed(":me!u@h JOIN #room[[");
     feed(":irc 353 me = #room[[ :alice");
@@ -9799,16 +9885,14 @@ fn ambiguous_part_keeps_both_rows_and_exact_part_then_folded_names_update_the_su
     feed(":irc 353 me = #room{{ :bob");
     feed(":irc 366 me #room{{ :End of NAMES");
     drop(feed);
-    let first_end: IrcMessage = ":irc 366 me #room[[ :End of NAMES".parse().unwrap();
-    roster.names_end(&first_end, &isupport);
-    let second_end: IrcMessage = ":irc 366 me #room{{ :End of NAMES".parse().unwrap();
-    roster.names_end(&second_end, &isupport);
 
     isupport.casemapping = CaseMapping::Rfc1459;
     roster.rekey(isupport.casemapping);
     let mut feed = |line: &str| {
         let message: IrcMessage = line.parse().unwrap();
-        roster.apply(&message, &isupport, |nickname| nickname == "me")
+        let changes = roster.apply(&message, &isupport, |nickname| nickname == "me");
+        roster.names_end(&message, &isupport);
+        changes
     };
     // No exact spelling and two joined candidates: nothing is released.
     assert!(feed(":me!u@h PART #ROOM[[").is_empty());
@@ -9820,15 +9904,16 @@ fn ambiguous_part_keeps_both_rows_and_exact_part_then_folded_names_update_the_su
     assert!(roster.presence.in_channel("#room[[", "alice"));
     let mut feed = |line: &str| {
         let message: IrcMessage = line.parse().unwrap();
-        roster.apply(&message, &isupport, |nickname| nickname == "me")
+        let changes = roster.apply(&message, &isupport, |nickname| nickname == "me");
+        roster.names_end(&message, &isupport);
+        changes
     };
     // The exact spelling releases only its own row.
     feed(":me!u@h PART #room[[");
     feed(":irc 353 me = #room[{ :newpeer");
-    feed(":irc 366 me #room[{ :End of NAMES");
     drop(feed);
     let end: IrcMessage = ":irc 366 me #room[{ :End of NAMES".parse().unwrap();
-    let names_event = roster.names_end(&end, &isupport);
+    let events = roster.names_end(&end, &isupport);
 
     assert_eq!(roster.members.channel_names(), ["#room{{"]);
     assert_eq!(roster.members.len("#room{{"), Some(1));
@@ -9836,7 +9921,7 @@ fn ambiguous_part_keeps_both_rows_and_exact_part_then_folded_names_update_the_su
     assert!(!roster.presence.in_channel("#room{{", "bob"));
     assert!(!roster.presence.in_channel("#room{{", "alice"));
     assert!(matches!(
-        names_event,
+        events.as_ref(),
         Some(Event::Roster(crate::RosterEvent::Names { channel, users }))
             if channel == "#room[{" && users.iter().any(|member| member.nickname == "newpeer")
     ));
@@ -10247,4 +10332,78 @@ fn an_untrusted_certificate_is_refused_unless_verification_is_off() {
         ))
     );
     server.join().unwrap();
+}
+
+/// Lines held during an alive check for a user who then renames or quits are
+/// not sent to the later holder of the name; others keep their order, and
+/// without a rename everything goes out after the answer.
+#[test]
+fn held_lines_for_a_user_who_left_are_not_sent_after_the_alive_check() {
+    for (leave, expected) in [
+        (Some(&b":bob!u@h NICK carol\r\n"[..]), &["#control end"][..]),
+        (Some(&b":bob!u@h QUIT :bye\r\n"[..]), &["#control end"][..]),
+        (
+            None,
+            &["bob one", "bob two", "bob solo", "#control end"][..],
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (pinged, ping_seen) = std_mpsc::channel();
+        let (typed, wait_typed) = std_mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let mut reader = registered_server(listener, b"");
+            let mut socket = reader.get_ref().try_clone().unwrap();
+            let token = read_alive_token(&mut reader);
+            pinged.send(()).unwrap();
+            wait_typed.recv().unwrap();
+            if let Some(line) = leave {
+                socket.write_all(line).unwrap();
+                socket.write_all(b":dave!u2@h2 NICK bob\r\n").unwrap();
+            }
+            socket
+                .write_all(format!(":server PONG server :{token}\r\n").as_bytes())
+                .unwrap();
+            let mut sent = Vec::new();
+            loop {
+                let line = String::from_utf8(read_line_starting(&mut reader, b"PRIVMSG ")).unwrap();
+                let line = line.trim_end().strip_prefix("PRIVMSG ").unwrap().to_owned();
+                let done = line.ends_with("end");
+                sent.push(line);
+                if done {
+                    return sent;
+                }
+            }
+        });
+        let mut connection = alive_check_connection(port);
+        wait_for_event(&mut connection, "registration", |event| {
+            matches!(
+                event,
+                Event::Connection(crate::ConnectionEvent::Registered { .. })
+            )
+            .then_some(())
+        });
+        connection.check_alive().unwrap();
+        ping_seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        let lines = ["one".to_owned(), "two".to_owned()];
+        connection
+            .send_lines_for("bob", &lines, false, true, Some(ConversationId(42)))
+            .unwrap();
+        connection
+            .send_private_message("bob", "solo", false)
+            .unwrap();
+        connection.send_message("#control", "end", false).unwrap();
+        typed.send(()).unwrap();
+        if leave.is_some() {
+            wait_for_event(&mut connection, "the notice of dropped lines", |event| {
+                matches!(
+                    event,
+                    Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line))
+                        if line.starts_with("3 waiting line(s) not sent")
+                )
+                .then_some(())
+            });
+        }
+        assert_eq!(server.join().unwrap(), expected);
+    }
 }

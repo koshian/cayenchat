@@ -295,6 +295,8 @@ pub struct ActivityLog {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogLine {
     pub private: bool,
+    /// The resolved channel whose joined spelling identifies its log file.
+    pub channel_id: Option<ConversationId>,
     /// The channel or peer, as the server wrote it.
     pub conversation: String,
     pub kind: LogKind,
@@ -310,6 +312,8 @@ pub struct LogLine {
 pub struct Received {
     /// `None` for a private message.
     pub channel: Option<String>,
+    /// The resolved destination for a channel message.
+    pub channel_id: Option<ConversationId>,
     pub sender: String,
     pub text: String,
     pub kind: Kind,
@@ -326,6 +330,8 @@ pub struct OwnMessage {
     /// Record it only when the server confirms it.
     pub local_id: Option<u64>,
     pub private: bool,
+    /// The resolved destination when this is a channel message.
+    pub channel_id: Option<ConversationId>,
     pub conversation: String,
     pub own_nickname: String,
     pub text: String,
@@ -471,6 +477,7 @@ impl AppState {
             .filter_map(move |conversation| {
                 Some(LogLine {
                     private: false,
+                    channel_id: Some(conversation.id),
                     conversation: conversation.name.clone(),
                     kind: LogKind::Quit,
                     nick: own?.to_owned(),
@@ -483,6 +490,7 @@ impl AppState {
     /// The log lines of `change` by `actor` in `channel`: none for a past
     /// event, which the log it was replayed from already has.
     fn activity_log_lines(
+        channel_id: ConversationId,
         channel: &str,
         actor: &str,
         change: &ActivityChange,
@@ -497,6 +505,7 @@ impl AppState {
             .map(|entry| {
                 Effect::Log(LogLine {
                     private: false,
+                    channel_id: Some(channel_id),
                     conversation: channel.to_owned(),
                     kind: entry.kind,
                     nick: entry.nick,
@@ -519,7 +528,7 @@ impl AppState {
         effects: &mut Vec<Effect>,
     ) {
         effects.push(Effect::Parted(id));
-        effects.extend(Self::activity_log_lines(channel, actor, change, &meta));
+        effects.extend(Self::activity_log_lines(id, channel, actor, change, &meta));
         self.append_to_conversation(
             id,
             crate::new_message(
@@ -541,8 +550,10 @@ impl AppState {
         effects: &mut Vec<Effect>,
     ) {
         let (channel, actor, change, meta) = activity;
-        if activity_id.is_some() {
-            effects.extend(Self::activity_log_lines(&channel, &actor, &change, &meta));
+        if let Some(id) = activity_id {
+            effects.extend(Self::activity_log_lines(
+                id, &channel, &actor, &change, &meta,
+            ));
         }
         let (text, level) = (change.text(&actor), change.level());
         let requested = level == ActivityLevel::JoinFailed && self.join_refused(network, &channel);
@@ -741,6 +752,7 @@ impl AppState {
                     if let Some(nick) = changed_by {
                         effects.push(Effect::Log(LogLine {
                             private: false,
+                            channel_id: Some(id),
                             conversation: channel,
                             kind: LogKind::Topic,
                             nick,
@@ -796,6 +808,7 @@ impl AppState {
                 if appended && conversation.is_some() && meta.provenance != Provenance::Replayed {
                     effects.push(Effect::Log(LogLine {
                         private: true,
+                        channel_id: None,
                         conversation: target,
                         kind: LogKind::Text(kind),
                         nick: own,
@@ -812,6 +825,7 @@ impl AppState {
                     self.append_conversation_activity(conversation, change.text(&from));
                     effects.push(Effect::Log(LogLine {
                         private: true,
+                        channel_id: None,
                         conversation: from.clone(),
                         kind: LogKind::Nick,
                         nick: from,
@@ -828,6 +842,7 @@ impl AppState {
                     self.append_conversation_activity(conversation, change.text(&nickname));
                     effects.push(Effect::Log(LogLine {
                         private: true,
+                        channel_id: None,
                         conversation: nickname.clone(),
                         kind: LogKind::Quit,
                         nick: nickname,
@@ -934,6 +949,11 @@ impl AppState {
                 effects.push(Effect::OwnMessage(OwnMessage {
                     local_id,
                     private: place != Place::Channel,
+                    channel_id: if place == Place::Channel {
+                        conversation
+                    } else {
+                        None
+                    },
                     conversation: target,
                     own_nickname: self.own_nickname_or_unknown(network),
                     text,
@@ -1115,6 +1135,7 @@ impl AppState {
         if log || notify.is_some() {
             effects.push(Effect::Received(Received {
                 channel: Some(channel),
+                channel_id: Some(conversation),
                 sender: message.sender,
                 text: message.text,
                 kind: message.kind,
@@ -1201,6 +1222,7 @@ impl AppState {
         if log || notify.is_some() {
             effects.push(Effect::Received(Received {
                 channel: None,
+                channel_id: None,
                 sender: message.sender,
                 text: message.text,
                 kind: message.kind,

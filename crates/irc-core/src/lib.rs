@@ -61,7 +61,7 @@ use std::{
 
 use cayenchat_model::{ConversationId, Member, MemberChange, names::NameRule};
 use charsets::ChannelCharsets;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 /// Anything sent to these is hidden and keeps its characters; the line codec
 /// goes by the same list.
 pub use irc_proto::charsets::{is_credential_service, is_credential_target};
@@ -3246,7 +3246,23 @@ async fn run_cancellable(
                 }
             }
             incoming = link.next() => {
-                if worker.on_incoming(incoming).await.is_break() {
+                // During an alive check, sends the application already got
+                // accepted are taken into `held` first: a NICK or QUIT in
+                // `incoming` must find them there, or they would be written
+                // to the name's next holder. Nothing is written meanwhile, so
+                // this does not reorder sends. A pending quit request keeps
+                // its priority (see `next_command`). Only what is queued now
+                // is taken, so input is not starved.
+                let mut stop = false;
+                let take = if worker.alive_check.is_some() && !worker.events.quit.is_requested() { commands.len() } else { 0 };
+                for _ in 0..take {
+                    let Ok(command) = commands.try_recv() else { break };
+                    if worker.on_command(Some(command), &mut link).await.is_break() {
+                        stop = true;
+                        break;
+                    }
+                }
+                if stop || worker.on_incoming(incoming).await.is_break() {
                     break;
                 }
             }
@@ -3308,7 +3324,7 @@ async fn run_cancellable(
             _ = tokio::time::sleep_until(until(worker.paced_deadline())),
                 if worker.paced_deadline().is_some() =>
             {
-                if worker.send_paced().await.is_break() {
+                if worker.on_paced_deadline(&mut link).await.is_break() {
                     break;
                 }
             }
@@ -3556,14 +3572,32 @@ impl Worker {
 
     /// A nickname change or QUIT ends the identity addressed by a waiting
     /// paste. Do not let those lines reach a later holder of the same name.
+    /// This covers the commands held during an alive check as well.
     fn drop_paced_to(&mut self, nickname: &str) -> usize {
         let mapping = self.isupport.casemapping;
-        let before = self.paced.len();
-        self.paced.retain(|line| {
-            !matches!(line, Outgoing::Message { target, .. }
+        let to_user = |line: &Outgoing| {
+            matches!(line, Outgoing::Message { target, .. }
                 if valid_nickname(target) && mapping.same(target, nickname))
+        };
+        let before = self.paced.len();
+        self.paced.retain(|line| !to_user(line));
+        let mut dropped = before - self.paced.len();
+        let mut held = std::mem::take(&mut self.held);
+        held.retain_mut(|command| match command {
+            Outgoing::Lines(lines) => {
+                let before = lines.len();
+                lines.retain(|line| !to_user(line));
+                dropped += before - lines.len();
+                !lines.is_empty()
+            }
+            other if to_user(other) => {
+                dropped += 1;
+                false
+            }
+            _ => true,
         });
-        before - self.paced.len()
+        self.held = held;
+        dropped
     }
 
     /// Queues pasted lines behind any still waiting and sends those due.
@@ -3579,8 +3613,28 @@ impl Worker {
         if self.paced.is_empty() && now >= self.paced_ready {
             self.paced_burst = PACED_BURST;
         }
+        let waiting = !self.paced.is_empty();
         self.paced.extend(lines);
+        // Lines already waiting go out only from the timer, after the
+        // server's pending lines were handled (see `on_paced_deadline`).
+        if waiting {
+            return ControlFlow::Continue(());
+        }
         self.send_paced().await
+    }
+
+    /// The paste timer fired. A line the server already sent (a NICK or QUIT
+    /// ending the identity a waiting paste addresses) is handled before the
+    /// paste is written to the name's next holder. One line is taken per
+    /// call and nothing is sent then; the timer, still due, fires again, so
+    /// the other branches of the loop get their turn in between. The probe
+    /// is exempt from Tokio's cooperative budget, which would otherwise
+    /// report a readable socket as not ready.
+    async fn on_paced_deadline(&mut self, link: &mut Link) -> Flow {
+        match tokio::task::unconstrained(link.next()).now_or_never() {
+            Some(incoming) => self.on_incoming(incoming).await,
+            None => self.send_paced().await,
+        }
     }
 
     /// Sends the waiting lines that are due: the burst at once, then one
