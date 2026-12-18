@@ -41,16 +41,19 @@ fn respelled(endpoint: &Path) -> PathBuf {
 struct Running {
     _directory: tempfile::TempDir,
     endpoint: PathBuf,
+    /// Where the daemon keeps its settings.
+    models: PathBuf,
     ended: Receiver<io::Result<()>>,
 }
 
 fn run(translator: Translator, idle: Duration) -> Running {
     let directory = tempdir();
     let endpoint = endpoint(directory.path());
+    let models = directory.path().join("models");
     let (done, ended) = mpsc::channel();
-    let at = endpoint.clone();
+    let (at, kept) = (endpoint.clone(), models.clone());
     thread::spawn(move || {
-        let _ = done.send(serve(&at, translator, idle));
+        let _ = done.send(serve(&at, translator, &kept, idle));
     });
     let deadline = Instant::now() + Duration::from_secs(20);
     // Until it listens. The idle time starts over after this connection.
@@ -61,6 +64,7 @@ fn run(translator: Translator, idle: Duration) -> Running {
     Running {
         _directory: directory,
         endpoint,
+        models,
         ended,
     }
 }
@@ -188,12 +192,17 @@ fn what_is_not_a_request_is_refused() {
     );
     for header in [
         long.as_str(),
-        "cayenslated/2 translate - en 0.8b cpu 1\n",
-        "cayenslated/1 translate - en - cpu 1\n",
-        "cayenslated/1 translate - en 0.8b npu 1\n",
-        "cayenslated/1 translate - en 0.8b cpu 0\n",
-        "cayenslated/1 release\n",
-        "cayenslated/1 release all\n",
+        "cayenslated/1 translate - en 0.8b cpu 1\n",
+        "cayenslated/2 translate - en 9b cpu 1\n",
+        "cayenslated/2 translate - en 0.8b npu 1\n",
+        "cayenslated/2 translate - en 0.8b auto 1\n",
+        "cayenslated/2 settings\n",
+        "cayenslated/2 settings 9b -\n",
+        "cayenslated/2 settings - npu\n",
+        "cayenslated/2 settings - - -\n",
+        "cayenslated/2 translate - en 0.8b cpu 0\n",
+        "cayenslated/2 release\n",
+        "cayenslated/2 release all\n",
         "cayenchat-translate/2 translate - - - 1\n",
     ] {
         let mut stream =
@@ -248,7 +257,13 @@ fn an_idle_daemon_exits_and_frees_the_endpoint() {
         .unwrap()
         .unwrap();
     // The lock and the endpoint are free again.
-    serve(&daemon.endpoint, upper(Arc::default()), Duration::ZERO).unwrap();
+    serve(
+        &daemon.endpoint,
+        upper(Arc::default()),
+        &daemon.models,
+        Duration::ZERO,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -351,7 +366,7 @@ fn a_daemon_that_is_leaving_keeps_its_lock_and_release_waits_for_the_model() {
     // same path, where this process waits for its own server instead.)
     if cfg!(windows) {
         assert!(is_taken(
-            &serve(&other_spelling, upper(Arc::default()), KEPT).unwrap_err()
+            &serve(&other_spelling, upper(Arc::default()), &daemon.models, KEPT).unwrap_err()
         ));
     }
     let client = Client::new(other_spelling, "/nonexistent/cayenslated", "/nonexistent");
@@ -574,4 +589,88 @@ fn a_gpu_retry_is_consumed_when_the_daemon_answers_with_an_engine_error() {
             .translate_retrying_gpu(&request("x"), &CancelToken::new(), &mut consumed);
     assert!(matches!(result, Err(crate::Error::Engine(_))));
     assert!(consumed);
+}
+
+/// Answers with the model the request names, which says what the daemon chose.
+fn model_echo() -> Translator {
+    Translator::from_fn(|request, _| Ok(request.model.map_or("none", ModelId::code).to_owned()))
+}
+
+#[test]
+fn settings_start_as_the_defaults_and_change_by_item() {
+    let daemon = run(model_echo(), KEPT);
+    let (first, second) = (daemon.client(), daemon.client());
+    assert_eq!(first.settings().unwrap(), Settings::default());
+    // `second` has not looked since: its change must not carry the model along.
+    first
+        .change_settings(Update {
+            model: Some(ModelId::Plamo2b),
+            ..Update::default()
+        })
+        .unwrap();
+    let after = second
+        .change_settings(Update {
+            device: Some(DeviceChoice::Cpu),
+            ..Update::default()
+        })
+        .unwrap();
+    assert_eq!(
+        after,
+        Settings {
+            model: ModelId::Plamo2b,
+            device: DeviceChoice::Cpu
+        }
+    );
+    assert_eq!(first.settings().unwrap(), after);
+    assert!(daemon.models.join(settings::FILE).is_file());
+}
+
+#[test]
+fn what_a_request_leaves_out_follows_the_settings_and_what_it_names_wins() {
+    let daemon = run(model_echo(), KEPT);
+    let client = daemon.client();
+    client
+        .change_settings(Update {
+            model: Some(ModelId::Plamo8b),
+            device: Some(DeviceChoice::Cpu),
+        })
+        .unwrap();
+    let cancel = CancelToken::new();
+    let by_settings = client
+        .translate_on_default_device(&request("a"), &cancel)
+        .unwrap();
+    assert_eq!(by_settings.text, "8b");
+    assert_eq!(by_settings.device, Some((Device::Cpu, false)));
+    client
+        .change_settings(Update {
+            device: Some(DeviceChoice::Auto),
+            ..Update::default()
+        })
+        .unwrap();
+    let auto = client
+        .translate_on_default_device(&request("a"), &cancel)
+        .unwrap();
+    assert_eq!(auto.device, Some((Device::Gpu, false)));
+    // Named model and device: the settings are not consulted.
+    let named = Request {
+        model: Some(ModelId::Plamo31b),
+        ..request("a")
+    };
+    let explicit = client.translate(&named, Device::Cpu, &cancel).unwrap();
+    assert_eq!(explicit.text, "31b");
+    assert_eq!(explicit.device, Some((Device::Cpu, false)));
+}
+
+#[test]
+fn settings_that_cannot_be_saved_stay_as_they_were() {
+    let daemon = run(model_echo(), KEPT);
+    // The directory's place is taken by a file.
+    std::fs::write(&daemon.models, "").unwrap();
+    let client = daemon.client();
+    let update = Update {
+        model: Some(ModelId::Plamo2b),
+        ..Update::default()
+    };
+    assert!(client.change_settings(update).is_err());
+    assert_eq!(client.settings().unwrap(), Settings::default());
 }

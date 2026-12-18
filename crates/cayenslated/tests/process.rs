@@ -9,8 +9,8 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cayenchat_translate::daemon::Client;
-use cayenchat_translate::{CancelToken, Device, Error, Language, Request};
+use cayenchat_translate::daemon::{Client, DeviceChoice, Settings, Update};
+use cayenchat_translate::{CancelToken, Device, Error, Language, ModelId, Request};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cayenslated");
 
@@ -30,7 +30,7 @@ fn endpoint(directory: &Path) -> PathBuf {
         let name = directory.file_name().unwrap().to_string_lossy();
         return format!(r"\\.\pipe\cayenslated-process-test-{name}").into();
     }
-    directory.join("d").join("daemon-v1.sock")
+    directory.join("d").join("daemon-v2.sock")
 }
 
 fn ask(client: &Client) -> Error {
@@ -132,7 +132,7 @@ fn a_daemon_of_another_version_is_left_running() {
     use cayenchat_translate::ModelId;
 
     let directory = tempdir();
-    let other = endpoint(directory.path()).with_file_name("daemon-v2.sock");
+    let other = endpoint(directory.path()).with_file_name("daemon-v1.sock");
     let mut running = Command::new(PROGRAM)
         .arg("--endpoint")
         .arg(&other)
@@ -206,4 +206,80 @@ fn two_clients_share_the_real_model() {
         .translate(&request("Thank you."), Device::Cpu, &CancelToken::new())
         .unwrap();
     println!("after release, loads again: {:?}", started.elapsed());
+}
+
+fn changed(model: Option<ModelId>, device: Option<DeviceChoice>) -> Update {
+    Update { model, device }
+}
+
+/// The settings are the daemon's, in a file of its model directory: a new
+/// daemon, after the first one was killed, serves what was set.
+#[test]
+fn settings_outlive_the_daemon() {
+    let directory = tempdir();
+    let client = Client::new(endpoint(directory.path()), PROGRAM, directory.path())
+        .with_idle(Duration::from_millis(500));
+    assert_eq!(client.settings().unwrap(), Settings::default());
+    let mut first = daemon(directory.path(), Duration::from_secs(120));
+    let set = client
+        .change_settings(changed(Some(ModelId::Plamo8b), Some(DeviceChoice::Cpu)))
+        .unwrap();
+    first.kill().unwrap();
+    first.wait().unwrap();
+    // Another client, which starts a daemon of its own.
+    let other = Client::new(endpoint(directory.path()), PROGRAM, directory.path())
+        .with_idle(Duration::from_millis(500));
+    assert_eq!(other.settings().unwrap(), set);
+}
+
+/// Clients that each change one item at the same time lose none of them.
+#[test]
+fn items_changed_at_the_same_time_are_all_kept() {
+    let directory = tempdir();
+    let models = [ModelId::Plamo2b, ModelId::Plamo31b, ModelId::Plamo8b];
+    let devices = [DeviceChoice::Cpu, DeviceChoice::Gpu, DeviceChoice::Auto];
+    let client = || {
+        Client::new(endpoint(directory.path()), PROGRAM, directory.path())
+            .with_idle(Duration::from_secs(5))
+    };
+    let (by_model, by_device) = (client(), client());
+    let model_thread = thread::spawn(move || {
+        for model in models {
+            by_model
+                .change_settings(changed(Some(model), None))
+                .unwrap();
+        }
+    });
+    let device_thread = thread::spawn(move || {
+        for device in devices {
+            by_device
+                .change_settings(changed(None, Some(device)))
+                .unwrap();
+        }
+    });
+    model_thread.join().unwrap();
+    device_thread.join().unwrap();
+    assert_eq!(
+        client().settings().unwrap(),
+        Settings {
+            model: models[2],
+            device: devices[2],
+        }
+    );
+}
+
+/// Another model directory (an isolated Test Build's) is another set of
+/// settings, and its own daemon.
+#[test]
+fn another_model_directory_has_its_own_settings() {
+    let (normal, isolated) = (tempdir(), tempdir());
+    let client = |directory: &tempfile::TempDir| {
+        Client::new(endpoint(directory.path()), PROGRAM, directory.path())
+            .with_idle(Duration::from_secs(5))
+    };
+    let (normal, isolated) = (client(&normal), client(&isolated));
+    normal
+        .change_settings(changed(Some(ModelId::Plamo31b), Some(DeviceChoice::Cpu)))
+        .unwrap();
+    assert_eq!(isolated.settings().unwrap(), Settings::default());
 }
