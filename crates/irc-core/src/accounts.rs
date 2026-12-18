@@ -724,6 +724,28 @@ mod tests {
     }
 
     #[test]
+    fn whox_membership_uses_the_same_folded_key_as_a_later_part() {
+        let mut accounts = Accounts::default();
+        accounts.rekey(CaseMapping::Rfc1459);
+        accounts.isupport(&line(":srv 005 me WHOX :are supported"));
+        accounts.joined("#room[");
+        accounts.next_who(Instant::now()).unwrap();
+
+        let mut presence = PresenceIndex::default();
+        presence.rekey(CaseMapping::Rfc1459);
+        presence.own_join("#room[");
+        presence.replace_channel("#room[", &[Member::plain("bob")]);
+        let learned = accounts.observe_who(&line(":srv 354 me 1 bob bob-acct :Bob"));
+        assert_eq!(shown(learned.unwrap()), ["bob account=bob-acct real=Bob"]);
+
+        assert_eq!(
+            feed(&mut accounts, ":bob!u@h PART #room[", &presence),
+            ["bob gone"]
+        );
+        assert!(!accounts.users.contains_key("bob"));
+    }
+
+    #[test]
     fn memory_is_bounded() {
         let mut accounts = Accounts::default();
         let none = PresenceIndex::default();

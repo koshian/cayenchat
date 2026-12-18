@@ -135,7 +135,8 @@ argument on each call to CTCP and history (channel names only); only the
 modules that key stored state by it (presence index, accounts, channel modes,
 regain, charsets, peer avatars, metadata) keep a copy, and the worker re-keys
 them through `rekey` when it changes. Presence re-keys channels and nicknames
-(two nicknames the new mapping folds alike keep one presence entry); accounts,
+(two nicknames the new mapping folds alike keep one presence entry, while
+joined channels keep a membership per own JOIN spelling); accounts,
 peer avatars and metadata drop what they keyed, which is empty in practice
 because the server announces the mapping before anyone is seen, so a mapping
 announced late forgets avatars already learned for the network. WHOIS's joined
@@ -152,6 +153,15 @@ joined conversation (an exact announced spelling wins; otherwise only a
 unique folded match is used). The app receives the departure and its activity
 as one event, so the activity is appended to that row before other server
 events can interleave.
+When a late mapping folds already joined channels together, `irc-core` keeps
+their rosters and presence memberships separate by the spelling used for each
+own JOIN (it does not merge them). An own PART or KICK removes only that
+membership, so the remaining row keeps receiving member changes and NAMES.
+Roster events use the matching JOIN-owned spelling; if a received spelling has
+no exact joined match, it is applied only when the folded match is unique.
+NAMES updates an existing membership and never creates another joined spelling.
+Which conversation the app clears and which one a selection is tidied for is
+the adapter's decision (conversation IDs), not `irc-core`'s.
 The saved tree order and rank are still ASCII-folded (earlier
 behaviour, unchanged). `irc-core`'s `text::same_nickname`, `nickname_key` and `mention_ranges`
 take a `NameRule` (or a `CaseMapping`, which converts into one).
@@ -1071,9 +1081,10 @@ argument changes nothing); only the letters in `PREFIX` carry roles (at most
 highest role and whether that role is above voice (the member list's first
 group), each apart, so no character of a nickname is ever read as a role.
 The worker's `PresenceIndex` (`irc-core/src/presence.rs`, #71) answers which
-channels contained a user, fed from the table's changes and its
-NAMES snapshots. It indexes users by nickname and channel
-both ways, both under the network's `CaseMapping`. A `UserId` (a `u64` never reused in a
+joined memberships contain a user, fed from the table's changes and its
+NAMES snapshots. It indexes users by nickname under the network's
+`CaseMapping`, and keeps channel membership keyed by the own-JOIN spelling so
+a late mapping change does not combine distinct joins. A `UserId` (a `u64` never reused in a
 connection, never kept across connections) survives re-applied snapshots and NICK
 (the NICK line moves the id); QUIT or leaving the last shared channel ends it, so a
 returning nickname is a new presence. Only presence is held: accounts, metadata and
