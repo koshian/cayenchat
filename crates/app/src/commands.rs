@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use cayenchat_model::{ConversationId, NetworkId};
 
-use crate::{AppState, ChannelFilter, GroupId, Missing, MoveTo, Selection, events::JoinSwitch};
+use crate::{AppState, ChannelFilter, GroupId, MoveTo, Selection, events::JoinSwitch};
 
 /// Something the user asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +65,7 @@ pub enum Command<'a> {
     },
     /// Opens the private conversation with a user; nothing is sent.
     OpenPrivate {
+        id: ConversationId,
         network: NetworkId,
         /// The nickname as the backend folds it.
         peer_key: &'a str,
@@ -81,10 +82,11 @@ pub enum Command<'a> {
         notice: bool,
     },
     /// A join the user typed was sent for `channels`: the one it names is
-    /// selected once it is joined.
+    /// selected once it is joined. Each target is the typed name and the
+    /// channel the adapter resolved it to among those joined, if any.
     ExpectJoins {
         network: NetworkId,
-        channels: &'a [&'a str],
+        channels: &'a [(&'a str, Option<ConversationId>)],
     },
 }
 
@@ -108,9 +110,8 @@ pub enum Effect {
     Forget(ConversationId),
     SendMessage {
         network: NetworkId,
-        /// The channel's name, or the peer's nickname.
-        target: String,
-        private: bool,
+        /// Only the adapter can turn this ID into a current destination.
+        conversation: ConversationId,
         text: String,
         notice: bool,
     },
@@ -215,11 +216,12 @@ impl AppState {
                 }
             }
             Command::OpenPrivate {
+                id,
                 network,
                 peer_key,
                 name,
             } => {
-                let opened = self.private_conversation(network, peer_key, name, Missing::Create);
+                let opened = self.private_conversation_with_id(network, peer_key, name, id);
                 effects.push(opened.map_or(Effect::Refused(Refusal::PrivateLimit), Effect::Select));
             }
             Command::ClosePrivate(id) => {
@@ -261,8 +263,7 @@ impl AppState {
         }
         Effect::SendMessage {
             network: conversation.network,
-            target: conversation.name.clone(),
-            private: conversation.is_private(),
+            conversation: conversation.id,
             text: text.to_owned(),
             notice,
         }
@@ -271,18 +272,19 @@ impl AppState {
     /// Waits for the joins of a typed command. A channel already joined gets
     /// no answer from the server, so it is selected now, unless a later
     /// target of the command is still to be joined.
-    fn expect_joins(&mut self, network: NetworkId, channels: &[&str]) -> Option<Effect> {
+    fn expect_joins(
+        &mut self,
+        network: NetworkId,
+        channels: &[(&str, Option<ConversationId>)],
+    ) -> Option<Effect> {
         if channels.is_empty() {
             return None;
         }
         let rule = self.name_rule(network);
         let mut joined = None;
         let mut waiting = HashSet::new();
-        for channel in channels {
-            match self
-                .channel_id(network, channel)
-                .filter(|id| self.is_active_channel(*id))
-            {
+        for (channel, resolved) in channels {
+            match resolved.filter(|id| self.is_active_channel(*id)) {
                 Some(id) => {
                     joined = Some(id);
                     waiting.clear();

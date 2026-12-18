@@ -13,10 +13,12 @@ use std::{
     time::SystemTime,
 };
 
-use cayenchat_model::{ConversationId, Member, NetworkId, Provenance, names::NameRule};
+use cayenchat_model::{
+    ConversationId, ConversationKind, Member, NetworkId, Provenance, names::NameRule,
+};
 
 use crate::{
-    AppState, Command, ConnectionStatus, Kind, MessageMeta, Missing, Selection, Unread,
+    AppState, Command, ConnectionStatus, Kind, MessageMeta, Selection, Unread, notice_marked,
     notifications::{IncomingMessage, NotificationRules, Trigger},
     timeline::TimelineLine,
 };
@@ -39,6 +41,11 @@ pub enum Event {
     SystemNotice(String),
     /// How the network compares names from now on.
     NameRule(NameRule),
+    /// The adapter announces this row before delivering its first event.
+    Identified {
+        name: String,
+        kind: ConversationKind,
+    },
     /// The transport is up and the sign-in starts, comparing names by
     /// `name_rule` until the server says otherwise.
     SigningIn {
@@ -224,6 +231,14 @@ pub enum Event {
         to: String,
     },
     AvatarsReset,
+}
+
+/// One adapter decision for all subscribers. A missing ID never permits a
+/// receiver to infer a conversation from a spelling in the payload.
+#[derive(Clone, Debug)]
+pub struct RoutedEvent {
+    pub conversation: Option<ConversationId>,
+    pub event: Event,
 }
 
 /// A message from someone else, as the adapter read it.
@@ -472,19 +487,117 @@ impl AppState {
             })
     }
 
-    /// Applies `event` of `network` and returns what the host has to do.
+    /// What follows our own departure from the channel `id`, whose
+    /// membership the caller already ended: the activity and log lines.
+    #[allow(clippy::too_many_arguments)]
+    fn own_parted_for(
+        &mut self,
+        id: ConversationId,
+        channel: &str,
+        activity: String,
+        meta: MessageMeta,
+        log: Vec<ActivityLog>,
+        effects: &mut Vec<Effect>,
+    ) {
+        effects.push(Effect::Parted(id));
+        let time = meta.server_time;
+        effects.extend(log.into_iter().map(|entry| {
+            Effect::Log(LogLine {
+                private: false,
+                conversation: channel.to_owned(),
+                kind: entry.kind,
+                nick: entry.nick,
+                body: entry.body,
+                time,
+            })
+        }));
+        self.append_to_conversation(
+            id,
+            crate::new_message(String::new(), activity, crate::Line::Activity, meta),
+        );
+    }
+
+    /// Records channel activity for `activity_id`, the conversation the
+    /// caller resolved (none when the channel is unknown).
+    fn channel_activity_for(
+        &mut self,
+        network: NetworkId,
+        activity_id: Option<ConversationId>,
+        activity: (String, String, ActivityLevel, MessageMeta, Vec<ActivityLog>),
+        effects: &mut Vec<Effect>,
+    ) {
+        let (channel, text, level, meta, log) = activity;
+        if activity_id.is_some() {
+            let time = meta.server_time;
+            effects.extend(log.into_iter().map(|entry| {
+                Effect::Log(LogLine {
+                    private: false,
+                    conversation: channel.clone(),
+                    kind: entry.kind,
+                    nick: entry.nick,
+                    body: entry.body,
+                    time,
+                })
+            }));
+        }
+        let requested = level == ActivityLevel::JoinFailed && self.join_refused(network, &channel);
+        if requested {
+            if let Some(id) = activity_id.filter(|id| self.channel_is(network, *id)) {
+                self.append_requested_join_alert_for(network, id, text, meta);
+            } else {
+                self.append_server_message_at(network, text, meta);
+            }
+        } else if level == ActivityLevel::Note {
+            if let Some(id) = activity_id {
+                self.append_to_conversation(
+                    id,
+                    crate::new_message(String::new(), text, crate::Line::Activity, meta),
+                );
+            }
+        } else if let Some(id) = activity_id {
+            self.append_to_conversation(
+                id,
+                crate::new_message(String::new(), text, crate::Line::Alert, meta),
+            );
+        }
+    }
+
+    /// Apply an event to the adapter's destination on this network.
     pub fn apply(
         &mut self,
         network: NetworkId,
-        event: Event,
+        routed: RoutedEvent,
         context: &EventContext,
     ) -> Vec<Effect> {
+        let RoutedEvent {
+            conversation,
+            event,
+        } = routed;
+        let row = conversation
+            .and_then(|id| self.conversation(id))
+            .filter(|row| row.network == network);
+        let resolved = row.map(|row| row.id);
+        let channel_id = row.filter(|row| !row.is_private()).map(|row| row.id);
+        let private_id = row.filter(|row| row.is_private()).map(|row| row.id);
         let mut effects = Vec::new();
         match event {
             Event::Diagnostic(line) => self.append_diagnostic_message(network, line),
             Event::ServerNotice(line) => self.append_server_message(network, line),
             Event::SystemNotice(line) => self.append_system_message(network, line),
             Event::NameRule(rule) => self.set_name_rule(network, rule),
+            Event::Identified { name, kind } => {
+                if let Some(id) = conversation {
+                    match kind {
+                        ConversationKind::Channel => {
+                            self.ensure_channel_with_id(network, &name, id);
+                        }
+                        ConversationKind::Private { peer_key } => {
+                            self.private_conversation_with_id(network, &peer_key, &name, id);
+                        }
+                    }
+                }
+            }
+
             Event::SigningIn { name_rule, line } => {
                 self.set_name_rule(network, name_rule);
                 self.set_status(network, ConnectionStatus::SigningIn);
@@ -536,17 +649,20 @@ impl AppState {
             } => {
                 let folded = self.name_rule(network).fold(&channel);
                 self.session_mut(network).pending_joins.remove(&folded);
-                self.joined_channel(network, &channel);
-                if !replayed {
-                    self.join_confirmed(network, &channel, &mut effects);
+                if let Some(id) = channel_id
+                    && self.joined_channel_with_id(network, id)
+                    && !replayed
+                {
+                    self.join_confirmed_for(network, &channel, Some(id), &mut effects);
                 }
                 self.append_server_message(network, line);
             }
             Event::JoinRefusedQuietly { channel } => {
                 self.join_refused(network, &channel);
             }
-            Event::Parted { channel, line } => {
-                if let Some(id) = self.parted_channel(network, &channel) {
+
+            Event::Parted { line, .. } => {
+                if let Some(id) = channel_id.filter(|id| self.parted_channel_for(network, *id)) {
                     effects.push(Effect::Parted(id));
                 }
                 self.append_server_message(network, line);
@@ -558,55 +674,14 @@ impl AppState {
                 meta,
                 log,
             } => {
-                if let Some(id) = self.parted_channel(network, &channel) {
-                    effects.push(Effect::Parted(id));
-                    let time = meta.server_time;
-                    effects.extend(log.into_iter().map(|entry| {
-                        Effect::Log(LogLine {
-                            private: false,
-                            conversation: channel.clone(),
-                            kind: entry.kind,
-                            nick: entry.nick,
-                            body: entry.body,
-                            time,
-                        })
-                    }));
-                    self.append_to_conversation(
-                        id,
-                        crate::new_message(String::new(), activity, crate::Line::Activity, meta),
-                    );
+                if let Some(id) = channel_id.filter(|id| self.parted_channel_for(network, *id)) {
+                    self.own_parted_for(id, &channel, activity, meta, log, &mut effects);
                 }
                 self.append_server_message(network, line);
             }
-            Event::ChannelModes { channel, label } => {
-                self.set_channel_mode_label(network, &channel, &label);
-            }
-            Event::NickChanged { nickname, line } => {
-                self.set_own_nickname(network, nickname);
-                self.append_server_message(network, line);
-            }
-            Event::ChannelMessage { channel, message } => {
-                self.apply_channel_message(network, channel, message, context, &mut effects);
-            }
-            Event::PrivateMessage(message) => {
-                self.apply_private_message(network, message, context, &mut effects);
-            }
-            Event::OwnPrivateMessage {
-                target,
-                text,
-                kind,
-                meta,
-            } => {
-                self.append_own_private(network, &target, &text, kind, meta.clone());
-                if meta.provenance != Provenance::Replayed {
-                    effects.push(Effect::Log(LogLine {
-                        private: true,
-                        conversation: target,
-                        kind: LogKind::Text(kind),
-                        nick: self.own_nickname_or_unknown(network),
-                        body: text,
-                        time: meta.server_time,
-                    }));
+            Event::ChannelModes { label, .. } => {
+                if let Some(id) = channel_id {
+                    self.set_channel_mode_label_for(network, id, &label);
                 }
             }
             Event::ChannelActivity {
@@ -615,45 +690,117 @@ impl AppState {
                 level,
                 meta,
                 log,
-            } => {
-                let activity_id = self.channel_id(network, &channel);
-                if activity_id.is_some() {
-                    let time = meta.server_time;
-                    effects.extend(log.into_iter().map(|entry| {
-                        Effect::Log(LogLine {
-                            private: false,
-                            conversation: channel.clone(),
-                            kind: entry.kind,
-                            nick: entry.nick,
-                            body: entry.body,
-                            time,
-                        })
-                    }));
-                }
-                let requested =
-                    level == ActivityLevel::JoinFailed && self.join_refused(network, &channel);
-                if requested {
-                    self.append_requested_join_alert_at(network, &channel, text, meta);
-                } else if level == ActivityLevel::Note {
-                    if let Some(id) = activity_id {
-                        self.append_to_conversation(
-                            id,
-                            crate::new_message(String::new(), text, crate::Line::Activity, meta),
-                        );
-                    }
-                } else if let Some(id) = activity_id {
-                    self.append_to_conversation(
-                        id,
-                        crate::new_message(String::new(), text, crate::Line::Alert, meta),
-                    );
+            } => self.channel_activity_for(
+                network,
+                channel_id,
+                (channel, text, level, meta, log),
+                &mut effects,
+            ),
+            Event::Members { members, .. } => {
+                if let Some(id) = channel_id {
+                    self.set_members_for(network, id, members);
+                    effects.push(Effect::MembersChanged(id));
                 }
             }
+            Event::MemberJoined { nickname, .. } => {
+                if let Some(id) = channel_id {
+                    self.member_joined_for(network, id, &nickname);
+                }
+            }
+            Event::MemberLeft { nickname, .. } => {
+                if let Some(id) = channel_id {
+                    self.member_left_for(network, id, &nickname);
+                    effects.push(Effect::MembersChanged(id));
+                }
+            }
+            Event::MemberRenamed { from, to, .. } => {
+                if let Some(id) = channel_id {
+                    self.member_renamed_for(network, id, &from, &to);
+                    effects.push(Effect::MembersChanged(id));
+                }
+            }
+            Event::MemberRole { member, .. } => {
+                if let Some(id) = channel_id {
+                    self.member_role_for(network, id, member);
+                }
+            }
+            Event::Topic {
+                channel,
+                topic,
+                changed_by,
+                server_time,
+            } => {
+                if let Some(id) = channel_id {
+                    self.set_topic_for(network, id, &topic);
+                    if let Some(nick) = changed_by {
+                        effects.push(Effect::Log(LogLine {
+                            private: false,
+                            conversation: channel,
+                            kind: LogKind::Topic,
+                            nick,
+                            body: topic,
+                            time: server_time,
+                        }));
+                    }
+                }
+            }
+            Event::NickChanged { nickname, line } => {
+                self.set_own_nickname(network, nickname);
+                self.append_server_message(network, line);
+            }
+
+            Event::ChannelMessage { channel, message } => match channel_id {
+                Some(id) => {
+                    self.apply_channel_message_to(network, id, message, context, &mut effects)
+                }
+                None => self.append_unrouted_channel_message(network, &channel, message),
+            },
+            Event::PrivateMessage(message) => {
+                self.apply_private_message_to(network, private_id, message, context, &mut effects)
+            }
+            Event::OwnPrivateMessage {
+                target,
+                text,
+                kind,
+                meta,
+            } => {
+                let own = self.own_nickname_or_unknown(network);
+                let conversation = private_id;
+                let appended = match conversation {
+                    Some(conversation) => self.append_conversation_message(
+                        conversation,
+                        &own,
+                        &text,
+                        kind,
+                        meta.clone(),
+                        Unread::Leave,
+                    ),
+                    None => {
+                        let line = if kind.is_action() {
+                            format!("→ {target} * {own} {text}")
+                        } else {
+                            format!("→ {target} <{own}> {text}")
+                        };
+                        self.append_server_message_at(network, line, meta.clone());
+                        true
+                    }
+                };
+                if appended && conversation.is_some() && meta.provenance != Provenance::Replayed {
+                    effects.push(Effect::Log(LogLine {
+                        private: true,
+                        conversation: target,
+                        kind: LogKind::Text(kind),
+                        nick: own,
+                        body: text,
+                        time: meta.server_time,
+                    }));
+                }
+            }
+
             Event::UserNickChanged { from, to, line } => {
-                let rule = self.name_rule(network);
-                let from_key = rule.fold(&from);
-                if let Some(id) = self.private_id(network, &from_key) {
-                    self.rename_private(network, &from_key, &rule.fold(&to), &to);
-                    self.append_conversation_activity(id, line);
+                if let Some(conversation) = private_id {
+                    self.rename_private_id(network, conversation, &to);
+                    self.append_conversation_activity(conversation, line);
                     effects.push(Effect::Log(LogLine {
                         private: true,
                         conversation: from.clone(),
@@ -669,9 +816,8 @@ impl AppState {
                 reason,
                 line,
             } => {
-                let key = self.name_rule(network).fold(&nickname);
-                if let Some(id) = self.private_id(network, &key) {
-                    self.append_conversation_activity(id, line);
+                if let Some(conversation) = private_id {
+                    self.append_conversation_activity(conversation, line);
                     effects.push(Effect::Log(LogLine {
                         private: true,
                         conversation: nickname.clone(),
@@ -682,90 +828,26 @@ impl AppState {
                     }));
                 }
             }
-            Event::Members { channel, members } => {
-                self.set_members(network, &channel, members);
-                self.members_changed(network, &channel, &mut effects);
-            }
-            Event::MemberJoined { channel, nickname } => {
-                self.member_joined(network, &channel, &nickname);
-            }
-            Event::MemberLeft { channel, nickname } => {
-                self.member_left(network, &channel, &nickname);
-                self.members_changed(network, &channel, &mut effects);
-            }
-            Event::MemberRenamed { channel, from, to } => {
-                self.member_renamed(network, &channel, &from, &to);
-                self.members_changed(network, &channel, &mut effects);
-            }
-            Event::MemberRole { channel, member } => {
-                self.member_role(network, &channel, member);
-            }
-            Event::Topic {
-                channel,
-                topic,
-                changed_by,
-                server_time,
-            } => {
-                self.set_topic(network, &channel, &topic);
-                if let Some(by) = changed_by
-                    && self.channel_id(network, &channel).is_some()
-                {
-                    effects.push(Effect::Log(LogLine {
-                        private: false,
-                        conversation: channel,
-                        kind: LogKind::Topic,
-                        nick: by,
-                        body: topic,
-                        time: server_time,
-                    }));
-                }
-            }
-            // A peer's nickname is a direct-message conversation the backend
-            // found: it is shown from now on, its history follows.
-            Event::HistoryRequested {
-                name,
-                channel: false,
-                resumed: false,
-            } => {
-                let key = self.name_rule(network).fold(&name);
-                if let Some(id) = self.private_conversation(network, &key, &name, Missing::Create) {
-                    self.history_requested_for(id);
-                }
-            }
-            Event::HistoryRequested {
-                name,
-                resumed: false,
-                ..
-            } => self.history_requested(network, &name),
-            // Lines missed while disconnected follow the log in processing
-            // order.
-            Event::HistoryRequested {
-                name,
-                resumed: true,
-                ..
-            } => self.history_resumed(network, &name),
-            // Requested history is context, not news: no notification,
-            // highlight or unread mark. Lines are held until the reply ends.
-            Event::HistoryLine {
-                name,
-                channel,
-                request,
-                line,
-            } => {
-                if let Some(request) = request {
-                    if let Some(id) = self.older_history_target(network, request) {
-                        self.push_older_history_line(id, request, *line);
+
+            Event::HistoryRequested { resumed, .. } => {
+                if let Some(id) = resolved {
+                    if resumed {
+                        self.history_resumed_for(id)
+                    } else {
+                        self.history_requested_for(id)
                     }
-                } else if let Some(id) = self.history_target(network, &name, channel) {
-                    self.push_history_line(id, *line);
                 }
             }
-            Event::HistoryEnded {
-                name,
-                channel,
-                gap_note,
-            } => {
-                if let Some(id) = self.history_target(network, &name, channel) {
+            Event::HistoryLine { request, line, .. } => {
+                if let Some(conversation) = resolved {
+                    match request {
+                        Some(request) => self.push_older_history_line(conversation, request, *line),
+                        None => self.push_history_line(conversation, *line),
+                    };
+                }
+            }
+            Event::HistoryEnded { gap_note, .. } => {
+                if let Some(id) = resolved {
                     self.finish_history_for(id, gap_note);
                 }
             }
@@ -775,7 +857,7 @@ impl AppState {
                 request,
                 outcome,
             } => {
-                if let Some(id) = self.older_history_target(network, request) {
+                if let Some(id) = resolved {
                     if outcome == OlderHistory::Failed {
                         self.older_history_failed(id, request);
                     } else {
@@ -784,51 +866,60 @@ impl AppState {
                 }
             }
             Event::OutgoingAccepted {
+                place,
                 local_id,
                 target,
-                place,
                 text,
                 notice,
                 action,
             } => {
                 let before = self.latest_sequence();
-                // A `/me` is shown by its own text like a received one.
                 let (kind, shown) = match action.as_deref() {
                     Some(action) => (Kind::Action, action),
                     None => (Kind::from_notice(notice), text.as_str()),
                 };
-                match &place {
-                    Place::Channel => {
-                        let own = self.own_nickname_or_unknown(network);
-                        self.append_channel_message(
-                            network,
-                            &target,
+                let own = self.own_nickname_or_unknown(network);
+                let conversation = match &place {
+                    Place::Channel => channel_id,
+                    Place::Private => private_id,
+                    Place::Elsewhere { .. } => None,
+                };
+                let appended = match (&place, conversation) {
+                    (Place::Channel | Place::Private, Some(id)) => self
+                        .append_conversation_message(
+                            id,
                             &own,
                             shown,
                             kind,
-                            Provenance::Live,
-                        );
+                            MessageMeta::live(),
+                            Unread::Leave,
+                        ),
+                    (Place::Channel, None) => {
+                        self.append_server_message(network, format!("{target} <{own}> {shown}"));
+                        true
                     }
-                    Place::Private => {
-                        self.append_own_private(network, &target, shown, kind, MessageMeta::live());
+                    (Place::Private, None) => {
+                        let line = if kind.is_action() {
+                            format!("→ {target} * {own} {shown}")
+                        } else {
+                            format!("→ {target} <{own}> {shown}")
+                        };
+                        self.append_server_message(network, line);
+                        true
                     }
-                    Place::Elsewhere { line } => {
+                    (Place::Elsewhere { line }, _) => {
                         self.append_server_message(network, line.clone());
+                        true
                     }
-                }
-                if self.latest_sequence() == before {
+                };
+                if !appended || self.latest_sequence() == before {
                     return effects;
                 }
-                // Find the line just added again when the server's
-                // confirmation arrives.
-                if let Some(local_id) = local_id {
-                    let channel = place == Place::Channel;
+                if let (Some(local_id), Some(conversation)) = (local_id, conversation) {
                     let sequence = self.latest_sequence();
-                    if let Some(id) = self.history_target(network, &target, channel) {
-                        let pending = &mut self.session_mut(network).pending_sends;
-                        if pending.len() < MAX_PENDING_SENDS {
-                            pending.insert(local_id, (id, sequence, kind));
-                        }
+                    let pending = &mut self.session_mut(network).pending_sends;
+                    if pending.len() < MAX_PENDING_SENDS {
+                        pending.insert(local_id, (conversation, sequence, kind));
                     }
                 }
                 effects.push(Effect::OwnMessage(OwnMessage {
@@ -908,32 +999,15 @@ impl AppState {
             .to_owned()
     }
 
-    /// The conversation of `name`: a channel, or a private peer.
-    fn history_target(
-        &self,
+    fn join_confirmed_for(
+        &mut self,
         network: NetworkId,
-        name: &str,
-        channel: bool,
-    ) -> Option<ConversationId> {
-        if channel {
-            self.channel_id(network, name)
-        } else {
-            self.private_id(network, &self.name_rule(network).fold(name))
-        }
-    }
-
-    fn members_changed(&self, network: NetworkId, channel: &str, effects: &mut Vec<Effect>) {
-        if let Some(id) = self.channel_id(network, channel) {
-            effects.push(Effect::MembersChanged(id));
-        }
-    }
-
-    /// Our join of `channel` was confirmed: selects it if a typed join asked
-    /// for it and the user has not chosen another view since.
-    fn join_confirmed(&mut self, network: NetworkId, channel: &str, effects: &mut Vec<Effect>) {
+        channel: &str,
+        target: Option<ConversationId>,
+        effects: &mut Vec<Effect>,
+    ) {
         let folded = self.name_rule(network).fold(channel);
         let selection = self.selection();
-        let target = self.channel_id(network, channel);
         let session = self.session_mut(network);
         let Some(switch) = session.join_switch.as_mut() else {
             return;
@@ -974,32 +1048,34 @@ impl AppState {
         session.pending_joins.remove(&folded)
     }
 
-    fn apply_channel_message(
+    fn apply_channel_message_to(
         &mut self,
         network: NetworkId,
-        channel: String,
+        conversation: ConversationId,
         message: Incoming,
         context: &EventContext,
         effects: &mut Vec<Effect>,
     ) {
         let server_time = message.meta.server_time;
         let replayed = message.meta.provenance == Provenance::Replayed;
-        // A copy of a message the conversation already has (overlapping
-        // history) neither notifies nor highlights again.
-        if !self.append_channel_message_at(
-            network,
-            &channel,
+        if !self.append_conversation_message(
+            conversation,
             &message.sender,
             &message.text,
             message.kind,
             message.meta,
+            if message.kind.is_notice() {
+                Unread::Leave
+            } else {
+                Unread::Mark
+            },
         ) {
             return;
         }
-        let conversation = self.channel_id(network, &channel);
+        let channel = self.conversation(conversation).unwrap().name.clone();
         let notify = self.notice_attention(
             network,
-            conversation,
+            Some(conversation),
             IncomingMessage {
                 channel: true,
                 notice: message.kind.is_notice(),
@@ -1010,12 +1086,10 @@ impl AppState {
             },
             context,
         );
-        // Replayed lines are marked unread like any, but a channel is not
-        // flagged as mentioning us for old news.
         if !replayed && (message.mentioned || message.keyword) {
-            self.mark_highlighted(network, &channel);
+            self.highlight(conversation);
         }
-        let log = !replayed && conversation.is_some();
+        let log = !replayed;
         if log || notify.is_some() {
             effects.push(Effect::Received(Received {
                 channel: Some(channel),
@@ -1029,9 +1103,26 @@ impl AppState {
         }
     }
 
-    fn apply_private_message(
+    fn append_unrouted_channel_message(
         &mut self,
         network: NetworkId,
+        channel: &str,
+        message: Incoming,
+    ) {
+        let (text, meta) = notice_marked(&message.text, message.kind, message.meta);
+        let prefix = if message.kind.is_action() {
+            format!("{channel} * {} ", message.sender)
+        } else {
+            format!("{channel} <{}> ", message.sender)
+        };
+        let meta = meta.after_prefix(prefix.len());
+        self.append_server_message_at(network, prefix + &text, meta);
+    }
+
+    fn apply_private_message_to(
+        &mut self,
+        network: NetworkId,
+        conversation: Option<ConversationId>,
         message: Incoming,
         context: &EventContext,
         effects: &mut Vec<Effect>,
@@ -1042,13 +1133,6 @@ impl AppState {
         // A message opens a private conversation; a notice (usually services
         // and bots) joins one only if it already exists, and otherwise stays
         // in the server log.
-        let key = self.name_rule(network).fold(&message.sender);
-        let missing = if notice {
-            Missing::Ignore
-        } else {
-            Missing::Create
-        };
-        let conversation = self.private_conversation(network, &key, &message.sender, missing);
         match conversation {
             Some(id) => {
                 if !self.append_conversation_message(
@@ -1125,34 +1209,6 @@ impl AppState {
         }
         // Replayed history is visitable but never shown to the desktop.
         (context.notifications.enabled && !incoming.replayed && !visible).then_some(trigger)
-    }
-
-    /// Our own message to `target`, in its private conversation (created if
-    /// needed); the server log keeps it when there is no room for one.
-    fn append_own_private(
-        &mut self,
-        network: NetworkId,
-        target: &str,
-        text: &str,
-        kind: Kind,
-        meta: MessageMeta,
-    ) {
-        let own = self.own_nickname_or_unknown(network);
-        let key = self.name_rule(network).fold(target);
-        match self.private_conversation(network, &key, target, Missing::Create) {
-            Some(id) => {
-                self.append_conversation_message(id, &own, text, kind, meta, Unread::Leave);
-            }
-            None => self.append_server_message_at(
-                network,
-                if kind.is_action() {
-                    format!("→ {target} * {own} {text}")
-                } else {
-                    format!("→ {target} <{own}> {text}")
-                },
-                meta,
-            ),
-        }
     }
 }
 
