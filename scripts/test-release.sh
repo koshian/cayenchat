@@ -45,6 +45,35 @@ expect fail "missing FreeBSD" "$ROOT/check-artifacts.sh" "$WORK/missing-freebsd"
 mkdir "$WORK/extra" && cp "$(artifacts 0.9.0)"/* "$WORK/extra" && touch "$WORK/extra/stray"
 expect fail "extra file" "$ROOT/check-artifacts.sh" "$WORK/extra" 0.9.0
 
+cayenslate_artifacts() { # cayenslate_artifacts VERSION -> directory
+  local dir="$WORK/cayenslate-$1"
+  mkdir -p "$dir"
+  touch "$dir/cayenslate-$1-linux-x86_64.deb" "$dir/cayenslate-$1-macos-arm64.zip" \
+    "$dir/cayenslate-$1-windows-arm64.zip" "$dir/cayenslate-$1-windows-x86_64.zip"
+  echo "$dir"
+}
+expect pass "Cayenslate release" "$ROOT/check-artifacts.sh" "$(cayenslate_artifacts 0.1.0)" 0.1.0 cayenslate
+expect fail "Cayenslate release checked as CayenChat" "$ROOT/check-artifacts.sh" "$(cayenslate_artifacts 0.1.0)" 0.1.0
+expect fail "CayenChat release checked as Cayenslate" "$ROOT/check-artifacts.sh" "$(artifacts 0.1.0)" 0.1.0 cayenslate
+expect fail "Cayenslate wrong version" "$ROOT/check-artifacts.sh" "$(cayenslate_artifacts 0.1.0)" 0.1.1 cayenslate
+expect fail "unknown product" "$ROOT/check-artifacts.sh" "$(cayenslate_artifacts 0.1.0)" 0.1.0 other
+mkdir "$WORK/cs-missing" && cp "$(cayenslate_artifacts 0.1.0)"/* "$WORK/cs-missing" && rm "$WORK/cs-missing"/*linux*
+expect fail "Cayenslate missing Linux" "$ROOT/check-artifacts.sh" "$WORK/cs-missing" 0.1.0 cayenslate
+for f in "$(cayenslate_artifacts 0.1.0)"/*; do
+  case "$(basename "$f")" in
+    *[!A-Za-z0-9._-]*) echo "FAIL: asset name $(basename "$f") has characters GitHub rewrites"; FAILED=1 ;;
+  esac
+done
+
+# Each product's version is its own: the tag of one never matches the other.
+expect pass "CayenChat version" "$ROOT/product-version.sh" cayenchat
+expect pass "Cayenslate version" "$ROOT/product-version.sh" cayenslate
+expect fail "unknown product version" "$ROOT/product-version.sh" other
+if [ "$("$ROOT/product-version.sh" cayenchat)" = "$("$ROOT/product-version.sh" cayenslate)" ]; then
+  echo "FAIL: CayenChat and Cayenslate must not share a version number"
+  FAILED=1
+fi
+
 PKG_VERSION="$ROOT/../freebsd/pkg-version.sh"
 pkg_version() { # pkg_version EXPECTED ARGS...
   [ "$("$PKG_VERSION" "${@:2}")" = "$1" ]
@@ -84,6 +113,21 @@ verify="$(grep -n 'release/verify-tag.sh' "$ROOT/../../.github/workflows/release
 create="$(grep -n 'gh release create' "$ROOT/../../.github/workflows/release.yml" | head -1 | cut -d: -f1)"
 if [ -z "$verify" ] || [ -z "$create" ] || [ "$verify" -ge "$create" ]; then
   echo "FAIL: release.yml must verify the tag before gh release create"
+  FAILED=1
+fi
+
+# Cayenslate's release (tags `cayenslate-v*`) verifies its tag the same way.
+verify="$(grep -n 'release/verify-tag.sh' "$ROOT/../../.github/workflows/cayenslate-release.yml" | head -1 | cut -d: -f1)"
+create="$(grep -n 'gh release create' "$ROOT/../../.github/workflows/cayenslate-release.yml" | head -1 | cut -d: -f1)"
+if [ -z "$verify" ] || [ -z "$create" ] || [ "$verify" -ge "$create" ]; then
+  echo "FAIL: cayenslate-release.yml must verify the tag before gh release create"
+  FAILED=1
+fi
+# The two products' tags never trigger each other's workflow: `v*` does not
+# match `cayenslate-v*`, and each workflow lists only its own pattern.
+if ! grep -q "'cayenslate-v\*'" "$ROOT/../../.github/workflows/cayenslate-release.yml" ||
+  ! grep -q "^      - 'v\*'$" "$ROOT/../../.github/workflows/release.yml"; then
+  echo "FAIL: the release workflows must each name their own tags only"
   FAILED=1
 fi
 

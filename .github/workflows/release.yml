@@ -8,7 +8,8 @@ name: Release
 #
 # Run it manually with a branch or commit to rehearse: it checks the version and
 # builds all packages as workflow artifacts, but publishes nothing. The rolling
-# `beta` release is separate (beta-release.yml).
+# `beta` release is separate (beta-release.yml). Only `v*` tags are CayenChat's;
+# the other product has releases and tags of its own.
 run-name: Release ${{ inputs.ref || github.ref_name }}
 
 on:
@@ -54,7 +55,7 @@ jobs:
         run: |
           set -euo pipefail
           SHA="$(git rev-parse HEAD)"
-          VERSION="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+          VERSION="$(scripts/release/product-version.sh cayenchat)"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Commit $SHA, Cargo version $VERSION"
