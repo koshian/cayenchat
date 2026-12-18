@@ -41,6 +41,14 @@ open target/CayenChat.app
 
 起動時に開く設定ウィンドウ（`Cmd+,` / `Ctrl+,`）でサーバーを追加し、**接続**を押します。[キーボードショートカットと IRC コマンド](SHORTCUTS.ja.md)も参照してください。
 
+## Windows
+
+リリースには `cayenchat-<version>-windows-x86_64.zip` と `cayenchat-<version>-windows-arm64.zip` があります。ZIP の中身をすべて展開して `cayenchat.exe` を実行してください。`locales/` や(翻訳機能がある場合は)その DLL・`backends/` は `cayenchat.exe` と同じ場所に置いたままにします。
+
+実行には Microsoft Visual C++ ランタイム(`VCRUNTIME140.dll`、`MSVCP140.dll`。x64 版は `VCRUNTIME140_1.dll` も)が必要です。Windows に含まれていないことがあり、無い場合は DLL が見つからないというメッセージが出て起動できません。お使いのアーキテクチャ(x64 または ARM64)向けの最新の「Microsoft Visual C++ 再頒布可能パッケージ」を [Microsoft の配布ページ](https://learn.microsoft.com/ja-jp/cpp/windows/latest-supported-vc-redist)から入れてください。古いランタイムが入っていると動かないことがあるので、同じ方法で更新します。
+
+WinGet パッケージ(`Koshian.CayenChat`。ランタイムも一緒に導入します)は準備中で、まだ公開していません。[scripts/winget](scripts/winget/README.md)を参照してください。
+
 ## FreeBSD
 
 正式リリースには `cayenchat-<version>-freebsd14-x86_64.pkg` と `cayenchat-<version>-freebsd15-x86_64.pkg` があります(ベータは `cayenchat-freebsd14-x86_64.pkg` と `cayenchat-freebsd15-x86_64.pkg`)。FreeBSD 14 向けに 14.4 でビルドした同じバイナリを、系列ごとにパッケージにしたものです。パッケージ作成のワークフローで、14.4 と 15.1 の VM へのインストールと引数の解析までは確かめますが、実機で動くことは確認できていません。試した結果を Issue で知らせてください。実験的なローカル翻訳も入っています(CPU で動きます)。X11 でだけ動きます。
