@@ -75,6 +75,21 @@ authorizes external destinations independently. Only Cayenslate opens the
 general translation window and manages the optional shortcut helper. This
 replaces the settings and clipboard ownership rules of D125 and D129 in stages.
 
+Stage 1 (#1690, the daemon; the settings rows of both clients are #1707): the
+daemon keeps the default model and the device (CPU, automatic, GPU) in
+`translation-service-v2.json` in the model directory, so an isolated Test
+Build, with its own model directory and endpoint, has its own. The protocol is
+`cayenslated/2` (endpoint `daemon-v2.sock`, `cayenslated-v2`), beside the
+`/1` daemon of older builds, which is neither stopped nor read. `settings
+<model|-> <cpu|auto|gpu|->` changes the items it names (`-` keeps one) and
+answers all of them, so `settings - -` reads; the daemon applies each change to
+what it holds under one lock, so a client's older view cannot undo another
+item. A `translate` with `-` for the model or the device gets the setting; a
+named one is used as named. A file that cannot be written leaves the settings
+as they were; one that is unreadable or holds an unknown value gives the
+default, item by item. The settings are not migrated from the clients' own: the
+daemon starts from the defaults (0.8b, automatic).
+
 ## D003 — LimeChat as behavioral reference
 
 **Status:** Accepted
@@ -6586,7 +6601,9 @@ Decided while moving the app and the command to the daemon (#1527):
 Decided while building the daemon (#1526; `crates/cayenslated` is the
 executable, `cayenchat_translate::daemon` what it serves and its client):
 
-- **Protocol.** `cayenslated/1 translate <source|-> <target|-> <model>
+- **Protocol.** (Version 1 as built here; D131 moved it to `/2`, where the
+  model and device may be `-` and `settings` exists.)
+  `cayenslated/1 translate <source|-> <target|-> <model>
   <cpu|gpu|gpu-retry> <bytes>` and `cayenslated/1 release <model>`, answered by
   `ok <bytes> [<cpu|gpu|cpu-fallback>]` (where the translation ran) or
   `err <reason> <bytes>`. The model is always named. The device belongs to the
