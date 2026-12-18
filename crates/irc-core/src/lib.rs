@@ -3260,7 +3260,19 @@ async fn run_cancellable(
                 }
             }
             incoming = link.next() => {
-                if worker.on_incoming(incoming).await.is_break() {
+                // Sends the application already got accepted come first: a
+                // NICK or QUIT in `incoming` must find them in `paced` or
+                // `held`, or they would be written to the name's next holder.
+                // Only what is queued now is taken, so input is not starved.
+                let mut stop = false;
+                for _ in 0..commands.len() {
+                    let Ok(command) = commands.try_recv() else { break };
+                    if worker.on_command(Some(command), &mut link).await.is_break() {
+                        stop = true;
+                        break;
+                    }
+                }
+                if stop || worker.on_incoming(incoming).await.is_break() {
                     break;
                 }
             }
