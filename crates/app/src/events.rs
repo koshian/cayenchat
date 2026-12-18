@@ -191,6 +191,9 @@ pub enum Event {
     OutgoingAccepted {
         /// Set when the server's confirmation follows.
         local_id: Option<u64>,
+        /// Conversation selected when the send request was made. A delayed
+        /// acceptance must not be reassigned after that conversation closes.
+        conversation: Option<ConversationId>,
         target: String,
         place: Place,
         text: String,
@@ -873,6 +876,7 @@ impl AppState {
             Event::OutgoingAccepted {
                 place,
                 local_id,
+                conversation: _,
                 target,
                 text,
                 notice,

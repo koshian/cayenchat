@@ -152,5 +152,28 @@ fn a_member_menu_message_is_refused_once_a_rename_took_the_peer_name(cx: &mut Te
         chat.submit_member_prompt(window, cx);
         assert!(chat.member_prompt.is_some(), "the prompt stays open");
         assert!(chat.prompt_feedback.is_some());
+
+        // The same menu opened after the collision must also keep the old ID;
+        // dropping it would disable the send-time check.
+        chat.member_prompt = None;
+        open(
+            chat,
+            MemberMenu {
+                position: point(px(0.), px(0.)),
+                network,
+                conversation: old_bob,
+                nickname: "bob".into(),
+                channel: "bob".into(),
+                private: true,
+                group: Vec::new(),
+                ctcp_open: false,
+            },
+            cx,
+        );
+        chat.open_member_prompt(super::MemberPromptKind::PrivateMessage, window, cx);
+        assert_eq!(chat.member_prompt.as_ref().unwrap().peer, Some(old_bob));
+        chat.submit_member_prompt(window, cx);
+        assert!(chat.member_prompt.is_some());
+        assert!(chat.prompt_feedback.is_some());
     });
 }

@@ -909,6 +909,24 @@ fn member_modes_are_not_sent_in_part_when_the_queue_is_nearly_full() {
 }
 
 #[test]
+fn selected_message_commands_keep_their_conversation_id() {
+    let (connection, mut queued) = queueing_connection("UTF-8", true, &[]);
+    let conversation = ConversationId(19);
+    connection
+        .send_command_for("/me waves", Some("#room"), Some(conversation))
+        .unwrap();
+    assert!(matches!(
+        queued.try_recv(),
+        Ok(Outgoing::Message {
+            conversation: Some(id),
+            target,
+            text,
+            ..
+        }) if id == conversation && target == "#room" && text.contains("ACTION waves")
+    ));
+}
+
+#[test]
 fn send_lines_queues_every_line_in_order_or_none() {
     let (connection, mut queued) = queueing_connection("UTF-8", true, &[]);
     let lines = |list: &[&str]| list.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
@@ -1001,7 +1019,10 @@ fn pasted_lines_are_spaced_out_and_keep_their_order() {
     });
     let lines: Vec<String> = (0..10).map(|n| format!("l{n}")).collect();
     let start = Instant::now();
-    connection.send_lines("#c", &lines, false, false).unwrap();
+    let conversation = ConversationId(42);
+    connection
+        .send_lines_for("#c", &lines, false, false, Some(conversation))
+        .unwrap();
     connection.send_message("#c", "typed", false).unwrap();
     let received = server.join().unwrap();
     let texts: Vec<_> = received.iter().map(|(text, _)| text.as_str()).collect();
@@ -1011,6 +1032,21 @@ fn pasted_lines_are_spaced_out_and_keep_their_order() {
             "l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "typed"
         ]
     );
+    for _ in 0..lines.len() {
+        let accepted = wait_for_event(&mut connection, "pasted line acceptance", |event| {
+            matches!(
+                event,
+                Event::Message(crate::MessageEvent::OutgoingAccepted { .. })
+            )
+            .then_some(event.clone())
+        });
+        assert!(matches!(
+            accepted,
+            Event::Message(crate::MessageEvent::OutgoingAccepted {
+                conversation: Some(id), ..
+            }) if id == conversation
+        ));
+    }
     let at = |n: usize| received[n].1;
     assert!(at(PACED_BURST - 1) - at(0) < PACED_INTERVAL / 2, "burst");
     for n in PACED_BURST..received.len() {
@@ -7302,6 +7338,7 @@ fn metadata_without_batch_brings_batch_along_or_stays_off() {
 fn messages_are_limited_by_the_line_the_recipient_gets() {
     let message = |text: &str| Outgoing::Message {
         target: "#test".into(),
+        conversation: None,
         text: text.into(),
         display_text: text.into(),
         notice: false,
@@ -7324,6 +7361,7 @@ fn messages_are_limited_by_the_line_the_recipient_gets() {
     // NOTICE is a byte shorter than PRIVMSG.
     let notice = |text: &str| Outgoing::Message {
         target: "#test".into(),
+        conversation: None,
         text: text.into(),
         display_text: text.into(),
         notice: true,
@@ -7365,6 +7403,7 @@ fn a_queued_message_keeps_the_encoding_it_was_accepted_with() {
     let prefix = relay::OwnMask::default().prefix_bytes("alice", "UTF-8");
     let accepted = |encoder| Outgoing::Message {
         target: "#test".into(),
+        conversation: None,
         text: kana.clone(),
         display_text: kana.clone(),
         notice: false,

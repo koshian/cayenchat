@@ -2701,6 +2701,7 @@ fn sent_messages_are_confirmed_in_place_and_unconfirmed_ones_are_marked(cx: &mut
     let accepted = |local_id, text: &str| {
         Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
             local_id,
+            conversation: None,
             channel: "#a".into(),
             text: text.into(),
             notice: false,
@@ -3062,6 +3063,7 @@ fn private_messages_get_their_own_conversations(cx: &mut TestAppContext) {
                 pm("carol", "old", false, true),
                 Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: None,
+                    conversation: None,
                     channel: "BOB".into(),
                     text: "hi bob".into(),
                     notice: false,
@@ -3982,6 +3984,7 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
                 }),
                 Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: None,
+                    conversation: None,
                     channel: channel.into(),
                     text: "reply".into(),
                     notice: false,
@@ -3989,6 +3992,7 @@ fn safe_channel_events_keep_messages_and_members_in_the_channel(cx: &mut TestApp
                 }),
                 Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: None,
+                    conversation: None,
                     channel: channel.into(),
                     text: "notice".into(),
                     notice: true,
@@ -4767,6 +4771,7 @@ fn actions_are_kept_as_their_own_text_on_every_path(cx: &mut TestAppContext) {
                 }),
                 Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: Some(1),
+                    conversation: None,
                     channel: "#a".into(),
                     text: "* dances".into(),
                     notice: false,

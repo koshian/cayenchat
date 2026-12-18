@@ -160,6 +160,7 @@ fn a_single_joined_channel_takes_every_spelling_that_compares_equal() {
             message: message("alice"),
         },
         app::Event::OutgoingAccepted {
+            conversation: None,
             target: "#room[".into(),
             place: Place::Channel,
             text: "reply".into(),
@@ -661,6 +662,7 @@ fn rename_collision_preserves_both_histories_and_only_the_new_owner_gets_message
         },
         app::Event::PrivateMessage(message("bob")),
         app::Event::OutgoingAccepted {
+            conversation: None,
             target: "bob".into(),
             place: Place::Private,
             text: "reply".into(),
@@ -689,6 +691,57 @@ fn rename_collision_preserves_both_histories_and_only_the_new_owner_gets_message
     );
     let fresh = ids.peer_pick(&state, net, "bob").id().unwrap();
     assert!(![alice, bob].contains(&fresh));
+}
+
+#[::core::prelude::v1::test]
+fn a_delayed_send_acceptance_does_not_recreate_a_closed_private_conversation() {
+    let network = NetworkId(7);
+    let mut state = AppState::with_networks(vec![NetworkConfig {
+        id: network,
+        name: "test".into(),
+        channels: Vec::new(),
+        name_rule: NameRule::ascii_caseless(&[]),
+    }]);
+    let mut ids = ConversationIds::empty();
+    dispatch(
+        &mut ids,
+        &mut state,
+        network,
+        app::Event::PrivateMessage(message("bob")),
+    );
+    let closed = ids.peer_pick(&state, network, "bob").id().unwrap();
+    assert!(state.close_private(closed));
+    ids.forget(&[closed]);
+
+    dispatch(
+        &mut ids,
+        &mut state,
+        network,
+        app::Event::PrivateMessage(message("bob")),
+    );
+    let recreated = ids.peer_pick(&state, network, "bob").id().unwrap();
+    assert_ne!(closed, recreated);
+    let before = state.conversation(recreated).unwrap().messages.len();
+
+    dispatch(
+        &mut ids,
+        &mut state,
+        network,
+        app::Event::OutgoingAccepted {
+            conversation: Some(closed),
+            target: "bob".into(),
+            place: Place::Private,
+            text: "delayed".into(),
+            notice: false,
+            action: None,
+            local_id: None,
+        },
+    );
+
+    assert_eq!(
+        state.conversation(recreated).unwrap().messages.len(),
+        before
+    );
 }
 
 #[::core::prelude::v1::test]

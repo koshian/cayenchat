@@ -4478,10 +4478,7 @@ impl ChatWindow {
             return;
         };
         let peer = (menu.private && matches!(kind, MemberPromptKind::PrivateMessage))
-            .then_some(menu.conversation)
-            .filter(|id| {
-                self.conversation_ids.peer_name(menu.network, *id) == Some(menu.nickname.as_str())
-            });
+            .then_some(menu.conversation);
         self.show_member_prompt(menu.network, menu.nickname, kind, menu.position, window, cx);
         if let Some(prompt) = self.member_prompt.as_mut() {
             prompt.peer = peer;
@@ -4734,6 +4731,7 @@ impl ChatWindow {
         }
         let value = prompt.input.read(cx).text().to_owned();
         let network = prompt.network;
+        let peer = prompt.peer;
         let kind = prompt.kind;
         let nickname = prompt.nickname.clone();
         // A mode or topic goes to the channel the prompt was opened on, only
@@ -4765,7 +4763,7 @@ impl ChatWindow {
                         Err(self.i18n.text(Key::MemberMessageRequired))
                     }
                     MemberPromptKind::PrivateMessage => {
-                        connection.send_private_message(&nickname, &value, false)
+                        connection.send_private_message_for(&nickname, &value, false, peer)
                     }
                     MemberPromptKind::Invite => connection.send_member_command(
                         &nickname,
@@ -5736,7 +5734,7 @@ impl ChatWindow {
                         selected
                             .and_then(|row| self.conversation_ids.joined_name(row.network, row.id))
                     });
-                    connection.send_command(text, target)
+                    connection.send_command_for(text, target, selected.map(|channel| channel.id))
                 }
             } else {
                 match self
@@ -5751,11 +5749,16 @@ impl ChatWindow {
                         notice,
                     }) => {
                         if let Some(peer) = self.conversation_ids.peer_name(network, conversation) {
-                            connection.send_private_message(peer, &text, notice)
+                            connection.send_private_message_for(
+                                peer,
+                                &text,
+                                notice,
+                                Some(conversation),
+                            )
                         } else if let Some(target) =
                             self.conversation_ids.joined_name(network, conversation)
                         {
-                            connection.send_message(target, &text, notice)
+                            connection.send_message_for(target, &text, notice, Some(conversation))
                         } else {
                             Err(self.i18n.text(Key::SelectChannel))
                         }

@@ -134,6 +134,7 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
                 }),
                 Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: None,
+                    conversation: None,
                     channel: "#rust".into(),
                     text: "from me".into(),
                     notice: false,
@@ -141,6 +142,7 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
                 }),
                 Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: Some(7),
+                    conversation: None,
                     channel: "#rust".into(),
                     text: "refused".into(),
                     notice: false,
@@ -152,6 +154,7 @@ fn enabled_logs_save_live_lines_only(cx: &mut TestAppContext) {
                 }),
                 Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: Some(8),
+                    conversation: None,
                     channel: "#rust".into(),
                     text: "confirmed".into(),
                     notice: false,
@@ -213,6 +216,7 @@ fn install_globals(cx: &mut TestAppContext) {
 fn accepted(local_id: u64, channel: &str, text: &str, action: Option<&str>) -> Event {
     Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
         local_id: Some(local_id),
+        conversation: None,
         channel: channel.into(),
         text: text.into(),
         notice: false,
@@ -261,6 +265,7 @@ fn own_actions_and_rewritten_echoes_are_saved_as_the_server_has_them(cx: &mut Te
                 // Without an echo.
                 Event::Message(cayenchat_irc_core::MessageEvent::OutgoingAccepted {
                     local_id: None,
+                    conversation: None,
                     channel: "#rust".into(),
                     text: "* dances".into(),
                     notice: false,

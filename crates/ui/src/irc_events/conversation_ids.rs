@@ -520,14 +520,30 @@ impl ConversationIds {
             app::Event::OwnPrivateMessage { target, .. }
             | app::Event::OutgoingAccepted {
                 target,
+                conversation: None,
                 place: Place::Private,
                 ..
             } => routed = self.peer(state, network, target),
             app::Event::OutgoingAccepted {
                 target,
+                conversation: None,
                 place: Place::Channel,
                 ..
             } => routed = self.message_channel(state, network, target),
+            app::Event::OutgoingAccepted {
+                conversation: Some(id),
+                place,
+                ..
+            } => {
+                let row = state.conversation(*id)?;
+                if row.network != network
+                    || (place == &Place::Private) != row.is_private()
+                    || !matches!(place, Place::Private | Place::Channel)
+                {
+                    return None;
+                }
+                routed = Some(*id);
+            }
             app::Event::UserNickChanged { from, to, .. } => {
                 routed = self.renamed_peer(state, network, from, to)
             }

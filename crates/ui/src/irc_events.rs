@@ -765,6 +765,7 @@ impl ChatWindow {
             }
             E::OutgoingAccepted {
                 local_id,
+                conversation,
                 channel,
                 text,
                 notice,
@@ -781,6 +782,7 @@ impl ChatWindow {
                 };
                 app::Event::OutgoingAccepted {
                     local_id,
+                    conversation,
                     target: channel,
                     place,
                     text,

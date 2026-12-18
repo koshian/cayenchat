@@ -355,7 +355,7 @@ impl ChatWindow {
             if !self.state.is_active_channel(id) {
                 Err(self.i18n.text(Key::WaitJoin))
             } else {
-                connection.send_lines(&name, &lines, notice, private)
+                connection.send_lines_for(&name, &lines, notice, private, Some(id))
             }
         });
         match result {

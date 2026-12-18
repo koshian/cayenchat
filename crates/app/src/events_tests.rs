@@ -1113,6 +1113,7 @@ fn an_accepted_message_is_confirmed_once() {
         A,
         Event::OutgoingAccepted {
             local_id: Some(7),
+            conversation: None,
             target: "#a".into(),
             place: Place::Channel,
             text: "helo".into(),
@@ -1156,6 +1157,7 @@ fn an_ended_session_fails_unconfirmed_messages_and_disconnecting_marks_the_logs(
         A,
         Event::OutgoingAccepted {
             local_id: Some(1),
+            conversation: None,
             target: "#a".into(),
             place: Place::Channel,
             text: "lost".into(),
