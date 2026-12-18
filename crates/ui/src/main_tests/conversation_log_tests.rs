@@ -742,18 +742,22 @@ fn activity_facts_do_not_depend_on_log_settings_or_language(cx: &mut TestAppCont
             }),
         ]
     };
-    let directory = private_tempdir();
     let mut seen = Vec::new();
+    let mut directories = Vec::new();
     for (logging, language) in [
         (false, Language::English),
         (false, Language::Japanese),
         (true, Language::English),
         (true, Language::Japanese),
     ] {
+        // One directory per window: windows sharing a log directory contend
+        // for its lock and notify from the log thread, which a test
+        // scheduler rejects.
+        directories.push(private_tempdir());
         let mut settings = crate::settings_with_channels("#rust");
         settings.language = language;
         settings.conversation_log.channels = logging;
-        settings.conversation_log.directory = Some(directory.path().to_owned());
+        settings.conversation_log.directory = Some(directories.last().unwrap().path().to_owned());
         let (chat, cx) = window_with(settings, cx);
         let facts = chat.update(cx, |chat, cx| {
             events()

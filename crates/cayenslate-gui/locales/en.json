@@ -7,6 +7,8 @@
   "cayenslate_no_model_hint": "Open the settings ({key}) and download a model.",
   "cayenslate_settings_key": "Ctrl+, or Cmd+,",
   "cayenslate_open_settings": "Settings…",
+  "cayenslate_page_translation": "Translation",
+  "cayenslate_page_other_apps": "Other apps",
   "cayenslate_server_apply": "Apply",
   "cayenslate_server_applied": "The server settings were saved.",
   "cayenslate_model_default": "Model",
