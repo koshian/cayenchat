@@ -188,7 +188,11 @@ impl ChatWindow {
                     list.selection_revision = list.selection_revision.wrapping_add(1);
                 }
             }),
-            Effect::JoinSelected(id) => self.join_selected = Some(id),
+            Effect::JoinSelected { view, conversation } => {
+                if view == cayenchat_app::ViewId::PRIMARY {
+                    self.join_selected = Some(conversation);
+                }
+            }
         }
     }
 

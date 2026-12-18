@@ -12,9 +12,10 @@ pub mod notifications;
 pub mod own_avatar;
 pub mod search;
 pub mod timeline;
+pub mod views;
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     time::SystemTime,
 };
 
@@ -29,6 +30,8 @@ pub use groups::{
 };
 use timeline::DuplicateFilter;
 pub use timeline::{Kind, MessageMeta};
+pub use views::ViewId;
+use views::ViewState;
 
 /// Whether adding a message marks its conversation unread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,15 +143,10 @@ pub struct AppState {
     networks: Vec<Network>,
     conversations: Vec<Conversation>,
     name_rules: HashMap<NetworkId, NameRule>,
-    selected: Selection,
-    previous_channel: Option<ConversationId>,
-    unread: HashSet<ConversationId>,
-    /// Unread channels where someone mentioned us or a keyword appeared.
-    highlighted: HashSet<ConversationId>,
-    /// Notified lines not yet visited, oldest first, as the conversation
-    /// and the message's sequence. Bounded by `MAX_ATTENTION`; a line the
-    /// log trimmed leaves it too.
-    attention: VecDeque<(ConversationId, u64)>,
+    /// What each user interface keeps for itself: selection, unread marks,
+    /// notified lines and the join it waits to select (see [`views`]).
+    views: BTreeMap<ViewId, ViewState>,
+    next_view: u32,
     active_channels: HashSet<ConversationId>,
     active_servers: HashSet<NetworkId>,
     statuses: HashMap<NetworkId, ConnectionStatus>,
@@ -338,13 +336,15 @@ impl AppState {
             networks: Vec::new(),
             conversations: Vec::new(),
             name_rules: HashMap::new(),
-            selected: networks
-                .first()
-                .map_or(Selection::None, |network| Selection::Server(network.id)),
-            previous_channel: None,
-            unread: HashSet::new(),
-            highlighted: HashSet::new(),
-            attention: VecDeque::new(),
+            views: BTreeMap::from([(
+                ViewId::PRIMARY,
+                ViewState::new(
+                    networks
+                        .first()
+                        .map_or(Selection::None, |network| Selection::Server(network.id)),
+                ),
+            )]),
+            next_view: 1,
             active_channels: HashSet::new(),
             active_servers: HashSet::new(),
             statuses: HashMap::new(),
@@ -372,7 +372,7 @@ impl AppState {
         };
         state.sync_networks_with_ids(&networks, &channel_ids);
         if let Some(first) = state.conversations.first() {
-            state.selected = Selection::Channel(first.id);
+            state.primary_mut().selected = Selection::Channel(first.id);
         }
         state
     }
@@ -415,6 +415,9 @@ impl AppState {
             self.channel_ranks.remove(&id);
             self.name_rules.remove(&id);
             self.sessions.remove(&id);
+            for view in self.views.values_mut() {
+                view.join_switches.remove(&id);
+            }
             for group in &mut self.groups {
                 group.members.retain(|member| member.network != id);
             }
@@ -477,7 +480,11 @@ impl AppState {
         if !self.networks.iter().any(|server| server.id == network) {
             return Vec::new();
         }
-        let selected_here = self.selected_network().map(|selected| selected.id) == Some(network);
+        let selected_here: Vec<ViewId> = self
+            .view_ids()
+            .into_iter()
+            .filter(|view| self.selected_network_in(*view).map(|n| n.id) == Some(network))
+            .collect();
         let previous_names: HashMap<_, _> = self
             .conversations
             .iter()
@@ -500,10 +507,10 @@ impl AppState {
             );
             first = first.or(id);
         }
-        match (selected_here, first) {
-            (true, Some(id)) => self.selected = Selection::Channel(id),
-            (true, None) => self.selected = Selection::Server(network),
-            _ => {}
+        for view in selected_here {
+            if let Some(state) = self.views.get_mut(&view) {
+                state.selected = first.map_or(Selection::Server(network), Selection::Channel);
+            }
         }
         self.repair_selection();
         removed
@@ -518,22 +525,14 @@ impl AppState {
             .collect();
         self.conversations
             .retain(|channel| channel.network != network);
-        self.attention.retain(|(id, _)| !removed.contains(id));
         for id in &removed {
             self.duplicates.remove(id);
             self.pending_history.remove(id);
             self.history_blocks.remove(id);
             self.remove_older_history(network, *id);
             self.resume_points.remove(id);
-            self.unread.remove(id);
-            self.highlighted.remove(id);
             self.active_channels.remove(id);
-            if self.previous_channel == Some(*id) {
-                self.previous_channel = None;
-            }
-            if self.selected == Selection::Channel(*id) {
-                self.selected = Selection::Server(network);
-            }
+            self.forget_in_views(*id, network);
         }
         removed
     }
@@ -723,16 +722,19 @@ impl AppState {
     }
 
     fn repair_selection(&mut self) {
-        let valid = match self.selected {
-            Selection::Server(id) => self.networks.iter().any(|server| server.id == id),
-            Selection::Channel(id) => self.conversations.iter().any(|channel| channel.id == id),
-            Selection::None => self.networks.is_empty(),
-        };
-        if !valid {
-            self.selected = self
-                .networks
-                .first()
-                .map_or(Selection::None, |network| Selection::Server(network.id));
+        let first = self
+            .networks
+            .first()
+            .map_or(Selection::None, |network| Selection::Server(network.id));
+        for state in self.views.values_mut() {
+            let valid = match state.selected {
+                Selection::Server(id) => self.networks.iter().any(|server| server.id == id),
+                Selection::Channel(id) => self.conversations.iter().any(|channel| channel.id == id),
+                Selection::None => self.networks.is_empty(),
+            };
+            if !valid {
+                state.selected = first;
+            }
         }
     }
 
@@ -1104,17 +1106,8 @@ impl AppState {
         self.history_blocks.remove(&id);
         self.remove_older_history(network, id);
         self.resume_points.remove(&id);
-        self.unread.remove(&id);
-        self.highlighted.remove(&id);
-        self.attention
-            .retain(|(conversation, _)| *conversation != id);
         self.active_channels.remove(&id);
-        if self.previous_channel == Some(id) {
-            self.previous_channel = None;
-        }
-        if self.selected == Selection::Channel(id) {
-            self.selected = Selection::Server(network);
-        }
+        self.forget_in_views(id, network);
         true
     }
 
@@ -1162,10 +1155,14 @@ impl AppState {
     }
 
     /// Marks conversation `id` highlighted until it is selected.
+    /// Every view that is not showing it marks it.
     pub fn highlight(&mut self, id: ConversationId) {
-        if self.selected != Selection::Channel(id) && self.conversations.iter().any(|c| c.id == id)
-        {
-            self.highlighted.insert(id);
+        if self.conversations.iter().any(|c| c.id == id) {
+            for state in self.views.values_mut() {
+                if state.selected != Selection::Channel(id) {
+                    state.highlighted.insert(id);
+                }
+            }
         }
     }
 
@@ -1742,51 +1739,68 @@ impl AppState {
     /// Remembers the newest line of conversation `id` as one the user was
     /// notified about (see `NotificationRules::attention`), to be visited by
     /// [`Command::NextNotifiedMessage`]. Call it right after the line was
-    /// added; a line the user is looking at needs no call.
+    /// added; a line the user is looking at needs no call. Every view keeps
+    /// its own list.
     pub fn note_attention(&mut self, id: ConversationId) {
-        let Some(sequence) = self
-            .conversation(id)
+        if let Some(sequence) = self.newest_sequence(id) {
+            self.note_attention_at(id, sequence);
+        }
+    }
+
+    pub(crate) fn newest_sequence(&self, id: ConversationId) -> Option<u64> {
+        self.conversation(id)
             .and_then(|conversation| conversation.messages.last())
             .map(|message| message.sequence)
-        else {
-            return;
-        };
-        self.note_attention_at(id, sequence);
     }
 
     /// Remembers the line with `sequence` of conversation `id` as notified
-    /// about. A line inserted into the log later than newer ones (history)
-    /// goes before the conversation's newer entries, so each conversation
-    /// is still visited oldest first.
+    /// about in every view.
     fn note_attention_at(&mut self, id: ConversationId, sequence: u64) {
-        if self.attention.contains(&(id, sequence)) {
-            return;
+        for view in self.view_ids() {
+            self.note_attention_in(view, id, sequence);
         }
-        if self.attention.len() >= MAX_ATTENTION {
-            // Full: the oldest history line goes first, so a page of
-            // history cannot push out a live line not yet visited. With no
-            // history queued, a history line is not kept; otherwise the
-            // oldest line goes.
-            let victim = self
-                .attention
-                .iter()
-                .position(|&(other, seen)| self.is_history_line(other, seen));
-            match victim {
-                Some(at) => {
-                    self.attention.remove(at);
-                }
-                None if self.is_history_line(id, sequence) => return,
-                None => {
-                    self.attention.pop_front();
+    }
+
+    /// Remembers the line with `sequence` of conversation `id` as notified
+    /// about in `view`. A line inserted into the log later than newer ones
+    /// (history) goes before the conversation's newer entries, so each
+    /// conversation is still visited oldest first.
+    pub(crate) fn note_attention_in(&mut self, view: ViewId, id: ConversationId, sequence: u64) {
+        let Some(state) = self.views.get_mut(&view) else {
+            return;
+        };
+        let mut attention = std::mem::take(&mut state.attention);
+        if !attention.contains(&(id, sequence)) {
+            let mut keep = true;
+            if attention.len() >= MAX_ATTENTION {
+                // Full: the oldest history line goes first, so a page of
+                // history cannot push out a live line not yet visited. With
+                // no history queued, a history line is not kept; otherwise
+                // the oldest line goes.
+                let victim = attention
+                    .iter()
+                    .position(|&(other, seen)| self.is_history_line(other, seen));
+                match victim {
+                    Some(at) => {
+                        attention.remove(at);
+                    }
+                    None if self.is_history_line(id, sequence) => keep = false,
+                    None => {
+                        attention.pop_front();
+                    }
                 }
             }
+            if keep {
+                let at = attention
+                    .iter()
+                    .position(|&(other, newer)| other == id && newer > sequence)
+                    .unwrap_or(attention.len());
+                attention.insert(at, (id, sequence));
+            }
         }
-        let at = self
-            .attention
-            .iter()
-            .position(|&(other, newer)| other == id && newer > sequence)
-            .unwrap_or(self.attention.len());
-        self.attention.insert(at, (id, sequence));
+        if let Some(state) = self.views.get_mut(&view) {
+            state.attention = attention;
+        }
     }
 
     /// Whether the line with `sequence` of conversation `id` is held and is
@@ -1800,9 +1814,9 @@ impl AppState {
         })
     }
 
-    /// Whether a notified line is waiting to be visited.
+    /// Whether a notified line is waiting to be visited in the primary view.
     pub fn has_attention(&self) -> bool {
-        !self.attention.is_empty()
+        self.has_attention_in(ViewId::PRIMARY)
     }
 
     /// Forgets the notified lines of `id` that its log no longer holds.
@@ -1811,14 +1825,21 @@ impl AppState {
             .conversation(id)
             .and_then(|conversation| conversation.messages.first())
             .map(|message| message.sequence);
-        self.attention
-            .retain(|(conversation, sequence)| *conversation != id || Some(*sequence) >= first);
+        for state in self.views.values_mut() {
+            state
+                .attention
+                .retain(|(conversation, sequence)| *conversation != id || Some(*sequence) >= first);
+        }
     }
 
-    /// Selects the conversation of the oldest notified line not yet visited,
-    /// counts that line as visited and returns it.
-    fn visit_attention(&mut self) -> Option<(ConversationId, u64)> {
-        while let Some((id, sequence)) = self.attention.pop_front() {
+    /// Selects, in `view`, the conversation of its oldest notified line not
+    /// yet visited, counts that line as visited and returns it.
+    fn visit_attention(&mut self, view: ViewId) -> Option<(ConversationId, u64)> {
+        while let Some((id, sequence)) = self
+            .views
+            .get_mut(&view)
+            .and_then(|state| state.attention.pop_front())
+        {
             let held = self.conversation(id).is_some_and(|conversation| {
                 conversation
                     .messages
@@ -1826,7 +1847,7 @@ impl AppState {
                     .is_ok()
             });
             if held {
-                self.select_channel(id);
+                self.select_channel(view, id);
                 return Some((id, sequence));
             }
         }
@@ -2101,19 +2122,21 @@ impl AppState {
                 let to = at + shift;
                 moved.insert(old[from], (to < added).then(|| first + to as u64));
             }
-            self.attention.retain_mut(|(conversation, sequence)| {
-                if *conversation != id || !(first..end).contains(sequence) {
-                    return true;
-                }
-                match moved.get(sequence) {
-                    Some(Some(to)) => {
-                        *sequence = *to;
-                        true
+            for state in self.views.values_mut() {
+                state.attention.retain_mut(|(conversation, sequence)| {
+                    if *conversation != id || !(first..end).contains(sequence) {
+                        return true;
                     }
-                    Some(None) => false,
-                    None => true,
-                }
-            });
+                    match moved.get(sequence) {
+                        Some(Some(to)) => {
+                            *sequence = *to;
+                            true
+                        }
+                        Some(None) => false,
+                        None => true,
+                    }
+                });
+            }
             self.changed_conversation(position);
         }
         self.conversations[position]
@@ -2410,21 +2433,23 @@ impl AppState {
         self.conversations.iter_mut().find(|c| c.id == id)
     }
 
+    /// The selection of the primary view.
     pub fn selection(&self) -> Selection {
-        self.selected
+        self.selection_in(ViewId::PRIMARY)
     }
 
     pub fn selected_channel(&self) -> Option<&Conversation> {
-        let Selection::Channel(id) = self.selected else {
-            return None;
-        };
-        self.conversation(id)
+        self.selected_channel_in(ViewId::PRIMARY)
     }
 
     /// The selected server, or the server of the selected channel; `None`
     /// only when no server is configured.
     pub fn selected_network(&self) -> Option<&Network> {
-        let id = match self.selected {
+        self.selected_network_in(ViewId::PRIMARY)
+    }
+
+    pub fn selected_network_in(&self, view: ViewId) -> Option<&Network> {
+        let id = match self.selection_in(view) {
             Selection::Server(id) => id,
             Selection::Channel(id) => {
                 self.conversation(id)
@@ -2442,20 +2467,18 @@ impl AppState {
     }
 
     pub fn is_unread(&self, id: ConversationId) -> bool {
-        self.unread.contains(&id)
+        self.is_unread_in(ViewId::PRIMARY, id)
     }
 
     pub fn is_highlighted(&self, id: ConversationId) -> bool {
-        self.highlighted.contains(&id)
+        self.is_highlighted_in(ViewId::PRIMARY, id)
     }
 
     /// Marks a channel that is not selected until the user opens it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn mark_highlighted(&mut self, network: NetworkId, name: &str) {
-        if let Some(id) = self.channel_id(network, name)
-            && self.selected != Selection::Channel(id)
-        {
-            self.highlighted.insert(id);
+        if let Some(id) = self.channel_id(network, name) {
+            self.highlight(id);
         }
     }
 
@@ -2463,38 +2486,48 @@ impl AppState {
         self.active_channels.contains(&id)
     }
 
+    /// Marks conversation `id` unread in every view that is not showing it.
     pub fn mark_unread(&mut self, id: ConversationId) {
-        if self.conversations.iter().any(|channel| channel.id == id)
-            && self.selected != Selection::Channel(id)
-        {
-            self.unread.insert(id);
+        if self.conversations.iter().any(|channel| channel.id == id) {
+            for state in self.views.values_mut() {
+                if state.selected != Selection::Channel(id) {
+                    state.unread.insert(id);
+                }
+            }
         }
     }
 
-    fn select_channel(&mut self, id: ConversationId) {
+    pub(crate) fn select_channel(&mut self, view: ViewId, id: ConversationId) {
         if !self.conversations.iter().any(|channel| channel.id == id) {
             return;
         }
-        if let Selection::Channel(current) = self.selected
+        let Some(state) = self.views.get_mut(&view) else {
+            return;
+        };
+        if let Selection::Channel(current) = state.selected
             && current != id
         {
-            self.previous_channel = Some(current);
+            state.previous_channel = Some(current);
         }
-        self.selected = Selection::Channel(id);
-        self.unread.remove(&id);
-        self.highlighted.remove(&id);
+        state.selected = Selection::Channel(id);
+        state.unread.remove(&id);
+        state.highlighted.remove(&id);
     }
 
-    fn select_server(&mut self, id: NetworkId) {
-        if self.networks.iter().any(|server| server.id == id) {
-            if let Selection::Channel(current) = self.selected {
-                self.previous_channel = Some(current);
-            }
-            self.selected = Selection::Server(id);
+    pub(crate) fn select_server(&mut self, view: ViewId, id: NetworkId) {
+        if !self.networks.iter().any(|server| server.id == id) {
+            return;
         }
+        let Some(state) = self.views.get_mut(&view) else {
+            return;
+        };
+        if let Selection::Channel(current) = state.selected {
+            state.previous_channel = Some(current);
+        }
+        state.selected = Selection::Server(id);
     }
 
-    fn cycle_channel(&mut self, forward: bool, filter: ChannelFilter) {
+    pub(crate) fn cycle_channel(&mut self, view: ViewId, forward: bool, filter: ChannelFilter) {
         // The order the tree shows, groups first (D075).
         let tree = self.display_tree();
         let order: Vec<ConversationId> = tree.conversations().collect();
@@ -2502,7 +2535,7 @@ impl AppState {
         if len == 0 {
             return;
         }
-        let current = match self.selected {
+        let current = match self.selection_in(view) {
             Selection::Channel(id) => order
                 .iter()
                 .position(|channel| *channel == id)
@@ -2538,16 +2571,16 @@ impl AppState {
             let matches = match filter {
                 ChannelFilter::All => true,
                 ChannelFilter::Active => self.active_channels.contains(&id),
-                ChannelFilter::Unread => self.unread.contains(&id),
+                ChannelFilter::Unread => self.is_unread_in(view, id),
             };
             if matches {
-                self.select_channel(id);
+                self.select_channel(view, id);
                 return;
             }
         }
     }
 
-    fn cycle_server(&mut self, forward: bool, active_only: bool) {
+    pub(crate) fn cycle_server(&mut self, view: ViewId, forward: bool, active_only: bool) {
         // Parent headings in the order the tree shows them: groups with
         // channels, then real servers (D075). A selected channel counts as
         // its group's, not as its connection's server.
@@ -2563,7 +2596,7 @@ impl AppState {
         if len == 0 {
             return;
         }
-        let current_parent = match self.selected {
+        let current_parent = match self.selection_in(view) {
             Selection::Server(id) => Some(Parent::Server(id)),
             Selection::Channel(id) => tree.parent_of(id),
             Selection::None => None,
@@ -2571,7 +2604,7 @@ impl AppState {
         let Some(current) = current_parent.and_then(|p| headings.iter().position(|h| *h == p))
         else {
             if let Some(first) = self.networks.first().map(|network| network.id) {
-                self.select_server(first);
+                self.select_server(view, first);
             }
             return;
         };
@@ -2584,7 +2617,7 @@ impl AppState {
             match headings[index] {
                 Parent::Server(id) => {
                     if !active_only || self.active_servers.contains(&id) {
-                        self.select_server(id);
+                        self.select_server(view, id);
                         return;
                     }
                 }
@@ -2597,7 +2630,7 @@ impl AppState {
                         .find(|c| !active_only || self.active_channels.contains(c))
                         .copied();
                     if let Some(target) = target {
-                        self.select_channel(target);
+                        self.select_channel(view, target);
                         return;
                     }
                 }
