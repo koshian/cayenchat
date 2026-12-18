@@ -77,8 +77,7 @@ pub fn handle_xim_error<C: Client>(
     let (reason, server_alive) = match XimFailure::of(error) {
         XimFailure::Message(reason) => {
             // A refused `CREATE_IC` gives the connection up, and the
-            // reconnect makes a new one with its own input context (#1369):
-            // the same connection never sends `CREATE_IC` twice.
+            // reconnect makes a new one with its own input context (#1369).
             let Some(code) = xim_handler
                 .as_ref()
                 .and_then(|handler| handler.refused_creation(error))
@@ -153,6 +152,11 @@ fn give_up<C: Client>(
         client.reset_ic(handler.im_id, handler.ic_id).ok();
         client.destroy_ic(handler.im_id, handler.ic_id).ok();
     }
+    if server_alive {
+        for (id, _) in handler.retired {
+            client.destroy_ic(handler.im_id, id).ok();
+        }
+    }
     // Before `XIM_CONNECT_REPLY` the client may not know the server's window.
     if server_alive && handler.server_connected {
         client.disconnect().ok();
@@ -202,8 +206,8 @@ impl XimReconnect {
 }
 
 /// Connects again when XIM was given up (or never connected) and the wait after
-/// the last failure is over. The new connection gets a new handler, so exactly
-/// one input context is created for it, once a window has the focus.
+/// the last failure is over. The new handler creates its first input context
+/// once a window has the focus.
 ///
 /// Returns whether a connection was made. It is not yet open: the handshake
 /// goes on with the events, like the first one at startup.
@@ -238,9 +242,108 @@ pub fn reconnect<C>(
 }
 
 pub enum XimCallbackEvent {
-    XimXEvent(x11rb::protocol::Event),
-    XimPreeditEvent(xproto::Window, String, Option<std::ops::Range<usize>>, bool),
-    XimCommitEvent(xproto::Window, String),
+    XimXEvent(Event, Option<gpui::InputTarget>),
+    XimPreeditEvent(
+        xproto::Window,
+        String,
+        Option<std::ops::Range<usize>>,
+        Option<gpui::InputTarget>,
+    ),
+    XimCommitEvent(xproto::Window, String, Option<gpui::InputTarget>),
+}
+
+// A Commit identifies an IC, not a key. Keep its incremental preedit and
+// destination together, even while another IC is being created.
+struct Delivery<T = gpui::InputTarget> {
+    /// The destination of the latest key. Later keys replace it.
+    target: Option<T>,
+    /// The key (its keycode) and destination that began what the IME has not
+    /// answered yet. It carries the selection the key was typed at, so a
+    /// later key pressed after the user moved the selection cannot replace
+    /// it. Composition text and the commit use it. The commit, the key
+    /// coming back unhandled, or the start of a new composition after the
+    /// previous one ended releases it, so it never reaches the next
+    /// composition. A commit can still follow the end of a composition.
+    origin: Option<(u8, T)>,
+    /// `PreeditDone` came and the origin waits for the commit that may follow.
+    ended: bool,
+    preedit_text: String,
+    preedit_feedbacks: Vec<xim::Feedback>,
+}
+
+impl<T> Default for Delivery<T> {
+    fn default() -> Self {
+        Self {
+            target: None,
+            origin: None,
+            ended: false,
+            preedit_text: String::new(),
+            preedit_feedbacks: Vec::new(),
+        }
+    }
+}
+
+impl<T: Clone> Delivery<T> {
+    fn clear(&mut self) {
+        self.preedit_text.clear();
+        self.preedit_feedbacks.clear();
+    }
+
+    /// A key is forwarded. `keycode` is present only when the key can start
+    /// text; modifiers and mode switches do not claim an edit origin.
+    fn note_key(&mut self, keycode: Option<u8>, target: Option<&T>) {
+        if keycode.is_some() && self.ended {
+            // A completed composition's commit may follow PreeditDone. Keep
+            // its origin until either that commit arrives or new text input
+            // begins, which gives the next composition its own selection.
+            self.origin = None;
+            self.ended = false;
+        }
+        if self.origin.is_none()
+            && let (Some(keycode), Some(target)) = (keycode, target)
+        {
+            self.origin = Some((keycode, target.clone()));
+        }
+        self.target = target.cloned();
+    }
+
+    /// The destination of composition text: the origin while it holds.
+    fn preedit_target(&self) -> Option<T> {
+        self.origin
+            .as_ref()
+            .map(|(_, target)| target.clone())
+            .or_else(|| self.target.clone())
+    }
+
+    /// The destination of a commit, which uses up the origin.
+    fn commit_target(&mut self) -> Option<T> {
+        self.ended = false;
+        self.origin
+            .take()
+            .map(|(_, target)| target)
+            .or_else(|| self.target.clone())
+    }
+
+    /// The composition ended; only its commit may still use the origin.
+    fn composition_ended(&mut self) {
+        self.ended = self.origin.is_some();
+    }
+
+    /// A new composition starts, so a finished one leaves nothing behind.
+    fn composition_started(&mut self) {
+        if self.ended {
+            self.origin = None;
+            self.ended = false;
+        }
+    }
+
+    /// The IME handed this key back, so nothing waits on it.
+    fn key_returned(&mut self, keycode: u8) {
+        if self.origin.as_ref().is_some_and(|(key, _)| *key == keycode) {
+            self.origin = None;
+            self.ended = false;
+        }
+    }
 }
 
 pub struct XimHandler {
@@ -249,8 +352,10 @@ pub struct XimHandler {
     /// The style the input context is created with; chosen from the server's
     /// `XNQueryInputStyle` reply and kept for re-creating the context.
     pub input_style: InputStyle,
-    /// The input context exists (the one of this connection, created once).
+    /// The current input context exists on this connection.
     pub connected: bool,
+    /// Only a replacement IC holds back keys. Dropping the handler discards them.
+    pub(super) pending_keys: Option<Vec<(Event, Option<gpui::InputTarget>)>>,
     /// `XIM_CONNECT_REPLY` came, so the server is told `DISCONNECT` when the
     /// connection is given up.
     server_connected: bool,
@@ -259,8 +364,8 @@ pub struct XimHandler {
     waiting_since: Option<std::time::Instant>,
     pub window: xproto::Window,
     pub last_callback_event: Option<XimCallbackEvent>,
-    preedit_text: String,
-    preedit_feedbacks: Vec<xim::Feedback>,
+    active: Delivery,
+    retired: std::collections::VecDeque<(u16, Delivery)>,
     /// The input method is open and the style is chosen, so the input context
     /// can be created once a window has the focus (`ClientWindow` needs one).
     ready: bool,
@@ -278,6 +383,8 @@ impl XimHandler {
     pub const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     /// Bound the text and per-character feedback retained for one preedit.
     pub const MAX_PREEDIT_CHARS: usize = 16_384;
+    // Include the current IC in this per-connection limit.
+    const MAX_CONTEXTS: usize = 8;
 
     /// Made with the connection, whose handshake has just started.
     pub fn new() -> Self {
@@ -286,12 +393,13 @@ impl XimHandler {
             ic_id: Default::default(),
             input_style: InputStyle::PREEDIT_CALLBACKS,
             connected: false,
+            pending_keys: None,
             server_connected: false,
             waiting_since: Some(std::time::Instant::now()),
             window: Default::default(),
             last_callback_event: None,
-            preedit_text: String::new(),
-            preedit_feedbacks: Vec::new(),
+            active: Delivery::default(),
+            retired: Default::default(),
             ready: false,
             creating: false,
             focused: false,
@@ -343,7 +451,7 @@ impl XimHandler {
         }
     }
 
-    /// Sends the one `CREATE_IC` of this connection and waits for its reply.
+    /// Only one creation request can be in flight at a time.
     fn create_ic<C: Client>(
         &mut self,
         client: &mut C,
@@ -392,6 +500,75 @@ impl XimHandler {
             client.reset_ic(self.im_id, self.ic_id)?;
         }
         client.unset_focus(self.im_id, self.ic_id)
+    }
+
+    /// Replace the input context after preserving a visible composition in
+    /// its text field. Destroying the old context prevents its delayed commit
+    /// from reaching the next edit in that field; the XIM connection stays up.
+    pub fn recreate_input_context<C: Client>(
+        &mut self,
+        client: &mut C,
+        spot: Option<xim::Point>,
+    ) -> Result<(), ClientError> {
+        if !self.connected {
+            return Ok(());
+        }
+        client.destroy_ic(self.im_id, self.ic_id)?;
+        self.connected = false;
+        self.active = Delivery::default();
+        let attributes = self.create_ic_attributes(client, spot);
+        self.create_ic(client, attributes)?;
+        self.pending_keys = Some(Vec::new());
+        Ok(())
+    }
+
+    fn delivery(&mut self, id: u16) -> Option<&mut Delivery> {
+        if self.connected && id == self.ic_id {
+            return Some(&mut self.active);
+        }
+        self.retired
+            .iter_mut()
+            .find(|(ic, _)| *ic == id)
+            .map(|(_, d)| d)
+    }
+
+    pub(super) fn target(&self) -> Option<gpui::InputTarget> {
+        self.active.target.clone()
+    }
+
+    /// Keep replies bound to one uninterrupted destination. A reset or
+    /// unsetting focus alone does not drain IBus's outstanding commits.
+    pub(super) fn prepare_key<C: Client>(
+        &mut self,
+        client: &mut C,
+        target: Option<&gpui::InputTarget>,
+        keycode: Option<u8>,
+    ) -> Result<(), ClientError> {
+        // A pane can focus its editor on the first draw. IBus may send an
+        // empty draw and Done between syllables, so use editor identity.
+        if self.connected
+            && let Some(old) = self.active.target.as_ref()
+            && !target.is_some_and(|new| old.continues_composition(new))
+        {
+            if self.retired.len() >= Self::MAX_CONTEXTS - 1 {
+                client.destroy_ic(self.im_id, self.retired[0].0)?;
+                self.retired.pop_front();
+            }
+            client.unset_focus(self.im_id, self.ic_id)?;
+            let attributes = self.create_ic_attributes(client, None);
+            if let Err(error) = self.create_ic(client, attributes) {
+                client.set_focus(self.im_id, self.ic_id)?;
+                return Err(error);
+            }
+            self.retired
+                .push_back((self.ic_id, std::mem::take(&mut self.active)));
+            self.connected = false;
+            self.pending_keys = Some(Vec::new());
+        }
+        if self.connected {
+            self.active.note_key(keycode, target);
+        }
+        Ok(())
     }
 
     /// Attributes for `create_ic`, optionally with the preedit spot.
@@ -450,7 +627,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
                 .get(&AttributeName::QueryInputStyle)
                 .map(Vec::as_slice),
         );
-        // The one input context of this connection is created when a window
+        // The first input context of this connection is created when a window
         // has the focus (`focus_in`), or now if one already has.
         self.ready = true;
         self.waiting_since = None;
@@ -491,14 +668,18 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         &mut self,
         _client: &mut C,
         _input_method_id: u16,
-        _input_context_id: u16,
+        input_context_id: u16,
         text: &str,
     ) -> Result<(), ClientError> {
-        self.preedit_text.clear();
-        self.preedit_feedbacks.clear();
+        let Some(delivery) = self.delivery(input_context_id) else {
+            return Ok(());
+        };
+        delivery.clear();
+        let target = delivery.commit_target();
         self.last_callback_event = Some(XimCallbackEvent::XimCommitEvent(
             self.window,
             String::from(text),
+            target,
         ));
         Ok(())
     }
@@ -507,17 +688,25 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         &mut self,
         _client: &mut C,
         _input_method_id: u16,
-        _input_context_id: u16,
+        input_context_id: u16,
         _flag: xim::ForwardEventFlag,
         xev: C::XEvent,
     ) -> Result<(), ClientError> {
+        let Some(delivery) = self.delivery(input_context_id) else {
+            return Ok(());
+        };
+        let target = delivery.target.clone();
+        if xev.response_type == x11rb::protocol::xproto::KEY_PRESS_EVENT {
+            delivery.key_returned(xev.detail);
+        }
         match xev.response_type {
             x11rb::protocol::xproto::KEY_PRESS_EVENT => {
-                self.last_callback_event = Some(XimCallbackEvent::XimXEvent(Event::KeyPress(xev)));
+                self.last_callback_event =
+                    Some(XimCallbackEvent::XimXEvent(Event::KeyPress(xev), target));
             }
             x11rb::protocol::xproto::KEY_RELEASE_EVENT => {
                 self.last_callback_event =
-                    Some(XimCallbackEvent::XimXEvent(Event::KeyRelease(xev)));
+                    Some(XimCallbackEvent::XimXEvent(Event::KeyRelease(xev), target));
             }
             _ => {}
         }
@@ -532,7 +721,7 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         &mut self,
         _client: &mut C,
         _input_method_id: u16,
-        _input_context_id: u16,
+        input_context_id: u16,
         caret: i32,
         chg_first: i32,
         chg_len: i32,
@@ -540,9 +729,12 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         preedit_string: &str,
         feedbacks: Vec<xim::Feedback>,
     ) -> Result<(), ClientError> {
+        let Some(delivery) = self.delivery(input_context_id) else {
+            return Ok(());
+        };
         if !apply_preedit_draw(
-            &mut self.preedit_text,
-            &mut self.preedit_feedbacks,
+            &mut delivery.preedit_text,
+            &mut delivery.preedit_feedbacks,
             chg_first,
             chg_len,
             status,
@@ -551,12 +743,15 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         ) {
             return Ok(());
         }
-        let selected = preedit_selection(caret, &self.preedit_text, &self.preedit_feedbacks);
+        let selected =
+            preedit_selection(caret, &delivery.preedit_text, &delivery.preedit_feedbacks);
+        let text = delivery.preedit_text.clone();
+        let target = delivery.preedit_target();
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
             self.window,
-            self.preedit_text.clone(),
+            text,
             selected,
-            false,
+            target,
         ));
         Ok(())
     }
@@ -565,10 +760,12 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         &mut self,
         _client: &mut C,
         _input_method_id: u16,
-        _input_context_id: u16,
+        input_context_id: u16,
     ) -> Result<(), ClientError> {
-        self.preedit_text.clear();
-        self.preedit_feedbacks.clear();
+        if let Some(delivery) = self.delivery(input_context_id) {
+            delivery.clear();
+            delivery.composition_started();
+        }
         Ok(())
     }
 
@@ -576,35 +773,31 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         &mut self,
         _client: &mut C,
         _input_method_id: u16,
-        _input_context_id: u16,
+        input_context_id: u16,
     ) -> Result<(), ClientError> {
-        self.preedit_text.clear();
-        self.preedit_feedbacks.clear();
+        let Some(delivery) = self.delivery(input_context_id) else {
+            return Ok(());
+        };
+        delivery.clear();
+        delivery.composition_ended();
+        let target = delivery.target.clone();
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
             self.window,
             String::new(),
             None,
-            true,
+            target,
         ));
         Ok(())
     }
 
     fn handle_reset_ic(
         &mut self,
-        _client: &mut C,
-        _input_method_id: u16,
-        _input_context_id: u16,
+        client: &mut C,
+        input_method_id: u16,
+        input_context_id: u16,
         _preedit_text: &str,
     ) -> Result<(), ClientError> {
-        self.preedit_text.clear();
-        self.preedit_feedbacks.clear();
-        self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
-            self.window,
-            String::new(),
-            None,
-            true,
-        ));
-        Ok(())
+        self.handle_preedit_done(client, input_method_id, input_context_id)
     }
 }
 
@@ -1161,6 +1354,159 @@ mod tests {
             assert_eq!(*sent.borrow(), ["UnsetIcFocus", "SetIcFocus"]);
             assert_eq!(handler.ic_id, 7);
         }
+    }
+
+    #[test]
+    fn only_replacement_waits_hold_keys_and_timeout_drops_them() {
+        let mut client = Recording::default();
+        let mut handler = ready_handler(&mut client);
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+        assert!(handler.pending_keys.is_none());
+        created(&mut handler, &mut client, 7);
+        handler.recreate_input_context(&mut client, None).unwrap();
+        let keys = handler.pending_keys.as_mut().unwrap();
+        keys.push((Event::KeyPress(xproto::KeyPressEvent::default()), None));
+        let (mut client, mut handler) = (Some(client), Some(handler));
+        assert!(!stalled_after(BEFORE, &mut client, &mut handler));
+        assert!(stalled_after(
+            XimHandler::ANSWER_TIMEOUT,
+            &mut client,
+            &mut handler
+        ));
+        assert!(handler.is_none());
+    }
+
+    /// Destinations are numbered; the number stands for the selection a key
+    /// was typed at.
+    fn typed(d: &mut Delivery<u32>, keycode: Option<u8>, at: u32) {
+        d.note_key(keycode, Some(&at));
+    }
+
+    #[test]
+    fn first_key_keeps_its_selection_against_later_keys() {
+        // `a` at the end (1), the selection moves, Enter (2).
+        let mut d = Delivery::<u32>::default();
+        typed(&mut d, Some(38), 1);
+        typed(&mut d, Some(36), 2);
+        assert_eq!(d.preedit_target(), Some(1));
+        assert_eq!(d.preedit_target(), Some(1));
+        assert_eq!(d.commit_target(), Some(1));
+        // Used up: the next commit follows the latest key.
+        assert_eq!(d.commit_target(), Some(2));
+    }
+
+    #[test]
+    fn a_modifier_or_an_unhandled_key_does_not_take_the_selection_of_the_next() {
+        let mut d = Delivery::<u32>::default();
+        typed(&mut d, None, 1); // Shift
+        typed(&mut d, Some(38), 1); // a
+        typed(&mut d, Some(36), 2); // Enter, after the selection moved
+        // Shift coming back changes nothing.
+        d.key_returned(50);
+        assert_eq!(d.preedit_target(), Some(1));
+
+        // Ctrl+C: `c` came back, so a later key starts from its own place.
+        let mut d = Delivery::<u32>::default();
+        typed(&mut d, Some(54), 1);
+        d.key_returned(54);
+        typed(&mut d, Some(38), 2);
+        assert_eq!(d.preedit_target(), Some(2));
+    }
+
+    #[test]
+    fn a_cancelled_composition_does_not_reach_the_next_one() {
+        // `a` (1), PreeditDone for Escape, then `i` (2) and Enter after the
+        // selection moves. The next composition must claim the new origin.
+        let mut d = Delivery::<u32>::default();
+        typed(&mut d, Some(38), 1);
+        d.composition_ended(); // Escape's PreeditDone
+        typed(&mut d, Some(31), 2);
+        typed(&mut d, Some(36), 2);
+        assert_eq!(d.preedit_target(), Some(2));
+        d.composition_started(); // い
+        assert_eq!(d.preedit_target(), Some(2));
+        assert_eq!(d.commit_target(), Some(2));
+    }
+
+    #[test]
+    fn mode_switch_does_not_claim_the_next_text_selection() {
+        let mut d = Delivery::<u32>::default();
+        typed(&mut d, None, 1); // Zenkaku/Hankaku
+        typed(&mut d, Some(38), 2); // a, after the mode switch
+        assert_eq!(d.preedit_target(), Some(2));
+        assert_eq!(d.commit_target(), Some(2));
+    }
+
+    #[test]
+    fn commit_after_preedit_done_keeps_its_origin_until_new_text_starts() {
+        let mut d = Delivery::<u32>::default();
+        typed(&mut d, Some(38), 1);
+        d.composition_ended();
+        assert_eq!(d.commit_target(), Some(1));
+        typed(&mut d, Some(31), 2);
+        assert_eq!(d.preedit_target(), Some(2));
+    }
+
+    #[test]
+    fn a_commit_after_the_end_of_the_composition_keeps_the_selection() {
+        let mut d = Delivery::<u32>::default();
+        typed(&mut d, Some(38), 1);
+        typed(&mut d, Some(36), 2);
+        assert_eq!(d.preedit_target(), Some(1));
+        d.composition_ended(); // PreeditDone, then Commit
+        assert_eq!(d.commit_target(), Some(1));
+        // The key that begins the next composition uses its own place.
+        typed(&mut d, Some(38), 3);
+        assert_eq!(d.preedit_target(), Some(3));
+    }
+
+    #[test]
+    fn late_commit_clears_only_the_preedit_of_the_originating_context() {
+        let mut client = Recording::default();
+        let mut handler = ready_handler(&mut client);
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+        created(&mut handler, &mut client, 8);
+        handler.active.preedit_text = "下書き".into();
+        handler.retired.push_back((
+            7,
+            Delivery {
+                preedit_text: "検索".into(),
+                ..Default::default()
+            },
+        ));
+        ClientHandler::<Recording>::handle_commit(&mut handler, &mut client, 1, 7, "検索").unwrap();
+        assert!(handler.retired[0].1.preedit_text.is_empty());
+        assert_eq!(handler.active.preedit_text, "下書き");
+        assert!(matches!(handler.last_callback_event,
+            Some(XimCallbackEvent::XimCommitEvent(10, ref text, _)) if text == "検索"));
+    }
+
+    #[test]
+    fn replacing_a_composing_context_ignores_callbacks_from_the_old_context() {
+        let mut client = Recording::default();
+        let sent = client.sent.clone();
+        let mut handler = ready_handler(&mut client);
+        handler.window = 10;
+        handler.focus_in(&mut client, None).unwrap();
+        created(&mut handler, &mut client, 7);
+        sent.borrow_mut().clear();
+
+        handler.recreate_input_context(&mut client, None).unwrap();
+        assert!(!handler.connected);
+        assert_eq!(*sent.borrow(), ["DestroyIc", "CreateIc"]);
+
+        created(&mut handler, &mut client, 8);
+        ClientHandler::<Recording>::handle_commit(&mut handler, &mut client, 1, 7, "stale")
+            .unwrap();
+        assert!(handler.last_callback_event.is_none());
+        ClientHandler::<Recording>::handle_commit(&mut handler, &mut client, 1, 8, "fresh")
+            .unwrap();
+        assert!(matches!(
+            handler.last_callback_event,
+            Some(XimCallbackEvent::XimCommitEvent(10, ref text, _)) if text == "fresh"
+        ));
     }
 
     #[test]

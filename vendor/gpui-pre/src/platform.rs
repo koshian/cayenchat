@@ -2119,6 +2119,32 @@ impl PlatformInputHandler {
         self.focus_id
     }
 
+    /// Capture the destination of a key and restore the handler taken by the
+    /// platform. As in dispatch_key_event, update the frame if a focus change
+    /// has not yet reached the painted input handler.
+    pub fn capture_input_target(self) -> Option<crate::InputTarget> {
+        self.cx
+            .clone()
+            .update(move |window, cx| {
+                let mut handler = if self.focus_id != window.focus {
+                    window.platform_window.set_input_handler(self);
+                    window.draw(cx).clear(cx);
+                    window.platform_window.take_input_handler()?
+                } else {
+                    self
+                };
+                let target = if handler.focus_id.is_some() && handler.focus_id == window.focus {
+                    handler.handler.input_target(window, cx)
+                } else {
+                    None
+                };
+                window.platform_window.set_input_handler(handler);
+                target
+            })
+            .ok()
+            .flatten()
+    }
+
     pub fn selected_text_range(&mut self, ignore_disabled_input: bool) -> Option<UTF16Selection> {
         self.cx
             .update(|window, cx| {
@@ -2395,6 +2421,11 @@ pub struct UTF16Selection {
 ///
 /// Text offsets and ranges use UTF-16 code units unless stated otherwise.
 pub trait InputHandler: 'static {
+    /// Capture the destination for a delayed text service response.
+    fn input_target(&mut self, _: &mut Window, _: &mut App) -> Option<crate::InputTarget> {
+        None
+    }
+
     /// Get the range of the user's currently selected text, if any
     /// Corresponds to [selectedRange()](https://developer.apple.com/documentation/appkit/nstextinputclient/1438242-selectedrange)
     ///
