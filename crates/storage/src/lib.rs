@@ -2794,9 +2794,9 @@ pub fn translation_model_directory() -> Result<PathBuf, String> {
 
 /// Where the user's translation daemon `cayenslated` listens (D125): a socket
 /// (`<runtime directory>`, else `<data directory>`,
-/// `/cayenslate/daemon-v1.sock`; a test build's directory instead) or, on
-/// Windows, the named pipe prefix `\\.\pipe\cayenslated-v1`, to which the
-/// pipe transport appends the user's SID. `v1` is the protocol version. A
+/// `/cayenslate/daemon-v2.sock`; a test build's directory instead) or, on
+/// Windows, the named pipe prefix `\\.\pipe\cayenslated-v2`, to which the
+/// pipe transport appends the user's SID. `v2` is the protocol version. A
 /// test build never shares a destination with the app: on Windows its name
 /// also tells its test directory. Nothing is created here.
 pub fn translation_daemon_path() -> Result<PathBuf, String> {
@@ -2812,7 +2812,7 @@ pub fn translation_daemon_path() -> Result<PathBuf, String> {
         };
         #[cfg(not(feature = "test-build"))]
         let suffix = "";
-        Ok(PathBuf::from(format!(r"\\.\pipe\cayenslated-v1{suffix}")))
+        Ok(PathBuf::from(format!(r"\\.\pipe\cayenslated-v2{suffix}")))
     }
     #[cfg(not(windows))]
     {
@@ -2823,7 +2823,7 @@ pub fn translation_daemon_path() -> Result<PathBuf, String> {
             .or_else(dirs::data_dir)
             .ok_or("Could not find the user runtime or data directory.")?;
         Ok(short_daemon_path(
-            base.join("cayenslate").join("daemon-v1.sock"),
+            base.join("cayenslate").join("daemon-v2.sock"),
         ))
     }
 }
@@ -2840,7 +2840,7 @@ fn short_daemon_path(path: PathBuf) -> PathBuf {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     PathBuf::from(format!("/tmp/cayenslate-{uid}")).join(format!(
-        "daemon-v1-{}.sock",
+        "daemon-v2-{}.sock",
         short_hash(path.as_os_str().as_bytes())
     ))
 }
@@ -3095,12 +3095,12 @@ mod short_socket_path_tests {
     fn daemon_paths_that_do_not_fit_stay_apart() {
         let socket = |directory: &str| {
             let directory = directory.repeat(MAX_SOCKET_PATH);
-            short_daemon_path(PathBuf::from(format!("/{directory}/daemon-v1.sock")))
+            short_daemon_path(PathBuf::from(format!("/{directory}/daemon-v2.sock")))
         };
         assert_ne!(socket("a"), socket("t"));
         assert_eq!(socket("a"), socket("a"));
         assert!(socket("a").as_os_str().len() <= MAX_SOCKET_PATH);
-        let fits = PathBuf::from("/run/user/1000/cayenslate/daemon-v1.sock");
+        let fits = PathBuf::from("/run/user/1000/cayenslate/daemon-v2.sock");
         assert_eq!(short_daemon_path(fits.clone()), fits);
     }
 

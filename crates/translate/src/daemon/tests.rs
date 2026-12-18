@@ -41,16 +41,19 @@ fn respelled(endpoint: &Path) -> PathBuf {
 struct Running {
     _directory: tempfile::TempDir,
     endpoint: PathBuf,
+    /// Where the daemon keeps its settings.
+    models: PathBuf,
     ended: Receiver<io::Result<()>>,
 }
 
 fn run(translator: Translator, idle: Duration) -> Running {
     let directory = tempdir();
     let endpoint = endpoint(directory.path());
+    let models = directory.path().join("models");
     let (done, ended) = mpsc::channel();
-    let at = endpoint.clone();
+    let (at, kept) = (endpoint.clone(), models.clone());
     thread::spawn(move || {
-        let _ = done.send(serve(&at, translator, idle));
+        let _ = done.send(serve(&at, translator, &kept, idle));
     });
     let deadline = Instant::now() + Duration::from_secs(20);
     // Until it listens. The idle time starts over after this connection.
@@ -61,6 +64,7 @@ fn run(translator: Translator, idle: Duration) -> Running {
     Running {
         _directory: directory,
         endpoint,
+        models,
         ended,
     }
 }
@@ -188,12 +192,17 @@ fn what_is_not_a_request_is_refused() {
     );
     for header in [
         long.as_str(),
-        "cayenslated/2 translate - en 0.8b cpu 1\n",
-        "cayenslated/1 translate - en - cpu 1\n",
-        "cayenslated/1 translate - en 0.8b npu 1\n",
-        "cayenslated/1 translate - en 0.8b cpu 0\n",
-        "cayenslated/1 release\n",
-        "cayenslated/1 release all\n",
+        "cayenslated/1 translate - en 0.8b cpu 1\n",
+        "cayenslated/2 translate - en 9b cpu 1\n",
+        "cayenslated/2 translate - en 0.8b npu 1\n",
+        "cayenslated/2 translate - en 0.8b auto 1\n",
+        "cayenslated/2 settings\n",
+        "cayenslated/2 settings 9b -\n",
+        "cayenslated/2 settings - npu\n",
+        "cayenslated/2 settings - - -\n",
+        "cayenslated/2 translate - en 0.8b cpu 0\n",
+        "cayenslated/2 release\n",
+        "cayenslated/2 release all\n",
         "cayenchat-translate/2 translate - - - 1\n",
     ] {
         let mut stream =
@@ -248,7 +257,13 @@ fn an_idle_daemon_exits_and_frees_the_endpoint() {
         .unwrap()
         .unwrap();
     // The lock and the endpoint are free again.
-    serve(&daemon.endpoint, upper(Arc::default()), Duration::ZERO).unwrap();
+    serve(
+        &daemon.endpoint,
+        upper(Arc::default()),
+        &daemon.models,
+        Duration::ZERO,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -351,7 +366,7 @@ fn a_daemon_that_is_leaving_keeps_its_lock_and_release_waits_for_the_model() {
     // same path, where this process waits for its own server instead.)
     if cfg!(windows) {
         assert!(is_taken(
-            &serve(&other_spelling, upper(Arc::default()), KEPT).unwrap_err()
+            &serve(&other_spelling, upper(Arc::default()), &daemon.models, KEPT).unwrap_err()
         ));
     }
     let client = Client::new(other_spelling, "/nonexistent/cayenslated", "/nonexistent");
@@ -574,4 +589,284 @@ fn a_gpu_retry_is_consumed_when_the_daemon_answers_with_an_engine_error() {
             .translate_retrying_gpu(&request("x"), &CancelToken::new(), &mut consumed);
     assert!(matches!(result, Err(crate::Error::Engine(_))));
     assert!(consumed);
+}
+
+/// Answers with the model the request names, which says what the daemon chose.
+fn model_echo() -> Translator {
+    Translator::from_fn(|request, _| Ok(request.model.map_or("none", ModelId::code).to_owned()))
+}
+
+#[test]
+fn settings_start_as_the_defaults_and_change_by_item() {
+    let daemon = run(model_echo(), KEPT);
+    let (first, second) = (daemon.client(), daemon.client());
+    // The CPU until the user chooses (D118).
+    assert_eq!(first.settings().unwrap(), Settings::default());
+    assert_eq!(Settings::default().device, DeviceChoice::Cpu);
+    // `second` has not looked since: its change must not carry the model along.
+    first
+        .change_settings(Update {
+            model: Some(ModelId::Plamo2b),
+            ..Update::default()
+        })
+        .unwrap();
+    let after = second
+        .change_settings(Update {
+            device: Some(DeviceChoice::Gpu),
+            ..Update::default()
+        })
+        .unwrap();
+    assert_eq!(
+        after,
+        Settings {
+            model: ModelId::Plamo2b,
+            device: DeviceChoice::Gpu
+        }
+    );
+    assert_eq!(first.settings().unwrap(), after);
+    assert!(daemon.models.join(settings::FILE).is_file());
+}
+
+#[test]
+fn what_a_request_leaves_out_follows_the_settings_and_what_it_names_wins() {
+    let daemon = run(model_echo(), KEPT);
+    let client = daemon.client();
+    client
+        .change_settings(Update {
+            model: Some(ModelId::Plamo8b),
+            device: Some(DeviceChoice::Cpu),
+        })
+        .unwrap();
+    let cancel = CancelToken::new();
+    let by_settings = client
+        .translate_on_default_device(&request("a"), &cancel)
+        .unwrap();
+    assert_eq!(by_settings.text, "8b");
+    assert_eq!(by_settings.device, Some((Device::Cpu, false)));
+    client
+        .change_settings(Update {
+            device: Some(DeviceChoice::Auto),
+            ..Update::default()
+        })
+        .unwrap();
+    let auto = client
+        .translate_on_default_device(&request("a"), &cancel)
+        .unwrap();
+    assert_eq!(auto.device, Some((Device::Gpu, false)));
+    // Named model and device: the settings are not consulted.
+    let named = Request {
+        model: Some(ModelId::Plamo31b),
+        ..request("a")
+    };
+    let explicit = client.translate(&named, Device::Cpu, &cancel).unwrap();
+    assert_eq!(explicit.text, "31b");
+    assert_eq!(explicit.device, Some((Device::Cpu, false)));
+}
+
+#[test]
+fn settings_that_cannot_be_saved_stay_as_they_were() {
+    let daemon = run(model_echo(), KEPT);
+    // The directory's place is taken by a file.
+    std::fs::write(&daemon.models, "").unwrap();
+    let client = daemon.client();
+    let update = Update {
+        model: Some(ModelId::Plamo2b),
+        ..Update::default()
+    };
+    assert!(client.change_settings(update).is_err());
+    assert_eq!(client.settings().unwrap(), Settings::default());
+}
+
+#[test]
+fn daemons_of_one_model_directory_do_not_undo_each_others_items() {
+    let (first, second) = (run(model_echo(), KEPT), model_echo());
+    // Another endpoint, the same models: the file is shared.
+    let other = tempdir();
+    let (at, kept) = (endpoint(other.path()), first.models.clone());
+    let (done, _ended) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(serve(&at, second, &kept, KEPT));
+    });
+    let other_client = Client::new(
+        endpoint(other.path()),
+        "/nonexistent/cayenslated",
+        "/nonexistent",
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while platform::connect(&endpoint(other.path()), deadline).is_err() {
+        assert!(Instant::now() < deadline, "the second daemon did not start");
+        thread::sleep(Duration::from_millis(5));
+    }
+    first
+        .client()
+        .change_settings(Update {
+            model: Some(ModelId::Plamo8b),
+            ..Update::default()
+        })
+        .unwrap();
+    let after = other_client
+        .change_settings(Update {
+            device: Some(DeviceChoice::Gpu),
+            ..Update::default()
+        })
+        .unwrap();
+    let both = Settings {
+        model: ModelId::Plamo8b,
+        device: DeviceChoice::Gpu,
+    };
+    assert_eq!(after, both);
+    assert_eq!(first.client().settings().unwrap(), both);
+    let answered = first
+        .client()
+        .translate_on_default_device(&request("a"), &CancelToken::new())
+        .unwrap();
+    assert_eq!(answered.text, "8b");
+}
+
+#[test]
+fn choosing_the_device_lets_a_failed_gpu_be_tried_again_once() {
+    let broken = Arc::new(AtomicBool::new(true));
+    let daemon = run(gpu_translator(broken.clone()), KEPT);
+    let client = daemon.client();
+    let choose = |device| {
+        client
+            .change_settings(Update {
+                device: Some(device),
+                ..Update::default()
+            })
+            .unwrap();
+    };
+    let ask = || {
+        client
+            .translate_on_default_device(&request("x"), &CancelToken::new())
+            .unwrap()
+            .device
+    };
+    choose(DeviceChoice::Auto);
+    assert_eq!(ask(), Some((Device::Cpu, true)));
+    broken.store(false, Ordering::SeqCst);
+    // Saving the same choice again is no new choice.
+    choose(DeviceChoice::Auto);
+    assert_eq!(ask(), Some((Device::Cpu, true)));
+    choose(DeviceChoice::Gpu);
+    assert_eq!(ask(), Some((Device::Gpu, false)));
+}
+
+#[test]
+fn a_rejected_request_leaves_the_gpu_retry_to_the_next() {
+    let broken = Arc::new(AtomicBool::new(true));
+    let daemon = run(gpu_translator(broken.clone()), KEPT);
+    let client = daemon.client();
+    let choose = |device| {
+        client
+            .change_settings(Update {
+                device: Some(device),
+                ..Update::default()
+            })
+            .unwrap();
+    };
+    let ask = |text| client.translate_on_default_device(&request(text), &CancelToken::new());
+    choose(DeviceChoice::Auto);
+    assert_eq!(ask("x").unwrap().device, Some((Device::Cpu, true)));
+    broken.store(false, Ordering::SeqCst);
+    choose(DeviceChoice::Gpu);
+    // Not taken up: nothing was asked of the GPU.
+    assert!(ask(" ").is_err());
+    assert_eq!(ask("x").unwrap().device, Some((Device::Gpu, false)));
+}
+
+#[test]
+fn a_command_translator_leaves_the_model_and_device_to_the_settings() {
+    let daemon = run(model_echo(), KEPT);
+    daemon
+        .client()
+        .change_settings(Update {
+            model: Some(ModelId::Plamo8b),
+            device: Some(DeviceChoice::Gpu),
+        })
+        .unwrap();
+    let client = Arc::new(daemon.client());
+    // No model file here: only the daemon knows which model is used.
+    let models = tempdir();
+    let command = Translator::daemon_defaults(client, models.path());
+    command.set_device(Device::Cpu);
+    let ask = |model| {
+        let (done, result) = mpsc::channel();
+        let request = Request {
+            model,
+            ..request("x")
+        };
+        command
+            .submit(request, CancelToken::new(), move |translated| {
+                let _ = done.send(translated);
+            })
+            .map(|()| result.recv().unwrap().unwrap())
+    };
+    assert_eq!(ask(None).unwrap(), "8b");
+    assert_eq!(command.device_in_use(), Some((Device::Gpu, false)));
+    // A model it names is checked here, and used as named.
+    assert!(matches!(ask(Some(ModelId::Plamo2b)), Err(Error::NoModel)));
+}
+
+#[test]
+fn requests_at_the_same_time_try_the_gpu_again_only_once() {
+    let broken = Arc::new(AtomicBool::new(true));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    struct Echo;
+    impl crate::worker::Backend for Echo {
+        fn translate(&mut self, request: &Request, _: &CancelToken) -> Result<String, Error> {
+            Ok(request.text.clone())
+        }
+    }
+    let (down, tried) = (broken.clone(), attempts.clone());
+    let loader: crate::worker::Loader = Box::new(move |_, device, _| {
+        if device == Device::Gpu {
+            tried.fetch_add(1, Ordering::SeqCst);
+        }
+        let ran = if down.load(Ordering::SeqCst) {
+            Device::Cpu
+        } else {
+            device
+        };
+        Ok((Box::new(Echo) as Box<dyn crate::worker::Backend>, ran))
+    });
+    let directory = tempdir();
+    let store = settings::Store::in_directory(directory.path());
+    let daemon = Daemon {
+        translator: Arc::new(Translator::with_loader(loader, KEPT)),
+        seen: Mutex::new(super::DeviceSeen {
+            device: store.load().device,
+            retry_gpu: Vec::new(),
+        }),
+        store,
+    };
+    let choose = |device| {
+        daemon
+            .update(Update {
+                model: None,
+                device: Some(device),
+            })
+            .unwrap();
+    };
+    // All read before any is run: their order is the order they are taken up.
+    let read = |text: &str| {
+        let message = format!("cayenslated/2 translate - en - - {}\n{text}", text.len());
+        let mut stream = std::io::Cursor::new(message.into_bytes());
+        // The header is the line the protocol reads; the body follows it.
+        daemon.read(&mut stream).unwrap().unwrap()
+    };
+    choose(DeviceChoice::Auto);
+    let replies: Vec<_> = (0..6).map(|_| read("x")).collect();
+    for reply in replies {
+        assert_eq!(reply(&Peer::none()).unwrap().tag, Some("cpu-fallback"));
+    }
+    let first = attempts.load(Ordering::SeqCst);
+    assert_eq!(first, 1);
+    broken.store(false, Ordering::SeqCst);
+    choose(DeviceChoice::Gpu);
+    let replies: Vec<_> = (0..6).map(|_| read("x")).collect();
+    for reply in replies {
+        reply(&Peer::none()).unwrap();
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), first + 1);
 }

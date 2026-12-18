@@ -4659,12 +4659,17 @@ impl Worker {
         replayed: bool,
         in_history_batch: bool,
     ) -> Flow {
+        // A line from a history batch describes the past: it must not
+        // change what we know or ask about the user now (accounts, avatars,
+        // lookups). Only live lines drive those lifecycles.
+        let live = !in_history_batch;
         // Peer avatars follow who is present before metadata's events for
         // the same message are looked at, so a departed user's peer state
         // cannot stand in for their metadata.
         let mut lifecycle = self
             .peers
             .as_mut()
+            .filter(|_| live)
             .map(|peers| {
                 let mut events =
                     peers.lifecycle(&message, &self.roster.presence, &self.current_nick);
@@ -4680,7 +4685,7 @@ impl Worker {
             .as_ref()
             .filter(|_| !replayed)
             .and_then(|peers| peers.unseen_speaker_identity(&message));
-        let metadata_events = if self.metadata_enabled {
+        let metadata_events = if self.metadata_enabled && live {
             // Only our own departure ends the synchronization; others
             // leaving are handled by `metadata.lifecycle`.
             let left = match &message.command {
@@ -4731,7 +4736,7 @@ impl Worker {
             }
             return ControlFlow::Continue(());
         }
-        let mut account_events = if self.track_accounts {
+        let mut account_events = if self.track_accounts && live {
             self.accounts
                 .observe(&message, &self.current_nick, &self.roster.presence)
         } else {
@@ -5751,6 +5756,19 @@ fn translate_message(
             }
         }
     }
+    // A past QUIT or NICK still shows in the channels that list the user, but
+    // changes nothing: look the channels up without touching the roster.
+    if in_history
+        && let (IrcCommand::QUIT(_) | IrcCommand::NICK(_), Some(actor)) = (&message.command, &actor)
+    {
+        changed_channels.extend(
+            roster
+                .presence
+                .channels_of(actor)
+                .into_iter()
+                .map(|channel| (channel.to_owned(), Vec::new())),
+        );
+    }
     let replayed = replay.replayed(&message);
     if let Some(private) =
         private_message(casemapping, &message, current_nick, replayed, server_time)
@@ -5836,12 +5854,13 @@ fn translate_message(
     }
     if let IrcCommand::QUIT(reason) = &message.command
         && let Some(actor) = &actor
-        && !in_history
     {
-        translated.push(Event::Roster(crate::RosterEvent::UserQuit {
-            nickname: actor.clone(),
-            reason: reason.clone(),
-        }));
+        if !in_history {
+            translated.push(Event::Roster(crate::RosterEvent::UserQuit {
+                nickname: actor.clone(),
+                reason: reason.clone(),
+            }));
+        }
         translated.extend(changed_channels.into_iter().map(|(channel, members)| {
             Event::Roster(crate::RosterEvent::ChannelActivity {
                 channel,

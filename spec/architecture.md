@@ -1935,6 +1935,17 @@ that already recognized history, follows them:
   live. Concurrent batches are independent, and untagged live lines between
   history lines stay live. Messages are classified one at a time as they
   arrive; nothing is buffered until a batch ends.
+- A line in a history batch describes the past, so it does not drive the
+  lifecycle of what we know about users now: account tracking, metadata
+  avatars and lookups, and peer avatars skip it (our past PART or KICK, or
+  someone's past NICK, QUIT or PART, must not forget or move the current
+  account or picture). Live lines update them as before. The same holds
+  for the roster the other trackers read (who is in which channel): a
+  history line does not change it, and a replayed own JOIN does not start
+  account lookups, so deadlines and later live departures see the same
+  membership as the direct updates. A past rename of ours does not change
+  our current nickname. A past NICK or QUIT still shows as channel activity
+  (in the channels that list the user now), without changing the roster.
 - References are compared exactly (they are case-sensitive). irc-proto
   1.1.0 upper-cases every batch type (`BatchSubCommand::CUSTOM`, and
   `NETSPLIT`/`NETJOIN` are matched case-insensitively), so the raw type is

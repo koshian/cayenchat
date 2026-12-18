@@ -589,6 +589,18 @@ pub(crate) fn backend_translator(
     }
 }
 
+/// [`backend_translator`] for the command line: a local translation leaves
+/// the model and the device it does not name to the daemon's settings (D131).
+pub(crate) fn command_translator(
+    server: Option<&Server>,
+    read_key: impl Fn(&CancelToken) -> Result<Option<Secret>, Error> + Send + 'static,
+) -> Option<Translator> {
+    match server {
+        Some(_) => backend_translator(server, read_key),
+        None => translate_daemon::command_translator(),
+    }
+}
+
 /// Reads the saved API key through the app's store thread (D087).
 fn app_key_reader(cx: &App) -> impl Fn(&CancelToken) -> Result<Option<Secret>, Error> + use<> {
     let reader = crate::secrets::Reader::new(cx);

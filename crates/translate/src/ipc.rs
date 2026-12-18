@@ -108,6 +108,12 @@ pub struct Peer {
 }
 
 impl Peer {
+    /// A client that never goes away.
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self { probe: None }
+    }
+
     /// Whether the client closed the connection. Cheap, does not block.
     pub fn is_gone(&self) -> bool {
         self.probe.as_ref().is_some_and(|probe| probe())

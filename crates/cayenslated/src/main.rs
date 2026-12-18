@@ -22,8 +22,13 @@ fn main() -> ExitCode {
             eprintln!("cayenslated: panic at {location}");
         }
     }));
-    let translator = Translator::new(arguments.models);
-    match daemon::serve(&arguments.endpoint, translator, arguments.idle) {
+    let translator = Translator::new(arguments.models.clone());
+    match daemon::serve(
+        &arguments.endpoint,
+        translator,
+        &arguments.models,
+        arguments.idle,
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         // Another daemon has the endpoint, which is what the caller wants.
         Err(error) if daemon::is_taken(&error) => ExitCode::SUCCESS,

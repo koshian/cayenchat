@@ -6,13 +6,20 @@
 //! and the one-request-per-connection framing of [`crate::ipc`]:
 //!
 //! ```text
-//! cayenslated/1 translate <source|-> <target|-> <model> <cpu|gpu|gpu-retry> <bytes>\n<text>
-//! cayenslated/1 release <model>\n
+//! cayenslated/2 translate <source|-> <target|-> <model|-> <cpu|gpu|gpu-retry|-> <bytes>\n<text>
+//! cayenslated/2 release <model>\n
+//! cayenslated/2 settings <model|-> <cpu|auto|gpu|->\n
 //! ok <bytes>[ <cpu|gpu|cpu-fallback>]\n<text>
 //! err <reason> <bytes>\n<message>
 //! ```
 //!
-//! It reads no settings: each request names its model, languages and device.
+//! The daemon keeps two settings of the user (D131): the default model and
+//! the device (CPU, automatic, GPU). A `translate` that gives `-` for the
+//! model or the device gets the setting; one that names them is served as
+//! named. `settings` changes the items it names (`-` leaves one as it is) and
+//! answers all of them as `model=<model>\ndevice=<device>\n`, so `settings - -`
+//! only reads. Changes are applied one after another to what the daemon holds,
+//! so a client with an older view cannot undo another's change of another item.
 //! `gpu-retry` is `gpu` for a model whose GPU load failed before: it is tried
 //! again, after the user chose the device.
 //! Closing the connection cancels that request only. `release` lets go of a
@@ -35,9 +42,12 @@ use crate::ipc::{
 use crate::{CancelToken, Device, Error, IDLE_UNLOAD, MAX_INPUT_BYTES, MAX_QUEUED};
 use crate::{Language, ModelId, Request, Translator};
 
+mod settings;
+pub use settings::{DeviceChoice, Settings, Update};
+
 /// The version is also part of the endpoint's name: another format gets
 /// another name, and its daemon runs beside this one.
-const PROTOCOL: &str = "cayenslated/1";
+const PROTOCOL: &str = "cayenslated/2";
 
 /// How long the daemon stays with no connection before it exits.
 pub const IDLE_EXIT: Duration = IDLE_UNLOAD;
@@ -93,35 +103,92 @@ fn ran_from_code(code: &str) -> Ran {
 /// What the daemon answers from.
 struct Daemon {
     translator: Arc<Translator>,
+    /// The settings are in this file, read when they are needed: another
+    /// daemon of the same models may have changed them.
+    store: settings::Store,
+    /// Held while a request is taken up or the settings change, never while
+    /// one is waited for: what the settings said last, and the models that
+    /// have not yet been asked to try the GPU again since the device changed.
+    seen: Mutex<DeviceSeen>,
+}
+
+struct DeviceSeen {
+    device: DeviceChoice,
+    retry_gpu: Vec<ModelId>,
 }
 
 impl Daemon {
+    /// The settings as they are now. A change of the device (by any client,
+    /// not a save of the same value) lets each model try the GPU again once,
+    /// as when the user chooses it (D122).
+    fn settings(&self, seen: &mut DeviceSeen) -> Settings {
+        let settings = self.store.load();
+        if seen.device != settings.device {
+            seen.device = settings.device;
+            seen.retry_gpu = ModelId::ALL.to_vec();
+        }
+        settings
+    }
+
+    /// Applies `update` to the settings as they are now and saves them. They
+    /// stay as they were when they cannot be saved.
+    fn update(&self, update: Update) -> Result<Settings, Reason> {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.settings(&mut seen);
+        let changed = self.store.update(update).map_err(|_| Reason::Engine)?;
+        let _ = self.settings(&mut seen);
+        Ok(changed)
+    }
+
+    /// Takes up `request`. What it leaves out (`model`, `device`) is the
+    /// setting as it is now, and a request on the settings' device retries the
+    /// GPU once per change of it, per model. All of that is decided and used
+    /// up under one lock with the request being taken up, so that requests at
+    /// the same time do not retry twice, and one that is not taken up leaves
+    /// the retry to the next.
     fn translate(
         &self,
-        request: Request,
-        device: Device,
-        retry_gpu: bool,
+        mut request: Request,
+        model: Option<ModelId>,
+        device: Option<(Device, bool)>,
         peer: &Peer,
     ) -> Result<Answer, Reason> {
         let cancel = CancelToken::new();
         let (done, result) = mpsc::channel();
         let translator = Arc::downgrade(&self.translator);
-        self.translator
-            .submit_on(
-                device,
-                retry_gpu,
-                request,
-                cancel.clone(),
-                move |translated| {
-                    // On the worker, before it can load another model.
-                    let ran = translator.upgrade().and_then(|t| t.device_in_use());
-                    let _ = done.send((translated, ran));
-                },
-            )
-            .map_err(|error| match error {
-                Error::Engine(_) => Reason::WorkerStart,
-                error => Reason::from(&error),
-            })?;
+        {
+            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            let settings = self.settings(&mut seen);
+            let model = model.unwrap_or(settings.model);
+            request.model = Some(model);
+            let (device, retry_gpu, due) = match device {
+                Some((device, retry_gpu)) => (device, retry_gpu, false),
+                None => {
+                    let device = settings.device.device();
+                    let due = device == Device::Gpu && seen.retry_gpu.contains(&model);
+                    (device, due, due)
+                }
+            };
+            self.translator
+                .submit_on(
+                    device,
+                    retry_gpu,
+                    request,
+                    cancel.clone(),
+                    move |translated| {
+                        // On the worker, before it can load another model.
+                        let ran = translator.upgrade().and_then(|t| t.device_in_use());
+                        let _ = done.send((translated, ran));
+                    },
+                )
+                .map_err(|error| match error {
+                    Error::Engine(_) => Reason::WorkerStart,
+                    error => Reason::from(&error),
+                })?;
+            if due {
+                seen.retry_gpu.retain(|m| *m != model);
+            }
+        }
         loop {
             match result.recv_timeout(PEER_POLL) {
                 Ok((translated, ran)) => {
@@ -169,17 +236,33 @@ impl Service for Daemon {
                 })),
                 None => Err(Reason::BadInput),
             }),
+            [PROTOCOL, "settings", model, device] => Ok(
+                match (
+                    optional(model, ModelId::from_code),
+                    optional(device, DeviceChoice::from_code),
+                ) {
+                    (Some(model), Some(device)) => Ok(Box::new(move |_: &Peer| {
+                        self.update(Update { model, device })
+                            .map(|settings| Answer {
+                                tag: None,
+                                text: settings.to_text(),
+                            })
+                    })),
+                    _ => Err(Reason::BadInput),
+                },
+            ),
             [PROTOCOL, "translate", source, target, model, device, length] => {
-                let (device, retry_gpu) = match device {
-                    "cpu" => (Device::Cpu, false),
-                    "gpu" => (Device::Gpu, false),
-                    GPU_RETRY => (Device::Gpu, true),
+                let device = match device {
+                    "-" => None,
+                    "cpu" => Some((Device::Cpu, false)),
+                    "gpu" => Some((Device::Gpu, false)),
+                    GPU_RETRY => Some((Device::Gpu, true)),
                     _ => return Ok(Err(Reason::BadInput)),
                 };
                 let (Ok(source), Ok(target), Some(model), Ok(length)) = (
                     ipc::language_field(source),
                     ipc::language_field(target),
-                    ModelId::from_code(model),
+                    optional(model, ModelId::from_code),
                     length.parse::<usize>(),
                 ) else {
                     return Ok(Err(Reason::BadInput));
@@ -196,10 +279,10 @@ impl Service for Daemon {
                     text,
                     source,
                     target,
-                    model: Some(model),
+                    model: None,
                 };
                 Ok(Ok(Box::new(move |peer: &Peer| {
-                    self.translate(request, device, retry_gpu, peer)
+                    self.translate(request, model, device, peer)
                 })))
             }
             _ => Ok(Err(Reason::BadInput)),
@@ -207,13 +290,34 @@ impl Service for Daemon {
     }
 }
 
+/// A settings field of a request: `None` is not one, `Some(None)` is the `-`
+/// that leaves the item as it is.
+fn optional<T>(field: &str, parse: impl FnOnce(&str) -> Option<T>) -> Option<Option<T>> {
+    match field {
+        "-" => Some(None),
+        field => parse(field).map(Some),
+    }
+}
+
 /// Serves `translator` at `endpoint` until no client has connected for
-/// `idle`, then lets go of its model and returns. The endpoint's lock is held
+/// `idle`, then lets go of its model and returns. The settings are kept in
+/// `models`, the directory the translator reads. The endpoint's lock is held
 /// all along, so this fails at once when another daemon has it (see
 /// [`is_taken`]).
-pub fn serve(endpoint: &Path, translator: Translator, idle: Duration) -> io::Result<()> {
+pub fn serve(
+    endpoint: &Path,
+    translator: Translator,
+    models: &Path,
+    idle: Duration,
+) -> io::Result<()> {
+    let store = settings::Store::in_directory(models);
     let daemon = Arc::new(Daemon {
         translator: Arc::new(translator),
+        seen: Mutex::new(DeviceSeen {
+            device: store.load().device,
+            retry_gpu: Vec::new(),
+        }),
+        store,
     });
     let server = Server::start_service(endpoint, daemon.clone(), MAX_CONNECTIONS)?;
     server.run_until_idle(idle, || {
@@ -344,10 +448,10 @@ impl Client {
         self
     }
 
-    /// Translates `request` (its `model` of `None` is the default model) on
-    /// `device`, starting the daemon when there is none. `cancel` closes the
-    /// connection, which stops this request only. A request that fails is not
-    /// sent again; the next one starts a daemon that has gone.
+    /// Translates `request` (its `model` of `None` is the daemon's default
+    /// model) on `device`, starting the daemon when there is none. `cancel`
+    /// closes the connection, which stops this request only. A request that
+    /// fails is not sent again; the next one starts a daemon that has gone.
     pub fn translate(
         &self,
         request: &Request,
@@ -355,6 +459,15 @@ impl Client {
         cancel: &CancelToken,
     ) -> Result<Translation, Error> {
         self.ask(request, device_code(device), cancel, None)
+    }
+
+    /// [`Client::translate`] on the device of the daemon's settings.
+    pub fn translate_on_default_device(
+        &self,
+        request: &Request,
+        cancel: &CancelToken,
+    ) -> Result<Translation, Error> {
+        self.ask(request, "-", cancel, None)
     }
 
     /// [`Client::translate`] on a GPU, asking the daemon to try it again for
@@ -384,22 +497,52 @@ impl Client {
             "{PROTOCOL} translate {} {} {} {} {}\n",
             code(request.source),
             code(request.target),
-            request.model.unwrap_or_default().code(),
+            request.model.map_or("-", ModelId::code),
             device,
             request.text.len()
         )
         .into_bytes();
         message.extend_from_slice(request.text.as_bytes());
+        let received = self.exchange(&message, cancel, consumed)?;
+        Ok(Translation {
+            device: received.tag.as_deref().and_then(ran_from_code),
+            text: received.text,
+        })
+    }
+
+    /// Sends `message` to the daemon, starting it when there is none.
+    fn exchange(
+        &self,
+        message: &[u8],
+        cancel: &CancelToken,
+        consumed: Option<&mut bool>,
+    ) -> Result<ipc::Received, Error> {
         let epoch = self.starts().epoch;
         let stream = match self.connect() {
             Ok(stream) => stream,
             Err(error) if not_running(&error) => self.start(epoch, cancel)?,
             Err(error) => return Err(unreachable_daemon(&error)),
         };
-        let received = self.call(stream, &message, epoch, cancel, consumed)?;
-        Ok(Translation {
-            device: received.tag.as_deref().and_then(ran_from_code),
-            text: received.text,
+        self.call(stream, message, epoch, cancel, consumed)
+    }
+
+    /// The settings the daemon holds, starting it when there is none.
+    pub fn settings(&self) -> Result<Settings, Error> {
+        self.change_settings(Update::default())
+    }
+
+    /// Changes the settings `update` names and leaves the others as the
+    /// daemon has them now, whatever this client saw last. Returns all of
+    /// them as they are after it.
+    pub fn change_settings(&self, update: Update) -> Result<Settings, Error> {
+        let message = format!(
+            "{PROTOCOL} settings {} {}\n",
+            update.model.map_or("-", ModelId::code),
+            update.device.map_or("-", DeviceChoice::code),
+        );
+        let received = self.exchange(message.as_bytes(), &CancelToken::new(), None)?;
+        Settings::from_text(&received.text).ok_or_else(|| {
+            Error::Engine("the translation daemon's settings were not understood".into())
         })
     }
 
