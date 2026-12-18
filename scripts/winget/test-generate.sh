@@ -29,6 +29,7 @@ check "arm64 hash" "InstallerSha256: ${A^^}"
 check "x64 dependency" "PackageIdentifier: Microsoft.VCRedist.2015+.x64"
 check "arm64 dependency" "PackageIdentifier: Microsoft.VCRedist.2015+.arm64"
 check "alias" "PortableCommandAlias: cayenchat"
+check "schema" "ManifestVersion: 1[.]28[.]0$"
 check "date" "ReleaseDate: 2026-01-02"
 [ "$(grep -c 'MinimumVersion: 14.52.37029.0' "$M")" = 2 ] || fail "MinimumVersion on both architectures"
 if grep -q '^ *Scope:' "$M"; then fail "Scope must be absent for a portable installer"; fi

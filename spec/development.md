@@ -499,9 +499,9 @@ ZIP per architecture, `cayenchat` alias, `Microsoft.VCRedist.2015+.<arch>`
 dependency) for a final release; a maintainer submits them to winget-pkgs by hand
 (no automatic pull request, no credentials). The beta and test builds are never
 listed. The Windows packages are not self-contained: they need the VC++ runtime
-(README). Do not call the package verified or published without a Windows run
-of `winget validate` and an install; `scripts/winget/README.md` lists what has
-been checked.
+(README). Check local manifests on Windows before submitting. Confirm publication
+with `winget show --id Koshian.CayenChat --exact --source winget` before announcing
+availability. See `scripts/winget/README.md` for test coverage and open checks.
 FreeBSD 14.4 is currently the oldest supported 14.x release. Keep using the
 oldest supported 14.x release as it changes, and move the build baseline to 15
 only after FreeBSD 14 support ends (2028-11-30).
