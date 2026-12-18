@@ -1296,10 +1296,9 @@ struct ChannelMenu {
 struct LogMenu {
     position: Point<Pixels>,
     network: NetworkId,
-    /// The log clicked: a conversation, or a server's own log (then
-    /// `channel` is empty and the channel entries are left out).
+    /// The log clicked: a conversation, or a server's own log (then the
+    /// channel entries are left out).
     source: Selection,
-    channel: String,
     private: bool,
     sender: Option<String>,
     /// The URL under the pointer when the menu was opened, which "Copy URL"
@@ -2698,6 +2697,14 @@ impl ChatWindow {
         let removed = self
             .state
             .sync_networks_with_ids(&networks, &configured_ids);
+        // A configured name the state made no row for is held by nothing: it
+        // must not match a later JOIN, nor pile up over repeated edits.
+        let unused: Vec<_> = configured_ids
+            .iter()
+            .map(|(_, _, id)| *id)
+            .filter(|id| self.state.conversation(*id).is_none())
+            .collect();
+        self.conversation_ids.forget(&unused);
         self.restore_channel_orders();
         self.forget_conversations(&removed, cx);
         self.ensure_inputs(cx);
@@ -3700,17 +3707,14 @@ impl ChatWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let (source, network, channel, private) = match self.state.selected_channel() {
+        let (source, network, private) = match self.state.selected_channel() {
             Some(conversation) => (
                 Selection::Channel(conversation.id),
                 conversation.network,
-                conversation.name.clone(),
                 conversation.is_private(),
             ),
             None => match self.state.selection() {
-                Selection::Server(network) => {
-                    (Selection::Server(network), network, String::new(), false)
-                }
+                Selection::Server(network) => (Selection::Server(network), network, false),
                 _ => return,
             },
         };
@@ -3740,7 +3744,6 @@ impl ChatWindow {
             ),
             network,
             source,
-            channel,
             private,
             sender,
             url,
@@ -3840,14 +3843,21 @@ impl ChatWindow {
                 } else {
                     MemberPromptKind::Mode
                 };
-                self.show_member_prompt(
-                    menu.network,
-                    menu.channel.clone(),
-                    kind,
-                    menu.position,
-                    window,
-                    cx,
-                );
+                // The channel we are in under this row's ID, not the
+                // registered name another row may share.
+                let Selection::Channel(id) = menu.source else {
+                    return;
+                };
+                let Some(joined) = self
+                    .conversation_ids
+                    .send_channel_name(menu.network, id)
+                    .map(str::to_owned)
+                else {
+                    let error = self.i18n.text(Key::WaitJoin);
+                    self.report_sent(menu.network, Err(error), cx);
+                    return;
+                };
+                self.show_member_prompt(menu.network, joined, kind, menu.position, window, cx);
                 if let Some(prompt) = self.member_prompt.as_ref().filter(|_| !initial.is_empty()) {
                     prompt.input.update(cx, |input, cx| {
                         input.set_text(&initial, cx);
@@ -4011,9 +4021,18 @@ impl ChatWindow {
         } else {
             String::new()
         };
+        let Some(joined) = self
+            .conversation_ids
+            .send_channel_name(channel.network, channel.id)
+            .map(str::to_owned)
+        else {
+            let error = self.i18n.text(Key::WaitJoin);
+            self.report_sent(channel.network, Err(error), cx);
+            return;
+        };
         self.show_member_prompt(
             channel.network,
-            channel.name.clone(),
+            joined,
             kind,
             Self::centered_prompt_position(window),
             window,
@@ -4305,7 +4324,18 @@ impl ChatWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let channels = join_command_channels(command);
+        // The adapter's own answer for what is joined: a spelling shared by
+        // two rows must not be looked up by name again.
+        let channels: Vec<_> = join_command_channels(command)
+            .into_iter()
+            .map(|name| {
+                (
+                    name,
+                    self.conversation_ids
+                        .joined_channel(&self.state, network, name),
+                )
+            })
+            .collect();
         for effect in self.state.dispatch(Command::ExpectJoins {
             network,
             channels: &channels,

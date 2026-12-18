@@ -161,11 +161,18 @@ impl ChatWindow {
                 _ => None,
             })
             .map(|conversation| {
-                (
-                    conversation.id,
-                    conversation.network,
-                    conversation.name.clone(),
-                )
+                // What the confirmed send goes to: the joined spelling of
+                // this row, not the registered name another row may share.
+                let name = if conversation.is_private() {
+                    conversation.name.clone()
+                } else {
+                    self.channel_tree_name(
+                        conversation.network,
+                        conversation.id,
+                        &conversation.name,
+                    )
+                };
+                (conversation.id, conversation.network, name)
             });
         let lines = split_lines(text);
         let Some((id, network, name)) =

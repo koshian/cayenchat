@@ -3552,6 +3552,27 @@ mod conversation_id_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn a_configured_name_the_state_made_no_row_for_is_forgotten_before_a_join() {
+        let mut p = pair(NetworkId(42));
+        let network = p.network;
+        // An edit of the auto-join list names `#late{`: no row is made for
+        // an existing network, so the host forgets the ID again.
+        let configured = p
+            .ids
+            .configured_channels(&p.state, network, vec!["#late{".to_owned()]);
+        let late = configured[0].1.unwrap();
+        assert!(p.state.conversation(late).is_none());
+        p.ids.forget(&[late]);
+        // A JOIN of that name makes its own row and not the forgotten ID.
+        let joined = p.ids.joined_channel(&p.state, network, "#late{");
+        assert_eq!(joined, None);
+        dispatch(&mut p.ids, &mut p.state, network, join("#late{"));
+        let joined = p.ids.joined_channel(&p.state, network, "#late{").unwrap();
+        assert_ne!(joined, late);
+        assert!(p.state.is_active_channel(joined));
+    }
+
+    #[::core::prelude::v1::test]
     fn two_joined_channels_that_now_compare_equal_are_never_picked_by_id_or_order() {
         let mut p = pair(NetworkId(42));
         let network = p.network;

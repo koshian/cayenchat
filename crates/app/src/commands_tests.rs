@@ -232,7 +232,7 @@ fn a_typed_join_selects_what_is_already_joined_and_waits_for_the_rest() {
     // Every channel is joined: select the last one and wait for nothing.
     let effects = state.dispatch(Command::ExpectJoins {
         network: NET,
-        channels: &["#B"],
+        channels: &[("#B", Some(b))],
     });
     assert_eq!(effects, [Effect::Select(b)]);
     assert_eq!(switch(&state), None);
@@ -241,7 +241,7 @@ fn a_typed_join_selects_what_is_already_joined_and_waits_for_the_rest() {
     // selection the host is about to make.
     let effects = state.dispatch(Command::ExpectJoins {
         network: NET,
-        channels: &["#b", "#new"],
+        channels: &[("#b", Some(b)), ("#new", None)],
     });
     assert_eq!(effects, [Effect::Select(b)]);
     assert_eq!(

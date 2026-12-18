@@ -24,7 +24,10 @@ const BOX_WIDTH: Pixels = px(360.);
 pub(crate) struct RemoveChannelPrompt {
     network: NetworkId,
     conversation: ConversationId,
+    /// The registered name: what the auto-join list is keyed by.
     pub(crate) channel: String,
+    /// The name the row shows and PART uses (the joined spelling).
+    shown: String,
     server: String,
     profile_id: String,
     /// The channel is in the server's auto-join list: the checkbox is shown.
@@ -64,6 +67,7 @@ impl ChatWindow {
             return;
         };
         let (network, channel) = (conversation.network, conversation.name.clone());
+        let shown = self.channel_tree_name(network, menu.conversation, &channel);
         let Some(profile_id) = self
             .sessions
             .get(&network)
@@ -96,6 +100,7 @@ impl ChatWindow {
             network,
             conversation: menu.conversation,
             channel,
+            shown,
             server,
             profile_id,
             listed,
@@ -136,7 +141,12 @@ impl ChatWindow {
         let Some(prompt) = self.remove_channel_prompt.as_ref() else {
             return;
         };
-        let (network, id, channel) = (prompt.network, prompt.conversation, prompt.channel.clone());
+        let (network, id, channel, shown) = (
+            prompt.network,
+            prompt.conversation,
+            prompt.channel.clone(),
+            prompt.shown.clone(),
+        );
         let (profile_id, drop_auto_join) = (
             prompt.profile_id.clone(),
             prompt.listed && prompt.drop_auto_join,
@@ -153,7 +163,7 @@ impl ChatWindow {
         let mapping = self.state.name_rule(network);
         let parting = self.sessions.get_mut(&network).is_some_and(|session| {
             part_dialog::expire_pending(&mut session.pending_parts);
-            session.pending_parts.contains_key(&mapping.fold(&channel))
+            session.pending_parts.contains_key(&mapping.fold(&shown))
         });
         let mut result = Ok(());
         if self.state.is_active_channel(id)
@@ -212,7 +222,7 @@ impl ChatWindow {
         let prompt = self.remove_channel_prompt.as_ref()?;
         let title = self
             .i18n
-            .remove_channel_dialog_title(&neutralize_bidi(&prompt.channel));
+            .remove_channel_dialog_title(&neutralize_bidi(&prompt.shown));
         let server = self
             .i18n
             .part_dialog_server(&neutralize_bidi(&prompt.server));

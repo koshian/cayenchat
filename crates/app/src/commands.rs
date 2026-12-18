@@ -81,10 +81,11 @@ pub enum Command<'a> {
         notice: bool,
     },
     /// A join the user typed was sent for `channels`: the one it names is
-    /// selected once it is joined.
+    /// selected once it is joined. Each target is the typed name and the
+    /// channel the adapter resolved it to among those joined, if any.
     ExpectJoins {
         network: NetworkId,
-        channels: &'a [&'a str],
+        channels: &'a [(&'a str, Option<ConversationId>)],
     },
 }
 
@@ -277,18 +278,19 @@ impl AppState {
     /// Waits for the joins of a typed command. A channel already joined gets
     /// no answer from the server, so it is selected now, unless a later
     /// target of the command is still to be joined.
-    fn expect_joins(&mut self, network: NetworkId, channels: &[&str]) -> Option<Effect> {
+    fn expect_joins(
+        &mut self,
+        network: NetworkId,
+        channels: &[(&str, Option<ConversationId>)],
+    ) -> Option<Effect> {
         if channels.is_empty() {
             return None;
         }
         let rule = self.name_rule(network);
         let mut joined = None;
         let mut waiting = HashSet::new();
-        for channel in channels {
-            match self
-                .channel_id(network, channel)
-                .filter(|id| self.is_active_channel(*id))
-            {
+        for (channel, resolved) in channels {
+            match resolved.filter(|id| self.is_active_channel(*id)) {
                 Some(id) => {
                     joined = Some(id);
                     waiting.clear();
