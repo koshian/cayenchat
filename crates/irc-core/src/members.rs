@@ -11,8 +11,9 @@
 //!
 //! A table exists only for a channel we are in: our own JOIN starts an empty
 //! one, and our own PART or KICK drops it, so nothing of an earlier stay
-//! mixes into the next one. Nicknames and channel names are compared with
-//! the connection's [`CaseMapping`].
+//! mixes into the next one. Nicknames use the connection's [`CaseMapping`];
+//! channel events resolve to the own-JOIN spelling, with an unambiguous folded
+//! fallback for server replies that vary their spelling.
 
 use std::collections::HashMap;
 
@@ -96,6 +97,7 @@ pub(crate) struct Summary {
 pub(crate) struct MemberTable {
     mapping: CaseMapping,
     channels: HashMap<String, Channel>,
+    folded_channels: HashMap<String, Vec<String>>,
     total: usize,
     total_bytes: usize,
 }
@@ -142,7 +144,20 @@ impl Channel {
 
 impl MemberTable {
     fn channel_key(&self, channel: &str) -> String {
-        self.mapping.fold(channel)
+        channel.to_owned()
+    }
+
+    /// Resolves an incoming channel to one JOIN-owned roster. The spelling
+    /// of our own JOIN wins; a folded fallback is safe only when it is
+    /// unambiguous, so an ambiguous name changes nothing.
+    fn resolve_channel_key(&self, channel: &str) -> Option<String> {
+        let exact = self.channel_key(channel);
+        if self.channels.contains_key(&exact) {
+            return Some(exact);
+        }
+        let folded = self.mapping.fold(channel);
+        let matches = self.folded_channels.get(&folded)?;
+        (matches.len() == 1).then(|| matches[0].clone())
     }
 
     fn key(&self, nickname: &str) -> String {
@@ -150,57 +165,88 @@ impl MemberTable {
     }
 
     /// Compares names with `mapping` from now on, re-keying what is held.
-    /// Members that fold alike under it become one.
+    /// Nicknames that fold alike within one JOIN-owned roster become one.
     pub(crate) fn rekey(&mut self, mapping: CaseMapping) {
         if self.mapping == mapping {
             return;
         }
         self.mapping = mapping;
-        let mut channels: HashMap<String, Channel> = HashMap::new();
-        for (_, old) in std::mem::take(&mut self.channels) {
-            let merged = channels.entry(mapping.fold(&old.name)).or_default();
-            if merged.name.is_empty() {
-                merged.name.clone_from(&old.name);
+        for old in self.channels.values_mut() {
+            let mut members = HashMap::new();
+            for (_, member) in std::mem::take(&mut old.members) {
+                members.insert(nickname_key(mapping, &member.nickname), member);
             }
-            merged.names_done |= old.names_done;
-            merged.truncated |= old.truncated;
-            for (_, member) in old.members {
-                merged
-                    .members
-                    .insert(nickname_key(mapping, &member.nickname), member);
-            }
-            merged.bytes = merged.members.values().map(|m| cost(&m.nickname)).sum();
+            old.members = members;
+            old.bytes = old.members.values().map(|m| cost(&m.nickname)).sum();
         }
-        self.total = channels.values().map(|channel| channel.members.len()).sum();
-        self.total_bytes = channels.values().map(|channel| channel.bytes).sum();
-        self.channels = channels;
+        self.total = self
+            .channels
+            .values()
+            .map(|channel| channel.members.len())
+            .sum();
+        self.total_bytes = self.channels.values().map(|channel| channel.bytes).sum();
+        self.folded_channels.clear();
+        for (key, channel) in &self.channels {
+            self.folded_channels
+                .entry(mapping.fold(&channel.name))
+                .or_default()
+                .push(key.clone());
+        }
+    }
+
+    /// Whether `channel` has no exact spelling but folds like several joined
+    /// ones, so no single roster can be named for it.
+    fn is_ambiguous(&self, channel: &str) -> bool {
+        !self.channels.contains_key(&self.channel_key(channel))
+            && self
+                .folded_channels
+                .get(&self.mapping.fold(channel))
+                .is_some_and(|matches| matches.len() > 1)
     }
 
     /// Our own JOIN: a new, empty table for `channel`, whatever an earlier
-    /// stay left.
-    pub(crate) fn own_join(&mut self, channel: &str) {
+    /// stay left. An ambiguous spelling changes nothing and returns false.
+    pub(crate) fn own_join(&mut self, channel: &str) -> bool {
+        if self.is_ambiguous(channel) {
+            return false;
+        }
         let key = self.channel_key(channel);
-        self.forget_key(&key);
+        if let Some(old) = self.resolve_channel_key(channel) {
+            self.forget_key(&old);
+        }
         if self.channels.len() >= MAX_CHANNELS {
-            return;
+            return false;
         }
         self.channels.insert(
-            key,
+            key.clone(),
             Channel {
                 name: channel.to_owned(),
                 ..Channel::default()
             },
         );
+        self.folded_channels
+            .entry(self.mapping.fold(channel))
+            .or_default()
+            .push(key);
+        true
     }
 
     /// We left `channel` (PART, KICK) or it is otherwise gone.
     pub(crate) fn forget_channel(&mut self, channel: &str) {
-        let key = self.channel_key(channel);
-        self.forget_key(&key);
+        if let Some(key) = self.resolve_channel_key(channel) {
+            self.forget_key(&key);
+        }
     }
 
     fn forget_key(&mut self, key: &str) {
         if let Some(old) = self.channels.remove(key) {
+            let folded = self.mapping.fold(&old.name);
+            if let Some(keys) = self.folded_channels.get_mut(&folded) {
+                keys.retain(|candidate| candidate != key);
+                if keys.is_empty() {
+                    self.folded_channels.remove(&folded);
+                }
+            }
             self.total = self.total.saturating_sub(old.members.len());
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
         }
@@ -210,7 +256,9 @@ impl MemberTable {
     /// first reply after an end of NAMES starts a new list; a nickname listed
     /// twice keeps its last entry.
     pub(crate) fn names_reply(&mut self, channel: &str, entries: &str, prefixes: &Prefixes) {
-        let key = self.channel_key(channel);
+        let Some(key) = self.resolve_channel_key(channel) else {
+            return;
+        };
         let mapping = self.mapping;
         let Some(table) = self.channels.get_mut(&key) else {
             return;
@@ -238,7 +286,7 @@ impl MemberTable {
     /// The end of NAMES for `channel`: every member (with the highest rank
     /// only), or `None` for a channel we are not in.
     pub(crate) fn names_end(&mut self, channel: &str, prefixes: &Prefixes) -> Option<Vec<Listed>> {
-        let key = self.channel_key(channel);
+        let key = self.resolve_channel_key(channel)?;
         let table = self.channels.get_mut(&key)?;
         table.names_done = true;
         Some(listed(table, prefixes))
@@ -260,7 +308,9 @@ impl MemberTable {
         if nickname.is_empty() {
             return false;
         }
-        let key = self.channel_key(channel);
+        let Some(key) = self.resolve_channel_key(channel) else {
+            return false;
+        };
         let member_key = self.key(nickname);
         let Some(table) = self.channels.get_mut(&key) else {
             return false;
@@ -279,7 +329,7 @@ impl MemberTable {
     /// Another user left `channel` (PART, KICK). Returns the nickname as it
     /// was listed.
     pub(crate) fn part(&mut self, channel: &str, nickname: &str) -> Option<String> {
-        let key = self.channel_key(channel);
+        let key = self.resolve_channel_key(channel)?;
         let member_key = self.key(nickname);
         let removed = self.channels.get_mut(&key)?.remove(
             &mut self.total,
@@ -344,7 +394,9 @@ impl MemberTable {
         changes: &[ModeChange],
         prefixes: &Prefixes,
     ) -> Vec<Listed> {
-        let key = self.channel_key(channel);
+        let Some(key) = self.resolve_channel_key(channel) else {
+            return Vec::new();
+        };
         let mapping = self.mapping;
         let Some(table) = self.channels.get_mut(&key) else {
             return Vec::new();
@@ -380,7 +432,7 @@ impl MemberTable {
 
     /// Whether we are in `channel`, under the connection's case mapping.
     pub(crate) fn is_joined(&self, channel: &str) -> bool {
-        self.channels.contains_key(&self.channel_key(channel))
+        self.resolve_channel_key(channel).is_some()
     }
 
     /// The channels held, as our own JOIN spelled them.
@@ -393,7 +445,7 @@ impl MemberTable {
 
     /// How many members `channel` has and our role in it.
     pub(crate) fn summary(&self, channel: &str, own: &str, prefixes: &Prefixes) -> Option<Summary> {
-        let table = self.channels.get(&self.channel_key(channel))?;
+        let table = self.channels.get(&self.resolve_channel_key(channel)?)?;
         Some(Summary {
             members: table.members.len(),
             truncated: table.truncated,
@@ -407,7 +459,7 @@ impl MemberTable {
     /// The symbol `nickname` is shown with in `channel`, if it is a member.
     #[cfg(test)]
     pub(crate) fn symbol_of(&self, channel: &str, nickname: &str) -> Option<Option<char>> {
-        let table = self.channels.get(&self.channel_key(channel))?;
+        let table = self.channels.get(&self.resolve_channel_key(channel)?)?;
         table
             .members
             .get(&self.key(nickname))
@@ -581,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn rekey_merges_members_that_fold_alike() {
+    fn rekey_merges_nicknames_that_fold_alike_within_a_membership() {
         let mut table = MemberTable {
             mapping: CaseMapping::Ascii,
             ..MemberTable::default()
@@ -592,6 +644,47 @@ mod tests {
         table.rekey(CaseMapping::Rfc1459);
         assert_eq!(table.len("#a"), Some(1));
         assert_eq!(table.total, 1);
+    }
+
+    #[test]
+    fn leaving_one_rekeyed_channel_keeps_the_other_roster_live() {
+        let mut table = MemberTable::default();
+        table.rekey(CaseMapping::Ascii);
+        table.own_join("#room[");
+        table.names_reply("#room[", "alice", &Prefixes::default());
+        table.own_join("#room{");
+        table.names_reply("#room{", "bob", &Prefixes::default());
+
+        table.rekey(CaseMapping::Rfc1459);
+        table.forget_channel("#room{");
+
+        assert_eq!(table.channel_names().len(), 1);
+        assert_eq!(table.len("#room["), Some(1));
+        assert_eq!(table.part("#room[", "alice").as_deref(), Some("alice"));
+        assert_eq!(table.len("#room["), Some(0));
+    }
+
+    #[test]
+    fn an_ambiguous_own_join_changes_nothing() {
+        let mut table = MemberTable::default();
+        table.rekey(CaseMapping::Ascii);
+        table.own_join("#room[");
+        table.names_reply("#room[", "alice", &Prefixes::default());
+        table.own_join("#room{");
+        table.names_reply("#room{", "bob", &Prefixes::default());
+        table.rekey(CaseMapping::Rfc1459);
+
+        assert!(!table.own_join("#ROOM{"));
+        assert_eq!(table.channel_names().len(), 2);
+        assert_eq!(table.len("#room["), Some(1));
+        assert_eq!(table.len("#room{"), Some(1));
+
+        table.forget_channel("#room[");
+        assert_eq!(table.channel_names().len(), 1);
+        assert_eq!(table.part("#room{", "bob").as_deref(), Some("bob"));
+        // One row left: the folded spelling now resolves uniquely.
+        assert!(table.own_join("#ROOM{"));
+        assert_eq!(table.channel_names().len(), 1);
     }
 
     #[test]
@@ -750,7 +843,9 @@ mod formal_model_tests {
         fn apply(&self, table: &mut MemberTable) -> Option<String> {
             let mut public_observation = None;
             match self {
-                Self::Join(channel) => table.own_join(channel),
+                Self::Join(channel) => {
+                    table.own_join(channel);
+                }
                 Self::MemberJoin(channel, nick) => {
                     table.join(channel, nick);
                 }

@@ -1480,6 +1480,30 @@ mod tests {
     }
 
     #[test]
+    fn folded_deferred_sync_is_deduplicated_and_dropped_on_part() {
+        let mut state = MetadataState::new(true);
+        state.rekey(CaseMapping::Rfc1459);
+        let now = Instant::now();
+        let defer = |state: &mut MetadataState, channel: &str| {
+            let text = format!(":srv 774 me {channel} 1");
+            state.observe(&line(&text), now, "me", |_| true).unwrap()
+        };
+
+        defer(&mut state, "#room[");
+        defer(&mut state, "#room{");
+        assert_eq!(state.pending_syncs(), [("#room[".into(), 1)]);
+
+        state.forget_channel("#room{");
+        assert!(state.syncs.is_empty());
+        defer(&mut state, "#room[");
+        assert_eq!(state.pending_syncs(), [("#room[".into(), 2)]);
+        assert_eq!(
+            wire(&state.tick(now + Duration::from_secs(1), |_| true).send),
+            ["METADATA #room[ SYNC"]
+        );
+    }
+
+    #[test]
     fn full_attempt_record_stops_further_synchronization() {
         let mut state = MetadataState::new(true);
         let start = Instant::now();
