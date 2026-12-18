@@ -1152,6 +1152,16 @@ fn waiting_pasted_lines_for_a_user_who_renamed_are_not_sent_to_the_new_holder() 
 /// interval and the paste's timer is due while the rename still waits.
 #[test]
 fn a_backlogged_rename_is_handled_before_the_next_waiting_line_is_sent() {
+    backlogged_end_of_identity("NICK carol");
+}
+
+#[test]
+fn a_backlogged_quit_is_handled_before_the_next_waiting_line_is_sent() {
+    backlogged_end_of_identity("QUIT :bye");
+}
+
+/// Also when a command (here a message to `#control`) arrives meanwhile.
+fn backlogged_end_of_identity(ending: &'static str) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (burst_seen, wait_burst) = std_mpsc::channel::<()>();
@@ -1164,13 +1174,14 @@ fn a_backlogged_rename_is_handled_before_the_next_waiting_line_is_sent() {
         for n in 0..513 {
             flood.push_str(&format!(":x!u@h PRIVMSG #c :m{n}\r\n"));
         }
-        flood.push_str(":bob!u@h NICK carol\r\n:dave!u2@h2 NICK bob\r\n");
+        flood.push_str(&format!(":bob!u@h {ending}\r\n:dave!u2@h2 NICK bob\r\n"));
         reader.get_mut().write_all(flood.as_bytes()).unwrap();
         flood_sent.send(()).unwrap();
         let mut rest = Vec::new();
         while reader.read_until(b'\n', &mut rest).unwrap() > 0 {}
         let rest = String::from_utf8_lossy(&rest).into_owned();
-        assert!(!rest.contains("PRIVMSG"), "{rest:?}");
+        assert!(!rest.contains("PRIVMSG bob"), "{rest:?}");
+        assert!(rest.contains("PRIVMSG #control end"), "{rest:?}");
         first.len()
     });
     let mut connection = alive_check_connection(port);
@@ -1187,6 +1198,7 @@ fn a_backlogged_rename_is_handled_before_the_next_waiting_line_is_sent() {
     // Read no events while the flood and the renames pile up.
     wait_flood.recv_timeout(Duration::from_secs(5)).unwrap();
     thread::sleep(PACED_INTERVAL + Duration::from_millis(300));
+    connection.send_message("#control", "end", false).unwrap();
     wait_for_event(&mut connection, "the notice of dropped lines", |event| {
         matches!(
             event,

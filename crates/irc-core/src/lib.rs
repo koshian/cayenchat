@@ -61,7 +61,7 @@ use std::{
 
 use cayenchat_model::{ConversationId, Member, names::NameRule};
 use charsets::ChannelCharsets;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 /// Anything sent to these is hidden and keeps its characters; the line codec
 /// goes by the same list.
 pub use irc_proto::charsets::{is_credential_service, is_credential_target};
@@ -112,6 +112,8 @@ pub const MAX_SEND_LINES: usize = 100;
 /// seconds). Servers that count flood (IRCnet's ircd, ratbox, hybrid) cut the
 /// link when many lines arrive together; fakelag servers delay everything.
 const PACED_BURST: usize = 4;
+/// Server lines handled ahead of one due paste timer.
+const PACED_DRAIN_LINES: usize = 1024;
 #[cfg(not(test))]
 const PACED_INTERVAL: Duration = Duration::from_secs(2);
 /// Short in tests, which run against a real socket in real time.
@@ -3253,12 +3255,7 @@ async fn run_cancellable(
     };
 
     loop {
-        // Biased: a timer only runs once nothing else is ready. A line the
-        // server already sent (a NICK or QUIT ending the identity a waiting
-        // paste addresses) must be handled before the paste is written to
-        // the name's next holder; a random pick would let the timer win.
         tokio::select! {
-            biased;
             command = next_command(&mut commands, &worker.events.quit) => {
                 if worker.on_command(command, &mut link).await.is_break() {
                     break;
@@ -3327,7 +3324,7 @@ async fn run_cancellable(
             _ = tokio::time::sleep_until(until(worker.paced_deadline())),
                 if worker.paced_deadline().is_some() =>
             {
-                if worker.send_paced().await.is_break() {
+                if worker.on_paced_deadline(&mut link).await.is_break() {
                     break;
                 }
             }
@@ -3598,8 +3595,30 @@ impl Worker {
         if self.paced.is_empty() && now >= self.paced_ready {
             self.paced_burst = PACED_BURST;
         }
+        let waiting = !self.paced.is_empty();
         self.paced.extend(lines);
+        // Lines already waiting go out only from the timer, after the
+        // server's pending lines were handled (see `on_paced_deadline`).
+        if waiting {
+            return ControlFlow::Continue(());
+        }
         self.send_paced().await
+    }
+
+    /// The paste timer fired. A line the server already sent (a NICK or QUIT
+    /// ending the identity a waiting paste addresses) is handled before the
+    /// paste is written to the name's next holder. At most
+    /// [`PACED_DRAIN_LINES`] are taken per call; if more are ready, nothing
+    /// is sent now and the timer, still due, fires again, so other branches
+    /// of the loop get their turn in between.
+    async fn on_paced_deadline(&mut self, link: &mut Link) -> Flow {
+        for _ in 0..PACED_DRAIN_LINES {
+            let Some(incoming) = link.next().now_or_never() else {
+                return self.send_paced().await;
+            };
+            self.on_incoming(incoming).await?;
+        }
+        ControlFlow::Continue(())
     }
 
     /// Sends the waiting lines that are due: the burst at once, then one
