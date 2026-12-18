@@ -1634,9 +1634,9 @@ impl X11Client {
         handler.window = key.event;
         // A key release must not replace the destination of the press.
         let prepared = if matches!(event, Event::KeyPress(_)) {
-            // A modifier alone never begins a composition.
-            let keycode = (!state.xkb.key_get_one_sym(key.detail.into()).is_modifier_key())
-                .then_some(key.detail);
+            let keysym = state.xkb.key_get_one_sym(key.detail.into());
+            let modifiers = modifiers_from_state(key.state);
+            let keycode = key_may_start_text(keysym, modifiers).then_some(key.detail);
             handler.prepare_key(&mut ximc, target.as_ref(), keycode)
         } else {
             Ok(())
@@ -1784,6 +1784,16 @@ impl X11Client {
             }
         }
     }
+}
+
+fn key_may_start_text(keysym: xkbc::Keysym, modifiers: gpui::Modifiers) -> bool {
+    !modifiers.control
+        && !modifiers.alt
+        && !modifiers.platform
+        && !modifiers.function
+        && (char::from_u32(xkbc::keysym_to_utf32(keysym))
+            .is_some_and(|character| !character.is_control())
+            || matches!(keysym.raw(), 0xfe50..=0xfe6f | 0xfe80..=0xfe8c | 0xfe90..=0xfe93))
 }
 
 impl X11Client {
@@ -3088,6 +3098,32 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_text_keys_claim_an_xim_edit_origin() {
+        use xkbc::keysyms;
+
+        let no_modifiers = gpui::Modifiers::default();
+        assert!(key_may_start_text(keysyms::KEY_a.into(), no_modifiers));
+        assert!(key_may_start_text(keysyms::KEY_dead_acute.into(), no_modifiers));
+        assert!(key_may_start_text(
+            keysyms::KEY_A.into(),
+            gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            }
+        ));
+        assert!(!key_may_start_text(keysyms::KEY_Return.into(), no_modifiers));
+        assert!(!key_may_start_text(keysyms::KEY_Shift_L.into(), no_modifiers));
+        assert!(!key_may_start_text(keysyms::KEY_Zenkaku_Hankaku.into(), no_modifiers));
+        assert!(!key_may_start_text(
+            keysyms::KEY_a.into(),
+            gpui::Modifiers {
+                control: true,
+                ..Default::default()
+            }
+        ));
+    }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {
         test_keymap_with_variant(layouts, "")

@@ -289,14 +289,20 @@ impl<T: Clone> Delivery<T> {
         self.preedit_feedbacks.clear();
     }
 
-    /// A key is forwarded. `keycode` is `None` for a modifier, which never
-    /// begins a composition.
+    /// A key is forwarded. `keycode` is present only when the key can start
+    /// text; modifiers and mode switches do not claim an edit origin.
     fn note_key(&mut self, keycode: Option<u8>, target: Option<&T>) {
+        if keycode.is_some() && self.ended {
+            // A completed composition's commit may follow PreeditDone. Keep
+            // its origin until either that commit arrives or new text input
+            // begins, which gives the next composition its own selection.
+            self.origin = None;
+            self.ended = false;
+        }
         if self.origin.is_none()
             && let (Some(keycode), Some(target)) = (keycode, target)
         {
             self.origin = Some((keycode, target.clone()));
-            self.ended = false;
         }
         self.target = target.cloned();
     }
@@ -1410,17 +1416,36 @@ mod tests {
 
     #[test]
     fn a_cancelled_composition_does_not_reach_the_next_one() {
-        // `a` (1), Esc, the selection moves, `i` and Enter (2).
+        // `a` (1), PreeditDone for Escape, then `i` (2) and Enter after the
+        // selection moves. The next composition must claim the new origin.
         let mut d = Delivery::<u32>::default();
         typed(&mut d, Some(38), 1);
-        typed(&mut d, Some(9), 2);
+        d.composition_ended(); // Escape's PreeditDone
         typed(&mut d, Some(31), 2);
         typed(&mut d, Some(36), 2);
-        assert_eq!(d.preedit_target(), Some(1)); // あ
-        d.composition_ended(); // Esc
+        assert_eq!(d.preedit_target(), Some(2));
         d.composition_started(); // い
         assert_eq!(d.preedit_target(), Some(2));
         assert_eq!(d.commit_target(), Some(2));
+    }
+
+    #[test]
+    fn mode_switch_does_not_claim_the_next_text_selection() {
+        let mut d = Delivery::<u32>::default();
+        typed(&mut d, None, 1); // Zenkaku/Hankaku
+        typed(&mut d, Some(38), 2); // a, after the mode switch
+        assert_eq!(d.preedit_target(), Some(2));
+        assert_eq!(d.commit_target(), Some(2));
+    }
+
+    #[test]
+    fn commit_after_preedit_done_keeps_its_origin_until_new_text_starts() {
+        let mut d = Delivery::<u32>::default();
+        typed(&mut d, Some(38), 1);
+        d.composition_ended();
+        assert_eq!(d.commit_target(), Some(1));
+        typed(&mut d, Some(31), 2);
+        assert_eq!(d.preedit_target(), Some(2));
     }
 
     #[test]
