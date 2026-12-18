@@ -508,6 +508,12 @@ impl AppState {
             return Vec::new();
         }
         let selected_here = self.selected_network().map(|selected| selected.id) == Some(network);
+        let previous_names: HashMap<_, _> = self
+            .conversations
+            .iter()
+            .filter(|conversation| conversation.network == network)
+            .map(|conversation| (conversation.id, conversation.name.clone()))
+            .collect();
         let removed = self.remove_conversations(network);
         self.server_messages.remove(&network);
         self.system_messages.retain(|(owner, _)| *owner != network);
@@ -518,7 +524,11 @@ impl AppState {
         let mut first = None;
         for (channel, id) in channels {
             let id = match id {
-                Some(id) => self.ensure_channel_with_id(network, &channel, id),
+                Some(id) => self.ensure_channel_with_id(
+                    network,
+                    previous_names.get(&id).map_or(&channel, String::as_str),
+                    id,
+                ),
                 None => self.ensure_configured_channel(network, &channel),
             };
             first = first.or(id);
@@ -1721,6 +1731,20 @@ impl AppState {
     ) {
         if self.ensure_channel(network, name).is_some() {
             self.append_channel_alert_at(network, name, text, meta);
+        }
+    }
+
+    /// Appends a refused-join alert to the channel ID resolved by the IRC
+    /// adapter, creating no row and performing no name lookup.
+    pub fn append_requested_join_alert_for(
+        &mut self,
+        network: NetworkId,
+        id: ConversationId,
+        text: String,
+        meta: MessageMeta,
+    ) {
+        if self.channel_is(network, id) {
+            self.append_to_conversation(id, new_message(String::new(), text, Line::Alert, meta));
         }
     }
 

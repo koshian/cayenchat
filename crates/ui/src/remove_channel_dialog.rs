@@ -160,7 +160,7 @@ impl ChatWindow {
             && !parting
             && self.registered_connection(network).is_ok()
         {
-            result = self.send_part(network, &channel, None);
+            result = self.send_part_for(network, id, None);
         }
         if result.is_ok() && drop_auto_join {
             result = self.remove_auto_join_channel(&profile_id, &channel, mapping, window, cx);

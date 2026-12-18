@@ -103,7 +103,11 @@ impl TreeData {
         let channel = |id: ConversationId, grouped: bool| {
             let conversation = conversations.get(&id)?;
             Some(RowLook::Channel {
-                name: conversation.name.clone(),
+                name: chat.channel_tree_name(
+                    conversation.network,
+                    conversation.id,
+                    &conversation.name,
+                ),
                 network: conversation.network,
                 private: conversation.is_private(),
                 // Channels of one name on several servers are told apart by

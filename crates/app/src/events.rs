@@ -599,6 +599,7 @@ impl AppState {
         &mut self,
         network: NetworkId,
         activity_id: Option<ConversationId>,
+        resolved_by_adapter: bool,
         activity: (String, String, ActivityLevel, MessageMeta, Vec<ActivityLog>),
         effects: &mut Vec<Effect>,
     ) {
@@ -618,7 +619,13 @@ impl AppState {
         }
         let requested = level == ActivityLevel::JoinFailed && self.join_refused(network, &channel);
         if requested {
-            self.append_requested_join_alert_at(network, &channel, text, meta);
+            if let Some(id) = activity_id.filter(|id| self.channel_is(network, *id)) {
+                self.append_requested_join_alert_for(network, id, text, meta);
+            } else if !resolved_by_adapter {
+                self.append_requested_join_alert_at(network, &channel, text, meta);
+            } else {
+                self.append_server_message_at(network, text, meta);
+            }
         } else if level == ActivityLevel::Note {
             if let Some(id) = activity_id {
                 self.append_to_conversation(
@@ -812,6 +819,7 @@ impl AppState {
                     ) => self.channel_activity_for(
                         network,
                         id,
+                        true,
                         (channel, text, level, meta, log),
                         &mut effects,
                     ),
@@ -955,6 +963,7 @@ impl AppState {
                 self.channel_activity_for(
                     network,
                     activity_id,
+                    false,
                     (channel, text, level, meta, log),
                     &mut effects,
                 );

@@ -29,7 +29,12 @@ pub(crate) struct ConversationIds {
     joined_names: HashMap<(NetworkId, ConversationId), String>,
     /// The most recent joined name, kept after we leave.
     last_joined: HashMap<(NetworkId, ConversationId), String>,
-    configured: HashMap<(NetworkId, String), ConversationId>,
+    /// Networks whose server has sent an explicit comparison rule.
+    known_rules: HashSet<NetworkId>,
+    /// A departure and its immediately following activity (the IRC core emits
+    /// these as a pair for a self KICK). Kept by channel spelling for this
+    /// network so resolving the activity cannot select a different join.
+    departed_activity: HashMap<(NetworkId, String), ConversationId>,
     peers: HashMap<(NetworkId, String), Vec<ConversationId>>,
     /// The current, unfolded peer name for every routable private ID. The
     /// folded lookup is rebuilt from this source when CASEMAPPING changes.
@@ -67,7 +72,8 @@ impl ConversationIds {
             channel_names: HashMap::new(),
             joined_names: HashMap::new(),
             last_joined: HashMap::new(),
-            configured: HashMap::new(),
+            known_rules: HashSet::new(),
+            departed_activity: HashMap::new(),
             peers: HashMap::new(),
             peer_names: HashMap::new(),
             pending_history: HashMap::new(),
@@ -83,7 +89,8 @@ impl ConversationIds {
             channel_names: HashMap::new(),
             joined_names: HashMap::new(),
             last_joined: HashMap::new(),
-            configured: HashMap::new(),
+            known_rules: HashSet::new(),
+            departed_activity: HashMap::new(),
             peers: HashMap::new(),
             peer_names: HashMap::new(),
             pending_history: HashMap::new(),
@@ -106,10 +113,6 @@ impl ConversationIds {
                     ids.channel_names.insert(
                         (conversation.network, conversation.id),
                         conversation.name.clone(),
-                    );
-                    ids.configured.insert(
-                        (conversation.network, conversation.name.clone()),
-                        conversation.id,
                     );
                 }
                 ConversationKind::Private { peer_key } => {
@@ -140,18 +143,20 @@ impl ConversationIds {
         name: &str,
         rule: cayenchat_model::names::NameRule,
     ) -> ConversationId {
-        let exact = (network, name.to_owned());
-        if let Some(id) = self.configured.get(&exact) {
+        if let Some(((_, id), _)) = self
+            .channel_names
+            .iter()
+            .find(|((owner, _), held)| *owner == network && held.as_str() == name)
+        {
             return *id;
         }
         let id = ConversationId(self.next);
         self.next = self.next.saturating_add(1);
-        self.configured.insert(exact, id);
+        self.channel_names.insert((network, id), name.to_owned());
         self.channels
             .entry((network, rule.fold(name)))
             .or_default()
             .push(id);
-        self.channel_names.insert((network, id), name.to_owned());
         id
     }
 
@@ -204,6 +209,26 @@ impl ConversationIds {
             .id()
     }
 
+    /// The server name currently attached to a joined channel ID.
+    pub(crate) fn joined_name(&self, network: NetworkId, id: ConversationId) -> Option<&str> {
+        self.joined_names.get(&(network, id)).map(String::as_str)
+    }
+
+    /// Resolves a user operation that targets an existing channel ID. A
+    /// registered/display spelling is not a valid send target once a JOIN
+    /// confirmed a different spelling.
+    pub(crate) fn send_channel_name(&self, network: NetworkId, id: ConversationId) -> Option<&str> {
+        self.joined_name(network, id)
+    }
+
+    /// The spelling used to resume a channel's history on this connection.
+    pub(crate) fn resume_name(&self, network: NetworkId, id: ConversationId) -> Option<&str> {
+        self.last_joined
+            .get(&(network, id))
+            .or_else(|| self.channel_names.get(&(network, id)))
+            .map(String::as_str)
+    }
+
     /// The channel a message or a send to `name` belongs to: one we are in
     /// first, and only when there is none, one we are not in.
     fn message_pick(&self, state: &AppState, network: NetworkId, name: &str) -> Pick {
@@ -224,25 +249,13 @@ impl ConversationIds {
     }
 
     /// Rebuilds the folded lookup of `network` from the spellings kept.
-    fn rebuild_channels(&mut self, state: &AppState, network: NetworkId, rule: NameRule) {
-        for conversation in state.conversations() {
-            if conversation.network == network && conversation.kind == ConversationKind::Channel {
-                self.channel_names
-                    .insert((network, conversation.id), conversation.name.clone());
-            }
-        }
-        for ((owner, name), id) in &self.configured {
-            if *owner == network {
-                self.channel_names.insert((network, *id), name.clone());
-            }
-        }
-        let mut ids: Vec<_> = self
+    fn rebuild_channels(&mut self, network: NetworkId, rule: NameRule) {
+        let ids: Vec<_> = self
             .channel_names
             .keys()
             .filter(|(owner, _)| *owner == network)
             .map(|(_, id)| *id)
             .collect();
-        ids.sort_by_key(|id| id.0);
         self.channels.retain(|(owner, _), _| *owner != network);
         for id in ids {
             if let Some(name) = self.match_name(network, id) {
@@ -291,7 +304,7 @@ impl ConversationIds {
             .or_insert_with(|| name.to_owned());
         self.joined_names.insert((network, id), name.to_owned());
         self.last_joined.insert((network, id), name.to_owned());
-        self.rebuild_channels(state, network, state.name_rule(network));
+        self.rebuild_channels(network, state.name_rule(network));
         Some(id)
     }
 
@@ -313,7 +326,7 @@ impl ConversationIds {
             self.channel_names.entry((network, id))
         {
             entry.insert(name.to_owned());
-            self.rebuild_channels(state, network, state.name_rule(network));
+            self.rebuild_channels(network, state.name_rule(network));
         }
         Some(id)
     }
@@ -321,7 +334,7 @@ impl ConversationIds {
     /// Ends our membership of `id`; its last joined name stays.
     fn leave_channel(&mut self, state: &AppState, network: NetworkId, id: ConversationId) {
         if self.joined_names.remove(&(network, id)).is_some() {
-            self.rebuild_channels(state, network, state.name_rule(network));
+            self.rebuild_channels(network, state.name_rule(network));
         }
     }
 
@@ -331,49 +344,76 @@ impl ConversationIds {
         network: NetworkId,
         channels: Vec<String>,
     ) -> Vec<(String, Option<ConversationId>)> {
-        channels
-            .into_iter()
-            .map(|name| {
-                let exact = (network, name.clone());
-                let id = self
-                    .configured
-                    .get(&exact)
-                    .copied()
-                    .or_else(|| {
-                        state.conversations().iter().find_map(|conversation| {
-                            (conversation.network == network
-                                && conversation.kind == ConversationKind::Channel
-                                && conversation.name == name)
-                                .then_some(conversation.id)
-                        })
-                    })
-                    .unwrap_or_else(|| self.allocate(state));
-                self.configured.insert(exact, id);
-                self.channel_names.insert((network, id), name.clone());
+        let mut result = Vec::with_capacity(channels.len());
+        for name in channels {
+            let rule = state.name_rule(network);
+            let candidates: Vec<_> = self
+                .channel_names
+                .iter()
+                .filter(|((owner, _), _)| *owner == network)
+                .map(|((owner, id), held)| (*id, self.match_name(*owner, *id).unwrap_or(held)))
+                .collect();
+            let exact: Vec<_> = candidates
+                .iter()
+                .filter_map(|(id, held)| (*held == name).then_some(*id))
+                .collect();
+            let id = if exact.len() == 1 {
+                exact.first().copied()
+            } else if exact.is_empty() && !self.known_rules.contains(&network) {
+                if candidates.iter().any(|(_, held)| held == &name) {
+                    None
+                } else {
+                    let id = self.allocate(state);
+                    self.channel_names.insert((network, id), name.clone());
+                    Some(id)
+                }
+            } else if exact.is_empty() {
+                let folded_name = rule.fold(&name);
+                let folded: Vec<_> = candidates
+                    .iter()
+                    .filter_map(|(id, held)| (rule.fold(held) == folded_name).then_some(*id))
+                    .collect();
+                if folded.len() == 1 {
+                    folded.first().copied()
+                } else if folded.is_empty() {
+                    let id = self.allocate(state);
+                    self.channel_names.insert((network, id), name.clone());
+                    Some(id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(id) = id
+                && !self.channels.values().any(|ids| ids.contains(&id))
+            {
                 let key = state
                     .name_rule(network)
                     .fold(self.match_name(network, id).unwrap_or(&name));
-                let ids = self.channels.entry((network, key)).or_default();
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-                (name, Some(id))
-            })
-            .collect()
+                self.channels.entry((network, key)).or_default().push(id);
+            }
+            result.push((name, id));
+        }
+        result
     }
 
     fn peer_id(&self, state: &AppState, network: NetworkId, name: &str) -> Option<ConversationId> {
         let key = state.name_rule(network).fold(name);
         let candidates = self.peers.get(&(network, key))?;
-        candidates
+        let exact: Vec<_> = candidates
             .iter()
             .copied()
-            .find(|id| {
+            .filter(|id| {
                 self.peer_names
                     .get(&(network, *id))
                     .is_some_and(|peer| peer == name)
             })
-            .or_else(|| candidates.iter().copied().min_by_key(|id| id.0))
+            .collect();
+        if exact.len() == 1 {
+            return exact.first().copied();
+        }
+        (candidates.len() == 1).then(|| candidates[0])
     }
 
     pub(crate) fn peer_name(&self, network: NetworkId, id: ConversationId) -> Option<&str> {
@@ -579,7 +619,7 @@ impl ConversationIds {
         self.channel_names.retain(|(_, id), _| !forget(id));
         self.joined_names.retain(|(_, id), _| !forget(id));
         self.last_joined.retain(|(_, id), _| !forget(id));
-        self.configured.retain(|_, id| !forget(id));
+        self.departed_activity.retain(|_, id| !forget(id));
         self.peers.retain(|_, ids| {
             ids.retain(|id| !forget(id));
             !ids.is_empty()
@@ -595,7 +635,7 @@ impl ConversationIds {
         network: NetworkId,
         rule: cayenchat_model::names::NameRule,
     ) {
-        self.rebuild_channels(state, network, rule);
+        self.rebuild_channels(network, rule);
         let peers: Vec<_> = self
             .peer_names
             .iter()
@@ -677,12 +717,18 @@ impl ConversationIds {
     ) -> Option<Option<ConversationId>> {
         let mut routed = None;
         match event {
+            app::Event::NameRule(_) | app::Event::SigningIn { .. } => {
+                self.known_rules.insert(network);
+            }
             app::Event::SessionEnded => {
+                self.known_rules.remove(&network);
                 self.pending_history.remove(&network);
+                self.departed_activity
+                    .retain(|(owner, _), _| *owner != network);
                 // The connection's memberships end with it; where we were
                 // stays as the name to rejoin by.
                 self.joined_names.retain(|(owner, _), _| *owner != network);
-                self.rebuild_channels(state, network, state.name_rule(network));
+                self.rebuild_channels(network, state.name_rule(network));
             }
             app::Event::Joined { channel: name, .. } => {
                 routed = self.join_channel(state, network, name);
@@ -692,6 +738,9 @@ impl ConversationIds {
                 routed = self.joined_channel(state, network, name);
                 if let Some(id) = routed {
                     self.leave_channel(state, network, id);
+                    if matches!(event, app::Event::Parted { .. }) {
+                        self.departed_activity.insert((network, name.clone()), id);
+                    }
                 }
             }
             app::Event::ChannelModes { channel: name, .. }
@@ -705,20 +754,25 @@ impl ConversationIds {
             }
             app::Event::ChannelMessage { channel: name, .. }
             | app::Event::ChannelActivity { channel: name, .. } => {
-                routed = match self.message_pick(state, network, name) {
-                    Pick::Missing
-                        if matches!(
-                            event,
-                            app::Event::ChannelActivity {
-                                level: ActivityLevel::JoinFailed,
-                                ..
-                            }
-                        ) && state.join_expected(network, name) =>
-                    {
-                        self.registered_channel(state, network, name)
-                    }
-                    pick => pick.id(),
-                };
+                if matches!(event, app::Event::ChannelActivity { .. }) {
+                    routed = self.departed_activity.remove(&(network, name.clone()));
+                }
+                if routed.is_none() {
+                    routed = match self.message_pick(state, network, name) {
+                        Pick::Missing
+                            if matches!(
+                                event,
+                                app::Event::ChannelActivity {
+                                    level: ActivityLevel::JoinFailed,
+                                    ..
+                                }
+                            ) && state.join_expected(network, name) =>
+                        {
+                            self.registered_channel(state, network, name)
+                        }
+                        pick => pick.id(),
+                    };
+                }
             }
             app::Event::PrivateMessage(message) if !message.kind.is_notice() => {
                 self.peer(state, network, &message.sender);
@@ -2226,6 +2280,58 @@ mod conversation_id_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn settings_reload_matches_held_join_names_and_keeps_unmapped_ids() {
+        let network = NetworkId(131);
+        let mut state = AppState::with_networks(vec![NetworkConfig {
+            id: network,
+            name: "reload-mapping".into(),
+            channels: Vec::new(),
+            name_rule: rfc1459(),
+        }]);
+        let mut ids = ConversationIds::empty();
+        let configured = ids.configured_channels(&state, network, vec!["#room[".into()]);
+        let original = configured[0].1.unwrap();
+        state.reset_network_with_ids(network, configured);
+        dispatch(&mut ids, &mut state, network, join("#room{"));
+        state.set_name_rule(network, NameRule::ascii_caseless(&[]));
+        ids.reindex(&state, network, NameRule::ascii_caseless(&[]));
+        ids.known_rules.insert(network);
+        dispatch(&mut ids, &mut state, network, join("#room["));
+        let square = ids.joined_channel(&state, network, "#room[").unwrap();
+        assert_ne!(square, original);
+
+        let reloaded =
+            ids.configured_channels(&state, network, vec!["#room{".into(), "#room[".into()]);
+        assert_eq!(reloaded[0].1, Some(original));
+        assert_eq!(reloaded[1].1, Some(square));
+
+        state.set_name_rule(network, rfc1459());
+        ids.reindex(&state, network, rfc1459());
+        let ambiguous = ids.configured_channels(&state, network, vec!["#ROOM{".into()]);
+        assert_eq!(ambiguous[0].1, None);
+        assert!(state.conversation(original).is_some());
+        assert!(state.conversation(square).is_some());
+    }
+
+    #[::core::prelude::v1::test]
+    fn selected_channel_send_name_comes_from_its_joined_id() {
+        let network = NetworkId(132);
+        let mut state = AppState::with_networks(vec![NetworkConfig {
+            id: network,
+            name: "send-name".into(),
+            channels: Vec::new(),
+            name_rule: rfc1459(),
+        }]);
+        let mut ids = ConversationIds::empty();
+        let configured = ids.configured_channels(&state, network, vec!["#room[".into()]);
+        let id = configured[0].1.unwrap();
+        state.reset_network_with_ids(network, configured);
+        dispatch(&mut ids, &mut state, network, join("#room{"));
+        assert_eq!(ids.send_channel_name(network, id), Some("#room{"));
+        assert_eq!(ids.resume_name(network, id), Some("#room{"));
+    }
+
+    #[::core::prelude::v1::test]
     fn adapter_renames_and_delivers_dm_to_the_same_id_on_both_subscribers() {
         let network = NetworkId(14);
         let config = NetworkConfig {
@@ -2526,6 +2632,7 @@ mod conversation_id_tests {
         for subscriber in [&desktop, &second] {
             assert!(subscriber.is_active_channel(curly));
             assert!(!subscriber.is_active_channel(square));
+            assert_eq!(subscriber.conversation(curly).unwrap().name, "#room{");
             assert_eq!(
                 subscriber.conversation(curly).unwrap().messages[0].text,
                 "sent on curly"
@@ -3376,6 +3483,7 @@ mod conversation_id_tests {
     fn set_rule(pair: &mut Pair, rule: NameRule) {
         pair.state.set_name_rule(pair.network, rule);
         pair.ids.reindex(&pair.state, pair.network, rule);
+        pair.ids.known_rules.insert(pair.network);
     }
 
     #[::core::prelude::v1::test]
@@ -3595,6 +3703,74 @@ mod conversation_id_tests {
         assert!(effects.is_empty());
         assert_eq!(p.state.conversation(p.curly).unwrap().messages.len(), 1);
         assert!(p.state.conversation(p.square).unwrap().messages.is_empty());
+
+        let mut refused = pair(NetworkId(45));
+        let network = refused.network;
+        set_rule(&mut refused, rfc1459());
+        refused.state.expect_join(network, "#room{");
+        dispatch(
+            &mut refused.ids,
+            &mut refused.state,
+            network,
+            app::Event::ChannelActivity {
+                channel: "#room{".into(),
+                text: "join refused".into(),
+                level: ActivityLevel::JoinFailed,
+                meta: cayenchat_app::MessageMeta::live(),
+                log: Vec::new(),
+            },
+        );
+        assert_eq!(
+            refused
+                .state
+                .conversation(refused.curly)
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
+        assert!(
+            refused
+                .state
+                .conversation(refused.square)
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn self_kick_activity_uses_the_id_resolved_before_membership_ended() {
+        let mut p = pair(NetworkId(441));
+        let network = p.network;
+        dispatch(&mut p.ids, &mut p.state, network, join("#room["));
+        dispatch(&mut p.ids, &mut p.state, network, join("#room{"));
+        set_rule(&mut p, rfc1459());
+        dispatch(
+            &mut p.ids,
+            &mut p.state,
+            network,
+            app::Event::Parted {
+                channel: "#room[".into(),
+                line: "kicked from #room[".into(),
+            },
+        );
+        dispatch(
+            &mut p.ids,
+            &mut p.state,
+            network,
+            app::Event::ChannelActivity {
+                channel: "#room[".into(),
+                text: "me was kicked".into(),
+                level: ActivityLevel::Alert,
+                meta: cayenchat_app::MessageMeta::live(),
+                log: Vec::new(),
+            },
+        );
+        assert!(!p.state.is_active_channel(p.square));
+        assert!(p.state.is_active_channel(p.curly));
+        assert_eq!(p.state.conversation(p.square).unwrap().messages.len(), 1);
+        assert!(p.state.conversation(p.curly).unwrap().messages.is_empty());
     }
     #[::core::prelude::v1::test]
     fn the_last_joined_name_is_what_a_rejoin_matches() {

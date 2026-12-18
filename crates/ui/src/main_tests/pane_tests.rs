@@ -358,6 +358,7 @@ fn the_logs_redraw_for_their_lines_and_not_for_the_member_menu(cx: &mut TestAppC
         let menu = crate::member_list::MemberMenu {
             position: row(1),
             network: NetworkId(1),
+            conversation: chat.state.channel_id(NetworkId(1), "#a").unwrap(),
             nickname: "alice".into(),
             channel: "#a".into(),
             private: false,

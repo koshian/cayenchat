@@ -333,7 +333,9 @@ impl ChatWindow {
                 .peer_name(network, id)
                 .map(str::to_owned)
         } else {
-            Some(conversation.name.clone())
+            self.conversation_ids
+                .send_channel_name(network, id)
+                .map(str::to_owned)
         };
         let Some(name) = name else {
             if let Some(prompt) = self.paste_prompt.as_mut() {

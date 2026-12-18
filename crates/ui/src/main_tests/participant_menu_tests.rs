@@ -36,6 +36,7 @@ fn right_click_on_self_closes_the_peer_menu(cx: &mut TestAppContext) {
         let peer = MemberMenu {
             position: point(px(0.), px(0.)),
             network,
+            conversation: chat.state.channel_id(network, "#a").unwrap(),
             nickname: "bob".into(),
             channel: "bob".into(),
             private: true,
@@ -64,6 +65,7 @@ fn ctcp_submenu_opens_and_closes_without_closing_the_menu(cx: &mut TestAppContex
         let channel = MemberMenu {
             position: point(px(0.), px(0.)),
             network: NetworkId(1),
+            conversation: chat.state.channel_id(NetworkId(1), "#a").unwrap(),
             nickname: "bob".into(),
             channel: "#a".into(),
             private: false,

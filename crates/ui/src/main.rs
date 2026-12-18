@@ -2085,6 +2085,18 @@ impl ChatWindow {
             )
     }
 
+    pub(crate) fn channel_tree_name(
+        &self,
+        network: NetworkId,
+        id: ConversationId,
+        registered_name: &str,
+    ) -> String {
+        self.conversation_ids
+            .joined_name(network, id)
+            .unwrap_or(registered_name)
+            .to_owned()
+    }
+
     /// Our current nickname on `network`.
     fn own_nickname(&self, network: NetworkId) -> Option<&str> {
         self.state.own_nickname(network)
@@ -2846,8 +2858,31 @@ impl ChatWindow {
             network,
             config.channels.clone(),
         );
-        let kept: Vec<_> = channels.iter().filter_map(|(_, id)| *id).collect();
-        let removed = self.state.reset_network_with_ids(network, channels);
+        let configured_ids: Vec<_> = channels.iter().filter_map(|(_, id)| *id).collect();
+        let existing: Vec<_> = self
+            .state
+            .conversations()
+            .iter()
+            .filter(|conversation| conversation.network == network && !conversation.is_private())
+            .map(|conversation| (conversation.name.clone(), conversation.id))
+            .collect();
+        let mut kept = configured_ids.clone();
+        kept.extend(
+            existing
+                .iter()
+                .filter_map(|(_, id)| (!configured_ids.contains(id)).then_some(*id)),
+        );
+        let mut reset_channels: Vec<_> = channels
+            .into_iter()
+            .filter_map(|(name, id)| id.map(|id| (name, Some(id))))
+            .collect();
+        reset_channels.extend(
+            existing
+                .into_iter()
+                .filter(|(_, id)| !configured_ids.contains(id))
+                .map(|(name, id)| (name, Some(id))),
+        );
+        let removed = self.state.reset_network_with_ids(network, reset_channels);
         self.conversation_ids.forget_except(&removed, &kept);
         self.forget_conversation_views(&removed, cx);
         self.channel_log.update(cx, |log, _| {
@@ -3330,7 +3365,11 @@ impl ChatWindow {
             .history_resume(network)
             .into_iter()
             .map(|resume| HistoryResume {
-                channel: resume.name,
+                channel: self
+                    .conversation_ids
+                    .resume_name(network, resume.conversation)
+                    .unwrap_or(&resume.name)
+                    .to_owned(),
                 after: MessageReference {
                     msgid: resume.native_id.map(|id| id.as_str().to_owned()),
                     time: resume.timestamp.map(Timestamp::to_system_time),
@@ -3853,25 +3892,38 @@ impl ChatWindow {
         let Some(menu) = self.channel_menu.take() else {
             return;
         };
-        self.join_or_part(menu.network, &menu.channel, join, cx);
+        if join {
+            let result = self.join_channel_id(menu.network, menu.conversation, cx);
+            self.report_sent(menu.network, result, cx);
+            cx.notify();
+        } else {
+            let result = self.part_channel_id(menu.network, menu.conversation);
+            self.report_sent(menu.network, result, cx);
+            cx.notify();
+        }
     }
 
-    /// Joins or parts `channel`, showing why it could not be done.
-    fn join_or_part(
+    fn part_channel_id(&self, network: NetworkId, id: ConversationId) -> Result<(), String> {
+        let name = self
+            .conversation_ids
+            .send_channel_name(network, id)
+            .ok_or_else(|| self.i18n.text(Key::WaitJoin))?;
+        let connection = self.registered_connection(network)?;
+        connection.send_command(&format!("/part {name}"), None)
+    }
+
+    fn join_channel_id(
         &mut self,
         network: NetworkId,
-        channel: &str,
-        join: bool,
+        id: ConversationId,
         cx: &mut Context<Self>,
-    ) {
-        let result = if join {
-            self.join_channel(network, channel, cx)
-        } else {
-            self.registered_connection(network)
-                .and_then(|connection| connection.send_command(&format!("/part {channel}"), None))
-        };
-        self.report_sent(network, result, cx);
-        cx.notify();
+    ) -> Result<(), String> {
+        let channel = self
+            .conversation_ids
+            .resume_name(network, id)
+            .ok_or_else(|| self.i18n.text(Key::SelectChannel))?
+            .to_owned();
+        self.join_channel(network, &channel, cx)
     }
 
     /// What the toolbar's buttons can do now. Computed when the chat state
@@ -3909,12 +3961,16 @@ impl ChatWindow {
         let Some(channel) = self.state.selected_channel().filter(|c| !c.is_private()) else {
             return;
         };
-        let (network, name, join) = (
-            channel.network,
-            channel.name.clone(),
-            !self.state.is_active_channel(channel.id),
-        );
-        self.join_or_part(network, &name, join, cx);
+        let (network, join) = (channel.network, !self.state.is_active_channel(channel.id));
+        if join {
+            let result = self.join_channel_id(network, channel.id, cx);
+            self.report_sent(network, result, cx);
+            cx.notify();
+        } else {
+            let result = self.part_channel_id(network, channel.id);
+            self.report_sent(network, result, cx);
+            cx.notify();
+        }
     }
 
     fn toolbar_whois(&mut self, cx: &mut Context<Self>) {
@@ -4934,7 +4990,14 @@ impl ChatWindow {
         let Some(conversation) = self.state.conversation(id) else {
             return;
         };
-        let (network, channel) = (conversation.network, conversation.name.clone());
+        let network = conversation.network;
+        let Some(channel) = self
+            .conversation_ids
+            .resume_name(network, id)
+            .map(str::to_owned)
+        else {
+            return;
+        };
         let Some(connection) = self.sessions.get(&network).and_then(|s| s.irc.as_ref()) else {
             return;
         };
@@ -5523,6 +5586,13 @@ impl ChatWindow {
                     .peer_name(channel.network, channel.id)
                     .map(str::to_owned)
             });
+        let channel_target = selected
+            .filter(|channel| !channel.is_private())
+            .and_then(|channel| {
+                self.conversation_ids
+                    .send_channel_name(channel.network, channel.id)
+                    .map(str::to_owned)
+            });
         let network = self.selected_network_id();
         let connection = network
             .and_then(|network| self.sessions.get(&network))
@@ -5562,12 +5632,8 @@ impl ChatWindow {
                 if implicit_peer_target {
                     Err(self.i18n.text(Key::SelectChannel))
                 } else {
-                    connection.send_command(
-                        text,
-                        private_peer
-                            .as_deref()
-                            .or_else(|| selected.map(|channel| channel.name.as_str())),
-                    )
+                    connection
+                        .send_command(text, private_peer.as_deref().or(channel_target.as_deref()))
                 }
             } else if selected.is_some_and(|channel| channel.is_private()) {
                 match private_peer.as_deref() {
@@ -5580,12 +5646,12 @@ impl ChatWindow {
                     .dispatch(Command::SendText { text, notice })
                     .pop()
                 {
-                    Some(CommandEffect::SendMessage {
-                        target,
-                        text,
-                        notice,
-                        ..
-                    }) => connection.send_message(&target, &text, notice),
+                    Some(CommandEffect::SendMessage { text, notice, .. }) => {
+                        channel_target.as_deref().map_or_else(
+                            || Err(self.i18n.text(Key::WaitJoin)),
+                            |target| connection.send_message(target, &text, notice),
+                        )
+                    }
                     Some(CommandEffect::Refused(Refusal::NotJoined)) => {
                         Err(self.i18n.text(Key::WaitJoin))
                     }
