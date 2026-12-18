@@ -9693,10 +9693,12 @@ fn part_after_late_casemapping_keeps_the_remaining_channel_roster_live() {
     assert!(feed(":me!u@h PART #room{", &isupport).is_empty());
     assert_eq!(
         feed(":alice!u@h PART #room[", &isupport),
-        [Event::Roster(crate::RosterEvent::MemberLeft {
-            channel: "#room[".into(),
-            nickname: "alice".into(),
-        })]
+        [(
+            "#room[".to_owned(),
+            MemberChange::Left {
+                nickname: "alice".into()
+            }
+        )]
     );
     assert!(!roster.presence.in_channel("#room[", "alice"));
     assert!(!roster.presence.in_channel("#room[", "bob"));
@@ -9729,10 +9731,12 @@ fn parting_either_rekeyed_channel_keeps_only_the_other_membership() {
         let message: IrcMessage = peer_part.parse().unwrap();
         assert_eq!(
             roster.apply(&message, &isupport, |nickname| nickname == "me"),
-            [Event::Roster(crate::RosterEvent::MemberLeft {
-                channel: stay.to_owned(),
-                nickname: survivor.to_owned(),
-            })]
+            [(
+                stay.to_owned(),
+                MemberChange::Left {
+                    nickname: survivor.to_owned()
+                }
+            )]
         );
         assert!(!roster.presence.in_channel(stay, survivor));
         assert!(!roster.presence.shares(member, None));
@@ -9747,7 +9751,9 @@ fn names_after_rekey_updates_the_joined_spelling_without_adding_an_alias() {
     roster.rekey(isupport.casemapping);
     let mut feed = |line: &str| {
         let message: IrcMessage = line.parse().unwrap();
-        roster.apply(&message, &isupport, |nickname| nickname == "me")
+        let changes = roster.apply(&message, &isupport, |nickname| nickname == "me");
+        roster.names_end(&message, &isupport);
+        changes
     };
     feed(":me!u@h JOIN #room[");
     feed(":irc 353 me = #room[ :alice");
@@ -9758,18 +9764,21 @@ fn names_after_rekey_updates_the_joined_spelling_without_adding_an_alias() {
     roster.rekey(isupport.casemapping);
     let mut feed = |line: &str| {
         let message: IrcMessage = line.parse().unwrap();
-        roster.apply(&message, &isupport, |nickname| nickname == "me")
+        let changes = roster.apply(&message, &isupport, |nickname| nickname == "me");
+        roster.names_end(&message, &isupport);
+        changes
     };
     feed(":irc 353 me = #room{ :bob");
-    let events = feed(":irc 366 me #room{ :End of NAMES");
     drop(feed);
+    let end: IrcMessage = ":irc 366 me #room{ :End of NAMES".parse().unwrap();
+    let events = roster.names_end(&end, &isupport);
     assert_eq!(roster.members.channel_names(), ["#room["]);
     assert_eq!(roster.members.len("#room["), Some(1));
     assert!(roster.presence.in_channel("#room[", "bob"));
     assert!(!roster.presence.in_channel("#room[", "alice"));
     assert!(matches!(
-        events.as_slice(),
-        [Event::Roster(crate::RosterEvent::Names { channel, users })]
+        events.as_ref(),
+        Some(Event::Roster(crate::RosterEvent::Names { channel, users }))
             if channel == "#room{" && users.iter().any(|member| member.nickname == "bob")
     ));
 }
@@ -9782,7 +9791,9 @@ fn ambiguous_part_keeps_both_rows_and_exact_part_then_folded_names_update_the_su
     roster.rekey(isupport.casemapping);
     let mut feed = |line: &str| {
         let message: IrcMessage = line.parse().unwrap();
-        roster.apply(&message, &isupport, |nickname| nickname == "me")
+        let changes = roster.apply(&message, &isupport, |nickname| nickname == "me");
+        roster.names_end(&message, &isupport);
+        changes
     };
     feed(":me!u@h JOIN #room[[");
     feed(":irc 353 me = #room[[ :alice");
@@ -9796,7 +9807,9 @@ fn ambiguous_part_keeps_both_rows_and_exact_part_then_folded_names_update_the_su
     roster.rekey(isupport.casemapping);
     let mut feed = |line: &str| {
         let message: IrcMessage = line.parse().unwrap();
-        roster.apply(&message, &isupport, |nickname| nickname == "me")
+        let changes = roster.apply(&message, &isupport, |nickname| nickname == "me");
+        roster.names_end(&message, &isupport);
+        changes
     };
     // No exact spelling and two joined candidates: nothing is released.
     assert!(feed(":me!u@h PART #ROOM[[").is_empty());
@@ -9808,13 +9821,16 @@ fn ambiguous_part_keeps_both_rows_and_exact_part_then_folded_names_update_the_su
     assert!(roster.presence.in_channel("#room[[", "alice"));
     let mut feed = |line: &str| {
         let message: IrcMessage = line.parse().unwrap();
-        roster.apply(&message, &isupport, |nickname| nickname == "me")
+        let changes = roster.apply(&message, &isupport, |nickname| nickname == "me");
+        roster.names_end(&message, &isupport);
+        changes
     };
     // The exact spelling releases only its own row.
     feed(":me!u@h PART #room[[");
     feed(":irc 353 me = #room[{ :newpeer");
-    let events = feed(":irc 366 me #room[{ :End of NAMES");
     drop(feed);
+    let end: IrcMessage = ":irc 366 me #room[{ :End of NAMES".parse().unwrap();
+    let events = roster.names_end(&end, &isupport);
 
     assert_eq!(roster.members.channel_names(), ["#room{{"]);
     assert_eq!(roster.members.len("#room{{"), Some(1));
@@ -9822,8 +9838,8 @@ fn ambiguous_part_keeps_both_rows_and_exact_part_then_folded_names_update_the_su
     assert!(!roster.presence.in_channel("#room{{", "bob"));
     assert!(!roster.presence.in_channel("#room{{", "alice"));
     assert!(matches!(
-        events.as_slice(),
-        [Event::Roster(crate::RosterEvent::Names { channel, users })]
+        events.as_ref(),
+        Some(Event::Roster(crate::RosterEvent::Names { channel, users }))
             if channel == "#room[{" && users.iter().any(|member| member.nickname == "newpeer")
     ));
 }
@@ -10233,4 +10249,78 @@ fn an_untrusted_certificate_is_refused_unless_verification_is_off() {
         ))
     );
     server.join().unwrap();
+}
+
+/// Lines held during an alive check for a user who then renames or quits are
+/// not sent to the later holder of the name; others keep their order, and
+/// without a rename everything goes out after the answer.
+#[test]
+fn held_lines_for_a_user_who_left_are_not_sent_after_the_alive_check() {
+    for (leave, expected) in [
+        (Some(&b":bob!u@h NICK carol\r\n"[..]), &["#control end"][..]),
+        (Some(&b":bob!u@h QUIT :bye\r\n"[..]), &["#control end"][..]),
+        (
+            None,
+            &["bob one", "bob two", "bob solo", "#control end"][..],
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (pinged, ping_seen) = std_mpsc::channel();
+        let (typed, wait_typed) = std_mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let mut reader = registered_server(listener, b"");
+            let mut socket = reader.get_ref().try_clone().unwrap();
+            let token = read_alive_token(&mut reader);
+            pinged.send(()).unwrap();
+            wait_typed.recv().unwrap();
+            if let Some(line) = leave {
+                socket.write_all(line).unwrap();
+                socket.write_all(b":dave!u2@h2 NICK bob\r\n").unwrap();
+            }
+            socket
+                .write_all(format!(":server PONG server :{token}\r\n").as_bytes())
+                .unwrap();
+            let mut sent = Vec::new();
+            loop {
+                let line = String::from_utf8(read_line_starting(&mut reader, b"PRIVMSG ")).unwrap();
+                let line = line.trim_end().strip_prefix("PRIVMSG ").unwrap().to_owned();
+                let done = line.ends_with("end");
+                sent.push(line);
+                if done {
+                    return sent;
+                }
+            }
+        });
+        let mut connection = alive_check_connection(port);
+        wait_for_event(&mut connection, "registration", |event| {
+            matches!(
+                event,
+                Event::Connection(crate::ConnectionEvent::Registered { .. })
+            )
+            .then_some(())
+        });
+        connection.check_alive().unwrap();
+        ping_seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        let lines = ["one".to_owned(), "two".to_owned()];
+        connection
+            .send_lines_for("bob", &lines, false, true, Some(ConversationId(42)))
+            .unwrap();
+        connection
+            .send_private_message("bob", "solo", false)
+            .unwrap();
+        connection.send_message("#control", "end", false).unwrap();
+        typed.send(()).unwrap();
+        if leave.is_some() {
+            wait_for_event(&mut connection, "the notice of dropped lines", |event| {
+                matches!(
+                    event,
+                    Event::Diagnostic(crate::DiagnosticEvent::ServerLine(line))
+                        if line.starts_with("3 waiting line(s) not sent")
+                )
+                .then_some(())
+            });
+        }
+        assert_eq!(server.join().unwrap(), expected);
+    }
 }
