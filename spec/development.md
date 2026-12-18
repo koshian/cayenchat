@@ -494,6 +494,14 @@ package is made on FreeBSD 15.1 from the files of the 14 one, with 15.1's
 dependency versions; nothing is compiled there. There is no `.tar.xz` any more.
 The checks below cover installing, loading and argument parsing only, and no
 real FreeBSD machine has confirmed either release, so do not claim more.
+WinGet: `scripts/winget/` generates the `Koshian.CayenChat` manifests (portable
+ZIP per architecture, `cayenchat` alias, `Microsoft.VCRedist.2015+.<arch>`
+dependency) for a final release; a maintainer submits them to winget-pkgs by hand
+(no automatic pull request, no credentials). The beta and test builds are never
+listed. The Windows packages are not self-contained: they need the VC++ runtime
+(README). Check local manifests on Windows before submitting. Confirm publication
+with `winget show --id Koshian.CayenChat --exact --source winget` before announcing
+availability. See `scripts/winget/README.md` for test coverage and open checks.
 FreeBSD 14.4 is currently the oldest supported 14.x release. Keep using the
 oldest supported 14.x release as it changes, and move the build baseline to 15
 only after FreeBSD 14 support ends (2028-11-30).
