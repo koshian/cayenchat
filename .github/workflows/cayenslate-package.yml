@@ -115,7 +115,19 @@ jobs:
           cargo about generate --locked --workspace --features "$FEATURES" about.hbs -o THIRD_PARTY_LICENSES.html
           grep -q 'llama-cpp-sys-2 [0-9]' THIRD_PARTY_LICENSES.html || { echo "::error::the notices do not list llama.cpp"; exit 1; }
 
+      # ggml turns on AVX, AVX2, BMI2, FMA and F16C by default even without
+      # GGML_NATIVE, so the translation would stop with SIGILL on a CPU
+      # without them. They are turned off to keep the x86-64 baseline of the
+      # rest of the binary, as in CayenChat's package (the build script
+      # forwards GGML_* variables).
       - name: Build release binaries
+        env:
+          GGML_SSE42: "OFF"
+          GGML_AVX: "OFF"
+          GGML_AVX2: "OFF"
+          GGML_BMI2: "OFF"
+          GGML_FMA: "OFF"
+          GGML_F16C: "OFF"
         run: cargo build --profile "$BUILD_PROFILE" --locked $PACKAGES --features "$FEATURES"
 
       - name: Build Debian package
@@ -220,9 +232,67 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Build release binaries
+      # Same as the Linux build: no AVX or later instruction set.
+      - name: Build release binaries (x86_64)
+        if: matrix.arch == 'x86_64'
         shell: bash
+        env:
+          GGML_SSE42: "OFF"
+          GGML_AVX: "OFF"
+          GGML_AVX2: "OFF"
+          GGML_BMI2: "OFF"
+          GGML_FMA: "OFF"
+          GGML_F16C: "OFF"
         run: cargo build --profile "$BUILD_PROFILE" --locked $PACKAGES --features "$FEATURES"
+
+      # The pinned llama.cpp requires GGML_NATIVE on MSVC ARM, and its build
+      # script turns that on only when the first target-cpu in RUSTFLAGS is
+      # native. The CPU probes are answered in advance (a baseline ARMv8.0
+      # CPU) and the second target-cpu makes the Rust code generic; see the
+      # same step in package.yml.
+      - name: Build release binaries (ARM64)
+        if: matrix.arch == 'arm64'
+        shell: bash
+        env:
+          RUSTFLAGS: -C target-cpu=native -C target-cpu=generic
+        run: |
+          set -euxo pipefail
+          BASELINE="$RUNNER_TEMP/ggml-arm64-baseline.cmake"
+          cat > "$BASELINE" <<'EOF_CMAKE'
+          set(GGML_MACHINE_SUPPORTS_dotprod OFF CACHE BOOL "ggml probe preset" FORCE)
+          set(GGML_MACHINE_SUPPORTS_i8mm OFF CACHE BOOL "ggml probe preset" FORCE)
+          set(GGML_MACHINE_SUPPORTS_sve OFF CACHE BOOL "ggml probe preset" FORCE)
+          set(GGML_MACHINE_SUPPORTS_sme OFF CACHE BOOL "ggml probe preset" FORCE)
+          set(GGML_MACHINE_SUPPORTS_fma ON CACHE BOOL "ggml probe preset" FORCE)
+          EOF_CMAKE
+          export CMAKE_PROJECT_INCLUDE="$(cygpath -m "$BASELINE")"
+          cargo build --profile "$BUILD_PROFILE" --locked $PACKAGES --features "$FEATURES"
+
+      # The presets depend on llama.cpp's internal variable names; if a newer
+      # llama.cpp renames them the build silently targets the runner's CPU.
+      - name: Check the build is baseline ARMv8
+        if: matrix.arch == 'arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t caches < <(find target -name CMakeCache.txt -path '*llama-cpp-sys-2*' 2>/dev/null || true)
+          if [ "${#caches[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one CMakeCache.txt of llama-cpp-sys-2, found ${#caches[@]}: ${caches[*]:-}"
+            exit 1
+          fi
+          cache=${caches[0]}
+          grep -E 'GGML_NATIVE|GGML_MACHINE_SUPPORTS' "$cache" || true
+          fail=0
+          for tag in dotprod i8mm sve sme; do
+            grep -Eq "^GGML_MACHINE_SUPPORTS_$tag:[A-Z]+=(OFF|FALSE|0)$" "$cache" || { echo "::error::$tag was not preset to OFF"; fail=1; }
+          done
+          grep -Eq '^GGML_MACHINE_SUPPORTS_fma:[A-Z]+=(ON|TRUE|1)$' "$cache" || { echo "::error::fma was not ON"; fail=1; }
+          unknown=$(grep -oE '^GGML_MACHINE_SUPPORTS_[A-Za-z0-9_]*' "$cache" | grep -Ev '^GGML_MACHINE_SUPPORTS_(no)?(dotprod|i8mm|sve|sme|fma)$' || true)
+          if [ -n "$unknown" ]; then
+            echo "::error::llama.cpp probes the CPU under new names (update the presets): $unknown"
+            fail=1
+          fi
+          exit $fail
 
       # The window must not open a console (the command, a console program,
       # is the one that prints).

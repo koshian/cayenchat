@@ -1,8 +1,10 @@
 #!/bin/sh
 set -e
 case "$1" in
-    remove|purge)
-        # Only our own links.
+    remove)
+        # Only on remove, not purge: the regular package and the Test Build
+        # package replace each other (Conflicts), so by the time the old one is
+        # purged the other one owns the links.
         for name in cayenslate cayenslate-gui; do
             if [ "$(readlink "/usr/bin/$name" 2>/dev/null)" = "../lib/cayenslate/$name" ]; then
                 rm -f "/usr/bin/$name"

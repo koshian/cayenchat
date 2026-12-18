@@ -12,8 +12,16 @@ case "$PRODUCT" in
   cayenslate) CRATES='["cayenslate","cayenslate-gui"]' ;;
   *) echo "::error::Unknown product $PRODUCT" >&2; exit 1 ;;
 esac
-VERSIONS="$(cargo metadata --no-deps --format-version 1 | jq -r --argjson crates "$CRATES" \
-  '[.packages[] | select(.name as $n | $crates | index($n)) | .version] | unique | join(" ")')"
+META="$(cargo metadata --no-deps --format-version 1)"
+# Every named crate must exist: a renamed one would otherwise be skipped.
+FOUND="$(jq --argjson crates "$CRATES" \
+  '[.packages[] | select(.name as $n | $crates | index($n))] | length == ($crates | length)' <<<"$META")"
+if [ "$FOUND" != true ]; then
+  echo "::error::A crate of $PRODUCT is missing (expected $CRATES)" >&2
+  exit 1
+fi
+VERSIONS="$(jq -r --argjson crates "$CRATES" \
+  '[.packages[] | select(.name as $n | $crates | index($n)) | .version] | unique | join(" ")' <<<"$META")"
 case "$VERSIONS" in
   "") echo "::error::No crate of $PRODUCT found" >&2; exit 1 ;;
   *" "*) echo "::error::The crates of $PRODUCT have different versions: $VERSIONS" >&2; exit 1 ;;

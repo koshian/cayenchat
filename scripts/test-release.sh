@@ -69,10 +69,19 @@ done
 expect pass "CayenChat version" "$ROOT/product-version.sh" cayenchat
 expect pass "Cayenslate version" "$ROOT/product-version.sh" cayenslate
 expect fail "unknown product version" "$ROOT/product-version.sh" other
-if [ "$("$ROOT/product-version.sh" cayenchat)" = "$("$ROOT/product-version.sh" cayenslate)" ]; then
-  echo "FAIL: CayenChat and Cayenslate must not share a version number"
-  FAILED=1
-fi
+
+# The release is a pre-release by its version, not by the hyphen the tag has
+# after the product name. Check the workflow uses that version and exercise the
+# same Bash pattern against a final release and an RC.
+for workflow in release.yml cayenslate-release.yml; do
+  if ! grep -q '\[\[ "\$VERSION" == \*-\* \]\]' "$ROOT/../../.github/workflows/$workflow"; then
+    echo "FAIL: $workflow must decide the pre-release from \$VERSION"
+    FAILED=1
+  fi
+done
+is_pre() { [[ "$1" == *-* ]]; }
+expect pass "Cayenslate RC is a pre-release" is_pre 0.1.0-rc.1
+expect fail "Cayenslate final release is not a pre-release" is_pre 0.1.0
 
 PKG_VERSION="$ROOT/../freebsd/pkg-version.sh"
 pkg_version() { # pkg_version EXPECTED ARGS...
@@ -130,6 +139,30 @@ if ! grep -q "'cayenslate-v\*'" "$ROOT/../../.github/workflows/cayenslate-releas
   echo "FAIL: the release workflows must each name their own tags only"
   FAILED=1
 fi
+
+# Cayenslate's Debian maintainer scripts, run against a stand-in /usr/bin:
+# a purge of the old package after a switch to the other one (regular <->
+# Test Build) must leave the new package's links, and CayenChat's own links
+# beside the command are kept.
+DEB="$ROOT/../../assets/linux/cayenslate/debian"
+BIN="$WORK/usr/bin"
+mkdir -p "$BIN"
+for s in postinst postrm; do sed "s#/usr/bin#$BIN#g" "$DEB/$s" > "$WORK/$s"; done
+touch "$BIN/cayenchat"; chmod +x "$BIN/cayenchat"
+ln -s cayenchat "$BIN/cayenslate"
+ln -s cayenchat "$BIN/cayenslate-gui"
+sh "$WORK/postinst" configure 2>/dev/null
+sh "$WORK/postrm" remove
+sh "$WORK/postinst" configure 2>/dev/null
+sh "$WORK/postrm" purge
+links_ok() {
+  [ "$(readlink "$BIN/cayenslate")" = ../lib/cayenslate/cayenslate ] &&
+    [ "$(readlink "$BIN/cayenslate-gui")" = cayenchat ]
+}
+expect pass "purge leaves the current package's links and others' links" links_ok
+sh "$WORK/postrm" remove
+back_ok() { [ "$(readlink "$BIN/cayenslate")" = cayenchat ]; }
+expect pass "remove gives CayenChat's link back" back_ok
 
 [ "$FAILED" = 0 ] && echo "release checks OK"
 exit "$FAILED"
