@@ -750,9 +750,14 @@ impl AppState {
             }
 
             Event::ChannelMessage { channel, message } => match channel_id {
-                Some(id) => {
-                    self.apply_channel_message_to(network, id, message, context, &mut effects)
-                }
+                Some(id) => self.apply_channel_message_to(
+                    network,
+                    id,
+                    channel,
+                    message,
+                    context,
+                    &mut effects,
+                ),
                 None => self.append_unrouted_channel_message(network, &channel, message),
             },
             Event::PrivateMessage(message) => {
@@ -1052,6 +1057,9 @@ impl AppState {
         &mut self,
         network: NetworkId,
         conversation: ConversationId,
+        // The name the server used: the log and notification belong to it,
+        // not to the registered name of a conversation another JOIN may share.
+        channel: String,
         message: Incoming,
         context: &EventContext,
         effects: &mut Vec<Effect>,
@@ -1072,7 +1080,6 @@ impl AppState {
         ) {
             return;
         }
-        let channel = self.conversation(conversation).unwrap().name.clone();
         let notify = self.notice_attention(
             network,
             Some(conversation),

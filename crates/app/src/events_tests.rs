@@ -1242,3 +1242,19 @@ fn history_goes_to_its_conversation_and_stays_quiet() {
     assert_eq!(state.conversation(carol).unwrap().messages.len(), 1);
     assert!(!state.is_unread(carol));
 }
+
+/// A message is logged and notified under the name the server used, not the
+/// name its conversation was registered with: two conversations may share a
+/// registered name and be told apart only by the joined spelling.
+#[test]
+fn a_channel_message_is_logged_under_the_name_the_server_used() {
+    let mut state = state();
+    online(&mut state);
+    apply(&mut state, A, joined("#a"));
+    let effects = apply(&mut state, A, said("#a{", incoming("bob", "hi")));
+    assert!(
+        matches!(&effects[..], [Effect::Received(received)]
+            if received.channel.as_deref() == Some("#a{")),
+        "{effects:?}"
+    );
+}
