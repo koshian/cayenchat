@@ -845,8 +845,8 @@ impl Replica {
     }
 
     /// Where this replica's lines of each detail conversation end, for the
-    /// next [`AppState::subscribe`] call's [`Scope::resume_after`]: its last
-    /// line; with none held, the last line it was told was left out (a
+    /// next [`AppState::subscribe`] call's [`Scope::resume_after`]: the newer
+    /// of its last line and the last line it was told was left out (a
     /// conversation it asked no lines of); 0 for one that had none at all.
     pub fn resume_points(&self) -> HashMap<ConversationId, u64> {
         self.held
@@ -854,10 +854,14 @@ impl Replica {
             .iter()
             .filter_map(|(id, held)| {
                 let lines = held.lines.as_ref()?;
+                // An older line confirmed later (a send that was left out)
+                // may sit below what was left out: never step back.
                 let end = lines
                     .last()
                     .map(|line| line.sequence)
-                    .or(held.omitted_before)
+                    .into_iter()
+                    .chain(held.omitted_before)
+                    .max()
                     .unwrap_or(0);
                 Some((*id, end))
             })
@@ -1630,6 +1634,53 @@ mod tests {
         let again = state.subscribe(&scope).unwrap();
         drain(&mut state, again, &mut replica);
         assert!(replica.history_gap(CHANNEL));
+    }
+    #[test]
+    fn confirming_an_omitted_send_does_not_move_the_resume_point_back() {
+        let mut state = state();
+        apply(
+            &mut state,
+            Event::OutgoingAccepted {
+                local_id: Some(1),
+                conversation: Some(CHANNEL),
+                target: "#room".into(),
+                place: crate::events::Place::Channel,
+                text: "sent".into(),
+                notice: false,
+                action: None,
+            },
+        );
+        state.append_conversation_activity(CHANNEL, "one".into());
+        state.append_conversation_activity(CHANNEL, "two".into());
+        let mut scope = Scope {
+            detail: vec![CHANNEL],
+            lines: 0,
+            ..Scope::default()
+        };
+        let first = state.subscribe(&scope).unwrap();
+        let mut replica = Replica::default();
+        drain(&mut state, first, &mut replica);
+        let before = replica.resume_points()[&CHANNEL];
+        apply(
+            &mut state,
+            Event::OutgoingConfirmed {
+                local_id: 1,
+                text: None,
+                action: None,
+                meta: MessageMeta::live(),
+            },
+        );
+        drain(&mut state, first, &mut replica);
+        assert!(replica.resume_points()[&CHANNEL] >= before);
+
+        // Nothing else happened: asking for the newest line loses nothing.
+        state.unsubscribe(first);
+        replica.disconnected();
+        scope.lines = 1;
+        scope.resume_after = replica.resume_points();
+        let again = state.subscribe(&scope).unwrap();
+        drain(&mut state, again, &mut replica);
+        assert!(!replica.history_gap(CHANNEL));
     }
 
     #[test]
